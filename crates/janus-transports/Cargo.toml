@@ -1,0 +1,12 @@
+[package]
+name = "janus-transports"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+janus-core.workspace = true
+thiserror.workspace = true
+serialport.workspace = true
+parking_lot.workspace = true

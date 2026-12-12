@@ -1,0 +1,31 @@
+{
+  "name": "Janus Fluent Dark",
+  "mode": "dark",
+  "font.size": 14,
+  "mono_font.family": "Consolas",
+  "mono_font.size": 13,
+  "radius": 6,
+  "radius.lg": 8,
+  "colors": {
+    "background": "#202020",
+    "foreground": "#ececec",
+    "muted": "#303030",
+    "muted.foreground": "#b4b4b4",
+    "surface": "#1a1a1a",
+    "surface.foreground": "#ececec",
+    "primary": "#4cc2ff",
+    "primary.foreground": "#101010",
+    "primary.hover": "#7ad3ff",
+    "primary.active": "#2295d0",
+    "secondary": "#303030",
+    "secondary.foreground": "#ececec",
+    "accent.background": "#173247",
+    "accent.foreground": "#8bd8ff",
+    "destructive": "#f07a8c",
+    "destructive.foreground": "#1a1a1a",
+    "border": "#383838",
+    "ring": "#4cc2ff",
+    "input": "#262626",
+    "input.foreground": "#ececec"
+  }
+}

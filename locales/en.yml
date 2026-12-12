@@ -1,0 +1,65 @@
+_version: 1
+app_title: Janus
+native_workbench: Native device workbench
+connections: Connections
+terminal: Terminal
+plot: Plot
+tools: Tools
+settings: Settings
+mock_serial_devices: Mock serial devices
+connected_device: "%{port} · 115200 baud · connected as device %{device_id}"
+disconnected_device: "%{port} · Disconnected"
+available_device: "%{port} · 115200 baud · available"
+no_available_device: All stub serial devices are connected.
+add_device: Add mock device
+connect_device: Connect
+disconnect_device: Disconnect
+send_stub: Send stub command
+waiting_tx: No transmit data yet.
+last_sent: "Last TX: %{line}"
+clear_terminal: Clear terminal
+pause_plot: Pause
+resume_plot: Resume
+clear_plot: Clear samples
+plot_accessibility: Stub signal values over time
+device_connected: Connected
+device_disconnected: Disconnected
+live_textline: "Terminal · live TextLine subscription"
+waiting_stub: Waiting for stub data…
+stub_signal_samples: "Channel stub-signal · %{count} samples"
+latest_value: "Latest value: %{value}"
+tools_later: Tools will be added in a later implementation slice.
+tool_names: "OTA · Factory · Loopback · Buffer · Batch"
+tool_ota: OTA upgrade
+tool_factory: Factory test
+tool_loopback: Loopback test
+tool_buffer: Data buffer
+tool_batch: Batch commands
+font_size: "Font size: %{size}"
+data_path: "Data path: %{path}"
+font_smaller: Smaller text
+font_larger: Larger text
+reset_data_path: Reset data path
+language_setting: "Language: %{language}"
+theme_setting: "Theme: %{theme}"
+theme_light: Light
+theme_dark: Dark
+settings_hint: Use the status bar controls to change language and theme.
+device_status: "Device %{device_id} · %{status} · Stub data active"
+toggle_chinese: 中文
+toggle_english: EN
+toggle_dark: Dark theme
+toggle_light: Light theme
+language_english: English
+language_chinese: 简体中文
+backend_name: "Backend: %{mode}"
+backend_mock: Mock data
+backend_hardware: Real serial
+serial_devices: Serial devices
+serial_mode_hint: Lines are decoded as text; `key=value` lines are plotted.
+no_serial_port: No serial devices found. Plug one in and scan again.
+serial_scan_failed: "Serial scan failed: %{message}"
+rescan_ports: Rescan
+connect_failed: "Connect failed: %{message}"
+send_failed: "Send failed: %{message}"
+bits_setting: "8 data bits · no parity · 1 stop bit"

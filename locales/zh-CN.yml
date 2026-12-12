@@ -1,0 +1,65 @@
+_version: 1
+app_title: Janus
+native_workbench: 原生设备工作台
+connections: 连接
+terminal: 终端
+plot: 绘图
+tools: 工具箱
+settings: 设置
+mock_serial_devices: 模拟串口设备
+connected_device: "%{port} · 115200 波特 · 已连接，设备 %{device_id}"
+disconnected_device: "%{port} · 已断开"
+available_device: "%{port} · 115200 波特 · 可用"
+no_available_device: 所有模拟串口都已连接。
+add_device: 添加模拟设备
+connect_device: 连接
+disconnect_device: 断开连接
+send_stub: 发送模拟命令
+waiting_tx: 暂无发送数据。
+last_sent: "最近发送：%{line}"
+clear_terminal: 清空终端
+pause_plot: 暂停
+resume_plot: 继续
+clear_plot: 清空采样
+plot_accessibility: 模拟信号随时间变化
+device_connected: 已连接
+device_disconnected: 已断开
+live_textline: "终端 · 正在接收 TextLine 事件"
+waiting_stub: 等待模拟数据…
+stub_signal_samples: "通道 stub-signal · %{count} 个采样点"
+latest_value: "最新值：%{value}"
+tools_later: 工具将在后续开发阶段加入。
+tool_names: "OTA · 产测 · 回环 · 缓冲 · 批处理"
+tool_ota: OTA 升级
+tool_factory: 产测
+tool_loopback: 回环测试
+tool_buffer: 数据缓冲
+tool_batch: 批量命令
+font_size: "字号：%{size}"
+data_path: "数据目录：%{path}"
+font_smaller: 缩小字号
+font_larger: 放大字号
+reset_data_path: 恢复默认目录
+language_setting: "语言：%{language}"
+theme_setting: "主题：%{theme}"
+theme_light: 浅色
+theme_dark: 深色
+settings_hint: 使用状态栏控件切换语言和主题。
+device_status: "设备 %{device_id} · %{status} · 模拟数据运行中"
+toggle_chinese: 中文
+toggle_english: EN
+toggle_dark: 深色主题
+toggle_light: 浅色主题
+language_english: 英语
+language_chinese: 简体中文
+backend_name: "后端：%{mode}"
+backend_mock: 模拟数据
+backend_hardware: 真实串口
+serial_devices: 串口设备
+serial_mode_hint: 连接后按行解码文本；形如 key=value 的行会作为绘图采样。
+no_serial_port: 未检测到串口设备，请插入设备后重新扫描。
+serial_scan_failed: "串口扫描失败：%{message}"
+rescan_ports: 重新扫描
+connect_failed: "连接失败：%{message}"
+send_failed: "发送失败：%{message}"
+bits_setting: "8 数据位 · 无校验 · 1 停止位"

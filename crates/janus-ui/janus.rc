@@ -1,0 +1,2 @@
+#define IDI_JANUS 1
+IDI_JANUS ICON "../../assets/icons/janus-app-icon.ico"

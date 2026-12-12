@@ -1,0 +1,68 @@
+//! L0 transport layer for Janus.
+//!
+//! The transport layer owns one thing: bytes. It exposes a byte-level
+//! [`Transport`] abstraction plus a serial port implementation, and it never
+//! interprets protocols or touches the GPUI UI.
+
+mod serial;
+
+pub use serial::{SerialConfig, SerialError, SerialPortInfo, SerialTransport, list_serial_ports};
+
+use std::{sync::mpsc, time::Instant};
+
+use janus_core::Direction;
+use thiserror::Error;
+
+/// Errors shared by every transport implementation.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum TransportError {
+    #[error("transport is not open")]
+    NotOpen,
+    #[error("transport is already open")]
+    AlreadyOpen,
+    #[error("invalid configuration: {0}")]
+    InvalidConfiguration(String),
+    #[error("open failed: {0}")]
+    OpenFailed(String),
+    #[error("serial error: {0}")]
+    Serial(#[from] SerialError),
+    #[error("operation failed: {0}")]
+    Operation(String),
+}
+
+/// One chunk of bytes observed on a transport, in either direction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DataPacket {
+    pub timestamp: Instant,
+    pub direction: Direction,
+    pub payload: Vec<u8>,
+}
+
+/// Notification delivered to subscribers when a reader hits end of life.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TransportEvent {
+    Open,
+    Disconnected { reason: String },
+    Error(TransportError),
+}
+
+/// Byte oriented transport abstraction.
+///
+/// Implementations decode nothing: received bytes are handed to subscribers as
+/// [`DataPacket`]s so an upper layer can apply a protocol decoder.
+pub trait Transport {
+    /// Opens the underlying device every implementation is responsible for.
+    fn open(&mut self) -> Result<(), TransportError>;
+
+    /// Writes raw bytes to the device. Requires an open transport.
+    fn send(&mut self, data: &[u8]) -> Result<(), TransportError>;
+
+    /// Stops I/O and releases the device. Safe to call more than once.
+    fn close(&mut self) -> Result<(), TransportError>;
+
+    /// Subscribes to received bytes; every call returns an independent stream.
+    fn subscribe(&self) -> mpsc::Receiver<DataPacket>;
+
+    /// Subscribes to lifecycle events. Only the latest subscription is kept.
+    fn subscribe_events(&self) -> mpsc::Receiver<TransportEvent>;
+}

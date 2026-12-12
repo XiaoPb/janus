@@ -1,0 +1,11 @@
+[package]
+name = "janus-services"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+janus-core.workspace = true
+janus-transports.workspace = true
+janus-protocols.workspace = true
