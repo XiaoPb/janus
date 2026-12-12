@@ -16,7 +16,7 @@ pub use app_service::{
 pub use device_manager::{DeviceEvent, DeviceManager};
 pub use event_bus::{AppEvent, AppEventKind, EventBus, EventFilter};
 pub use janus_core::{
-    ConnectParams, DeviceId, DeviceStatus, Direction, Error, SerialPortInfo, TransportType,
+    ConnectParams, DeviceId, DeviceStatus, Direction, Error, Parity, SerialPortInfo, TransportType,
 };
 pub use plot_pipeline::{PlotChannel, PlotPipeline, PlotSample};
 pub use settings::{Language, SettingsStore, ThemeMode, WindowBounds};

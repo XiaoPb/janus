@@ -63,3 +63,37 @@ rescan_ports: Rescan
 connect_failed: "Connect failed: %{message}"
 send_failed: "Send failed: %{message}"
 bits_setting: "8 data bits · no parity · 1 stop bit"
+connect_title: Connections
+connect_subtitle_serial: Choose a serial port, tune the frame, then connect.
+port_list_title: Available ports
+port_row_subtitle_usb: "%{manufacturer} · %{product}"
+port_row_subtitle_unknown: USB serial device
+port_status_connected: In use · connected
+port_status_taken: In use
+port_status_available: Available
+port_select_hint: Click a row to make it the active tab.
+serial_form_title: Frame settings
+baud_rate: Baud rate
+data_bits: Data bits
+parity: Parity
+stop_bits: Stop bits
+parity_none: None
+parity_even: Even
+parity_odd: Odd
+frame_summary: "%{baud} baud · %{bits}%{parity}%{stop}"
+parity_short_none: "N"
+parity_short_even: "E"
+parity_short_odd: "O"
+recent_connections_title: Recent connections
+recent_connections_empty: No recent connections yet.
+recent_apply: Use settings
+port_empty_title: No serial ports found
+port_empty_description: Plug in a USB serial device, then scan again.
+port_scan_failed_badge: Scan failed
+current_connection_title: Current connection
+current_connection_none: Not connected
+current_device_id: Device ID
+current_port: Port
+current_frame: Frame
+recent_error_title: Last error
+mock_port_hint: Virtual port provided by the mock backend.

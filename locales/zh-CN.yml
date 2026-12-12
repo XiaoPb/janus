@@ -63,3 +63,37 @@ rescan_ports: 重新扫描
 connect_failed: "连接失败：%{message}"
 send_failed: "发送失败：%{message}"
 bits_setting: "8 数据位 · 无校验 · 1 停止位"
+connect_title: 连接
+connect_subtitle_serial: 选择串口、调整串口参数后连接。
+port_list_title: 可用端口
+port_row_subtitle_usb: "%{manufacturer} · %{product}"
+port_row_subtitle_unknown: USB 串口设备
+port_status_connected: 已连接
+port_status_taken: 占用中
+port_status_available: 可用
+port_select_hint: 点击行可切换为当前设备。
+serial_form_title: 串口参数
+baud_rate: 波特率
+data_bits: 数据位
+parity: 校验位
+stop_bits: 停止位
+parity_none: 无
+parity_even: 偶校验
+parity_odd: 奇校验
+frame_summary: "%{baud} 波特 · %{bits}%{parity}%{stop}"
+parity_short_none: "N"
+parity_short_even: "E"
+parity_short_odd: "O"
+recent_connections_title: 最近连接
+recent_connections_empty: 还没有最近连接记录。
+recent_apply: 回填参数
+port_empty_title: 未检测到串口设备
+port_empty_description: 请插入 USB 串口设备后重新扫描。
+port_scan_failed_badge: 扫描失败
+current_connection_title: 当前连接
+current_connection_none: 尚未连接
+current_device_id: 设备 ID
+current_port: 端口
+current_frame: 串口参数
+recent_error_title: 最近错误
+mock_port_hint: 模拟后端提供的虚拟端口。
