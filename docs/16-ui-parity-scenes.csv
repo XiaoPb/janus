@@ -22,12 +22,12 @@ ble,BLE · 设备与通知,03dcba4,parity-44-ble-baseline/ble.png,partial,英文
 ble-scan,BLE · 扫描设备,9492cc2,parity-44-final/connect/ble-scan.png;ble-scan-paused.png;ble-scan-resumed.png;ble-scan-restart.png;connect-zh/ble-scan.png;ble-scan-zero-match.png;parity-44-ble-candidate/en/ble-scan-resumed.png,partial,紧凑连接操作、暂停保持和继续；中文扫描已有 3 个发现、0 筛选匹配时显示等待而非失败。新重扫实拍已发现 1 项，非初始零发现证据。
 ble-gatt,BLE · 服务与特征,480226a,parity-45-interact/en/ble-gatt.png;wide/ble-gatt.png,visual-scoped-pass,英文双尺寸首屏 GATT/读取/MTU/最大写/Indicate 不等于业务反馈完整，真实读写、通知点击热区未复验；旧 GATT 操作范围不归本版。
 ble-advanced,BLE · 写入与连接参数,6a295bc,parity-10/device-advanced/ble-advanced.jpg,partial,MTU/PHY 等可见；通道映射、写入能力和长度约束未完整可见
-ble-at,BLE · AT 模块,576bfdb,parity-45-terminal-baseline/ble-at.png,partial,AT 与 Sensor A、默认扫描 Tab 共存，CRLF 正确；重复的 READY 事件不能证明命令/响应/扫描三类区分。
+ble-at,BLE · AT 模块,493c9f6,parity-47-verified/native-en/ble-at.png;ble-at-send-state.png,partial,扫描和 Sensor A 的固定/设备 Tab 保持。AT/TX、RSP、EVENT 分开，扫描终止后查询 IDLE，点击再次发送实证 TX 20→31 B、RX 66→80 B，无 READY 刷屏；未验硬件与真实零发现。
 ble-discover,BLE · 发现设备,9492cc2,parity-44-final/connect/ble-discover.png;ble-discover-connect.png;ble-discover-connected.png,visual-scoped-pass,英文窄窗四行完整和主入口唯一；实点 Sensor A 创建独立已连接 Tab，保留默认扫描 Tab；等待 GATT，未验证广播筛选细节。
 ble-second,BLE · 第二设备,6a295bc,parity-10/device-advanced/ble-second.jpg,visual-scoped-pass,仅多设备 Tab 布局通过；不足第三示例端点，首行裁切，旧日志选择按钮将取消
 ble-params,BLE · 设备与通知 · 设备参数弹窗,658caa8,parity-45-integrated/en/ble-params.png;ble-params-advanced.png,partial,Sensor A 标题先于高级，实际切换显示 MTU/写限额/方式/Notify。原型特征与下次生效语义仍不全。
 ble-second-params,BLE · 第二设备 · 设备参数弹窗,576bfdb,parity-45-terminal-baseline/ble-second-params.png,partial,第二实例 BLE UART 参数保留其 HEX 终端，超时可见；此英文基线未本地化，缺 MTU/特征/订阅及取消实操。
-ble-at-params,BLE · AT 模块 · 设备参数弹窗,60cbfbf,parity-45-final/zh/ble-at-params.png,partial,AT · COM5 模式与 CRLF/波特率可见，保留 Sensor A 和扫描 Tab；未验收下次生效。
+ble-at-params,BLE · AT 模块 · 设备参数弹窗,703c511,parity-47-release/native-en/ble-at-params.png;ble-7e2-draft.png;ble-7e2-applied.png;ble-7e2-reopened.png,partial,AT · COM5 内从 8N1 试改 7E2，提交前当前仍是 8N1，应用后标题与重开参数一致 115200 / 7E2；非 5 位无 1.5 停止位。未测重连或持久化。
 tcp,TCP · 客户端,b907371,parity-44-ble-candidate/network-baseline/tcp.png,partial,英文深色 880×560 / 150% 基线，两行工具栏、固定状态栏、紧凑发送和内缩正常；未实操连接、发送、多实例。
 tcp-server,TCP · 监听与对端,60cbfbf,parity-45-final/wide/tcp-server.png;en-listener/tcp-listener-empty.png,visual-scoped-pass,1024×720 英文浅色第二行内缩可见，窄窗实点 mock listener 后英文空日志与输入提示正确；预设两 peers，无选择时禁用发送，不等同于零连接。
 tcp-advanced,TCP · 超时与分帧,6a295bc,parity-10/device-advanced/tcp-advanced.jpg,partial,流边界和手动重连可见；缺读空闲超时/Nagle，限长和保活需对齐真实能力
@@ -57,7 +57,7 @@ protocols-test,协议 · 解析测试,9492cc2,parity-44-final/protocols/protocol
 protocols-invalid,协议 · 异常帧恢复,9492cc2,parity-44-final/protocols/protocols-invalid.png;test-to-invalid.png;raw-to-invalid.png,visual-scoped-pass,固定异常首帧错误路径 $.ppg.g，无值并保留原始字节；次帧恢复，导航可往返。仅样本。
 protocols-apply,协议 · 发布与回退,9492cc2,parity-44-final/protocols/protocols-apply.png;rollback-to-apply.png,partial,首屏显示 r3/r4 差异与禁用应用，实际可查看回退和取消回来。说明边界下缘紧，未真实写入。
 protocols-rollback,协议 · 回退确认,9492cc2,parity-44-final/protocols/protocols-rollback.png;apply-to-rollback.png,partial,首屏回退预览、取消及禁用确认，显示 r3/r2 差异和历史保留；实际只进入/取消，未生产回退。
-protocols-raw,协议 · 原始诊断,5b3d1e0,parity-46-preview/en/protocols-raw.png;raw-to-uart.png;raw-return-preserved.png;raw-existing-uart.png;raw-bound.png;raw-bound-source-chooser.png;zh/protocols-raw.png,visual-scoped-pass,未绑定源置灰，实际返回串口不新建；已有模拟COM3则保留，返回协议仍在原始诊断。绑定时仅跳 r1 temp 源选择，需显式开始，不发送。R5.4表头仍差异，r3诊断与r1当前源文案需区分。
+protocols-raw,协议 · 原始诊断,493c9f6,parity-47-verified/native-en/protocols-raw.png;protocols-raw-bound.png;protocols-raw-to-source.png,visual-scoped-pass,只读 Telemetry r3 固定样本与在线 Mock 应用 r1 temp (°C) 分列。未绑定入口禁用、绑定时仅跳同一 r1 的源选择不启动。行内 #/ms/RX/HEX/状态可辨，尚未对应独立表头。
 plot,CSV 多图分析,d32706a,parity-46-candidate/en/plot.png;all-wide/plot.png,partial,1280×800英语浅色两图首屏、四列统计无挤压，880英文深色最新窗口；宽度与逻辑轴并非所有硬件DPI都验过。
 plot-empty,绘图 · 选择数据源,36ee2ce,parity-01/Plot-source-light.jpg,visual-scoped-pass,数据源双入口通过；候选旧，需最新基线复验
 plot-import,CSV · 跳行与表头预览,d32706a,parity-46-candidate/en/plot-import.png,partial,两行元信息跳过，物理第 3 行表头，显示最多8行/前7列，以及校验并预览。窄窗下面需滚动；未按原型做尺寸大于当前上限或列选表单。
@@ -74,10 +74,10 @@ plot-switched,更换后的波形,60cbfbf,parity-45-final/focused/plot-switched.p
 plot-zoom,区间放大与原始统计,d32706a,parity-46-candidate/wide/plot-zoom-controls.png;plot-relinked.png;plot-undo-from-chart2.png;plot-undo-full.png,visual-scoped-pass,实际局部放大、恢复联动、第二图键盘撤销，窗口和统计样本同步；仍未独立重算汇总或验极端长UTC。
 plot-source,协议 · 选择端口与配置,3cbdfac,parity-42-sources/zh-light/source-01.png;source-02-menu.png;source-03-mqtt-a.png;source-04-mqtt-b.png,partial,五路真实下拉；A 和 B 没串字段，与 RX 路由同步且不自动开图；单字段 Mock，未验多字段或按单位分图。
 plot-unbound,协议 · 未绑定,3cbdfac,parity-42-sources/zh-light/unbound-01.png;unbound-02-protocol.png;unbound-03-applied.png;unbound-04-returned.png,partial,选中 COM3 不变，跳协议发布模拟绑定 r1，返回原端口可手动启动；尚缺原型部分解释/回图路径。
-plot-ready,协议 · 等待解析帧,fe95166,parity-42-first-frame/plot-ready.png;plot-ready-cancel.png,partial,等待不建图；手动取消回到相同 UART/serial/rx、绑定 1、版本 3、temp。缺完整配置、字段列表和回图入口。
-plot-stream,协议 · 实时绘图,7d15cc4,parity-42-integrated/live/01-live.png;04-binding.png;05-resumed.png;06-export-options.png,partial,显式 Live，绑定完整、恢复推进，CSV 统计复选归工具；仅单字段 Mock，无单位分图。工具展开重复统计，概览贴状态栏；未导出。
-plot-paused,协议 · 暂停,7d15cc4,parity-42-integrated/live/02-paused-first.png;03-paused-later.png;05-resumed.png;07-paused-fixture.png,partial,同窗间隔 23.28 秒仍为 31.6–41.6 s，波形、统计和概览相同；恢复到 62.6–72.6 s，多路联动未验。
-plot-failure,协议 · 解析错误,fe95166,parity-42-first-frame/plot-failure.png;plot-failure-retry.png;plot-failure-valid.png,partial,0/1 字段异常不建图不计数；同一源重试回等待，模拟有效帧后开实时图。还有占位时间槽文案、完整绑定和旧图回退差异。
+plot-ready,协议 · 等待解析帧,493c9f6,parity-47-verified/native-en/plot-ready.png;plot-retry.png,partial,等待和重试都显示 UART · COM3 serial/rx、#1 / r3、temp · °C；有效帧才开图。缺完整配置、字段列表和旧图返回路径。
+plot-stream,协议 · 实时绘图,493c9f6,parity-47-verified/native-en/plot-recovered-stream.png;plot-recovered-stream-grown.png,partial,合成有效首帧起图 n1→55，统计列齐，时间递进；仍是单字段，实时图标签无 °C，缺按单位分图和实设备数据。
+plot-paused,协议 · 暂停,703c511,parity-47-release/native-en/plot-paused.png;plot-paused-later.png;plot-resumed.png,partial,窄窗同一 Mock 曲线暂停时 63.4–73.4 s、100 槽和统计不变；实际恢复跳到 67.6–77.6 s。仅单路，后台缓冲实现及多路联动未据截图通过。
+plot-failure,协议 · 解析错误,493c9f6,parity-47-verified/native-en/plot-invalid-click.png;plot-failure-back.png;plot-retry.png;plot-recovered-stream-grown.png,partial,实际点模拟坏帧时展示 0/1 并不建图，返回 r3 相同数据源或重试回等待再点有效帧可开图。未实证延迟取消竞态或真实解析器。
 plot-four,单图四通道,60cbfbf,parity-45-final/focused/plot-four.png;plot-switched-menu.png;plot-channel-slot-free.png;plot-channel-swap-applied.png,visual-scoped-pass,四条上限及释放槽位后换选已实点，四行统计完整，未测试含隐藏项切换。
 plot-config-acc,编辑图 2 · 运动通道,cd139d8,parity-09/plot-config-acc.jpg,partial,7行分配轴/单位/线色/显隐；需名额提示，操作未验
 plot-offset,图 1 · 行内 X 偏移,480226a,parity-45-interact/en/plot-offset.png;offset-editing.png;offset-eight-live.png;offset-eight-committed.png;offset-reset.png;zh/plot-offset.png;parity-45-candidate/zh/plot-offset-hover-source.png (ace6d5e),visual-scoped-pass,四组固定 2×2 和操作列；English 同页面键入 8 回车前实时变 80 ms，Green n600→592，复位恢复，其他不变；实际 AX 名和聚焦输入可识别，未验证全键序/中文非零。
@@ -109,7 +109,7 @@ settings,设置 · 外观,60cbfbf,parity-45-final/wide-settings/settings.png;fit
 settings-custom,设置 · 主题与材质,a9c04ed,parity-07/settings-custom.jpg,visual-scoped-pass,不透明度规格差异，保存及应用待验
 settings-language,设置 · 语言与时间,d344889,parity-44-candidate/zh-settings/settings-language.png;settings-language-bottom.png;en-settings/settings-language.png;settings-language-bottom.png,visual-scoped-pass,双语首尾可达、模拟 UTC+8 预览/精度明确，英文取景预选简体中文待核实。未修改或保存用户语言。
 settings-terminal,设置 · 终端,9da328a,parity-43-settings-native/zh/terminal-01.png;terminal-02-eol.png;terminal-03-draft.png;terminal-04-discard.png,partial,中英分组基线改善；中文实拍 LF→CR 草稿→放弃复位，未应用或保存。
-settings-serial,设置 · 连接默认值,9da328a,parity-43-settings-native/zh/serial-01.png;serial-02-menu.png;serial-03-scroll.png,partial,UART 与 BLE/TCP/MQTT 分组，11 个波特率完整，TCP/MQTT 滚动可达；仍为合并帧格式。
+settings-serial,设置 · 连接默认值,703c511,parity-47-release/native-en/settings-frame-applied.png;settings-bits.png;settings-stop-menu.png;serial-chooser.png;serial-5e15-device-params.png;parity-47-release/native-zh/settings-scroll.png,partial,三独立下拉，5 位时可选 1.5；英文 Apply 明确未保存。新建 Mock COM3 预览与参数弹窗均 5E1.5；中文滚动到 BLE/TCP/MQTT 时仍可见底部操作。仅内存应用与迁移单测，未操作实际保存。
 settings-data,设置 · 数据与存储,d344889,parity-44-candidate/zh-settings/settings-data.png;settings-data-bottom.png;en-settings/settings-data.png;settings-data-bottom.png,partial,原始（二进制）与 UTF-8 独立复选、明确预选不会录制。底部 MCP 入口可见；缓存/写入故障和真实持久化未验。
 settings-about,设置 · 关于与更新,7d15cc4,parity-42-integrated/about/01-collapsed.png;04-expanded.png;05-focus-copy.png;06-focus-hide.png;07-keyboard-collapsed.png;08-collapse-focus-confirmed.png,visual-scoped-pass,英文深色窄窗展开按需滚动，摘要/隐私/复制同屏，Tab 到复制、Shift+Tab 回隐藏、回车收起焦点留原按钮。未写剪贴板，Hide 缺上箭头。
 settings-plot,设置 · 绘图与 CSV,d344889,parity-44-candidate/zh-settings/settings-plot.png;settings-plot-bottom.png;en-settings/settings-plot.png;settings-plot-bottom.png,visual-scoped-pass,双语末行可达，按有效原始样本统计、仅同文档共轴联动。部分首/尾行滚动时裁切，未实测应用范围或配置持久化。
