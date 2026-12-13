@@ -209,6 +209,54 @@
       "name": "file-copy-line",
       "upstreamPath": "icons/Document/file-copy-line.svg",
       "sha256": "6146b833e109330b7f0d7cd6cf9b3d0eabf309459f5743de5dfc499872f74a0d"
+    },
+    {
+      "key": "Theme",
+      "name": "contrast-2-line",
+      "upstreamPath": "icons/Design/contrast-2-line.svg",
+      "sha256": "c9e36945c2de8c2f35187e09835cf021640f11df625bee619aeabf18dfa9aff5"
+    },
+    {
+      "key": "Keyboard",
+      "name": "keyboard-line",
+      "upstreamPath": "icons/Device/keyboard-line.svg",
+      "sha256": "930a88cbe75f567b02c2a0a2fbda0a578393e31e1df97bce1399279da4d23d0a"
+    },
+    {
+      "key": "Code",
+      "name": "code-s-slash-line",
+      "upstreamPath": "icons/Development/code-s-slash-line.svg",
+      "sha256": "daa927c289019fa5352855afc6c963d485158471ef390a5c390ebfacbbddf8bf"
+    },
+    {
+      "key": "Hash",
+      "name": "hashtag",
+      "upstreamPath": "icons/Editor/hashtag.svg",
+      "sha256": "5199a2cba879483300caf0734dcb83b0dfba5af25db23f33bcedb63519fe3f07"
+    },
+    {
+      "key": "Pulse",
+      "name": "pulse-line",
+      "upstreamPath": "icons/Health & Medical/pulse-line.svg",
+      "sha256": "4a7a3db4660199f7a28f5ce04071a3c13e729feb57e5d3e3984e32f0552c463a"
+    },
+    {
+      "key": "Barcode",
+      "name": "barcode-line",
+      "upstreamPath": "icons/Device/barcode-line.svg",
+      "sha256": "dc12ec01ca9ef228de92449955202b677f94cef1c6216410143863113a8ba376"
+    },
+    {
+      "key": "Right",
+      "name": "arrow-right-s-line",
+      "upstreamPath": "icons/Arrows/arrow-right-s-line.svg",
+      "sha256": "2c579a4dbaf25e19a128d71e04f4cf43b19ad2487a0076ff7e7e5a94c9b3e013"
+    },
+    {
+      "key": "Language",
+      "name": "translate-2",
+      "upstreamPath": "icons/Editor/translate-2.svg",
+      "sha256": "2704fae7f646c66a71254428681297c2dc81bee583332e5495b83282dc5b4ce9"
     }
   ],
   "licenseSha256": "6f2f21c5f8db34635d31848e9ff831d5dc421bb83ffc9d37f82651364047ae58"

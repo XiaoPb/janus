@@ -10,7 +10,7 @@ The [upstream License](License) applies to them, not the Apache-2.0
 license covering Janus code. No application logo or native OS control is replaced.
 
 Source: [Remix Icon v4.9.1](https://github.com/Remix-Design/RemixIcon/tree/39eab8b69cadaa47e1bed6a41777b1cd22227c74).
-[Manifest](manifest.json) records 34 semantic IDs, 33 files and SHA-256 values.
+[Manifest](manifest.json) records 42 semantic IDs, 41 files and SHA-256 values.
 Copy and WindowRestore intentionally share the file-copy-line graphic.
 Paths are relative to this directory after stripping the upstream icons/ prefix.
 

@@ -74,6 +74,14 @@ icon_map! {
     WindowMinimize => "System/subtract-line.svg",
     WindowMaximize => "Design/square-line.svg",
     WindowRestore => "Document/file-copy-line.svg",
+    Theme => "Design/contrast-2-line.svg",
+    Keyboard => "Device/keyboard-line.svg",
+    Code => "Development/code-s-slash-line.svg",
+    Hash => "Editor/hashtag.svg",
+    Pulse => "Health & Medical/pulse-line.svg",
+    Barcode => "Device/barcode-line.svg",
+    Right => "Arrows/arrow-right-s-line.svg",
+    Language => "Editor/translate-2.svg",
 
 }
 

@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 
 BASE = Path(__file__).resolve().parents[1]
 ROOT = BASE / "assets/icons/remix"
-MANIFEST_SHA256 = "6f2081db172291584a21cbff2d354a26c5159580081649cee7205d01276715d8"
+MANIFEST_SHA256 = "69d78dd7f180011aebe8974a24ce916d1a9754e731c71aaf4f24339ce599780e"
 SVG = "{http://www.w3.org/2000/svg}"
 
 
@@ -34,7 +34,7 @@ def main():
         if key in keys or not re.fullmatch(r"[A-Z][A-Za-z0-9]*", key):
             raise ValueError(f"invalid or duplicate key: {key}")
         keys.add(key)
-        if not re.fullmatch(r"icons/[A-Za-z ]+/[a-z0-9-]+[.]svg", src):
+        if not re.fullmatch(r"icons/[A-Za-z &]+/[a-z0-9-]+[.]svg", src):
             raise ValueError(f"invalid upstream path: {src}")
         path = src.removeprefix("icons/")
         paths.add(path)
