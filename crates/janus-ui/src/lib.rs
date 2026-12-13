@@ -22,7 +22,6 @@ use std::{
 
 use gpui_kit::{
     base::input::{InputEvent, InputState},
-    component::button::Button,
     *,
 };
 use janus_services::{
@@ -33,8 +32,8 @@ use rust_i18n::t;
 
 use pages::plot::{PlotChannels, YRange, YRangeInputs};
 use pages::terminal::{
-    HistoryStep, TerminalDirection, TerminalHistory, TerminalLineBuffer, TerminalPageData,
-    TerminalPayload, TerminalSendFormat, is_submit_enter,
+    HistoryStep, TerminalDirection, TerminalHistory, TerminalLineBuffer, TerminalPayload,
+    TerminalSendFormat, is_submit_enter,
 };
 
 pub use pages::Route;
@@ -91,25 +90,45 @@ pub struct JanusApp {
     plot_y_max_input: Entity<InputState>,
     plot_y_error: Option<String>,
     /// Sidebar collapsed state
-    sidebar_collapsed: bool,
+    rail: state::navigation::Rail,
+    preferences: pages::settings::Preferences,
+    toolbox: pages::tools::Toolbox,
+    devices_ui: pages::connect::DeviceWorkspace,
+    protocol_panel: pages::protocols::ProtocolPanel,
+    plot_workspace: pages::plot::PlotWorkspace,
+    searching: bool,
+    search: Entity<InputState>,
+    record_picker: bool,
 }
 
 /// A smoke launch must never fall back to the system serial adapter.
 fn startup_mode(setting: Option<&str>, smoke: bool) -> Result<ServiceMode, &'static str> {
     match (setting, smoke) {
         (Some("mock"), _) | (None, false) => Ok(ServiceMode::Mock),
-        (Some("hardware"), false) => Ok(ServiceMode::Hardware),
+        (Some("hardware"), false) => {
+            Err("The R6 UI preview is offline only. Use JANUS_BACKEND=mock.")
+        }
         _ => Err("Unsupported JANUS_BACKEND; --smoke-mock requires JANUS_BACKEND=mock"),
     }
 }
 
 impl JanusApp {
     fn new(window: &mut Window, cx: &mut Context<Self>, service: AppService) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search / 搜索"));
+        cx.subscribe_in(&search, window, |this, input, event: &InputEvent, _, cx| {
+            if is_submit_enter(event) {
+                if let Some(route) = this.matches(input.read(cx).value().as_ref()).first() {
+                    this.goto(*route);
+                }
+            }
+            cx.notify();
+        })
+        .detach();
         let events = service.subscribe(EventFilter::all());
         cx.spawn(async move |this, cx| {
             loop {
                 match this.update(cx, |view, cx| {
-                    if view.drain_events() {
+                    if view.drain_events() | view.devices_ui.tick() {
                         cx.notify();
                     }
                 }) {
@@ -123,7 +142,8 @@ impl JanusApp {
         })
         .detach();
 
-        let available_ports = service.scan_serial();
+        // Discovery is an explicit module action, never a side effect of creating a window.
+        let available_ports: Vec<SerialPortInfo> = Vec::new();
         let active_port = available_ports
             .first()
             .map(|port| port.port_name.clone())
@@ -159,7 +179,7 @@ impl JanusApp {
             active_port: active_port.clone(),
             available_ports,
             scan_error: None,
-            route: Route::Connect,
+            route: Route::Home,
             language: Language::SimplifiedChinese,
             theme: ThemeMode::Light,
             views: HashMap::new(),
@@ -181,7 +201,15 @@ impl JanusApp {
             plot_y_min_input: cx.new(|cx| InputState::new(window, cx).placeholder("min")),
             plot_y_max_input: cx.new(|cx| InputState::new(window, cx).placeholder("max")),
             plot_y_error: None,
-            sidebar_collapsed: false,
+            rail: Default::default(),
+            preferences: Default::default(),
+            toolbox: Default::default(),
+            devices_ui: Default::default(),
+            protocol_panel: pages::protocols::ProtocolPanel::new(window, cx),
+            plot_workspace: pages::plot::PlotWorkspace::new(window, cx),
+            searching: false,
+            search,
+            record_picker: false,
         }
     }
 
@@ -354,26 +382,6 @@ impl JanusApp {
         {
             self.active_port = device.port_name.clone();
             self.serial_params.port_name = device.port_name.clone();
-        }
-    }
-
-    /// Adds a device tab for an enumerable port that has no tab yet.
-    fn add_device_tab(&mut self) {
-        if let Some(port) = self.available_ports.iter().find(|port| {
-            !self
-                .devices
-                .iter()
-                .any(|device| device.port_name == port.port_name)
-        }) {
-            let port_name = port.port_name.clone();
-            self.active_port = port_name.clone();
-            self.serial_params.port_name = port_name.clone();
-            self.devices.push(DeviceTab {
-                device_id: 0,
-                port_name,
-                connected: false,
-            });
-            self.last_error = None;
         }
     }
 
@@ -568,6 +576,8 @@ impl JanusApp {
     }
 
     pub fn goto(&mut self, route: Route) {
+        self.searching = false;
+        self.record_picker = false;
         self.route = route;
     }
 
@@ -586,7 +596,7 @@ impl JanusApp {
     }
 
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.sidebar_collapsed = !self.sidebar_collapsed;
+        self.rail.toggle();
         cx.notify();
     }
 
@@ -697,6 +707,8 @@ impl JanusApp {
     fn with_page_context<R>(&self, f: impl FnOnce(&pages::PageContext<'_>) -> R) -> R {
         let connected_ports = self.connected_ports();
         let context = pages::PageContext {
+            preferences: &self.preferences,
+            toolbox: &self.toolbox,
             service: &self.service,
             active: self.active_device(),
             view: self.views.get(&self.active_device().device_id),
@@ -711,181 +723,13 @@ impl JanusApp {
         };
         f(&context)
     }
-
-    fn workspace(&self, cx: &mut Context<Self>) -> AnyElement {
-        let locale = locale_id(self.language);
-        let mut tabs = div().flex().gap_2();
-        if matches!(self.route, Route::Connect | Route::Terminal | Route::Plot) {
-            for device in &self.devices {
-                let port = device.port_name.clone();
-                let label = if port == self.active_port {
-                    format!("● {port}")
-                } else {
-                    port.clone()
-                };
-                tabs = tabs.child(
-                    Button::new(format!("device-tab-{port}"))
-                        .label(label)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.active_port = port.clone();
-                            cx.notify();
-                        })),
-                );
-            }
-            let can_add_tab = self.available_ports.iter().any(|port| {
-                !self
-                    .devices
-                    .iter()
-                    .any(|device| device.port_name == port.port_name)
-            });
-            if self.route == Route::Connect && can_add_tab {
-                tabs = tabs.child(
-                    Button::new("add-device")
-                        .label(t!("add_device", locale = locale).to_string())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.add_device_tab();
-                            cx.notify();
-                        })),
-                );
-            }
-        }
-
-        let content = if self.route == Route::Terminal {
-            let device_id = self.active_device().device_id;
-            let terminal = TerminalPageData {
-                log: self.terminal_log.get(&device_id),
-                input: Some(&self.terminal_input),
-                format: self.terminal_format,
-                auto_scroll: self.terminal_auto_scroll,
-                history: Some(&self.terminal_history),
-                input_error: self.terminal_input_error.as_deref(),
-                scroll: Some(&self.terminal_scroll.clone()),
-            };
-            self.with_page_context(|context| pages::terminal::render(context, &terminal, cx))
-        } else {
-            let y_inputs = YRangeInputs {
-                min: Some(&self.plot_y_min_input),
-                max: Some(&self.plot_y_max_input),
-                error: self.plot_y_error.as_deref(),
-            };
-            self.with_page_context(|context| match self.route {
-                Route::Connect => pages::connect::render(context, cx),
-                Route::Terminal => unreachable!("terminal handled above"),
-                Route::Plot => pages::plot::render(context, &y_inputs, cx),
-                Route::Tools => pages::tools::render(context),
-                Route::Settings => pages::settings::render(context, cx),
-            })
-        };
-
-        let body_size = self.service.settings().font_size();
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .p_6()
-            .text_size(px(f32::from(body_size)))
-            .child(
-                div()
-                    .text_2xl()
-                    .child(gpui_kit::component::label::Label::new(
-                        self.route.title(self.language),
-                    )),
-            )
-            .child(tabs)
-            .child(div().flex().flex_col().gap_3().child(content))
-            .into_any_element()
-    }
 }
-
 impl Render for JanusApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = ui::Tokens::for_theme(self.theme);
-        let locale = locale_id(self.language);
-        let device = self.active_device();
-        let device_status = if device.connected {
-            t!("device_connected", locale = locale).to_string()
-        } else {
-            t!("device_disconnected", locale = locale).to_string()
-        };
-
-        // New TitleBar state
-        let title_bar_state =
-            components::title_bar::TitleBarState::from_window(window, self.sidebar_collapsed);
-
-        // Render new TitleBar Row 1
-        let title_bar = components::title_bar::render(
-            &tokens,
-            &title_bar_state,
-            self.language,
-            &components::title_bar::LocaleStrings {
-                title_bar_minimize: t!("title_bar_minimize", locale = locale).to_string(),
-                title_bar_maximize: t!("title_bar_maximize", locale = locale).to_string(),
-                title_bar_restore: t!("title_bar_restore", locale = locale).to_string(),
-                title_bar_close: t!("title_bar_close", locale = locale).to_string(),
-            },
-            cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)),
-        );
-
-        // Sidebar width
-        let sidebar_width = title_bar_state.sidebar_width();
-
-        // Render new Sidebar
-        let sidebar = components::sidebar::render(
-            &tokens,
-            sidebar_width,
-            self.sidebar_collapsed,
-            self.route,
-            &components::sidebar::SidebarPage::PAGES
-                .iter()
-                .map(|p| (p.label_key, p.route.title(self.language)))
-                .collect::<Vec<_>>(),
-            cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)),
-            |route| {
-                Box::new(cx.listener(move |this, _, _, cx| {
-                    this.goto(route);
-                    cx.notify();
-                }))
-            },
-        );
-
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(tokens.background))
-            .text_color(rgb(tokens.ink))
-            .child(title_bar)
-            .child(
-                div().flex_1().flex().child(sidebar).child(
-                    div()
-                        .flex_1()
-                        .bg(rgb(tokens.background))
-                        .child(self.workspace(cx)),
-                ),
-            )
-            .child(
-                div()
-                    .h_9()
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .border_t_1()
-                    .border_color(rgb(tokens.line))
-                    .bg(rgb(tokens.surface))
-                    .child(gpui_kit::component::label::Label::new(
-                        t!(
-                            "device_status",
-                            locale = locale,
-                            device_id = device.device_id,
-                            status = device_status
-                        )
-                        .to_string(),
-                    )),
-            )
+        self.render_shell(window, cx)
     }
 }
+mod shell;
 
 pub fn locale_id(language: Language) -> &'static str {
     match language {
@@ -987,6 +831,7 @@ pub mod tests {
     fn smoke_requires_explicit_mock() {
         assert_eq!(startup_mode(Some("mock"), true), Ok(ServiceMode::Mock));
         assert!(startup_mode(Some("hardware"), true).is_err());
+        assert!(startup_mode(Some("hardware"), false).is_err());
         assert!(startup_mode(None, true).is_err());
         assert!(startup_mode(Some("unknown"), false).is_err());
         assert_eq!(startup_mode(None, false), Ok(ServiceMode::Mock));

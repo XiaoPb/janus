@@ -156,3 +156,18 @@ title_bar_minimize: Minimize
 title_bar_maximize: Maximize
 title_bar_restore: Restore
 title_bar_close: Close
+
+module_home: Home
+module_uart: Serial
+module_ble: BLE
+module_tcp: TCP
+module_mqtt: MQTT
+module_protocols: Protocols
+module_plot: Plot
+module_tools: Tools
+module_settings: Settings
+start_uart: Connect serial
+start_ble: Scan and connect
+start_tcp: New connection
+start_mqtt: Connect broker
+start_plot: Open dataset

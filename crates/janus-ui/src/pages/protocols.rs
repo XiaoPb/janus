@@ -3,7 +3,7 @@
 //! real binding revisions, device scopes and write confirmation.
 
 use gpui_kit::{
-    Context, Div, Entity, IntoElement, ParentElement, Styled, Window,
+    AppContext as _, Context, Div, Entity, IntoElement, ParentElement, Styled, Window,
     base::{Disableable, input::InputState},
     component::{button::Button, input::Input, label::Label},
     div, rgb,
