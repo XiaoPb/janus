@@ -871,12 +871,21 @@ fn smoke_variant(value: Option<&str>) -> Result<Option<(Language, ThemeMode)>, &
 
 pub fn run() {
     let smoke = std::env::args().any(|arg| arg == "--smoke-mock");
-    let mode =
-        startup_mode(std::env::var("JANUS_BACKEND").ok().as_deref(), smoke).unwrap_or_else(|err| {
+    let parity = std::env::args().find_map(|arg| arg.strip_prefix("--parity=").map(str::to_owned));
+    if parity
+        .as_deref()
+        .is_some_and(|id| smoke || !state::parity::supported(id))
+    {
+        eprintln!("Unsupported parity fixture or combination with --smoke-mock");
+        std::process::exit(2);
+    }
+    let fixture_mode = smoke || parity.is_some();
+    let mode = startup_mode(std::env::var("JANUS_BACKEND").ok().as_deref(), fixture_mode)
+        .unwrap_or_else(|err| {
             eprintln!("{err}");
             std::process::exit(2)
         });
-    let variant = if smoke {
+    let variant = if fixture_mode {
         smoke_variant(std::env::var("JANUS_SMOKE_VARIANT").ok().as_deref()).unwrap_or_else(
             |error| {
                 eprintln!("{error}");
@@ -901,7 +910,7 @@ pub fn run() {
             // The app draws its own title bar: the window keeps a transparent
             // client-side decoration so dragging, resizing and the window controls
             // stay native, while the look is fully ours.
-            let (width,height)=state::layout::initial_size(smoke,std::env::var("JANUS_SMOKE_SIZE").ok().as_deref());
+            let (width,height)=state::layout::initial_size(fixture_mode,std::env::var("JANUS_SMOKE_SIZE").ok().as_deref());
             let options = WindowOptions {
                 show: !smoke,
                 focus: !smoke,
@@ -920,10 +929,31 @@ pub fn run() {
                 ..Default::default()
             };
             let opening = gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| JanusApp::new(window, cx, AppService::with_mode(mode), smoke))
+                cx.new(|cx| JanusApp::new(window, cx, AppService::with_mode(mode), fixture_mode))
             });
             cx.spawn(async move |cx| {
                 let (handle, app) = opening.await.expect("failed to open the Janus window");
+                if let Some(id) = parity {
+                    let ok = cx.update(|cx| {
+                        handle.update(cx, |_, window, cx| {
+                            let ready = app.update(cx, |model, cx| {
+                                if let Some((language, mode)) = variant {
+                                    model.set_language_choice(language, cx);
+                                    model.set_theme_mode(mode, cx);
+                                }
+                                state::parity::stage(model, &id, window, cx)
+                            });
+                            window.refresh();
+                            let size = window.viewport_size();
+                            eprintln!("JANUS_PARITY ready={ready} scene={id} width={} height={} dpi_scale={}",
+                                f32::from(size.width), f32::from(size.height), window.scale_factor());
+                            ready
+                        }).expect("parity fixture window")
+                    });
+                    if !ok {
+                        std::process::exit(2);
+                    }
+                }
                 if smoke {
                     #[cfg(windows)]
                     if std::env::var("JANUS_SMOKE_AX").as_deref() == Ok("1") {
