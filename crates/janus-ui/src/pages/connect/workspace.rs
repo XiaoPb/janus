@@ -2039,6 +2039,12 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
             .child(text(
                 if targets(s.kind)[s.target].failure.is_some() {
                     tr(en, "配置草稿 · 未建立连接")
+                } else if s.kind == "uart" {
+                    let detail = targets(s.kind)[s.target].detail;
+                    // The inventory hint's default frame is not the applied frame.
+                    detail.rsplit_once(" · ").map_or(detail, |(id, _)| id)
+                } else if s.kind == "ble" && !s.native_ble() {
+                    if en { "AT module" } else { "AT 模块" }
                 } else {
                     tr(en, targets(s.kind)[s.target].detail)
                 },
@@ -2068,7 +2074,16 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                 t.ink_muted,
             ))
             .child(text(
-                format!("{field}    {}{}", tr(en, "当前："), s.applied),
+                if s.kind == "uart" || (s.kind == "ble" && !s.native_ble()) {
+                    format!(
+                        "{field}    {}{} / {}",
+                        tr(en, "当前："),
+                        s.applied,
+                        s.profile.frame_shorthand()
+                    )
+                } else {
+                    format!("{field}    {}{}", tr(en, "当前："), s.applied)
+                },
                 t.ink,
             ))
             .child(Input::new(&f.config).aria_label(field))

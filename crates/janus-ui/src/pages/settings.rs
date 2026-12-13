@@ -298,6 +298,57 @@ fn render_section(f: impl FnOnce() -> Div) -> Div {
     f()
 }
 
+fn localized_feedback(message: &'static str, en: bool) -> &'static str {
+    if !en {
+        return message;
+    }
+    match message {
+        "已应用于当前进程，未写入磁盘。" => {
+            "Applied for this run. No settings were saved."
+        }
+        "已保存生效设置。其他分类的草稿未提交。" => {
+            "Saved applied settings. Drafts in other sections are unchanged."
+        }
+        "请检查主题、材质与字号（10–24 px）。" => {
+            "Check the theme, material and font size (10–24 px)."
+        }
+        "请检查终端字号、字体与行尾。" => {
+            "Check the terminal font size, font and line ending."
+        }
+        "连接参数无效，请检查速率与超时。" => {
+            "Invalid connection parameters. Check the frame, speed and timeouts."
+        }
+        "实时窗口必须大于 0 秒。" => "The live window must be longer than 0 seconds.",
+        "目录无效：使用 Documents 下的相对目录或绝对路径，不含 .. 和保留字符。" => {
+            "Use a path under Documents or an absolute path, without '..' or reserved characters."
+        }
+        "至少预选一种记录格式。" => "Select at least one default recording format.",
+        "显示行数和分段大小必须为正。" => {
+            "Log line count and segment size must both be positive."
+        }
+        "只读分类。" => "This section is read-only.",
+        "本页没有更改。" => "No changes in this section.",
+        "配置损坏或不兼容。已保留原件；请先备份并移走原文件，再重新保存。" => {
+            "Settings are corrupt or incompatible. Back up and move the original before saving."
+        }
+        "设置目录不可写或目标只读。未覆盖原件。" => {
+            "The settings location is read-only. The original was not overwritten."
+        }
+        "已有更新的设置，请重启后核对再保存。" => {
+            "Newer settings exist. Restart and review before saving."
+        }
+        "写入或同步失败，原设置和草稿已保留。" => {
+            "Could not save or sync. The original settings and your draft were kept."
+        }
+        "未找到本地应用数据目录。" => "The local app data directory was not found.",
+        "偏好值超出可用范围。" => "A preference is outside its allowed range.",
+        "设置文件不可读，已保留原件。" => {
+            "The settings file cannot be read. The original is unchanged."
+        }
+        _ => message,
+    }
+}
+
 fn labels(locale: &str, key: &'static str) -> &'static str {
     match rust_i18n::t!(key, locale = locale) {
         std::borrow::Cow::Borrowed(label) => label,
@@ -692,7 +743,11 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
         } else {
             state.draft.validate(section)
         };
-        let message = result.err().or(state.note).unwrap_or(if dirty {
+        let message = result
+            .err()
+            .or(state.note)
+            .map(|value| localized_feedback(value, locale == "en"))
+            .unwrap_or(if dirty {
             l("prefs_this_section_has_unapplied_changes")
         } else {
             l("prefs_apply_for_this_run_only_saving_commits_this_section_and_stores_all_applied_values")
@@ -767,6 +822,20 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
 #[cfg(test)]
 mod localization_tests {
     use super::labels;
+    #[test]
+    fn apply_feedback_follows_the_visible_settings_locale() {
+        let status = "已应用于当前进程，未写入磁盘。";
+        assert_eq!(localized_feedback(status, false), status);
+        assert_eq!(
+            localized_feedback(status, true),
+            "Applied for this run. No settings were saved."
+        );
+        assert!(
+            localized_feedback("连接参数无效，请检查速率与超时。", true)
+                .starts_with("Invalid connection parameters.")
+        );
+    }
+
     #[test]
     fn diagnostics_clear_old_copy_status_and_do_not_change_settings() {
         let mut prefs = super::Preferences::default();
