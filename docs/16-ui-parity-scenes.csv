@@ -40,7 +40,7 @@ tcp-server-params,TCP · 监听与对端 · 设备参数弹窗,6a295bc,parity-10
 tcp-error-params,TCP · 对端关闭 · 设备参数弹窗,658caa8,parity-45-integrated/en/tcp-error-params.png;zh/tcp-error-params.png,partial,对端原因只在背景，离线 Apply 禁用，端口 9000 仍可见；未测试离线编辑及重连后参数。
 mqtt,MQTT · 连接与发布,b907371,parity-44-ble-candidate/network-baseline/mqtt.png,partial,订阅/发布 QoS、保留、主题和草稿可见；工具栏堆叠挤压日志，ACK/消息状态中英混用。
 mqtt-advanced,MQTT · 身份与 TLS,6a295bc,parity-10/device-advanced/mqtt-advanced.jpg,partial,系统信任库和凭据掩码已见；身份、双向 TLS、Clean Start、会话过期与不降级未体现
-mqtt-subscribe,MQTT · 订阅与确认,658caa8,parity-45-integrated/follow/mqtt-subscribe.png;mqtt-subscribe-bottom.png;parity-45-interact/wide/mqtt-subscribe.png (480226a),partial,英文通配符、表、QoS/SUBACK、PUBACK 与业务边界完整；窄窗实际滚到底，末条提示可达但标题和返回会随内容滚走。未进行实际订阅。
+mqtt-subscribe,MQTT · 订阅与确认,d32706a,parity-46-candidate/en/mqtt-subscribe.png;mqtt-bottom.png;mqtt-bottom-ack.png;mqtt-back.png;mqtt-escape.png;wide/mqtt-subscribe.png,visual-scoped-pass,实际窄窗滚动到底，标题和返回固定、ACK说明完整；实点 #7 Mock PUBACK、返回、再开并 Esc，保留工作区和过滤。宽窗中文同布局；未验证现实订阅。
 mqtt-error,MQTT · 证书校验失败,e9807e8,parity-44-network-candidate/en/mqtt-error.png;mqtt-error-cert.png;mqtt-error-retrying.png;mqtt-error-rejected-again.png;mqtt-error-filter-qa.png;zh/mqtt-error.png,visual-scoped-pass,中英文首屏 TLS 拒绝与未发凭据，英文本地只读排查/收起，重试再失败不建假 Tab，筛选 QA 清除旧误。实际链校验与认证引用不在范围。
 mqtt-new,MQTT · 选择代理配置,e9807e8,parity-44-network-candidate/en/mqtt-new.png;mqtt-error-filter-qa.png,visual-scoped-pass,首屏完整三条代理，显示客户端 ID、TLS、端口、心跳和一处主连接；没有实际 MQTT 连线，认证项未逐一验证。
 mqtt-second,MQTT · 第二代理,60cbfbf,parity-45-final/en/mqtt-second.png,partial,独立 QA Broker Tab、qa/+ 混合信息、英语 ACK/新消息与业务应答区别可见；未验证二代理路由隔离，深层订阅弹窗尚混用中文。
@@ -58,20 +58,20 @@ protocols-invalid,协议 · 异常帧恢复,9492cc2,parity-44-final/protocols/pr
 protocols-apply,协议 · 发布与回退,9492cc2,parity-44-final/protocols/protocols-apply.png;rollback-to-apply.png,partial,首屏显示 r3/r4 差异与禁用应用，实际可查看回退和取消回来。说明边界下缘紧，未真实写入。
 protocols-rollback,协议 · 回退确认,9492cc2,parity-44-final/protocols/protocols-rollback.png;apply-to-rollback.png,partial,首屏回退预览、取消及禁用确认，显示 r3/r2 差异和历史保留；实际只进入/取消，未生产回退。
 protocols-raw,协议 · 原始诊断,9492cc2,parity-44-final/protocols/protocols-raw.png;invalid-to-raw.png,partial,首帧完整 HEX 至 0A、显式无绘图样本，实际进入查看后可返回异常解析。返回串口/查看绑定样本尚缺。
-plot,CSV 多图分析,60cbfbf,parity-45-final/wide/plot.png,partial,1024×720、150%、英文浅色首图四条和第二图可见，统计列与工具栏无拥挤。首屏第二图半截需滚动；非所有窗口/主题。
+plot,CSV 多图分析,d32706a,parity-46-candidate/en/plot.png;all-wide/plot.png,partial,1280×800英语浅色两图首屏、四列统计无挤压，880英文深色最新窗口；宽度与逻辑轴并非所有硬件DPI都验过。
 plot-empty,绘图 · 选择数据源,36ee2ce,parity-01/Plot-source-light.jpg,visual-scoped-pass,数据源双入口通过；候选旧，需最新基线复验
-plot-import,CSV · 跳行与表头预览,1880571,parity-38-csv/plot-time-seconds/01-02;parity-36/plot-import/01-02,partial,时间列与采样率预览均为秒，与成图一致；真实文件和控件另验。
+plot-import,CSV · 跳行与表头预览,d32706a,parity-46-candidate/en/plot-import.png,partial,两行元信息跳过，物理第 3 行表头，显示最多8行/前7列，以及校验并预览。窄窗下面需滚动；未按原型做尺寸大于当前上限或列选表单。
 plot-metadata,CSV · 元信息干扰,1880571,parity-38-csv/plot-metadata/01-03,visual-scoped-pass,880×560/150%：建议仅预览，保留原始行号及 600×7，确认后才开标签。
-plot-index,CSV · 序号代替时间,95ecd69,parity-36/plot-index/01-02,partial,无采样率时预览为行号，打开 motion.csv 后从 0 出现样本序号，回放提示需采样率。
-plot-indexed,按样本序号绘图,fe95166,parity-40-ticks/plot-axis/plot-indexed.png;plot-indexed-second.png,partial,"样本行号 0–600，两图独立通道，第二图需滚动；对齐网格，行内偏移可见。不是原型 15,000 行/1,000–2,000 视窗。"
-plot-error,CSV · 数值异常,5d7145b,parity-40-csv/plot-na-recovery/01-03;parity-40-csv/plot-error-negative/01-02,partial,两语言保留物理行列；严格 N/A 可显式转缺失，invalid 勾选后仍阻止打开；IR 两孤立点不跨缺口连线。边缘标记半截、概览与选区把手相叠；列名诊断、异常高亮及旧图回退未验。
+plot-index,CSV · 序号代替时间,d32706a,parity-46-candidate/en/plot-index.png,partial,无采样率逻辑行号，预览上限与列数可见；预览静态不证明生成图或序号偏移。
+plot-indexed,按样本序号绘图,35e0877,parity-46-baseline/plot-indexed.png,partial,英文窄窗序号轴与偏移单位行数可见；未实测时间轴转换，非实时模式。
+plot-error,CSV · 数值异常,d32706a,parity-46-candidate/en/plot-error.png;plot-error-after-na.png,visual-scoped-pass,行5列2 Red 与原单元格红色 invalid，实际点击 N/A+校验未绕过非法数字，未测试文件读取或真实数据。
 plot-config,图表与通道分配,cd139d8,parity-09/plot-config.jpg,partial,7行分配轴/单位/线色/显隐；需名额提示，操作未验
 plot-limit,单图四通道上限,cd139d8,parity-09/plot-limit.jpg,partial,4条上限警告正确；取消与交互未核验
 plot-more,新增图表 · 选择通道,cd139d8,parity-09/plot-more.jpg,partial,实际点击后出现图3；需滚动至波形，保留已有图表背景待对齐
 plot-three,三图联动,60cbfbf,parity-45-final/en/plot-three.png;plot-three-tail.png,visual-scoped-pass,英文深色实滚尾部，图 3 Green/AccX、共同 X/独立 Y、双单位、全局概览可见。预置图不代表新增行为；本场景只验看。
 plot-switch,更换图一通道,cd139d8,parity-09/plot-switch.jpg,partial,待确认可见；继承目标轴和单位预览待补
 plot-switched,更换后的波形,60cbfbf,parity-45-final/focused/plot-switched.png;plot-switched-menu.png;plot-channel-slot-free.png;plot-channel-swap-applied.png,visual-scoped-pass,四选时其他三项禁用，取消 AccX、选择 Blue 应用后波形及单位更新，图 2 可见的标题/轴/高度未变；未实测图 2 数值不变。
-plot-zoom,区间放大与原始统计,fe95166,parity-40-ticks/plot-axis/plot-zoom.png;plot-zoom-reset.png;plot-zoom-box.png;plot-zoom-linked-second.png,partial,1–3 s 复位为 0–6 s；实拖框选后两图 1.01–3.82 s 与 281 样本一致，Red 271 有效点；标签同网格对齐。未独立重算统计，未验长 UTC。
+plot-zoom,区间放大与原始统计,d32706a,parity-46-candidate/wide/plot-zoom-controls.png;plot-relinked.png;plot-undo-from-chart2.png;plot-undo-full.png,visual-scoped-pass,实际局部放大、恢复联动、第二图键盘撤销，窗口和统计样本同步；仍未独立重算汇总或验极端长UTC。
 plot-source,协议 · 选择端口与配置,3cbdfac,parity-42-sources/zh-light/source-01.png;source-02-menu.png;source-03-mqtt-a.png;source-04-mqtt-b.png,partial,五路真实下拉；A 和 B 没串字段，与 RX 路由同步且不自动开图；单字段 Mock，未验多字段或按单位分图。
 plot-unbound,协议 · 未绑定,3cbdfac,parity-42-sources/zh-light/unbound-01.png;unbound-02-protocol.png;unbound-03-applied.png;unbound-04-returned.png,partial,选中 COM3 不变，跳协议发布模拟绑定 r1，返回原端口可手动启动；尚缺原型部分解释/回图路径。
 plot-ready,协议 · 等待解析帧,fe95166,parity-42-first-frame/plot-ready.png;plot-ready-cancel.png,partial,等待不建图；手动取消回到相同 UART/serial/rx、绑定 1、版本 3、temp。缺完整配置、字段列表和回图入口。
@@ -82,13 +82,13 @@ plot-four,单图四通道,60cbfbf,parity-45-final/focused/plot-four.png;plot-swi
 plot-config-acc,编辑图 2 · 运动通道,cd139d8,parity-09/plot-config-acc.jpg,partial,7行分配轴/单位/线色/显隐；需名额提示，操作未验
 plot-offset,图 1 · 行内 X 偏移,480226a,parity-45-interact/en/plot-offset.png;offset-editing.png;offset-eight-live.png;offset-eight-committed.png;offset-reset.png;zh/plot-offset.png;parity-45-candidate/zh/plot-offset-hover-source.png (ace6d5e),visual-scoped-pass,四组固定 2×2 和操作列；English 同页面键入 8 回车前实时变 80 ms，Green n600→592，复位恢复，其他不变；实际 AX 名和聚焦输入可识别，未验证全键序/中文非零。
 plot-aligned,行内偏移 · 红光右移 8 点,f9ce6ed,parity-08/plot-aligned.jpg,visual-scoped-pass,Red +8点/80ms、偏移替换标题；6 秒合成，不等同于原窗口
-plot-shared,共用 Y 轴,fe95166,parity-42-y-range/plot-shared.png;plot-shared-menu.png;plot-shared-switched-separate.png,partial,锚定菜单切换共享/独立 Y 实拍，统计和 X 范围不变；未验固定范围或第二图隔离。
-plot-independent,独立 X 窗口,7d15cc4,parity-43-independent/01-initial.png;02-first-zoom.png;03-second-unchanged.png;parity-43-axis/fixed/01–06 (83a97a5),partial,Link X 关闭后第一图 1.10–3.68 s / 258，滚动同屏第二图 1–3 s / 200；符合第二图预设，但缺操作前第二图实拍。
+plot-shared,共用 Y 轴,35e0877,parity-46-baseline/plot-shared.png,partial,光学共用Y轴一组刻度可见，原始统计对齐，不表示实测不同单位输入切换。
+plot-independent,独立 X 窗口,d32706a,parity-46-candidate/wide/plot-independent.png;plot-zoom-controls.png;plot-relinked.png;plot-undo-from-chart2.png;plot-undo-full.png,visual-scoped-pass,1280×800中文浅色同屏实际 600/200→384/200→384/384→图2撤销480/480→600/600。各独立Y保留，未实测新增图的撤销（已单测）。
 plot-clean,隐藏统计 · 放大画布,ace6d5e,parity-45-candidate/zh/plot-clean.png,visual-scoped-pass,已补无悬浮干扰的清爽模式，统计隐藏、图例保留，图例尚无单位。
 plot-hover,悬停 · 查看原始点,ace6d5e,parity-45-candidate/zh/plot-hover.png;plot-offset-hover-source.png,visual-scoped-pass,保留高精度采样值与各路源时间；窄窗可见 4 项，未验傍边缘全部位置或真实数据。
 plot-hide,隐藏一条曲线,ace6d5e,parity-45-candidate/zh/plot-hide.png,visual-scoped-pass,Blue 缺席主图、概览、悬浮，空心占 1 个仍 4/4。未实点隐藏和恢复，仅取影像范围。
 plot-height,单图加高,d344889,parity-44-candidate/en/plot-height.png;plot-height-menu.png;plot-height-applied.png,visual-scoped-pass,高度与 X 偏移分离，五档锚定，实际从 285 到 183 px；统计列整齐，窄窗 Add chart 同行。R5.4 565 px 与此预设不同，不算整页通过。
-plot-nohead,无表头时的列映射,95ecd69,parity-36/plot-nohead/01-02,partial,表头关闭保留原始第 3 行数据，自动 C1-C7，成功进入图表；缺单独生成列名行，预览轴文案待修。
+plot-nohead,无表头时的列映射,d32706a,parity-46-candidate/en/plot-nohead.png;wide/plot-nohead.png,visual-scoped-pass,宽/窄实际 C1–C7 独立生成列名，不占物理行号；第3行仍为第一数据，宽窗第8行完整，未实测自定义映射或实际文件。
 plot-after-remove,移除图 2,d344889,parity-44-candidate/en/plot-after-remove.png,partial,预置移除图 2，独立实拍仅首屏；移除仍可用，需核实额外图、补手动删除及滚动。
 plot-y-acc,图 2 · 共用 Y 轴,ace6d5e,parity-45-candidate/zh/plot-y-acc.png;plot-y-acc-tail.png,visual-scoped-pass,实滚图 2 三轴共享单组 Y 刻度、概览完整，原型示例共享图不同，未检验菜单切换或所有比例。
 plot-only-acc,移除图 1,d344889,parity-44-candidate/en/plot-only-acc-manual.png;plot-add-after-remove.png;plot-chart3-added.png,partial,实点移除图 1 保留图 2 三轴与编号、新建并实际绘制图 3 Green；与原型高度/横轴数据不完全相同。
@@ -102,8 +102,8 @@ tools-device,工具箱 · 设备任务,ace6d5e,parity-45-candidate/en/tools-devi
 tools-ota,设备任务 · 固件升级,576bfdb,parity-44-baud-candidate/en/tools-ota.png;ota-five-checks.png;ota-six-checks.png;ota-queued.png;ota-writing-lock.png;ota-interrupted.png,partial,六项模拟预检全部通过才允许任务，写中不能取消，模拟断连后保留结果不自动重试；原型进度、验证、日志和配置项尚未齐。无文件无设备命令。
 tools-factory,设备任务 · 产测,ace6d5e,parity-45-candidate/en/tools-factory.png,visual-scoped-pass,四列明晰，实测7≤10通过、8>5失败，文字和颜色双编码；未验重新测试、导出或真实设备。
 tools-loopback,设备任务 · 回环测试,ace6d5e,parity-45-candidate/en/tools-loopback.png,visual-scoped-pass,明确 0/100 及 0%、RTT 8 ms 与单程估计 4 ms，无逐包样本明示无 min/avg/max。仍缺可编辑间隔/连续模式及实际输入输出。
-tools-record,设备任务 · 记录与回放,95ecd69,parity-35-integrated/tools-record-sessions/01-04,partial,三个合成会话可选，COM3/Sensor A 实拍进入正确记录器且未启动；COM7 路由、焦点和回放控制仍待。
-tools-batch,设备任务 · 批量命令,576bfdb,parity-44-baud-candidate/en/tools-batch.png;batch-rounds-menu.png;batch-three-rounds.png;batch-job-created.png;batch-stop-on-failure.png,partial,原生轮次 1–3，选择 3、建队列及模拟第二步失败停止后续轮，未执行实际脚本或命令；原型分列和步骤类型仍缺。
+tools-record,设备任务 · 记录与回放,d32706a,parity-46-candidate/en/tools-record.png;record-index-only.png;record-no-index.png;record-unknown.png,partial,实际下拉选仅索引、缺索引、版本未知分别拒绝播放并指明缺项，未复验真文件、COM7 路由或完整可播放状态。
+tools-batch,设备任务 · 批量命令,d32706a,parity-46-candidate/en/tools-batch.png;batch-rounds3.png;batch-created.png;batch-next.png;batch-failed.png;wide/tools-batch.png,visual-scoped-pass,两尺寸两步四列、参数与期望明确；实点3轮、到第2轮然后模拟失败停止剩余轮。没有真实脚本、设备或日志导出，未显示原型其他步骤类型。
 tools-queue,设备任务 · 任务队列,ace6d5e,parity-45-candidate/en/tools-queue.png;tools-queue-cancelled.png,visual-scoped-pass,六行含末项完整，终态无按钮，取消排队 BLE 产测，OTA 仍锁定在 60%。结果入口、时间戳、分页或长队列未验。
 settings,设置 · 外观,60cbfbf,parity-45-final/wide-settings/settings.png;fit-tail/settings-bottom.png,partial,外观滚到底字号完整、密度和减少动画可达，固定操作区保留。未保存配置、未验所有材质和系统设置。
 settings-custom,设置 · 主题与材质,a9c04ed,parity-07/settings-custom.jpg,visual-scoped-pass,不透明度规格差异，保存及应用待验
