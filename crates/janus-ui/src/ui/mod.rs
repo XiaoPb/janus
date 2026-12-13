@@ -69,6 +69,23 @@ impl Tokens {
         ok: 0x54c06a,
     };
 
+    /// Resolve draft appearance on the app surface without mutating the base palette.
+    pub fn with_appearance(mut self, accent: u32, high_contrast: bool) -> Self {
+        if high_contrast {
+            self.ink_muted = self.ink;
+            self.line = legible_against(self.ink_muted, self.surface, self.background, 3.0);
+        }
+        self.accent = legible_against(
+            accent,
+            self.surface,
+            self.background,
+            if high_contrast { 7.0 } else { 4.5 },
+        );
+        self.accent_ink = contrasting_ink(self.accent);
+        self.accent_soft = mix_rgb(self.surface, self.accent, 10);
+        self
+    }
+
     /// Palette for plot channels: readable on both themes.
     pub fn channel_palette(&self) -> [(u32, &'static str); 6] {
         [
@@ -80,6 +97,57 @@ impl Tokens {
             (0x2bb3a3, "teal"),
         ]
     }
+}
+
+// WCAG relative luminance for opaque sRGB token pairs. This does not claim
+// that every composited native control or antialiased glyph passes an audit.
+fn luminance(rgb: u32) -> f64 {
+    let linear = |shift| {
+        let n = f64::from((rgb >> shift) & 255_u32) / 255.0;
+        if n <= 0.04045 {
+            n / 12.92
+        } else {
+            ((n + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
+}
+
+fn contrast(a: u32, b: u32) -> f64 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+fn contrasting_ink(background: u32) -> u32 {
+    if contrast(0, background) >= contrast(0xffffff, background) {
+        0
+    } else {
+        0xffffff
+    }
+}
+
+fn mix_rgb(a: u32, b: u32, weight: u32) -> u32 {
+    let channel = |shift: u32| -> u32 {
+        let (a, b) = ((a >> shift) & 255_u32, (b >> shift) & 255_u32);
+        ((a * (100 - weight) + b * weight + 50_u32) / 100_u32) << shift
+    };
+    channel(16) | channel(8) | channel(0)
+}
+
+fn legible_against(value: u32, surface: u32, background: u32, ratio: f64) -> u32 {
+    let score = |ink| contrast(ink, surface).min(contrast(ink, background));
+    let anchor = if score(0) >= score(0xffffff) {
+        0
+    } else {
+        0xffffff
+    };
+    for step in 0..=20 {
+        let candidate = mix_rgb(value, anchor, step * 5);
+        if score(candidate) >= ratio {
+            return candidate;
+        }
+    }
+    anchor
 }
 
 /// Tone of a status badge.
@@ -105,7 +173,7 @@ impl BadgeTone {
     /// Foreground color that stays legible on [`Self::background`].
     pub fn foreground(self, tokens: &Tokens) -> u32 {
         match self {
-            Self::Ok | Self::Warn | Self::Danger => 0xffffff,
+            Self::Ok | Self::Warn | Self::Danger => contrasting_ink(self.background(tokens)),
             Self::Neutral => tokens.ink,
         }
     }
@@ -193,6 +261,32 @@ mod tests {
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(unique.len(), palette.len());
+    }
+
+    #[test]
+    fn settings_accent_and_status_labels_keep_opaque_text_readable() {
+        for base in [Tokens::LIGHT, Tokens::DARK] {
+            for accent in [base.accent, 0x7c3aed, 0x059669, 0xea580c, base.surface] {
+                for high in [false, true] {
+                    let t = base.with_appearance(accent, high);
+                    let threshold = if high { 7.0 } else { 4.5 };
+                    assert!(contrast(t.accent, t.surface) >= threshold);
+                    assert!(contrast(t.accent, t.background) >= threshold);
+                    assert!(contrast(t.accent_ink, t.accent) >= 4.5);
+                    if high {
+                        assert!(contrast(t.line, t.surface) >= 3.0);
+                    }
+                }
+            }
+            for tone in [
+                BadgeTone::Ok,
+                BadgeTone::Warn,
+                BadgeTone::Danger,
+                BadgeTone::Neutral,
+            ] {
+                assert!(contrast(tone.foreground(&base), tone.background(&base)) >= 4.5);
+            }
+        }
     }
 
     fn hex_of(value: Option<&str>, fallback: u32) -> u32 {
