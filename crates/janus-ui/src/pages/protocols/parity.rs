@@ -591,6 +591,23 @@ fn uart_demo(sources: &[LiveSource]) -> Option<&LiveSource> {
     matches.next().is_none().then_some(source)
 }
 
+fn mock_status(source: Option<&LiveSource>, lang: Language) -> String {
+    let Some(source) = source else {
+        return wf(lang, "UART 模拟源 · 未绑定", "UART mock · unbound").into();
+    };
+    let unit = Field::ALL
+        .into_iter()
+        .find(|f| f.key() == source.channel)
+        .map_or("—", |f| f.unit());
+    format!(
+        "{} r{} · {} ({})",
+        wf(lang, "UART 模拟源 · 已应用", "UART mock · applied"),
+        source.revision,
+        source.channel,
+        unit
+    )
+}
+
 pub(super) fn example(
     p: &ProtocolPanel,
     v: View,
@@ -835,9 +852,13 @@ pub(super) fn example(
                     )
                     .outline(),
                 );
-            let mut history = panel(t)
-                .gap_1()
-                .child(heading(w("接收记录 · S-041", "RX history · S-041")));
+            let mut history = panel(t).gap_1().child(
+                row()
+                    .flex_wrap()
+                    .justify_between()
+                    .child(heading(w("固定样本 · S-041", "Fixed sample · S-041")))
+                    .child(hint(mock_status(uart_demo(&sources), lang), t)),
+            );
             for (i, line) in [BAD, SECOND].into_iter().enumerate() {
                 let frame = check_frame(line);
                 let ok = frame.values.is_ok();
@@ -853,7 +874,7 @@ pub(super) fn example(
                 history = history.child(
                     row()
                         .flex_wrap()
-                        .child(plain(format!("{:02}   {time}   RX", i + 1)))
+                        .child(plain(format!("#{:02}   {time} ms   RX", i + 1)))
                         .child(hint(format!("HEX  {prefix} …"), t))
                         .child(
                             plain(if ok {
@@ -873,8 +894,8 @@ pub(super) fn example(
             let raw = format!("{BAD}\n");
             let mut details = panel(t)
                 .gap_1()
-                .child(heading(w("第 1 帧 · 原始内容", "Frame 1 · bytes")))
-                .child(plain(format!("{BAD}  ␊")));
+                .child(heading(w("第 1 帧 · ASCII / HEX", "Frame 1 · ASCII / HEX")))
+                .child(plain(format!("ASCII   {BAD}  ␊")));
             for chunk in raw.as_bytes().chunks(16) {
                 details = details.child(
                     plain(
@@ -1059,6 +1080,22 @@ mod tests {
         assert_eq!(uart_demo(&sources), Some(&uart));
         sources.push(uart);
         assert!(uart_demo(&sources).is_none());
+    }
+    #[test]
+    fn raw_status_uses_applied_metadata_not_the_fixture() {
+        let mut uart = bound_scope().unwrap().plot_sources().remove(0);
+        let en = Language::English;
+        assert_eq!(mock_status(None, en), "UART mock · unbound");
+        assert_eq!(
+            mock_status(Some(&uart), en),
+            "UART mock · applied r1 · temp (°C)"
+        );
+        uart.revision = 42;
+        uart.channel = Field::Voltage.key().into();
+        assert_eq!(
+            mock_status(Some(&uart), en),
+            "UART mock · applied r42 · voltage (V)"
+        );
     }
     #[test]
     fn exact_protocol_scene_routes() {
