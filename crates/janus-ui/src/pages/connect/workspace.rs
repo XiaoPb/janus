@@ -945,7 +945,9 @@ fn configured_profile(
     let prefs = preferences.applied();
     let mut profile = Profile::sample(k, selected);
     profile.baud = prefs.baud.to_string();
-    profile.parity = prefs.frame.min(2);
+    profile.bits = prefs.data_bits;
+    profile.parity = prefs.parity;
+    profile.stop = prefs.stop;
     profile.flow = prefs.flow.min(2);
     profile.seconds = match k {
         "ble" => prefs.ble,
@@ -1580,11 +1582,12 @@ fn landing(
         for (i, (index, p)) in l.recent.iter().take(3).enumerate() {
             let brief = match k {
                 "uart" => format!(
-                    "{} · {} / {}{}",
+                    "{} · {} / {}{}{}",
                     targets(k)[*index].name,
                     p.baud,
                     p.bits,
-                    ["N", "E", "O"][p.parity]
+                    ["N", "E", "O"][p.parity],
+                    ["1", "2", "1.5"][p.stop]
                 ),
                 "ble" => targets(k)[*index].name.to_owned(),
                 _ => format!("{}:{}", p.host, p.port),

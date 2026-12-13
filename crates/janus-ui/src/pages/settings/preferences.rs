@@ -60,7 +60,13 @@ pub struct Values {
     pub wrap: bool,
     pub scroll: bool,
     pub baud: u32,
-    pub frame: usize,
+    #[serde(default = "default_bits")]
+    pub data_bits: u8,
+    // Legacy frame indices 8N1 / 8E1 / 8O1 match None / Even / Odd.
+    #[serde(rename = "frame")]
+    pub parity: usize,
+    #[serde(default)]
+    pub stop: usize,
     pub flow: usize,
     pub ble: u16,
     pub tcp: u16,
@@ -75,6 +81,9 @@ pub struct Values {
     pub mib: u32,
     pub raw: bool,
     pub text: bool,
+}
+fn default_bits() -> u8 {
+    8
 }
 fn opaque() -> u8 {
     100
@@ -106,7 +115,9 @@ impl Default for Values {
             wrap: true,
             scroll: true,
             baud: 115200,
-            frame: 0,
+            data_bits: default_bits(),
+            parity: 0,
+            stop: 0,
             flow: 0,
             ble: 10,
             tcp: 5,
@@ -132,6 +143,19 @@ pub(super) const TERMINAL_ENDINGS: [usize; 4] = [1, 3, 0, 2];
 impl Values {
     pub(crate) fn session_ending(&self) -> usize {
         TERMINAL_ENDINGS.get(self.ending).copied().unwrap_or(1)
+    }
+    pub(super) fn stop_options(&self) -> &'static [&'static str] {
+        if self.data_bits == 5 {
+            &["1", "2", "1.5"]
+        } else {
+            &["1", "2"]
+        }
+    }
+    pub(super) fn set_data_bits(&mut self, bits: u8) {
+        self.data_bits = bits;
+        if self.stop >= self.stop_options().len() {
+            self.stop = 0;
+        }
     }
     fn copy_section(&mut self, other: &Self, section: Section) {
         macro_rules! copy {($($f:ident),+) => {{$(self.$f=other.$f.clone();)+}}}
@@ -159,7 +183,7 @@ impl Values {
                 wrap,
                 scroll
             ),
-            Connection => copy!(baud, frame, flow, ble, tcp, mqtt),
+            Connection => copy!(baud, data_bits, parity, stop, flow, ble, tcp, mqtt),
             Plot => copy!(header, skip, stats, linked, window),
             Storage => copy!(path, lines, mib, raw, text),
             _ => {}
@@ -189,7 +213,9 @@ impl Values {
             }
             Connection
                 if self.baud == 0
-                    || self.frame >= 3
+                    || !(5..=8).contains(&self.data_bits)
+                    || self.parity >= 3
+                    || self.stop >= self.stop_options().len()
                     || self.flow >= 3
                     || self.ble == 0
                     || self.tcp == 0
@@ -364,11 +390,48 @@ mod tests {
     }
 
     #[test]
+    fn serial_defaults_migrate_and_validate_frame_combinations() {
+        for parity in 0..3 {
+            let mut legacy = serde_json::to_value(Values::default()).unwrap();
+            let obj = legacy.as_object_mut().unwrap();
+            obj.remove("data_bits");
+            obj.remove("stop");
+            legacy["frame"] = parity.into();
+            let v: Values = serde_json::from_value(legacy).unwrap();
+            assert_eq!((v.data_bits, v.parity, v.stop), (8, parity, 0));
+            assert!(v.validate(Connection).is_ok());
+        }
+        let mut p = Drafts {
+            section: Connection,
+            ..Default::default()
+        };
+        p.draft.set_data_bits(5);
+        p.draft.stop = 2;
+        p.draft.parity = 1;
+        p.apply(&mut MemoryOnly).unwrap();
+        assert_eq!(
+            p.applied,
+            serde_json::from_value::<Values>(serde_json::to_value(&p.applied).unwrap()).unwrap()
+        );
+        p.draft.set_data_bits(7);
+        assert_eq!(p.draft.stop, 0);
+        p.draft.stop = 2;
+        assert!(p.apply(&mut MemoryOnly).is_err());
+        p.discard();
+        assert_eq!((p.draft.data_bits, p.draft.parity, p.draft.stop), (5, 1, 2));
+        p.reset();
+        assert_eq!((p.draft.data_bits, p.draft.parity, p.draft.stop), (8, 0, 0));
+        for bits in [4, 9] {
+            p.draft.data_bits = bits;
+            assert!(p.apply(&mut MemoryOnly).is_err());
+        }
+    }
+    #[test]
     fn settings_draft_isolation() {
         let mut p = Drafts::default();
         let v = &p.applied;
         assert_eq!(
-            (v.baud, v.frame, v.flow, v.ble, v.tcp, v.mqtt),
+            (v.baud, v.parity, v.flow, v.ble, v.tcp, v.mqtt),
             (115200, 0, 0, 10, 5, 60)
         );
         assert_eq!(

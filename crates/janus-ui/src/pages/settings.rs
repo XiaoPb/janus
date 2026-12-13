@@ -484,7 +484,32 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                     move |p, i| p.state.draft.baud = rates[i],
                 ),
             ));
-            options!(frame, l("prefs_data_parity_stop"), ["8N1", "8E1", "8O1"]);
+            let bits = l("data_bits");
+            body = body.child(row(
+                t,
+                bits,
+                choice(
+                    "data_bits",
+                    bits,
+                    &["5", "6", "7", "8"],
+                    usize::from(v.data_bits - 5),
+                    cx,
+                    |p, i| p.state.draft.set_data_bits(5 + i as u8),
+                ),
+            ));
+            options!(
+                parity,
+                l("parity"),
+                [l("parity_none"), l("parity_even"), l("parity_odd")]
+            );
+            let stop = l("stop_bits");
+            body = body.child(row(
+                t,
+                stop,
+                choice("stop_bits", stop, v.stop_options(), v.stop, cx, |p, i| {
+                    p.state.draft.stop = i
+                }),
+            ));
             options!(
                 flow,
                 l("prefs_flow_control"),
