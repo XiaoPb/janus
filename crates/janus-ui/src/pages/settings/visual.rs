@@ -1,0 +1,810 @@
+//! Section navigation and visual settings use the shared Remix adapter.
+use super::*;
+use crate::components::app_icon::{Icon, IconId};
+type Cx<'a> = Context<'a, JanusApp>;
+pub(super) const COLORS: [u32; 10] = [
+    0x1265d7, 0x00765f, 0x7248c7, 0xb34d06, 0x5354ae, 0xad3977, 0xaf3436, 0x995800, 0x007f8b,
+    0x526d80,
+];
+fn word(en: bool, zh: &'static str, eng: &'static str) -> &'static str {
+    if en { eng } else { zh }
+}
+fn mark(name: &str, fallback: IconId) -> IconId {
+    name.parse().unwrap_or(fallback)
+}
+fn glyph(id: IconId, col: u32) -> Icon {
+    Icon::new(id).size(px(16.)).text_color(rgb(col))
+}
+fn active_key(e: &KeyDownEvent) -> bool {
+    !e.is_held
+        && e.keystroke.modifiers == Modifiers::default()
+        && matches!(e.keystroke.key.as_str(), "enter" | "space")
+}
+fn section_icon(section: Section) -> IconId {
+    match section {
+        Appearance => mark("Theme", IconId::Settings),
+        Language => IconId::Tcp,
+        Terminal => IconId::Terminal,
+        Connection => IconId::Uart,
+        Plot => mark("Pulse", IconId::Plot),
+        Storage => IconId::OpenFolder,
+        Shortcuts => mark("Keyboard", IconId::Terminal),
+        About => IconId::Info,
+    }
+}
+#[inline(never)]
+pub(super) fn rail(locale: &'static str, t: Tokens, state: &Drafts, cx: &mut Cx<'_>) -> Div {
+    let mut nav = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_2()
+        .pt_3()
+        .w(px(if locale == "en" { 196. } else { 174. }))
+        .flex_shrink_0()
+        .bg(rgb(t.background))
+        .rounded_md();
+    for (i, section) in SECTIONS.into_iter().enumerate() {
+        let selected = section == state.section;
+        let title = if section == About {
+            word(locale == "en", "关于与更新", "About & updates")
+        } else {
+            labels(locale, section.label_key())
+        };
+        let mut item = div()
+            .id(("preference", i))
+            .flex()
+            .gap_2()
+            .items_center()
+            .h(px(35.))
+            .px_1()
+            .rounded_md()
+            .text_size(px(13.))
+            .role(Role::Button)
+            .aria_label(title)
+            .tab_index(0)
+            .cursor_pointer()
+            .hover(move |s| s.bg(rgb(t.surface_hover)))
+            .focus(move |s| s.border_1().border_color(rgb(t.accent)))
+            .on_click(cx.listener(move |app, _, _, cx| select(app, section, cx)))
+            .on_key_down(cx.listener(move |app, event: &KeyDownEvent, _, cx| {
+                if active_key(event) {
+                    select(app, section, cx);
+                    cx.stop_propagation()
+                }
+            }))
+            .child(
+                div()
+                    .w(px(2.))
+                    .h(px(17.))
+                    .rounded_full()
+                    .bg(rgb(if selected { t.accent } else { t.background })),
+            )
+            .child(glyph(
+                section_icon(section),
+                if selected { t.accent } else { t.ink_muted },
+            ))
+            .child(title);
+        if selected {
+            item = item
+                .bg(rgb(t.accent_soft))
+                .font_weight(FontWeight::SEMIBOLD)
+        }
+        if state.dirty(section) {
+            item = item.child(div().size(px(5.)).rounded_full().bg(rgb(t.accent)))
+        }
+        nav = nav.child(item);
+    }
+    nav
+}
+fn group(t: &Tokens) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .bg(rgb(t.surface))
+        .border_1()
+        .border_color(rgb(t.line))
+        .rounded_lg()
+        .px_3()
+}
+fn caption(text: &'static str) -> Div {
+    div()
+        .text_size(px(13.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text)
+}
+fn help(t: &Tokens, text: &'static str) -> Div {
+    div()
+        .text_size(px(12.))
+        .text_color(rgb(t.ink_muted))
+        .child(text)
+}
+fn copy(t: &Tokens, id: IconId, title: &'static str, desc: &'static str) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .gap_2()
+        .items_center()
+        .child(glyph(id, t.ink_muted))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(caption(title))
+                .child(help(t, desc)),
+        )
+}
+#[inline(never)]
+fn field(
+    t: &Tokens,
+    id: IconId,
+    title: &'static str,
+    desc: &'static str,
+    control: impl IntoElement,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .justify_between()
+        .min_h(px(53.))
+        .py_2()
+        .border_b_1()
+        .border_color(rgb(t.line))
+        .child(copy(t, id, title, desc))
+        .child(control)
+}
+#[inline(never)]
+fn preview(
+    i: usize,
+    title: &'static str,
+    selected: bool,
+    t: Tokens,
+    cx: &mut Cx<'_>,
+) -> AnyElement {
+    let is_dark = i == 2;
+    let left = if is_dark { 0x202935 } else { 0xe8eff7 };
+    let right = if i == 1 { left } else { 0x202935 };
+    let image = div()
+        .relative()
+        .flex()
+        .h(px(42.))
+        .rounded_md()
+        .overflow_hidden()
+        .child(div().flex_1().bg(rgb(left)))
+        .child(div().flex_1().bg(rgb(right)))
+        .child(
+            div()
+                .absolute()
+                .top(px(6.))
+                .left(px(7.))
+                .w(px(24.))
+                .h(px(30.))
+                .rounded_sm()
+                .bg(rgb(if is_dark { 0x526171 } else { 0xd6e0ed })),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(8.))
+                .left(px(38.))
+                .w(px(35.))
+                .h(px(4.))
+                .rounded_md()
+                .bg(rgb(0x6694bd)),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(18.))
+                .left(px(38.))
+                .w(px(44.))
+                .h(px(3.))
+                .rounded_md()
+                .bg(rgb(0x8192a5)),
+        )
+        .child(
+            div()
+                .absolute()
+                .bottom(px(6.))
+                .right(px(8.))
+                .w(px(16.))
+                .h(px(6.))
+                .rounded_md()
+                .bg(rgb(t.accent)),
+        );
+    let choose = move |app: &mut JanusApp, cx: &mut Cx<'_>| {
+        app.preferences.state.draft.theme = i;
+        app.preferences.state.note = None;
+        cx.notify()
+    };
+    div()
+        .id(("scheme", i))
+        .flex_1()
+        .min_w_0()
+        .max_w(px(112.))
+        .rounded_md()
+        .p_1()
+        .gap_1()
+        .flex()
+        .flex_col()
+        .border_2()
+        .border_color(rgb(if selected { t.accent } else { t.line }))
+        .role(Role::RadioButton)
+        .aria_selected(selected)
+        .aria_label(title)
+        .cursor_pointer()
+        .tab_index(0)
+        .focus(move |s| s.border_color(rgb(t.ink)))
+        .hover(move |s| s.bg(rgb(t.surface_hover)))
+        .on_click(cx.listener(move |app, _, _, cx| choose(app, cx)))
+        .on_key_down(cx.listener(move |app, e: &KeyDownEvent, _, cx| {
+            if active_key(e) {
+                choose(app, cx);
+                cx.stop_propagation()
+            }
+        }))
+        .child(image)
+        .child(
+            div()
+                .text_center()
+                .text_size(px(12.))
+                .font_weight(if selected {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .child(title),
+        )
+        .into_any_element()
+}
+#[inline(never)]
+fn palette(v: &Values, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
+    let names = if en {
+        [
+            "Blue", "Green", "Violet", "Rust", "Indigo", "Rose", "Red", "Amber", "Teal", "Slate",
+        ]
+    } else {
+        [
+            "蓝色", "绿色", "紫色", "锈橙", "靛蓝", "玫红", "红色", "琥珀", "青色", "蓝灰",
+        ]
+    };
+    let mut strip = div().pl(px(23.)).flex().flex_wrap().gap_1();
+    for i in [3, 0, 4, 2, 5, 6, 7, 1, 8, 9] {
+        let choose = move |app: &mut JanusApp, cx: &mut Cx<'_>| {
+            app.preferences.state.draft.accent = i;
+            app.preferences.state.note = None;
+            cx.notify()
+        };
+        strip = strip.child(
+            div()
+                .id(("swatch", i))
+                .size(px(26.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .rounded_full()
+                .border_2()
+                .border_color(rgb(if i == v.accent { t.ink } else { t.surface }))
+                .focus(move |s| s.border_color(rgb(t.accent)))
+                .hover(move |s| s.border_color(rgb(t.ink_muted)))
+                .role(Role::RadioButton)
+                .aria_label(names[i])
+                .aria_selected(i == v.accent)
+                .tab_index(0)
+                .on_click(cx.listener(move |app, _, _, cx| choose(app, cx)))
+                .on_key_down(cx.listener(move |app, e: &KeyDownEvent, _, cx| {
+                    if active_key(e) {
+                        choose(app, cx);
+                        cx.stop_propagation()
+                    }
+                }))
+                .child(div().size(px(18.)).rounded_full().bg(rgb(COLORS[i]))),
+        );
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .py_2()
+        .border_b_1()
+        .border_color(rgb(t.line))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .child(copy(
+                    &t,
+                    IconId::Record,
+                    word(en, "强调色", "Accent color"),
+                    word(
+                        en,
+                        "用于选中项、主按钮与焦点边框。",
+                        "For selection, primary actions and focus.",
+                    ),
+                ))
+                .child(help(&t, names[v.accent])),
+        )
+        .child(strip)
+}
+
+#[inline(never)]
+fn switch(
+    id: &'static str,
+    value: bool,
+    t: Tokens,
+    f: fn(&mut Values),
+    cx: &mut Cx<'_>,
+) -> AnyElement {
+    let run = move |app: &mut JanusApp, cx: &mut Cx<'_>| {
+        f(&mut app.preferences.state.draft);
+        app.preferences.state.note = None;
+        cx.notify()
+    };
+    let mut knob = div()
+        .id(id)
+        .w(px(36.))
+        .h(px(20.))
+        .p(px(3.))
+        .rounded_full()
+        .bg(rgb(if value { t.accent } else { t.ink_muted }))
+        .role(Role::Switch)
+        .aria_label(id)
+        .aria_selected(value)
+        .cursor_pointer()
+        .tab_index(0)
+        .flex()
+        .items_center()
+        .focus(move |s| s.border_1().border_color(rgb(t.ink)))
+        .on_click(cx.listener(move |app, _, _, cx| run(app, cx)))
+        .on_key_down(cx.listener(move |app, e: &KeyDownEvent, _, cx| {
+            if active_key(e) {
+                run(app, cx);
+                cx.stop_propagation()
+            }
+        }));
+    if value {
+        knob = knob.justify_end()
+    }
+    knob.child(div().size(px(14.)).rounded_full().bg(rgb(0xffffff)))
+        .into_any_element()
+}
+#[inline(never)]
+pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &mut Cx<'_>) -> Div {
+    let v = &p.state.draft;
+    let en = locale == "en";
+    let w = |z, e| word(en, z, e);
+    let l = |k| labels(locale, k);
+    let mut strip = div()
+        .flex()
+        .gap_2()
+        .pl(px(24.))
+        .pb_2()
+        .border_b_1()
+        .border_color(rgb(t.line));
+    for (i, name) in [
+        (1, l("prefs_light")),
+        (2, l("prefs_dark")),
+        (0, l("prefs_system")),
+    ] {
+        strip = strip.child(preview(i, name, v.theme == i, t, cx));
+    }
+    let theme = group(&t)
+        .child(field(
+            &t,
+            section_icon(Appearance),
+            w("主题", "Theme"),
+            w(
+                "预览浅色、深色与跟随系统。",
+                "Preview the light, dark and system themes.",
+            ),
+            Button::new("advanced-theme")
+                .label(if p.advanced {
+                    w("收起 ›", "Less ›")
+                } else {
+                    w("主题预设与自定义 ›", "Customize ›")
+                })
+                .ghost()
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.preferences.advanced = !app.preferences.advanced;
+                    cx.notify()
+                })),
+        ))
+        .child(strip)
+        .child(palette(v, en, t, cx))
+        .child(field(
+            &t,
+            IconId::WindowMaximize,
+            w("窗口材质", "Window material"),
+            w(
+                "材质不可用时回退纯色。",
+                "Falls back to a solid background.",
+            ),
+            change(
+                "material",
+                format!("{}  ›", [l("prefs_solid"), "Mica", "Acrylic"][v.material]),
+                cx,
+                |d| d.material = (d.material + 1) % 3,
+            )
+            .w(px(124.)),
+        ));
+    let size = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            change("size-dec", "−", cx, |d| {
+                d.size = d.size.saturating_sub(1).max(10)
+            })
+            .disabled(v.size <= 10),
+        )
+        .child(div().text_size(px(v.size as f32)).child(v.size.to_string()))
+        .child(
+            change("size-inc", "+", cx, |d| d.size = (d.size + 1).min(24)).disabled(v.size >= 24),
+        );
+    let mut font = group(&t)
+        .child(field(
+            &t,
+            IconId::Terminal,
+            l("prefs_interface_font_size_px"),
+            w(
+                "独立于终端字号，范围 10–24。",
+                "Separate from the terminal font, 10–24 px.",
+            ),
+            size,
+        ))
+        .child(field(
+            &t,
+            IconId::ToggleSidebar,
+            w("界面密度", "Density"),
+            w(
+                "紧凑布局可同时查看更多内容。",
+                "Compact spacing fits more content.",
+            ),
+            change(
+                "compact",
+                format!(
+                    "{}  ›",
+                    if v.compact {
+                        l("prefs_compact")
+                    } else {
+                        l("prefs_comfortable")
+                    }
+                ),
+                cx,
+                |d| d.compact = !d.compact,
+            )
+            .w(px(124.)),
+        ))
+        .child(field(
+            &t,
+            IconId::Time,
+            l("prefs_reduce_motion"),
+            w("减少界面动画的偏好。", "Prefer fewer animations."),
+            switch(
+                l("prefs_reduce_motion"),
+                v.reduce,
+                t,
+                |d| d.reduce = !d.reduce,
+                cx,
+            ),
+        ));
+    if p.advanced {
+        font = font.child(field(
+            &t,
+            IconId::Record,
+            l("prefs_high_contrast"),
+            w(
+                "增强文字与边框的对比度。",
+                "Increase text and border contrast.",
+            ),
+            switch(
+                l("prefs_high_contrast"),
+                v.contrast,
+                t,
+                |d| d.contrast = !d.contrast,
+                cx,
+            ),
+        ));
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(help(
+            &t,
+            w(
+                "主题、强调色、字号、密度与可访问性",
+                "Theme, color, size, density and accessibility",
+            ),
+        ))
+        .child(caption(w("主题和颜色", "Theme and colors")))
+        .child(theme)
+        .child(caption(w("字体与大小", "Font and size")))
+        .child(font)
+}
+#[inline(never)]
+pub(super) fn language(v: &Values, t: Tokens, locale: &'static str, cx: &mut Cx<'_>) -> Div {
+    let en = locale == "en";
+    let w = |z, e| word(en, z, e);
+    let l = |k| labels(locale, k);
+    macro_rules! picker {
+        ($id:ident,$on:expr,$off:expr) => {
+            change(
+                stringify!($id),
+                format!("{}   ›", if v.$id { $on } else { $off }),
+                cx,
+                |d| d.$id = !d.$id,
+            )
+            .w(px(147.))
+        };
+    }
+    let lang = group(&t).child(field(
+        &t,
+        IconId::Tcp,
+        l("prefs_display_language"),
+        w("应用后更新界面。", "Changes after you apply."),
+        picker!(english, "English", l("prefs_simplified_chinese")),
+    ));
+    let date = group(&t)
+        .child(field(
+            &t,
+            IconId::History,
+            w("日期格式", "Date format"),
+            w(
+                "不改 CSV 的源列或原始索引。",
+                "CSV columns and indices stay unchanged.",
+            ),
+            picker!(slash, "YYYY/MM/DD", "YYYY-MM-DD"),
+        ))
+        .child(field(
+            &t,
+            IconId::Time,
+            w("时间制", "Clock"),
+            w("只改变显示格式。", "Affects display only."),
+            picker!(twelve, l("prefs_12_hour"), l("prefs_24_hour")),
+        ))
+        .child(field(
+            &t,
+            IconId::Tcp,
+            w("日志显示时区", "Log time zone"),
+            w(
+                "原始 UTC 和单调时间不变。",
+                "Keeps UTC and monotonic timestamps.",
+            ),
+            picker!(utc, "UTC", l("prefs_local")),
+        ))
+        .child(field(
+            &t,
+            IconId::Time,
+            w("显示精度", "Precision"),
+            w(
+                "原始时间精度不会被截断。",
+                "Original precision is preserved.",
+            ),
+            picker!(millis, l("prefs_milliseconds"), l("prefs_seconds")),
+        ));
+    let sample = v.example();
+    let sample = if en {
+        sample.replace("本地示例", "Sample")
+    } else {
+        sample
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(help(
+            &t,
+            w(
+                "只改显示与文件名格式，不改采集时间。",
+                "Display formatting never changes the capture time.",
+            ),
+        ))
+        .child(caption(w("界面语言", "Language")))
+        .child(lang)
+        .child(caption(w("日期与时间", "Date and time")))
+        .child(date)
+        .child(caption(l("prefs_format_preview")))
+        .child(group(&t).child(div().py_2().child(kv_row(
+            &t,
+            w("采集时间样例", "Sample timestamp"),
+            sample,
+        ))))
+}
+#[inline(never)]
+pub(super) fn about(
+    p: &Preferences,
+    t: Tokens,
+    locale: &'static str,
+    summary: String,
+    cx: &mut Cx<'_>,
+) -> Div {
+    let w = |z, e| word(locale == "en", z, e);
+    let l = |k| labels(locale, k);
+    static LOGO: std::sync::OnceLock<std::sync::Arc<Image>> = std::sync::OnceLock::new();
+    let image = LOGO.get_or_init(|| {
+        std::sync::Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../../../../../assets/icons/app_icon_128.png").to_vec(),
+        ))
+    });
+    let license = Button::new("license")
+        .label(l("prefs_apache_2_0_view_license"))
+        .outline()
+        .on_click(cx.listener(|app, _, _, cx| {
+            app.preferences.license = !app.preferences.license;
+            cx.notify()
+        }));
+    let header = div()
+        .flex()
+        .items_center()
+        .gap_4()
+        .p_2()
+        .child(img(image.clone()).size(px(64.)).flex_shrink_0())
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(22.))
+                        .font_weight(FontWeight::BOLD)
+                        .child("Janus"),
+                )
+                .child(div().text_sm().child(w(
+                    "用于设备调试、协议解析与波形分析的 Windows 工作台",
+                    "A Windows workspace for device debugging, protocols and waveform analysis.",
+                )))
+                .child(note(&t, summary))
+                .child(div().flex().child(license)),
+        );
+    let mut result = div().flex().flex_col().gap_2().child(header);
+    if p.license {
+        result = result.child(
+            group(&t)
+                .child(note(&t, include_str!("../../../../../LICENSE")))
+                .child(note(&t, crate::components::app_icon::REMIX_NOTICE))
+                .child(note(&t, crate::components::app_icon::REMIX_LICENSE)),
+        );
+    }
+    let info = group(&t).child(field(
+        &t,
+        IconId::Export,
+        w("更新", "Updates"),
+        w(
+            "版本检查与更新说明",
+            "Version checks and release information",
+        ),
+        Button::new("update-details")
+            .ghost()
+            .label(if p.update_info {
+                w("收起", "Hide")
+            } else {
+                w("未接入  ›", "Unavailable  ›")
+            })
+            .on_click(cx.listener(|app, _, _, cx| {
+                app.preferences.update_info = !app.preferences.update_info;
+                cx.notify()
+            })),
+    ));
+    let info = if p.update_info {
+        info.child(note(&t, l("prefs_unavailable_latest_version_not_checked")))
+    } else {
+        info
+    };
+    let info = info
+        .child(field(
+            &t,
+            IconId::Home,
+            w("欢迎页", "Welcome"),
+            w(
+                "重新打开主页，保留当前会话和配置。",
+                "Open Home without closing sessions.",
+            ),
+            Button::new("home")
+                .label(w("重新打开", "Reopen"))
+                .outline()
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.goto(Route::Home);
+                    cx.notify()
+                })),
+        ))
+        .child(field(
+            &t,
+            IconId::Info,
+            w("反馈问题", "Feedback"),
+            w(
+                "先查看摘要，再手动复制。",
+                "Preview diagnostics before copying.",
+            ),
+            Button::new("diagnostics")
+                .label(if p.summary {
+                    w("收起", "Hide")
+                } else {
+                    l("prefs_diagnostics_summary")
+                })
+                .ghost()
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.preferences.summary = !app.preferences.summary;
+                    app.preferences.transfer = None;
+                    cx.notify()
+                })),
+        ));
+    result
+        .child(caption(w("更新与帮助", "Updates and help")))
+        .child(info)
+}
+#[inline(never)]
+pub(super) fn locations(p: &Preferences, t: Tokens, locale: &'static str, cx: &mut Cx<'_>) -> Div {
+    let w = |z, e| word(locale == "en", z, e);
+    let l = |k| labels(locale, k);
+    let saved = if p.revision == 0 {
+        l("prefs_not_yet_loaded_or_saved").to_owned()
+    } else {
+        format!("{} {}", l("prefs_local_preferences_revision"), p.revision)
+    };
+    let mut fields = group(&t)
+        .child(field(
+            &t,
+            IconId::Tcp,
+            w("更新网络", "Update network"),
+            w(
+                "未接入更新服务，不提供镜像或代理。",
+                "No update server, mirror or proxy is configured.",
+            ),
+            note(&t, w("未启用", "Disabled")),
+        ))
+        .child(field(
+            &t,
+            IconId::Save,
+            l("prefs_settings_file"),
+            "%LOCALAPPDATA% / Janus / preferences-v1.json",
+            note(&t, saved),
+        ))
+        .child(field(
+            &t,
+            IconId::OpenFolder,
+            w("记录目录", "Recording folder"),
+            w(
+                "在数据与存储中查看或更改默认目录。",
+                "View or change defaults in Data and storage.",
+            ),
+            Button::new("about-data")
+                .label(l("prefs_view_recording_folder"))
+                .outline()
+                .on_click(cx.listener(|app, _, _, cx| select(app, Storage, cx))),
+        ))
+        .child(field(
+            &t,
+            IconId::Info,
+            w("卸载说明", "Uninstall"),
+            w("仅提供操作说明。", "Instructions only."),
+            Button::new("uninstall-help")
+                .label(if p.uninstall {
+                    w("收起", "Hide")
+                } else {
+                    w("查看", "Show")
+                })
+                .ghost()
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.preferences.uninstall = !app.preferences.uninstall;
+                    cx.notify()
+                })),
+        ));
+    if p.uninstall {
+        fields=fields.child(note(&t,w("安装版请在 Windows 设置 → 应用 → 已安装的应用中管理。此处不会卸载应用或删除记录。","For installed builds, use Windows Settings → Apps → Installed apps. No data is removed here.")));
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(caption(w("网络与文件位置", "Network and files")))
+        .child(fields)
+}

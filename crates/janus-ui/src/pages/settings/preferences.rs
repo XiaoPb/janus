@@ -128,7 +128,7 @@ impl Values {
                 if !(10..=24).contains(&self.size)
                     || self.theme >= 3
                     || self.material >= 3
-                    || self.accent >= 4 =>
+                    || self.accent >= super::visual::COLORS.len() =>
             {
                 Err("请检查主题、材质与字号（10–24 px）。")
             }

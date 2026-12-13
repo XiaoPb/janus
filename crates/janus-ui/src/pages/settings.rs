@@ -2,6 +2,7 @@
 mod preferences;
 mod sharing;
 mod storage;
+mod visual;
 use super::PageContext;
 use crate::{
     JanusApp, Route,
@@ -30,6 +31,8 @@ pub struct Preferences {
     summary: bool,
     transfer: Option<&'static str>,
     license: bool,
+    update_info: bool,
+    uninstall: bool,
     sharing: sharing::Preview,
 }
 impl Values {
@@ -48,7 +51,7 @@ impl Values {
         }
     }
     pub fn accent_rgb(&self) -> u32 {
-        [0x1265d7, 0x00765f, 0x7248c7, 0xb34d06][self.accent]
+        visual::COLORS[self.accent]
     }
 }
 impl Preferences {
@@ -209,30 +212,29 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
     let state = &prefs.state;
     let v = &state.draft;
     let section = state.section;
-    let mut nav = div().flex().flex_col().gap_1().w(px(154.)).flex_shrink_0();
-    for (i, s) in SECTIONS.into_iter().enumerate() {
-        let label = format!(
-            "{}{}",
-            l(s.label_key()),
-            if state.dirty(s) { " •" } else { "" }
-        );
-        let b = Button::new(("preference", i))
-            .label(label)
-            .on_click(cx.listener(move |this, _, _, cx| select(this, s, cx)));
-        nav = nav.child(if section == s { b.primary() } else { b.ghost() });
-    }
+    let t = &t.with_appearance(v.accent_rgb(), v.contrast);
+    let nav = visual::rail(locale, *t, state, cx);
     let mut body = div().flex().flex_col().gap_2();
-    let mut head = div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .child(div().text_xl().child(l(section.label_key())));
+    let mut head = div().flex().items_center().justify_between().child(
+        div()
+            .text_size(px(22.))
+            .font_weight(FontWeight::BOLD)
+            .child(if section == About {
+                if locale == "en" {
+                    "About & updates"
+                } else {
+                    "关于与更新"
+                }
+            } else {
+                l(section.label_key())
+            }),
+    );
     let editable = !matches!(section, About | Shortcuts);
     if editable {
         head = head.child(
             Button::new("reset-section")
                 .label(l("prefs_reset_this_section"))
-                .outline()
+                .ghost()
                 .on_click(cx.listener(|this, _, _, cx| {
                     let p = &mut this.preferences;
                     p.state.reset();
@@ -285,139 +287,8 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
         }};
     }
     let body = match section {
-        Appearance => render_section(|| {
-            let mut preview = div().flex().gap_2();
-            for (i, title) in [l("prefs_system"), l("prefs_light"), l("prefs_dark")]
-                .into_iter()
-                .enumerate()
-            {
-                let dark = i == 2 || (i == 0 && context.theme == ThemeMode::Dark);
-                let b = Button::new(("scheme", i))
-                    .label(title)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.preferences.state.draft.theme = i;
-                        this.preferences.state.note = None;
-                        cx.notify()
-                    }));
-                preview = preview.child(
-                    div()
-                        .flex_1()
-                        .p_2()
-                        .rounded_md()
-                        .bg(rgb(if dark { 0x202935 } else { 0xeff3f9 }))
-                        .child(
-                            div()
-                                .h(px(5.))
-                                .rounded_md()
-                                .mb_2()
-                                .bg(rgb([0x1265d7, 0x00765f, 0x7248c7, 0xb34d06][v.accent])),
-                        )
-                        .child(if i == v.theme {
-                            b.primary()
-                        } else {
-                            b.outline()
-                        }),
-                );
-            }
-            body = body.child(preview);
-            cycle!(
-                accent,
-                l("prefs_accent_color"),
-                [
-                    l("prefs_blue"),
-                    l("prefs_teal"),
-                    l("prefs_violet"),
-                    l("prefs_amber")
-                ]
-            );
-            step!(size, l("prefs_interface_font_size_px"), 10, 24, 1);
-            pair!(
-                compact,
-                l("prefs_density"),
-                l("prefs_compact"),
-                l("prefs_comfortable")
-            );
-            body = body
-                .child(
-                    div()
-                        .text_size(px(v.size as f32))
-                        .child(l("prefs_janus_012345_font_preview")),
-                )
-                .child(
-                    Button::new("advanced-theme")
-                        .label(if prefs.advanced {
-                            l("prefs_hide_theme_and_material")
-                        } else {
-                            l("prefs_theme_and_material")
-                        })
-                        .outline()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.preferences.advanced = !this.preferences.advanced;
-                            cx.notify()
-                        })),
-                );
-            if prefs.advanced {
-                cycle!(
-                    material,
-                    l("prefs_material"),
-                    [l("prefs_solid"), "Mica", "Acrylic"]
-                );
-                pair!(
-                    reduce,
-                    l("prefs_reduce_motion"),
-                    l("prefs_on"),
-                    l("prefs_off")
-                );
-                pair!(
-                    contrast,
-                    l("prefs_high_contrast"),
-                    l("prefs_on"),
-                    l("prefs_off")
-                );
-                body = body.child(note(
-                    t,
-                    "当前使用纯色回退。强调色、密度和辅助选项仅保留预览偏好。",
-                ));
-            }
-            body
-        }),
-        Language => render_section(|| {
-            pair!(
-                english,
-                l("prefs_display_language"),
-                "English",
-                l("prefs_simplified_chinese")
-            );
-            pair!(utc, l("prefs_time_zone"), "UTC", l("prefs_local"));
-            pair!(slash, l("prefs_date_format"), "YYYY/MM/DD", "YYYY-MM-DD");
-            pair!(
-                twelve,
-                l("prefs_clock"),
-                l("prefs_12_hour"),
-                l("prefs_24_hour")
-            );
-            pair!(
-                millis,
-                l("prefs_precision"),
-                l("prefs_milliseconds"),
-                l("prefs_seconds")
-            );
-            body = body
-                .child(kv_row(
-                    t,
-                    if v.english {
-                        "Format preview"
-                    } else {
-                        l("prefs_format_preview")
-                    },
-                    v.example(),
-                ))
-                .child(note(
-                    t,
-                    l("prefs_display_only_capture_timestamps_and_source_files_stay_unchanged"),
-                ));
-            body
-        }),
+        Appearance => visual::appearance(prefs, *t, locale, cx),
+        Language => visual::language(v, *t, locale, cx),
         Terminal => render_section(|| {
             cycle!(
                 font,
@@ -565,51 +436,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                 std::env::consts::OS,
                 context.mock(),
             );
-            body = body
-                .child(kv_row(t, "Janus", summary.clone()))
-                .child(kv_row(
-                    t,
-                    l("prefs_update_service"),
-                    l("prefs_unavailable_latest_version_not_checked"),
-                ))
-                .child(kv_row(
-                    t,
-                    l("prefs_settings_file"),
-                    if prefs.revision == 0 {
-                        l("prefs_not_yet_loaded_or_saved").to_owned()
-                    } else {
-                        format!(
-                            "{} {}",
-                            l("prefs_local_preferences_revision"),
-                            prefs.revision
-                        )
-                    },
-                ))
-                .child(
-                    Button::new("about-data")
-                        .label(l("prefs_view_recording_folder"))
-                        .outline()
-                        .on_click(cx.listener(|this, _, _, cx| select(this, Storage, cx))),
-                )
-                .child(
-                    Button::new("home")
-                        .label(l("prefs_open_welcome_page"))
-                        .outline()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.goto(Route::Home);
-                            cx.notify()
-                        })),
-                )
-                .child(
-                    Button::new("diagnostics")
-                        .label(l("prefs_diagnostics_summary"))
-                        .outline()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.preferences.summary = !this.preferences.summary;
-                            this.preferences.transfer = None;
-                            cx.notify()
-                        })),
-                );
+            body = visual::about(prefs, *t, locale, summary.clone(), cx);
             if prefs.summary {
                 body = body
                         .child(note(t, summary.clone()))
@@ -635,19 +462,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                     body = body.child(note(t, status));
                 }
             }
-            body = body.child(
-                Button::new("license")
-                    .label(l("prefs_apache_2_0_view_license"))
-                    .outline()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.preferences.license = !this.preferences.license;
-                        cx.notify()
-                    })),
-            );
-            if prefs.license {
-                body = body.child(note(t, include_str!("../../../../LICENSE")));
-            }
-            body
+            body.child(visual::locations(prefs, *t, locale, cx))
         }),
     };
     let mut content = div()
@@ -656,8 +471,15 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
         .flex()
         .flex_col()
         .gap_3()
+        .p_3()
+        .bg(rgb(t.background))
+        .rounded_lg()
         .child(head)
-        .child(card(t, None, body.into_any_element()));
+        .child(if matches!(section, Appearance | Language | About) {
+            body
+        } else {
+            card(t, None, body.into_any_element())
+        });
     if editable {
         let dirty = state.dirty(section);
         let result = state.draft.validate(section);
@@ -703,8 +525,8 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
     }
     div()
         .flex()
-        .gap_4()
-        .items_start()
+        .gap_1()
+        .items_stretch()
         .child(nav)
         .child(content)
         .into_any_element()

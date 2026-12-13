@@ -1,4 +1,5 @@
 //! Single-tab tools directory; mock jobs and replay never own transport handles.
+mod catalog;
 mod jobs;
 mod labels;
 mod local;
@@ -26,6 +27,7 @@ use std::time::{Duration, Instant};
 enum Tool {
     #[default]
     Catalog,
+    DeviceCatalog,
     Hex,
     Crc,
     Rate,
@@ -318,28 +320,8 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
     let t = &Tokens::for_theme(context.theme);
     let tb = context.toolbox;
     let mut page = div().flex().flex_col().gap_3();
-    if tb.active == Catalog {
-        page = page.child(div().text_xl().child(tr("工具箱"))).child(note(
-            t,
-            tr("本地工具离线计算。所有任务均为示例，不访问设备或记录文件。"),
-        ));
-        for (i, chunk) in CATALOG.chunks(2).enumerate() {
-            let mut pair = div().flex().gap_3();
-            for (j, &(tool, title, desc)) in chunk.iter().enumerate() {
-                let body = div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(go("tool", 2 * i + j, tool, tr(title), cx))
-                    .child(note(t, tr(desc)));
-                pair = pair.child(card(t, None, body.into_any_element()).flex_1());
-            }
-            if chunk.len() == 1 {
-                pair = pair.child(div().flex_1())
-            }
-            page = page.child(pair);
-        }
-        return page.into_any_element();
+    if matches!(tb.active, Catalog | DeviceCatalog) {
+        return catalog::directory(tb.active == DeviceCatalog, en, *t, cx);
     }
     let Some(&(_, title, desc)) = CATALOG.iter().find(|entry| entry.0 == tb.active) else {
         return page.into_any_element();
@@ -350,7 +332,23 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                 .flex()
                 .gap_3()
                 .items_center()
-                .child(go("back-tools", 0, Catalog, tr("‹ 工具目录"), cx))
+                .child(
+                    if matches!(tb.active, Ota | Factory | Loopback | Record | Queue | Batch) {
+                        go(
+                            "back-tools",
+                            0,
+                            DeviceCatalog,
+                            if en {
+                                "‹ Device jobs"
+                            } else {
+                                "‹ 设备任务"
+                            },
+                            cx,
+                        )
+                    } else {
+                        go("back-tools", 0, Catalog, tr("‹ 工具目录"), cx)
+                    },
+                )
                 .child(div().text_xl().child(tr(title))),
         )
         .child(note(t, tr(desc)));
@@ -590,7 +588,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
             }
             body = body.child(simulation_controls(en, tb, t, cx));
         }
-        Catalog => {}
+        Catalog | DeviceCatalog => {}
     }
     page.child(card(t, None, body.into_any_element()))
         .into_any_element()
