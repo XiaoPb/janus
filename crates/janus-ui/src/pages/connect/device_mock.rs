@@ -81,6 +81,8 @@ pub(super) struct Landing {
 pub(super) enum Panel {
     Recorder,
     Config,
+    Gatt,
+    Subscriptions,
 }
 #[derive(Debug, Clone)]
 pub(super) struct Line {

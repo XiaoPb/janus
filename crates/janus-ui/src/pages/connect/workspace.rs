@@ -85,6 +85,12 @@ impl Editor {
 
 #[derive(Default)]
 struct LogTools {
+    advanced: bool,
+    ack_pending: Option<u64>,
+    ack_done: Option<u64>,
+    read_battery: bool,
+    command: bool,
+    indicate: bool,
     history: bool,
     finding: bool,
     snapshot: Option<(usize, String)>,
@@ -443,7 +449,32 @@ impl DeviceWorkspace {
         if epoch != s.epoch {
             return;
         }
+        let panel_action = match s.panel {
+            Some(Panel::Gatt) => matches!(
+                act,
+                Action::Read
+                    | Action::Route
+                    | Action::WriteMode
+                    | Action::Indicate
+                    | Action::Notify
+            ),
+            Some(Panel::Subscriptions) => matches!(
+                act,
+                Action::Subscribe
+                    | Action::Denied
+                    | Action::Remove(_)
+                    | Action::Qos
+                    | Action::QueuePublish
+                    | Action::Acknowledge
+            ),
+            Some(Panel::Config) => matches!(
+                act,
+                Action::Advanced | Action::StageCommand | Action::StageIndicate
+            ),
+            _ => false,
+        };
         if s.panel.is_some()
+            && !panel_action
             && !matches!(
                 act,
                 Action::Dismiss
@@ -551,6 +582,7 @@ impl DeviceWorkspace {
             }
             Action::WriteMode => s.command = !s.command,
             Action::Read => {
+                f.tools.read_battery = true;
                 s.route = 3;
                 s.ingest(
                     epoch,
@@ -592,15 +624,56 @@ impl DeviceWorkspace {
             Action::Notify => s.notify = !s.notify,
             Action::Qos => s.qos = (s.qos + 1) % 3,
             Action::Retain => s.retain = !s.retain,
-            Action::Lost => s.lost(),
+            Action::Lost => {
+                f.tools.ack_done = None;
+                f.tools.ack_pending = None;
+                f.tools.read_battery = false;
+                s.lost()
+            }
             Action::Connection => {
                 if s.online {
+                    f.tools.ack_done = None;
+                    f.tools.ack_pending = None;
+                    f.tools.read_battery = false;
                     s.disconnect()
                 } else {
                     s.reconnect()
                 }
             }
+            Action::Advanced => f.tools.advanced = !f.tools.advanced,
+            Action::StageCommand => f.tools.command = !f.tools.command,
+            Action::StageIndicate => f.tools.indicate = !f.tools.indicate,
+            Action::Gatt | Action::Subscriptions => {
+                let handle = f.modal_focus.clone();
+                w.on_next_frame(move |window, cx| window.focus(&handle, cx));
+                s.panel = Some(if matches!(act, Action::Gatt) {
+                    Panel::Gatt
+                } else {
+                    Panel::Subscriptions
+                });
+            }
+            Action::QueuePublish => {
+                if s.online && f.tools.ack_pending.is_none() {
+                    s.ingest(
+                        s.epoch,
+                        true,
+                        b"status".to_vec(),
+                        self.mock.time,
+                        format!("{} · QoS 1", s.applied),
+                    );
+                    f.tools.ack_pending = Some(s.seq);
+                }
+            }
+            Action::Acknowledge => {
+                if let Some(seq) = f.tools.ack_pending.take() {
+                    f.tools.ack_done = Some(seq);
+                    s.receipt = "代理已确认 · 非业务应答";
+                }
+            }
             Action::Config => {
+                f.tools.advanced = false;
+                f.tools.command = s.command;
+                f.tools.indicate = s.indicate;
                 let handle = f.modal_focus.clone();
                 w.on_next_frame(move |window, cx| window.focus(&handle, cx));
                 s.panel = Some(Panel::Config);
@@ -613,7 +686,10 @@ impl DeviceWorkspace {
             Action::Dismiss => {
                 if s.panel == Some(Panel::Config)
                     && !s.discard
-                    && (f.config.read(cx).value() != s.applied || s.staged != s.profile)
+                    && (f.config.read(cx).value() != s.applied
+                        || s.staged != s.profile
+                        || (s.native_ble()
+                            && (f.tools.command != s.command || f.tools.indicate != s.indicate)))
                 {
                     s.discard = true;
                     s.error = "放弃未应用的参数修改？";
@@ -637,6 +713,10 @@ impl DeviceWorkspace {
                 if let Err(e) = p.verify(s.kind, s.target).and_then(|()| s.apply(&v)) {
                     s.error = e
                 } else {
+                    if s.native_ble() {
+                        s.command = f.tools.command;
+                        s.indicate = f.tools.indicate;
+                    }
                     s.configure(p)
                 }
             }
@@ -724,6 +804,13 @@ enum Action {
     Lost,
     Connection,
     Config,
+    Advanced,
+    Gatt,
+    Subscriptions,
+    QueuePublish,
+    Acknowledge,
+    StageCommand,
+    StageIndicate,
     Dismiss,
     Apply,
     Recorder,
@@ -829,7 +916,9 @@ fn pick(k: &'static str, n: usize, label: &str, disabled: bool, cx: &mut Cx<'_>)
                             ),
                         );
                     }
-                    land.message = "";
+                    if land.message.is_empty() || !land.empty && targets(k)[idx].failure.is_none() {
+                        land.message = "";
+                    }
                 }
                 106 => {
                     land.empty = true;
@@ -1034,6 +1123,38 @@ fn landing(
         footer = footer.child(examples);
     }
     if !busy && count == 0 {
+        if k == "uart" && l.empty {
+            page = page.child(pick(
+                k,
+                105,
+                if ui.editors.contains_key(&(k, l.selected)) {
+                    "重置参数"
+                } else {
+                    "默认参数"
+                },
+                false,
+                cx,
+            ));
+            if let Some(editor) = ui.editors.get(&(k, l.selected)) {
+                page = page.child(text("未选择串口 · 离线参数草稿 · 不建立连接", t.ink));
+                for (caption, e) in &editor.values {
+                    page = page
+                        .child(text(*caption, t.ink_muted))
+                        .child(Input::new(e).aria_label(*caption));
+                }
+                let mut opts = line();
+                for (i, &key) in editor.opts.options(k, l.selected).iter().enumerate() {
+                    opts = opts.child(pick(
+                        k,
+                        120 + i,
+                        &editor.opts.caption(key),
+                        key == OptionKey::Rts && editor.opts.flow == 1,
+                        cx,
+                    ));
+                }
+                page = page.child(opts);
+            }
+        }
         return root
             .child(
                 page.w_full()
@@ -1362,7 +1483,115 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
         .rounded_lg()
         .max_w(px(610.));
     let b = |act, n: &str, off, cx: &mut Cx<'_>| action(s, act, tr(en, n), off, cx);
-    if s.panel == Some(Panel::Config) {
+    if s.panel == Some(Panel::Gatt) {
+        let (service, rx, tx) = if s.target == 1 {
+            ("FFE0", "FFE1", "FFE2")
+        } else {
+            ("FFF0", "FFF1", "FFF2")
+        };
+        content = content
+            .child(text(
+                format!("GATT · {} · MTU {}", s.name(), s.mtu()),
+                t.ink,
+            ))
+            .child(
+                line()
+                    .child(text("180F / 2A19 · Battery Level · Read", t.ink_muted))
+                    .child(b(Action::Read, "读取", !s.online, cx)),
+            )
+            .child(text(
+                if f.tools.read_battery {
+                    "0x57 · 87%"
+                } else {
+                    "未读取"
+                },
+                t.ok,
+            ))
+            .child(
+                line()
+                    .child(text(format!("{service} / {rx} · RX"), t.ink))
+                    .child(b(
+                        Action::Notify,
+                        if s.notify { "取消订阅" } else { "订阅" },
+                        !s.online,
+                        cx,
+                    ))
+                    .child(b(
+                        Action::Indicate,
+                        if s.indicate { "Indicate" } else { "Notify" },
+                        !s.online,
+                        cx,
+                    )),
+            )
+            .child(
+                line()
+                    .child(text(format!("{service} / {tx} · TX"), t.ink))
+                    .child(b(Action::Route, "选择 / 切换写入实例", !s.online, cx))
+                    .child(b(
+                        Action::WriteMode,
+                        if s.command { "Command" } else { "Request" },
+                        !s.online || !matches!(s.route, 1 | 2),
+                        cx,
+                    )),
+            )
+            .child(text(s.route_label(), t.accent))
+            .child(text(
+                "Indicate 确认不代表业务应答。切换实例不发送数据。",
+                t.ink_muted,
+            ))
+            .child(b(Action::Dismiss, "返回收发", false, cx));
+    } else if s.panel == Some(Panel::Subscriptions) {
+        content = content
+            .child(text(format!("订阅与确认 · {}", s.name()), t.ink))
+            .child(Input::new(&f.filter).aria_label("订阅过滤器"))
+            .child(
+                line()
+                    .child(b(Action::Qos, &format!("请求 QoS {}", s.qos), false, cx))
+                    .child(b(Action::Subscribe, "订阅", !s.online, cx))
+                    .child(b(Action::Denied, "模拟未授权", !s.online, cx)),
+            );
+        for (i, (name, q)) in s.subscriptions.iter().enumerate() {
+            content = content.child(
+                line()
+                    .child(text(name, t.ink))
+                    .child(text(
+                        q.map_or_else(|| "未授权".into(), |v| format!("获准 QoS {v}")),
+                        if q.is_some() { t.ok } else { t.danger },
+                    ))
+                    .child(b(Action::Remove(i), "移除", false, cx)),
+            );
+        }
+        content = content
+            .child(text(s.error, t.danger))
+            .child(text(format!("在途消息 · {} · QoS 1", s.applied), t.ink));
+        if let Some(id) = f.tools.ack_done {
+            content = content.child(text(format!("#{id} 已收到 PUBACK"), t.ok));
+        }
+        if let Some(id) = f.tools.ack_pending {
+            content = content.child(text(format!("#{id} 等待 PUBACK"), t.warn));
+        }
+        content = content
+            .child(
+                line()
+                    .child(b(
+                        Action::QueuePublish,
+                        "模拟发布 status",
+                        !s.online || f.tools.ack_pending.is_some(),
+                        cx,
+                    ))
+                    .child(b(
+                        Action::Acknowledge,
+                        "模拟 PUBACK",
+                        f.tools.ack_pending.is_none(),
+                        cx,
+                    )),
+            )
+            .child(text(
+                "代理确认不代表应用已处理。QoS 0 不等待 PUBACK。",
+                t.ink_muted,
+            ))
+            .child(b(Action::Dismiss, "返回收发", false, cx));
+    } else if s.panel == Some(Panel::Config) {
         let (field, note) = match s.kind {
             "uart" => (
                 "波特率 · 1–4000000",
@@ -1379,6 +1608,75 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                 "TLS 证书与主机名校验 · 身份凭据 ••••••",
             ),
         };
+        content = content.child(b(
+            Action::Advanced,
+            if f.tools.advanced {
+                "返回基础参数"
+            } else {
+                "高级参数"
+            },
+            false,
+            cx,
+        ));
+        if f.tools.advanced {
+            content = match s.kind {
+                "ble" if s.native_ble() => content
+                    .child(text(
+                        format!(
+                            "写入与通知 · MTU {} · 单次上限 {} B · PHY 由系统管理",
+                            s.mtu(),
+                            s.mtu() - 3
+                        ),
+                        t.accent,
+                    ))
+                    .child(
+                        line()
+                            .child(b(
+                                Action::StageCommand,
+                                if f.tools.command {
+                                    "Write Command"
+                                } else {
+                                    "Write Request"
+                                },
+                                !matches!(s.route, 1 | 2),
+                                cx,
+                            ))
+                            .child(b(
+                                Action::StageIndicate,
+                                if f.tools.indicate {
+                                    "Indicate"
+                                } else {
+                                    "Notify"
+                                },
+                                false,
+                                cx,
+                            )),
+                    ),
+                "mqtt" => content
+                    .child(text(
+                        "身份与 TLS · 系统凭据引用 · 不记录密码或私钥",
+                        t.accent,
+                    ))
+                    .child(text(
+                        if s.staged.tls {
+                            "证书链与主机名校验 · 系统信任库"
+                        } else {
+                            "明文模式不可携带身份凭据"
+                        },
+                        t.warn,
+                    )),
+                "tcp" => content
+                    .child(text(
+                        "超时与分帧 · LF 最大 4096 B · 原始块保留读取边界",
+                        t.accent,
+                    ))
+                    .child(text("TCP 读取边界不是消息边界，断线不补发。", t.ink_muted)),
+                _ => content.child(text(
+                    "流控与分帧 · LF 最大 4096 B · 切换分帧清除半帧",
+                    t.accent,
+                )),
+            };
+        }
         content = content
             .child(text(
                 format!(
@@ -1417,6 +1715,10 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                 s.staged
                     .options(s.kind, s.target)
                     .iter()
+                    .filter(|&&key| {
+                        f.tools.advanced
+                            || matches!(key, OptionKey::Bits | OptionKey::Parity | OptionKey::Stop)
+                    })
                     .fold(line(), |bar, &op| {
                         bar.child(b(
                             Action::Change(op),
@@ -1967,6 +2269,7 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
         if s.native_ble() {
             let unready = s.route == 0 || !s.online;
             routes = routes
+                .child(b(Action::Gatt, "GATT", !s.online, cx))
                 .child(b(Action::Read, "读 2A19", unready, cx))
                 .child(b(
                     Action::WriteMode,
@@ -2009,6 +2312,7 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                         .w(px(190.))
                         .child(Input::new(&f.filter).aria_label("订阅过滤器")),
                 )
+                .child(b(Action::Subscriptions, "订阅与确认", !s.online, cx))
                 .child(b(Action::Subscribe, "订阅", !s.online, cx))
                 .child(b(Action::Denied, "拒绝示例", !s.online, cx))
                 .child(b(Action::Qos, &format!("QoS {}", s.qos), false, cx))

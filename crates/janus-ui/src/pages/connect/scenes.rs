@@ -11,7 +11,9 @@ enum State {
     Hex,
     History,
     Lost,
-    Unsupported,
+    Advanced,
+    Gatt,
+    Subscribe,
 }
 use State::*;
 
@@ -38,13 +40,13 @@ const fn scene(
         params,
     }
 }
-// The registry deliberately includes unavailable R5.4 IDs, so gaps are auditable.
+// The closed registry lists every R5.4 transport route explicitly.
 const ALL: &[Scene] = &[
     scene("uart", "uart", 0, Ready, false),
     scene("uart-ports", "uart", 0, Choose, false),
     scene("uart-empty", "uart", 0, Empty, false),
     scene("uart-error", "uart", 2, Failure, false),
-    scene("uart-advanced", "uart", 0, Unsupported, false),
+    scene("uart-advanced", "uart", 0, Advanced, false),
     scene("uart-hex", "uart", 0, Hex, false),
     scene("uart-history", "uart", 0, History, false),
     scene("uart-offline", "uart", 0, Lost, false),
@@ -54,13 +56,13 @@ const ALL: &[Scene] = &[
     scene("uart-second-params", "uart", 1, Ready, true),
     scene("uart-hex-params", "uart", 0, Hex, true),
     scene("uart-history-params", "uart", 0, History, true),
-    scene("uart-empty-params", "uart", 0, Unsupported, true),
-    scene("uart-error-params", "uart", 2, Unsupported, true),
+    scene("uart-empty-params", "uart", 0, Empty, true),
+    scene("uart-error-params", "uart", 2, Failure, true),
     scene("uart-offline-params", "uart", 0, Lost, true),
     scene("ble", "ble", 0, Ready, false),
     scene("ble-scan", "ble", 0, Scan, false),
-    scene("ble-gatt", "ble", 0, Unsupported, false),
-    scene("ble-advanced", "ble", 0, Unsupported, false),
+    scene("ble-gatt", "ble", 0, Gatt, false),
+    scene("ble-advanced", "ble", 0, Advanced, false),
     scene("ble-at", "ble", 3, Ready, false),
     scene("ble-discover", "ble", 0, Choose, false),
     scene("ble-second", "ble", 1, Ready, false),
@@ -69,7 +71,7 @@ const ALL: &[Scene] = &[
     scene("ble-at-params", "ble", 3, Ready, true),
     scene("tcp", "tcp", 0, Ready, false),
     scene("tcp-server", "tcp", 1, Ready, false),
-    scene("tcp-advanced", "tcp", 0, Unsupported, false),
+    scene("tcp-advanced", "tcp", 0, Advanced, false),
     scene("tcp-error", "tcp", 0, Lost, false),
     scene("tcp-new", "tcp", 0, Choose, false),
     scene("tcp-second", "tcp", 2, Ready, false),
@@ -78,20 +80,18 @@ const ALL: &[Scene] = &[
     scene("tcp-server-params", "tcp", 1, Ready, true),
     scene("tcp-error-params", "tcp", 0, Lost, true),
     scene("mqtt", "mqtt", 0, Ready, false),
-    scene("mqtt-advanced", "mqtt", 0, Unsupported, false),
-    scene("mqtt-subscribe", "mqtt", 0, Unsupported, false),
+    scene("mqtt-advanced", "mqtt", 0, Advanced, false),
+    scene("mqtt-subscribe", "mqtt", 0, Subscribe, false),
     scene("mqtt-error", "mqtt", 2, Failure, false),
     scene("mqtt-new", "mqtt", 0, Choose, false),
     scene("mqtt-second", "mqtt", 1, Ready, false),
     scene("mqtt-params", "mqtt", 0, Ready, true),
     scene("mqtt-second-params", "mqtt", 1, Ready, true),
-    scene("mqtt-error-params", "mqtt", 2, Unsupported, true),
+    scene("mqtt-error-params", "mqtt", 2, Failure, true),
 ];
 
 fn lookup(id: &str) -> Option<Scene> {
-    ALL.iter()
-        .copied()
-        .find(|s| s.id == id && s.state != Unsupported)
+    ALL.iter().copied().find(|s| s.id == id)
 }
 impl DeviceWorkspace {
     pub fn supports_scene(id: &str) -> bool {
@@ -125,6 +125,12 @@ impl DeviceWorkspace {
             params,
             ..
         } = scene;
+        if params && matches!(state, Empty | Failure) {
+            self.editors.insert(
+                (k, target),
+                Editor::new(k, target, Profile::sample(k, target), w, cx),
+            );
+        }
         let l = self.mock.land.entry(k.to_owned()).or_default();
         l.selected = target;
         match state {
@@ -147,7 +153,7 @@ impl DeviceWorkspace {
                 let l = &self.mock.land[k];
                 return l.active.is_none() && targets(k)[target].failure == Some(l.message);
             }
-            Unsupported => return false,
+
             _ => {}
         }
         if target != 0 && self.open_sample(k, 0, w, cx).is_none() {
@@ -168,7 +174,38 @@ impl DeviceWorkspace {
         f.tools.history = state == History;
         f.draft
             .update(cx, |input, cx| input.set_value(draft, w, cx));
-        if params {
+        if state == Gatt {
+            s.panel = Some(Panel::Gatt);
+            s.ingest(s.epoch, false, vec![87], 1800, "180F / 2A19".into());
+            f.tools.read_battery = true;
+        }
+        if state == Subscribe {
+            s.panel = Some(Panel::Subscriptions);
+            s.qos = 2;
+            if s.subscribe_filter("lab/+/volt", 1700).is_err() {
+                return false;
+            }
+            s.qos = 1;
+            if s.subscribe_filter("test/#", 1750).is_ok() {
+                return false;
+            }
+            f.tools.ack_done = s
+                .lines
+                .iter()
+                .rev()
+                .find(|line| line.tx)
+                .map(|line| line.seq);
+            s.ingest(
+                s.epoch,
+                true,
+                b"status".to_vec(),
+                1800,
+                format!("{} · QoS 1", s.applied),
+            );
+            f.tools.ack_pending = Some(s.seq);
+        }
+        if params || state == Advanced {
+            f.tools.advanced = state == Advanced;
             s.panel = Some(Panel::Config);
             s.config_epoch = s.epoch;
             s.staged = s.profile.clone();
@@ -362,10 +399,7 @@ mod tests {
         let mut ids = std::collections::BTreeSet::new();
         for sc in ALL {
             assert!(ids.insert(sc.id));
-            assert_eq!(
-                DeviceWorkspace::supports_scene(sc.id),
-                sc.state != Unsupported
-            );
+            assert!(DeviceWorkspace::supports_scene(sc.id));
             assert!(sc.target < targets(sc.kind).len());
             assert_eq!(sc.params, sc.id.ends_with("-params"));
             assert!(!DeviceWorkspace::supports_scene(&format!(
@@ -380,10 +414,12 @@ mod tests {
     }
     #[test]
     fn terminal_samples_are_distinct_and_never_start_recording() {
-        for sc in ALL
-            .iter()
-            .filter(|sc| matches!(sc.state, Ready | Hex | History | Lost))
-        {
+        for sc in ALL.iter().filter(|sc| {
+            matches!(
+                sc.state,
+                Ready | Hex | History | Lost | Advanced | Gatt | Subscribe
+            )
+        }) {
             let mut s = Session::new(1, sc.kind, sc.target);
             let draft = seed(&mut s, sc.state).expect(sc.id);
             assert!(!draft.is_empty());
@@ -404,6 +440,34 @@ mod tests {
                 assert_eq!(s.subscriptions.len(), 1);
             }
             assert!(s.rx > 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod parity_coverage {
+    use super::*;
+    #[test]
+    fn nine_extensions_never_fall_back_to_an_ordinary_session() {
+        for (id, state) in [
+            ("uart-advanced", Advanced),
+            ("ble-advanced", Advanced),
+            ("tcp-advanced", Advanced),
+            ("mqtt-advanced", Advanced),
+            ("ble-gatt", Gatt),
+            ("mqtt-subscribe", Subscribe),
+            ("uart-empty-params", Empty),
+            ("uart-error-params", Failure),
+            ("mqtt-error-params", Failure),
+        ] {
+            let sc = lookup(id).unwrap();
+            assert_eq!(sc.state, state);
+            if state == Failure {
+                assert!(targets(sc.kind)[sc.target].failure.is_some());
+            }
+            if matches!(state, Empty | Failure) {
+                assert!(sc.params);
+            }
         }
     }
 }
