@@ -1566,6 +1566,7 @@ fn chart_canvas(
 ) -> AnyElement {
     let (a, b) = if overview { data.extent() } else { c.range };
     let traces = project(data, c, t, overview);
+    let ticks = x_ticks(&data.axis, (a, b));
     let range = c.range;
     let selected = c.selection;
     let cursor = c.cursor.filter(|&x| !overview && (a..b).contains(&x));
@@ -1583,14 +1584,14 @@ fn chart_canvas(
             };
             let project = |x: i64| ((x - a) as f64 / (b - a) as f64) as f32;
             let mut grid = PathBuilder::stroke(px(1.));
-            for i in 0..=8 {
-                let f = i as f32 / 8.;
+            for (_, f) in ticks {
                 grid.move_to(pos(f, 0.));
                 grid.line_to(pos(f, 1.));
-                if i % 2 == 0 {
-                    grid.move_to(pos(0., f));
-                    grid.line_to(pos(1., f));
-                }
+            }
+            for i in 0..=4 {
+                let f = i as f32 / 4.;
+                grid.move_to(pos(0., f));
+                grid.line_to(pos(1., f));
             }
             if let Ok(p) = grid.build() {
                 win.paint_path(p, rgb(t.line));
@@ -1948,6 +1949,41 @@ fn metric_row() -> gpui_kit::Div {
         .min_w_0()
         .flex_none()
 }
+// Project the actual integral tick, not the nominal subdivision: 133 samples
+// on [100, 300) is at 16.5%, not 1/6. Offsets apply to traces only.
+fn x_ticks(axis: &Axis, (lo, hi): (i64, i64)) -> Vec<(i64, f32)> {
+    let span = i128::from(hi) - i128::from(lo);
+    if span <= 0 {
+        return vec![];
+    }
+    let limit = if matches!(axis, Axis::Time { unix: true, .. }) {
+        2
+    } else {
+        6
+    };
+    let count = span.min(limit);
+    (0..=count)
+        .map(|k| {
+            let offset = span * k / count;
+            (
+                (i128::from(lo) + offset) as i64,
+                (offset as f64 / span as f64) as f32,
+            )
+        })
+        .collect()
+}
+
+// Non-overlapping slots. Endpoints face inward, interior labels are centered
+// on their grid lines and never shifted by the widths of adjacent labels.
+fn tick_slot(ticks: &[(i64, f32)], k: usize) -> (f32, f32) {
+    let x = ticks[k].1;
+    let left = if k == 0 { 1. } else { x - ticks[k - 1].1 };
+    let right = ticks.get(k + 1).map_or(1., |t| t.1 - x);
+    let half = left.min(right) * 0.5;
+    let start = (x - half).max(0.);
+    (start, (x + half).min(1.) - start)
+}
+
 fn tick_label(axis: &Axis, x: i64) -> String {
     match axis {
         Axis::Time { unix: true, .. } => axis.display(x).trim_start_matches("UTC ").to_owned(),
@@ -2065,19 +2101,29 @@ fn plot_frame(
         }
     }
     let mut ticks = div()
-        .flex()
+        .relative()
         .w_full()
-        .justify_between()
+        .h(px(16.))
+        .overflow_hidden()
         .text_size(px(10.))
+        .line_height(px(16.))
         .text_color(rgb(t.ink_muted));
-    let count = if matches!(data.axis, Axis::Time { unix: true, .. }) {
-        2
-    } else {
-        (hi - lo).min(6)
-    };
-    for k in 0..=count {
-        let x = lo + ((hi - lo) as i128 * k as i128 / count as i128) as i64;
-        ticks = ticks.child(tick_label(&data.axis, x));
+    let positions = x_ticks(&data.axis, (lo, hi));
+    for (k, &(x, _)) in positions.iter().enumerate() {
+        let (left, width) = tick_slot(&positions, k);
+        let label = div()
+            .absolute()
+            .left(gpui_kit::relative(left))
+            .w(gpui_kit::relative(width))
+            .truncate()
+            .child(tick_label(&data.axis, x));
+        ticks = ticks.child(if k == 0 {
+            label
+        } else if k + 1 == positions.len() {
+            label.text_right()
+        } else {
+            label.text_center()
+        });
     }
     let center = div()
         .flex_1()
@@ -3349,6 +3395,36 @@ mod csv_tab_tests {
         assert_eq!(d.charts[0].lines[0].delta, 8);
         assert!(!d.charts[1].box_zoom);
     }
+    #[test]
+    fn x_ticks_match_projected_samples_and_label_anchors() {
+        let axis = Axis::Regular { hz: 100. };
+        let ticks = x_ticks(&axis, (100, 300));
+        assert_eq!(ticks[1], (133, 0.165));
+        assert_eq!(tick_label(&axis, ticks[1].0), "1.33s");
+        assert_eq!(ticks[3], (200, 0.5));
+        assert_eq!(ticks.last(), Some(&(300, 1.)));
+        let indexed = x_ticks(&Axis::Index, (0, 600));
+        assert_eq!(indexed[1], (100, 1. / 6.));
+        assert_eq!(tick_label(&Axis::Index, indexed[1].0), "100");
+        let tiny = x_ticks(&Axis::Index, (-1, 1));
+        assert_eq!(tiny, [(-1, 0.), (0, 0.5), (1, 1.)]);
+        for positions in [ticks, indexed, tiny, x_ticks(&Axis::Index, (1, 8))] {
+            let mut prev_end = 0.;
+            for (i, &(_, f)) in positions.iter().enumerate() {
+                let (start, width) = tick_slot(&positions, i);
+                assert!(start >= prev_end - 1e-6 && width > 0.);
+                if i == 0 {
+                    assert_eq!(start, 0.);
+                } else if i + 1 == positions.len() {
+                    assert_eq!(start + width, 1.);
+                } else {
+                    assert!((start + width / 2. - f).abs() < 1e-6);
+                }
+                prev_end = start + width;
+            }
+        }
+    }
+
     #[test]
     fn ticks_preserve_units_and_demo_charts_are_distinct() {
         let doc = Document::build(Import::sample().parse().unwrap());
