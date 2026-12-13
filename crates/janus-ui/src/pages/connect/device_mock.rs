@@ -116,6 +116,8 @@ pub(super) struct Session {
     pub recording: Recording,
     pub error: &'static str,
     pub route: usize,
+    // Live mock peers are independent of the optional send destination (route 1 or 2).
+    connected_peers: [bool; 2],
     pub notify: bool,
     pub command: bool,
     pub indicate: bool,
@@ -202,6 +204,7 @@ impl Session {
             recording: Recording::default(),
             error: "",
             route: 0,
+            connected_peers: [kind == "tcp" && target == 1; 2],
             notify: false,
             command: false,
             indicate: false,
@@ -294,7 +297,8 @@ impl Session {
             && !self.disconnect_after_flush
             && self.panel.is_none()
             && !(self.native_ble() && self.route == 3)
-            && (!(self.native_ble() || self.listener()) || self.route > 0)
+            && (!self.native_ble() || self.route > 0)
+            && (!self.listener() || self.peer_connected(self.route))
     }
     pub fn apply(&mut self, v: &str) -> Result<(), &'static str> {
         if !self.online || self.epoch != self.config_epoch {
@@ -484,6 +488,12 @@ impl Session {
         self.subscriptions.clear();
         self.receipt = "";
         self.route = 0;
+        if self.listener() {
+            self.connected_peers.fill(false);
+            if self.error == Self::PEER_CLOSED {
+                self.error = "";
+            }
+        }
         self.recording.interrupted()
     }
     pub fn disconnect(&mut self) {
@@ -503,6 +513,9 @@ impl Session {
         }
         if !self.online && !self.disconnect_after_flush {
             self.online = true;
+            if self.listener() {
+                self.connected_peers.fill(true);
+            }
             self.epoch += 1;
             self.error = "";
             self.recording.resume_same_target()
@@ -701,8 +714,22 @@ impl Session {
             self.notify = !self.notify;
         }
     }
+    pub const PEER_CLOSED: &'static str = "对端已关闭 · 监听仍在运行";
+    pub fn peer_connected(&self, route: usize) -> bool {
+        self.online && self.listener() && matches!(route, 1 | 2) && self.connected_peers[route - 1]
+    }
+    pub fn peer_count(&self) -> usize {
+        (1..=2).filter(|&route| self.peer_connected(route)).count()
+    }
+    pub fn close_selected_peer(&mut self) {
+        if self.peer_connected(self.route) {
+            self.connected_peers[self.route - 1] = false;
+            self.route = 0;
+            self.error = Self::PEER_CLOSED;
+        }
+    }
     pub fn select_peer(&mut self, route: usize) {
-        if self.online && self.listener() && matches!(route, 1 | 2) {
+        if self.peer_connected(route) {
             self.route = route;
             self.error = "";
         }

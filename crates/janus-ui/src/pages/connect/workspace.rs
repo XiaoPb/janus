@@ -321,7 +321,7 @@ impl DeviceWorkspace {
             return tr(en, "离线演示 · 未访问设备或网络").into();
         };
         format!(
-            "{} · {}    RX {} B    TX {} B    {}",
+            "{} · {}{}    RX {} B    TX {} B    {}",
             tr(en, s.name()),
             tr(
                 en,
@@ -335,6 +335,7 @@ impl DeviceWorkspace {
                     "已连接"
                 }
             ),
+            peer_summary(s, en),
             s.rx,
             s.tx,
             s.recording.summary(en)
@@ -605,10 +606,7 @@ impl DeviceWorkspace {
                 )
             }
             Action::Timeout => s.simulate_timeout = !s.simulate_timeout,
-            Action::PeerGone => {
-                s.route = 0;
-                s.error = "对端已关闭 · 监听仍在运行"
-            }
+            Action::PeerGone => s.close_selected_peer(),
             Action::EditFilter(i) => {
                 if let Some(r) = s.subscriptions.get(i) {
                     f.tools.editing = Some(i);
@@ -2119,8 +2117,9 @@ fn selector(s: &Session, field: Field, en: bool, cx: &mut Cx<'_>) -> AnyElement 
                     if en { "Write target" } else { "写入目标" }
                 },
                 route_caption(s, en),
-                !s.online,
+                !s.online || (s.listener() && s.peer_count() == 0),
                 (1..=2)
+                    .filter(|&i| !s.listener() || s.peer_connected(i))
                     .map(|i| {
                         (
                             s.route_option(i),
@@ -2359,6 +2358,27 @@ fn route_caption(s: &Session, en: bool) -> String {
     }
 }
 
+fn connection_action(s: &Session) -> &'static str {
+    match (s.listener(), s.online) {
+        (true, true) => "停止监听",
+        (true, false) => "重新监听",
+        (false, true) => "断开",
+        (false, false) => "重连",
+    }
+}
+
+fn peer_summary(s: &Session, en: bool) -> String {
+    if !s.listener() || !s.online {
+        return String::new();
+    }
+    let count = s.peer_count();
+    if en {
+        format!(" · {count} {}", if count == 1 { "peer" } else { "peers" })
+    } else {
+        format!(" · {count} 个对端")
+    }
+}
+
 type NativeBox = gpui_kit::Bounds<gpui_kit::Pixels>;
 type ComposerProbe = std::rc::Rc<std::cell::Cell<Option<(NativeBox, NativeBox)>>>;
 
@@ -2449,7 +2469,7 @@ fn terminal(
                 .child(tool(Action::Config, "参数", false, cx))
                 .child(tool(
                     Action::Connection,
-                    if s.online { "断开" } else { "重连" },
+                    connection_action(s),
                     s.disconnect_after_flush,
                     cx,
                 )),
@@ -2608,8 +2628,8 @@ fn terminal(
         } else {
             routes = routes.child(tool(
                 Action::PeerGone,
-                "对端关闭",
-                s.route == 0 || !s.online,
+                "模拟对端断开",
+                !s.peer_connected(s.route),
                 cx,
             ))
         }
@@ -2791,7 +2811,11 @@ fn terminal(
         })
     }
     if !s.error.is_empty() && s.uart_open_failure() != Some(s.error) {
-        page = page.child(text(s.error, t.danger))
+        page = page.child(if s.listener() && s.error == Session::PEER_CLOSED {
+            text(tr(en, Session::PEER_CLOSED).to_owned(), t.warn).px_3()
+        } else {
+            text(s.error, t.danger)
+        })
     }
     // Normally the read-only editor is the only scroll owner. If the
     // optional toolbars alone fill the upper pane, scroll it, not Send.
@@ -3023,6 +3047,39 @@ mod defaults_tests {
         assert_eq!(route_caption(&tcp, true), "No peer");
         tcp.route = 1;
         assert_eq!(route_caption(&tcp, true), tcp.route_label());
+    }
+
+    #[test]
+    fn mock_listener_reports_only_live_peers_and_never_falls_back_to_another_destination() {
+        let mut s = Session::new(1, "tcp", 1);
+        assert_eq!(tr(true, connection_action(&s)), "Stop listening");
+        assert_eq!(peer_summary(&s, true), " · 2 peers");
+        assert_eq!(peer_summary(&s, false), " · 2 个对端");
+        s.select_peer(2);
+        s.close_selected_peer();
+        assert!(s.online && !s.can_send() && s.route == 0);
+        assert!(s.peer_connected(1) && !s.peer_connected(2));
+        assert_eq!(peer_summary(&s, true), " · 1 peer");
+        s.select_peer(2);
+        assert_eq!(s.route, 0);
+        assert!(s.send(s.epoch, "GET TEMP", 1).is_err());
+        s.select_peer(1);
+        assert!(s.can_send());
+        s.close_selected_peer();
+        assert_eq!(peer_summary(&s, true), " · 0 peers");
+        assert!(!s.can_send());
+        assert_eq!(s.tx, 0);
+        s.disconnect();
+        assert_eq!(tr(true, connection_action(&s)), "Restart listening");
+        assert!(peer_summary(&s, true).is_empty());
+        assert_ne!(s.error, Session::PEER_CLOSED);
+        s.reconnect();
+        assert_eq!(s.peer_count(), 2);
+        assert!(!s.can_send());
+        assert_eq!(s.tx, 0);
+        let client = Session::new(2, "tcp", 0);
+        assert_eq!(tr(true, connection_action(&client)), "Disconnect");
+        assert!(peer_summary(&client, true).is_empty());
     }
 
     #[test]
