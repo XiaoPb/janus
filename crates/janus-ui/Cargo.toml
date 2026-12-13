@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 janus-services.workspace = true
 gpui-kit.workspace = true
+png = "0.18.1"
 serde_json.workspace = true
 serde.workspace = true
 anyhow.workspace = true

@@ -3667,6 +3667,7 @@ dependencies = [
  "embed-resource",
  "gpui-kit",
  "janus-services",
+ "png",
  "rust-i18n",
  "serde",
  "serde_json",
