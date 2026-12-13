@@ -21,6 +21,18 @@ pub fn action(
     t: Tokens,
     click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    control(id, name, glyph, show_text, selected, t, click).into_any_element()
+}
+
+fn control(
+    id: impl Into<ElementId>,
+    name: String,
+    glyph: IconId,
+    show_text: bool,
+    selected: bool,
+    t: Tokens,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
     let mut e = div()
         .id(id)
         .h(px(TAB_HEIGHT))
@@ -33,6 +45,7 @@ pub fn action(
         .rounded_md()
         .text_sm()
         .tab_index(0)
+        .role(Role::Button)
         .aria_label(name.clone())
         .cursor_pointer()
         .text_color(rgb(if selected { t.accent } else { t.ink }))
@@ -42,19 +55,29 @@ pub fn action(
         .on_click(click)
         .child(Icon::new(glyph).size(px(17.)));
     if show_text {
-        e = e.child(name)
+        e = e
+            .child(div().truncate().child(name.clone()))
+            .tooltip(move |w, cx| Tooltip::new(name.clone()).build(w, cx))
     } else {
         e = e.tooltip(move |w, cx| Tooltip::new(name.clone()).build(w, cx))
     }
-    e.into_any_element()
+    e
 }
 
 pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>) -> AnyElement {
     let compact = app.rail.compact;
     let en = app.language == Language::English;
     let word = |cn: &'static str, eng: &'static str| if en { eng } else { cn };
+    let locked = app.shell_locked();
+    let detailed = !compact
+        && app
+            .layout_probe
+            .as_ref()
+            .map_or_else(|| f32::from(window.viewport_size().width), |p| p.1.0)
+            - app.rail.width()
+            > 670.;
     let toggle = || {
-        action(
+        control(
             "rail-toggle",
             if compact {
                 word("展开侧栏", "Expand sidebar")
@@ -68,6 +91,10 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             t,
             cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)),
         )
+        .track_focus(&app.input.toggle)
+        .tab_stop(!locked)
+        .aria_expanded(!compact)
+        .into_any_element()
     };
     let controls = |id: &'static str, name: &'static str, glyph, area| {
         div()
@@ -131,52 +158,62 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
         .items_center()
         .child(brand)
         .child(drag())
-        .child(action(
-            "search",
-            word("搜索模块", "Find module").into(),
-            IconId::Search,
-            !compact,
-            app.searching,
-            t,
-            cx.listener(|this, _, window, cx| this.toggle_search(window, cx)),
-        ))
+        .child(
+            control(
+                "search",
+                word("搜索模块", "Find module").into(),
+                IconId::Search,
+                detailed,
+                app.searching,
+                t,
+                cx.listener(|this, _, window, cx| this.toggle_search(window, cx)),
+            )
+            .tab_stop(!locked)
+            .aria_keyshortcuts("Control+K"),
+        )
         .child(drag())
-        .child(action(
-            "language",
-            word("简体中文", "English").into(),
-            IconId::Tcp,
-            !compact,
-            false,
-            t,
-            cx.listener(move |this, _, _, cx| {
-                this.set_language_choice(
-                    if en {
-                        Language::SimplifiedChinese
-                    } else {
-                        Language::English
-                    },
-                    cx,
-                )
-            }),
-        ))
-        .child(action(
-            "appearance",
-            crate::theme_name(app.theme, crate::locale_id(app.language)),
-            IconId::Settings,
-            !compact,
-            false,
-            t,
-            cx.listener(|this, _, _, cx| {
-                this.set_theme_mode(
-                    if this.theme == ThemeMode::Dark {
-                        ThemeMode::Light
-                    } else {
-                        ThemeMode::Dark
-                    },
-                    cx,
-                )
-            }),
-        ))
+        .child(
+            control(
+                "language",
+                word("简体中文", "English").into(),
+                IconId::Tcp,
+                detailed,
+                false,
+                t,
+                cx.listener(move |this, _, _, cx| {
+                    this.set_language_choice(
+                        if en {
+                            Language::SimplifiedChinese
+                        } else {
+                            Language::English
+                        },
+                        cx,
+                    )
+                }),
+            )
+            .tab_stop(!locked),
+        )
+        .child(
+            control(
+                "appearance",
+                crate::theme_name(app.theme, crate::locale_id(app.language)),
+                IconId::Settings,
+                detailed,
+                false,
+                t,
+                cx.listener(|this, _, _, cx| {
+                    this.set_theme_mode(
+                        if this.theme == ThemeMode::Dark {
+                            ThemeMode::Light
+                        } else {
+                            ThemeMode::Dark
+                        },
+                        cx,
+                    )
+                }),
+            )
+            .tab_stop(!locked),
+        )
         .child(controls(
             "window-min",
             word("最小化", "Minimize"),
@@ -209,22 +246,37 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
     let home = if compact {
         toggle()
     } else {
-        sidebar::item(Route::Home, app.route, app.language, false, t, cx)
+        sidebar::item(Route::Home, app, false, t, cx)
     };
-    let entry = action(
-        "pinned",
-        route.pinned(app.language),
-        route.icon(),
-        true,
+    let tab = |control: Stateful<Div>, selected: bool| {
+        let control = control
+            .role(Role::Tab)
+            .aria_selected(selected)
+            .tab_stop(!locked && selected);
+        if selected {
+            control.track_focus(&app.input.tab)
+        } else {
+            control
+        }
+    };
+    let entry = tab(
+        control(
+            "pinned",
+            route.pinned(app.language),
+            route.icon(),
+            true,
+            tabs.selected.is_none(),
+            t,
+            cx.listener(|this, _, window, cx| {
+                this.focus_tab(None, window, cx);
+                cx.notify()
+            }),
+        ),
         tabs.selected.is_none(),
-        t,
-        cx.listener(|this, _, _, cx| {
-            this.select_tab(None);
-            cx.notify()
-        }),
     );
     let list = div()
         .id("instance-strip")
+        .track_scroll(&app.input.instance_list)
         .flex_1()
         .min_w_0()
         .flex()
@@ -236,32 +288,40 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                 .flex()
                 .flex_shrink_0()
                 .items_center()
-                .child(action(
-                    format!("tab-{id}"),
-                    tabs.label(id, title),
-                    route.icon(),
-                    true,
+                .child(tab(
+                    control(
+                        format!("tab-{id}"),
+                        tabs.label(id, title),
+                        route.icon(),
+                        true,
+                        tabs.selected == Some(id),
+                        t,
+                        cx.listener(move |this, _, window, cx| {
+                            this.focus_tab(Some(id), window, cx);
+                            cx.notify()
+                        }),
+                    )
+                    .max_w(px(195.)),
                     tabs.selected == Some(id),
-                    t,
-                    cx.listener(move |this, _, _, cx| {
-                        this.select_tab(Some(id));
-                        cx.notify()
-                    }),
                 ))
-                .child(action(
-                    format!("close-{id}"),
-                    format!("{} {}", word("关闭", "Close"), title),
-                    IconId::Close,
-                    false,
-                    false,
-                    t,
-                    cx.listener(move |this, _, _, cx| {
-                        this.close_tab(id);
-                        cx.notify()
-                    }),
-                ))
+                .child(
+                    control(
+                        format!("close-{id}"),
+                        format!("{} {}", word("关闭", "Close"), title),
+                        IconId::Close,
+                        false,
+                        false,
+                        t,
+                        cx.listener(move |this, _, window, cx| {
+                            this.close_tab(id);
+                            this.input.tab.focus(window, cx);
+                            cx.notify()
+                        }),
+                    )
+                    .tab_stop(!locked),
+                )
         }));
-    div()
+    let mut body = div()
         .w_full()
         .flex_shrink_0()
         .flex()
@@ -270,6 +330,9 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
         .child(row)
         .child(
             observed(app.layout_probe.as_ref(), div(), 1, Part::Pinned)
+                .id("module-tabs")
+                .role(Role::TabList)
+                .aria_label(route.title(app.language))
                 .w_full()
                 .h(px(TITLE_ROW))
                 .flex()
@@ -288,6 +351,11 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                 )
                 .child(entry)
                 .child(list),
-        )
-        .into_any_element()
+        );
+    if locked {
+        body = body
+            .relative()
+            .child(div().absolute().inset_0().occlude().bg(rgba(0x59627322)));
+    }
+    body.into_any_element()
 }

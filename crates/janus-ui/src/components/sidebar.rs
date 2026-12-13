@@ -1,20 +1,19 @@
 //! The rail, the expanded Home slot and the fixed entry share one route action.
+use crate::state::shell_input::module_target;
 use crate::{
     JanusApp, Route, components::app_icon::Icon, state::navigation::TAB_HEIGHT, ui::Tokens,
 };
-use gpui_kit::{component::tooltip::Tooltip, *};
-use janus_services::Language;
+use gpui_kit::*;
 
 pub fn item(
     route: Route,
-    current: Route,
-    language: Language,
+    app: &JanusApp,
     compact: bool,
     t: Tokens,
     cx: &Context<JanusApp>,
 ) -> AnyElement {
-    let name = route.title(language);
-    let active = route == current;
+    let name = route.title(app.language);
+    let active = route == app.route;
     let mut el = div()
         .id(route.key())
         .w_full()
@@ -31,26 +30,50 @@ pub fn item(
         .text_sm()
         .bg(rgb(if active { t.accent_soft } else { t.surface }))
         .text_color(rgb(if active { t.accent } else { t.ink }))
+        .role(Role::Tab)
+        .aria_selected(active)
         .aria_label(name.clone())
+        .track_focus(app.input.module(route))
         .tab_index(0)
+        .tab_stop(!app.shell_locked())
         .hover(move |s| s.bg(rgb(t.surface_hover)))
         .focus(move |s| s.border_2().border_color(rgb(t.accent)))
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.goto(route);
-            cx.notify()
+            if !this.shell_locked() {
+                this.goto(route);
+                cx.notify()
+            }
         }))
-        .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
-            if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+        .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
+            if this.shell_locked() || e.keystroke.modifiers != Modifiers::default() {
+                return;
+            }
+            if let Some(target) = module_target(route, &e.keystroke.key) {
+                this.input
+                    .focus_module(target, this.rail.compact, window, cx);
+                this.input.hint = Some(target);
+                cx.notify();
+                cx.stop_propagation();
+            } else if matches!(e.keystroke.key.as_str(), "enter" | "space") && !e.is_held {
                 this.goto(route);
                 cx.notify();
-                cx.stop_propagation()
+                cx.stop_propagation();
             }
+        }))
+        .on_hover(cx.listener(move |this, hover: &bool, _, cx| {
+            if !this.rail.compact || this.shell_locked() {
+                return;
+            }
+            if *hover {
+                this.input.hint = Some(route);
+            } else if this.input.hint == Some(route) {
+                this.input.hint = None;
+            }
+            cx.notify();
         }))
         .child(Icon::new(route.icon()).size(px(18.)));
     if compact {
-        el = el
-            .justify_center()
-            .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx));
+        el = el.justify_center();
     } else {
         el = el.px_3().child(name);
     }
@@ -59,8 +82,10 @@ pub fn item(
 
 pub fn render(app: &JanusApp, t: Tokens, cx: &Context<JanusApp>) -> AnyElement {
     let compact = app.rail.compact;
-    let nav = |r| item(r, app.route, app.language, compact, t, cx);
+    let nav = |r| item(r, app, compact, t, cx);
     let mut pane = div()
+        .id("module-navigation")
+        .role(Role::Navigation)
         .w(px(app.rail.width()))
         .h_full()
         .flex_shrink_0()
@@ -77,6 +102,7 @@ pub fn render(app: &JanusApp, t: Tokens, cx: &Context<JanusApp>) -> AnyElement {
                 .child(
                     div()
                         .id("modules")
+                        .track_scroll(&app.input.rail_list)
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
@@ -105,6 +131,11 @@ pub fn render(app: &JanusApp, t: Tokens, cx: &Context<JanusApp>) -> AnyElement {
                     cx.listener(|this, _, _, _| this.rail.resizing = true),
                 ),
         );
+    }
+    if app.shell_locked() {
+        pane = pane
+            .relative()
+            .child(div().absolute().inset_0().occlude().bg(rgba(0x59627322)));
     }
     pane.into_any_element()
 }

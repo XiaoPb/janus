@@ -5,6 +5,81 @@ use state::layout::{Part, observed};
 use state::navigation::{STATUS_HEIGHT, Tabs};
 
 impl JanusApp {
+    pub(crate) fn shell_locked(&self) -> bool {
+        self.route.is_device() && self.devices_ui.is_modal(self.route.key())
+    }
+    pub(crate) fn focus_tab(
+        &mut self,
+        id: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.shell_locked() {
+            return;
+        }
+        if id != self.tabs().selected {
+            self.select_tab(id);
+        }
+        if let Some(idx) = self
+            .tabs()
+            .items
+            .iter()
+            .position(|(candidate, _)| Some(*candidate) == id)
+        {
+            self.input.instance_list.scroll_to_item(idx);
+        }
+        self.input.tab.focus(window, cx);
+    }
+    fn shell_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let k = &event.keystroke;
+        let key = k.key.as_str();
+        let plain = k.modifiers == Modifiers::default();
+        let ctrl = k.modifiers.control && !k.modifiers.alt && !k.modifiers.platform;
+        if self.shell_locked() {
+            if plain && key == "escape" && !event.is_held {
+                self.devices_ui.escape_modal(self.route.key(), window, cx);
+                if !self.shell_locked() {
+                    self.input.tab.focus(window, cx);
+                }
+            } else if !ctrl || !matches!(key, "k" | "tab" | "f4") {
+                return;
+            }
+        } else if plain && key == "escape" && self.searching {
+            self.toggle_search(window, cx);
+        } else if plain && key == "escape" && self.input.hint.is_some() {
+            self.input.hint = None;
+        } else if ctrl && key == "k" && !event.is_held {
+            self.toggle_search(window, cx);
+        } else if self.searching {
+            return;
+        } else if ctrl && key == "tab" {
+            self.focus_tab(self.tabs().step(k.modifiers.shift), window, cx);
+        } else if ctrl && key == "f4" && !k.modifiers.shift {
+            if !event.is_held
+                && let Some(id) = self.tabs().selected
+            {
+                self.close_tab(id);
+                if !self.shell_locked() {
+                    self.focus_tab(self.tabs().selected, window, cx);
+                }
+            }
+        } else if plain && self.input.tab.is_focused(window) {
+            let tabs = self.tabs();
+            let target = match key {
+                "left" => tabs.step(true),
+                "right" => tabs.step(false),
+                "home" => None,
+                "end" => tabs.items.last().map(|(id, _)| *id),
+                _ => return,
+            };
+            self.focus_tab(target, window, cx);
+        } else {
+            return;
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     pub(crate) fn open_record_panel(&mut self, cx: &mut Context<Self>) {
         self.goto(Route::Home);
         self.record_picker = true;
@@ -24,10 +99,17 @@ impl JanusApp {
     pub(crate) fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.searching = !self.searching;
         if self.searching {
+            self.input.previous_focus = window.focused(cx);
             self.search.update(cx, |input, cx| {
                 input.set_value("", window, cx);
                 input.focus(window, cx);
             });
+        } else {
+            self.input
+                .previous_focus
+                .take()
+                .unwrap_or_else(|| self.input.tab.clone())
+                .focus(window, cx);
         }
         cx.notify();
     }
@@ -63,6 +145,11 @@ impl JanusApp {
     fn workspace(&self, t: ui::Tokens, cx: &mut Context<Self>) -> AnyElement {
         if self.searching {
             let routes = self.matches(self.search.read(cx).value().as_ref());
+            let empty = if self.language == Language::English {
+                "No matches. Press Esc to return."
+            } else {
+                "没有匹配的模块，按 Esc 返回。"
+            };
             return div()
                 .id("search-results")
                 .size_full()
@@ -72,6 +159,11 @@ impl JanusApp {
                 .gap_2()
                 .p_4()
                 .child(Input::new(&self.search))
+                .children(
+                    routes
+                        .is_empty()
+                        .then(|| div().text_color(rgb(t.ink_muted)).child(empty)),
+                )
                 .children(routes.into_iter().map(|r| {
                     components::title_bar::action(
                         format!("find-{}", r.key()),
@@ -166,26 +258,17 @@ impl JanusApp {
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| this.rail.resizing = false),
             )
-            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
-                let k = &e.keystroke;
-                if k.modifiers.control {
-                    match k.key.as_str() {
-                        "tab" => this.select_tab(this.tabs().step(k.modifiers.shift)),
-                        "f4" => {
-                            if let Some(id) = this.tabs().selected {
-                                this.close_tab(id)
-                            }
-                        }
-                        "k" => this.toggle_search(window, cx),
-                        _ => return,
-                    }
-                } else if this.searching && k.key == "escape" {
-                    this.searching = false;
-                } else {
-                    return;
+            .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                if e.keystroke.modifiers.control
+                    && matches!(e.keystroke.key.as_str(), "k" | "tab" | "f4")
+                {
+                    this.shell_key(e, window, cx);
                 }
-                cx.stop_propagation();
-                cx.notify();
+            }))
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                if !e.keystroke.modifiers.control {
+                    this.shell_key(e, window, cx)
+                }
             }))
             .child(components::title_bar::render(self, t, window, cx))
             .child(
@@ -209,6 +292,8 @@ impl JanusApp {
                             )
                             .child(
                                 div()
+                                    .id("session-status")
+                                    .role(Role::Status)
                                     .w_full()
                                     .h(px(STATUS_HEIGHT))
                                     .flex_shrink_0()
@@ -222,7 +307,20 @@ impl JanusApp {
                                     .bg(rgb(t.surface))
                                     .text_color(rgb(t.ink_muted))
                                     .child(div().text_color(rgb(t.accent)).child(mode))
-                                    .child(div().flex_1().truncate().child(status)),
+                                    .child(div().flex_1().truncate().child(status))
+                                    .children(
+                                        self.input
+                                            .hint
+                                            .filter(|_| self.rail.compact && !self.shell_locked())
+                                            .map(|r| {
+                                                div()
+                                                    .rounded_md()
+                                                    .px_2()
+                                                    .bg(rgb(t.accent_soft))
+                                                    .text_color(rgb(t.accent))
+                                                    .child(r.title(self.language))
+                                            }),
+                                    ),
                             ),
                     ),
             )

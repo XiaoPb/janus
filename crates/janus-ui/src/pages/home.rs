@@ -11,13 +11,26 @@ pub fn render(app: &JanusApp, cx: &mut Context<JanusApp>) -> AnyElement {
     } else {
         word("欢迎使用 Janus", "Welcome to Janus")
     };
+    let section = |title: &'static str| {
+        div()
+            .min_w_0()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(t.line))
+            .bg(rgb(t.surface))
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+    };
     let mut pane = div()
         .id("welcome")
         .size_full()
         .overflow_y_scroll()
         .flex()
         .flex_col()
-        .p_6()
+        .p_4()
         .gap_4()
         .child(
             div()
@@ -41,7 +54,7 @@ pub fn render(app: &JanusApp, cx: &mut Context<JanusApp>) -> AnyElement {
                     )
                 }),
         );
-    let mut shortcuts = div().flex().flex_wrap().gap_2();
+    let mut shortcuts = div().flex().flex_shrink_0().flex_wrap().gap_2();
     for route in [
         Route::Uart,
         Route::Ble,
@@ -61,7 +74,9 @@ pub fn render(app: &JanusApp, cx: &mut Context<JanusApp>) -> AnyElement {
         shortcuts = shortcuts.child(
             div()
                 .id(("welcome", route as usize))
-                .w(px(171.))
+                .role(Role::Button)
+                .min_w(px(158.))
+                .flex_grow(1.)
                 .h(px(86.))
                 .rounded_lg()
                 .border_1()
@@ -91,17 +106,14 @@ pub fn render(app: &JanusApp, cx: &mut Context<JanusApp>) -> AnyElement {
                 .child(label),
         );
     }
-    pane = pane.child(shortcuts).child(
-        div()
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(word("当前会话", "Open sessions")),
-    );
+    pane = pane.child(shortcuts);
+    let mut sessions = section(word("当前会话", "Open sessions")).flex_shrink_0();
     let mut count = 0;
     for route in Route::ALL.into_iter().filter(|r| r.is_device()) {
         for (id, label) in app.devices_ui.tabs(route.key()) {
             let record = app.record_picker;
-            pane = pane.child(crate::components::title_bar::action(
-                format!("resume-{id}"),
+            sessions = sessions.child(crate::components::title_bar::action(
+                format!("resume-{}-{id}", route.key()),
                 format!("{}   /   {label}", route.title(app.language)),
                 route.icon(),
                 true,
@@ -120,10 +132,101 @@ pub fn render(app: &JanusApp, cx: &mut Context<JanusApp>) -> AnyElement {
         }
     }
     if count == 0 {
-        pane = pane.child(div().text_sm().text_color(rgb(t.ink_muted)).child(word(
+        sessions = sessions.child(div().text_sm().text_color(rgb(t.ink_muted)).child(word(
             "暂无会话，请先选择连接方式。",
             "No sessions yet. Choose a connection above.",
         )));
+    }
+    if app.record_picker {
+        return pane
+            .child(sessions)
+            .child(crate::components::title_bar::action(
+                "cancel-record-picker",
+                word("返回工具箱", "Back to tools").into(),
+                Route::Tools.icon(),
+                true,
+                false,
+                t,
+                cx.listener(|this, _, _, cx| {
+                    this.goto(Route::Tools);
+                    cx.notify();
+                }),
+            ))
+            .into_any_element();
+    }
+    let mut recent = section(word("最近使用", "Recent in this session")).flex_1();
+    let paths = app.plot_workspace.recent_paths();
+    if paths.is_empty() && app.input.recent.is_empty() {
+        recent = recent.child(div().text_sm().text_color(rgb(t.ink_muted)).child(word(
+            "打开文件或连接成功后，最近项目会显示在这里。",
+            "Recent items appear after importing or connecting.",
+        )));
+    }
+    for (i, path) in paths.into_iter().take(4).enumerate() {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let dir = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .unwrap_or_default()
+            .to_string_lossy();
+        let title = format!("{name}   /   {dir}");
+        recent = recent.child(crate::components::title_bar::action(
+            format!("recent-csv-{i}"),
+            title,
+            Route::Plot.icon(),
+            true,
+            false,
+            t,
+            cx.listener(move |this, _, window, cx| {
+                this.goto(Route::Plot);
+                this.plot_workspace.reopen(path.clone(), window, cx);
+                cx.notify();
+            }),
+        ));
+    }
+    for (i, (route, target)) in app.input.recent.iter().cloned().enumerate() {
+        let title = format!("{}   /   {target}", route.title(app.language));
+        recent = recent.child(crate::components::title_bar::action(
+            format!("recent-session-{i}"),
+            title,
+            route.icon(),
+            true,
+            false,
+            t,
+            cx.listener(move |this, _, _, cx| {
+                this.goto(route);
+                this.devices_ui.prefill(route.key(), &target);
+                cx.notify();
+            }),
+        ));
+    }
+    let mut shortcuts = section(word("常用功能", "Quick access"))
+        .w(px(204.))
+        .flex_shrink_0();
+    for route in [Route::Protocols, Route::Plot, Route::Tools, Route::Settings] {
+        shortcuts = shortcuts.child(crate::components::title_bar::action(
+            format!("quick-{}", route.key()),
+            route.title(app.language),
+            route.icon(),
+            true,
+            false,
+            t,
+            cx.listener(move |this, _, _, cx| {
+                this.goto(route);
+                cx.notify();
+            }),
+        ));
+    }
+    pane = pane.child(
+        div()
+            .flex()
+            .flex_shrink_0()
+            .gap_3()
+            .child(recent)
+            .child(shortcuts),
+    );
+    if count > 0 {
+        pane = pane.child(sessions);
     }
     pane.into_any_element()
 }

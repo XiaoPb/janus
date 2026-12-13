@@ -93,6 +93,7 @@ pub struct JanusApp {
     /// Sidebar collapsed state
     layout_probe: Option<state::layout::LayoutProbe>,
     rail: state::navigation::Rail,
+    input: state::shell_input::ShellInput,
     preferences: pages::settings::Preferences,
     toolbox: pages::tools::Toolbox,
     devices_ui: pages::connect::DeviceWorkspace,
@@ -143,14 +144,19 @@ impl JanusApp {
         settings.set_data_path(startup.path.clone());
         theme::apply(cx, theme);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search / 搜索"));
-        cx.subscribe_in(&search, window, |this, input, event: &InputEvent, _, cx| {
-            if is_submit_enter(event)
-                && let Some(route) = this.matches(input.read(cx).value().as_ref()).first()
-            {
-                this.goto(*route);
-            }
-            cx.notify();
-        })
+        cx.subscribe_in(
+            &search,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if is_submit_enter(event)
+                    && let Some(route) = this.matches(input.read(cx).value().as_ref()).first()
+                {
+                    this.goto(*route);
+                    this.input.tab.focus(window, cx);
+                }
+                cx.notify();
+            },
+        )
         .detach();
         let events = service.subscribe(EventFilter::all());
         cx.spawn(async move |this, cx| {
@@ -229,6 +235,7 @@ impl JanusApp {
             plot_y_error: None,
             layout_probe: None,
             rail: Default::default(),
+            input: state::shell_input::ShellInput::new(window, cx),
             preferences,
             toolbox: Default::default(),
             devices_ui: Default::default(),
@@ -610,6 +617,7 @@ impl JanusApp {
 
     pub fn goto(&mut self, route: Route) {
         self.searching = false;
+        self.input.previous_focus = None;
         self.record_picker = false;
         self.route = route;
     }
@@ -765,6 +773,12 @@ impl JanusApp {
 }
 impl Render for JanusApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.route.is_device() {
+            let tabs = self.tabs();
+            if let Some((_, name)) = tabs.items.iter().find(|(id, _)| Some(*id) == tabs.selected) {
+                self.input.remember(self.route, name);
+            }
+        }
         let applied = self.preferences.applied();
         self.plot_workspace.set_new_document_defaults(
             applied.skip,
@@ -1023,6 +1037,7 @@ pub fn run() {
                             }
                         }
                         assert_eq!(draws, 78);
+                        handle.update(cx,|_,window,cx|state::keyboard_smoke::exercise(&app,window,cx)).expect("hidden keyboard exercises");
                         eprintln!("JANUS_SMOKE_OK {draws} native Mock views (hidden)");
                         cx.quit();
                     });
