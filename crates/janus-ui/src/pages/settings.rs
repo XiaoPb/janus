@@ -2,6 +2,7 @@
 mod appearance;
 mod preferences;
 mod sharing;
+mod shortcuts;
 mod storage;
 mod visual;
 use super::PageContext;
@@ -554,22 +555,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                 ));
             body.child(sharing::panel(t, &prefs.sharing, locale == "en", cx))
         }),
-        Shortcuts => render_section(|| {
-            for (key, action) in [
-                ("Enter", l("prefs_terminal_submit_single_line")),
-                ("Shift + Enter", l("prefs_terminal_insert_a_newline")),
-                (l("prefs_shift_drag"), l("prefs_plot_measure_a_range")),
-                ("Ctrl + Z", l("prefs_plot_undo_viewport")),
-                ("Esc", l("prefs_dialog_cancel")),
-            ] {
-                body = body.child(kv_row(t, key, action));
-            }
-            body = body.child(note(
-                    t,
-                    l("prefs_read_only_shortcut_reference_input_composition_and_dialogs_take_precedence"),
-                ));
-            body
-        }),
+        Shortcuts => render_section(|| shortcuts::reference(t, locale)),
         About => render_section(|| {
             let summary = diagnostic(
                 env!("CARGO_PKG_VERSION"),
