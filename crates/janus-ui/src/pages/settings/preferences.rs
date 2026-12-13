@@ -1,0 +1,329 @@
+//! Per-category snapshots. Nothing here starts I/O or mutates active sessions.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Section {
+    #[default]
+    Appearance,
+    Language,
+    Terminal,
+    Connection,
+    Plot,
+    Storage,
+    Shortcuts,
+    About,
+}
+use Section::*;
+pub const SECTIONS: [Section; 8] = [
+    Appearance, Language, Terminal, Connection, Plot, Storage, Shortcuts, About,
+];
+impl Section {
+    pub fn title(self) -> &'static str {
+        match self {
+            Appearance => "外观",
+            Language => "语言与时间",
+            Terminal => "终端",
+            Connection => "连接默认值",
+            Plot => "绘图与 CSV",
+            Storage => "数据与存储",
+            Shortcuts => "快捷键",
+            About => "关于与更新",
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Values {
+    pub theme: usize,
+    pub accent: usize,
+    pub compact: bool,
+    pub size: u8,
+    pub material: usize,
+    pub reduce: bool,
+    pub contrast: bool,
+    pub english: bool,
+    pub utc: bool,
+    pub slash: bool,
+    pub twelve: bool,
+    pub millis: bool,
+    pub font: usize,
+    pub terminal_size: u8,
+    pub hex: bool,
+    pub ending: usize,
+    pub timestamp: bool,
+    pub wrap: bool,
+    pub scroll: bool,
+    pub baud: u32,
+    pub frame: usize,
+    pub flow: usize,
+    pub ble: u16,
+    pub tcp: u16,
+    pub mqtt: u16,
+    pub header: bool,
+    pub skip: u32,
+    pub stats: bool,
+    pub linked: bool,
+    pub window: u16,
+    pub path: String,
+    pub lines: u32,
+    pub mib: u32,
+    pub raw: bool,
+    pub text: bool,
+}
+impl Default for Values {
+    fn default() -> Self {
+        Self {
+            theme: 0,
+            accent: 0,
+            compact: false,
+            size: 14,
+            material: 0,
+            reduce: false,
+            contrast: false,
+            english: false,
+            utc: false,
+            slash: false,
+            twelve: false,
+            millis: true,
+            font: 0,
+            terminal_size: 14,
+            hex: false,
+            ending: 0,
+            timestamp: true,
+            wrap: true,
+            scroll: true,
+            baud: 115200,
+            frame: 0,
+            flow: 0,
+            ble: 10,
+            tcp: 5,
+            mqtt: 60,
+            header: true,
+            skip: 0,
+            stats: true,
+            linked: false,
+            window: 10,
+            path: "Documents/Janus".into(),
+            lines: 2000,
+            mib: 64,
+            raw: true,
+            text: false,
+        }
+    }
+}
+impl Values {
+    fn copy_section(&mut self, other: &Self, section: Section) {
+        macro_rules! copy {($($f:ident),+) => {{$(self.$f=other.$f.clone();)+}}}
+        match section {
+            Appearance => copy!(theme, accent, compact, size, material, reduce, contrast),
+            Language => copy!(english, utc, slash, twelve, millis),
+            Terminal => copy!(font, terminal_size, hex, ending, timestamp, wrap, scroll),
+            Connection => copy!(baud, frame, flow, ble, tcp, mqtt),
+            Plot => copy!(header, skip, stats, linked, window),
+            Storage => copy!(path, lines, mib, raw, text),
+            _ => {}
+        }
+    }
+    pub fn validate(&self, s: Section) -> Result<(), &'static str> {
+        match s {
+            Appearance
+                if !(10..=24).contains(&self.size)
+                    || self.theme >= 3
+                    || self.material >= 3
+                    || self.accent >= 4 =>
+            {
+                Err("请检查主题、材质与字号（10–24 px）。")
+            }
+            Terminal
+                if !(10..=24).contains(&self.terminal_size)
+                    || self.font >= 3
+                    || self.ending >= 3 =>
+            {
+                Err("请检查终端字号、字体与行尾。")
+            }
+            Connection
+                if self.baud == 0
+                    || self.frame >= 3
+                    || self.flow >= 3
+                    || self.ble == 0
+                    || self.tcp == 0
+                    || self.mqtt == 0 =>
+            {
+                Err("连接参数无效，请检查速率与超时。")
+            }
+            Plot if self.window == 0 => Err("实时窗口必须大于 0 秒。"),
+            Storage if !valid_directory(&self.path) => {
+                Err("目录无效：使用 Documents 下的相对目录或绝对路径，不含 .. 和保留字符。")
+            }
+            Storage if !self.raw && !self.text => Err("至少预选一种记录格式。"),
+            Storage if self.lines == 0 || self.mib == 0 => Err("显示行数和分段大小必须为正。"),
+            Shortcuts | About => Err("只读分类。"),
+            _ => Ok(()),
+        }
+    }
+    pub fn example(&self) -> String {
+        let date = if self.slash {
+            "2026/12/13"
+        } else {
+            "2026-12-13"
+        };
+        let time = match (self.utc, self.twelve) {
+            (true, true) => "01:25:18 PM",
+            (true, false) => "13:25:18",
+            (false, true) => "09:25:18 PM",
+            (false, false) => "21:25:18",
+        };
+        let (base, ampm) = time.split_at(8);
+        format!(
+            "{date}   {base}{}{ampm}  {}",
+            if self.millis { ".427" } else { "" },
+            if self.utc {
+                "UTC"
+            } else {
+                "本地示例 UTC+8"
+            }
+        )
+    }
+}
+fn valid_directory(path: &str) -> bool {
+    let path = path.replace('\\', "/");
+    let bytes = path.as_bytes();
+    let tail = if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1..3] == *b":/" {
+        &path[3..]
+    } else if let Some(local) = path.strip_prefix("Documents/") {
+        local
+    } else {
+        return false;
+    };
+    !tail.is_empty()
+        && tail.split('/').all(|s| {
+            let name = s.split('.').next().unwrap_or("").to_ascii_uppercase();
+            !s.is_empty()
+                && !s.ends_with(['.', ' '])
+                && !s.chars().any(|c| c.is_control() || ":*?\"<>|".contains(c))
+                && !matches!(name.as_str(), "CON" | "NUL" | "AUX" | "PRN")
+                && !((name.starts_with("COM") || name.starts_with("LPT"))
+                    && name.len() == 4
+                    && matches!(name.as_bytes()[3], b'1'..=b'9'))
+        })
+}
+pub trait SettingsApi {
+    fn commit(&mut self, category: Section, snapshot: &Values) -> Result<(), &'static str>;
+}
+pub struct MemoryOnly;
+impl SettingsApi for MemoryOnly {
+    fn commit(&mut self, category: Section, snapshot: &Values) -> Result<(), &'static str> {
+        snapshot.validate(category)
+    }
+}
+#[derive(Default)]
+pub struct Drafts {
+    pub section: Section,
+    pub applied: Values,
+    pub draft: Values,
+    pub note: Option<&'static str>,
+}
+impl Drafts {
+    pub fn dirty(&self, s: Section) -> bool {
+        let mut next = self.applied.clone();
+        next.copy_section(&self.draft, s);
+        next != self.applied
+    }
+    pub fn reset(&mut self) {
+        self.draft.copy_section(&Values::default(), self.section);
+        self.note = None;
+    }
+    pub fn discard(&mut self) {
+        self.draft.copy_section(&self.applied, self.section);
+        self.note = None;
+    }
+    pub fn apply(&mut self, api: &mut impl SettingsApi) -> Result<(), &'static str> {
+        let s = self.section;
+        if !self.dirty(s) {
+            return Err("本页没有更改。");
+        }
+        let mut next = self.applied.clone();
+        next.copy_section(&self.draft, s);
+        next.validate(s)?;
+        api.commit(s, &next)?;
+        self.applied = next;
+        Ok(())
+    }
+}
+pub fn diagnostic(version: &str, platform: &str, mock: bool) -> String {
+    format!(
+        "Janus {version} · {platform} · {}",
+        if mock { "Mock" } else { "Hardware" }
+    )
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn settings_draft_isolation() {
+        let mut p = Drafts::default();
+        let v = &p.applied;
+        assert_eq!(
+            (v.baud, v.frame, v.flow, v.ble, v.tcp, v.mqtt),
+            (115200, 0, 0, 10, 5, 60)
+        );
+        assert_eq!(
+            (v.header, v.skip, v.stats, v.linked, v.window),
+            (true, 0, true, false, 10)
+        );
+        p.draft.size = 20;
+        p.draft.path = "D:/logs".into();
+        p.apply(&mut MemoryOnly).unwrap();
+        assert_eq!(p.applied.path, "Documents/Janus");
+        p.reset();
+        assert_eq!(p.draft.size, 14);
+        assert_eq!(p.applied.size, 20);
+        p.discard();
+        assert_eq!(p.draft.size, 20);
+        assert_eq!(p.draft.path, "D:/logs");
+        p.section = Storage;
+        let active = p.applied.clone();
+        p.apply(&mut MemoryOnly).unwrap();
+        assert_ne!(active.path, p.applied.path);
+        assert!(!p.dirty(Storage));
+    }
+    #[test]
+    fn rejects_invalid_input_and_failed_save() {
+        struct Fail(&'static str);
+        impl SettingsApi for Fail {
+            fn commit(&mut self, _: Section, _: &Values) -> Result<(), &'static str> {
+                Err(self.0)
+            }
+        }
+        let mut p = Drafts {
+            section: Storage,
+            ..Default::default()
+        };
+        for bad in [
+            "",
+            "D:/../file",
+            "C:foo",
+            "D:/COM9.txt",
+            "Documents/err?",
+            "D:/a//b",
+            "D:/foo.",
+        ] {
+            p.draft.path = bad.into();
+            assert!(p.apply(&mut MemoryOnly).is_err());
+        }
+        p.draft.path = r"D:\data".into();
+        for error in ["denied", "disk full"] {
+            assert_eq!(p.apply(&mut Fail(error)), Err(error));
+            assert_eq!(p.applied.path, "Documents/Janus");
+            assert!(p.dirty(Storage));
+        }
+        p.section = Appearance;
+        p.draft.size = 25;
+        assert!(p.apply(&mut MemoryOnly).is_err());
+    }
+    #[test]
+    fn diagnostics_are_allowlisted() {
+        assert_eq!(diagnostic("1", "windows", true), "Janus 1 · windows · Mock");
+        assert_eq!(
+            diagnostic("1", "windows", false),
+            "Janus 1 · windows · Hardware"
+        );
+    }
+}
