@@ -52,19 +52,39 @@ def geometry(line, size):
     return key, data
 
 
-def check_trace(trace, size, required=(), variant=None):
+def check_trace(trace, size, required=(), variant=None, require_keyboard=False):
     cases = {k: set() for k in PAIRS}
     layout = {}
     summary = None
     observed = None
+    keyboard = set()
+    focus_modes = set()
     for line in trace.splitlines():
-        if not line.startswith(("JANUS_SMOKE_", "JANUS_LAYOUT")):
+        if not line.startswith(("JANUS_SMOKE_", "JANUS_LAYOUT", "JANUS_KEYBOARD")):
             continue
         require(summary is None, "multiple summaries or trace after completion")
         if line.startswith("JANUS_SMOKE_VARIANT "):
             header = line.removeprefix("JANUS_SMOKE_VARIANT ")
             require(observed is None and header in VARIANTS.values(), "invalid variant header")
             observed = header
+        elif line.startswith("JANUS_KEYBOARD "):
+            m = re.fullmatch(
+                r"JANUS_KEYBOARD route=(\w+) compact=(true|false) pinned=ok cycle=ok home=ok instances=(\d+)",
+                line,
+            )
+            if m:
+                key = m[1], m[2]
+                require(key in PAIRS and key not in keyboard, f"unexpected keyboard route: {key}")
+                if key[0] in (*DEVICES, "Plot"):
+                    require(int(m[3]) >= 1, f"no instances to cycle in {key}")
+                keyboard.add(key)
+            else:
+                m = re.fullmatch(
+                    r"JANUS_KEYBOARD rail=ok search=ok return_focus=ok compact=(true|false)",
+                    line,
+                )
+                require(m is not None and m[1] not in focus_modes, "invalid/duplicate focus marker")
+                focus_modes.add(m[1])
         elif line.startswith("JANUS_LAYOUT "):
             require(size is not None, "unexpected layout: use full layout gate")
             key, bounds = geometry(line, size)
@@ -100,6 +120,9 @@ def check_trace(trace, size, required=(), variant=None):
             require(normalize(seen) == normalize(cases[route, "false"]), f"{route}: rail mismatch")
     if size:
         require(layout.keys() == PAIRS, "expected measured entry bounds for all 18 route/rail pairs")
+    if require_keyboard or keyboard or focus_modes:
+        require(keyboard == PAIRS, "expected app keyboard exercises for all 18 route/rail pairs")
+        require(focus_modes == {"true", "false"}, "missing focus exercise in one rail mode")
     scales = {b["dpi_scale"] for b in layout.values()}
     require(len(scales) <= 1, "DPI changed during capture; repeat on a single monitor")
     viewport_matches = bool(layout) and all(
@@ -108,11 +131,12 @@ def check_trace(trace, size, required=(), variant=None):
     )
     return {"variant": observed, "requestedSize": size, "viewportMatches": viewport_matches, "draws": summary, "nativeScale": next(iter(scales), None),
             "targetDpiObserved": bool(size and TARGET_SCALE[size] in scales),
+            "gpuiKeyboardRouteChecks": len(keyboard), "gpuiFocusModes": len(focus_modes),
             "views": [{"route": r, "compact": c == "true", "cases": sorted(cases[r, c]),
                        "logicalBounds": layout.get((r, c))} for r, c in sorted(PAIRS)]}
 
 
-def run(binary, size, required, variant):
+def run(binary, size, required, variant, require_keyboard=False):
     env = dict(os.environ, JANUS_BACKEND="mock", JANUS_SMOKE_SIZE=size or "1024x720")
     env.pop("JANUS_SMOKE_VARIANT", None)
     if variant is not None:
@@ -123,7 +147,7 @@ def run(binary, size, required, variant):
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, timeout=90, check=False)
     require(proc.returncode == 0, f"{size}: hidden Mock exited {proc.returncode}")
-    return check_trace(proc.stdout.decode("utf8", errors="replace"), size, required, variant)
+    return check_trace(proc.stdout.decode("utf8", errors="replace"), size, required, variant, require_keyboard)
 
 
 def main():
@@ -131,6 +155,7 @@ def main():
     parser.add_argument("--binary", type=Path, default=Path(os.getenv("CARGO_TARGET_DIR",
                         ROOT / "target")) / "debug" / ("janus-ui.exe" if os.name == "nt" else "janus-ui"))
     parser.add_argument("--baseline", action="store_true", help="only b323b93 pre-probe smoke")
+    parser.add_argument("--keyboard", action="store_true", help="require native GPUI keyboard and focus exercises")
     parser.add_argument("--variants", action="store_true",
                         help="exercise both languages and themes and require exact native headers")
     parser.add_argument("--require-native", choices=SIZES,
@@ -155,7 +180,7 @@ def main():
     if args.require_native:
         sizes = (args.require_native,)
     variants = list(VARIANTS) if args.variants else [None]
-    runs = [run(binary, size, required, variant) for size in sizes for variant in variants]
+    runs = [run(binary, size, required, variant, args.keyboard) for size in sizes for variant in variants]
     require(sha == fingerprint(), "binary changed during measurement")
     result = {"schemaVersion": 1, "utc": datetime.now(timezone.utc).isoformat(),
               "binarySha256": sha, "backend": "mock", "hidden": True,
