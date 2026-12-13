@@ -169,4 +169,30 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn gpui_masks_have_ink_and_negative_space_at_shell_sizes() {
+        use gpui_kit::{DevicePixels, SvgRenderer, SvgSize, size};
+        use std::sync::Arc;
+        let renderer = SvgRenderer::new(Arc::new(()));
+        for &id in IconId::ALL {
+            let tree = renderer.parse_svg(id.bytes()).unwrap();
+            for logical in [16_f32, 17., 18., 20.] {
+                for scale in [1., 1.25, 1.5, 2.] {
+                    let side = DevicePixels((logical * scale).round() as i32);
+                    let frame = renderer
+                        .render_parsed(&tree, SvgSize::ExactSize(size(side, side)))
+                        .unwrap();
+                    assert_eq!(frame.size(0), size(side, side));
+                    let rgba = frame.as_bytes(0).unwrap();
+                    let ink: usize = rgba.chunks_exact(4).map(|p| usize::from(p[3])).sum();
+                    let coverage = ink as f32 / (255. * (side.0 * side.0) as f32);
+                    assert!(
+                        (0.01..0.92).contains(&coverage),
+                        "{id:?} at {side:?}: {coverage}"
+                    );
+                }
+            }
+        }
+    }
 }

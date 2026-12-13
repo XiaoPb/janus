@@ -10,6 +10,8 @@ ROOT = Path(__file__).resolve().parents[1]
 LIB = {
     "components::app_icon::tests": [
         "construct_controls_at_supported_sizes_and_contrasts",
+        "uncolored_shell_glyphs_bind_the_visible_parent_ink",
+        "gpui_masks_have_ink_and_negative_space_at_shell_sizes",
         "every_semantic_key_resolves_to_the_exact_offline_file",
     ],
     "pages::connect::mock_tests": [
