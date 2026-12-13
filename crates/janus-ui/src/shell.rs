@@ -37,14 +37,7 @@ impl JanusApp {
         }
         if self.route == Route::Plot {
             let w = &self.plot_workspace;
-            let mut items = vec![];
-            if w.has_csv() {
-                items.push((1, "CSV".to_string()));
-            }
-            if w.has_live() {
-                items.push((2, "Live".to_string()));
-            }
-            return Tabs::from_items(items, Some(w.active_tab() as u64));
+            return Tabs::from_items(w.tabs(), Some(w.active_tab() as u64));
         }
         Tabs::default()
     }

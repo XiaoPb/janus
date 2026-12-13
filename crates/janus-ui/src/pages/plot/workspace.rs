@@ -9,7 +9,7 @@ use gpui_kit::{
     component::{button::Button, input::Input, label::Label},
     div, px, rgb,
 };
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 type Cx<'a> = Context<'a, JanusApp>;
 type Field = Entity<InputState>;
@@ -20,13 +20,50 @@ struct Editor {
     original: i64,
 }
 
+const LIVE_TAB: usize = 2;
+const MAX_CSV_TABS: usize = 8;
+
+struct CsvTabs {
+    next: usize,
+    documents: BTreeMap<usize, (String, Document)>,
+}
+
+impl Default for CsvTabs {
+    fn default() -> Self {
+        Self {
+            next: 3,
+            documents: BTreeMap::new(),
+        }
+    }
+}
+
+impl CsvTabs {
+    fn insert(&mut self, label: String, data: Dataset) -> Result<usize, &'static str> {
+        if self.documents.len() >= MAX_CSV_TABS {
+            return Err("已达 8 个 CSV 标签上限，请先关闭一个标签");
+        }
+        let key = self.next;
+        self.next = self.next.checked_add(1).ok_or("CSV 标签编号已耗尽")?;
+        self.documents.insert(key, (label, Document::build(data)));
+        Ok(key)
+    }
+
+    fn close(&mut self, key: usize) -> Option<usize> {
+        self.documents.remove(&key);
+        self.documents
+            .range(key..)
+            .next()
+            .or_else(|| self.documents.iter().next_back())
+            .map(|(id, _)| *id)
+    }
+}
+
 pub struct PlotWorkspace {
     active: usize,
-    csv: Option<Document>,
+    csv: CsvTabs,
     live: Option<Document>,
     file: Import,
     title: String,
-    committed_title: String,
     preview: Preview,
     pending: bool,
     skip: Field,
@@ -88,11 +125,10 @@ impl PlotWorkspace {
         .detach();
         Self {
             active: 0,
-            csv: None,
+            csv: CsvTabs::default(),
             live: None,
             file,
             title: "Demo · Optical.csv".into(),
-            committed_title: String::new(),
             preview: Preview::default(),
             pending: false,
             skip,
@@ -108,47 +144,54 @@ impl PlotWorkspace {
     pub fn active_tab(&self) -> usize {
         self.active
     }
-    pub fn has_csv(&self) -> bool {
-        self.csv.is_some()
-    }
-    pub fn has_live(&self) -> bool {
-        self.live.is_some()
+    pub fn tabs(&self) -> Vec<(u64, String)> {
+        let mut items: Vec<_> = self
+            .csv
+            .documents
+            .iter()
+            .map(|(id, (name, _))| (*id as u64, name.clone()))
+            .collect();
+        if self.live.is_some() {
+            items.push((LIVE_TAB as u64, "Live · Mock".into()));
+        }
+        items
     }
     pub fn select_tab(&mut self, index: usize) {
-        if index == 0 || index == 1 && self.has_csv() || index == 2 && self.has_live() {
+        if index == 0
+            || index == LIVE_TAB && self.live.is_some()
+            || self.csv.documents.contains_key(&index)
+        {
             self.active = index;
             self.editor = None;
             self.error = None;
         }
     }
     pub fn close_tab(&mut self, index: usize) {
-        match index {
-            1 => self.csv = None,
-            2 => self.live = None,
-            _ => return,
-        }
-        if self.active == index {
-            self.select_tab(if self.has_csv() {
-                1
-            } else if self.has_live() {
-                2
-            } else {
-                0
-            })
+        let same = self.active == index;
+        let next = if index == LIVE_TAB {
+            self.live = None;
+            self.csv.documents.keys().next_back().copied()
+        } else if self.csv.documents.contains_key(&index) {
+            self.csv.close(index)
+        } else {
+            return;
+        };
+        if same {
+            self.select_tab(next.or(self.live.as_ref().map(|_| LIVE_TAB)).unwrap_or(0));
         }
     }
     fn current(&self) -> Option<&Document> {
-        match self.active {
-            1 => self.csv.as_ref(),
-            2 => self.live.as_ref(),
-            _ => None,
+        if self.active == LIVE_TAB {
+            self.live.as_ref()
+        } else {
+            self.csv.documents.get(&self.active).map(|(_, doc)| doc)
         }
     }
     fn current_mut(&mut self) -> Option<&mut Document> {
-        match self.active {
-            1 => self.csv.as_mut(),
-            2 => self.live.as_mut(),
-            _ => None,
+        if self.active == LIVE_TAB {
+            self.live.as_mut()
+        } else {
+            self.csv.documents.get_mut(&self.active).map(|(_, doc)| doc)
         }
     }
     fn invalidate(&mut self) {
@@ -247,13 +290,22 @@ impl PlotWorkspace {
         .detach();
     }
     fn play(&mut self, cx: &mut Cx<'_>) {
-        let Some(doc) = &mut self.csv else { return };
+        let id = self.active;
+        let Some((_, current)) = self.csv.documents.get(&id) else {
+            return;
+        };
+        let toggle_pause = current.running;
         self.playback += 1;
         let generation = self.playback;
-        if doc.running {
+        for (_, doc) in self.csv.documents.values_mut() {
             doc.running = false;
+        }
+        if toggle_pause {
             return;
         }
+        let Some((_, doc)) = self.csv.documents.get_mut(&id) else {
+            return;
+        };
         let Some(rate) = doc.time_base() else { return };
         let (a, b) = doc.data.extent();
         if doc.elapsed >= (b - a) as f64 / rate {
@@ -273,12 +325,14 @@ impl PlotWorkspace {
                     if w.playback != generation {
                         return false;
                     }
-                    let Some(doc) = &mut w.csv else { return false };
+                    let Some((_, doc)) = w.csv.documents.get_mut(&id) else {
+                        return false;
+                    };
                     if !doc.running {
                         return false;
                     }
                     doc.tick((now - last).as_secs_f64());
-                    if w.active == 1 {
+                    if w.active == id {
                         cx.notify();
                     }
                     doc.running
@@ -465,17 +519,19 @@ fn source_page(w: &PlotWorkspace, t: Tokens, cx: &mut Cx<'_>) -> AnyElement {
                 )))
                 .child(button(
                     "commit",
-                    if w.has_csv() {
-                        "替换现有 CSV"
-                    } else {
-                        "打开数据集"
-                    },
+                    "打开为新 CSV 标签",
                     cx,
                     |w, _, _| {
+                        if w.csv.documents.len() >= MAX_CSV_TABS {
+                            w.preview.error =
+                                Some("已达 8 个 CSV 标签上限，请先关闭一个标签".into());
+                            return;
+                        }
                         if let Some(data) = w.preview.take() {
-                            w.committed_title = w.title.clone();
-                            w.csv = Some(Document::build(data));
-                            w.select_tab(1);
+                            match w.csv.insert(w.title.clone(), data) {
+                                Ok(id) => w.select_tab(id),
+                                Err(e) => w.preview.error = Some(e.into()),
+                            }
                         }
                     },
                 ))
@@ -922,11 +978,13 @@ pub fn render(
         return root.child(source_page(w, t, cx)).into_any_element();
     };
     let mut header = row()
-        .child(label(if w.active == 1 {
-            w.committed_title.clone()
-        } else {
-            "Mock / gateway   ·   lab/a/data   ·   Telemetry v1   ·   temp".into()
-        }))
+        .child(label(
+            if let Some((title, _)) = w.csv.documents.get(&w.active) {
+                title.clone()
+            } else {
+                "Mock / gateway   ·   lab/a/data   ·   Telemetry v1   ·   temp".into()
+            },
+        ))
         .child(div().flex_1());
     if w.active == 2 {
         header = header
@@ -948,7 +1006,7 @@ pub fn render(
                 d.latest()
             }));
     }
-    if w.active == 1 {
+    if w.csv.documents.contains_key(&w.active) {
         if d.time_base().is_some() {
             header = header
                 .child(label(format!("{:.2} s", d.elapsed)))
@@ -959,12 +1017,12 @@ pub fn render(
                     |w, _, cx| w.play(cx),
                 ))
                 .child(button("stop", "停止", cx, |w, _, _| {
-                    if let Some(doc) = &mut w.csv {
+                    if let Some(doc) = w.current_mut() {
                         doc.stop()
                     }
                 }))
                 .child(button("speed", format!("{}×", d.speed), cx, |w, _, _| {
-                    if let Some(doc) = &mut w.csv {
+                    if let Some(doc) = w.current_mut() {
                         doc.speed = if doc.speed >= 2. { 0.5 } else { doc.speed * 2. }
                     }
                 }))
@@ -977,7 +1035,7 @@ pub fn render(
                     },
                     cx,
                     |w, _, _| {
-                        if let Some(doc) = &mut w.csv {
+                        if let Some(doc) = w.current_mut() {
                             doc.repeat = !doc.repeat
                         }
                     },
@@ -1027,4 +1085,28 @@ pub fn render(
         );
     }
     root.into_any_element()
+}
+
+#[cfg(test)]
+mod csv_tab_tests {
+    use super::*;
+
+    #[test]
+    fn opening_and_closing_csv_tabs_does_not_replace_existing_data_or_reuse_ids() {
+        let mut tabs = CsvTabs::default();
+        let data = || {
+            Import::picked("time,value\n0,11\n1,12\n2,13".into())
+                .parse()
+                .unwrap()
+        };
+        let a = tabs.insert("same.csv".into(), data()).unwrap();
+        let b = tabs.insert("same.csv".into(), data()).unwrap();
+        assert_ne!(a, b);
+        tabs.documents.get_mut(&a).unwrap().1.paused = true;
+        assert!(!tabs.documents[&b].1.paused);
+        assert_eq!(tabs.close(b), Some(a));
+        let c = tabs.insert("another.csv".into(), data()).unwrap();
+        assert!(c > b);
+        assert_eq!(tabs.documents[&a].0, "same.csv");
+    }
 }
