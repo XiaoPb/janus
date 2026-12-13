@@ -80,6 +80,7 @@ pub(super) struct Landing {
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
 pub(super) enum Panel {
     Recorder,
+    Certificate,
     Config,
     Gatt,
     Subscriptions,
@@ -257,6 +258,15 @@ impl Session {
         } else {
             None
         }
+    }
+    /// Only the synthetic rejected hostname fixture has certificate diagnostics.
+    pub fn mqtt_tls_failure(&self) -> Option<&'static str> {
+        (self.kind == "mqtt"
+            && !self.online
+            && self.target == 2
+            && self.profile.tls
+            && self.profile.host == "broker.example.org")
+            .then_some("TLS 主机名校验失败：证书与 broker.example.org 不匹配，未发送凭据。")
     }
     pub fn listener(&self) -> bool {
         self.kind == "tcp" && self.target == 1
@@ -507,7 +517,10 @@ impl Session {
     pub fn reconnect(&mut self) {
         // A failed-open draft cannot turn a deterministic rejection into
         // a connected device merely by clicking Reconnect.
-        if let Some(reason) = targets(self.kind)[self.target].failure {
+        if let Some(reason) = self
+            .mqtt_tls_failure()
+            .or(targets(self.kind)[self.target].failure)
+        {
             self.error = reason;
             return;
         }

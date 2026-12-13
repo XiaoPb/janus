@@ -126,6 +126,17 @@ pub(super) fn tr(english: bool, v: &str) -> &str {
         "已断开" => "Disconnected",
         "打开失败" => "Open failed",
         "检查端口" => "Check port",
+        "检查证书" => "Check certificate",
+        "连接失败" => "Connection failed",
+        "TLS · 校验失败" => "TLS · Verification failed",
+        "TLS 主机名校验失败：证书与 broker.example.org 不匹配，未发送凭据。" => {
+            "TLS hostname mismatch: broker.example.org. No credentials sent."
+        }
+        "检查证书 · 只读模拟" => "Check certificate · Read-only mock",
+        "请核对代理地址和证书中的主机名。未建立连接，未发送凭据。" => {
+            "Check the broker address and the certificate hostname. Not connected. No credentials sent."
+        }
+        "返回收发" => "Back to terminal",
         "COM5 打开失败：访问被拒绝。请检查权限和占用情况。" => {
             "COM5 open failed: access denied. Check permissions and port use."
         }

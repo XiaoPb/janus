@@ -318,7 +318,7 @@ fn retain_failed_draft(mock: &mut Mock, scene: Scene, id: u64, profile: Profile)
     s.lost();
     s.error = match k {
         "uart" => land.message,
-        "mqtt" => "TLS 主机名校验失败：证书与 broker.example.org 不匹配，未发送凭据。",
+        "mqtt" => s.mqtt_tls_failure().unwrap_or(land.message),
         _ => return false,
     };
     s.panel = Some(Panel::Config);

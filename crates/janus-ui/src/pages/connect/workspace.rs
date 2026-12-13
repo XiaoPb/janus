@@ -226,6 +226,20 @@ impl DeviceWorkspace {
         true
     }
 
+    fn inspect_certificate(&mut self, id: u64, epoch: u64) -> bool {
+        if self.active_tab("mqtt") != Some(id) {
+            return false;
+        }
+        let Some(s) = self.mock.sessions.get_mut(&id) else {
+            return false;
+        };
+        if s.epoch != epoch || s.panel.is_some() || s.mqtt_tls_failure().is_none() {
+            return false;
+        }
+        s.panel = Some(Panel::Certificate);
+        true
+    }
+
     fn check_uart_port(&mut self, id: u64, epoch: u64) -> bool {
         let Some(session) = self.mock.sessions.get(&id) else {
             return false;
@@ -337,6 +351,8 @@ impl DeviceWorkspace {
                 en,
                 if s.uart_open_failure().is_some() {
                     "打开失败"
+                } else if s.mqtt_tls_failure().is_some() {
+                    "连接失败"
                 } else if !s.online {
                     "已断开"
                 } else if s.listener() {
@@ -475,6 +491,12 @@ impl DeviceWorkspace {
             return;
         };
         if epoch != s.epoch {
+            return;
+        }
+        if s.panel == Some(Panel::Certificate) {
+            if matches!(act, Action::Dismiss) {
+                s.panel = None;
+            }
             return;
         }
         let panel_action = match s.panel {
@@ -709,6 +731,9 @@ impl DeviceWorkspace {
                     s.receipt = "代理已确认 · 非业务应答";
                 }
             }
+            Action::CheckCertificate => {
+                self.inspect_certificate(id, epoch);
+            }
             Action::CheckPort => {
                 self.check_uart_port(id, epoch);
             }
@@ -852,6 +877,7 @@ enum Action {
     Connection,
     Config,
     CheckPort,
+    CheckCertificate,
     Advanced,
     Gatt,
     Subscriptions,
@@ -1504,7 +1530,23 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
         .rounded_lg()
         .max_w(px(610.));
     let b = |act, n: &str, off, cx: &mut Cx<'_>| action(s, act, tr(en, n), off, cx);
-    if s.panel == Some(Panel::Gatt) {
+    if s.panel == Some(Panel::Certificate) {
+        content = content
+            .child(text(tr(en, "检查证书 · 只读模拟"), t.ink))
+            .child(text(
+                format!("{}:{} · TLS", s.profile.host, s.profile.port),
+                t.ink,
+            ))
+            .child(text(tr(en, s.mqtt_tls_failure().unwrap_or("")), t.danger))
+            .child(text(
+                tr(
+                    en,
+                    "请核对代理地址和证书中的主机名。未建立连接，未发送凭据。",
+                ),
+                t.ink_muted,
+            ))
+            .child(b(Action::Dismiss, "返回收发", false, cx));
+    } else if s.panel == Some(Panel::Gatt) {
         let (service, rx, tx) = if s.target == 1 {
             ("FFE0", "FFE1", "FFE2")
         } else {
@@ -1818,7 +1860,9 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                 tr(
                     en,
                     if s.error.is_empty() {
-                        s.uart_open_failure().unwrap_or("")
+                        s.uart_open_failure()
+                            .or_else(|| s.mqtt_tls_failure())
+                            .unwrap_or("")
                     } else {
                         s.error
                     },
@@ -2804,6 +2848,12 @@ fn terminal(
                 .child(text(tr(en, reason), t.danger))
                 .child(tool(Action::CheckPort, "检查端口", false, cx)),
         );
+    } else if let Some(reason) = s.mqtt_tls_failure() {
+        page = page.child(
+            terminal_row()
+                .child(text(tr(en, reason), t.danger))
+                .child(tool(Action::CheckCertificate, "检查证书", false, cx)),
+        );
     } else if !s.online {
         page = page.child(
             text(
@@ -2828,7 +2878,10 @@ fn terminal(
             notice
         })
     }
-    if !s.error.is_empty() && s.uart_open_failure() != Some(s.error) {
+    if !s.error.is_empty()
+        && s.uart_open_failure() != Some(s.error)
+        && s.mqtt_tls_failure() != Some(s.error)
+    {
         page = page.child(if s.listener() && s.error == Session::PEER_CLOSED {
             text(tr(en, Session::PEER_CLOSED).to_owned(), t.warn).px_3()
         } else {
@@ -3240,6 +3293,41 @@ mod defaults_tests {
             ui.status("uart", Language::SimplifiedChinese)
                 .contains("打开失败")
         );
+    }
+    #[test]
+    fn rejected_mqtt_certificate_inspection_is_scoped_and_read_only() {
+        let mut ui = DeviceWorkspace::default();
+        let mut session = Session::new(15, "mqtt", 2);
+        let mut p = Profile::sample("mqtt", 2);
+        p.host = "broker.example.org".into();
+        session.configure(p.clone());
+        session.lost();
+        session.saved_draft = "keep me".into();
+        session.reconnect();
+        assert_eq!(session.error, session.mqtt_tls_failure().unwrap());
+        session.error = "";
+        let epoch = session.epoch;
+        ui.mock.sessions.insert(15, session);
+        assert!(!ui.inspect_certificate(15, epoch));
+        ui.select_tab("mqtt", Some(15));
+        assert!(
+            ui.status("mqtt", Language::English)
+                .contains("Connection failed")
+        );
+        assert!(!ui.inspect_certificate(15, epoch + 1));
+        ui.mock.sessions.get_mut(&15).unwrap().panel = Some(Panel::Config);
+        assert!(!ui.inspect_certificate(15, epoch));
+        ui.mock.sessions.get_mut(&15).unwrap().panel = None;
+        assert!(ui.inspect_certificate(15, epoch));
+        let s = &ui.mock.sessions[&15];
+        assert_eq!(s.panel, Some(Panel::Certificate));
+        assert_eq!(s.profile, p);
+        assert_eq!(s.saved_draft, "keep me");
+        assert!(!s.online && s.tx == 0 && s.rx == 0 && ui.requests.is_empty());
+        assert!(s.mqtt_tls_failure().unwrap().contains("未发送凭据"));
+        let mut ordinary = Session::new(17, "mqtt", 0);
+        ordinary.disconnect();
+        assert!(ordinary.mqtt_tls_failure().is_none());
     }
     #[test]
     fn ordinary_disconnect_is_not_an_open_failure() {
