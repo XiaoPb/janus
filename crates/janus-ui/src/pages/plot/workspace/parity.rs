@@ -18,6 +18,7 @@ const SCENES: &[&str] = &[
     "plot-config-acc",
     "plot-limit",
     "plot-three",
+    "plot-switch",
     "plot-switched",
     "plot-zoom",
     "plot-four",
@@ -110,9 +111,17 @@ fn stage_chart(doc: &mut Document, id: &str) -> bool {
         }
         "plot-shared" => first.shared = true,
         "plot-y-acc" => second.shared = true,
-        "plot-switched" => {
-            first.assign(3);
-            first.assign(4);
+        "plot-switch" | "plot-switched" => {
+            first.configure = true;
+            if !first.draft_replacement(3, 4, doc.data.names.len()) {
+                return false;
+            }
+            if id == "plot-switched" {
+                first.configure = false;
+                if !first.apply_replacement(doc.data.names.len()) {
+                    return false;
+                }
+            }
         }
         "plot-zoom" => doc.navigate(0, 100, 300),
         "plot-independent" => {
@@ -242,7 +251,6 @@ mod tests {
             "plot-failure",
             "plot-ready",
             "plot-more",
-            "plot-switch",
             "plot-unknown",
             "",
         ] {
@@ -270,6 +278,14 @@ mod tests {
             let mut doc = Document::build(input(id).parse().unwrap());
             assert!(stage_chart(&mut doc, id), "{id}");
             match *id {
+                "plot-switch" => {
+                    assert_eq!(doc.charts[0].replacement, Some((3, 4)));
+                    assert_eq!(doc.charts[0].lines[3].col, 3);
+                }
+                "plot-switched" => {
+                    assert_eq!(doc.charts[0].replacement, None);
+                    assert_eq!(doc.charts[0].lines[3].col, 4);
+                }
                 "plot-aligned" => assert_eq!(doc.charts[0].lines[0].delta, 8),
                 "plot-zoom" => assert!(doc.charts.iter().all(|c| c.range == (100, 300))),
                 "plot-independent" => assert_ne!(doc.charts[0].range, doc.charts[1].range),

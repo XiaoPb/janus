@@ -1867,7 +1867,23 @@ fn render_chart(
         (_, _, true) => "Separate Y",
         (_, _, false) => "独立 Y 轴",
     };
-    let unit_name = axis_unit(d, c).unwrap_or("—");
+    let unit_name = axis_unit(d, c).unwrap_or_else(|| {
+        if d.is_example
+            && c.lines
+                .iter()
+                .any(|l| d.data.names[l.col].starts_with("Acc"))
+            && c.lines.iter().any(|l| {
+                matches!(
+                    d.data.names[l.col].as_str(),
+                    "Green" | "IR" | "Red" | "Blue"
+                )
+            })
+        {
+            "ADC / g"
+        } else {
+            "—"
+        }
+    });
     let visible_samples =
         d.data.x.partition_point(|&v| v < b) - d.data.x.partition_point(|&v| v < a);
     let toggle = move |w: &mut PlotWorkspace, _: &mut Window, _: &mut Cx<'_>| {
@@ -1875,6 +1891,7 @@ fn render_chart(
         let opening = !doc.charts[id].configure;
         for chart in &mut doc.charts {
             chart.configure = false;
+            chart.replacement = None;
             chart.height_picker = false;
         }
         doc.charts[id].configure = opening;
@@ -2023,23 +2040,111 @@ fn render_chart(
         body = body.child(sizes);
     }
     if c.configure {
-        let mut choices = row();
-        for (col, name) in d.data.names.iter().enumerate() {
-            let active = c.lines.iter().any(|l| l.col == col);
-            choices = choices.child(button(
-                &format!("{prefix}-assign-{col}"),
-                format!("{} {name}", if active { "−" } else { "+" }),
-                cx,
-                move |w, _, _| {
-                    w.editor = None;
-                    w.error = None;
-                    let doc = w.current_mut().unwrap();
-                    doc.charts[id].assign(col);
-                    doc.output = None;
-                },
-            ));
+        let candidates: Vec<_> = (0..d.data.names.len())
+            .filter(|&col| !c.lines.iter().any(|l| l.col == col))
+            .collect();
+        if let Some((old, new)) = c.replacement {
+            let mut choose = row()
+                .gap_1()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
+                    "{} {}  →  {}",
+                    if en { "Replace" } else { "替换" },
+                    d.data.names[old],
+                    d.data.names[new]
+                )));
+            for col in candidates {
+                let control = button(
+                    &format!("{prefix}-pick-{col}"),
+                    d.data.names[col].clone(),
+                    cx,
+                    move |w, _, _| {
+                        if let Some(doc) = w.current_mut() {
+                            doc.charts[id].draft_replacement(old, col, doc.data.names.len());
+                        }
+                    },
+                );
+                choose = choose.child(if new == col {
+                    control.primary()
+                } else {
+                    control
+                });
+            }
+            body = body.child(
+                choose
+                    .child(div().flex_1())
+                    .child(button(
+                        &format!("{prefix}-leave-swap"),
+                        if en { "Cancel" } else { "取消" },
+                        cx,
+                        move |w, _, _| {
+                            if let Some(doc) = w.current_mut() {
+                                doc.charts[id].replacement = None;
+                            }
+                        },
+                    ))
+                    .child(
+                        button(
+                            &format!("{prefix}-apply-swap"),
+                            if en { "Apply" } else { "应用配置" },
+                            cx,
+                            move |w, _, _| {
+                                w.editor = None;
+                                w.error = None;
+                                if let Some(doc) = w.current_mut()
+                                    && doc.charts[id].apply_replacement(doc.data.names.len())
+                                {
+                                    doc.charts[id].configure = false;
+                                    doc.output = None;
+                                }
+                            },
+                        )
+                        .primary(),
+                    ),
+            );
+        } else {
+            let mut choices = row();
+            for (col, name) in d.data.names.iter().enumerate() {
+                let active = c.lines.iter().any(|l| l.col == col);
+                choices = choices.child(button(
+                    &format!("{prefix}-assign-{col}"),
+                    format!("{} {name}", if active { "−" } else { "+" }),
+                    cx,
+                    move |w, _, _| {
+                        w.editor = None;
+                        w.error = None;
+                        let doc = w.current_mut().unwrap();
+                        doc.charts[id].assign(col);
+                        doc.output = None;
+                    },
+                ));
+            }
+            body = body.child(choices);
+            if let Some(&candidate) = candidates.first() {
+                let mut replacements = row().gap_1();
+                for line in &c.lines {
+                    let old = line.col;
+                    replacements = replacements.child(button(
+                        &format!("{prefix}-swap-{old}"),
+                        format!(
+                            "{} {}",
+                            if en { "Replace" } else { "替换" },
+                            d.data.names[old]
+                        ),
+                        cx,
+                        move |w, _, _| {
+                            if let Some(doc) = w.current_mut() {
+                                doc.charts[id].draft_replacement(
+                                    old,
+                                    candidate,
+                                    doc.data.names.len(),
+                                );
+                            }
+                        },
+                    ));
+                }
+                body = body.child(replacements);
+            }
         }
-        body = body.child(choices);
         let mut axis = row().child(button(
             &format!("{prefix}-share"),
             if c.shared {
@@ -2352,7 +2457,7 @@ fn render_chart(
                 doc.output = Some(text);
             },
         ));
-        if c.tools || c.configure {
+        if c.tools || c.configure && c.replacement.is_none() {
             body = body.child(bar);
         }
         if let Some(selection) = c.selection.filter(|_| line.visible) {

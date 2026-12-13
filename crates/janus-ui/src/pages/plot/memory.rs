@@ -577,6 +577,7 @@ pub(super) struct Chart {
     pub box_zoom: bool,
     pub height: f32,
     pub height_picker: bool,
+    pub replacement: Option<(usize, usize)>,
     pub history: Vec<(i64, i64)>,
     pub error: Option<String>,
     pub selection: Option<(i64, i64)>,
@@ -596,6 +597,7 @@ impl Chart {
             box_zoom: false,
             height: 116.,
             height_picker: false,
+            replacement: None,
             history: vec![],
             error: None,
             selection: None,
@@ -636,7 +638,37 @@ impl Chart {
             self.lines[..=i].rotate_right(1);
         }
     }
+    pub fn draft_replacement(&mut self, old: usize, new: usize, total: usize) -> bool {
+        if new >= total
+            || old >= total
+            || !self.lines.iter().any(|l| l.col == old)
+            || self.lines.iter().any(|l| l.col == new)
+        {
+            return false;
+        }
+        self.error = None;
+        self.replacement = Some((old, new));
+        true
+    }
+    pub fn apply_replacement(&mut self, total: usize) -> bool {
+        let Some((old, new)) = self.replacement.take() else {
+            return false;
+        };
+        if new >= total || self.lines.iter().any(|l| l.col == new) {
+            return false;
+        }
+        let Some(slot) = self.lines.iter_mut().find(|l| l.col == old) else {
+            return false;
+        };
+        *slot = Line::new(new);
+        self.shared = false;
+        self.selection = None;
+        self.cursor = None;
+        self.error = None;
+        true
+    }
     pub fn assign(&mut self, col: usize) {
+        self.replacement = None;
         self.shared = false;
         self.error = None;
         if let Some(i) = self.lines.iter().position(|l| l.col == col) {
@@ -1016,6 +1048,30 @@ mod tests {
         f.raw = "1,".repeat(64) + "1";
         f.header = false;
         assert!(f.parse().unwrap_err().contains("64"));
+    }
+    #[test]
+    fn replacing_a_line_is_a_local_transaction() {
+        let mut d = Document::build(Import::sample().parse().unwrap());
+        let c = &mut d.charts[0];
+        c.lines[3].delta = 8;
+        c.lines[0].delta = 3;
+        c.range = (1, 10);
+        assert!(!c.draft_replacement(3, 2, 7));
+        assert!(!c.draft_replacement(3, 7, 7));
+        assert!(c.draft_replacement(3, 4, 7));
+        assert_eq!(c.lines[3].col, 3);
+        c.replacement = None;
+        assert!(!c.apply_replacement(7));
+        assert_eq!(c.lines[3].delta, 8);
+        assert!(c.draft_replacement(3, 4, 7));
+        assert!(c.apply_replacement(7));
+        assert_eq!(c.lines[3].col, 4);
+        assert_eq!(c.lines[3].delta, 0);
+        assert_eq!(c.lines[0].delta, 3);
+        assert_eq!(c.range, (1, 10));
+        assert_eq!(c.lines.len(), 4);
+        assert_eq!(d.charts[1].lines[0].col, 4);
+        assert_eq!(d.charts[1].range, (0, 600));
     }
     #[test]
     fn solo_and_order_preserve_identifiers_and_offsets() {
