@@ -102,7 +102,7 @@ pub(super) fn log_text(s: &Session, query: &str, clock: impl Fn(u64) -> String) 
 }
 
 pub(super) struct LiveLog {
-    editor: Entity<TextareaState>,
+    pub(super) editor: Entity<TextareaState>,
     key: Option<Key>,
     first: Option<u64>,
     holding: bool,
@@ -125,7 +125,7 @@ fn has_selection(state: &TextareaState) -> bool {
 
 impl LiveLog {
     pub(super) fn new(id: u64, window: &mut Window, cx: &mut Cx<'_>) -> Self {
-        let editor = cx.new(|cx| TextareaState::new(window, cx).rows(8));
+        let editor = cx.new(|cx| TextareaState::new(window, cx).rows(1));
         // Selection changes do not change the projection key. In particular,
         // clearing one must wake a quiet session without waiting for more I/O.
         cx.observe(&editor, move |app, editor, cx| {
@@ -364,6 +364,82 @@ impl DeviceWorkspace {
 }
 
 impl DeviceWorkspace {
+    /// Draw the complete BLE shell. In particular, compare actual child bounds
+    /// against the status bar, not the editor's requested height.
+    pub(crate) fn smoke_composer(
+        app: &Entity<JanusApp>,
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+    ) {
+        assert!(app.read(cx).is_mock());
+        let probe: ComposerProbe = Default::default();
+        let (editor, draft) = app.update(cx, |m, cx| {
+            m.rail.compact = false;
+            m.set_language_choice(Language::English, cx);
+            m.goto(crate::Route::Ble);
+            assert!(m.devices_ui.stage_scene("ble-second", window, cx));
+            let ui = &mut m.devices_ui;
+            ui.composer_probe = Some(probe.clone());
+            let f = &ui.fields[&ui.active_tab("ble").unwrap()];
+            (f.log.editor.clone(), f.draft.clone())
+        });
+        for expanded in [false, true] {
+            app.update(cx, |m, cx| {
+                let ui = &mut m.devices_ui;
+                let id = ui.active_tab("ble").unwrap();
+                ui.mock.sessions.get_mut(&id).unwrap().extras = expanded;
+                cx.notify();
+            });
+            let mut data = Vec::new();
+            for rows in [1, 3, 6, 8, 1] {
+                draft.update(cx, |state, cx| {
+                    state.set_value(vec!["READ"; rows].join("\n"), window, cx);
+                });
+                for _ in 0..5 {
+                    probe.set(None);
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                }
+                let (input, send) = probe.take().expect("composer drawn");
+                let status = app.read(cx).layout_probe.as_ref().unwrap().status_top();
+                let bottom = f32::from(input.bottom());
+                let send_bottom = f32::from(send.bottom());
+                let height = f32::from(input.size.height);
+                let log = f32::from(editor.read(cx).input_bounds().size.height);
+                eprintln!(
+                    "JANUS_COMPOSER expanded={expanded} rows={rows} log_h={log} height={height} bottom={bottom} send_bottom={send_bottom} status_top={status}"
+                );
+                assert!(bottom < status && (bottom - send_bottom).abs() <= 1.);
+                assert!(height <= composer_height(rows) + 1. && height >= 29.);
+                assert!((f32::from(send.size.height) - composer_height(1)).abs() <= 1.);
+                assert!(log >= LOG_VIEWPORT_MIN - 1.);
+                // A short editor must not waste enough space for another row.
+                if height + 1. < composer_height(rows) {
+                    assert!(log < LOG_VIEWPORT_MIN + COMPOSER_LINE + 1.);
+                }
+                if rows == 8 {
+                    draft.update(cx, |state, cx| state.set_scroll_y_f64(-1e9, cx));
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    assert!(draft.read(cx).scroll_y_f64() < 0.);
+                    assert_eq!(draft.read(cx).value().lines().count(), rows);
+                }
+                data.push((log, bottom));
+            }
+            let [(one, bottom), (three, _), (six, _), (eight, _), (reset, _)] = data[..] else {
+                unreachable!()
+            };
+            assert!(
+                one + 1. >= three
+                    && three + 1. >= six
+                    && (six - eight).abs() <= 1.
+                    && (one - reset).abs() <= 1.
+            );
+            assert!(data.iter().all(|(_, b)| (b - bottom).abs() <= 1.));
+        }
+        app.update(cx, |m, _| m.devices_ui.composer_probe = None);
+    }
+
     /// Hidden GPUI smoke only. Send no system events; leave clipboard untouched.
     pub(crate) fn smoke_live_log(
         app: &Entity<JanusApp>,

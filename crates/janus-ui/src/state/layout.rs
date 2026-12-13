@@ -66,6 +66,13 @@ impl LayoutProbe {
             );
         }
     }
+    pub(crate) fn status_top(&self) -> f32 {
+        self.0.borrow()[Part::Status as usize]
+            .expect("status measured")
+            .origin
+            .y
+            .into()
+    }
     pub fn report(&self, window: &Window, route: Route, compact: bool) {
         self.check_toggle(window, if compact { 56. } else { 220. }, compact);
         let [slot, pin, rail, frame, body, status, shell, ..] = self.0.take();

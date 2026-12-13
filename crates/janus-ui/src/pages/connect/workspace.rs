@@ -101,6 +101,7 @@ struct Fields {
     query: Entity<InputState>,
     modal_focus: FocusHandle,
     draft: Entity<TextareaState>,
+    composer_limit: std::rc::Rc<std::cell::Cell<usize>>,
     filter: Entity<InputState>,
 
     config: Entity<InputState>,
@@ -154,6 +155,7 @@ pub struct DeviceWorkspace {
     fields: BTreeMap<u64, Fields>,
     requests: BTreeMap<&'static str, (u64, Instant, MockDefaults)>,
     last: Option<Instant>,
+    composer_probe: Option<ComposerProbe>,
 }
 impl DeviceWorkspace {
     pub fn ensure_searches(&mut self, window: &mut Window, cx: &mut Context<JanusApp>) {
@@ -414,6 +416,7 @@ impl DeviceWorkspace {
                 log: live_log::LiveLog::new(id, w, cx),
                 modal_focus: cx.focus_handle(),
                 draft,
+                composer_limit: std::rc::Rc::new(std::cell::Cell::new(COMPOSER_MAX_ROWS)),
                 filter,
                 config,
                 folder,
@@ -2119,6 +2122,13 @@ fn export_sample(s: &Session, query: &str) -> (usize, String) {
 // Keep the editor on its intrinsic auto-grow path, never pin its current height.
 const COMPOSER_MAX_ROWS: usize = 6;
 const COMPOSER_LINE: f32 = 24.;
+const LOG_VIEWPORT_MIN: f32 = 96.;
+
+fn composer_limit(log_height: f32, input_height: f32) -> usize {
+    let room = (log_height + input_height - LOG_VIEWPORT_MIN - composer_height(1)).max(0.);
+    (1 + (room / COMPOSER_LINE).floor() as usize).min(COMPOSER_MAX_ROWS)
+}
+
 const fn composer_height(rows: usize) -> f32 {
     let visible = if rows == 0 {
         1
@@ -2226,7 +2236,17 @@ fn route_caption(s: &Session, en: bool) -> String {
     }
 }
 
-fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
+type NativeBox = gpui_kit::Bounds<gpui_kit::Pixels>;
+type ComposerProbe = std::rc::Rc<std::cell::Cell<Option<(NativeBox, NativeBox)>>>;
+
+fn terminal(
+    s: &Session,
+    f: &Fields,
+    t: &Tokens,
+    en: bool,
+    probe: Option<&ComposerProbe>,
+    cx: &mut Cx<'_>,
+) -> AnyElement {
     let b = |act, n: &str, off, cx: &mut Cx<'_>| action(s, act, tr(en, n), off, cx);
     let tool = |act, n: &str, off, cx: &mut Cx<'_>| b(act, n, off, cx).h(px(28.));
     let bar = terminal_row()
@@ -2319,12 +2339,9 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
             .border_color(rgb(t.line))
             .bg(rgb(t.surface))
     };
-    let mut page = card()
-        .flex_grow(1.)
-        .flex_shrink_0()
-        .min_h(px(180.))
-        .overflow_hidden()
-        .child(bar);
+    // Budget the composer before the log. A zero flex basis keeps intrinsic
+    // Textarea measurements from forcing the send row outside the shell.
+    let mut page = card().flex_1().min_h_0().child(bar);
     if f.tools.finding {
         let count = f.log.matches;
         page = page.child(
@@ -2640,7 +2657,15 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
         cx.notify();
     });
 
-    page = page.child(f.log.view(s, en, t, cx).min_h(px(96.)));
+    page = page.child(
+        f.log
+            .view(s, en, t, cx)
+            .min_h(px(if f.composer_limit.get() == 1 {
+                LOG_VIEWPORT_MIN + 26.
+            } else {
+                40.
+            })),
+    );
     if s.dropped > 0 {
         page = page.child(text(format!("较早记录已淘汰 {} 行", s.dropped), t.warn))
     }
@@ -2663,10 +2688,12 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
     if !s.error.is_empty() {
         page = page.child(text(s.error, t.danger))
     }
-    let mut container = div()
-        .id("session-workspace")
-        .size_full()
-        .p_2()
+    // Normally the read-only editor is the only scroll owner. If the
+    // optional toolbars alone fill the upper pane, scroll it, not Send.
+    let mut upper = div()
+        .id(("session-upper", s.id))
+        .flex_1()
+        .min_h_0()
         .flex()
         .flex_col()
         .gap_2()
@@ -2698,13 +2725,37 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                     ),
             );
         }
-        container = container.child(menu);
+        upper = upper.child(menu);
     }
     let compose_button =
         |act, n: &str, off, cx: &mut Cx<'_>| b(act, n, off, cx).h(px(composer_height(1)));
-    let terminal = container
+    let probe = probe.cloned();
+    let limit = f.composer_limit.clone();
+    let draft = f.draft.clone();
+    let editor = f.log.editor.clone();
+    let composer = line().on_children_prepainted(move |children, window, cx| {
+        let Some(input) = children.get(2) else { return };
+        if let Some(probe) = &probe {
+            probe.set(children.get(2).copied().zip(children.last().copied()));
+        }
+        // Both panes have settled here. Their combined budget automatically
+        // reflects wrapping controls, locale, sidebar, DPI and window height.
+        let actual = f32::from(editor.read(cx).input_bounds().size.height);
+        let cap = composer_limit(actual, f32::from(input.size.height));
+        if limit.replace(cap) != cap {
+            draft.update(cx, |state, cx| state.set_auto_grow(1, cap, cx));
+            window.refresh();
+        }
+    });
+    let terminal = div()
+        .size_full()
+        .p_2()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(upper)
         .child(
-            line()
+            composer
                 .items_end()
                 .flex_shrink_0()
                 .p_2()
@@ -2812,7 +2863,14 @@ pub fn render_workspace_with_tokens(
     if let Some(id) = ui.active_tab(k)
         && let (Some(s), Some(fields)) = (ui.mock.sessions.get(&id), ui.fields.get(&id))
     {
-        return terminal(s, fields, &t, language == Language::English, cx);
+        return terminal(
+            s,
+            fields,
+            &t,
+            language == Language::English,
+            ui.composer_probe.as_ref(),
+            cx,
+        );
     }
     landing(ui, preferences, k, &t, language == Language::English, cx)
 }
@@ -2927,6 +2985,19 @@ mod defaults_tests {
                 assert_eq!(history_boundary("down", line, rows), line + 1 == rows);
             }
         }
+    }
+    #[test]
+    fn composer_reserves_visible_log_before_it_uses_another_row() {
+        for allowed in 1..=6 {
+            for visible in 1..=allowed {
+                let log = LOG_VIEWPORT_MIN + COMPOSER_LINE * (allowed - visible) as f32;
+                let input = composer_height(visible);
+                assert_eq!(composer_limit(log, input), allowed);
+                assert_eq!(composer_limit(log - 1., input), (allowed - 1).max(1));
+            }
+        }
+        assert_eq!(composer_limit(0., 30.), 1);
+        assert_eq!(composer_limit(900., 30.), 6);
     }
     #[test]
     fn composer_uses_one_to_six_visible_rows_even_after_reflow() {

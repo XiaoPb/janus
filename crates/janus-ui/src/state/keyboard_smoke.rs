@@ -222,4 +222,5 @@ pub(crate) fn exercise(app: &Entity<JanusApp>, window: &mut Window, cx: &mut App
         }
     }
     crate::pages::connect::DeviceWorkspace::smoke_live_log(app, window, cx);
+    crate::pages::connect::DeviceWorkspace::smoke_composer(app, window, cx);
 }
