@@ -61,7 +61,10 @@ fn decode(input: &str) -> Result<Vec<u8>, &'static str> {
 }
 fn hex(s: &str) -> Result<Vec<u8>, &'static str> {
     let input: String = s.split_ascii_whitespace().collect();
-    if input.is_empty() || !input.len().is_multiple_of(2) || !input.is_ascii() {
+    if input.is_empty()
+        || !input.len().is_multiple_of(2)
+        || !input.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return Err("请输入完整的 HEX 字节对。");
     }
     (0..input.len())
@@ -178,7 +181,7 @@ mod tests {
         for s in ["SGk", "SGk===", "SGk=SGk=", "=", "SGn="] {
             assert!(calculate(FromBase64, s).is_err())
         }
-        for s in ["0", "AAA", "ZZ", "FF", "0x11"] {
+        for s in ["0", "AAA", "ZZ", "FF", "0x11", "+1"] {
             assert!(calculate(HexToText, s).is_err())
         }
         assert!(calculate(Baud, "8000000 0 9600").is_err());

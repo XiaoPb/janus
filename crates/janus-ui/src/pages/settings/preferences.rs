@@ -253,6 +253,13 @@ pub fn diagnostic(version: &str, platform: &str, mock: bool) -> String {
         if mock { "Mock" } else { "Hardware" }
     )
 }
+/// UI-only boundary: never infer success from a copy request.
+pub fn copy_result(summary: &str, write: impl FnOnce(&str) -> Result<(), ()>) -> &'static str {
+    match write(summary) {
+        Ok(()) => "已复制诊断摘要。",
+        Err(()) => "未复制：剪贴板不可用，摘要仍可查看或重试。",
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,6 +327,17 @@ mod tests {
     }
     #[test]
     fn diagnostics_are_allowlisted() {
+        let s = diagnostic("1", "windows", true);
+        assert!(copy_result(&s, |_| Err(())).starts_with("未复制"));
+        let mut sink = String::new();
+        assert!(
+            copy_result(&s, |v| {
+                sink.push_str(v);
+                Ok(())
+            })
+            .starts_with("已复制")
+        );
+        assert_eq!(sink, s);
         assert_eq!(diagnostic("1", "windows", true), "Janus 1 · windows · Mock");
         assert_eq!(
             diagnostic("1", "windows", false),

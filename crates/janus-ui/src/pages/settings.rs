@@ -25,6 +25,7 @@ pub struct Preferences {
     path: Option<Entity<InputState>>,
     advanced: bool,
     summary: bool,
+    transfer: Option<&'static str>,
     license: bool,
 }
 impl Preferences {
@@ -387,13 +388,34 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                         .outline()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.preferences.summary = !this.preferences.summary;
+                            this.preferences.transfer = None;
                             cx.notify()
                         })),
                 );
             if prefs.summary {
                 body = body
-                    .child(note(t, summary))
-                    .child(note(t, "仅供预览。未接入复制或另存，不发送任何信息。"));
+                    .child(note(t, summary.clone()))
+                    .child(note(
+                        t,
+                        "离线演示：仅模拟复制失败，不访问系统剪贴板或发送信息。",
+                    ))
+                    .child(
+                        Button::new("mock-copy")
+                            .label(if prefs.transfer.is_some() {
+                                "重试模拟复制"
+                            } else {
+                                "模拟复制失败"
+                            })
+                            .outline()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.preferences.transfer =
+                                    Some(preferences::copy_result(&summary, |_| Err(())));
+                                cx.notify();
+                            })),
+                    );
+                if let Some(status) = prefs.transfer {
+                    body = body.child(note(t, status));
+                }
             }
             body = body.child(
                 Button::new("license")
