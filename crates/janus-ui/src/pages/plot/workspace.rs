@@ -1541,20 +1541,42 @@ fn chart_canvas(
             if let Ok(p) = grid.build() {
                 win.paint_path(p, rgb(t.line));
             }
-            for trace in traces {
-                let color = trace.color;
+            for trace in &traces {
                 let mut path = PathBuilder::stroke(px(if overview { 1. } else { 1.7 }));
-                for (x, y, start) in trace.points {
-                    let p = pos(x, y);
-                    if start {
-                        path.move_to(p);
-                        path.line_to(point(p.x + px(1.), p.y));
-                    } else {
-                        path.line_to(p);
+                for run in trace.runs().filter(|r| r.len() > 1) {
+                    path.move_to(pos(run[0].0, run[0].1));
+                    for &(x, y, _) in &run[1..] {
+                        path.line_to(pos(x, y));
                     }
                 }
                 if let Ok(p) = path.build() {
-                    win.paint_path(p, rgb(color));
+                    win.paint_path(p, rgb(trace.color));
+                }
+            }
+            // A move-only path paints nothing. Batch all isolated marks per trace,
+            // clipping at the edges without moving the actual sample coordinate.
+            let radius = px(if overview { 2. } else { 3.5 });
+            for trace in &traces {
+                let mut singles = trace.runs().filter(|r| r.len() == 1).peekable();
+                if singles.peek().is_none() {
+                    continue;
+                }
+                let mut marks = PathBuilder::stroke(px(if overview { 1.5 } else { 2. }));
+                for run in singles {
+                    let p = pos(run[0].0, run[0].1);
+                    marks.move_to(point((p.x - radius).max(bounds.origin.x), p.y));
+                    marks.line_to(point(
+                        (p.x + radius).min(bounds.origin.x + bounds.size.width),
+                        p.y,
+                    ));
+                    marks.move_to(point(p.x, (p.y - radius).max(bounds.origin.y)));
+                    marks.line_to(point(
+                        p.x,
+                        (p.y + radius).min(bounds.origin.y + bounds.size.height),
+                    ));
+                }
+                if let Ok(p) = marks.build() {
+                    win.paint_path(p, rgb(trace.color));
                 }
             }
             if let Some(x) = cursor {

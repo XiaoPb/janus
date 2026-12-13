@@ -5,6 +5,23 @@ pub(super) struct Trace {
     pub color: u32,
     pub points: Vec<(f32, f32, bool)>,
 }
+impl Trace {
+    // A finite run ends before the next gap flag, not at a fixed X interval.
+    // Both renderers draw isolated samples last, above coincident polylines.
+    pub(super) fn runs(&self) -> impl Iterator<Item = &[(f32, f32, bool)]> {
+        let mut remaining = self.points.as_slice();
+        std::iter::from_fn(move || {
+            let tail = remaining.get(1..)?;
+            let len = tail
+                .iter()
+                .position(|p| p.2)
+                .map_or(remaining.len(), |i| i + 1);
+            let (run, next) = remaining.split_at(len);
+            remaining = next;
+            Some(run)
+        })
+    }
+}
 pub(super) fn project(data: &Dataset, c: &Chart, t: Tokens, overview: bool) -> Vec<Trace> {
     let (a, b) = if overview { data.extent() } else { c.range };
     let windows: Vec<_> = c
@@ -118,15 +135,24 @@ impl Snapshot {
                 stroke(&mut pixels, (0, y), (W as i32 - 1, y), self.grid);
             }
         }
-        for trace in self.traces {
-            let mut previous = (0, 0);
-            for (x, y, gap) in trace.points {
-                let p = (
-                    (x * (W - 1) as f32).round() as i32,
-                    (y * (H - 1) as f32).round() as i32,
-                );
-                stroke(&mut pixels, if gap { p } else { previous }, p, trace.color);
-                previous = p;
+        let pixel = |&(x, y, _): &(f32, f32, bool)| {
+            (
+                (x * (W - 1) as f32).round() as i32,
+                (y * (H - 1) as f32).round() as i32,
+            )
+        };
+        for trace in &self.traces {
+            for run in trace.runs() {
+                for pair in run.windows(2) {
+                    stroke(&mut pixels, pixel(&pair[0]), pixel(&pair[1]), trace.color);
+                }
+            }
+        }
+        for trace in &self.traces {
+            for run in trace.runs().filter(|r| r.len() == 1) {
+                let (x, y) = pixel(&run[0]);
+                stroke(&mut pixels, (x - 3, y), (x + 3, y), trace.color);
+                stroke(&mut pixels, (x, y - 3), (x, y + 3), trace.color);
             }
         }
         if let Some(xs) = self.markers {
@@ -150,6 +176,53 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn isolated_runs_preserve_time_and_do_not_join_across_na_or_blank() {
+        let mut input = Import::picked("Time (s),IR,Red\n0,101,210\n0.01,N/A,211\n0.02,103,212\n0.03,,213\n0.04,104,214\n0.05,105,215".into());
+        input.allow_na = true;
+        let data = input.parse().unwrap();
+        let c = Chart::new(&data, 0..2);
+        for overview in [false, true] {
+            let traces = project(&data, &c, Tokens::LIGHT, overview);
+            let ir = traces[0].runs().collect::<Vec<_>>();
+            assert_eq!(ir.iter().map(|r| r.len()).collect::<Vec<_>>(), [1, 1, 2]);
+            assert_eq!(ir[0][0].0, 0.);
+            assert!(ir[1][0].0 > 0. && ir[1][0].0 < ir[2][0].0);
+            assert_eq!(traces[1].runs().next().unwrap().len(), 6);
+        }
+    }
+    #[test]
+    fn singleton_markers_are_visible_above_overlapping_lines_in_png() {
+        let mut input =
+            Import::picked("Time (s),IR,Red\n0,101,210\n0.01,N/A,211\n0.02,103,212".into());
+        input.allow_na = true;
+        let data = input.parse().unwrap();
+        let c = Chart::new(&data, 0..2);
+        let t = Tokens::LIGHT;
+        let snapshot = Snapshot::capture(&data, &c, t).unwrap();
+        assert_eq!(
+            snapshot.traces[0]
+                .runs()
+                .map(|r| r.len())
+                .collect::<Vec<_>>(),
+            [1, 1]
+        );
+        let points = snapshot.traces[0].points.clone();
+        let bytes = snapshot.encode().unwrap();
+        let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+            .read_info()
+            .unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut pixels).unwrap();
+        for (x, y, _) in points {
+            let px = (x * (W - 1) as f32).round() as usize;
+            let py = (y * (H - 1) as f32).round() as usize;
+            for row in py - 3..=py + 3 {
+                let i = (px + row * W) * 3;
+                assert_eq!(&pixels[i..i + 3], &rgb(channel_color(&t, 0)));
+            }
+        }
+    }
     #[test]
     fn chart_style_follows_channel_not_slot_and_is_local_to_one_chart() {
         let data = Import::picked("V,T,A\n1,2,3\n4,5,6".into())

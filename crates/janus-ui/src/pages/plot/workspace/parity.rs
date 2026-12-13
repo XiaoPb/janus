@@ -66,7 +66,7 @@ fn input(id: &str) -> Import {
         .join("\n");
     match id {
         "plot-na-recovery" => {
-            file = Import::picked("Time (s),IR,Red\n0,101,210\n0.01,N/A,211\n0.02,103,212".into());
+            file = Import::picked("Time (s),IR,Red\n0,101,212\n0.01,N/A,211\n0.02,103,210".into());
         }
         "plot-error" => {
             file.raw = file
