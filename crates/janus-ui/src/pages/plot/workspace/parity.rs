@@ -327,7 +327,7 @@ mod tests {
     #[test]
     fn recovery_scene_requires_opt_in_and_hard_error_stays_invalid() {
         let mut file = input("plot-na-recovery");
-        assert!(file.parse().unwrap_err().contains("第 3 行第 2 列"));
+        assert_eq!(file.parse().unwrap_err(), CsvIssue::InvalidNumber(3, 2));
         file.allow_na = true;
         let data = file.parse().unwrap();
         assert_eq!(data.x, [0, 10_000_000, 20_000_000]);
@@ -339,11 +339,9 @@ mod tests {
     }
     #[test]
     fn fixture_uses_real_validation_and_chart_actions() {
-        assert!(
-            input("plot-error")
-                .parse()
-                .unwrap_err()
-                .contains("第 5 行第 2 列")
+        assert_eq!(
+            input("plot-error").parse().unwrap_err(),
+            CsvIssue::InvalidNumber(5, 2)
         );
         let timed = input("plot-time-seconds").parse().unwrap();
         assert!(matches!(timed.axis, Axis::Time { unix: false, .. }));

@@ -229,6 +229,30 @@ pub(super) struct Import {
     pub time_column: Option<usize>,
     pub columns: String,
 }
+
+// Keep locations structured until render: the language can change after preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum CsvIssue {
+    Message(String),
+    Header(usize, usize),
+    ReusedColumn(usize),
+    Width {
+        line: usize,
+        expected: usize,
+        actual: usize,
+    },
+    InvalidNumber(usize, usize),
+    TimeOrder(usize, usize),
+    InvalidQuote(usize),
+    OpenQuote(usize),
+}
+
+impl From<&str> for CsvIssue {
+    fn from(text: &str) -> Self {
+        Self::Message(text.to_owned())
+    }
+}
+
 impl Import {
     pub fn picked(raw: String) -> Self {
         Self {
@@ -274,7 +298,7 @@ impl Import {
             columns: String::new(),
         }
     }
-    pub fn parse(&self) -> Result<Dataset, String> {
+    pub fn parse(&self) -> Result<Dataset, CsvIssue> {
         if self.raw.len() > 1_048_576 {
             return Err("预览仅接受 1 MiB 以内的 CSV 文本".into());
         }
@@ -304,7 +328,7 @@ impl Import {
         for (i, col) in names.iter_mut().enumerate() {
             *col = col.trim().to_owned();
             if col.is_empty() || !seen.insert(col.to_lowercase()) {
-                return Err(format!("第 {} 行第 {} 列：列名为空或重复", skip + 1, i + 1));
+                return Err(CsvIssue::Header(skip + 1, i + 1));
             }
         }
         let time = self
@@ -341,7 +365,7 @@ impl Import {
                     .filter(|&i| i < width)
                     .ok_or("数据列请填从 1 开始的列号，用逗号分隔")?;
                 if use_col[index] || Some(index) == time {
-                    return Err(format!("第 {} 列重复或已用作时间列", index + 1));
+                    return Err(CsvIssue::ReusedColumn(index + 1));
                 }
                 use_col[index] = true;
             }
@@ -362,16 +386,17 @@ impl Import {
         let (mut blank_cells, mut na_cells) = (0, 0);
         for (line, row) in rows.into_iter().skip(usize::from(self.header)) {
             if row.len() != width {
-                return Err(format!(
-                    "第 {line} 行：需要 {width} 列，实际 {} 列",
-                    row.len()
-                ));
+                return Err(CsvIssue::Width {
+                    line,
+                    expected: width,
+                    actual: row.len(),
+                });
             }
             let mut ts = x.len() as i64;
             let mut col = 0;
             for (i, cell) in row.iter().enumerate() {
                 let s = cell.trim();
-                let err = || format!("第 {line} 行第 {} 列：无效数值", i + 1);
+                let err = || CsvIssue::InvalidNumber(line, i + 1);
                 if time == Some(i) {
                     ts = decimal(s, 9).ok_or_else(err)?;
                     if let Axis::Time {
@@ -382,7 +407,7 @@ impl Import {
                         *quantum = (*quantum).min(10_i64.pow(9 - precision as u32));
                     }
                     if x.last().is_some_and(|last| *last > ts) {
-                        return Err(format!("第 {line} 行第 {} 列：时间倒序", i + 1));
+                        return Err(CsvIssue::TimeOrder(line, i + 1));
                     }
                 } else if use_col[i] {
                     let value = if s.is_empty() {
@@ -425,7 +450,7 @@ impl Import {
 }
 
 // Skip physical metadata lines first, then parse quoted CSV records. Keep source locations.
-fn records(src: &str, start: usize) -> Result<Vec<(usize, Vec<String>)>, String> {
+fn records(src: &str, start: usize) -> Result<Vec<(usize, Vec<String>)>, CsvIssue> {
     let mut rows = Vec::new();
     let mut row = Vec::new();
     let mut field = String::new();
@@ -470,13 +495,13 @@ fn records(src: &str, start: usize) -> Result<Vec<(usize, Vec<String>)>, String>
         } else if c == '"' && field.is_empty() && !closed {
             quoted = true
         } else if c == '"' || closed {
-            return Err(format!("第 {line} 行：引号位置无效"));
+            return Err(CsvIssue::InvalidQuote(line));
         } else {
             field.push(c)
         }
     }
     if quoted {
-        return Err(format!("第 {origin} 行：引号未闭合"));
+        return Err(CsvIssue::OpenQuote(origin));
     }
     if !field.is_empty() || !row.is_empty() || closed {
         row.push(field);
@@ -492,7 +517,7 @@ fn records(src: &str, start: usize) -> Result<Vec<(usize, Vec<String>)>, String>
 pub(super) struct Preview {
     pub revision: u64,
     pub ready: Option<(u64, Dataset)>,
-    pub error: Option<String>,
+    pub error: Option<CsvIssue>,
 }
 impl Preview {
     pub fn invalidate(&mut self) {
@@ -500,7 +525,7 @@ impl Preview {
         self.ready = None;
         self.error = None;
     }
-    pub fn resolve(&mut self, id: u64, result: Result<Dataset, String>) {
+    pub fn resolve(&mut self, id: u64, result: Result<Dataset, CsvIssue>) {
         if id != self.revision {
             return;
         }
@@ -1057,7 +1082,7 @@ mod tests {
             file.columns = "2,3".into();
             file.rate = rate.into();
             let strict = file.parse().unwrap_err();
-            assert_eq!(strict, "第 3 行第 2 列：无效数值");
+            assert_eq!(strict, CsvIssue::InvalidNumber(3, 2));
             file.allow_na = true;
             let data = file.parse().unwrap();
             assert_eq!(
@@ -1159,7 +1184,7 @@ mod tests {
         assert!(preview.take().is_none());
         let mut f = fixture();
         f.raw = f.raw.replace("40", "bad");
-        assert!(f.parse().unwrap_err().contains("第 7 行第 1 列"));
+        assert_eq!(f.parse().unwrap_err(), CsvIssue::InvalidNumber(7, 1));
         for bad in ["a,a\n1,2", "Time,A\n2,9\n1,3", "a\nNaN", "a\n", "a\n1,2"] {
             f.skip = "0".into();
             f.raw = bad.into();
@@ -1254,7 +1279,7 @@ mod tests {
         assert_eq!(f.parse().unwrap().x.len(), 10_000);
         f.raw = "1,".repeat(64) + "1";
         f.header = false;
-        assert!(f.parse().unwrap_err().contains("64"));
+        assert_eq!(f.parse().unwrap_err(), CsvIssue::from("预览最多 64 列"));
     }
     #[test]
     fn add_chart_is_a_draft_until_commit() {

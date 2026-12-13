@@ -454,7 +454,7 @@ impl PlotWorkspace {
         } {
             Ok(value) => value,
             Err(e) => {
-                self.preview.error = Some(e);
+                self.preview.error = Some(CsvIssue::Message(e));
                 return;
             }
         };
@@ -512,7 +512,7 @@ impl PlotWorkspace {
                         }
                         w.preview.resolve(token, parsed);
                     }
-                    Err(err) => w.preview.resolve(token, Err(err)),
+                    Err(err) => w.preview.resolve(token, Err(CsvIssue::Message(err))),
                 }
                 cx.notify();
             });
@@ -825,6 +825,40 @@ fn unit(axis: &Axis, en: bool) -> &'static str {
         Axis::Regular { .. } => "samples",
     }
 }
+fn csv_status(issue: &CsvIssue, en: bool) -> String {
+    use CsvIssue::*;
+    match (issue, en) {
+        (Message(m), _) => status(m, en),
+        (Header(r, c), true) => format!("Row {r}, column {c}: empty or duplicate name"),
+        (Header(r, c), false) => format!("第 {r} 行第 {c} 列：列名为空或重复"),
+        (ReusedColumn(c), true) => format!("Column {c} is repeated or used for time"),
+        (ReusedColumn(c), false) => format!("第 {c} 列重复或已用作时间列"),
+        (
+            Width {
+                line,
+                expected,
+                actual,
+            },
+            true,
+        ) => format!("Row {line}: expected {expected} columns, found {actual}"),
+        (
+            Width {
+                line,
+                expected,
+                actual,
+            },
+            false,
+        ) => format!("第 {line} 行：需要 {expected} 列，实际 {actual} 列"),
+        (InvalidNumber(r, c), true) => format!("Row {r}, column {c}: invalid number"),
+        (InvalidNumber(r, c), false) => format!("第 {r} 行第 {c} 列：无效数值"),
+        (TimeOrder(r, c), true) => format!("Row {r}, column {c}: time went backwards"),
+        (TimeOrder(r, c), false) => format!("第 {r} 行第 {c} 列：时间倒序"),
+        (InvalidQuote(r), true) => format!("Row {r}: misplaced quote"),
+        (InvalidQuote(r), false) => format!("第 {r} 行：引号位置无效"),
+        (OpenQuote(r), true) => format!("Row {r}: unclosed quote"),
+        (OpenQuote(r), false) => format!("第 {r} 行：引号未闭合"),
+    }
+}
 fn status(message: &str, en: bool) -> String {
     if !en {
         return message.to_owned();
@@ -857,6 +891,26 @@ fn status(message: &str, en: bool) -> String {
         "采样率必须为正数；未知请留空" => {
             "Enter a positive sample rate or leave it blank."
         }
+        "预览仅接受 1 MiB 以内的 CSV 文本" => "CSV preview is limited to 1 MiB",
+        "跳过行数必须是非负整数" => "Skip rows must be a non-negative integer",
+        "预览最多 10000 个样本" => "Preview is limited to 10,000 samples",
+        "预览最多 64 列" => "Preview is limited to 64 columns",
+        "时间列超出范围" => "Time column out of range",
+        "时间列从 1 开始，留空自动识别" => {
+            "Time columns start at 1. Leave blank for auto-detection."
+        }
+        "数据列请填从 1 开始的列号，用逗号分隔" => {
+            "Enter comma-separated column numbers starting at 1"
+        }
+        "至少选择一列数值" => "Select at least one numeric column",
+        "缺少数据行" => "No data rows",
+        "时间跨度超出范围" => "Time span out of range",
+        "未选择 CSV" => "No CSV selected",
+        "无法打开文件选择器" => "File picker unavailable",
+        "已达 8 个 CSV 标签上限，请先关闭一个标签" => {
+            "Eight CSV tabs open. Close one first."
+        }
+        "CSV 标签编号已耗尽" => "No CSV tab IDs available",
         "跳过行数过多" => "Too many skipped rows",
         "缺少 CSV 数据" => "Missing CSV data",
         m if m.starts_with("请输入 −1000") => "Enter an integer from −1000 to 1000.",
@@ -1057,7 +1111,7 @@ fn preview_axis(axis: &Axis, en: bool) -> &'static str {
     }
 }
 
-fn parse_preview(file: &Import) -> (Result<Dataset, String>, Option<usize>) {
+fn parse_preview(file: &Import) -> (Result<Dataset, CsvIssue>, Option<usize>) {
     let result = file.parse();
     let suggestion =
         if result.is_err() && file.header && file.skip.trim() == "0" && file.raw.len() <= 1_048_576
@@ -1236,7 +1290,7 @@ fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyEl
                 if en {
                     "rows   ·   Row index without time or rate"
                 } else {
-                    "行   ·   无采样率时使用行号"
+                    "行   ·   无时间列且无采样率时使用行号"
                 }
             ))))
             .child(
@@ -1303,7 +1357,7 @@ fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyEl
                     .child(
                         div()
                             .text_color(rgb(t.danger))
-                            .child(label(status(error, en))),
+                            .child(label(csv_status(error, en))),
                     )
                     .children(w.suggested_skip.map(|skip| {
                         button(
@@ -3337,11 +3391,78 @@ mod csv_tab_tests {
         assert_eq!(doc.original_file, Some(file));
     }
     #[test]
+    fn csv_issues_localize_on_render_without_changing_the_source_location() {
+        for (csv, zh, en) in [
+            (
+                "time,IR,Red\n0,1,2\n1,bad,3",
+                "第 4 行第 2 列：无效数值",
+                "Row 4, column 2: invalid number",
+            ),
+            (
+                "time,IR\n2,1\n1,2",
+                "第 4 行第 1 列：时间倒序",
+                "Row 4, column 1: time went backwards",
+            ),
+            (
+                "time,IR\n1",
+                "第 3 行：需要 2 列，实际 1 列",
+                "Row 3: expected 2 columns, found 1",
+            ),
+            (
+                "IR,ir\n1,2",
+                "第 2 行第 2 列：列名为空或重复",
+                "Row 2, column 2: empty or duplicate name",
+            ),
+            (
+                "A,B\n1,2\"",
+                "第 3 行：引号位置无效",
+                "Row 3: misplaced quote",
+            ),
+            (
+                "A,B\n1,\"2\n3",
+                "第 3 行：引号未闭合",
+                "Row 3: unclosed quote",
+            ),
+            (
+                "\"A\nB\",C\r\n1,NaN",
+                "第 4 行第 2 列：无效数值",
+                "Row 4, column 2: invalid number",
+            ),
+        ] {
+            let mut file = Import::picked(format!("metadata\r\n{csv}"));
+            file.skip = "1".into();
+            file.allow_na = true;
+            let issue = parse_preview(&file).0.unwrap_err();
+            assert_eq!(csv_status(&issue, false), zh);
+            assert_eq!(csv_status(&issue, true), en);
+        }
+    }
+
+    #[test]
+    fn csv_options_show_localized_errors_and_never_commit_invalid_data() {
+        let mut file = Import::picked("time,IR\n1,2".into());
+        file.columns = "2,2".into();
+        let error = file.parse().unwrap_err();
+        assert_eq!(
+            csv_status(&error, true),
+            "Column 2 is repeated or used for time"
+        );
+        assert_eq!(csv_status(&error, false), "第 2 列重复或已用作时间列");
+        file.time_column = Some(2);
+        let mut preview = Preview::default();
+        preview.resolve(preview.revision, file.parse());
+        let error = preview.error.as_ref().unwrap();
+        assert_eq!(csv_status(error, true), "Time column out of range");
+        assert_eq!(csv_status(error, false), "时间列超出范围");
+        assert!(preview.take().is_none());
+    }
+
+    #[test]
     fn metadata_recovery_is_opt_in_and_validates_the_entire_file() {
         let mut file = Import::sample();
         file.skip = "0".into();
         let (result, suggestion) = parse_preview(&file);
-        assert!(result.unwrap_err().contains("第 2 行"));
+        assert_eq!(result.unwrap_err(), CsvIssue::InvalidNumber(2, 1));
         assert_eq!(suggestion, Some(2));
         assert_eq!(file.skip, "0");
         file.skip = suggestion.unwrap().to_string();
