@@ -60,11 +60,11 @@ protocols-rollback,协议 · 回退确认,,,pending,模版可定位；尚无独�
 protocols-raw,协议 · 原始诊断,,,pending,模版可定位；尚无独立验收证据
 plot,CSV 多图分析,,,pending,模版可定位；尚无独立验收证据
 plot-empty,绘图 · 选择数据源,36ee2ce,parity-01/Plot-source-light.jpg,visual-scoped-pass,数据源双入口通过；候选旧，需最新基线复验
-plot-import,CSV · 跳行与表头预览,,,pending,模版可定位；尚无独立验收证据
-plot-metadata,CSV · 元信息干扰,,,pending,模版可定位；尚无独立验收证据
-plot-index,CSV · 序号代替时间,,,pending,模版可定位；尚无独立验收证据
+plot-import,CSV · 跳行与表头预览,95ecd69,parity-36/plot-import/01-02,partial,英文深色 1024흲0/150%：导入 600 行/7 通道，双图秒轴；预览却显示 X:samples，待修。
+plot-metadata,CSV · 元信息干扰,95ecd69,parity-36/plot-metadata/01-04,partial,跳过 0 行报错，手动改 2 后预览 600 行/7 通道；未从该实拍证实打开新 Tab。
+plot-index,CSV · 序号代替时间,95ecd69,parity-36/plot-index/01-02,partial,无采样率时预览为行号，打开 motion.csv 后从 0 出现样本序号，回放提示需采样率。
 plot-indexed,按样本序号绘图,,,pending,模版可定位；尚无独立验收证据
-plot-error,CSV · 数值异常,,,pending,模版可定位；尚无独立验收证据
+plot-error,CSV · 数值异常,95ecd69,parity-36/plot-error/01-invalid-row.png,partial,准确指出第 5 行第 2 列，错误时无提交入口；N/A 可选缺失值路径另验。
 plot-config,图表与通道分配,cd139d8,parity-09/plot-config.jpg,partial,7行分配轴/单位/线色/显隐；需名额提示，操作未验
 plot-limit,单图四通道上限,cd139d8,parity-09/plot-limit.jpg,partial,4条上限警告正确；取消与交互未核验
 plot-more,新增图表 · 选择通道,cd139d8,parity-09/plot-more.jpg,partial,实际点击后出现图3；需滚动至波形，保留已有图表背景待对齐
@@ -88,7 +88,7 @@ plot-clean,隐藏统计 · 放大画布,,,pending,模版可定位；尚无独立
 plot-hover,悬停 · 查看原始点,,,pending,模版可定位；尚无独立验收证据
 plot-hide,隐藏一条曲线,,,pending,模版可定位；尚无独立验收证据
 plot-height,单图加高,,,pending,模版可定位；尚无独立验收证据
-plot-nohead,无表头时的列映射,,,pending,模版可定位；尚无独立验收证据
+plot-nohead,无表头时的列映射,95ecd69,parity-36/plot-nohead/01-02,partial,表头关闭保留原始第 3 行数据，自动 C1-C7，成功进入图表；缺单独生成列名行，预览轴文案待修。
 plot-after-remove,移除图 2,,,pending,模版可定位；尚无独立验收证据
 plot-y-acc,图 2 · 共用 Y 轴,,,pending,模版可定位；尚无独立验收证据
 plot-only-acc,移除图 1,,,pending,模版可定位；尚无独立验收证据
