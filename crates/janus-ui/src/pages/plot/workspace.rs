@@ -9,7 +9,7 @@ use gpui_kit::{
     component::{button::Button, input::Input, label::Label},
     div, px, rgb,
 };
-use std::{collections::BTreeMap, time::Duration};
+use std::{cell::Cell, collections::BTreeMap, rc::Rc, time::Duration};
 
 type Cx<'a> = Context<'a, JanusApp>;
 type Field = Entity<InputState>;
@@ -18,6 +18,26 @@ struct Editor {
     chart: usize,
     col: usize,
     original: i64,
+}
+
+#[derive(Clone, Copy)]
+struct ChartDrag {
+    tab: usize,
+    chart: usize,
+    overview: bool,
+    origin: i64,
+    selection: bool,
+}
+
+fn chart_x(bounds: Bounds<Pixels>, position: Pixels, range: (i64, i64)) -> Option<i64> {
+    let width = f32::from(bounds.size.width);
+    if width <= 0. || range.1 <= range.0 {
+        return None;
+    }
+    let fraction = (f32::from(position - bounds.origin.x) / width).clamp(0., 1.);
+    Some(range.0.saturating_add(
+        (f64::from(fraction) * (range.1.saturating_sub(range.0)) as f64).round() as i64,
+    ))
 }
 
 const LIVE_TAB: usize = 2;
@@ -71,6 +91,7 @@ pub struct PlotWorkspace {
     time: Field,
     offset: Field,
     editor: Option<Editor>,
+    drag: Option<ChartDrag>,
     error: Option<String>,
     // The demo clock never calls a device or legacy parse_key_value path.
     clock: u64,
@@ -136,6 +157,7 @@ impl PlotWorkspace {
             time,
             offset,
             editor: None,
+            drag: None,
             error: None,
             clock: 0,
             playback: 0,
@@ -183,6 +205,7 @@ impl PlotWorkspace {
             || self.csv.documents.contains_key(&index)
         {
             self.active = index;
+            self.drag = None;
             self.editor = None;
             self.error = None;
         }
@@ -601,8 +624,17 @@ fn source_page(w: &PlotWorkspace, t: Tokens, cx: &mut Cx<'_>) -> AnyElement {
         .into_any_element()
 }
 
-use gpui_kit::{PathBuilder, canvas, point};
-fn chart_canvas(data: &Dataset, c: &Chart, t: Tokens, overview: bool) -> AnyElement {
+use gpui_kit::{
+    Bounds, MouseButton, MouseDownEvent, MouseUpEvent, PathBuilder, Pixels, canvas, point,
+};
+fn chart_canvas(
+    data: &Dataset,
+    c: &Chart,
+    id: usize,
+    t: Tokens,
+    overview: bool,
+    cx: &mut Cx<'_>,
+) -> AnyElement {
     let (a, b) = if overview { data.extent() } else { c.range };
     let traces = c
         .lines
@@ -625,8 +657,11 @@ fn chart_canvas(data: &Dataset, c: &Chart, t: Tokens, overview: bool) -> AnyElem
     let range = c.range;
     let scale = c.scale;
     let selected = c.selection;
+    let bounds_ref = Rc::new(Cell::new(None::<Bounds<Pixels>>));
+    let prepaint_bounds = Rc::clone(&bounds_ref);
+    let down_bounds = Rc::clone(&bounds_ref);
     let draw = canvas(
-        move |_, _, _| (),
+        move |bounds, _, _| prepaint_bounds.set(Some(bounds)),
         move |bounds, _, win, _| {
             let pos = |x: f32, y: f32| {
                 point(
@@ -694,6 +729,70 @@ fn chart_canvas(data: &Dataset, c: &Chart, t: Tokens, overview: bool) -> AnyElem
         .w_full()
         .h(px(if overview { 34. } else { c.height }))
         .bg(rgb(t.background))
+        .id(format!("plot-drag-{id}-{overview}"))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |app, e: &MouseDownEvent, _, _| {
+                let w = &mut app.plot_workspace;
+                w.drag = down_bounds
+                    .get()
+                    .and_then(|bounds| chart_x(bounds, e.position.x, (a, b)))
+                    .map(|origin| ChartDrag {
+                        tab: w.active,
+                        chart: id,
+                        overview,
+                        origin,
+                        selection: !overview && e.modifiers.shift,
+                    });
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(move |app, e: &MouseUpEvent, _, cx| {
+                let w = &mut app.plot_workspace;
+                let Some(drag) = w
+                    .drag
+                    .take()
+                    .filter(|g| g.tab == w.active && g.chart == id && g.overview == overview)
+                else {
+                    return;
+                };
+                let Some(end) = bounds_ref
+                    .get()
+                    .and_then(|bounds| chart_x(bounds, e.position.x, (a, b)))
+                else {
+                    return;
+                };
+                let Some(doc) = w.current_mut() else { return };
+                let Some(chart) = doc.charts.get(id) else {
+                    return;
+                };
+                let (start, stop) = chart.range;
+                let width = stop.saturating_sub(start);
+                doc.running = false;
+                doc.output = None;
+                if drag.selection {
+                    let range = (drag.origin.min(end), drag.origin.max(end));
+                    doc.charts[id].selection = (range.0 < range.1).then_some(range);
+                } else {
+                    let extent = doc.data.extent();
+                    let max_start = extent.1.saturating_sub(width).max(extent.0);
+                    let low = if overview && end == drag.origin {
+                        end.saturating_sub(width / 2)
+                    } else {
+                        let delta = if overview {
+                            end.saturating_sub(drag.origin)
+                        } else {
+                            drag.origin.saturating_sub(end)
+                        };
+                        start.saturating_add(delta)
+                    }
+                    .clamp(extent.0, max_start);
+                    doc.navigate(id, low, low.saturating_add(width));
+                }
+                cx.notify();
+            }),
+        )
         .child(draw)
         .into_any_element()
 }
@@ -832,8 +931,8 @@ fn render_chart(
     }
     body = body
         .child(actions)
-        .child(chart_canvas(&d.data, c, t, false))
-        .child(chart_canvas(&d.data, c, t, true));
+        .child(chart_canvas(&d.data, c, id, t, false, cx))
+        .child(chart_canvas(&d.data, c, id, t, true, cx));
     if !c.lines.iter().any(|l| l.visible) {
         body = body.child(label("没有可见曲线，请选择通道或恢复显示。"));
     }
@@ -1111,6 +1210,18 @@ pub fn render(
 #[cfg(test)]
 mod csv_tab_tests {
     use super::*;
+
+    #[test]
+    fn drag_coordinates_are_clamped_to_the_chart() {
+        let bounds = Bounds {
+            origin: point(px(10.), px(0.)),
+            size: gpui_kit::size(px(80.), px(40.)),
+        };
+        assert_eq!(chart_x(bounds, px(50.), (1000, 2000)), Some(1500));
+        assert_eq!(chart_x(bounds, px(2.), (1000, 2000)), Some(1000));
+        assert_eq!(chart_x(bounds, px(100.), (1000, 2000)), Some(2000));
+        assert_eq!(chart_x(bounds, px(10.), (2000, 1000)), None);
+    }
 
     #[test]
     fn opening_and_closing_csv_tabs_does_not_replace_existing_data_or_reuse_ids() {
