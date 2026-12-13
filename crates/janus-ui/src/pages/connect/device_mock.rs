@@ -641,6 +641,18 @@ impl Landing {
 }
 
 impl Session {
+    pub fn select_rx(&mut self, indicate: bool) {
+        if self.online && self.native_ble() {
+            self.notify = true;
+            self.indicate = indicate;
+        }
+    }
+    pub fn select_write(&mut self, route: usize, command: bool) {
+        if self.online && self.native_ble() && matches!(route, 1 | 2) {
+            self.route = route;
+            self.command = command;
+        }
+    }
     pub fn mtu(&self) -> usize {
         if self.target == 1 { 247 } else { 185 }
     }

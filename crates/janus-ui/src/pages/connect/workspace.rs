@@ -454,7 +454,10 @@ impl DeviceWorkspace {
         let panel_action = match s.panel {
             Some(Panel::Gatt) => matches!(
                 act,
-                Action::Read
+                Action::SetRx(_)
+                    | Action::SetWrite(_)
+                    | Action::Instance(_)
+                    | Action::Read
                     | Action::Route
                     | Action::WriteMode
                     | Action::Indicate
@@ -578,6 +581,9 @@ impl DeviceWorkspace {
                         .update(cx, |input, cx| input.set_value(entry, w, cx));
                 }
             }
+            Action::SetRx(indicate) => s.select_rx(indicate),
+            Action::SetWrite(command) => s.select_write(s.route, command),
+            Action::Instance(route) => s.select_write(route, s.command),
             Action::Indicate => {
                 s.indicate = !s.indicate;
                 s.notify = true
@@ -585,7 +591,7 @@ impl DeviceWorkspace {
             Action::WriteMode => s.command = !s.command,
             Action::Read => {
                 f.tools.read_battery = true;
-                s.route = 3;
+                // Reading battery level must not replace the active write target.
                 s.ingest(
                     epoch,
                     false,
@@ -792,6 +798,9 @@ enum Action {
     Recall(usize),
     Forward,
     Indicate,
+    SetRx(bool),
+    SetWrite(bool),
+    Instance(usize),
     WriteMode,
     Read,
     Timeout,
@@ -1491,52 +1500,102 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
         } else {
             ("FFF0", "FFF1", "FFF2")
         };
+        let section = |title: String| {
+            text(title, t.accent)
+                .px_2()
+                .py_1()
+                .bg(rgb(t.accent_soft))
+                .rounded_md()
+        };
+        let option = |a, label: &str, selected: bool, blocked: bool, cx: &mut Cx<'_>| {
+            let button = b(a, label, !s.online || blocked, cx);
+            if selected {
+                button.with_variant(ButtonVariant::Primary)
+            } else {
+                button
+            }
+        };
+        let writable = matches!(s.route, 1 | 2);
         content = content
             .child(text(
-                format!("GATT · {} · MTU {}", s.name(), s.mtu()),
+                format!("GATT · {} · MTU {} · 仅当前设备", s.name(), s.mtu()),
                 t.ink,
             ))
+            .child(section("180F   Battery Service".into()))
             .child(
                 line()
-                    .child(text("180F / 2A19 · Battery Level · Read", t.ink_muted))
+                    .child(text("2A19   Battery Level · Read only", t.ink))
+                    .child(div().flex_1())
+                    .child(text(
+                        if f.tools.read_battery {
+                            "0x57 · 87%"
+                        } else {
+                            "未读取"
+                        },
+                        t.ok,
+                    ))
                     .child(b(Action::Read, "读取", !s.online, cx)),
             )
-            .child(text(
-                if f.tools.read_battery {
-                    "0x57 · 87%"
-                } else {
-                    "未读取"
-                },
-                t.ok,
-            ))
+            .child(section(format!("{service}   UART Service")))
             .child(
                 line()
-                    .child(text(format!("{service} / {rx} · RX"), t.ink))
-                    .child(b(
-                        Action::Notify,
-                        if s.notify { "取消订阅" } else { "订阅" },
-                        !s.online,
+                    .child(text(format!("{rx}   RX"), t.ink))
+                    .child(option(
+                        Action::SetRx(false),
+                        "Notify",
+                        s.notify && !s.indicate,
+                        false,
                         cx,
                     ))
-                    .child(b(
-                        Action::Indicate,
-                        if s.indicate { "Indicate" } else { "Notify" },
-                        !s.online,
+                    .child(option(
+                        Action::SetRx(true),
+                        "Indicate",
+                        s.notify && s.indicate,
+                        false,
+                        cx,
+                    ))
+                    .child(b(Action::Notify, "取消订阅", !s.online || !s.notify, cx)),
+            )
+            .child(
+                line()
+                    .child(text(format!("{tx}   TX"), t.ink))
+                    .child(option(
+                        Action::Instance(1),
+                        "实例 #1",
+                        s.route == 1,
+                        false,
+                        cx,
+                    ))
+                    .child(option(
+                        Action::Instance(2),
+                        "实例 #2",
+                        s.route == 2,
+                        false,
                         cx,
                     )),
             )
             .child(
                 line()
-                    .child(text(format!("{service} / {tx} · TX"), t.ink))
-                    .child(b(Action::Route, "选择 / 切换写入实例", !s.online, cx))
-                    .child(b(
-                        Action::WriteMode,
-                        if s.command { "Command" } else { "Request" },
-                        !s.online || !matches!(s.route, 1 | 2),
+                    .child(text("写入方式", t.ink_muted))
+                    .child(option(
+                        Action::SetWrite(false),
+                        "Write Request",
+                        writable && !s.command,
+                        !writable,
+                        cx,
+                    ))
+                    .child(option(
+                        Action::SetWrite(true),
+                        "Write Command",
+                        writable && s.command,
+                        !writable,
                         cx,
                     )),
             )
-            .child(text(s.route_label(), t.accent))
+            .child(text(
+                format!("{} · 单次最多 {} B", s.route_label(), s.mtu() - 3),
+                t.accent,
+            ))
             .child(text(
                 "Indicate 确认不代表业务应答。切换实例不发送数据。",
                 t.ink_muted,
@@ -2130,15 +2189,6 @@ fn selection_button(s: &Session, selected: bool, en: bool, cx: &mut Cx<'_>) -> B
         }))
 }
 fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
-    if s.panel.is_some() {
-        return div()
-            .id("device-panel")
-            .size_full()
-            .overflow_y_scroll()
-            .p_3()
-            .child(panel(s, f, t, en, cx))
-            .into_any_element();
-    }
     let b = |act, n: &str, off, cx: &mut Cx<'_>| action(s, act, tr(en, n), off, cx);
     let mut bar = line()
         .gap_1()
@@ -2703,7 +2753,7 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
         }
         container = container.child(menu);
     }
-    container
+    let terminal = container
         .child(
             line()
                 .flex_shrink_0()
@@ -2752,7 +2802,26 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                     .with_variant(ButtonVariant::Primary),
                 ),
         )
-        .into_any_element()
+        .into_any_element();
+    let mut root = div().relative().size_full().child(terminal);
+    if s.panel.is_some() {
+        root = root.child(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(gpui_kit::rgba(0x13243b66))
+                .child(
+                    div()
+                        .id("device-panel")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .p_3()
+                        .child(div().flex().justify_center().child(panel(s, f, t, en, cx))),
+                ),
+        );
+    }
+    root.into_any_element()
 }
 
 pub fn render_workspace(

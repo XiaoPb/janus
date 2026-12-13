@@ -314,3 +314,21 @@ fn preflight_failures_do_not_create_partial_recordings() {
     assert_eq!(s.recording.serial, 2);
     assert_eq!(s.recording.sinks[0].bytes, 0)
 }
+
+#[test]
+fn gatt_choices_do_not_cross_devices_or_write_battery() {
+    let mut a = Session::new(1, "ble", 0);
+    let b = Session::new(2, "ble", 1);
+    a.select_rx(true);
+    a.select_write(2, true);
+    assert!(a.indicate && a.notify && a.command);
+    a.select_write(3, false);
+    assert_eq!(a.route, 2);
+    a.select_rx(false);
+    assert!(!a.indicate && a.notify);
+    assert!(!b.notify && !b.command && b.route == 0);
+    a.lost();
+    a.select_rx(true);
+    a.select_write(1, false);
+    assert!(!a.notify && a.route == 0);
+}
