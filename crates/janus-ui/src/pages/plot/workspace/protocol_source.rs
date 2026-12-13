@@ -23,6 +23,33 @@ fn published(sources: &[Source], selected: usize) -> Option<&Source> {
     found.next().is_none().then_some(first)
 }
 
+impl PlotWorkspace {
+    /// Inspect the selected mock route only; starting a plot still needs confirmation.
+    pub(crate) fn show_bound_source(&mut self, expected: &janus_services::LiveSource) -> bool {
+        let Some(ix) = TARGETS
+            .iter()
+            .position(|t| t.id == expected.endpoint && t.rx == expected.route)
+        else {
+            return false;
+        };
+        if self.parity_sources.is_some()
+            || !published(&self.sources, ix).is_some_and(|s| {
+                s.session == expected.session.session_id
+                    && s.epoch == expected.session.epoch
+                    && s.binding == expected.binding_id
+                    && s.revision == expected.revision
+                    && s.channel == expected.channel
+            })
+        {
+            return false;
+        }
+        self.select_tab(0);
+        self.source_target = ix;
+        self.entry = SourcePage::Protocol;
+        true
+    }
+}
+
 fn output(source: &Source) -> String {
     PublishedField::ALL
         .into_iter()

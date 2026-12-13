@@ -353,7 +353,7 @@ pub fn render(
     match panel.view {
         View::Library => return parity::library(panel, tokens, language, cx),
         View::Binding => {}
-        other => return parity::example(other, tokens, language, cx),
+        other => return parity::example(panel, other, tokens, language, cx),
     }
     let selected = panel.scope.index();
     let target = TARGETS[selected];

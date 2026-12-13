@@ -581,7 +581,23 @@ fn sample_row(t: Tokens, frame: &FrameCheck) -> Div {
     r
 }
 
-pub(super) fn example(v: View, t: Tokens, lang: Language, cx: &mut Context<JanusApp>) -> Div {
+// A matching caption is not a binding: the JSON sheet never publishes a source.
+fn uart_demo(sources: &[LiveSource]) -> Option<&LiveSource> {
+    let uart = TARGETS.iter().find(|t| t.id == "uart")?;
+    let mut matches = sources
+        .iter()
+        .filter(|s| s.endpoint == uart.id && s.route == uart.rx);
+    let source = matches.next()?;
+    matches.next().is_none().then_some(source)
+}
+
+pub(super) fn example(
+    p: &ProtocolPanel,
+    v: View,
+    t: Tokens,
+    lang: Language,
+    cx: &mut Context<JanusApp>,
+) -> Div {
     let w = |zh, en| wf(lang, zh, en);
     let title = match v {
         Map => w("字段与命令", "Fields and commands"),
@@ -778,16 +794,47 @@ pub(super) fn example(v: View, t: Tokens, lang: Language, cx: &mut Context<Janus
             body = body.child(links);
         }
         Raw => {
-            actions = actions.child(
-                go(
-                    w("查看异常解析", "Inspect failed frame"),
-                    "proto-raw-error",
-                    Invalid,
-                    None,
-                    cx,
+            let sources = p.plot_sources();
+            let demo = if let Some(source) = uart_demo(&sources).cloned() {
+                Button::new("proto-raw-source")
+                    .outline()
+                    .label(w("串口模拟源", "UART mock source"))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if uart_demo(&app.protocol_panel.plot_sources()) == Some(&source)
+                            && app.plot_workspace.show_bound_source(&source)
+                        {
+                            app.goto(crate::Route::Plot);
+                        }
+                        cx.notify();
+                    }))
+            } else {
+                Button::new("proto-raw-source")
+                    .outline()
+                    .disabled(true)
+                    .label(w("串口模拟源未绑定", "UART mock unbound"))
+            };
+            actions = actions
+                .child(
+                    Button::new("proto-raw-uart")
+                        .outline()
+                        .label(w("返回串口工作区", "UART workspace"))
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            // Preserve the current UART tab and the protocol preview.
+                            app.goto(crate::Route::Uart);
+                            cx.notify();
+                        })),
                 )
-                .outline(),
-            );
+                .child(demo)
+                .child(
+                    go(
+                        w("查看异常解析", "Inspect failed frame"),
+                        "proto-raw-error",
+                        Invalid,
+                        None,
+                        cx,
+                    )
+                    .outline(),
+                );
             let mut history = panel(t)
                 .gap_1()
                 .child(heading(w("接收记录 · S-041", "RX history · S-041")));
@@ -998,6 +1045,20 @@ mod tests {
         assert_eq!(sources[3].revision, 4);
         scope.clear(1).unwrap();
         assert_eq!(scope.plot_sources(), sources[1..]);
+    }
+    #[test]
+    fn diagnostic_source_is_only_a_unique_uart_rx_binding() {
+        let mut sources = bound_scope().unwrap().plot_sources();
+        let uart = sources.remove(0);
+        assert!(uart_demo(&sources).is_none());
+        let mut wrong = uart.clone();
+        wrong.route = "uart:main".into();
+        sources.push(wrong);
+        assert!(uart_demo(&sources).is_none());
+        sources.push(uart.clone());
+        assert_eq!(uart_demo(&sources), Some(&uart));
+        sources.push(uart);
+        assert!(uart_demo(&sources).is_none());
     }
     #[test]
     fn exact_protocol_scene_routes() {
