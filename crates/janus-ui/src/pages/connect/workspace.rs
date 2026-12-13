@@ -3,13 +3,15 @@ use super::device_mock::{Mock, Panel, Session, matches_query, should_send, targe
 use super::presentation::{stamp, tr};
 use super::profiles::{OptionKey, Profile};
 use super::recording::Phase;
+use crate::components::app_icon::{Icon, IconId};
 use crate::{JanusApp, ui::Tokens};
 use gpui_kit::{
     AnyElement, AppContext, Context, Div, Entity, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Styled, UniformListScrollHandle, Window,
+    KeyDownEvent, ParentElement, StatefulInteractiveElement, Styled, UniformListScrollHandle,
+    Window,
     base::input::{InputEvent, InputState, TextareaState},
     component::{
-        Disableable,
+        Disableable, Sizable,
         button::{Button, ButtonVariant, ButtonVariants},
         checkbox::Checkbox,
         input::{Input, Textarea},
@@ -992,8 +994,42 @@ fn landing(
 }
 fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) -> Button {
     let (id, epoch) = (s.id, s.epoch);
-    Button::new(format!("terminal-{id}-{a:?}"))
-        .label(label.to_owned())
+    let button = Button::new(format!("terminal-{id}-{a:?}")).small();
+    let icon = match a {
+        Action::Pause => Some(if s.paused.is_some() {
+            IconId::Resume
+        } else {
+            IconId::Pause
+        }),
+        Action::Clear => Some(IconId::Clear),
+        Action::Config => Some(IconId::Settings),
+        Action::Recorder => Some(IconId::Record),
+        Action::Send => Some(IconId::Send),
+        Action::History => Some(IconId::History),
+        Action::Expand => Some(if s.expanded {
+            IconId::WindowRestore
+        } else {
+            IconId::WindowMaximize
+        }),
+        Action::Extra => Some(IconId::More),
+        Action::Connection if !s.online => Some(IconId::Retry),
+        _ => None,
+    };
+    let button = match icon {
+        Some(i) => {
+            let b = button
+                .accessibility_label(label.to_owned())
+                .tooltip(label.to_owned())
+                .child(Icon::new(i).size(px(15.)));
+            if matches!(a, Action::History | Action::Expand) {
+                b.ghost().w(px(30.))
+            } else {
+                b.child(label.to_owned())
+            }
+        }
+        None => button.label(label.to_owned()),
+    };
+    button
         .disabled(disabled)
         .on_click(cx.listener(move |app, _, w, cx| {
             app.devices_ui.action(id, epoch, a, w, cx);
@@ -1251,35 +1287,58 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
 
 fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
     if s.panel.is_some() {
-        return panel(s, f, t, en, cx);
+        return div()
+            .id("device-panel")
+            .size_full()
+            .overflow_y_scroll()
+            .p_3()
+            .child(panel(s, f, t, en, cx))
+            .into_any_element();
     }
     let b = |act, n: &str, off, cx: &mut Cx<'_>| action(s, act, tr(en, n), off, cx);
     let mut bar = line()
-        .child(text(tr(en, "收发记录").to_owned(), t.ink))
-        .child(b(
-            Action::Pause,
-            if s.paused.is_some() {
-                "继续显示"
-            } else {
-                "暂停显示"
-            },
-            false,
-            cx,
-        ))
-        .child(b(Action::Clear, "清屏", false, cx))
-        .child(b(Action::Latest, "最新", false, cx))
+        .gap_1()
+        .px_3()
+        .py_2()
+        .flex_shrink_0()
+        .child(
+            Icon::new(IconId::Terminal)
+                .size(px(16.))
+                .text_color(rgb(t.accent)),
+        )
+        .child(
+            text(tr(en, "收发记录").to_owned(), t.ink).font_weight(gpui_kit::FontWeight::SEMIBOLD),
+        )
         .child(div().flex_1())
         .child(b(Action::Recorder, "记录", false, cx))
-        .child(b(
-            Action::Extra,
-            if s.extras {
-                "收起选项"
-            } else {
-                "显示选项"
-            },
-            false,
-            cx,
-        ))
+        .child(
+            b(
+                Action::Pause,
+                if s.paused.is_some() {
+                    "继续显示"
+                } else {
+                    "暂停显示"
+                },
+                false,
+                cx,
+            )
+            .ghost(),
+        )
+        .child(b(Action::Clear, "清屏", false, cx).ghost())
+        .child(b(Action::Latest, "最新", false, cx).ghost())
+        .child(
+            b(
+                Action::Extra,
+                if s.extras {
+                    "收起选项"
+                } else {
+                    "显示选项"
+                },
+                false,
+                cx,
+            )
+            .ghost(),
+        )
         .child(b(Action::Config, "参数", false, cx));
     bar = bar.child(b(
         Action::Connection,
@@ -1287,7 +1346,15 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
         s.disconnect_after_flush,
         cx,
     ));
-    let mut page = col().child(bar);
+    let card = || {
+        col()
+            .gap_0()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(t.line))
+            .bg(rgb(t.surface))
+    };
+    let mut page = card().flex_1().min_h(px(180.)).overflow_hidden().child(bar);
     if s.extras {
         page = page.child(
             line()
@@ -1309,12 +1376,6 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                         "显示时间"
                     },
                     false,
-                    cx,
-                ))
-                .child(b(
-                    Action::Eol,
-                    ["行尾：无", "行尾：LF", "行尾：CR", "行尾：CRLF"][s.eol],
-                    s.send_hex,
                     cx,
                 ))
                 .child(b(
@@ -1493,8 +1554,24 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
         cx.notify();
     });
 
+    let time_width = px(224.);
+    let dir_width = px(68.);
+    let mut header = line()
+        .h(px(30.))
+        .flex_shrink_0()
+        .px_3()
+        .bg(rgb(t.background));
+    if s.stamp {
+        header = header.child(text(if en { "Time" } else { "时间" }, t.ink_muted).w(time_width));
+    }
+    page = page.child(
+        header
+            .child(text(if en { "Direction" } else { "方向" }, t.ink_muted).w(dir_width))
+            .child(text(if en { "Data" } else { "数据" }, t.ink_muted)),
+    );
     let log = div()
-        .h(px(if s.expanded { 223. } else { 285. }))
+        .flex_1()
+        .min_h_0()
         .w_full()
         .bg(rgb(t.surface))
         .rounded_md();
@@ -1541,11 +1618,8 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                             } else {
                                 String::new()
                             };
-                            let tag = if row.tx {
-                                tr(en, "TX · 模拟写入")
-                            } else {
-                                "RX"
-                            };
+                            let tag = if row.tx { "↑ TX" } else { "↓ RX" };
+                            let color = if row.tx { t.accent } else { t.ok };
                             Some(
                                 div()
                                     .flex()
@@ -1558,16 +1632,35 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                                         (s.font as f32) * 1.6 + 6.
                                     }))
                                     .overflow_hidden()
-                                    .child(text(
-                                        format!("{prefix}  #{:<4}  {tag}  {}", row.seq, row.route),
-                                        if row.tx { t.accent } else { t.ok },
-                                    ))
+                                    .bg(rgb(if i % 2 == 0 {
+                                        t.surface_hover
+                                    } else {
+                                        t.surface
+                                    }))
+                                    .children(s.stamp.then(|| {
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(t.ink_muted))
+                                            .w(time_width)
+                                            .flex_shrink_0()
+                                            .child(prefix)
+                                    }))
+                                    .child(text(tag, color).w(dir_width).flex_shrink_0())
                                     .child(
                                         div()
                                             .flex_1()
+                                            .min_w_0()
                                             .text_size(px(s.font as f32))
-                                            .text_color(rgb(t.ink))
+                                            .text_color(rgb(color))
                                             .child(rendered),
+                                    )
+                                    .child(
+                                        div()
+                                            .max_w(px(170.))
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(rgb(t.ink_muted))
+                                            .child(format!("#{}  {}", row.seq, row.route)),
                                     ),
                             )
                         })
@@ -1601,47 +1694,72 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
     if !s.error.is_empty() {
         page = page.child(text(s.error, t.danger))
     }
-    page.child(
-        line()
-            .p_2()
-            .bg(rgb(t.surface))
-            .rounded_md()
-            .child(b(
-                Action::Format,
-                if s.send_hex { "HEX" } else { "文本" },
-                false,
-                cx,
-            ))
-            .child(
-                div().flex_1().capture_key_down(keyboard).child(
-                    Textarea::new(&f.draft)
-                        .h(px(if s.expanded { 96. } else { 34. }))
-                        .aria_label("发送草稿"),
-                ),
-            )
-            .child(b(
-                Action::Expand,
-                if s.expanded { "收起" } else { "多行" },
-                false,
-                cx,
-            ))
-            .child(b(Action::History, "上条", s.history.is_empty(), cx))
-            .child(b(Action::Forward, "下条", s.history_idx.is_none(), cx))
-            .child(
-                b(
-                    Action::Send,
-                    if s.kind == "mqtt" {
-                        "模拟发布"
-                    } else {
-                        "模拟发送"
-                    },
-                    !s.can_send(),
+    div()
+        .id("session-workspace")
+        .size_full()
+        .p_2()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .overflow_y_scroll()
+        .child(page)
+        .child(
+            line()
+                .flex_shrink_0()
+                .p_2()
+                .bg(rgb(t.surface))
+                .border_1()
+                .border_color(rgb(t.line))
+                .rounded_lg()
+                .child(b(
+                    Action::Format,
+                    if s.send_hex { "HEX" } else { "文本" },
+                    false,
                     cx,
+                ))
+                .child(
+                    b(
+                        Action::Eol,
+                        ["∅", "LF", "CR", "CRLF"][s.eol],
+                        s.send_hex,
+                        cx,
+                    )
+                    .tooltip(if en { "Line ending" } else { "发送行尾" }),
                 )
-                .with_variant(ButtonVariant::Primary),
-            ),
-    )
-    .into_any_element()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(126.))
+                        .capture_key_down(keyboard)
+                        .child(
+                            Textarea::new(&f.draft)
+                                .h(px(if s.expanded { 96. } else { 34. }))
+                                .aria_label("发送草稿"),
+                        ),
+                )
+                .child(b(
+                    Action::Expand,
+                    if s.expanded { "收起" } else { "多行" },
+                    false,
+                    cx,
+                ))
+                .child(b(Action::History, "上条", s.history.is_empty(), cx))
+                .child(b(Action::Forward, "下条", s.history_idx.is_none(), cx))
+                .child(
+                    b(
+                        Action::Send,
+                        if s.kind == "mqtt" {
+                            "模拟发布"
+                        } else {
+                            "模拟发送"
+                        },
+                        !s.can_send(),
+                        cx,
+                    )
+                    .with_variant(ButtonVariant::Primary),
+                ),
+        )
+        .into_any_element()
 }
 
 pub fn render_workspace(
