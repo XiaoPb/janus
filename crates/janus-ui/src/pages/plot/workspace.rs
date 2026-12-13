@@ -1,4 +1,5 @@
 //! GPUI adapter for bounded CSV previews and deterministic decoded mock samples.
+use super::export::{Snapshot, project};
 use super::{YRangeInputs, channel_color, memory::*};
 use crate::pages::PageContext;
 use crate::{JanusApp, ui::Tokens};
@@ -13,6 +14,10 @@ use std::{cell::Cell, collections::BTreeMap, rc::Rc, time::Duration};
 
 type Cx<'a> = Context<'a, JanusApp>;
 use std::path::PathBuf;
+enum Export {
+    Csv(String),
+    Png(Snapshot),
+}
 type Field = Entity<InputState>;
 #[derive(Clone, Copy)]
 struct Editor {
@@ -250,6 +255,17 @@ impl PlotWorkspace {
         }
     }
     pub fn close_tab(&mut self, index: usize) {
+        let saving = if index == LIVE_TAB {
+            self.live.as_ref().is_some_and(|d| d.saving)
+        } else {
+            self.csv
+                .documents
+                .get(&index)
+                .is_some_and(|(_, d)| d.saving)
+        };
+        if saving {
+            return;
+        }
         let same = self.active == index;
         let next = if index == LIVE_TAB {
             self.live = None;
@@ -399,6 +415,57 @@ impl PlotWorkspace {
                     Err(err) => w.preview.resolve(token, Err(err)),
                 }
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn save(&mut self, task: Export, cx: &mut Cx<'_>) {
+        let tab = self.active;
+        let (name, ext) = match &task {
+            Export::Csv(_) => ("selection.csv", "csv"),
+            Export::Png(_) => ("plot.png", "png"),
+        };
+        let Some(doc) = self.current_mut() else {
+            return;
+        };
+        if doc.saving {
+            return;
+        }
+        doc.saving = true;
+        doc.notice = Some("等待选择保存位置…".into());
+        let picker = cx.prompt_for_new_path(std::path::Path::new("."), Some(name));
+        cx.spawn(async move |this, cx| {
+            let outcome = match picker.await {
+                Ok(Ok(Some(path))) => {
+                    cx.background_spawn(async move {
+                        let bytes = match task {
+                            Export::Csv(text) => text.into_bytes(),
+                            Export::Png(frame) => frame.encode()?,
+                        };
+                        janus_services::write_plot_export(&path, &bytes, ext)?;
+                        Ok::<_, String>(format!(
+                            "已保存 {} · {} 字节",
+                            path.file_name().unwrap_or_default().to_string_lossy(),
+                            bytes.len()
+                        ))
+                    })
+                    .await
+                }
+                Ok(Ok(None)) => Err("已取消导出".into()),
+                _ => Err("无法打开保存对话框".into()),
+            };
+            let _ = this.update(cx, |app, cx| {
+                let w = &mut app.plot_workspace;
+                let doc = if tab == LIVE_TAB {
+                    w.live.as_mut()
+                } else {
+                    w.csv.documents.get_mut(&tab).map(|(_, doc)| doc)
+                };
+                if let Some(doc) = doc.filter(|d| d.saving) {
+                    doc.saving = false;
+                    doc.notice = Some(outcome.unwrap_or_else(|e| e));
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -769,27 +836,8 @@ fn chart_canvas(
     cx: &mut Cx<'_>,
 ) -> AnyElement {
     let (a, b) = if overview { data.extent() } else { c.range };
-    let traces = c
-        .lines
-        .iter()
-        .filter(|l| l.visible)
-        .map(|line| {
-            let values = data.window(line.col, (a, b), line.delta);
-            (channel_color(&t, line.col), values)
-        })
-        .collect::<Vec<_>>();
-    let mut high = f64::NEG_INFINITY;
-    let mut low = f64::INFINITY;
-    for (_, v) in &traces {
-        if v.stats.n > 0 {
-            high = high.max(v.stats.max);
-            low = low.min(v.stats.min);
-        }
-    }
-    let shared = c.shared;
+    let traces = project(data, c, t, overview);
     let range = c.range;
-    let scale = if overview { 1. } else { c.scale };
-    let fixed = if overview { None } else { c.fixed };
     let selected = c.selection;
     let bounds_ref = Rc::new(Cell::new(None::<Bounds<Pixels>>));
     let prepaint_bounds = Rc::clone(&bounds_ref);
@@ -817,27 +865,11 @@ fn chart_canvas(
             if let Ok(p) = grid.build() {
                 win.paint_path(p, rgb(t.line));
             }
-            for (color, v) in traces {
-                let (min, max) = if let Some(domain) = fixed {
-                    domain
-                } else if shared {
-                    (low, high)
-                } else {
-                    (v.stats.min, v.stats.max)
-                };
+            for trace in traces {
+                let color = trace.color;
                 let mut path = PathBuilder::stroke(px(if overview { 1. } else { 1.7 }));
-                for (x, y, start) in v.points {
-                    let frac = if min == max {
-                        0.5
-                    } else {
-                        (y - min) / (max - min)
-                    };
-                    let y = (0.5 - (frac - 0.5) * if fixed.is_some() { 1. } else { 0.88 } * scale)
-                        .clamp(0., 1.) as f32;
-                    if !y.is_finite() {
-                        continue;
-                    }
-                    let p = pos(project(x), y);
+                for (x, y, start) in trace.points {
+                    let p = pos(x, y);
                     if start {
                         path.move_to(p);
                         path.line_to(point(p.x + px(1.), p.y));
@@ -871,16 +903,17 @@ fn chart_canvas(
         pane.track_focus(&handle)
             .focus(move |s| s.border_1().border_color(rgb(t.accent)))
             .on_key_down(cx.listener(move |app, e: &KeyDownEvent, _, cx| {
-                if e.keystroke.modifiers.control && e.keystroke.key == "z" {
-                    if let Some(doc) = app.plot_workspace.current_mut() {
-                        doc.undo(id);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
+                if e.keystroke.modifiers.control
+                    && e.keystroke.key == "z"
+                    && let Some(doc) = app.plot_workspace.current_mut()
+                {
+                    doc.undo(id);
+                    cx.stop_propagation();
+                    cx.notify();
                 }
             }))
-            .on_scroll_wheel(
-                cx.listener(move |app, e: &gpui_kit::ScrollWheelEvent, window, cx| {
+            .on_scroll(
+                cx.listener(move |app, e: &gpui_kit::ScrollEvent, window, cx| {
                     let dy = f32::from(e.delta.pixel_delta(px(16.)).y);
                     let Some(anchor) = wheel_bounds
                         .get()
@@ -1182,6 +1215,18 @@ fn render_chart(
             },
         ));
     }
+    actions = actions.child(button(
+        &format!("{prefix}-png"),
+        "保存 PNG",
+        cx,
+        move |w, _, cx| {
+            let Some(d) = w.current_mut() else { return };
+            match Snapshot::capture(&d.data, &d.charts[id], t) {
+                Ok(snapshot) => w.save(Export::Png(snapshot), cx),
+                Err(e) => d.notice = Some(e),
+            }
+        },
+    ));
     body = body
         .child(actions)
         .child(chart_canvas(&d.data, c, id, t, false, &w.handles[id], cx))
@@ -1244,11 +1289,26 @@ fn render_chart(
                 let Some(line) = chart.lines.iter().find(|l| l.col == col) else {
                     return;
                 };
-                doc.output = Some(doc.data.slice_csv(
-                    col,
-                    chart.selection.unwrap_or(chart.range),
-                    line.delta,
-                ));
+                let range = chart.selection.unwrap_or(chart.range);
+                let stats = doc.data.window(col, range, line.delta).stats;
+                if stats.n == 0 {
+                    doc.output = None;
+                    doc.notice = Some("选区没有有效原始样本".into());
+                    return;
+                }
+                let mut text = doc.data.slice_csv(col, range, line.delta);
+                if doc.include_stats {
+                    text.push_str(&format!(
+                        "# Count,{}\n# Min,{}\n# Max,{}\n# Mean,{}\n# Diff,{}\n",
+                        stats.n,
+                        stats.min,
+                        stats.max,
+                        stats.mean,
+                        stats.max - stats.min
+                    ));
+                }
+                doc.notice = None;
+                doc.output = Some(text);
             },
         ));
         body = body.child(bar);
@@ -1470,7 +1530,25 @@ pub fn render(
                 d.charts.push(Chart::new(&d.data, 0..1))
             }
         }));
+    header = header.child(button(
+        "csv-stats",
+        if d.include_stats {
+            "CSV · 含统计"
+        } else {
+            "CSV · 原始点"
+        },
+        cx,
+        |w, _, _| {
+            if let Some(d) = w.current_mut() {
+                d.include_stats = !d.include_stats;
+                d.output = None;
+            }
+        },
+    ));
     root = root.child(header);
+    if let Some(msg) = &d.notice {
+        root = root.child(label(msg.clone()));
+    }
     if let Some(error) = &w.error {
         root = root.child(div().text_color(rgb(t.danger)).child(label(error.clone())));
     }
@@ -1480,10 +1558,20 @@ pub fn render(
     if let Some(output) = &d.output {
         root = root.child(
             card(t)
-                .child(label(format!(
-                    "内存预览 · 未写文件 · {} 字节",
-                    output.len()
-                )))
+                .child(label(format!("CSV 快照 · {} 字节", output.len())))
+                .child(
+                    row()
+                        .child(button("save-csv", "另存 CSV…", cx, |w, _, cx| {
+                            if let Some(text) = w.current().and_then(|d| d.output.clone()) {
+                                w.save(Export::Csv(text), cx);
+                            }
+                        }))
+                        .child(button("close-preview", "关闭快照", cx, |w, _, _| {
+                            if let Some(d) = w.current_mut() {
+                                d.output = None;
+                            }
+                        })),
+                )
                 .child(label(output.lines().take(6).collect::<Vec<_>>().join("\n"))),
         );
     }

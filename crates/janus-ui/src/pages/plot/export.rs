@@ -1,0 +1,174 @@
+//! Immutable plot-plane snapshots. GPUI and PNG use the same shifted geometry.
+use super::{channel_color, memory::*};
+use crate::ui::Tokens;
+pub(super) struct Trace {
+    pub color: u32,
+    pub points: Vec<(f32, f32, bool)>,
+}
+pub(super) fn project(data: &Dataset, c: &Chart, t: Tokens, overview: bool) -> Vec<Trace> {
+    let (a, b) = if overview { data.extent() } else { c.range };
+    let windows: Vec<_> = c
+        .lines
+        .iter()
+        .filter(|l| l.visible)
+        .map(|l| {
+            (
+                channel_color(&t, l.col),
+                data.window(l.col, (a, b), l.delta),
+            )
+        })
+        .collect();
+    let mut low = f64::INFINITY;
+    let mut high = f64::NEG_INFINITY;
+    for (_, v) in &windows {
+        if v.stats.n > 0 {
+            low = low.min(v.stats.min);
+            high = high.max(v.stats.max);
+        }
+    }
+    let fixed = if overview { None } else { c.fixed };
+    let scale = if overview { 1. } else { c.scale };
+    windows
+        .into_iter()
+        .map(|(color, v)| {
+            let (min, max) = fixed.unwrap_or({
+                if c.shared {
+                    (low, high)
+                } else {
+                    (v.stats.min, v.stats.max)
+                }
+            });
+            let points = v
+                .points
+                .into_iter()
+                .filter_map(|(x, y, gap)| {
+                    let frac = if min == max {
+                        0.5
+                    } else if (max - min).is_finite() {
+                        (y - min) / (max - min)
+                    } else {
+                        (y * 0.5 - min * 0.5) / (max * 0.5 - min * 0.5)
+                    };
+                    let y = (0.5 - (frac - 0.5) * if fixed.is_some() { 1. } else { 0.88 } * scale)
+                        .clamp(0., 1.);
+                    y.is_finite().then_some((
+                        ((x - a) as f64 / (b - a) as f64) as f32,
+                        y as f32,
+                        gap,
+                    ))
+                })
+                .collect();
+            Trace { color, points }
+        })
+        .collect()
+}
+const W: usize = 1280;
+const H: usize = 480;
+fn rgb(v: u32) -> [u8; 3] {
+    let [_, r, g, b] = v.to_be_bytes();
+    [r, g, b]
+}
+fn stroke(buffer: &mut [u8], a: (i32, i32), b: (i32, i32), color: u32) {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let steps = dx.abs().max(dy.abs()).max(1);
+    for i in 0..=steps {
+        let x = (a.0 + i * dx / steps) as usize;
+        let y = (a.1 + i * dy / steps) as usize;
+        if x < W && y < H {
+            let index = 3 * (x + y * W);
+            buffer[index..index + 3].copy_from_slice(&rgb(color));
+        }
+    }
+}
+pub(super) struct Snapshot {
+    traces: Vec<Trace>,
+    markers: Option<[i32; 2]>,
+    background: u32,
+    grid: u32,
+    accent: u32,
+}
+impl Snapshot {
+    pub fn capture(data: &Dataset, c: &Chart, t: Tokens) -> Result<Self, String> {
+        let traces = project(data, c, t, false);
+        if traces.iter().all(|l| l.points.is_empty()) {
+            return Err("当前视窗没有可见样本".into());
+        }
+        let (a, b) = c.range;
+        let markers = c.selection.map(|(l, r)| {
+            [l, r].map(|x| {
+                ((x as i128 - a as i128) * (W - 1) as i128 / (b - a) as i128)
+                    .clamp(0, (W - 1) as i128) as i32
+            })
+        });
+        Ok(Self {
+            traces,
+            markers,
+            background: t.background,
+            grid: t.line,
+            accent: t.accent,
+        })
+    }
+    pub fn encode(self) -> Result<Vec<u8>, String> {
+        let mut pixels = rgb(self.background).repeat(W * H);
+        for i in 0..=8 {
+            let x = (i * (W - 1) / 8) as i32;
+            stroke(&mut pixels, (x, 0), (x, H as i32 - 1), self.grid);
+            if i % 2 == 0 {
+                let y = (i * (H - 1) / 8) as i32;
+                stroke(&mut pixels, (0, y), (W as i32 - 1, y), self.grid);
+            }
+        }
+        for trace in self.traces {
+            let mut previous = (0, 0);
+            for (x, y, gap) in trace.points {
+                let p = (
+                    (x * (W - 1) as f32).round() as i32,
+                    (y * (H - 1) as f32).round() as i32,
+                );
+                stroke(&mut pixels, if gap { p } else { previous }, p, trace.color);
+                previous = p;
+            }
+        }
+        if let Some(xs) = self.markers {
+            for x in xs {
+                stroke(&mut pixels, (x, 0), (x, H as i32 - 1), self.accent);
+            }
+        }
+        let mut output = Vec::new();
+        let mut encoder = png::Encoder::new(&mut output, W as u32, H as u32);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder
+            .write_header()
+            .and_then(|mut writer| {
+                writer.write_image_data(&pixels)?;
+                writer.finish()
+            })
+            .map_err(|_| "PNG 编码失败")?;
+        Ok(output)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn png_pixel_matches_shift_and_never_connects_missing_samples() {
+        let data = Import::picked("V,T\n1,0\n,0\n1,0\n1,0".into())
+            .parse()
+            .unwrap();
+        let mut c = Chart::new(&data, 0..1);
+        c.lines[0].delta = 1;
+        let t = Tokens::LIGHT;
+        let bytes = Snapshot::capture(&data, &c, t).unwrap().encode().unwrap();
+        let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+            .read_info()
+            .unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut pixels).unwrap();
+        let i = (W / 4 + W * (H / 2)) * 3;
+        assert_eq!(&pixels[i..i + 3], &rgb(channel_color(&t, 0)));
+        let gap = (W / 2 + W * (H / 2)) * 3;
+        assert_ne!(&pixels[gap..gap + 3], &rgb(channel_color(&t, 0)));
+        c.lines[0].visible = false;
+        assert!(Snapshot::capture(&data, &c, t).is_err());
+    }
+}

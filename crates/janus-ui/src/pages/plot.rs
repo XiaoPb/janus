@@ -1,5 +1,6 @@
 //! Plot state, CSV preview and device-independent decoded sample views.
 //! Legacy channel buffers stay available to the shell, but never feed the analysis renderer.
+mod export;
 mod memory;
 mod workspace;
 use crate::ui::Tokens;
