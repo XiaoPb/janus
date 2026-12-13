@@ -1,15 +1,24 @@
-use crate::{JanusApp, Route, components::app_icon::Icon, ui::Tokens};
+use crate::{
+    JanusApp, Route,
+    components::app_icon::{Icon, IconId},
+};
 use gpui_kit::*;
 use janus_services::Language;
 
-pub fn render(app: &JanusApp, cx: &mut Context<JanusApp>) -> AnyElement {
+pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> AnyElement {
     let en = app.language == Language::English;
-    let t = Tokens::for_theme(app.theme);
+    let t = app.ui_tokens();
+    let area = app.layout_probe.as_ref().map_or_else(
+        || f32::from(window.viewport_size().width),
+        |probe| probe.1.0,
+    ) - app.rail.width();
+    let wide = area >= 760.;
+    let roomy = area >= 910.;
     let word = |zh: &'static str, eg: &'static str| if en { eg } else { zh };
     let heading = if app.record_picker {
         word("选择记录会话", "Choose a recording session")
     } else {
-        word("欢迎使用 Janus", "Welcome to Janus")
+        word("欢迎回来", "Welcome back")
     };
     let section = |title: &'static str| {
         div()
@@ -18,11 +27,18 @@ pub fn render(app: &JanusApp, cx: &mut Context<JanusApp>) -> AnyElement {
             .border_1()
             .border_color(rgb(t.line))
             .bg(rgb(t.surface))
-            .p_3()
+            .p_4()
             .flex()
             .flex_col()
             .gap_2()
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .pb_3()
+                    .border_b_1()
+                    .border_color(rgb(t.line))
+                    .child(title),
+            )
     };
     let mut pane = div()
         .id("welcome")
@@ -30,8 +46,18 @@ pub fn render(app: &JanusApp, cx: &mut Context<JanusApp>) -> AnyElement {
         .overflow_y_scroll()
         .flex()
         .flex_col()
-        .p_4()
-        .gap_4()
+        .p_3()
+        .gap_4();
+    let welcome = div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .gap_2()
+        .rounded_lg()
+        .border_1()
+        .border_color(rgb(t.line))
+        .bg(rgb(t.surface))
+        .p(px(if roomy { 28. } else { 18. }))
         .child(
             div()
                 .text_2xl()
@@ -49,12 +75,12 @@ pub fn render(app: &JanusApp, cx: &mut Context<JanusApp>) -> AnyElement {
                     )
                 } else {
                     word(
-                        "选择连接方式，或直接打开 CSV 分析数据。",
-                        "Choose a connection or open a CSV without a device.",
+                        "连接设备、调试协议，或直接从 CSV 文件开始分析。",
+                        "Connect a device, debug a protocol or analyze a CSV file.",
                     )
                 }),
         );
-    let mut shortcuts = div().flex().flex_shrink_0().flex_wrap().gap_2();
+    let mut shortcuts = div().flex().flex_shrink_0().gap_2().mt_4();
     for route in [
         Route::Uart,
         Route::Ble,
@@ -65,48 +91,81 @@ pub fn render(app: &JanusApp, cx: &mut Context<JanusApp>) -> AnyElement {
         if app.record_picker && route == Route::Plot {
             continue;
         }
-        let label = route.pinned(app.language);
-        let open = move |this: &mut JanusApp, cx: &mut Context<JanusApp>| {
+        let label = match route {
+            Route::Uart if wide => word("串口 UART", "UART"),
+            Route::Uart => "UART",
+            Route::Ble if wide => word("蓝牙 BLE", "BLE"),
+            Route::Ble => "BLE",
+            Route::Tcp => "TCP",
+            Route::Mqtt => "MQTT",
+            _ if wide => word("导入 CSV", "Import CSV"),
+            _ => "CSV",
+        };
+        let accessible = if route == Route::Plot {
+            word("导入 CSV", "Import CSV").to_owned()
+        } else {
+            route.pinned(app.language)
+        };
+        let glyph = match route {
+            Route::Plot => IconId::Pulse,
+            Route::Tcp => IconId::Terminal,
+            Route::Mqtt => IconId::Send,
+            _ => route.icon(),
+        };
+        let open = move |this: &mut JanusApp, window: &mut Window, cx: &mut Context<JanusApp>| {
             this.goto(route);
             this.select_tab(None);
+            if route == Route::Plot {
+                this.plot_workspace.choose_csv(window, cx);
+            }
             cx.notify();
         };
         shortcuts = shortcuts.child(
             div()
                 .id(("welcome", route as usize))
                 .role(Role::Button)
-                .min_w(px(158.))
-                .flex_grow(1.)
-                .h(px(86.))
+                .min_w_0()
+                .flex_1()
+                .h(px(if roomy { 74. } else { 64. }))
                 .rounded_lg()
-                .border_1()
-                .border_color(rgb(t.line))
-                .bg(rgb(t.surface))
-                .p_3()
+                .bg(rgb(if route == Route::Plot {
+                    t.accent_soft
+                } else {
+                    t.background
+                }))
+                .px(px(if roomy { 14. } else { 8. }))
+                .gap_2()
                 .flex()
-                .flex_col()
-                .justify_between()
+                .items_center()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .focus(move |s| s.border_1().border_color(rgb(t.accent)))
                 .cursor_pointer()
-                .aria_label(label.clone())
+                .aria_label(accessible)
                 .tab_index(0)
                 .hover(move |s| s.bg(rgb(t.surface_hover)))
-                .focus(move |s| s.border_color(rgb(t.accent)))
-                .on_click(cx.listener(move |this, _, _, cx| open(this, cx)))
-                .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| open(this, window, cx)))
+                .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
                     if matches!(e.keystroke.key.as_str(), "enter" | "space") {
-                        open(this, cx);
+                        open(this, window, cx);
                         cx.stop_propagation()
                     }
                 }))
                 .child(
-                    Icon::new(route.icon())
-                        .size(px(21.))
+                    Icon::new(glyph)
+                        .size(px(19.))
+                        .flex_shrink_0()
                         .text_color(rgb(t.accent)),
                 )
-                .child(label),
+                .child(div().flex_1().truncate().child(label))
+                .children(roomy.then(|| {
+                    Icon::new(IconId::Right)
+                        .size(px(14.))
+                        .text_color(rgb(t.ink_muted))
+                })),
         );
     }
-    pane = pane.child(shortcuts);
+    pane = pane.child(welcome.child(shortcuts));
     let mut sessions = section(word("当前会话", "Open sessions")).flex_shrink_0();
     let mut count = 0;
     for route in Route::ALL.into_iter().filter(|r| r.is_device()) {
@@ -201,21 +260,89 @@ pub fn render(app: &JanusApp, cx: &mut Context<JanusApp>) -> AnyElement {
         ));
     }
     let mut shortcuts = section(word("常用功能", "Quick access"))
-        .w(px(204.))
+        .w(px((area * 0.40).max(244.)))
         .flex_shrink_0();
-    for route in [Route::Protocols, Route::Plot, Route::Tools, Route::Settings] {
-        shortcuts = shortcuts.child(crate::components::title_bar::action(
-            format!("quick-{}", route.key()),
-            route.title(app.language),
-            route.icon(),
-            true,
-            false,
-            t,
-            cx.listener(move |this, _, _, cx| {
-                this.goto(route);
-                cx.notify();
-            }),
-        ));
+    for (route, glyph, name, detail) in [
+        (
+            Route::Protocols,
+            IconId::Code,
+            word("协议管理", "Protocols"),
+            word("配置字段与端口绑定", "Fields and port bindings"),
+        ),
+        (
+            Route::Plot,
+            IconId::Pulse,
+            word("绘图分析", "Plot analysis"),
+            word("CSV 文件或协议数据", "CSV or protocol data"),
+        ),
+        (
+            Route::Tools,
+            IconId::Tools,
+            word("工具箱", "Toolbox"),
+            word("转换、计算与校验", "Convert, calculate and verify"),
+        ),
+        (
+            Route::Settings,
+            IconId::Settings,
+            word("设置", "Settings"),
+            word("调整外观和使用偏好", "Appearance and preferences"),
+        ),
+    ] {
+        shortcuts = shortcuts.child(
+            div()
+                .id(format!("quick-{}", route.key()))
+                .role(Role::Button)
+                .tab_index(0)
+                .aria_label(format!("{name} · {detail}"))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_1()
+                .h(px(if roomy { 62. } else { 53. }))
+                .border_b_1()
+                .border_color(rgb(t.line))
+                .hover(move |s| s.bg(rgb(t.surface_hover)))
+                .focus(move |s| s.bg(rgb(t.accent_soft)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.goto(route);
+                    cx.notify()
+                }))
+                .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
+                    if matches!(e.keystroke.key.as_str(), "space" | "enter") && !e.is_held {
+                        this.goto(route);
+                        cx.notify();
+                        cx.stop_propagation()
+                    }
+                }))
+                .child(Icon::new(glyph).size(px(19.)).text_color(rgb(t.accent)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgb(t.ink_muted))
+                                .child(detail),
+                        ),
+                )
+                .child(
+                    Icon::new(IconId::Right)
+                        .size(px(14.))
+                        .text_color(rgb(t.ink_muted)),
+                ),
+        );
     }
     pane = pane.child(
         div()

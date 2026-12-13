@@ -142,7 +142,7 @@ impl JanusApp {
             self.devices_ui.close_tab(self.route.key(), id);
         }
     }
-    fn workspace(&self, t: ui::Tokens, cx: &mut Context<Self>) -> AnyElement {
+    fn workspace(&self, t: ui::Tokens, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         if self.searching {
             let routes = self.matches(self.search.read(cx).value().as_ref());
             let empty = if self.language == Language::English {
@@ -181,7 +181,7 @@ impl JanusApp {
                 .into_any_element();
         }
         let content = match self.route {
-            Route::Home => return pages::home::render(self, cx),
+            Route::Home => return pages::home::render(self, window, cx),
             Route::Uart | Route::Ble | Route::Tcp | Route::Mqtt => {
                 return pages::connect::render_workspace(
                     &self.devices_ui,
@@ -288,7 +288,7 @@ impl JanusApp {
                                     .flex_1()
                                     .min_h_0()
                                     .overflow_hidden()
-                                    .child(self.workspace(t, cx)),
+                                    .child(self.workspace(t, window, cx)),
                             )
                             .child(
                                 div()
