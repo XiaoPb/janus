@@ -4,6 +4,7 @@ mod catalog;
 mod jobs;
 mod labels;
 mod local;
+mod measurements;
 mod results;
 mod simulation;
 use super::PageContext;
@@ -612,7 +613,15 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
                 }
             }
         }
-        Ota | Factory | Loopback | Batch => {
+        Factory | Loopback => {
+            body = if tb.active == Factory {
+                measurements::factory(t, en)
+            } else {
+                measurements::loopback(t, en)
+            }
+            .child(simulation_controls(en, tb, t, cx));
+        }
+        Ota | Batch => {
             let entries: &[(&str, &str)] = match tb.active {
                 Ota => &[
                     (tr("目标"), tr("模拟板 01")),
@@ -627,20 +636,6 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
                             tr("请逐项确认下方条件")
                         },
                     ),
-                ],
-                Factory => &[
-                    (tr("目标"), tr("模拟板 01")),
-                    (tr("计划"), tr("bench.ini · 目录未选择")),
-                    (tr("噪声 ≤ 10"), tr("7 · 通过")),
-                    (tr("偏差 ≤ 5"), tr("8 · 失败")),
-                    (tr("复测 / CSV"), tr("未测 · 未导出")),
-                ],
-                Loopback => &[
-                    (tr("目标"), tr("回环端 02")),
-                    (tr("序号 / 包长"), "1–100 · 64 B"),
-                    (tr("吞吐 / 超时"), tr("6.4 kB/s · 0 次")),
-                    (tr("丢包"), "0 / 100"),
-                    ("RTT", tr("8 ms · 单程 4 ms 为估算")),
                 ],
                 _ => &[
                     (tr("目标"), tr("消息端 03")),
