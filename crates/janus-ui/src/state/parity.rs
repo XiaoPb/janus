@@ -146,6 +146,7 @@ mod tests {
         assert_eq!(fixture("protocols-map"), Some(Fixture::Protocol));
         assert_eq!(fixture("settings-custom"), Some(Fixture::Setting(0)));
         assert!(supported("plot-failure"));
+        assert_eq!(fixture("plot-channel-dropdown"), Some(Fixture::Plot));
         assert!(!supported("plot-unknown"));
         assert!(!supported(""));
     }
