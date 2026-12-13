@@ -68,7 +68,7 @@ pub(super) struct Landing {
     pub selected: usize,
     pub pending: Option<(u64, usize)>,
     pub scan: bool,
-    pub filtered: bool,
+    pub query: String,
     pub empty: bool,
     pub message: &'static str,
     pub active: Option<u64>,
@@ -116,7 +116,7 @@ pub(super) struct Session {
     pub config_epoch: u64,
     pub discard: bool,
     pub disconnect_after_flush: bool,
-    pub offset: usize,
+    pub expanded: bool,
 }
 impl Session {
     pub fn new(id: u64, kind: &'static str, target: usize) -> Self {
@@ -165,7 +165,7 @@ impl Session {
             config_epoch: 1,
             discard: false,
             disconnect_after_flush: false,
-            offset: 0,
+            expanded: false,
         }
     }
     pub fn name(&self) -> &'static str {
@@ -252,9 +252,7 @@ impl Session {
             self.lines.pop_front();
             self.dropped += 1
         }
-        if self.offset > 0 {
-            self.offset = (self.offset + 1).min(1999)
-        }
+
         self.lines.push_back(Line {
             seq: self.seq,
             tx,
@@ -268,13 +266,11 @@ impl Session {
             None
         } else {
             Some(self.lines.iter().cloned().collect())
-        };
-        self.offset = 0
+        }
     }
     pub fn clear(&mut self) {
         self.lines.clear();
         self.dropped = 0;
-        self.offset = 0;
         if let Some(view) = &mut self.paused {
             view.clear()
         }
@@ -444,4 +440,14 @@ impl Mock {
         }
         true
     }
+}
+
+pub(super) fn matches_query(t: &Target, query: &str) -> bool {
+    let haystack = format!("{} {}", t.name, t.detail).to_lowercase();
+    query
+        .split_whitespace()
+        .all(|word| haystack.contains(&word.to_lowercase()))
+}
+pub(super) fn should_send(expanded: bool, secondary: bool, shift: bool, composing: bool) -> bool {
+    !composing && !shift && expanded == secondary
 }

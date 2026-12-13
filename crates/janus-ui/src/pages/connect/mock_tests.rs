@@ -114,3 +114,59 @@ fn route_constraints_and_config_generation() {
     assert!(mqtt.apply("lab/+/temp").is_err());
     assert!(mqtt.apply("lab/a/cmd").is_ok());
 }
+
+#[test]
+fn discovery_filter_matches_endpoint_metadata() {
+    for (k, q, n) in [
+        ("uart", "com7 cp210X", 1),
+        ("ble", "uart 38:93", 1),
+        ("tcp", "127.0.0.1 9001", 2),
+        ("mqtt", "QA.EXAMPLE", 1),
+    ] {
+        let results = targets(k)
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| matches_query(t, q))
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>();
+        assert_eq!(results, [n]);
+        assert!(targets(k).iter().all(|t| matches_query(t, " ")));
+        assert!(
+            !targets(k)
+                .iter()
+                .any(|t| matches_query(t, "absent-endpoint"))
+        );
+    }
+}
+#[test]
+fn compose_gestures_do_not_submit_newlines_or_ime() {
+    assert!(should_send(false, false, false, false));
+    assert!(should_send(true, true, false, false));
+    assert!(!should_send(true, false, false, false));
+    assert!(!should_send(false, true, false, false));
+    for expanded in [false, true] {
+        assert!(!should_send(expanded, expanded, true, false));
+        assert!(!should_send(expanded, expanded, false, true))
+    }
+    let mut s = Session::new(2, "tcp", 0);
+    s.eol = 0;
+    s.send(1, "first\nsecond", 10).unwrap();
+    assert_eq!(s.lines[0].data, b"first\nsecond");
+}
+#[test]
+fn frozen_log_is_stable_during_eviction() {
+    let mut s = Session::new(1, "uart", 0);
+    s.tick(10);
+    s.pause();
+    for i in 1..=2002 {
+        s.tick(10 + i)
+    }
+    assert_eq!(s.lines.len(), 2000);
+    assert_eq!(s.paused.as_ref().unwrap()[0].seq, 1);
+    let rx = s.rx;
+    s.clear();
+    assert_eq!(s.rx, rx);
+    s.pause();
+    s.tick(5000);
+    assert_eq!(s.lines.len(), 1);
+}

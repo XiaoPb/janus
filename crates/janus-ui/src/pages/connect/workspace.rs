@@ -1,17 +1,18 @@
 //! Native transport workspace. Every callback captures its own session identity.
-use super::device_mock::{Mock, Panel, Session, targets};
+use super::device_mock::{Mock, Panel, Session, matches_query, should_send, targets};
 use super::recording::Phase;
 use crate::{JanusApp, ui::Tokens};
 use gpui_kit::{
-    AnyElement, AppContext, Context, Div, Entity, IntoElement, ParentElement, Styled, Window,
-    base::input::{InputEvent, InputState},
+    AnyElement, AppContext, Context, Div, Entity, IntoElement, ParentElement, Styled,
+    UniformListScrollHandle, Window,
+    base::input::{InputEvent, InputState, TextareaState},
     component::{
         Disableable,
         button::{Button, ButtonVariant, ButtonVariants},
-        input::Input,
+        input::{Input, Textarea},
         label::Label,
     },
-    div, px, rgb,
+    div, px, rgb, uniform_list,
 };
 use janus_services::{Language, ThemeMode};
 use std::{
@@ -20,13 +21,15 @@ use std::{
 };
 
 struct Fields {
-    draft: Entity<InputState>,
+    draft: Entity<TextareaState>,
+    scroll: UniformListScrollHandle,
     config: Entity<InputState>,
     folder: Entity<InputState>,
 }
 #[derive(Default)]
 pub struct DeviceWorkspace {
     mock: Mock,
+    searches: BTreeMap<&'static str, Entity<InputState>>,
     fields: BTreeMap<u64, Fields>,
     requests: BTreeMap<&'static str, (u64, Instant)>,
     last: Option<Instant>,
@@ -107,6 +110,11 @@ impl DeviceWorkspace {
             for s in self.mock.sessions.values_mut() {
                 let before = (s.seq, s.recording.phase);
                 s.tick(self.mock.time);
+                if s.seq != before.0 && s.paused.is_none() {
+                    if let Some(f) = self.fields.get(&s.id) {
+                        follow(f)
+                    }
+                }
                 changed |= before != (s.seq, s.recording.phase)
             }
         }
@@ -115,25 +123,37 @@ impl DeviceWorkspace {
     fn begin(&mut self, k: &'static str, w: &mut Window, cx: &mut Context<JanusApp>) {
         let Some(id) = self.mock.begin(k) else { return };
         let fixture = Session::new(id, k, self.mock.land[k].selected);
-        let draft = cx.new(|cx| InputState::new(w, cx).placeholder("输入发送内容"));
+        let draft = cx.new(|cx| {
+            TextareaState::new(w, cx)
+                .rows(1)
+                .submit_on_enter(true)
+                .placeholder("输入发送内容")
+        });
         let config = cx.new(|cx| InputState::new(w, cx).default_value(fixture.applied));
         let folder = cx.new(|cx| InputState::new(w, cx).default_value(fixture.recording.folder));
-        cx.subscribe_in(&draft, w, move |this, _, event: &InputEvent, window, cx| {
-            let ui = &mut this.devices_ui;
-            if matches!(
-                event,
-                InputEvent::PressEnter {
-                    secondary: false,
-                    shift: false
+        cx.subscribe_in(
+            &draft,
+            w,
+            move |this, input, event: &InputEvent, window, cx| {
+                let ui = &mut this.devices_ui;
+                if let InputEvent::PressEnter { secondary, shift } = event
+                    && ui.active_tab(k) == Some(id)
+                {
+                    if let Some(s) = ui.mock.sessions.get(&id).filter(|s| {
+                        s.panel.is_none()
+                            && should_send(
+                                s.expanded,
+                                *secondary,
+                                *shift,
+                                input.read(cx).is_composing(),
+                            )
+                    }) {
+                        ui.action(id, s.epoch, Action::Send, window, cx);
+                        cx.notify()
+                    }
                 }
-            ) && ui.active_tab(k) == Some(id)
-            {
-                if let Some(s) = ui.mock.sessions.get(&id).filter(|s| s.panel.is_none()) {
-                    ui.action(id, s.epoch, Action::Send, window, cx);
-                    cx.notify()
-                }
-            }
-        })
+            },
+        )
         .detach();
         self.fields.insert(
             id,
@@ -141,6 +161,7 @@ impl DeviceWorkspace {
                 draft,
                 config,
                 folder,
+                scroll: UniformListScrollHandle::new(),
             },
         );
         self.requests
@@ -188,27 +209,31 @@ impl DeviceWorkspace {
             Action::Extra => s.extras = !s.extras,
             Action::Display => s.display_hex = !s.display_hex,
             Action::Stamp => s.stamp = !s.stamp,
-            Action::Previous => {
-                s.offset = (s.offset + 8).min(
-                    s.paused
-                        .as_ref()
-                        .map_or(s.lines.len(), Vec::len)
-                        .saturating_sub(1),
-                )
+            Action::Expand => {
+                s.expanded = !s.expanded;
+                f.draft
+                    .update(cx, |input, cx| input.set_submit_on_enter(!s.expanded, cx));
             }
-            Action::Latest => s.offset = 0,
+            Action::Latest => f.scroll.scroll_to_bottom(),
             Action::Format => s.send_hex = !s.send_hex,
             Action::Eol => s.eol = (s.eol + 1) % 4,
             Action::Send => {
                 let text = f.draft.read(cx).value().to_string();
                 match s.send(epoch, &text, self.mock.time) {
-                    Ok(()) => set(&f.draft, String::new(), w, cx),
+                    Ok(()) => {
+                        f.draft
+                            .update(cx, |input, cx| input.set_value(String::new(), w, cx));
+                        if s.paused.is_none() {
+                            follow(f)
+                        }
+                    }
                     Err(e) => s.error = e,
                 }
             }
             Action::History => {
                 if let Some(entry) = s.history.back() {
-                    set(&f.draft, entry.clone(), w, cx)
+                    f.draft
+                        .update(cx, |input, cx| input.set_value(entry.clone(), w, cx));
                 }
             }
             Action::Route => {
@@ -298,7 +323,7 @@ enum Action {
     Extra,
     Display,
     Stamp,
-    Previous,
+    Expand,
     Latest,
     Format,
     Eol,
@@ -357,8 +382,31 @@ fn pick(k: &'static str, n: usize, label: &str, disabled: bool, cx: &mut Cx<'_>)
                     land.message = if k == "uart" { "已刷新" } else { "" };
                 }
                 103 => {
-                    land.filtered = !land.filtered;
-                    land.selected = 0;
+                    if let Some(e) = ui.searches.remove(k) {
+                        land.query.clear();
+                        drop(e)
+                    } else {
+                        let e = cx.new(|cx| {
+                            InputState::new(window, cx).placeholder("搜索名称、端口或地址")
+                        });
+                        cx.subscribe(&e, move |app, entity, event: &InputEvent, cx| {
+                            if !matches!(event, InputEvent::Change) {
+                                return;
+                            }
+                            let l = app.devices_ui.mock.land.entry(k.into()).or_default();
+                            l.query = entity.read(cx).value().to_string();
+                            if !matches_query(&targets(k)[l.selected], &l.query) {
+                                if let Some(i) =
+                                    targets(k).iter().position(|t| matches_query(t, &l.query))
+                                {
+                                    l.selected = i
+                                }
+                            }
+                            cx.notify()
+                        })
+                        .detach();
+                        ui.searches.insert(k, e);
+                    }
                 }
                 104 => {
                     land.empty = !land.empty;
@@ -403,10 +451,10 @@ fn landing(ui: &DeviceWorkspace, k: &'static str, t: &Tokens, cx: &mut Cx<'_>) -
         .child(pick(
             k,
             103,
-            if l.filtered {
-                "显示全部"
+            if ui.searches.contains_key(k) {
+                "关闭搜索"
             } else {
-                "仅首个目标"
+                "搜索"
             },
             busy,
             cx,
@@ -423,13 +471,20 @@ fn landing(ui: &DeviceWorkspace, k: &'static str, t: &Tokens, cx: &mut Cx<'_>) -
             cx,
         ));
     let mut page = col().child(bar);
-    if l.empty {
+    if let Some(e) = ui.searches.get(k) {
+        page = page.child(
+            Input::new(e)
+                .aria_label("搜索名称、端口或地址")
+                .cleanable(true),
+        )
+    }
+    if l.empty || (!busy && !targets(k).iter().any(|t| matches_query(t, &l.query))) {
         return page
             .child(text("未发现匹配目标，请刷新或重置筛选。", t.ink_muted))
             .into_any_element();
     }
     for (i, target) in targets(k).iter().enumerate() {
-        if l.filtered && i != 0 {
+        if !matches_query(target, &l.query) {
             continue;
         }
         page = page.child(
@@ -669,7 +724,6 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, cx: &mut Cx<'_>) -> AnyElement 
             cx,
         ))
         .child(b(Action::Clear, "清屏", false, cx))
-        .child(b(Action::Previous, "上一组", false, cx))
         .child(b(Action::Latest, "最新", false, cx))
         .child(div().flex_1())
         .child(b(Action::Recorder, "记录", false, cx))
@@ -789,56 +843,81 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, cx: &mut Cx<'_>) -> AnyElement 
                 .child(text(s.applied.clone(), t.ink)),
         );
     }
-    let mut log = col()
-        .p_3()
-        .h(px(285.))
-        .overflow_hidden()
+    let count = s.paused.as_ref().map_or(s.lines.len(), Vec::len);
+    let id = s.id;
+    let colors = *t;
+    let log = div()
+        .h(px(if s.expanded { 223. } else { 285. }))
+        .w_full()
         .bg(rgb(t.surface))
         .rounded_md();
-    let rows: Vec<_> = if let Some(v) = &s.paused {
-        v.iter().rev().skip(s.offset).take(8).collect()
+    let log = if count == 0 {
+        log.p_3().child(text("等待模拟数据", t.ink_muted))
     } else {
-        s.lines.iter().rev().skip(s.offset).take(8).collect()
-    };
-    if rows.is_empty() {
-        log = log.child(text("等待模拟数据", t.ink_muted))
-    }
-    for row in rows.into_iter().rev() {
-        let rendered = if s.display_hex {
-            row.data
-                .iter()
-                .take(32)
-                .map(|n| format!("{n:02X}"))
-                .collect::<Vec<_>>()
-                .join(" ")
-        } else {
-            String::from_utf8_lossy(&row.data)
-                .replace('\r', "␍")
-                .replace('\n', "␊")
-                .chars()
-                .take(76)
-                .collect()
-        };
-        let prefix = if s.stamp {
-            format!(
-                "{:02}:{:02}.{:03}",
-                row.time / 60000,
-                (row.time / 1000) % 60,
-                row.time % 1000
+        log.child(
+            uniform_list(
+                format!("session-lines-{id}"),
+                count,
+                cx.processor(move |app, range: std::ops::Range<usize>, _, _| {
+                    let Some(session) = app.devices_ui.mock.sessions.get(&id) else {
+                        return Vec::new();
+                    };
+                    range
+                        .filter_map(|i| {
+                            let row = match session.paused.as_ref() {
+                                Some(v) => v.get(i),
+                                None => session.lines.get(i),
+                            }?;
+                            let s = session;
+                            let t = &colors;
+                            let rendered = if s.display_hex {
+                                row.data
+                                    .iter()
+                                    .take(32)
+                                    .map(|n| format!("{n:02X}"))
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            } else {
+                                String::from_utf8_lossy(&row.data)
+                                    .replace('\r', "␍")
+                                    .replace('\n', "␊")
+                                    .chars()
+                                    .take(76)
+                                    .collect()
+                            };
+                            let prefix = if s.stamp {
+                                format!(
+                                    "{:02}:{:02}.{:03}",
+                                    row.time / 60000,
+                                    (row.time / 1000) % 60,
+                                    row.time % 1000
+                                )
+                            } else {
+                                String::new()
+                            };
+                            let tag = if row.tx { "TX · 模拟写入" } else { "RX" };
+                            Some(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .px_3()
+                                    .gap_2()
+                                    .h(px(31.))
+                                    .overflow_hidden()
+                                    .child(text(
+                                        format!("{prefix}  #{:<4}  {tag}  {}", row.seq, row.route),
+                                        if row.tx { t.accent } else { t.ok },
+                                    ))
+                                    .child(text(rendered, t.ink)),
+                            )
+                        })
+                        .collect()
+                }),
             )
-        } else {
-            String::new()
-        };
-        let tag = if row.tx { "TX · 模拟写入" } else { "RX" };
-        log = log.child(
-            line()
-                .child(text(
-                    format!("{prefix}  #{:<4}  {tag}  {}", row.seq, row.route),
-                    if row.tx { t.accent } else { t.ok },
-                ))
-                .child(text(rendered, t.ink)),
-        );
-    }
+            .track_scroll(&f.scroll)
+            .size_full(),
+        )
+    };
     page = page.child(log);
     if s.dropped > 0 {
         page = page.child(text(format!("较早记录已淘汰 {} 行", s.dropped), t.warn))
@@ -864,10 +943,18 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, cx: &mut Cx<'_>) -> AnyElement 
                 cx,
             ))
             .child(
-                div()
-                    .flex_1()
-                    .child(Input::new(&f.draft).cleanable(true).aria_label("发送草稿")),
+                div().flex_1().child(
+                    Textarea::new(&f.draft)
+                        .h(px(if s.expanded { 96. } else { 34. }))
+                        .aria_label("发送草稿"),
+                ),
             )
+            .child(b(
+                Action::Expand,
+                if s.expanded { "收起" } else { "多行" },
+                false,
+                cx,
+            ))
             .child(b(Action::History, "上次", s.history.is_empty(), cx))
             .child(
                 b(
@@ -907,4 +994,15 @@ pub fn render_workspace(
         }
     }
     landing(ui, k, &t, cx)
+}
+
+fn follow(f: &Fields) {
+    let pinned = {
+        let state = f.scroll.0.borrow();
+        let h = &state.base_handle;
+        h.max_offset().y + h.offset().y <= px(2.)
+    };
+    if pinned {
+        f.scroll.scroll_to_bottom()
+    }
 }
