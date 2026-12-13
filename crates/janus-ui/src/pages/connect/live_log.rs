@@ -106,24 +106,36 @@ pub(super) struct LiveLog {
     key: Option<Key>,
     first: Option<u64>,
     holding: bool,
+    // Pressing the mouse can temporarily collapse the old selection before
+    // the new drag starts. Only resume on release (including outside).
+    pressed: bool,
+    resume_on_clear: bool,
     limited: bool,
     pub(super) matches: usize,
     pub(super) latest: bool,
 }
 
+fn at_bottom(state: &TextareaState) -> bool {
+    state.content_height_f64() + state.scroll_y_f64()
+        <= f64::from(f32::from(state.input_bounds().size.height)) + 2.
+}
+fn has_selection(state: &TextareaState) -> bool {
+    state.selections().iter().any(|(r, _)| !r.is_empty())
+}
+
 impl LiveLog {
     pub(super) fn new(id: u64, window: &mut Window, cx: &mut Cx<'_>) -> Self {
         let editor = cx.new(|cx| TextareaState::new(window, cx).rows(8));
-        // If a selected record was evicted, retain the old projection only
-        // until the user collapses the selection, even on a quiet channel.
+        // Selection changes do not change the projection key. In particular,
+        // clearing one must wake a quiet session without waiting for more I/O.
         cx.observe(&editor, move |app, editor, cx| {
-            if app
-                .devices_ui
-                .fields
-                .get(&id)
-                .is_some_and(|f| f.log.holding)
-                && editor.read(cx).selected_range().is_empty()
-            {
+            let Some(f) = app.devices_ui.fields.get_mut(&id) else {
+                return;
+            };
+            let state = editor.read(cx);
+            if has_selection(state) {
+                f.log.resume_on_clear |= at_bottom(state);
+            } else if !f.log.pressed && (f.log.holding || f.log.resume_on_clear) {
                 cx.notify();
             }
         })
@@ -133,13 +145,27 @@ impl LiveLog {
             key: None,
             first: None,
             holding: false,
+            pressed: false,
+            resume_on_clear: false,
             limited: false,
             matches: 0,
             latest: false,
         }
     }
 
-    pub(super) fn view(&self, s: &Session, en: bool, t: &Tokens) -> Div {
+    pub(super) fn view(&self, s: &Session, en: bool, t: &Tokens, cx: &mut Cx<'_>) -> Div {
+        use gpui_kit::MouseButton;
+        let id = s.id;
+        let release = move |app: &mut JanusApp,
+                            _: &gpui_kit::MouseUpEvent,
+                            _: &mut Window,
+                            cx: &mut Cx<'_>| {
+            if let Some(f) = app.devices_ui.fields.get_mut(&id)
+                && std::mem::take(&mut f.log.pressed)
+            {
+                cx.notify();
+            }
+        };
         div()
             .flex_1()
             .flex()
@@ -150,18 +176,37 @@ impl LiveLog {
             .px_2()
             .pb_2()
             .child(
-                div().flex_1().min_h_0().w_full().child(
-                    Textarea::new(&self.editor)
-                        .readonly(true)
-                        .aria_label(if en {
-                            "Receive and transmit log"
-                        } else {
-                            "收发记录"
-                        })
-                        .font_family("Consolas")
-                        .text_size(px(s.font as f32))
-                        .h(gpui_kit::relative(1.)),
-                ),
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .capture_any_mouse_down(cx.listener(
+                        move |app, event: &gpui_kit::MouseDownEvent, _, cx| {
+                            if event.button == MouseButton::Left
+                                && let Some(f) = app.devices_ui.fields.get_mut(&id)
+                            {
+                                let state = f.log.editor.read(cx);
+                                if state.input_bounds().contains(&event.position) {
+                                    f.log.pressed = true;
+                                    f.log.resume_on_clear |= at_bottom(state);
+                                }
+                            }
+                        },
+                    ))
+                    .on_mouse_up(MouseButton::Left, cx.listener(release))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(release))
+                    .child(
+                        Textarea::new(&self.editor)
+                            .readonly(true)
+                            .aria_label(if en {
+                                "Receive and transmit log"
+                            } else {
+                                "收发记录"
+                            })
+                            .font_family("Consolas")
+                            .text_size(px(s.font as f32))
+                            .h(gpui_kit::relative(1.)),
+                    ),
             )
             .children(self.limited.then(|| {
                 text(
@@ -222,15 +267,30 @@ impl DeviceWorkspace {
         };
         let log = &mut f.log;
         let latest = std::mem::take(&mut log.latest);
+        let state = log.editor.read(cx);
+        let selections = state.selections();
+        let selecting = selections.iter().any(|(r, _)| !r.is_empty());
+        if !s.scroll || s.paused.is_some() || latest {
+            log.resume_on_clear = false;
+        } else if selecting && at_bottom(state) {
+            log.resume_on_clear = true;
+        }
+        if log.pressed && !latest && !selecting {
+            // Do not replace the document under the anchor between press
+            // and the first drag event. Release always schedules a refresh.
+            return;
+        }
+        let resume = !log.pressed && !selecting && std::mem::take(&mut log.resume_on_clear);
         if log.key.as_ref() == Some(&key) && !latest && !log.holding {
+            if resume {
+                log.editor
+                    .update(cx, |state, cx| state.set_scroll_y_f64(-1e9, cx));
+            }
             return;
         }
         let same_format = log.key.as_ref().is_some_and(|k| k.format == key.format);
         let wrap_changed = log.key.as_ref().is_none_or(|k| k.wrap != key.wrap);
-        let state = log.editor.read(cx);
-        let selections = state.selections();
-        let selected =
-            same_format && selections.iter().any(|(r, _)| !r.is_empty()) && !latest && n != 0;
+        let selected = same_format && selecting && !latest && n != 0;
         if selected && log.holding {
             return;
         }
@@ -255,10 +315,13 @@ impl DeviceWorkspace {
         };
         let changed =
             log.first != projection.first || log.matches != projection.matches || !same_format;
-        let pinned = state.content_height_f64() + state.scroll_y_f64()
-            <= f64::from(f32::from(state.input_bounds().size.height)) + 2.;
-        let follow =
-            latest || (s.scroll && !selected && (pinned || !same_format || log.first.is_none()));
+        let pinned = at_bottom(state);
+        let follow = latest
+            || resume
+            || (s.scroll
+                && s.paused.is_none()
+                && !selected
+                && (pinned || !same_format || log.first.is_none()));
         let offset = state.scroll_offset();
 
         log.holding = false;
@@ -268,7 +331,7 @@ impl DeviceWorkspace {
         let placeholder_changed =
             !same_format || log.key.as_ref().is_none_or(|k| k.english != english);
         log.key = Some(key);
-        if !changed && !wrap_changed && !latest && !placeholder_changed {
+        if !changed && !wrap_changed && !latest && !resume && !placeholder_changed {
             return;
         }
         log.editor.update(cx, |state, cx| {
@@ -289,7 +352,7 @@ impl DeviceWorkspace {
                     state.set_scroll_offset(offset, cx);
                 }
             }
-            if latest && !state.selected_range().is_empty() {
+            if latest && selecting {
                 let end = state.text().len();
                 state.set_selected_range(end..end, cx);
             }
@@ -356,6 +419,120 @@ impl DeviceWorkspace {
         assert_eq!(editor.read(cx).selected_value(), selected);
         assert!(editor.read(cx).is_selection_reversed());
         assert!((editor.read(cx).scroll_y_f64() - offset).abs() < 1.);
+
+        // Dispatch to this hidden GPUI window only. No operating-system events.
+        let pointer = |down: bool, window: &mut Window, cx: &mut gpui_kit::App| {
+            use gpui_kit::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+            let position = editor.read(cx).input_bounds().center();
+            let event = if down {
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                })
+            } else {
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                })
+            };
+            window.dispatch_event(event, cx);
+            draw(window, cx);
+        };
+        let at_tail = |cx: &gpui_kit::App| {
+            let state = editor.read(cx);
+            state.content_height_f64() + state.scroll_y_f64()
+                <= f64::from(f32::from(state.input_bounds().size.height)) + 2.
+        };
+        assert!(!at_tail(cx));
+        pointer(true, window, cx);
+        assert!(editor.read(cx).selected_range().is_empty());
+        assert!(!at_tail(cx), "mouse-down could start a drag");
+        pointer(false, window, cx);
+        assert!(
+            at_tail(cx),
+            "clearing a selection must resume before another packet"
+        );
+        append(90, cx);
+        draw(window, cx);
+        assert!(
+            at_tail(cx),
+            "follow must remain pinned after the next append"
+        );
+        pointer(true, window, cx);
+        append(90, cx);
+        draw(window, cx);
+        pointer(false, window, cx);
+        assert!(
+            at_tail(cx),
+            "a gesture with an empty selection resumes follow"
+        );
+        let select = |window: &mut Window, cx: &mut gpui_kit::App| {
+            editor.update(cx, |state, cx| {
+                state.set_selected_range_with_direction(4.."RX  序号🙂0\nTX  序号".len(), true, cx);
+                state.set_scroll_y_f64(-100., cx);
+            });
+            draw(window, cx);
+        };
+        // No sequence or format change throughout this selection gesture:
+        // repainting the same projection must still consume the release.
+        pointer(true, window, cx);
+        select(window, cx);
+        pointer(false, window, cx);
+        assert_eq!(editor.read(cx).selected_value(), selected);
+        assert!(!at_tail(cx));
+        pointer(true, window, cx);
+        pointer(false, window, cx);
+        assert!(
+            at_tail(cx),
+            "quiet selection release resumes with no new packet"
+        );
+        for pause in [false, true] {
+            app.update(cx, |m, cx| {
+                let s = m.devices_ui.mock.sessions.get_mut(&id).unwrap();
+                s.scroll = pause;
+                if pause {
+                    s.pause();
+                }
+                cx.notify();
+            });
+            select(window, cx);
+            append(90, cx);
+            draw(window, cx);
+            pointer(true, window, cx);
+            pointer(false, window, cx);
+            assert!(!at_tail(cx), "disabled or paused follow must not resume");
+            let model = &app.read(cx).devices_ui.mock.sessions[&id];
+            assert_eq!(model.paused.is_some(), pause);
+            assert_eq!(model.scroll, pause);
+        }
+        app.update(cx, |m, cx| {
+            m.devices_ui.mock.sessions.get_mut(&id).unwrap().pause();
+            cx.notify();
+        });
+        draw(window, cx);
+        editor.update(cx, |state, cx| state.set_scroll_y_f64(-100., cx));
+        draw(window, cx);
+        append(90, cx);
+        draw(window, cx);
+        assert!(!at_tail(cx), "manual history browsing stays put");
+        app.update(cx, |m, cx| {
+            let ui = &mut m.devices_ui;
+            let epoch = ui.mock.sessions[&id].epoch;
+            ui.action(id, epoch, Action::Latest, window, cx);
+            cx.notify();
+        });
+        draw(window, cx);
+        assert!(
+            at_tail(cx),
+            "explicit latest still works after browsing history"
+        );
+        select(window, cx);
+        assert_eq!(editor.read(cx).selected_value(), selected);
         append(1, cx);
         draw(window, cx);
         assert_eq!(editor.read(cx).selected_value(), selected);
@@ -371,7 +548,9 @@ impl DeviceWorkspace {
                 assert_eq!(editor.read(cx).selected_value().as_ref(), "RX  append");
             }
         }
-        eprintln!("JANUS_LIVE_LOG append=ok viewport=ok rollover=ok select_all=ok readonly=ok");
+        eprintln!(
+            "JANUS_LIVE_LOG append=ok viewport=ok resume=ok quiet=ok disabled=ok pause=ok history=ok rollover=ok select_all=ok readonly=ok"
+        );
     }
 }
 

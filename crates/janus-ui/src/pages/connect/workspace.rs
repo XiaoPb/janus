@@ -2542,7 +2542,7 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
         cx.notify();
     });
 
-    page = page.child(f.log.view(s, en, t));
+    page = page.child(f.log.view(s, en, t, cx));
     if s.dropped > 0 {
         page = page.child(text(format!("较早记录已淘汰 {} 行", s.dropped), t.warn))
     }
