@@ -40,7 +40,7 @@ tcp-server-params,TCP · 监听与对端 · 设备参数弹窗,6a295bc,parity-10
 tcp-error-params,TCP · 对端关闭 · 设备参数弹窗,,,pending,模版可定位；尚无独立验收证据
 mqtt,MQTT · 连接与发布,,,pending,模版可定位；尚无独立验收证据
 mqtt-advanced,MQTT · 身份与 TLS,6a295bc,parity-10/device-advanced/mqtt-advanced.jpg,partial,系统信任库和凭据掩码已见；身份、双向 TLS、Clean Start、会话过期与不降级未体现
-mqtt-subscribe,MQTT · 订阅与确认,f7b86ce,parity-28-terminal/mqtt-subscribe/01–05,partial,中文浅色 880흖0/150%：两种 QoS 独立，无隐式订阅或发布；弹层退出入口和 PUBACK 提示对齐已修，待新构建复拍。
+mqtt-subscribe,MQTT · 订阅与确认,f128040,parity-29-mqtt-dismiss/mqtt-subscribe/01-04,partial,中文浅色 880흖0/150%：发布与订阅 QoS 专项通过；新版首屏可返回，Esc 仅关闭菜单，回执与日志对齐。全键盘、订阅操作与其他状态另验。
 mqtt-error,MQTT · 证书校验失败,,,pending,模版可定位；尚无独立验收证据
 mqtt-new,MQTT · 选择代理配置,,,pending,模版可定位；尚无独立验收证据
 mqtt-second,MQTT · 第二代理,,,pending,模版可定位；尚无独立验收证据
