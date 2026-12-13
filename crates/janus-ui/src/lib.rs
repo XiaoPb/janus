@@ -924,6 +924,18 @@ pub fn run() {
             cx.spawn(async move |cx| {
                 let (handle, app) = opening.await.expect("failed to open the Janus window");
                 if smoke {
+                    #[cfg(windows)]
+                    if std::env::var("JANUS_SMOKE_AX").as_deref() == Ok("1") {
+                        state::ax_smoke::activate();
+                        cx.background_executor().timer(Duration::from_millis(250)).await;
+                        cx.update(|cx| {
+                            handle.update(cx, |_, window, cx| {
+                                window.draw(cx).clear(cx);
+                                assert!(window.is_a11y_active(), "Windows UIA activation failed");
+                                eprintln!("JANUS_AX active");
+                            }).expect("hidden Windows UIA window");
+                        });
+                    }
                     cx.update(|cx| {
                         assert!(app.read(cx).is_mock());
                         if let Some((language, mode)) = variant {
