@@ -14,6 +14,18 @@ pub fn item(
 ) -> AnyElement {
     let name = route.title(app.language);
     let active = route == app.route;
+    let tint = match route {
+        Route::Uart => t.ok,
+        Route::Tcp | Route::Settings => t.ink_muted,
+        Route::Mqtt | Route::Protocols | Route::Tools => {
+            if app.theme == janus_services::ThemeMode::Dark {
+                0xc7afff
+            } else {
+                0x7852ab
+            }
+        }
+        _ => t.accent,
+    };
     let mut el = div()
         .id(route.key())
         .w_full()
@@ -71,7 +83,11 @@ pub fn item(
             }
             cx.notify();
         }))
-        .child(Icon::new(route.icon()).size(px(18.)));
+        .child(
+            Icon::new(route.icon())
+                .size(px(18.))
+                .text_color(rgb(if active { t.accent } else { tint })),
+        );
     if compact {
         el = el.justify_center();
     } else {
@@ -83,6 +99,7 @@ pub fn item(
 pub fn render(app: &JanusApp, t: Tokens, cx: &Context<JanusApp>) -> AnyElement {
     let compact = app.rail.compact;
     let nav = |r| item(r, app, compact, t, cx);
+    let divider = || div().w_full().h(px(1.)).flex_shrink_0().bg(rgb(t.line));
     let mut pane = div()
         .id("module-navigation")
         .role(Role::Navigation)
@@ -97,7 +114,8 @@ pub fn render(app: &JanusApp, t: Tokens, cx: &Context<JanusApp>) -> AnyElement {
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .p_1()
+                .py_1()
+                .px(px(if compact { 4. } else { 10. }))
                 .gap_1()
                 .child(
                     div()
@@ -113,9 +131,18 @@ pub fn render(app: &JanusApp, t: Tokens, cx: &Context<JanusApp>) -> AnyElement {
                             Route::ALL
                                 .into_iter()
                                 .filter(|r| *r != Route::Settings && (compact || *r != Route::Home))
-                                .map(nav),
+                                .flat_map(|r| {
+                                    let rule =
+                                        if r == Route::Protocols || (r == Route::Uart && compact) {
+                                            Some(divider().into_any_element())
+                                        } else {
+                                            None
+                                        };
+                                    rule.into_iter().chain(std::iter::once(nav(r)))
+                                }),
                         ),
                 )
+                .child(divider())
                 .child(nav(Route::Settings)),
         );
     if !compact {

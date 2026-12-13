@@ -55,8 +55,11 @@ impl ShellInput {
         cx: &mut Context<JanusApp>,
     ) {
         if route != Route::Settings && (compact || route != Route::Home) {
-            self.rail_list
-                .scroll_to_item(route as usize - usize::from(!compact));
+            self.rail_list.scroll_to_item(
+                route as usize - usize::from(!compact)
+                    + usize::from(compact && route != Route::Home)
+                    + usize::from(route as usize >= Route::Protocols as usize),
+            );
         }
         self.module(route).focus(window, cx);
     }

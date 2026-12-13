@@ -124,23 +124,23 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
         .justify_center()
         .gap_2()
         .px_3()
-        .child(
-            div()
-                .size(px(24.))
-                .rounded_md()
-                .flex()
-                .justify_center()
-                .items_center()
-                .bg(rgb(t.accent))
-                .text_color(rgb(t.accent_ink))
-                .child("J"),
-        );
+        .child({
+            static LOGO: std::sync::LazyLock<std::sync::Arc<Image>> =
+                std::sync::LazyLock::new(|| {
+                    std::sync::Arc::new(Image::from_bytes(
+                        ImageFormat::Png,
+                        include_bytes!("../../../../assets/icons/app_icon_64.png").to_vec(),
+                    ))
+                });
+            img(LOGO.clone()).size(px(24.)).flex_shrink_0()
+        });
     if !compact {
         brand = brand
             .child(
                 div()
                     .flex_1()
                     .font_weight(FontWeight::SEMIBOLD)
+                    .text_lg()
                     .child("Janus"),
             )
             .child(toggle());
@@ -161,7 +161,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
         .child(
             control(
                 "search",
-                word("搜索模块", "Find module").into(),
+                word("搜索页面", "Find module").into(),
                 IconId::Search,
                 detailed,
                 app.searching,
@@ -169,6 +169,18 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                 cx.listener(|this, _, window, cx| this.toggle_search(window, cx)),
             )
             .tab_stop(!locked)
+            .bg(rgb(t.background))
+            .text_color(rgb(t.ink_muted))
+            .w(px(if detailed { 268. } else { 38. }))
+            .children(detailed.then(|| div().flex_1()))
+            .children(detailed.then(|| {
+                div()
+                    .rounded_md()
+                    .bg(rgb(t.surface))
+                    .text_xs()
+                    .px_2()
+                    .child("Ctrl + K")
+            }))
             .aria_keyshortcuts("Control+K"),
         )
         .child(drag())
@@ -176,7 +188,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             control(
                 "language",
                 word("简体中文", "English").into(),
-                IconId::Tcp,
+                IconId::Language,
                 detailed,
                 false,
                 t,
@@ -197,7 +209,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             control(
                 "appearance",
                 crate::theme_name(app.theme, crate::locale_id(app.language)),
-                IconId::Settings,
+                IconId::Theme,
                 detailed,
                 false,
                 t,
@@ -273,7 +285,14 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             }),
         ),
         tabs.selected.is_none(),
-    );
+    )
+    .min_w(px(106.))
+    .border_b_2()
+    .border_color(rgb(if tabs.selected.is_none() {
+        t.accent
+    } else {
+        t.line
+    }));
     let list = div()
         .id("instance-strip")
         .track_scroll(&app.input.instance_list)
@@ -344,7 +363,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                     observed(app.layout_probe.as_ref(), div(), 0, Part::Slot)
                         .flex_shrink_0()
                         .w(px(app.rail.width()))
-                        .px_1()
+                        .px(px(if compact { 4. } else { 10. }))
                         .flex()
                         .justify_center()
                         .child(home),
