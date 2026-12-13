@@ -25,3 +25,4 @@ pub use settings::{Language, SettingsStore, ThemeMode, WindowBounds};
 
 mod csv_preview;
 pub use csv_preview::{MAX_CSV_PREVIEW_BYTES, read_csv_preview};
+pub mod protocol_mock;
