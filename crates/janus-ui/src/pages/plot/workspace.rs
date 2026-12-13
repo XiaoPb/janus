@@ -79,6 +79,21 @@ impl CsvTabs {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Defaults {
+    skip: u32,
+    header: bool,
+    stats: bool,
+    linked: bool,
+    window: u32,
+}
+impl Defaults {
+    fn apply(self, doc: &mut Document) {
+        doc.show_stats = self.stats;
+        doc.linked = self.linked;
+        doc.seconds = self.window.clamp(1, 3600);
+    }
+}
 pub struct PlotWorkspace {
     active: usize,
     csv: CsvTabs,
@@ -89,6 +104,8 @@ pub struct PlotWorkspace {
     pending: bool,
     skip: Field,
     rate: Field,
+    columns: Field,
+    defaults: Defaults,
     time: Field,
     offset: Field,
     editor: Option<Editor>,
@@ -102,7 +119,7 @@ pub struct PlotWorkspace {
     playback: u64,
 }
 impl PlotWorkspace {
-    fn options_fields(file: &Import, window: &mut Window, cx: &mut Cx<'_>) -> [Field; 3] {
+    fn options_fields(file: &Import, window: &mut Window, cx: &mut Cx<'_>) -> [Field; 4] {
         let field = |value: String, w: &mut Window, c: &mut Cx<'_>| {
             c.new(|cx| InputState::new(w, cx).default_value(value))
         };
@@ -110,7 +127,8 @@ impl PlotWorkspace {
         let rate = field(file.rate.clone(), window, cx);
         let time = field("".into(), window, cx);
 
-        for input in [&skip, &rate, &time] {
+        let columns = field(file.columns.clone(), window, cx);
+        for input in [&skip, &rate, &time, &columns] {
             cx.subscribe_in(input, window, |app, _, evt: &InputEvent, _, cx| {
                 if matches!(evt, InputEvent::Change) {
                     let w = &mut app.plot_workspace;
@@ -120,14 +138,14 @@ impl PlotWorkspace {
             })
             .detach();
         }
-        [skip, rate, time]
+        [skip, rate, time, columns]
     }
     pub fn new(window: &mut Window, cx: &mut Cx<'_>) -> Self {
         let file = Import::sample();
         let field = |value: String, w: &mut Window, c: &mut Cx<'_>| {
             c.new(|cx| InputState::new(w, cx).default_value(value))
         };
-        let [skip, rate, time] = Self::options_fields(&file, window, cx);
+        let [skip, rate, time, columns] = Self::options_fields(&file, window, cx);
         let offset = field("0".into(), window, cx);
         cx.subscribe_in(&offset, window, |app, field, evt: &InputEvent, _, cx| {
             let w = &mut app.plot_workspace;
@@ -158,6 +176,14 @@ impl PlotWorkspace {
             pending: false,
             skip,
             rate,
+            columns,
+            defaults: Defaults {
+                skip: 0,
+                header: true,
+                stats: true,
+                linked: false,
+                window: 10,
+            },
             time,
             offset,
             editor: None,
@@ -181,6 +207,7 @@ impl PlotWorkspace {
         }
         if self.live.is_none() {
             let mut live = Document::live();
+            self.defaults.apply(&mut live);
             for i in 0..24 {
                 live.receive(&Source::demo(), live.generation, i as f64)
             }
@@ -251,6 +278,7 @@ impl PlotWorkspace {
     }
     fn options(&self, cx: &Cx<'_>) -> Result<Import, String> {
         let mut file = self.file.clone();
+        file.columns = self.columns.read(cx).value().to_string();
         file.skip = self.skip.read(cx).value().to_string();
         file.rate = self.rate.read(cx).value().to_string();
         let text = self.time.read(cx).value().to_string();
@@ -267,6 +295,22 @@ impl PlotWorkspace {
         };
         Ok(file)
     }
+    pub fn set_new_document_defaults(
+        &mut self,
+        skip: u32,
+        header: bool,
+        stats: bool,
+        linked: bool,
+        window: u32,
+    ) {
+        self.defaults = Defaults {
+            skip,
+            header,
+            stats,
+            linked,
+            window,
+        };
+    }
     pub fn recent_paths(&self) -> Vec<PathBuf> {
         self.recent.clone()
     }
@@ -281,7 +325,10 @@ impl PlotWorkspace {
         self.invalidate();
         let token = self.preview.revision;
         let mut request = match if pick || recent.is_some() {
-            Ok(Import::picked(String::new()))
+            let mut picked = Import::picked(String::new());
+            picked.header = self.defaults.header;
+            picked.skip = self.defaults.skip.to_string();
+            Ok(picked)
         } else {
             self.options(cx)
         } {
@@ -333,7 +380,8 @@ impl PlotWorkspace {
                         if let Some(title) = title {
                             // Replace the draft fields together without emitting Change events that
                             // would invalidate the newly calculated preview.
-                            [w.skip, w.rate, w.time] = Self::options_fields(&w.file, window, cx);
+                            [w.skip, w.rate, w.time, w.columns] =
+                                Self::options_fields(&w.file, window, cx);
                             w.title = title
                                 .file_name()
                                 .unwrap_or_default()
@@ -433,6 +481,7 @@ impl PlotWorkspace {
         }
         if self.live.is_none() {
             let mut live = Document::live();
+            self.defaults.apply(&mut live);
             live.data.names[0] = source.channel.clone();
             live.source = Some(source.clone());
             self.live = Some(live);
@@ -557,7 +606,12 @@ fn source_page(w: &PlotWorkspace, t: Tokens, cx: &mut Cx<'_>) -> AnyElement {
                     w.file = Import::sample();
                     w.draft_path = None;
                     w.title = "Demo · Optical.csv".into();
-                    for (field, value) in [(&w.skip, "2"), (&w.rate, "100"), (&w.time, "")] {
+                    for (field, value) in [
+                        (&w.skip, "2"),
+                        (&w.rate, "100"),
+                        (&w.time, ""),
+                        (&w.columns, ""),
+                    ] {
                         field.update(cx, |input, cx| input.set_value(value, win, cx));
                     }
                 }))
@@ -574,6 +628,7 @@ fn source_page(w: &PlotWorkspace, t: Tokens, cx: &mut Cx<'_>) -> AnyElement {
                 .child(field("跳过行数", &w.skip, 68.))
                 .child(field("采样率 Hz", &w.rate, 84.))
                 .child(field("时间列 #", &w.time, 62.))
+                .child(field("数据列 #（如 2,3）", &w.columns, 98.))
                 .child(button(
                     "head",
                     if w.file.header {
@@ -624,6 +679,9 @@ fn source_page(w: &PlotWorkspace, t: Tokens, cx: &mut Cx<'_>) -> AnyElement {
                         if let Some(data) = w.preview.take() {
                             match w.csv.insert(w.title.clone(), data) {
                                 Ok(id) => {
+                                    if let Some((_, doc)) = w.csv.documents.get_mut(&id) {
+                                        w.defaults.apply(doc);
+                                    }
                                     if let Some(path) = w.draft_path.clone() {
                                         w.recent.retain(|p| p != &path);
                                         w.recent.insert(0, path);
@@ -1043,7 +1101,7 @@ fn render_chart(
                     }
                 },
             ));
-        if line.visible {
+        if line.visible && d.show_stats {
             bar = bar.child(label(stats.summary()));
         }
         bar = bar.child(div().flex_1()).child(button(
@@ -1249,6 +1307,20 @@ pub fn render(
                         c.range = range;
                         c.selection = None;
                     }
+                }
+            },
+        ))
+        .child(button(
+            "stats",
+            if d.show_stats {
+                "统计 · 开"
+            } else {
+                "统计 · 关"
+            },
+            cx,
+            |w, _, _| {
+                if let Some(d) = w.current_mut() {
+                    d.show_stats = !d.show_stats;
                 }
             },
         ))

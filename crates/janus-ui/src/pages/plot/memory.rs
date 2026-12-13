@@ -210,6 +210,7 @@ pub(super) struct Import {
     pub rate: String,
     pub header: bool,
     pub time_column: Option<usize>,
+    pub columns: String,
 }
 impl Import {
     pub fn picked(raw: String) -> Self {
@@ -219,6 +220,7 @@ impl Import {
             rate: String::new(),
             header: true,
             time_column: None,
+            columns: String::new(),
         }
     }
     pub fn sample() -> Self {
@@ -250,6 +252,7 @@ impl Import {
             rate: "100".into(),
             header: true,
             time_column: None,
+            columns: String::new(),
         }
     }
     pub fn parse(&self) -> Result<Dataset, String> {
@@ -292,7 +295,7 @@ impl Import {
         }
         let mut axis = if let Some(i) = time {
             Axis::Time {
-                unix: names.remove(i).eq_ignore_ascii_case("timestamp"),
+                unix: names[i].eq_ignore_ascii_case("timestamp"),
                 quantum: NS,
             }
         } else if self.rate.trim().is_empty() {
@@ -307,6 +310,30 @@ impl Import {
                 .ok_or("采样率必须为正数；未知请留空")?;
             Axis::Regular { hz }
         };
+        let mut use_col = vec![self.columns.trim().is_empty(); width];
+        if !self.columns.trim().is_empty() {
+            for text in self.columns.split(',') {
+                let index = text
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| i.checked_sub(1))
+                    .filter(|&i| i < width)
+                    .ok_or("数据列请填从 1 开始的列号，用逗号分隔")?;
+                if use_col[index] || Some(index) == time {
+                    return Err(format!("第 {} 列重复或已用作时间列", index + 1));
+                }
+                use_col[index] = true;
+            }
+        }
+        if let Some(i) = time {
+            use_col[i] = false;
+        }
+        names = names
+            .into_iter()
+            .zip(&use_col)
+            .filter_map(|(name, used)| used.then_some(name))
+            .collect();
         if names.is_empty() {
             return Err("至少选择一列数值".into());
         }
@@ -336,7 +363,7 @@ impl Import {
                     if x.last().is_some_and(|last| *last > ts) {
                         return Err(format!("第 {line} 行第 {} 列：时间倒序", i + 1));
                     }
-                } else {
+                } else if use_col[i] {
                     let value = if s.is_empty() {
                         None
                     } else {
@@ -584,6 +611,9 @@ pub(super) struct Document {
     pub paused: bool,
     pub generation: u64,
     pub stale: bool,
+    pub show_stats: bool,
+    pub seconds: u32,
+    queued: Option<Dataset>,
     pub output: Option<String>,
     pub running: bool,
     pub elapsed: f64,
@@ -606,6 +636,9 @@ impl Document {
             paused: false,
             generation: 0,
             stale: false,
+            show_stats: true,
+            seconds: 10,
+            queued: None,
             output: None,
             running: false,
             elapsed: 0.,
@@ -687,22 +720,31 @@ impl Document {
         {
             return;
         }
-        let x = self.data.x.last().copied().unwrap_or(-1) + 1;
-        self.data.x.push(x);
-        self.data.values[0].push(Some(value));
-        if self.data.x.len() > 2000 {
-            self.data.x.remove(0);
-            self.data.values[0].remove(0);
+        let data = if self.paused {
+            self.queued.get_or_insert_with(|| self.data.clone())
+        } else {
+            &mut self.data
+        };
+        let x = data.x.last().copied().unwrap_or(-1) + 1;
+        data.x.push(x);
+        data.values[0].push(Some(value));
+        if data.x.len() > (self.seconds as usize * 10).max(2000) {
+            data.x.remove(0);
+            data.values[0].remove(0);
         }
         if self.follow && !self.paused {
             self.latest()
         }
     }
     pub fn latest(&mut self) {
+        self.paused = false;
+        if let Some(data) = self.queued.take() {
+            self.data = data;
+        }
         self.follow = true;
         let (base, end) = self.data.extent();
         for chart in &mut self.charts {
-            chart.range = (base.max(end - 100), end);
+            chart.range = (base.max(end - i64::from(self.seconds) * 10), end);
         }
     }
     pub fn navigate(&mut self, index: usize, start: i64, end: i64) {
@@ -728,6 +770,7 @@ mod tests {
             rate: "100".into(),
             header: true,
             time_column: None,
+            columns: String::new(),
         }
     }
     #[test]
@@ -847,6 +890,31 @@ mod tests {
         unknown.running = true;
         unknown.tick(0.05);
         assert!(!unknown.running);
+    }
+    #[test]
+    fn live_pauses_snapshot_and_only_applies_newest_window_on_restore() {
+        let mut d = Document::live();
+        d.seconds = 3;
+        d.paused = true;
+        for i in 0..2100 {
+            d.receive(&Source::demo(), 0, i as f64);
+        }
+        assert_eq!(d.data.x, vec![0]);
+        d.latest();
+        assert_eq!(d.charts[0].range, (2071, 2101));
+        assert_eq!(d.data.x.len(), 2000);
+    }
+    #[test]
+    fn select_numeric_columns_by_original_index() {
+        let mut input = Import::picked("name,time,x,y\na,0,3,5\nb,1,4,6".into());
+        input.columns = "4".into();
+        let data = input.parse().unwrap();
+        assert_eq!(data.names, ["y"]);
+        assert_eq!(data.values[0], [Some(5.), Some(6.)]);
+        for bad in ["2", "4,4", "0", "5", "x"] {
+            input.columns = bad.into();
+            assert!(input.parse().is_err())
+        }
     }
     #[test]
     fn live_revision_race() {
