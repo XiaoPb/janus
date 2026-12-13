@@ -1,23 +1,21 @@
 //! Two catalog levels within the pinned Tools tab.
 use super::*;
 use crate::components::app_icon::{Icon, IconId};
-fn icon(key: &str, fallback: IconId) -> Icon {
-    Icon::new(key.parse().unwrap_or(fallback))
-}
 fn glyph(tool: Tool) -> Icon {
     match tool {
-        Hex => icon("Code", IconId::Protocols),
-        Crc => icon("Hash", IconId::Terminal),
-        Rate => icon("Pulse", IconId::Plot),
+        Hex => Icon::new(IconId::Code),
+        Crc => Icon::new(IconId::Hash),
+        Rate => Icon::new(IconId::Pulse),
         Timer => Icon::new(IconId::Time),
-        Codec => icon("Barcode", IconId::Protocols),
+        Codec => Icon::new(IconId::Barcode),
         Record => Icon::new(IconId::History),
-        Queue => Icon::new(IconId::Tools),
-        Ota => Icon::new(IconId::Export),
-        Factory => Icon::new(IconId::Success),
-        Loopback => Icon::new(IconId::Retry),
+        Queue => Icon::new(IconId::Queue),
+        Ota => Icon::new(IconId::Ota),
+        Factory => Icon::new(IconId::Factory),
+        Loopback => Icon::new(IconId::Loopback),
         Batch => Icon::new(IconId::Terminal),
-        _ => Icon::new(IconId::Uart),
+        Catalog => Icon::new(IconId::Tools),
+        DeviceCatalog => Icon::new(IconId::Connection),
     }
 }
 fn example(tool: Tool, en: bool, t: Tokens) -> (&'static str, &'static str, u32) {
@@ -78,7 +76,7 @@ fn title_line(tool: Tool, label: &'static str, color: u32, t: Tokens) -> Div {
                 .child(label),
         )
         .child(
-            icon("Right", IconId::Expand)
+            Icon::new(IconId::Right)
                 .size(px(16.))
                 .text_color(rgb(t.ink_muted)),
         )
@@ -255,7 +253,7 @@ fn gateway(en: bool, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
                             "查看设备任务"
                         })
                         .child(
-                            icon("Right", IconId::Expand)
+                            Icon::new(IconId::Right)
                                 .size(px(16.))
                                 .text_color(rgb(0xffffff)),
                         ),

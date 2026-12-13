@@ -15,7 +15,7 @@
 |---|---|---|
 | `assets/themes/janus-light.json`、`janus-dark.json`；`ui/mod.rs` | gpui-kit ThemeConfig 的 Snow / Ink；Rust Tokens 另存色值，测试对照，已有亮度、强调色修正和部分状态用例 | 保留这对基础色，JSON 为正常运行唯一配色源；将现有测试扩为所有主题与实际组件。仅加载失败时允许内置不可变安全色 |
 | `theme/{presets,tokens,material}.rs` | 七个预设 light、dark、dark_gray、blue_acrylic、green_acrylic、purple_mica、amber_mica；预设 JSON 主要是元数据，不能据此认定壳层/控件已着色 | 原标识作兼容别名；用统一解析结果生成 GPUI 组件色、自绘 token、图表色、标题栏参数，不保留第二套可变状态 |
-| `pages/settings/{visual,appearance,preferences}.rs` | 系统/浅/深，九个入口（浅、深、深灰、蓝、绿、紫、琥珀、自定义、高对比），十个重点色，自定义色和底色，四材质；目前背景混色不是系统透明；颜色可能被约束 | 保留入口与本地化；卡片改读实际主题预览，明确原值、生效值和原因。图标统一使用已有 Remix Icon 适配，不使用预设 emoji |
+| `pages/settings/{visual,appearance,preferences}.rs` | 系统/浅/深，九个入口（浅、深、深灰、蓝、绿、紫、琥珀、自定义、高对比），十个重点色，自定义色和底色，四材质；目前背景混色不是系统透明；颜色可能被约束 | 保留入口与本地化；卡片改读实际主题预览，明确原值、生效值和原因。图标统一使用已有 Tabler Icons 适配，不使用预设 emoji |
 | `lib.rs` 的 `WindowOptions`、`shell.rs`、`components/title_bar.rs`、`theme/material.rs` | 活跃壳层和标题栏有不透明表面；旧 `title_bar.rs` 的样式或 `appears_transparent` 不能证明系统材质生效；材质枚举顺序不等同现有设置下标 | 窗口级适配只保留一个所有者；检查实际渲染链，避免不透明根层完全遮住背景。见 §4 |
 | `pages/settings.rs`、`pages/settings/storage.rs` | 按分类草稿、应用、显式保存；本机 preferences-v1.json 有容量、版本、revision、互斥锁、同步与替换保护 | 迁移而不是覆盖旧文件；一个持久化入口。新版本不能将主题导入变成对全量偏好的写入 |
 

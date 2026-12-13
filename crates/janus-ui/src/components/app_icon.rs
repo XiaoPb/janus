@@ -5,8 +5,8 @@
 use gpui_kit::{App, Hsla, IntoElement, RenderOnce, StyleRefinement, Styled, Svg, Window, px, svg};
 
 /// Display these notices together when packaging Janus or building its About view.
-pub const REMIX_NOTICE: &str = include_str!("../../../../assets/icons/remix/NOTICE.md");
-pub const REMIX_LICENSE: &str = include_str!("../../../../assets/icons/remix/License");
+pub const TABLER_NOTICE: &str = include_str!("../../../../assets/icons/tabler/NOTICE.md");
+pub const TABLER_LICENSE: &str = include_str!("../../../../assets/icons/tabler/LICENSE");
 
 macro_rules! icon_map {
     ($($key:ident => $file:literal,)+) => {
@@ -22,7 +22,7 @@ macro_rules! icon_map {
 
             fn bytes(self) -> &'static [u8] {
                 match self {
-                    $(Self::$key => include_bytes!(concat!("../../../../assets/icons/remix/", $file)),)+
+                    $(Self::$key => include_bytes!(concat!("../../../../assets/icons/tabler/", $file)),)+
                 }
             }
         }
@@ -40,49 +40,61 @@ macro_rules! icon_map {
 }
 
 icon_map! {
-    Home => "Buildings/home-5-line.svg",
-    Uart => "Device/usb-line.svg",
-    Ble => "Device/bluetooth-line.svg",
-    Tcp => "Business/global-line.svg",
-    Mqtt => "Finance/exchange-line.svg",
-    Protocols => "Development/code-box-line.svg",
-    Plot => "Business/line-chart-line.svg",
-    Tools => "Design/tools-line.svg",
-    Settings => "System/settings-3-line.svg",
-    Search => "System/search-2-line.svg",
-    ToggleSidebar => "System/side-bar-line.svg",
-    Add => "System/add-line.svg",
-    Close => "System/close-line.svg",
-    Expand => "Arrows/arrow-down-s-line.svg",
-    Pause => "Media/pause-line.svg",
-    Resume => "Media/play-line.svg",
-    Send => "Business/send-plane-2-line.svg",
-    Save => "Device/save-3-line.svg",
-    Record => "Media/record-circle-line.svg",
-    Export => "System/download-2-line.svg",
-    OpenFolder => "Document/folder-open-line.svg",
-    Clear => "System/delete-bin-6-line.svg",
-    Warning => "System/error-warning-line.svg",
-    Info => "System/information-line.svg",
-    Retry => "System/refresh-line.svg",
-    Time => "System/time-line.svg",
-    Terminal => "Development/terminal-box-line.svg",
-    History => "System/history-line.svg",
-    Copy => "Document/file-copy-line.svg",
-    Success => "System/checkbox-circle-line.svg",
-    More => "System/more-2-fill.svg",
-    WindowMinimize => "System/subtract-line.svg",
-    WindowMaximize => "Design/square-line.svg",
-    WindowRestore => "Document/file-copy-line.svg",
-    Theme => "Design/contrast-2-line.svg",
-    Keyboard => "Device/keyboard-line.svg",
-    Code => "Development/code-s-slash-line.svg",
-    Hash => "Editor/hashtag.svg",
-    Pulse => "Health & Medical/pulse-line.svg",
-    Barcode => "Device/barcode-line.svg",
-    Right => "Arrows/arrow-right-s-line.svg",
-    Language => "Editor/translate-2.svg",
-
+    Home => "outline/home.svg",
+    Uart => "outline/usb.svg",
+    Ble => "outline/bluetooth.svg",
+    Tcp => "outline/plug-connected.svg",
+    Mqtt => "outline/broadcast.svg",
+    Protocols => "outline/schema.svg",
+    Plot => "outline/chart-line.svg",
+    Tools => "outline/tools.svg",
+    Settings => "outline/settings.svg",
+    Search => "outline/search.svg",
+    ToggleSidebar => "outline/layout-sidebar-left-collapse.svg",
+    Add => "outline/plus.svg",
+    Close => "outline/x.svg",
+    Expand => "outline/chevron-down.svg",
+    Pause => "outline/player-pause.svg",
+    Resume => "outline/player-play.svg",
+    Send => "outline/send.svg",
+    Save => "outline/device-floppy.svg",
+    Record => "filled/player-record.svg",
+    Export => "outline/download.svg",
+    OpenFolder => "outline/folder-open.svg",
+    Clear => "outline/trash.svg",
+    Warning => "outline/alert-triangle.svg",
+    Info => "outline/info-circle.svg",
+    Retry => "outline/refresh.svg",
+    Time => "outline/clock.svg",
+    Terminal => "outline/terminal-2.svg",
+    History => "outline/history.svg",
+    Copy => "outline/clipboard.svg",
+    Success => "outline/circle-check.svg",
+    More => "outline/dots-vertical.svg",
+    WindowMinimize => "outline/minus.svg",
+    WindowMaximize => "outline/square.svg",
+    WindowRestore => "outline/squares.svg",
+    Theme => "outline/sun-moon.svg",
+    Keyboard => "outline/keyboard.svg",
+    Code => "outline/code.svg",
+    Hash => "outline/hash.svg",
+    Pulse => "outline/activity.svg",
+    Barcode => "outline/barcode.svg",
+    Right => "outline/chevron-right.svg",
+    Language => "outline/language.svg",
+    ExpandSidebar => "outline/layout-sidebar-left-expand.svg",
+    Density => "outline/layout-rows.svg",
+    Queue => "outline/list-numbers.svg",
+    Ota => "outline/upload.svg",
+    Factory => "outline/building-factory.svg",
+    Loopback => "outline/repeat.svg",
+    Contrast => "outline/contrast.svg",
+    Channels => "outline/adjustments-horizontal.svg",
+    Palette => "outline/palette.svg",
+    Csv => "outline/file-spreadsheet.svg",
+    World => "outline/world.svg",
+    Zoom => "outline/zoom-in.svg",
+    Connection => "outline/plug.svg",
 }
 
 /// Inline GPUI SVG: no filesystem, default icon pack or application asset-source setup.
@@ -122,9 +134,10 @@ mod tests {
 
     #[test]
     fn every_semantic_key_resolves_to_the_exact_offline_file() {
-        let manifest: serde_json::Value =
-            serde_json::from_str(include_str!("../../../../assets/icons/remix/manifest.json"))
-                .unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../assets/icons/tabler/manifest.json"
+        ))
+        .unwrap();
         let icons = manifest["icons"].as_array().unwrap();
         assert_eq!(icons.len(), IconId::ALL.len());
         for (row, &id) in icons.iter().zip(IconId::ALL) {
@@ -136,18 +149,18 @@ mod tests {
                 .strip_prefix("icons/")
                 .unwrap();
             let root =
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icons/remix");
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icons/tabler");
             assert_eq!(id.bytes(), std::fs::read(root.join(path)).unwrap());
         }
-        assert!("home-5-line".parse::<IconId>().is_err());
-        assert!(REMIX_LICENSE.starts_with("Remix Icon License v1.0"));
-        assert!(REMIX_NOTICE.contains("Remix Design"));
+        assert!("home".parse::<IconId>().is_err());
+        assert!(TABLER_LICENSE.starts_with("MIT License"));
+        assert!(TABLER_NOTICE.contains("Paweł Kuna"));
     }
 
     #[test]
     fn construct_controls_at_supported_sizes_and_contrasts() {
         for id in [IconId::Home, IconId::Close, IconId::Search] {
-            for size in [16., 18., 20.] {
+            for size in [14., 16., 18., 20.] {
                 for ink in [0x18222b, 0xf4f7ff, 0x798392] {
                     let mut glyph = Icon::new(id)
                         .size(px(size))
@@ -177,7 +190,7 @@ mod tests {
         let renderer = SvgRenderer::new(Arc::new(()));
         for &id in IconId::ALL {
             let tree = renderer.parse_svg(id.bytes()).unwrap();
-            for logical in [16_f32, 17., 18., 20.] {
+            for logical in [14_f32, 15., 16., 17., 18., 19., 20.] {
                 for scale in [1., 1.25, 1.5, 2.] {
                     let side = DevicePixels((logical * scale).round() as i32);
                     let frame = renderer

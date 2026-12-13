@@ -1,4 +1,4 @@
-//! Section navigation and visual settings use the shared Remix adapter.
+//! Section navigation and visual settings use the shared Tabler adapter.
 use super::*;
 use crate::components::app_icon::{Icon, IconId};
 type Cx<'a> = Context<'a, JanusApp>;
@@ -8,9 +8,6 @@ pub(super) const COLORS: [u32; 10] = [
 ];
 fn word(en: bool, zh: &'static str, eng: &'static str) -> &'static str {
     if en { eng } else { zh }
-}
-fn mark(name: &str, fallback: IconId) -> IconId {
-    name.parse().unwrap_or(fallback)
 }
 fn glyph(id: IconId, col: u32) -> Icon {
     Icon::new(id).size(px(16.)).text_color(rgb(col))
@@ -22,13 +19,13 @@ fn active_key(e: &KeyDownEvent) -> bool {
 }
 fn section_icon(section: Section) -> IconId {
     match section {
-        Appearance => mark("Theme", IconId::Settings),
-        Language => IconId::Tcp,
+        Appearance => IconId::Theme,
+        Language => IconId::Language,
         Terminal => IconId::Terminal,
-        Connection => IconId::Uart,
-        Plot => mark("Pulse", IconId::Plot),
+        Connection => IconId::Connection,
+        Plot => IconId::Plot,
         Storage => IconId::OpenFolder,
-        Shortcuts => mark("Keyboard", IconId::Terminal),
+        Shortcuts => IconId::Keyboard,
         About => IconId::Info,
     }
 }
@@ -327,7 +324,7 @@ fn palette(v: &Values, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
                 .items_center()
                 .child(copy(
                     &t,
-                    IconId::Record,
+                    IconId::Palette,
                     word(en, "强调色", "Accent color"),
                     word(
                         en,
@@ -466,7 +463,7 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
         ))
         .child(field(
             &t,
-            IconId::ToggleSidebar,
+            IconId::Density,
             w("界面密度", "Density"),
             w(
                 "紧凑布局可同时查看更多内容。",
@@ -521,7 +518,7 @@ pub(super) fn language(v: &Values, t: Tokens, locale: &'static str, cx: &mut Cx<
     }
     let lang = group(&t).child(field(
         &t,
-        IconId::Tcp,
+        IconId::Language,
         l("prefs_display_language"),
         w("应用后更新界面。", "Changes after you apply."),
         picker!(english, "English", l("prefs_simplified_chinese")),
@@ -546,7 +543,7 @@ pub(super) fn language(v: &Values, t: Tokens, locale: &'static str, cx: &mut Cx<
         ))
         .child(field(
             &t,
-            IconId::Tcp,
+            IconId::World,
             w("日志显示时区", "Log time zone"),
             w(
                 "原始 UTC 和单调时间不变。",
@@ -662,8 +659,8 @@ pub(super) fn about(
         result = result.child(
             group(&t)
                 .child(note(&t, include_str!("../../../../../LICENSE")))
-                .child(note(&t, crate::components::app_icon::REMIX_NOTICE))
-                .child(note(&t, crate::components::app_icon::REMIX_LICENSE)),
+                .child(note(&t, crate::components::app_icon::TABLER_NOTICE))
+                .child(note(&t, crate::components::app_icon::TABLER_LICENSE)),
         );
     }
     let info = group(&t).child(field(
@@ -757,7 +754,7 @@ pub(super) fn locations(p: &Preferences, t: Tokens, locale: &'static str, cx: &m
     let mut fields = group(&t)
         .child(field(
             &t,
-            IconId::Tcp,
+            IconId::World,
             w("更新网络", "Update network"),
             w(
                 "未接入更新服务，不提供镜像或代理。",
@@ -945,5 +942,5 @@ fn custom(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
         .child(caption(w("自定义 · 颜色与背景","Custom colors and background")))
         .child(group(&t).child(colors).child(help(&t,w("不透明度仅混合应用内底色，不影响系统窗口。高对比时使用默认底色。","Opacity blends the app background only. High contrast uses the default background.")))
         .child(field(&t,IconId::WindowMaximize,w("窗口材质","Material"),w("不可用时回退纯色。","Solid fallback."),appearance::picker(true,p,en,t,cx)))
-        .child(field(&t,IconId::Record,w("高对比度","High contrast"),w("增强文字与边框对比度。","Increase text and border contrast."),switch(w("高对比度","High contrast"),v.contrast,t,|d|d.contrast = !d.contrast,cx))))
+        .child(field(&t,IconId::Contrast,w("高对比度","High contrast"),w("增强文字与边框对比度。","Increase text and border contrast."),switch(w("高对比度","High contrast"),v.contrast,t,|d|d.contrast = !d.contrast,cx))))
 }

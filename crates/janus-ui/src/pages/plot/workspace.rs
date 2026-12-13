@@ -788,13 +788,13 @@ fn button(
         "open-file" | "picker" => IconId::OpenFolder,
         "add-chart" => IconId::Add,
         "workspace-reset" => IconId::Retry,
-        "workspace-zoom" => IconId::Search,
+        "workspace-zoom" => IconId::Zoom,
         "save-csv" => IconId::Save,
         "switch-source" => IconId::Expand,
         _ if id.ends_with("-remove") => IconId::Clear,
-        _ if id.ends_with("-channels") => IconId::Settings,
+        _ if id.ends_with("-channels") => IconId::Channels,
         _ if id.ends_with("-png") => IconId::Export,
-        _ if id.ends_with("-zoom") => IconId::Search,
+        _ if id.ends_with("-zoom") => IconId::Zoom,
         _ if id.ends_with("-h")
             || id.ends_with("-count")
             || id.ends_with("-axis")

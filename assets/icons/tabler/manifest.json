@@ -1,0 +1,340 @@
+{
+  "schemaVersion": 1,
+  "source": "https://github.com/tabler/tabler-icons",
+  "tag": "v3.58.0",
+  "commit": "652b8a72d96705a6f975cef1ba1552953af001aa",
+  "license": "MIT",
+  "licenseSha256": "b740a1d46122672da62833e97f7e7c8a13fa85cbc7445b584b297cc00dde93db",
+  "icons": [
+    {
+      "key": "Home",
+      "name": "home",
+      "upstreamPath": "icons/outline/home.svg",
+      "sha256": "069600f461f3e967685765723a851af7b35f24b715e03d41a2928152cf75644c"
+    },
+    {
+      "key": "Uart",
+      "name": "usb",
+      "upstreamPath": "icons/outline/usb.svg",
+      "sha256": "bc9610619ac34435b2ab9fb52d9ec480c3b060e79520e82fd513fc3017bef2b9"
+    },
+    {
+      "key": "Ble",
+      "name": "bluetooth",
+      "upstreamPath": "icons/outline/bluetooth.svg",
+      "sha256": "99b69103580d06e50c254b77f99447b43307bb423548451fbd6933bad7b6f739"
+    },
+    {
+      "key": "Tcp",
+      "name": "plug-connected",
+      "upstreamPath": "icons/outline/plug-connected.svg",
+      "sha256": "0894139c4c7995ddc73e69fe204d0fbebaed02fe27770e142cf2c5b20434d00b"
+    },
+    {
+      "key": "Mqtt",
+      "name": "broadcast",
+      "upstreamPath": "icons/outline/broadcast.svg",
+      "sha256": "b48ed1d9816564422961462dcb70efe9ff6c4e2ecf3f323fb459024623b3f6e2"
+    },
+    {
+      "key": "Protocols",
+      "name": "schema",
+      "upstreamPath": "icons/outline/schema.svg",
+      "sha256": "529cb17a770ad722e480c3d1bd9f27acfd36a50fb6fabf657314eeee1639f6b7"
+    },
+    {
+      "key": "Plot",
+      "name": "chart-line",
+      "upstreamPath": "icons/outline/chart-line.svg",
+      "sha256": "91ae4d96cfc8926df2c715438bd539da2703dc158828336c227ce23e62ca7cb4"
+    },
+    {
+      "key": "Tools",
+      "name": "tools",
+      "upstreamPath": "icons/outline/tools.svg",
+      "sha256": "d1acf22c4771a3ffd68791289c86ec8d78faac128d32cc72876693c3d32ea040"
+    },
+    {
+      "key": "Settings",
+      "name": "settings",
+      "upstreamPath": "icons/outline/settings.svg",
+      "sha256": "ef9cf42d822c00b4fad5bc5eeceddd4e1ec3774bb7ddd09891d0fba274bc3e95"
+    },
+    {
+      "key": "Search",
+      "name": "search",
+      "upstreamPath": "icons/outline/search.svg",
+      "sha256": "3dd53b9606283dfa0adcb0b10a7d9a4432369d4bebcfacf67f80fbe358381c34"
+    },
+    {
+      "key": "ToggleSidebar",
+      "name": "layout-sidebar-left-collapse",
+      "upstreamPath": "icons/outline/layout-sidebar-left-collapse.svg",
+      "sha256": "f8058a4540ca374e0c0ae15ab4a4ffc1b0e5e0369ae4eea3363bb8e53aec75da"
+    },
+    {
+      "key": "Add",
+      "name": "plus",
+      "upstreamPath": "icons/outline/plus.svg",
+      "sha256": "9cc497d4cc1eb38cf9daae18f41ffdc1a5e2a8431d70247b0854978f303f28d6"
+    },
+    {
+      "key": "Close",
+      "name": "x",
+      "upstreamPath": "icons/outline/x.svg",
+      "sha256": "9350785360414c39450c3505f17d1745e55a7534edace8548e30cf49e3727d43"
+    },
+    {
+      "key": "Expand",
+      "name": "chevron-down",
+      "upstreamPath": "icons/outline/chevron-down.svg",
+      "sha256": "5a2e5c2a155ce06264a3f7299073ed636142dfd0b324b747387d9cfbf9fb5e3e"
+    },
+    {
+      "key": "Pause",
+      "name": "player-pause",
+      "upstreamPath": "icons/outline/player-pause.svg",
+      "sha256": "d9be9ab25e52cdcae17def18d41edc0855fa44caa8492cde2b5b8cd085e8c5a6"
+    },
+    {
+      "key": "Resume",
+      "name": "player-play",
+      "upstreamPath": "icons/outline/player-play.svg",
+      "sha256": "e2bff69284f1dc77224c47c03798017206a29d4ef665549db724b0a4534d8e5c"
+    },
+    {
+      "key": "Send",
+      "name": "send",
+      "upstreamPath": "icons/outline/send.svg",
+      "sha256": "b4e589d1ed7ad6f20045017728cf8d4504db5870b38214deefa03ed01fea1f57"
+    },
+    {
+      "key": "Save",
+      "name": "device-floppy",
+      "upstreamPath": "icons/outline/device-floppy.svg",
+      "sha256": "332fb64778e96e0de3ef6a4262baa8bf2c1983d478bb14d284c4a2450f9e0130"
+    },
+    {
+      "key": "Record",
+      "name": "player-record",
+      "upstreamPath": "icons/filled/player-record.svg",
+      "sha256": "c95272d9b8f3c1f9b9bf80e4a39154d3d9f4bd910f1be7a5f3719c62cf49c048"
+    },
+    {
+      "key": "Export",
+      "name": "download",
+      "upstreamPath": "icons/outline/download.svg",
+      "sha256": "c13f6f9cf87deee99e331622169efd59cd764b376994540347e50d6bb5e2e0ef"
+    },
+    {
+      "key": "OpenFolder",
+      "name": "folder-open",
+      "upstreamPath": "icons/outline/folder-open.svg",
+      "sha256": "eed6d7ccbb5452986fa4f1083cc8d1afdee8f49a68af5c875f0689cdf5fb93a4"
+    },
+    {
+      "key": "Clear",
+      "name": "trash",
+      "upstreamPath": "icons/outline/trash.svg",
+      "sha256": "4b90fa07a6d980736951d9e83b91432972b2bcecf81be4578608a0983f2ebc9d"
+    },
+    {
+      "key": "Warning",
+      "name": "alert-triangle",
+      "upstreamPath": "icons/outline/alert-triangle.svg",
+      "sha256": "25b1f0c39f34647017df84a0cdc9e691c697737094a5956c360ab448a7fd5bef"
+    },
+    {
+      "key": "Info",
+      "name": "info-circle",
+      "upstreamPath": "icons/outline/info-circle.svg",
+      "sha256": "48b7dddf34a6b87e93843a42b14781ce01794cf69274c458249ed8bfc01b6e4d"
+    },
+    {
+      "key": "Retry",
+      "name": "refresh",
+      "upstreamPath": "icons/outline/refresh.svg",
+      "sha256": "9dd8ab8cac268489501cbb0a106d93cc3f367add493d20c47ec1e1d9804c760a"
+    },
+    {
+      "key": "Time",
+      "name": "clock",
+      "upstreamPath": "icons/outline/clock.svg",
+      "sha256": "971b0b2d3b5b17ae240cd3aac1a09710ab680d8c41900f1a37a0e430994d7fda"
+    },
+    {
+      "key": "Terminal",
+      "name": "terminal-2",
+      "upstreamPath": "icons/outline/terminal-2.svg",
+      "sha256": "ea232ff7461f39a6c65c5919c0f9b28de29d2586730a9eeef2b2428526ceb069"
+    },
+    {
+      "key": "History",
+      "name": "history",
+      "upstreamPath": "icons/outline/history.svg",
+      "sha256": "5f8a5a975a8136a4755380c18db1fe533acf7dc4e34250ceae0272c5d2cb7312"
+    },
+    {
+      "key": "Copy",
+      "name": "clipboard",
+      "upstreamPath": "icons/outline/clipboard.svg",
+      "sha256": "46bcd71c2d4a42d8ad6c59ef07a9cfce09af42843aac908a0829c3bdfb44d8ae"
+    },
+    {
+      "key": "Success",
+      "name": "circle-check",
+      "upstreamPath": "icons/outline/circle-check.svg",
+      "sha256": "c4cb2e026be5f4c217c3ff9b0ccefb9a26b7a135bc82eef28a8bead0cc02a958"
+    },
+    {
+      "key": "More",
+      "name": "dots-vertical",
+      "upstreamPath": "icons/outline/dots-vertical.svg",
+      "sha256": "7f23a3911c7f4bddfb27c7b181ef0d483c14d3b1d2dea3a81573c2beeb9794d8"
+    },
+    {
+      "key": "WindowMinimize",
+      "name": "minus",
+      "upstreamPath": "icons/outline/minus.svg",
+      "sha256": "a6556d9c556316b946c28af277be016b4d56ad8618dc2a731ce455100438c0ea"
+    },
+    {
+      "key": "WindowMaximize",
+      "name": "square",
+      "upstreamPath": "icons/outline/square.svg",
+      "sha256": "03f16281a365e8e68f5d084342c9f7b0c04b02f0ddf79668adb3247f83f662d4"
+    },
+    {
+      "key": "WindowRestore",
+      "name": "squares",
+      "upstreamPath": "icons/outline/squares.svg",
+      "sha256": "6e914833a50dfb87ab527f0abbed03bb7bbf8755427b1da36d98493a2314ff87"
+    },
+    {
+      "key": "Theme",
+      "name": "sun-moon",
+      "upstreamPath": "icons/outline/sun-moon.svg",
+      "sha256": "1ccf8cef3e3110292d12e6f8cf13428e66e33244d5a499b29155012319d8ae65"
+    },
+    {
+      "key": "Keyboard",
+      "name": "keyboard",
+      "upstreamPath": "icons/outline/keyboard.svg",
+      "sha256": "9e290c3ff26878fad5fcf338eb5c8dc203651a20cc1806fd6d6f40625668c90b"
+    },
+    {
+      "key": "Code",
+      "name": "code",
+      "upstreamPath": "icons/outline/code.svg",
+      "sha256": "ff3d40c83c1a908bc3aa173671232e5015dba2f7f3538edc23fa2218a3d329e2"
+    },
+    {
+      "key": "Hash",
+      "name": "hash",
+      "upstreamPath": "icons/outline/hash.svg",
+      "sha256": "08aa3af2a9f0f7463b159376826c820d38bf5615997d94972947367f69489116"
+    },
+    {
+      "key": "Pulse",
+      "name": "activity",
+      "upstreamPath": "icons/outline/activity.svg",
+      "sha256": "2279e7a64688d1e730e42a7b277792350fbfade1fd3b992ad3971737e88ccde8"
+    },
+    {
+      "key": "Barcode",
+      "name": "barcode",
+      "upstreamPath": "icons/outline/barcode.svg",
+      "sha256": "0e92a4b52c7897b6bb160294fcdf187e2c76a36ac495ad4813642ee46132bd74"
+    },
+    {
+      "key": "Right",
+      "name": "chevron-right",
+      "upstreamPath": "icons/outline/chevron-right.svg",
+      "sha256": "83733bb6e03e1d20fd2674d06a493642c8ea6eef76c44ebb2239b9ef17dedff7"
+    },
+    {
+      "key": "Language",
+      "name": "language",
+      "upstreamPath": "icons/outline/language.svg",
+      "sha256": "136a28663951c55cc2260526288011b1717fe1ec991f5ef51d6352b667cb0ab3"
+    },
+    {
+      "key": "ExpandSidebar",
+      "name": "layout-sidebar-left-expand",
+      "upstreamPath": "icons/outline/layout-sidebar-left-expand.svg",
+      "sha256": "49deaa23030d08ed8ef60c53bef50b64f77a64a64bd07398c2845b25594c66ee"
+    },
+    {
+      "key": "Density",
+      "name": "layout-rows",
+      "upstreamPath": "icons/outline/layout-rows.svg",
+      "sha256": "6443a82f21fff4e73b3792a72c486478ab9a1d366cb46b738e0d4bbb0ac6a932"
+    },
+    {
+      "key": "Queue",
+      "name": "list-numbers",
+      "upstreamPath": "icons/outline/list-numbers.svg",
+      "sha256": "b2df4869a796816473d285fb3f874971fa7d2b2a867c363c06b1bb50084c09e1"
+    },
+    {
+      "key": "Ota",
+      "name": "upload",
+      "upstreamPath": "icons/outline/upload.svg",
+      "sha256": "8e6f247503da3f943a6751c2859c63cac81d8f2f6b66cf3baac6beb57a33ca01"
+    },
+    {
+      "key": "Factory",
+      "name": "building-factory",
+      "upstreamPath": "icons/outline/building-factory.svg",
+      "sha256": "bde08e4fe98624cfb10d6967d2f0f4e69def950c61bad62116d93bf50c1a7d2f"
+    },
+    {
+      "key": "Loopback",
+      "name": "repeat",
+      "upstreamPath": "icons/outline/repeat.svg",
+      "sha256": "c018576502a5f4c2e3738d5537ef514ceb88ace4ae3b3b85ce98fe7eebcbc711"
+    },
+    {
+      "key": "Contrast",
+      "name": "contrast",
+      "upstreamPath": "icons/outline/contrast.svg",
+      "sha256": "9a8ccd2b4942bef00ad9e927a4b6548427880e9fd4d4be9c0818ddf2f434a834"
+    },
+    {
+      "key": "Channels",
+      "name": "adjustments-horizontal",
+      "upstreamPath": "icons/outline/adjustments-horizontal.svg",
+      "sha256": "51c876babc598cf69ad1146f0fb621919a975758df0cc7abf45052006358a353"
+    },
+    {
+      "key": "Palette",
+      "name": "palette",
+      "upstreamPath": "icons/outline/palette.svg",
+      "sha256": "d9c39bf1ce00d10694015d9d736ae6006a7e7b2f0df776dd206e1058a9a700a7"
+    },
+    {
+      "key": "Csv",
+      "name": "file-spreadsheet",
+      "upstreamPath": "icons/outline/file-spreadsheet.svg",
+      "sha256": "c4d168ee16aa5afd0afbf3eee4ec4e4c62de7b9c2bca66237e935d75967e2197"
+    },
+    {
+      "key": "World",
+      "name": "world",
+      "upstreamPath": "icons/outline/world.svg",
+      "sha256": "d0dfc538f966d03b72a9fe872fbb567d5e84db9d24b95af032305404ef71f587"
+    },
+    {
+      "key": "Zoom",
+      "name": "zoom-in",
+      "upstreamPath": "icons/outline/zoom-in.svg",
+      "sha256": "b361e358c8d0035b2b822b2b497f83b60a00c31a6300b502838292c706070c4e"
+    },
+    {
+      "key": "Connection",
+      "name": "plug",
+      "upstreamPath": "icons/outline/plug.svg",
+      "sha256": "b6df03adcf16818c31c1a96f1006557634da1f5a2aa4846cdc6dbcba713e3c6b"
+    }
+  ]
+}

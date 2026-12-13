@@ -13,7 +13,7 @@ git rev-parse HEAD
 git status --short
 cargo metadata --locked --offline --no-deps --format-version 1 | Out-Null
 if ($LASTEXITCODE) { throw 'workspace metadata' }
-python -B tests/check_remix_icons.py
+python -B tests/check_tabler_icons.py
 if ($LASTEXITCODE) { throw 'icon integrity' }
 python -B tests/test_native_ui_gate.py
 if ($LASTEXITCODE) { throw 'gate parser' }

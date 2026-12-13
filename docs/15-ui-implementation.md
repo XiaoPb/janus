@@ -25,7 +25,7 @@ cargo fmt --all -- --check
 cargo check --workspace --all-targets --locked --offline
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 cargo test --workspace --locked --offline
-python -B tests/check_remix_icons.py
+python -B tests/check_tabler_icons.py
 python -B tests/test_native_ui_gate.py
 $cases = 0..10 | ForEach-Object { '--require'; "Tools:tool=$_" }
 python -B tests/native_ui_gate.py --variants --keyboard --require Protocols:binding @cases

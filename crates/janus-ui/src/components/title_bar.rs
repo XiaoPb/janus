@@ -96,7 +96,11 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                 word("收起侧栏", "Collapse sidebar")
             }
             .into(),
-            IconId::ToggleSidebar,
+            if compact {
+                IconId::ExpandSidebar
+            } else {
+                IconId::ToggleSidebar
+            },
             false,
             false,
             t,

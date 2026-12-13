@@ -135,9 +135,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
                 route.pinned(app.language)
             };
             let glyph = match route {
-                Route::Plot => IconId::Pulse,
-                Route::Tcp => IconId::Terminal,
-                Route::Mqtt => IconId::Send,
+                Route::Plot => IconId::Csv,
                 _ => route.icon(),
             };
             let open =
@@ -355,7 +353,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
         };
         let key_open = open.clone();
         recent = recent.child(
-            row(format!("recent-csv-{i}"), IconId::Pulse, name, detail)
+            row(format!("recent-csv-{i}"), IconId::Csv, name, detail)
                 .on_click(cx.listener(move |this, _, window, cx| open(this, window, cx)))
                 .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
                     if matches!(e.keystroke.key.as_str(), "space" | "enter") && !e.is_held {
@@ -402,13 +400,13 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
     for (route, glyph, name, detail) in [
         (
             Route::Protocols,
-            IconId::Code,
+            IconId::Protocols,
             word("协议管理", "Protocols"),
             word("配置字段与端口绑定", "Fields and port bindings"),
         ),
         (
             Route::Plot,
-            IconId::Pulse,
+            IconId::Plot,
             word("绘图分析", "Plot analysis"),
             word("CSV 文件或协议数据", "CSV or protocol data"),
         ),
