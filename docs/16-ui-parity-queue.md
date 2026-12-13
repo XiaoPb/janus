@@ -33,3 +33,10 @@
 - **本轮可观察通过**：第二行布局和分隔、展开与主页顺序、真实主题菜单；绘图区间放大/复位入口、X 联动和统计控件、图内偏移可见；设置底部操作、复制版本入口、工具主按钮；UART 搜索、满高、全宽日志、查找/导出入口和端口状态。复制/存储等未实际触发，截图不证明操作功能。
 - **继续返工，不关闭队列**：Home 最近项左对齐与箭头；协议约束列、字段/命令映射结构；图表真实 CSV 参数入口、图卡层级/偏移高度/统计间距；UART RX 分帧与枚举信息、图标；设置真正预设编辑和输入/展开交互。已再次分发给原实现代理，完成后换人复验。
 - `b78054b` 可启动精确测试取景：`$env:JANUS_BACKEND='mock'; cargo run --locked --offline -p janus-ui -- --parity=plot-offset`。设置、工具、波形、设备等已可逐项扩展；传输 37 个 / 46 个，绘图 30 个 / 34 个支持取景。未知、未实现不得回退到其他场景。日志记录实窗 viewport/scale。Rust 196 项通过，2 项宿主串口测试按策略跳过；严格 Clippy 和 fmt 通过；Windows UIA 激活的 78 次隐藏绘制通过。取景能力和代码测试不等于独立视觉验收。
+
+## 轮次 05–06：主页通过，四组新版实图送审
+
+- `676bc54` 实拍了真实创建 Mock COM3 后的首页（宽/紧凑），新审查员确认两种布局所有快捷入口箭头、最近项目双行左对齐和继续会话位置已对齐。该视觉关通过，不代表回填/继续会话的动作都已走查。
+- `97f1f69` 实窗逻辑 1024×720、Windows 150%。同一二进制保存 `parity-06\uart-discover.jpg`、`uart.jpg`、`uart-format-menu.jpg`、`plot-switch.jpg`、`plot-aligned.jpg`、`protocols.jpg`、`protocols-map.jpg`、`settings-custom.jpg`。取景时逐窗激活，并确认可访问性树和截图内容对应；UART 格式弹出实见文本/HEX。已分别送交四名未参与实现的 6.3 Astra 审查（`parity_review_uart06`、`parity_review_plot06`、`parity_review_protocol06`、`parity_review_settings06`）。尚无该批裁定；新建的临时窗口已关闭，最新 UART 预览仍开着。
+- 在这轮继续发挥真实离线边界：RX 分帧独立于 TX 行尾；状态栏真实 UTC、Mock 与收发分区；图表需要“应用配置”才确定替换；协议 JSON Telemetry 表与样例明确只读，不虚报厂商支持；自定义主题可编辑实际颜色，材质仍在能力不足时回退纯色。
+- 下一步：待这四个新截图验收返回，再按缺口派回实现、复拍换人。取景仍拒绝尚无状态的 9 个设备变体与 `plot-more`、`plot-ready`、`plot-failure`。后续不能将取景或局部通过折算为整项目通过。
