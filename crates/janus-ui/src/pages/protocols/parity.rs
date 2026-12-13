@@ -1,0 +1,835 @@
+//! One protocol workspace: library, per-route editor, and read-only example sheets.
+//! Fixture navigation is shared by buttons and the hidden parity harness.
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(super) enum View {
+    #[default]
+    Library,
+    Binding,
+    Map,
+    Test,
+    Invalid,
+    Apply,
+    Rollback,
+    Raw,
+}
+use View::*;
+const SCENES: [(&str, View, usize); 11] = [
+    ("protocols", Library, 0),
+    ("protocols-uart", Binding, 0),
+    ("protocols-ble", Binding, 1),
+    ("protocols-tcp", Binding, 2),
+    ("protocols-mqtt", Binding, 3),
+    ("protocols-map", Map, 0),
+    ("protocols-test", Test, 0),
+    ("protocols-invalid", Invalid, 0),
+    ("protocols-apply", Apply, 0),
+    ("protocols-rollback", Rollback, 0),
+    ("protocols-raw", Raw, 0),
+];
+
+fn scene(id: &str) -> Option<(View, usize)> {
+    SCENES
+        .iter()
+        .find(|(name, _, _)| *name == id)
+        .map(|&(_, view, target)| (view, target))
+}
+
+impl ProtocolPanel {
+    pub fn supports_scene(id: &str) -> bool {
+        scene(id).is_some()
+    }
+
+    pub fn stage_scene(
+        &mut self,
+        id: &str,
+        _window: &mut Window,
+        _cx: &mut Context<JanusApp>,
+    ) -> bool {
+        let Some((view, target)) = scene(id) else {
+            return false;
+        };
+        self.select(target);
+        self.view = view;
+        true
+    }
+}
+
+fn go(
+    label: &'static str,
+    id: &'static str,
+    dest: View,
+    ix: Option<usize>,
+    cx: &mut Context<JanusApp>,
+) -> Button {
+    Button::new(id)
+        .label(label)
+        .on_click(cx.listener(move |app, _, _, cx| {
+            let p = &mut app.protocol_panel;
+            if let Some(index) = ix {
+                p.select(index);
+            }
+            p.view = dest;
+            cx.notify();
+        }))
+}
+
+fn row() -> Div {
+    div().flex().items_center().min_w_0().gap_2()
+}
+fn stack() -> Div {
+    div().flex().flex_col().min_w_0().gap_2()
+}
+fn heading(text: &'static str) -> Div {
+    div()
+        .text_base()
+        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+        .child(text)
+}
+fn panel(t: Tokens) -> Div {
+    stack()
+        .p_3()
+        .border_1()
+        .border_color(rgb(t.line))
+        .rounded_lg()
+        .bg(rgb(t.surface))
+}
+fn hint(text: impl Into<gpui_kit::SharedString>, t: Tokens) -> Div {
+    plain(text).text_color(rgb(t.ink_muted))
+}
+fn cells<'a>(items: impl IntoIterator<Item = &'a str>, header: bool, t: Tokens) -> Div {
+    let mut r = row().px_2().py_2();
+    r = if header {
+        r.bg(rgb(t.surface_hover))
+            .rounded_md()
+            .text_color(rgb(t.ink_muted))
+    } else {
+        r.border_b_1().border_color(rgb(t.line))
+    };
+    for item in items {
+        r = r.child(plain(item.to_owned()).flex_1().min_w_0().truncate());
+    }
+    r
+}
+fn table<const N: usize>(t: Tokens, head: [&str; N], rows: &[[&str; N]]) -> Div {
+    let mut root = div().flex().flex_col().child(cells(head, true, t));
+    for r in rows {
+        root = root.child(cells(*r, false, t));
+    }
+    root
+}
+
+pub(super) fn library(
+    p: &ProtocolPanel,
+    t: Tokens,
+    lang: Language,
+    cx: &mut Context<JanusApp>,
+) -> Div {
+    let w = |zh, en| wf(lang, zh, en);
+    let templates = [
+        [
+            w("JSON 遥测", "JSON telemetry"),
+            w("行 / 独立消息", "Line / message"),
+            w("字段与时基", "Fields & time"),
+            w("只读示例", "Example only"),
+        ],
+        [
+            w("单键数值", "Key / value"),
+            "LF / CRLF",
+            w("数值采样", "Numeric samples"),
+            "UTF-8 · 64 KiB",
+        ],
+        [
+            "GH3036",
+            w("二进制帧", "Binary"),
+            w("设备指令", "Commands"),
+            w("需匹配设备", "Device required"),
+        ],
+        [
+            "GH3220",
+            w("二进制帧", "Binary"),
+            w("独立通道", "Channels"),
+            w("需匹配设备", "Device required"),
+        ],
+        [
+            w("Lua 扩展", "Lua extension"),
+            w("脚本定义", "Script"),
+            w("解析钩子", "Parser hooks"),
+            w("隔离与限额", "Sandbox limits"),
+        ],
+    ];
+    let mut list = div().flex().flex_col().child(cells(
+        [
+            w("协议模板", "Protocol"),
+            w("输入边界", "Framing"),
+            w("能力", "Capability"),
+            w("运行约束", "Constraints"),
+            w("预览", "Preview"),
+        ],
+        true,
+        t,
+    ));
+    for (i, cols) in templates.iter().enumerate() {
+        let mut r = row()
+            .px_2()
+            .py_1()
+            .min_h(px(38.))
+            .border_b_1()
+            .border_color(rgb(t.line));
+        for col in cols {
+            r = r.child(plain(*col).flex_1().min_w_0().truncate());
+        }
+        let action = match i {
+            0 => div().child(
+                go(
+                    w("字段映射", "Field map"),
+                    "protocol-open-map",
+                    Map,
+                    None,
+                    cx,
+                )
+                .ghost(),
+            ),
+            1 => div().child(
+                go(
+                    w("离线试解", "Try codec"),
+                    "protocol-try",
+                    Binding,
+                    Some(0),
+                    cx,
+                )
+                .ghost(),
+            ),
+            _ => div().child(hint(w("暂未接入", "Unavailable"), t)),
+        };
+        list = list.child(r.child(action.flex_1().min_w_0()));
+    }
+    let sources = p.plot_sources();
+    let mut devices = div().flex().flex_wrap().gap_2();
+    for (ix, (name, media)) in [
+        ("COM3", w("UART · 字节流", "UART · stream")),
+        ("Sensor A", "BLE · GATT"),
+        ("192.0.2.24:9000", w("TCP · 字节流", "TCP · stream")),
+        (
+            "broker.example.org",
+            w("MQTT · 2 个主题", "MQTT · 2 topics"),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let active = sources
+            .iter()
+            .filter(|s| s.endpoint == TARGETS[ix].id)
+            .map(|s| format!("{} · r{}", s.channel, s.revision))
+            .collect::<Vec<_>>();
+        let txt = if active.is_empty() {
+            w("未绑定", "Unbound").to_owned()
+        } else {
+            active.join(" / ")
+        };
+        devices = devices.child(
+            panel(t)
+                .flex_1()
+                .min_w(px(135.))
+                .child(
+                    Button::new(("protocol-target-card", ix))
+                        .label(name)
+                        .ghost()
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.protocol_panel.select(ix);
+                            app.protocol_panel.view = Binding;
+                            cx.notify();
+                        })),
+                )
+                .child(hint(media, t))
+                .child(plain(txt).text_color(rgb(t.accent))),
+        );
+    }
+    stack()
+        .w_full()
+        .gap_3()
+        .child(
+            row()
+                .justify_between()
+                .child(hint(
+                    w(
+                        "5 个模板   /   4 个设备配置",
+                        "5 templates   /   4 device profiles",
+                    ),
+                    t,
+                ))
+                .child(hint(
+                    w("离线模拟 · 不写入设备", "Offline · no device I/O"),
+                    t,
+                )),
+        )
+        .child(
+            row()
+                .justify_between()
+                .child(
+                    div().flex_1().min_w_0().child(page_header(
+                        w("协议库", "Protocol library"),
+                        Some(
+                            w(
+                                "按端点独立配置。更新模板不会覆盖已绑定的版本。",
+                                "Each route retains its published version.",
+                            )
+                            .into(),
+                        ),
+                        &t,
+                    )),
+                )
+                .child(
+                    go(
+                        w("配置设备绑定", "Configure binding"),
+                        "protocol-manage",
+                        Binding,
+                        None,
+                        cx,
+                    )
+                    .primary(),
+                ),
+        )
+        .child(panel(t).child(list))
+        .child(
+            row()
+                .child(Icon::new(IconId::Protocols).text_color(rgb(t.accent)))
+                .child(heading(w("设备配置", "Device profiles")))
+                .child(hint(
+                    w("按设备与端点区分", "Scoped by device and endpoint"),
+                    t,
+                )),
+        )
+        .child(devices)
+}
+
+pub(super) fn nav(
+    t: Tokens,
+    title: &'static str,
+    lang: Language,
+    cx: &mut Context<JanusApp>,
+) -> Div {
+    let w = |zh, en| wf(lang, zh, en);
+    row()
+        .flex_wrap()
+        .border_b_1()
+        .border_color(rgb(t.line))
+        .pb_1()
+        .child(
+            go(
+                w("协议库", "Library"),
+                "protocol-library",
+                Library,
+                None,
+                cx,
+            )
+            .ghost(),
+        )
+        .child(Icon::new(IconId::Right).text_color(rgb(t.ink_muted)))
+        .child(plain(title))
+        .child(div().flex_1())
+        .child(hint(
+            w("离线模拟 · 不写入设备", "Offline · no device I/O"),
+            t,
+        ))
+}
+
+pub(super) fn route_details(
+    p: &ProtocolPanel,
+    t: Tokens,
+    lang: Language,
+    cx: &mut Context<JanusApp>,
+) -> Div {
+    let w = |zh, en| wf(lang, zh, en);
+    let target = p.scope.target();
+    let (identity, framing, note) = match p.scope.index() {
+        0 => (
+            "bench-01  /  COM3",
+            "UART · LF / CRLF · 64 KiB",
+            w(
+                "按端点缓冲。超长帧丢弃至下一行。",
+                "Buffer per route. Discard overflow through LF.",
+            ),
+        ),
+        1 => (
+            "sensor-a  /  FFF0",
+            "GATT · FFF1 Notify → FFF2 Write",
+            w(
+                "仅匹配所选通知实例。GH3036 尚未接入。",
+                "Only the selected notify instance. GH3036 unavailable.",
+            ),
+        ),
+        2 => (
+            "bridge-24  /  192.0.2.24:9000",
+            "TCP · Socket RX · LF",
+            w(
+                "读取块不是帧。重连不延续半帧。",
+                "Read boundaries are not frames. Reset fragments on reconnect.",
+            ),
+        ),
+        _ => (
+            "broker.example.org  /  lab/+/data",
+            "MQTT · QoS 1 · Retain 0 · DUP 0",
+            w(
+                "按实际主题隔离载荷。当前路由只读。",
+                "Isolate actual topics. Read-only route.",
+            ),
+        ),
+    };
+    stack()
+        .child(nav(t, w("设备绑定", "Device binding"), lang, cx))
+        .child(
+            row()
+                .flex_wrap()
+                .child(heading(w("设备绑定", "Device binding")))
+                .child(hint(identity, t))
+                .child(div().flex_1())
+                .child(
+                    go(
+                        w("字段与命令示例", "Field map example"),
+                        "proto-example",
+                        Map,
+                        None,
+                        cx,
+                    )
+                    .outline(),
+                ),
+        )
+        .child(
+            row()
+                .flex_wrap()
+                .child(plain(framing).text_color(rgb(t.accent)))
+                .child(hint(note, t)),
+        )
+        .child(hint(format!("{}  ·  plain-text v1", target.label), t))
+}
+
+const NORMAL: &str =
+    r#"{"ts":1797143538170,"ppg":{"g":18208,"r":16021,"ir":19134},"acc":{"x":122,"y":-9}}"#;
+const BAD: &str = r#"{"ts":1797143538170,"ppg":{"g":"NaN"}}"#;
+const SECOND: &str =
+    r#"{"ts":1797143538210,"ppg":{"g":18214,"r":16012,"ir":19130},"acc":{"x":125,"y":-8}}"#;
+
+pub(super) fn example(v: View, t: Tokens, lang: Language, cx: &mut Context<JanusApp>) -> Div {
+    let w = |zh, en| wf(lang, zh, en);
+    let title = match v {
+        Map => w("字段与命令", "Fields and commands"),
+        Test | Invalid => w("解析测试", "Decoder test"),
+        Apply => w("发布与回退", "Publish and roll back"),
+        Rollback => w("回退确认", "Confirm rollback"),
+        Raw => w("原始诊断", "Raw diagnostics"),
+        _ => unreachable!(),
+    };
+    let mut actions = row()
+        .flex_wrap()
+        .child(heading(title))
+        .child(div().flex_1());
+    let mut body = stack().gap_3();
+    let map = go(w("字段与命令", "Field map"), "proto-fields", Map, None, cx);
+    let test = go(w("测试解析", "Test decoding"), "proto-test", Test, None, cx);
+    let invalid = go(
+        w("切换到异常帧", "Show invalid frame"),
+        "proto-invalid",
+        Invalid,
+        None,
+        cx,
+    );
+    let publish = go(
+        w("发布与回退", "Publish & rollback"),
+        "proto-publish",
+        Apply,
+        None,
+        cx,
+    );
+    match v {
+        Map => {
+            actions = actions.child(publish.outline()).child(test.primary());
+            let raw = w("原值", "Raw");
+            let yes = w("已选择", "Selected");
+            let no = w("未选择", "Not selected");
+            body = body
+                .child(
+                    panel(t)
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .justify_between()
+                                .child(heading(w("采样字段", "Sample fields")))
+                                .child(hint(
+                                    w(
+                                        "$.ts · Unix 毫秒，缺失时取接收时间",
+                                        "$.ts · Unix ms; fallback: receive time",
+                                    ),
+                                    t,
+                                )),
+                        )
+                        .child(table(
+                            t,
+                            [
+                                "JSON",
+                                w("样本名", "Field"),
+                                w("类型", "Type"),
+                                w("单位", "Unit"),
+                                w("转换", "Scale"),
+                                w("绘图默认", "Plot"),
+                            ],
+                            &[
+                                ["$.ppg.g", "Green", "u32", "ADC", raw, yes],
+                                ["$.ppg.r", "Red", "u32", "ADC", raw, no],
+                                ["$.ppg.ir", "IR", "u32", "ADC", raw, no],
+                                ["$.acc.x", "AccX", "f32", "g", "÷ 1000", yes],
+                                ["$.acc.y", "AccY", "f32", "g", "÷ 1000", no],
+                            ],
+                        )),
+                )
+                .child(
+                    panel(t)
+                        .child(heading(w("命令映射", "Command map")))
+                        .child(table(
+                            t,
+                            [
+                                w("命令键", "Command"),
+                                w("参数", "Parameter"),
+                                "UTF-8 + LF",
+                                w("响应字段", "Response"),
+                            ],
+                            &[
+                                [
+                                    "sample.start",
+                                    "rate · u16",
+                                    r#"{"cmd":"start","rate":25}"#,
+                                    "$.ack",
+                                ],
+                                ["sample.stop", "—", r#"{"cmd":"stop"}"#, "$.ack"],
+                            ],
+                        ))
+                        .child(hint(
+                            w(
+                                "编码样例只读，不执行命令。",
+                                "Example payloads only. No command is sent.",
+                            ),
+                            t,
+                        )),
+                );
+        }
+        Test | Invalid => {
+            let bad = v == Invalid;
+            actions = actions.child(if bad {
+                test.primary()
+            } else {
+                invalid.outline()
+            });
+            let first = if bad { BAD } else { NORMAL };
+            let first_row = if bad {
+                ["1797143538170", "—", "—", "—", "—", "—"]
+            } else {
+                [
+                    "1797143538170",
+                    "18208",
+                    "16021",
+                    "19134",
+                    "0.122",
+                    "−0.009",
+                ]
+            };
+            let outcome = if bad {
+                w(
+                    "已跳过第 1 帧 · 第 2 帧恢复",
+                    "Frame 1 skipped · frame 2 recovered",
+                )
+            } else {
+                w(
+                    "示例通过 · 2 帧，10 个样本",
+                    "Example passed · 2 frames, 10 samples",
+                )
+            };
+            body = body
+                .child(
+                    panel(t)
+                        .child(heading(w(
+                            "原始输入 · JSON Lines / UTF-8 / LF",
+                            "Input · JSON Lines / UTF-8 / LF",
+                        )))
+                        .child(plain(format!("01   {first}")))
+                        .child(plain(format!("02   {SECOND}"))),
+                )
+                .child(
+                    panel(t)
+                        .child(heading(outcome).text_color(rgb(if bad { t.danger } else { t.ok })))
+                        .child(table(
+                            t,
+                            [
+                                "Unix ms",
+                                "Green · ADC",
+                                "Red · ADC",
+                                "IR · ADC",
+                                "AccX · g",
+                                "AccY · g",
+                            ],
+                            &[
+                                first_row,
+                                [
+                                    "1797143538210",
+                                    "18214",
+                                    "16012",
+                                    "19130",
+                                    "0.125",
+                                    "−0.008",
+                                ],
+                            ],
+                        ))
+                        .child(hint(
+                            if bad {
+                                w(
+                                    "$.ppg.g 需要 u32，实际为字符串。异常帧不生成数值。",
+                                    "$.ppg.g requires u32, not a string. No sample produced.",
+                                )
+                            } else {
+                                w(
+                                    "固定样本的期望结果，不代表设备验证通过。",
+                                    "Expected fixture output, not a hardware test.",
+                                )
+                            },
+                            t,
+                        )),
+                );
+            body = body.child(row().flex_wrap().child(map.outline()).child(if bad {
+                go(w("原始诊断", "Raw diagnostics"), "proto-raw", Raw, None, cx).primary()
+            } else {
+                publish.primary()
+            }));
+        }
+        Raw => {
+            actions = actions.child(invalid.outline());
+            let prefix = |s: &str| {
+                s.bytes()
+                    .take(8)
+                    .map(|b| format!("{b:02X}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            body = body.child(
+                panel(t)
+                    .child(heading(w("接收记录 · S-041", "RX history · S-041")))
+                    .child(table(
+                        t,
+                        [
+                            "#",
+                            "Unix ms",
+                            w("方向", "Direction"),
+                            "HEX",
+                            w("解析状态", "Status"),
+                        ],
+                        &[
+                            [
+                                "01",
+                                "1797143538170",
+                                "RX",
+                                &prefix(BAD),
+                                w("字段异常", "Invalid field"),
+                            ],
+                            [
+                                "02",
+                                "1797143538210",
+                                "RX",
+                                &prefix(SECOND),
+                                w("通过", "Passed"),
+                            ],
+                        ],
+                    )),
+            );
+            let raw = format!("{BAD}\n");
+            let mut details = panel(t)
+                .child(heading(w("第 1 帧 · 原始内容", "Frame 1 · bytes")))
+                .child(plain(format!("{BAD}  ␊")));
+            for chunk in raw.as_bytes().chunks(16) {
+                details = details.child(
+                    plain(
+                        chunk
+                            .iter()
+                            .map(|b| format!("{b:02X}"))
+                            .collect::<Vec<_>>()
+                            .join("  "),
+                    )
+                    .text_color(rgb(t.accent)),
+                );
+            }
+            body = body.child(details.child(hint(
+                w(
+                    "本帧没有绘图样本。查看日志不会回放或重发。",
+                    "No plot samples. Inspection never replays or transmits.",
+                ),
+                t,
+            )));
+        }
+        Apply | Rollback => {
+            let back = v == Rollback;
+            actions = actions.child(if back {
+                go(
+                    w("取消回退", "Cancel rollback"),
+                    "proto-cancel",
+                    Apply,
+                    None,
+                    cx,
+                )
+                .outline()
+            } else {
+                go(
+                    w("查看回退方案", "Review rollback"),
+                    "proto-rollback",
+                    Rollback,
+                    None,
+                    cx,
+                )
+                .outline()
+            });
+            let device = w("设备时间优先", "Device first");
+            body = body
+                .child(
+                    panel(t)
+                        .child(heading(w("版本差异", "Revision comparison")))
+                        .child(table(
+                            t,
+                            [
+                                w("配置项", "Setting"),
+                                w("生效示例 · r3", "Active example · r3"),
+                                if back {
+                                    w("回退目标 · r2", "Restore · r2")
+                                } else {
+                                    w("候选版本 · r4", "Candidate · r4")
+                                },
+                            ],
+                            &[
+                                [
+                                    w("绘图默认字段", "Default series"),
+                                    "Green, AccX",
+                                    if back { "Green" } else { "Green, AccX" },
+                                ],
+                                [
+                                    w("时间来源", "Time source"),
+                                    device,
+                                    if back {
+                                        w("主机时间", "Host time")
+                                    } else {
+                                        device
+                                    },
+                                ],
+                                [w("采样字段", "Fields"), "5", if back { "3" } else { "5" }],
+                                [
+                                    w("命令映射", "Commands"),
+                                    "sample.start",
+                                    if back {
+                                        "—"
+                                    } else {
+                                        "sample.start / sample.stop"
+                                    },
+                                ],
+                            ],
+                        )),
+                )
+                .child(
+                    panel(t)
+                        .child(heading(w("影响与恢复", "Impact and recovery")))
+                        .child(plain(if back {
+                            w(
+                                "回退将停止追加 AccX、AccY，历史数据保留。",
+                                "Rollback stops AccX and AccY; history is retained.",
+                            )
+                        } else {
+                            w(
+                                "新帧使用 r4，历史样本保留原版本。",
+                                "New frames use r4; historical revisions remain intact.",
+                            )
+                        }))
+                        .child(hint(
+                            w(
+                                "仅影响当前端点。加载失败保留 r3 与原始输入。",
+                                "This endpoint only. Failure keeps r3 and raw input.",
+                            ),
+                            t,
+                        )),
+                )
+                .child(
+                    row()
+                        .flex_wrap()
+                        .child(map.outline())
+                        .child(test.outline())
+                        .child(
+                            Button::new("protocol-no-commit")
+                                .disabled(true)
+                                .label(if back {
+                                    w("确认回退 · 未接入", "Rollback unavailable")
+                                } else {
+                                    w("应用 r4 · 未接入", "Apply r4 unavailable")
+                                }),
+                        ),
+                );
+        }
+        _ => unreachable!(),
+    }
+    stack()
+        .gap_3()
+        .w_full()
+        .child(nav(t, title, lang, cx))
+        .child(actions)
+        .child(
+            row()
+                .flex_wrap()
+                .justify_between()
+                .child(hint(
+                    w(
+                        "COM3 / Telemetry v2 · 固定示例，只读，未接入 JSON 解析器",
+                        "COM3 / Telemetry v2 · fixed read-only fixture, no JSON codec",
+                    ),
+                    t,
+                ))
+                .child(
+                    go(
+                        w("编辑单键绑定", "Edit text binding"),
+                        "proto-real-editor",
+                        Binding,
+                        Some(0),
+                        cx,
+                    )
+                    .ghost(),
+                ),
+        )
+        .child(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_protocol_scene_routes() {
+        let mut seen = std::collections::HashSet::new();
+        for (id, view, index) in SCENES {
+            assert!(seen.insert(id));
+            assert_eq!(scene(id), Some((view, index)));
+            assert!(index < TARGETS.len());
+            assert!(ProtocolPanel::supports_scene(id));
+        }
+        assert_eq!(seen.len(), 11);
+        for id in [
+            "protocols-json",
+            "protocols-map--compact",
+            "protocols-send",
+            "protocols-fake",
+            "protocols-raw-old",
+            "uart",
+        ] {
+            assert!(!ProtocolPanel::supports_scene(id));
+        }
+    }
+    #[test]
+    fn fixture_expectations_do_not_mutate_real_catalog() {
+        let sample = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        assert_eq!(sample(NORMAL)["ppg"]["g"], 18208);
+        assert_eq!(sample(SECOND)["acc"]["y"], -8);
+        assert!(sample(BAD)["ppg"]["g"].is_string());
+        assert_eq!(MockFacade::default().protocols().len(), 1);
+        assert_eq!(MockFacade::default().protocols()[0].id, "plain-text");
+    }
+}
