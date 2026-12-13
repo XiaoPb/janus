@@ -2202,80 +2202,114 @@ fn send_selector(s: &Session, endings: bool, en: bool, cx: &mut Cx<'_>) -> AnyEl
 mod live_log;
 #[cfg(test)]
 use live_log::log_text;
+// Every optional row shares the header inset. Wrap groups before splitting
+// related controls, and let the session scroll rather than squeezing the log.
+fn terminal_row() -> Div {
+    line().px_3().pb_2().gap_x_3().gap_y_2().flex_shrink_0()
+}
+
+fn control_group() -> Div {
+    line().flex_shrink_0().max_w_full()
+}
+
+fn route_caption(s: &Session, en: bool) -> String {
+    let label = s.route_label();
+    if !en {
+        return label;
+    }
+    match label.as_str() {
+        "无对端" => "No peer".into(),
+        "等待 GATT" => "Waiting for GATT".into(),
+        "180F / 2A19 · 只读" => "180F / 2A19 · Read only".into(),
+        _ => label,
+    }
+}
+
 fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
     let b = |act, n: &str, off, cx: &mut Cx<'_>| action(s, act, tr(en, n), off, cx);
-    let mut bar = line()
-        .gap_1()
-        .px_3()
-        .py_2()
-        .flex_shrink_0()
+    let tool = |act, n: &str, off, cx: &mut Cx<'_>| b(act, n, off, cx).h(px(28.));
+    let bar = terminal_row()
+        .pt_2()
         .child(
-            Icon::new(IconId::Terminal)
-                .size(px(16.))
-                .text_color(rgb(t.accent)),
-        )
-        .child(
-            text(tr(en, "收发记录").to_owned(), t.ink).font_weight(gpui_kit::FontWeight::SEMIBOLD),
+            control_group()
+                .child(
+                    Icon::new(IconId::Terminal)
+                        .size(px(16.))
+                        .text_color(rgb(t.accent)),
+                )
+                .child(
+                    text(tr(en, "收发记录").to_owned(), t.ink)
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD),
+                ),
         )
         .child(div().flex_1())
-        .child(b(Action::Recorder, "记录", false, cx))
         .child(
-            b(
-                Action::Pause,
-                if s.paused.is_some() {
-                    "继续显示"
-                } else {
-                    "暂停显示"
-                },
-                false,
-                cx,
-            )
-            .ghost(),
-        )
-        .child(b(Action::Clear, "清屏", false, cx).ghost())
-        .child(
-            b(
-                Action::Find,
-                match (en, f.tools.finding) {
-                    (true, false) => "Find",
-                    (true, true) => "Close find",
-                    (false, true) => "收起查找",
-                    _ => "查找",
-                },
-                false,
-                cx,
-            )
-            .ghost(),
+            control_group()
+                .child(tool(Action::Recorder, "记录", false, cx))
+                .child(
+                    tool(
+                        Action::Pause,
+                        if s.paused.is_some() {
+                            "继续显示"
+                        } else {
+                            "暂停显示"
+                        },
+                        false,
+                        cx,
+                    )
+                    .ghost(),
+                )
+                .child(tool(Action::Clear, "清屏", false, cx).ghost()),
         )
         .child(
-            b(
-                Action::Preview,
-                if en { "Export" } else { "导出" },
-                false,
-                cx,
-            )
-            .ghost(),
+            control_group()
+                .child(
+                    tool(
+                        Action::Find,
+                        match (en, f.tools.finding) {
+                            (true, false) => "Find",
+                            (true, true) => "Close find",
+                            (false, true) => "收起查找",
+                            _ => "查找",
+                        },
+                        false,
+                        cx,
+                    )
+                    .ghost(),
+                )
+                .child(
+                    tool(
+                        Action::Preview,
+                        if en { "Export" } else { "导出" },
+                        false,
+                        cx,
+                    )
+                    .ghost(),
+                )
+                .child(
+                    tool(
+                        Action::Extra,
+                        if s.extras {
+                            "收起选项"
+                        } else {
+                            "显示选项"
+                        },
+                        false,
+                        cx,
+                    )
+                    .ghost(),
+                ),
         )
         .child(
-            b(
-                Action::Extra,
-                if s.extras {
-                    "收起选项"
-                } else {
-                    "显示选项"
-                },
-                false,
-                cx,
-            )
-            .ghost(),
-        )
-        .child(b(Action::Config, "参数", false, cx));
-    bar = bar.child(b(
-        Action::Connection,
-        if s.online { "断开" } else { "重连" },
-        s.disconnect_after_flush,
-        cx,
-    ));
+            control_group()
+                .child(tool(Action::Config, "参数", false, cx))
+                .child(tool(
+                    Action::Connection,
+                    if s.online { "断开" } else { "重连" },
+                    s.disconnect_after_flush,
+                    cx,
+                )),
+        );
     let card = || {
         col()
             .gap_0()
@@ -2284,14 +2318,16 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
             .border_color(rgb(t.line))
             .bg(rgb(t.surface))
     };
-    let mut page = card().flex_1().min_h(px(180.)).overflow_hidden().child(bar);
+    let mut page = card()
+        .flex_grow(1.)
+        .flex_shrink_0()
+        .min_h(px(180.))
+        .overflow_hidden()
+        .child(bar);
     if f.tools.finding {
         let count = f.log.matches;
         page = page.child(
-            line()
-                .px_3()
-                .pb_2()
-                .flex_shrink_0()
+            terminal_row()
                 .child(
                     div().flex_1().child(
                         Input::new(&f.query)
@@ -2311,10 +2347,7 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
     }
     if let Some((n, sample)) = &f.tools.snapshot {
         page = page.child(
-            line()
-                .px_3()
-                .pb_2()
-                .flex_shrink_0()
+            terminal_row()
                 .child(text(
                     if en {
                         format!("CSV preview · {n} rows · No file written")
@@ -2325,7 +2358,7 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                 ))
                 .child(div().flex_1().text_xs().truncate().child(sample.clone()))
                 .child(
-                    b(
+                    tool(
                         Action::ClosePreview,
                         if en { "Close" } else { "关闭" },
                         false,
@@ -2347,96 +2380,125 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                 }))
         };
         page = page.child(
-            line()
-                .child(b(Action::Latest, "最新", false, cx).ghost())
-                .child(b(
-                    Action::Display,
-                    if s.display_hex {
-                        "显示 HEX"
-                    } else {
-                        "显示文本"
-                    },
-                    false,
-                    cx,
-                ))
-                .child(toggle(Action::Stamp, "显示时间", s.stamp, cx))
-                .child(toggle(Action::Scope, "仅接收", s.rx_only, cx))
-                .child(b(
-                    Action::Wrap,
-                    if s.wrap {
-                        "换行：开"
-                    } else {
-                        "换行：关"
-                    },
-                    false,
-                    cx,
-                ))
-                .child(b(
-                    Action::Follow,
-                    if s.scroll {
-                        "跟随：开"
-                    } else {
-                        "跟随：关"
-                    },
-                    false,
-                    cx,
-                ))
-                .child(b(
-                    Action::Timeout,
-                    if s.simulate_timeout {
-                        "取消模拟超时"
-                    } else {
-                        "模拟发送超时"
-                    },
-                    !s.online,
-                    cx,
-                ))
-                .child(b(Action::Lost, "模拟掉线", !s.online, cx)),
+            terminal_row()
+                .child(
+                    control_group()
+                        .child(tool(Action::Latest, "最新", false, cx).ghost())
+                        .child(tool(
+                            Action::Display,
+                            if s.display_hex {
+                                "显示 HEX"
+                            } else {
+                                "显示文本"
+                            },
+                            false,
+                            cx,
+                        )),
+                )
+                .child(
+                    control_group()
+                        .child(toggle(Action::Stamp, "显示时间", s.stamp, cx))
+                        .child(toggle(Action::Scope, "仅接收", s.rx_only, cx)),
+                )
+                .child(
+                    control_group()
+                        .child(tool(
+                            Action::Wrap,
+                            if s.wrap {
+                                "换行：开"
+                            } else {
+                                "换行：关"
+                            },
+                            false,
+                            cx,
+                        ))
+                        .child(tool(
+                            Action::Follow,
+                            if s.scroll {
+                                "跟随：开"
+                            } else {
+                                "跟随：关"
+                            },
+                            false,
+                            cx,
+                        )),
+                )
+                .child(
+                    control_group()
+                        .child(tool(
+                            Action::Timeout,
+                            if s.simulate_timeout {
+                                "取消模拟超时"
+                            } else {
+                                "模拟发送超时"
+                            },
+                            !s.online,
+                            cx,
+                        ))
+                        .child(tool(Action::Lost, "模拟掉线", !s.online, cx)),
+                ),
         );
     }
     if s.native_ble() || s.listener() {
-        let mut routes = line().child(text(s.route_label(), t.ink)).child(b(
-            Action::Route,
-            if s.listener() {
-                "接入 / 切换对端"
-            } else if s.route == 0 {
-                "发现 GATT 服务"
-            } else {
-                "切换写入特征"
-            },
-            !s.online,
-            cx,
-        ));
+        let mut routes = terminal_row().child(
+            control_group()
+                .child(text(route_caption(s, en), t.ink))
+                .child(tool(
+                    Action::Route,
+                    if s.listener() {
+                        "接入 / 切换对端"
+                    } else if s.route == 0 {
+                        "发现 GATT 服务"
+                    } else {
+                        "切换写入特征"
+                    },
+                    !s.online,
+                    cx,
+                )),
+        );
         if s.native_ble() {
             let unready = s.route == 0 || !s.online;
             routes = routes
-                .child(b(Action::Gatt, "GATT", !s.online, cx))
-                .child(b(Action::Read, "读 2A19", unready, cx))
-                .child(b(
-                    Action::WriteMode,
-                    if s.command { "Command" } else { "Request" },
-                    unready || s.route == 3,
-                    cx,
-                ))
-                .child(b(
-                    Action::Notify,
-                    if s.notify {
-                        "取消订阅"
-                    } else {
-                        "订阅通知"
-                    },
-                    unready,
-                    cx,
-                ))
-                .child(b(
-                    Action::Indicate,
-                    if s.indicate { "Indicate" } else { "Notify" },
-                    unready,
-                    cx,
-                ))
-                .child(text(format!("MTU {} · PHY 未知", s.mtu()), t.ink_muted));
+                .child(
+                    control_group()
+                        .child(tool(Action::Gatt, "GATT", !s.online, cx))
+                        .child(tool(Action::Read, "读 2A19", unready, cx))
+                        .child(tool(
+                            Action::WriteMode,
+                            if s.command { "Command" } else { "Request" },
+                            unready || s.route == 3,
+                            cx,
+                        )),
+                )
+                .child(
+                    control_group()
+                        .child(tool(
+                            Action::Notify,
+                            if s.notify {
+                                "取消订阅"
+                            } else {
+                                "订阅通知"
+                            },
+                            unready,
+                            cx,
+                        ))
+                        .child(tool(
+                            Action::Indicate,
+                            if s.indicate { "Indicate" } else { "Notify" },
+                            unready,
+                            cx,
+                        )),
+                )
+                .child(text(
+                    format!(
+                        "MTU {} · PHY {}",
+                        s.mtu(),
+                        if en { "unknown" } else { "未知" }
+                    ),
+                    t.ink_muted,
+                ));
         } else {
-            routes = routes.child(b(
+            routes = routes.child(tool(
                 Action::PeerGone,
                 "对端关闭",
                 s.route == 0 || !s.online,
@@ -2446,36 +2508,61 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
         page = page.child(routes);
     } else if s.kind == "mqtt" {
         page = page.child(
-            line()
-                .child(text("过滤器", t.ink_muted))
+            terminal_row()
                 .child(
-                    div().w(px(190.)).children(
-                        s.panel
-                            .is_none()
-                            .then(|| Input::new(&f.filter).aria_label("订阅过滤器")),
-                    ),
+                    control_group()
+                        .child(text(if en { "Filter" } else { "过滤器" }, t.ink_muted))
+                        .child(
+                            div().w(px(190.)).children(
+                                s.panel
+                                    .is_none()
+                                    .then(|| Input::new(&f.filter).aria_label("订阅过滤器")),
+                            ),
+                        ),
                 )
-                .child(b(Action::Subscriptions, "订阅与确认", !s.online, cx))
-                .child(b(Action::Subscribe, "订阅", !s.online, cx))
-                .child(b(Action::Denied, "拒绝示例", !s.online, cx))
-                .child(b(Action::Qos, &format!("QoS {}", s.qos), false, cx))
-                .child(b(
-                    Action::Retain,
-                    if s.retain {
-                        "保留：开"
-                    } else {
-                        "保留：关"
-                    },
-                    false,
-                    cx,
-                ))
-                .child(text(format!("发布：{}", s.applied), t.ink)),
+                .child(
+                    control_group()
+                        .child(tool(
+                            Action::Subscriptions,
+                            if en {
+                                "Subscriptions"
+                            } else {
+                                "订阅与确认"
+                            },
+                            !s.online,
+                            cx,
+                        ))
+                        .child(tool(Action::Subscribe, "订阅", !s.online, cx))
+                        .child(tool(Action::Denied, "拒绝示例", !s.online, cx)),
+                )
+                .child(
+                    control_group()
+                        .child(tool(Action::Qos, &format!("QoS {}", s.qos), false, cx))
+                        .child(tool(
+                            Action::Retain,
+                            if s.retain {
+                                "保留：开"
+                            } else {
+                                "保留：关"
+                            },
+                            false,
+                            cx,
+                        )),
+                )
+                .child(
+                    text(
+                        format!("{}{}", if en { "Publish: " } else { "发布：" }, s.applied),
+                        t.ink,
+                    )
+                    .min_w_0()
+                    .truncate(),
+                ),
         );
-        let mut results = line();
+        let mut results = terminal_row();
         for (i, r) in s.subscriptions.iter().enumerate() {
             let filter = &r.filter;
             let state = r.status();
-            results = results.child(b(
+            results = results.child(tool(
                 Action::Remove(i),
                 &format!(
                     "{} · SUBACK {} ×",
@@ -2487,7 +2574,14 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
             ));
         }
         if !s.subscriptions.is_empty() {
-            page = page.child(results)
+            page = page.child(
+                div()
+                    .id(("subscription-results", s.id))
+                    .flex_shrink_0()
+                    .max_h(px(72.))
+                    .overflow_y_scroll()
+                    .child(results),
+            )
         }
     }
 
@@ -2542,7 +2636,7 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
         cx.notify();
     });
 
-    page = page.child(f.log.view(s, en, t, cx));
+    page = page.child(f.log.view(s, en, t, cx).min_h(px(96.)));
     if s.dropped > 0 {
         page = page.child(text(format!("较早记录已淘汰 {} 行", s.dropped), t.warn))
     }
@@ -2722,6 +2816,40 @@ fn history_boundary(key: &str, line: usize, text: &str) -> bool {
 #[cfg(test)]
 mod defaults_tests {
     use super::*;
+
+    #[test]
+    fn compact_terminal_wraps_groups_without_losing_insets_or_row_height() {
+        let mut row = terminal_row();
+        let mut group = control_group();
+        let mut reference = div().px_3().pb_2().gap_x_3().gap_y_2().flex_wrap();
+        let expected = reference.style();
+        let actual = row.style();
+        assert_eq!(actual.padding.left, expected.padding.left);
+        assert_eq!(actual.padding.right, expected.padding.right);
+        assert_eq!(actual.padding.bottom, expected.padding.bottom);
+        assert_eq!(actual.gap.width, expected.gap.width);
+        assert_eq!(actual.gap.height, expected.gap.height);
+        assert_eq!(actual.flex_shrink, Some(0.));
+        assert_eq!(actual.flex_wrap, expected.flex_wrap);
+        assert_eq!(group.style().flex_wrap, expected.flex_wrap);
+        assert_eq!(group.style().gap.width, expected.gap.height);
+        assert_eq!(group.style().flex_shrink, Some(0.));
+    }
+
+    #[test]
+    fn localized_route_captions_preserve_device_identifiers() {
+        let mut ble = Session::new(1, "ble", 0);
+        ble.route = 0;
+        assert_eq!(route_caption(&ble, true), "Waiting for GATT");
+        assert_eq!(route_caption(&ble, false), ble.route_label());
+        ble.route = 3;
+        assert_eq!(route_caption(&ble, true), "180F / 2A19 · Read only");
+        let mut tcp = Session::new(2, "tcp", 1);
+        tcp.route = 0;
+        assert_eq!(route_caption(&tcp, true), "No peer");
+        tcp.route = 1;
+        assert_eq!(route_caption(&tcp, true), tcp.route_label());
+    }
 
     #[test]
     fn find_and_preview_follow_the_frozen_session_without_writing() {
