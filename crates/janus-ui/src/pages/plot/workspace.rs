@@ -1990,6 +1990,10 @@ fn render_chart(
             move |w, _, _| {
                 let c = &mut w.current_mut().unwrap().charts[id];
                 c.offsets = !c.offsets;
+                c.configure = false;
+                c.height_picker = false;
+                c.tools = false;
+                c.replacement = None;
                 w.editor = None;
                 w.error = None;
             },
@@ -2039,7 +2043,10 @@ fn render_chart(
             }
         },
     ));
-    let mut body = card(t).p_2().gap_1().child(header);
+    let mut body = card(t).p_2().gap_1();
+    if !c.offsets {
+        body = body.child(header);
+    }
     if c.height_picker {
         let mut sizes = row().child(if en { "Plot height" } else { "绘图区高度" });
         for h in [116, 132, 210, 285] {
@@ -2330,13 +2337,27 @@ fn render_chart(
         }));
     }
     let mut adjustments = row()
-        .gap_1()
+        .gap(px(5.))
+        .min_h(px(28.))
+        .border_1()
+        .border_color(rgb(t.accent))
+        .py(px(2.))
         .px_1()
         .rounded_md()
         .text_size(px(11.))
         .w_full()
         .bg(rgb(t.accent_soft))
-        .child(format!("X / {}", unit(axis, en)));
+        .child(
+            div()
+                .text_color(rgb(t.accent))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(format!(
+                    "{} {} · X / {}",
+                    if en { "Fig." } else { "图" },
+                    id + 1,
+                    unit(axis, en)
+                )),
+        );
     for line in &c.lines {
         let col = line.col;
         let tag = format!("{prefix}-{col}");
@@ -2491,7 +2512,10 @@ fn render_chart(
                 .editor
                 .is_some_and(|edit| edit.chart == id && edit.col == col);
             let mut editrow = row()
-                .gap_1()
+                .gap(px(2.))
+                .pl(px(6.))
+                .border_l_1()
+                .border_color(rgb(t.line))
                 .child(
                     div()
                         .text_size(px(11.))
@@ -2554,7 +2578,8 @@ fn render_chart(
                         .border_1()
                         .border_color(rgb(t.line))
                         .bg(rgb(t.surface))
-                        .min_w(px(39.))
+                        .min_w(px(35.))
+                        .text_center()
                         .child(
                             button(
                                 &format!("{tag}-edit"),
@@ -2580,10 +2605,14 @@ fn render_chart(
             if let Axis::Regular { hz } = axis
                 && (editing || line.delta != 0)
             {
-                editrow = editrow.child(label(format!(
-                    "{} ms",
-                    concise(line.delta as f64 * 1000. / hz)
-                )));
+                let ms = concise(line.delta as f64 * 1000. / hz);
+                editrow = editrow.child(
+                    div()
+                        .px(px(5.))
+                        .text_color(rgb(t.accent))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(format!("{ms} ms")),
+                );
             }
             if editing && let Some(error) = &w.error {
                 editrow = editrow.child(
@@ -2614,7 +2643,24 @@ fn render_chart(
             )
             .with_size(Size::XSmall),
         );
-        body = body.child(adjustments);
+        body = body.child(
+            adjustments.child(
+                button(
+                    &format!("{prefix}-collapse-offset"),
+                    if en { "Collapse" } else { "收起" },
+                    cx,
+                    move |w, _, _| {
+                        w.editor = None;
+                        w.error = None;
+                        if let Some(doc) = w.current_mut() {
+                            doc.charts[id].offsets = false;
+                        }
+                    },
+                )
+                .with_size(Size::XSmall)
+                .primary(),
+            ),
+        );
     }
     body.child(legend)
         .child(plot_frame(d, id, w, t, en, cx))
