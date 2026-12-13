@@ -273,6 +273,9 @@ impl Import {
         let Some((_, head)) = rows.first() else {
             return Err("缺少 CSV 数据".into());
         };
+        if rows.len().saturating_sub(self.header as usize) > 10_000 {
+            return Err("预览最多 10000 个样本".into());
+        }
         let width = head.len();
         let mut names = if self.header {
             head.clone()
@@ -454,6 +457,9 @@ fn records(src: &str, start: usize) -> Result<Vec<(usize, Vec<String>)>, String>
     }
     if !field.is_empty() || !row.is_empty() || closed {
         row.push(field);
+        if row.len() > 64 {
+            return Err("预览最多 64 列".into());
+        }
         rows.push((origin, row))
     }
     Ok(rows)
@@ -590,6 +596,22 @@ impl Chart {
             unit = Some(u)
         }
         unit.is_some()
+    }
+    pub fn solo(&mut self, col: usize) {
+        for l in &mut self.lines {
+            l.visible = l.col == col;
+        }
+    }
+    pub fn cycle_visibility(&mut self) {
+        let show = self.lines.iter().any(|l| !l.visible);
+        for l in &mut self.lines {
+            l.visible = show;
+        }
+    }
+    pub fn promote(&mut self, col: usize) {
+        if let Some(i) = self.lines.iter().position(|l| l.col == col) {
+            self.lines[..=i].rotate_right(1);
+        }
     }
     pub fn assign(&mut self, col: usize) {
         self.shared = false;
@@ -928,6 +950,35 @@ mod tests {
         assert_eq!(tm.offset("0.125"), Ok(125000));
         assert!(tm.offset("0.0001").is_err());
         assert!(Axis::Index.offset("1.2").is_err());
+    }
+    #[test]
+    fn end_of_file_does_not_bypass_preview_budget() {
+        let mut f = Import::picked("1\n".repeat(10_000) + "1");
+        f.header = false;
+        assert!(f.parse().is_err());
+        f.header = true;
+        assert_eq!(f.parse().unwrap().x.len(), 10_000);
+        f.raw = "1,".repeat(64) + "1";
+        f.header = false;
+        assert!(f.parse().unwrap_err().contains("64"));
+    }
+    #[test]
+    fn solo_and_order_preserve_identifiers_and_offsets() {
+        let data = Import::sample().parse().unwrap();
+        let mut c = Chart::new(&data, 0..4);
+        c.edit(&data.axis, 2, "8").unwrap();
+        c.solo(2);
+        c.promote(2);
+        assert_eq!(c.lines[0].col, 2);
+        assert_eq!(c.lines[0].delta, 8);
+        assert_eq!(c.lines.iter().filter(|l| l.visible).count(), 1);
+        c.cycle_visibility();
+        assert!(c.lines.iter().all(|l| l.visible));
+        c.cycle_visibility();
+        assert!(c.lines.iter().all(|l| !l.visible));
+        c.assign(4);
+        assert_eq!(c.lines.len(), 4);
+        assert_eq!(c.lines[0].delta, 8);
     }
     #[test]
     fn visibility_does_not_release_slot() {

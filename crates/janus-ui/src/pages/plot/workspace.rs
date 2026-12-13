@@ -686,6 +686,7 @@ fn status(message: &str, en: bool) -> String {
         return message.to_owned();
     }
     match message {
+        "最多六张分图" => "Maximum six charts",
         "已取消导出" => "Export canceled",
         "等待选择保存位置…" => "Choose a destination…",
         "无法打开保存对话框" => "Save dialog unavailable",
@@ -1225,6 +1226,25 @@ fn render_chart(
                 c.height = if c.height < 230. { 285. } else { 178. };
             },
         ));
+    if d.charts.len() > 1 {
+        header = header.child(button(
+            &format!("{prefix}-remove"),
+            if en { "Remove chart" } else { "移除分图" },
+            cx,
+            move |w, _, _| {
+                w.editor = None;
+                w.error = None;
+                w.drag = None;
+                if let Some(doc) = w.current_mut()
+                    && doc.charts.len() > 1
+                    && id < doc.charts.len()
+                {
+                    doc.charts.remove(id);
+                    doc.output = None;
+                }
+            },
+        ));
+    }
     let mut body = card(t).child(header);
     if c.configure {
         let mut choices = row();
@@ -1364,6 +1384,22 @@ fn render_chart(
             },
         ));
     }
+    let visibility = match (c.lines.iter().any(|l| !l.visible), en) {
+        (true, true) => "Show all",
+        (true, false) => "全显",
+        (false, true) => "Hide all",
+        (false, false) => "全隐",
+    };
+    actions = actions.child(button(
+        &format!("{prefix}-visibility"),
+        visibility,
+        cx,
+        move |w, _, _| {
+            if let Some(doc) = w.current_mut() {
+                doc.charts[id].cycle_visibility();
+            }
+        },
+    ));
     actions = actions.child(button(
         &format!("{prefix}-png"),
         if en { "Save PNG" } else { "保存 PNG" },
@@ -1438,6 +1474,30 @@ fn render_chart(
                     }
                 },
             ));
+        if c.lines.len() > 1 {
+            bar = bar.child(button(
+                &format!("{tag}-solo"),
+                if en { "Solo" } else { "单显" },
+                cx,
+                move |w, _, _| {
+                    if let Some(doc) = w.current_mut() {
+                        doc.charts[id].solo(col);
+                    }
+                },
+            ));
+            if c.configure && c.lines[0].col != col {
+                bar = bar.child(button(
+                    &format!("{tag}-first"),
+                    if en { "Move first" } else { "置顶" },
+                    cx,
+                    move |w, _, _| {
+                        if let Some(doc) = w.current_mut() {
+                            doc.charts[id].promote(col);
+                        }
+                    },
+                ));
+            }
+        }
         if line.visible && d.show_stats {
             bar = bar.child(label(stats.summary()));
         }
@@ -1551,6 +1611,13 @@ fn render_chart(
             if let Axis::Regular { hz } = axis {
                 editrow =
                     editrow.child(label(format!("{:+.3} ms", line.delta as f64 * 1000. / hz)));
+            }
+            if editing && let Some(error) = &w.error {
+                editrow = editrow.child(
+                    div()
+                        .text_color(rgb(t.danger))
+                        .child(label(status(error, en))),
+                );
             }
             body = body.child(editrow);
         }
@@ -1724,7 +1791,13 @@ pub fn render(
             |w, _, _| {
                 let d = w.current_mut().unwrap();
                 if d.charts.len() < 6 {
-                    d.charts.push(Chart::new(&d.data, 0..1))
+                    let mut chart = Chart::new(&d.data, 0..1);
+                    if d.linked {
+                        chart.range = d.charts[0].range;
+                    }
+                    d.charts.push(chart)
+                } else {
+                    d.notice = Some("最多六张分图".into());
                 }
             },
         ));
