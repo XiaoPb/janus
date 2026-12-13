@@ -29,7 +29,28 @@ const SCENES: [(&str, View, usize); 11] = [
     ("protocols-raw", Raw, 0),
 ];
 
+// Extra QA fixture, not part of the eleven original prototype scenes.
+const BOUND: &str = "protocols-bound";
+fn bound_scope() -> Result<Scope, ActionError> {
+    let mut scope = Scope::default();
+    // Use real mock publish operations, never static binding labels.
+    for (index, field, tx) in [
+        (0, Field::Temperature, true),
+        (1, Field::HeartRate, false),
+        (2, Field::Voltage, true),
+        (3, Field::Temperature, false),
+    ] {
+        scope.select(index);
+        scope.apply(scope.version(), tx, field)?;
+    }
+    scope.select(0);
+    Ok(scope)
+}
+
 fn scene(id: &str) -> Option<(View, usize)> {
+    if id == BOUND {
+        return Some((Library, 0));
+    }
     SCENES
         .iter()
         .find(|(name, _, _)| *name == id)
@@ -50,6 +71,12 @@ impl ProtocolPanel {
         let Some((view, target)) = scene(id) else {
             return false;
         };
+        if id == BOUND {
+            let Ok(bound) = bound_scope() else {
+                return false;
+            };
+            self.scope = bound;
+        }
         self.select(target);
         self.view = view;
         true
@@ -73,6 +100,24 @@ fn go(
             p.view = dest;
             cx.notify();
         }))
+}
+
+fn arrow(t: Tokens) -> Icon {
+    Icon::new(IconId::Right)
+        .size(px(14.))
+        .text_color(rgb(t.accent))
+}
+fn preview_link(
+    label: &'static str,
+    id: &'static str,
+    view: View,
+    t: Tokens,
+    cx: &mut Context<JanusApp>,
+) -> Button {
+    go(label, id, view, Some(0), cx)
+        .link()
+        .text_color(rgb(t.accent))
+        .child(arrow(t))
 }
 
 fn row() -> Div {
@@ -181,26 +226,20 @@ pub(super) fn library(
             r = r.child(plain(*col).flex_1().min_w_0().truncate());
         }
         let action = match i {
-            0 => div().child(
-                go(
-                    w("字段映射", "Field map"),
-                    "protocol-open-map",
-                    Map,
-                    None,
-                    cx,
-                )
-                .ghost(),
-            ),
-            1 => div().child(
-                go(
-                    w("离线试解", "Try codec"),
-                    "protocol-try",
-                    Binding,
-                    Some(0),
-                    cx,
-                )
-                .ghost(),
-            ),
+            0 => div().child(preview_link(
+                w("字段映射", "Field map"),
+                "protocol-open-map",
+                Map,
+                t,
+                cx,
+            )),
+            1 => div().child(preview_link(
+                w("离线试解", "Try codec"),
+                "protocol-try",
+                Binding,
+                t,
+                cx,
+            )),
             _ => div().child(hint(w("暂未接入", "Unavailable"), t)),
         };
         list = list.child(r.child(action.flex_1().min_w_0()));
@@ -219,33 +258,71 @@ pub(super) fn library(
     .into_iter()
     .enumerate()
     {
-        let active = sources
-            .iter()
-            .filter(|s| s.endpoint == TARGETS[ix].id)
-            .map(|s| format!("{} · r{}", s.channel, s.revision))
-            .collect::<Vec<_>>();
-        let txt = if active.is_empty() {
-            w("未绑定", "Unbound").to_owned()
-        } else {
-            active.join(" / ")
-        };
-        devices = devices.child(
-            panel(t)
-                .flex_1()
-                .min_w(px(135.))
+        let mut device = panel(t)
+            .flex_1()
+            .min_w(px(135.))
+            .child(
+                Button::new(("protocol-target-card", ix))
+                    .ghost()
+                    .compact()
+                    .accessibility_label(name)
+                    .child(
+                        row()
+                            .w_full()
+                            .child(plain(name).truncate().flex_1())
+                            .child(arrow(t)),
+                    )
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.protocol_panel.select(ix);
+                        app.protocol_panel.view = Binding;
+                        cx.notify();
+                    })),
+            )
+            .child(hint(media, t));
+        let mut bound = false;
+        for source in sources.iter().filter(|s| s.endpoint == TARGETS[ix].id) {
+            bound = true;
+            if ix == 3 {
+                device = device.child(hint(source.route.clone(), t));
+            }
+            device = device.child(
+                plain(format!(
+                    "{} v1 · {} · r{}",
+                    w("单键", "Text"),
+                    source.channel,
+                    source.revision
+                ))
+                .text_color(rgb(t.accent)),
+            );
+        }
+        if !bound {
+            device = device.child(hint(w("未绑定", "Unbound"), t));
+        }
+        if ix == 0 {
+            device = device
+                .child(hint(w("只读示例", "Examples only"), t).text_xs())
                 .child(
-                    Button::new(("protocol-target-card", ix))
-                        .label(name)
-                        .ghost()
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            app.protocol_panel.select(ix);
-                            app.protocol_panel.view = Binding;
-                            cx.notify();
-                        })),
-                )
-                .child(hint(media, t))
-                .child(plain(txt).text_color(rgb(t.accent))),
-        );
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(preview_link(
+                            w("字段与命令", "Fields"),
+                            "protocol-card-map",
+                            Map,
+                            t,
+                            cx,
+                        ))
+                        .child(preview_link(
+                            w("发布与回退", "Revisions"),
+                            "protocol-card-revisions",
+                            Apply,
+                            t,
+                            cx,
+                        )),
+                );
+        }
+        devices = devices.child(device);
     }
     stack()
         .w_full()
@@ -305,14 +382,15 @@ pub(super) fn library(
         .child(devices)
 }
 
-pub(super) fn nav(
+fn nav(
+    example: bool,
     t: Tokens,
     title: &'static str,
     lang: Language,
     cx: &mut Context<JanusApp>,
 ) -> Div {
     let w = |zh, en| wf(lang, zh, en);
-    row()
+    let mut bar = row()
         .flex_wrap()
         .border_b_1()
         .border_color(rgb(t.line))
@@ -327,13 +405,26 @@ pub(super) fn nav(
             )
             .ghost(),
         )
-        .child(Icon::new(IconId::Right).text_color(rgb(t.ink_muted)))
-        .child(plain(title))
-        .child(div().flex_1())
-        .child(hint(
-            w("离线模拟 · 不写入设备", "Offline · no device I/O"),
-            t,
-        ))
+        .child(Icon::new(IconId::Right).text_color(rgb(t.ink_muted)));
+    if example {
+        bar = bar
+            .child(
+                go(
+                    w("COM3 绑定", "COM3 binding"),
+                    "protocol-breadcrumb-com3",
+                    Binding,
+                    Some(0),
+                    cx,
+                )
+                .link()
+                .text_color(rgb(t.accent)),
+            )
+            .child(Icon::new(IconId::Right).text_color(rgb(t.ink_muted)));
+    }
+    bar.child(plain(title)).child(div().flex_1()).child(hint(
+        w("离线模拟 · 不写入设备", "Offline · no device I/O"),
+        t,
+    ))
 }
 
 pub(super) fn route_details(
@@ -379,7 +470,7 @@ pub(super) fn route_details(
         ),
     };
     stack()
-        .child(nav(t, w("设备绑定", "Device binding"), lang, cx))
+        .child(nav(false, t, w("设备绑定", "Device binding"), lang, cx))
         .child(
             row()
                 .flex_wrap()
@@ -772,7 +863,7 @@ pub(super) fn example(v: View, t: Tokens, lang: Language, cx: &mut Context<Janus
     stack()
         .gap_3()
         .w_full()
-        .child(nav(t, title, lang, cx))
+        .child(nav(true,t, title, lang, cx))
         .child(actions)
         .child(
             row()
@@ -780,8 +871,8 @@ pub(super) fn example(v: View, t: Tokens, lang: Language, cx: &mut Context<Janus
                 .justify_between()
                 .child(hint(
                     w(
-                        "COM3 / Telemetry v2 · 固定示例，只读，未接入 JSON 解析器",
-                        "COM3 / Telemetry v2 · fixed read-only fixture, no JSON codec",
+                        "COM3 / bench-01 / uart:main   ·   Telemetry v2 · r3 只读示例（未接入 JSON）",
+                        "COM3 / bench-01 / uart:main   ·   Telemetry v2 · r3 example only, no JSON codec",
                     ),
                     t,
                 ))
@@ -802,6 +893,20 @@ pub(super) fn example(v: View, t: Tokens, lang: Language, cx: &mut Context<Janus
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bound_scene_uses_mock_sources_not_example_data() {
+        assert_eq!(scene("protocols-bound"), Some((Library, 0)));
+        assert!(!ProtocolPanel::supports_scene("protocols-bound-extra"));
+        let mut scope = bound_scope().unwrap();
+        let sources = scope.plot_sources();
+        assert_eq!(sources.len(), 4);
+        assert_eq!(sources[0].revision, 1);
+        assert_eq!(sources[0].channel, "temp");
+        assert_eq!(sources[3].route, "lab/a/data");
+        assert_eq!(sources[3].revision, 4);
+        scope.clear(1).unwrap();
+        assert_eq!(scope.plot_sources(), sources[1..]);
+    }
     #[test]
     fn exact_protocol_scene_routes() {
         let mut seen = std::collections::HashSet::new();
