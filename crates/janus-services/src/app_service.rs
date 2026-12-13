@@ -618,6 +618,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "accesses the host serial adapter; run explicitly in an approved environment"]
     fn hardware_mode_on_a_missing_port_reports_an_error() {
         let mut service = AppService::with_mode(ServiceMode::Hardware);
 

@@ -387,6 +387,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "enumerates host serial devices; run explicitly in an approved environment"]
     fn listing_ports_never_panics_on_the_host() {
         let result = list_serial_ports();
 
