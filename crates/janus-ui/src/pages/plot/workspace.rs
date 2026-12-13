@@ -16,6 +16,7 @@ use gpui_kit::{
         Sizable, Size,
         button::{Button, ButtonVariants},
         input::Input,
+        switch::Switch,
     },
     div, px, rgb,
 };
@@ -232,6 +233,7 @@ impl PlotWorkspace {
                     .insert(name.into(), dataset)
                     .expect("room for two smoke tabs");
                 if let Some((_, doc)) = self.csv.documents.get_mut(&key) {
+                    doc.is_example = true;
                     doc.import = Some((2, true));
                     self.defaults.apply(doc);
                 }
@@ -1164,6 +1166,10 @@ fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyEl
                                     Ok(id) => {
                                         if let Some((_, doc)) = w.csv.documents.get_mut(&id) {
                                             w.defaults.apply(doc);
+                                            doc.is_example = w.draft_path.is_none()
+                                                && w.file.header
+                                                && w.file.skip == "2"
+                                                && w.file.time_column.is_none();
                                             doc.import = Some((
                                                 w.file.skip.trim().parse().unwrap_or(0),
                                                 w.file.header,
@@ -1592,7 +1598,7 @@ fn title_for_chart(d: &Document, id: usize, en: bool) -> String {
         tag.chars().take(18).collect::<String>()
     )
 }
-fn scale_labels(stats: Stats, c: &Chart, color: u32) -> gpui_kit::Div {
+fn scale_labels(stats: Stats, c: &Chart, color: u32, left: bool) -> gpui_kit::Div {
     let (lo, hi) = c.fixed.unwrap_or((stats.min, stats.max));
     let mid = lo * 0.5 + hi * 0.5;
     let half = if lo == hi {
@@ -1602,6 +1608,7 @@ fn scale_labels(stats: Stats, c: &Chart, color: u32) -> gpui_kit::Div {
     } / c.scale;
     let mut side = div()
         .w(px(43.))
+        .px(px(4.))
         .flex_none()
         .flex()
         .flex_col()
@@ -1609,6 +1616,9 @@ fn scale_labels(stats: Stats, c: &Chart, color: u32) -> gpui_kit::Div {
         .h(px(c.height))
         .text_size(px(10.))
         .text_color(rgb(color));
+    if left {
+        side = side.text_right();
+    }
     for v in [mid + half, mid, mid - half] {
         side = side.child(
             div()
@@ -1659,9 +1669,9 @@ fn plot_frame(
     let n = scales.len();
     for (i, (stats, color)) in scales.into_iter().enumerate() {
         if i % 2 == 0 {
-            left = left.child(scale_labels(stats, c, color))
+            left = left.child(scale_labels(stats, c, color, true))
         } else {
-            right = right.child(scale_labels(stats, c, color))
+            right = right.child(scale_labels(stats, c, color, false))
         }
     }
     let mut ticks = div()
@@ -1720,6 +1730,31 @@ fn plot_frame(
         .child(div().flex().w_full().child(left).child(center).child(right))
         .child(overview)
 }
+fn axis_unit<'a>(d: &'a Document, c: &Chart) -> Option<&'a str> {
+    if c.compatible(&d.data) {
+        return d.data.names[c.lines[0].col]
+            .strip_suffix(']')?
+            .rsplit_once('[')
+            .map(|(_, v)| v.trim());
+    }
+    if d.is_example && !c.lines.is_empty() {
+        if c.lines.iter().all(|line| {
+            matches!(
+                d.data.names[line.col].as_str(),
+                "IR" | "Red" | "Green" | "Blue"
+            )
+        }) {
+            return Some("ADC");
+        }
+        if c.lines
+            .iter()
+            .all(|line| matches!(d.data.names[line.col].as_str(), "AccX" | "AccY" | "AccZ"))
+        {
+            return Some("g");
+        }
+    }
+    None
+}
 fn render_chart(
     id: usize,
     d: &Document,
@@ -1746,14 +1781,46 @@ fn render_chart(
                 .child(title_for_chart(d, id, en)),
         )
         .child(div().flex_1());
+    let axis_mode = match (c.fixed.is_some(), c.shared, en) {
+        (true, _, true) => "Fixed Y",
+        (true, _, false) => "固定 Y 轴",
+        (_, true, true) => "Shared Y",
+        (_, true, false) => "共用 Y 轴",
+        (_, _, true) => "Separate Y",
+        (_, _, false) => "独立 Y 轴",
+    };
+    let unit_name = axis_unit(d, c).unwrap_or("—");
+    let visible_samples =
+        d.data.x.partition_point(|&v| v < b) - d.data.x.partition_point(|&v| v < a);
     header = header
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(t.ink_muted))
+                .child(format!(
+                    "{}/4  ·  {axis_mode}  ·  {visible_samples} {}  ·  {unit_name}",
+                    c.lines.len(),
+                    unit(axis, en)
+                )),
+        )
+        .child(button(
+            &format!("{prefix}-zoom"),
+            if en { "Zoom" } else { "放大" },
+            cx,
+            move |w, _, _| {
+                if let Some(doc) = w.current_mut() {
+                    doc.wheel(id, a + span / 2, true, false);
+                }
+            },
+        ))
         .child(button(
             &format!("{prefix}-channels"),
-            format!(
-                "{} {}/4",
-                if en { "Channels" } else { "通道" },
-                c.lines.len()
-            ),
+            match (c.configure, en) {
+                (true, true) => "Done",
+                (true, false) => "收起",
+                (false, true) => "Edit",
+                (false, false) => "编辑",
+            },
             cx,
             move |w, _, _| {
                 let doc = w.current_mut().unwrap();
@@ -1793,7 +1860,7 @@ fn render_chart(
     if d.charts.len() > 1 {
         header = header.child(button(
             &format!("{prefix}-remove"),
-            if en { "Remove chart" } else { "移除分图" },
+            if en { "Remove" } else { "移除" },
             cx,
             move |w, _, _| {
                 w.editor = None;
@@ -1811,7 +1878,7 @@ fn render_chart(
     }
     header = header.child(button(
         &format!("{prefix}-more"),
-        if en { "Tools" } else { "分析与导出" },
+        if en { "Tools" } else { "分析导出" },
         cx,
         move |w, _, _| {
             if let Some(d) = w.current_mut() {
@@ -1848,9 +1915,10 @@ fn render_chart(
             cx,
             move |w, _, _| {
                 let doc = w.current_mut().unwrap();
+                let compatible = axis_unit(doc, &doc.charts[id]).is_some();
                 let c = &mut doc.charts[id];
                 c.error = None;
-                if !c.shared && !c.compatible(&doc.data) {
+                if !c.shared && !compatible {
                     c.error = Some("共轴要求所有列名以相同 [单位] 结尾".into());
                 } else {
                     c.shared = !c.shared;
@@ -2065,30 +2133,34 @@ fn render_chart(
             ),
         );
         if line.visible && d.show_stats {
-            let mut summary = vec![];
-            for (title, value) in [
+            for (caption, value) in [
                 ("n", stats.n as f64),
-                ("Min", stats.min),
-                ("Max", stats.max),
-                ("Mean", stats.mean),
+                (if en { "Min" } else { "最小" }, stats.min),
+                (if en { "Max" } else { "最大" }, stats.max),
+                (if en { "Mean" } else { "均值" }, stats.mean),
                 ("Diff", stats.max - stats.min),
             ] {
-                let v = if title == "n" {
+                let v = if caption == "n" {
                     stats.n.to_string()
                 } else if stats.n == 0 {
-                    "—".to_owned()
+                    "—".into()
                 } else {
                     concise(value)
                 };
-                summary.push(format!("{title} {v}"));
-            }
-            metric = metric.child(
-                div()
+                let cell = div()
+                    .flex()
+                    .gap(px(3.))
+                    .items_center()
                     .text_size(px(10.))
                     .min_w_0()
-                    .flex_1()
-                    .child(summary.join("   ")),
-            );
+                    .child(div().text_color(rgb(t.ink_muted)).child(caption))
+                    .child(div().min_w_0().truncate().child(v));
+                metric = metric.child(if caption == "n" {
+                    cell.w(px(38.))
+                } else {
+                    cell.flex_1()
+                });
+            }
         }
         legend = legend.child(metric);
         let mut bar = row()
@@ -2459,40 +2531,70 @@ pub fn render(
             }))
         }
     }
-    header = header.child(button(
-        "link",
-        if d.linked {
-            if en { "Link X: on" } else { "X 联动" }
-        } else {
-            if en { "Link X: off" } else { "X 独立" }
-        },
-        cx,
-        |w, _, _| {
-            let d = w.current_mut().unwrap();
-            d.linked = !d.linked;
-            if d.linked {
-                let range = d.charts[0].range;
-                for c in &mut d.charts {
-                    c.range = range;
-                    c.selection = None;
+    let zooming = d.charts.iter().all(|chart| chart.box_zoom);
+    header = header
+        .child(button(
+            "workspace-zoom",
+            match (zooming, en) {
+                (true, true) => "Pan",
+                (true, false) => "平移模式",
+                (false, true) => "Box zoom",
+                (false, false) => "区间放大",
+            },
+            cx,
+            move |w, _, _| {
+                if let Some(doc) = w.current_mut() {
+                    for chart in &mut doc.charts {
+                        chart.box_zoom = !zooming;
+                    }
                 }
-            }
-        },
-    ));
-    details = details.child(button(
-        "stats",
-        if d.show_stats {
-            if en { "Stats on" } else { "统计 · 开" }
-        } else {
-            if en { "Stats off" } else { "统计 · 关" }
-        },
-        cx,
-        |w, _, _| {
-            if let Some(d) = w.current_mut() {
-                d.show_stats = !d.show_stats;
-            }
-        },
-    ));
+            },
+        ))
+        .child(button(
+            "workspace-reset",
+            if en { "Reset" } else { "复位" },
+            cx,
+            |w, _, _| {
+                if let Some(doc) = w.current_mut() {
+                    doc.reset_viewports();
+                }
+            },
+        ));
+    let link_name = if en { "Link X" } else { "联动 X 轴" };
+    let stats_name = if en { "Statistics" } else { "显示统计" };
+    header = header.child(
+        Switch::new("plot-link")
+            .with_size(Size::Small)
+            .checked(d.linked)
+            .label(link_name)
+            .accessibility_label(link_name)
+            .on_change(cx.listener(|app, v: &bool, _, cx| {
+                if let Some(doc) = app.plot_workspace.current_mut() {
+                    doc.linked = *v;
+                    if *v {
+                        let range = doc.charts[0].range;
+                        for chart in &mut doc.charts {
+                            chart.range = range;
+                            chart.selection = None;
+                        }
+                    }
+                    cx.notify();
+                }
+            })),
+    );
+    details = details.child(
+        Switch::new("plot-stats")
+            .with_size(Size::Small)
+            .checked(d.show_stats)
+            .label(stats_name)
+            .accessibility_label(stats_name)
+            .on_change(cx.listener(|app, v: &bool, _, cx| {
+                if let Some(doc) = app.plot_workspace.current_mut() {
+                    doc.show_stats = *v;
+                    cx.notify();
+                }
+            })),
+    );
     header = header.child(button(
         "add-chart",
         if en { "+ Chart" } else { "+ 分图" },
@@ -2592,6 +2694,21 @@ pub fn render(
 mod csv_tab_tests {
     use super::*;
 
+    #[test]
+    fn scope_units_and_reset_are_local_to_the_active_dataset() {
+        let mut d = Document::build(Import::sample().parse().unwrap());
+        assert_eq!(axis_unit(&d, &d.charts[0]), None);
+        d.is_example = true;
+        assert_eq!(axis_unit(&d, &d.charts[0]), Some("ADC"));
+        assert_eq!(axis_unit(&d, &d.charts[1]), Some("g"));
+        d.charts[0].lines[0].delta = 8;
+        d.charts[0].range = (1, 40);
+        d.charts[1].box_zoom = true;
+        d.reset_viewports();
+        assert_eq!(d.charts[0].range, d.data.extent());
+        assert_eq!(d.charts[0].lines[0].delta, 8);
+        assert!(!d.charts[1].box_zoom);
+    }
     #[test]
     fn ticks_preserve_units_and_demo_charts_are_distinct() {
         let doc = Document::build(Import::sample().parse().unwrap());

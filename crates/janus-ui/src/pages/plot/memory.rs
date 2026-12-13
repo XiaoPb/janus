@@ -783,6 +783,21 @@ impl Document {
         self.running = false;
         self.navigate(id, start, start + new_width)
     }
+    pub fn reset_viewports(&mut self) {
+        self.running = false;
+        self.output = None;
+        for chart in &mut self.charts {
+            chart.navigate(self.data.extent());
+            chart.box_zoom = false;
+            chart.selection = None;
+            chart.fixed = None;
+            chart.scale = 1.;
+            chart.cursor = None;
+        }
+        if self.source.is_some() && !self.paused {
+            self.latest();
+        }
+    }
     pub fn stop(&mut self) {
         self.running = false;
         self.elapsed = 0.;
