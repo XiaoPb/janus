@@ -16,7 +16,7 @@ uart-second-params,串口 · COM7 独立会话 · 设备参数弹窗,,,pending,�
 uart-hex-params,串口 · HEX 输入校验 · 设备参数弹窗,,,pending,模版可定位；尚无独立验收证据
 uart-history-params,串口 · 暂停与发送历史 · 设备参数弹窗,,,pending,模版可定位；尚无独立验收证据
 uart-empty-params,串口 · 未发现端口 · 设备参数弹窗,,,pending,模版可定位；尚无独立验收证据
-uart-error-params,串口 · 打开失败 · 设备参数弹窗,6a295bc,parity-10/device-advanced/uart-error-params.jpg,partial,错场景：只见 COM5 占用的连接入口，未证明失败终端参数弹窗；需复拍
+uart-error-params,串口 · 打开失败 · 设备参数弹窗,f7b86ce,parity-28-terminal/uart-error-params/01-02,partial,中文浅色 880흖0/150%：COM5 访问被拒，应用及发送禁用；取消后仍离线；终端丢失具体失败原因，端口检查入口与高级字段待查。
 uart-offline-params,串口 · 断线恢复 · 设备参数弹窗,,,pending,模版可定位；尚无独立验收证据
 ble,BLE · 设备与通知,,,pending,模版可定位；尚无独立验收证据
 ble-scan,BLE · 扫描设备,,,pending,模版可定位；尚无独立验收证据
@@ -29,7 +29,7 @@ ble-params,BLE · 设备与通知 · 设备参数弹窗,,,pending,模版可定�
 ble-second-params,BLE · 第二设备 · 设备参数弹窗,,,pending,模版可定位；尚无独立验收证据
 ble-at-params,BLE · AT 模块 · 设备参数弹窗,,,pending,模版可定位；尚无独立验收证据
 tcp,TCP · 客户端,,,pending,模版可定位；尚无独立验收证据
-tcp-server,TCP · 监听与对端,,,pending,模版可定位；尚无独立验收证据
+tcp-server,TCP · 监听与对端,f7b86ce,parity-28-terminal/tcp-server/01–03,partial,英文深色 880흖0/150%：两个对端完整；切换保持 TX 8 B 和发送草稿；监听动作命名、对端计数和断连回退待验。
 tcp-advanced,TCP · 超时与分帧,6a295bc,parity-10/device-advanced/tcp-advanced.jpg,partial,流边界和手动重连可见；缺读空闲超时/Nagle，限长和保活需对齐真实能力
 tcp-error,TCP · 对端关闭,,,pending,模版可定位；尚无独立验收证据
 tcp-new,TCP · 新建连接或监听,,,pending,模版可定位；尚无独立验收证据
@@ -40,7 +40,7 @@ tcp-server-params,TCP · 监听与对端 · 设备参数弹窗,6a295bc,parity-10
 tcp-error-params,TCP · 对端关闭 · 设备参数弹窗,,,pending,模版可定位；尚无独立验收证据
 mqtt,MQTT · 连接与发布,,,pending,模版可定位；尚无独立验收证据
 mqtt-advanced,MQTT · 身份与 TLS,6a295bc,parity-10/device-advanced/mqtt-advanced.jpg,partial,系统信任库和凭据掩码已见；身份、双向 TLS、Clean Start、会话过期与不降级未体现
-mqtt-subscribe,MQTT · 订阅与确认,cd139d8,parity-09/mqtt-subscribe.jpg,visual-scoped-pass,静态通过；操作列标题与降级颜色建议
+mqtt-subscribe,MQTT · 订阅与确认,f7b86ce,parity-28-terminal/mqtt-subscribe/01–05,partial,中文浅色 880흖0/150%：两种 QoS 独立，无隐式订阅或发布；弹层退出入口和 PUBACK 提示对齐已修，待新构建复拍。
 mqtt-error,MQTT · 证书校验失败,,,pending,模版可定位；尚无独立验收证据
 mqtt-new,MQTT · 选择代理配置,,,pending,模版可定位；尚无独立验收证据
 mqtt-second,MQTT · 第二代理,,,pending,模版可定位；尚无独立验收证据
