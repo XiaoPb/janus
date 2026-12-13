@@ -114,6 +114,13 @@ pub(super) struct Session {
     pub error: &'static str,
     pub route: usize,
     pub notify: bool,
+    pub command: bool,
+    pub indicate: bool,
+    pub subscriptions: Vec<(String, Option<u8>)>,
+    pub simulate_timeout: bool,
+    pub receipt: &'static str,
+    pub history_idx: Option<usize>,
+    pub saved_draft: String,
     pub qos: u8,
     pub retain: bool,
     pub applied: String,
@@ -171,6 +178,13 @@ impl Session {
             error: "",
             route: 0,
             notify: false,
+            command: false,
+            indicate: false,
+            subscriptions: Vec::new(),
+            simulate_timeout: false,
+            receipt: "",
+            history_idx: None,
+            saved_draft: String::new(),
             qos: 1,
             retain: false,
             applied: applied.into(),
@@ -214,10 +228,11 @@ impl Session {
         if self.native_ble() {
             return match (self.target, self.route) {
                 (_, 0) => "等待 GATT",
-                (1, 1) => "FFE0 / FFE2",
-                (1, _) => "FFE0 / FFE3",
-                (_, 1) => "FFF0 / FFF2",
-                _ => "FFF0 / FFF3",
+                (_, 3) => "180F / 2A19 · 只读",
+                (1, 1) => "FFE0 / FFE2 #1",
+                (1, _) => "FFE0 / FFE2 #2",
+                (_, 1) => "FFF0 / FFF2 #1",
+                _ => "FFF0 / FFF2 #2",
             }
             .into();
         }
@@ -235,6 +250,7 @@ impl Session {
         self.online
             && !self.disconnect_after_flush
             && self.panel.is_none()
+            && !(self.native_ble() && self.route == 3)
             && (!(self.native_ble() || self.listener()) || self.route > 0)
     }
     pub fn apply(&mut self, v: &str) -> Result<(), &'static str> {
@@ -342,7 +358,36 @@ impl Session {
         if bytes.is_empty() {
             return Err("内容为空");
         }
-        self.ingest(epoch, true, bytes, now, self.route_label());
+        if self.native_ble() && bytes.len() > self.mtu() - 3 {
+            return Err("超出当前 MTU 的单次写入上限，未发送");
+        }
+        let mut route = self.route_label();
+        if self.native_ble() {
+            route.push_str(if self.command {
+                " · Command"
+            } else {
+                " · Request"
+            })
+        }
+        self.ingest(epoch, true, bytes, now, route);
+        self.receipt = if self.simulate_timeout {
+            "确认超时 · 结果未知，不自动重发"
+        } else if self.kind == "mqtt" {
+            [
+                "已提交 · QoS 0 无确认",
+                "已收到 PUBACK · 非业务应答",
+                "已收到 PUBCOMP · 非业务应答",
+            ][self.qos as usize]
+        } else if self.native_ble() && !self.command {
+            "ATT 写响应 · 非业务应答"
+        } else if self.kind == "ble" && self.target == 3 {
+            self.ingest(epoch, false, b"OK".to_vec(), now, "AT response".to_string());
+            "AT 应答 · OK"
+        } else {
+            "已写入 · 业务结果未知"
+        };
+        self.history_idx = None;
+        self.saved_draft.clear();
         if self.history.back().is_none_or(|v| v != text) {
             if self.history.len() == 10 {
                 self.history.pop_front();
@@ -355,6 +400,10 @@ impl Session {
     pub fn lost(&mut self) {
         self.online = false;
         self.notify = false;
+        self.command = false;
+        self.indicate = false;
+        self.subscriptions.clear();
+        self.receipt = "";
         self.route = 0;
         self.recording.interrupted()
     }
@@ -388,19 +437,32 @@ impl Session {
         {
             return;
         }
+        if self.kind == "mqtt" {
+            let topics: Vec<_> = self
+                .subscriptions
+                .iter()
+                .filter_map(|(filter, q)| q.map(|_| filter.replace('+', "A").replace('#', "temp")))
+                .collect();
+            for topic in topics {
+                let sample = format!("temperature={:.2}", 23.0 + (time % 10000) as f32 / 10000.);
+                self.ingest(
+                    self.epoch,
+                    false,
+                    sample.into_bytes(),
+                    time,
+                    format!("{topic} · 新消息"),
+                );
+            }
+            return;
+        }
         let (route, value) = match self.kind {
-            "mqtt" => (
-                if self.target == 1 {
-                    "qa/A/temp"
-                } else {
-                    "lab/A/temp"
-                }
-                .to_string(),
-                format!("temperature={:.2}", 23.0 + (time % 10000) as f32 / 10000.),
-            ),
             "ble" if self.native_ble() => (
                 (if self.target == 1 { "FFE1" } else { "FFF1" }).into(),
-                format!("notify {:04}", self.seq),
+                format!(
+                    "{} {:04}",
+                    if self.indicate { "Indicate" } else { "Notify" },
+                    self.seq
+                ),
             ),
             "ble" => ("event".into(), "EVENT +STATE:READY".into()),
             _ => (self.route_label(), format!("TEMP=25.{:02}", self.seq % 100)),
@@ -530,5 +592,70 @@ impl Landing {
             self.message = "扫描完成"
         }
         true
+    }
+}
+
+impl Session {
+    pub fn mtu(&self) -> usize {
+        if self.target == 1 { 247 } else { 185 }
+    }
+    pub fn subscribe_filter(&mut self, filter: &str, time: u64) -> Result<(), &'static str> {
+        if !self.online || self.kind != "mqtt" {
+            return Err("请先连接代理");
+        }
+        if filter.is_empty() || filter.contains('\0') || filter.len() > 128 {
+            return Err("过滤器长度应为 1–128 字节");
+        }
+        let mut levels = filter.split('/').peekable();
+        while let Some(level) = levels.next() {
+            if (level.contains('#') && (level != "#" || levels.peek().is_some()))
+                || (level.contains('+') && level != "+")
+            {
+                return Err("通配符需独占一层，# 只能在最后一层");
+            }
+        }
+        if let Some(i) = self.subscriptions.iter().position(|(s, _)| s == filter) {
+            self.subscriptions.remove(i);
+        }
+        if self.subscriptions.len() >= 4 {
+            return Err("模拟订阅上限 4 条，请先移除一条");
+        }
+        let allowed = !filter.starts_with("test/");
+        self.subscriptions
+            .push((filter.to_owned(), allowed.then_some(self.qos.min(1))));
+        self.notify = self.subscriptions.iter().any(|(_, q)| q.is_some());
+        if !allowed {
+            return Err("SUBACK 拒绝 · 该连接仍可发布");
+        }
+        let topic = filter.replace('+', "A").replace('#', "temp");
+        self.ingest(
+            self.epoch,
+            false,
+            b"temperature=23.25".to_vec(),
+            time,
+            format!("{topic} · 保留消息"),
+        );
+        Ok(())
+    }
+    pub fn recall(&mut self, older: bool, draft: String) -> Option<String> {
+        if self.history.is_empty() {
+            return None;
+        }
+        if older && self.history_idx.is_none() {
+            self.saved_draft = draft
+        }
+        let n = self.history.len();
+        let i = if older {
+            self.history_idx.unwrap_or(n).saturating_sub(1)
+        } else {
+            self.history_idx? + 1
+        };
+        if i >= n {
+            self.history_idx = None;
+            Some(std::mem::take(&mut self.saved_draft))
+        } else {
+            self.history_idx = Some(i);
+            self.history.get(i).cloned()
+        }
     }
 }

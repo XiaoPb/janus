@@ -79,6 +79,7 @@ impl Editor {
 
 struct Fields {
     draft: Entity<TextareaState>,
+    filter: Entity<InputState>,
     scroll: UniformListScrollHandle,
     config: Entity<InputState>,
     folder: Entity<InputState>,
@@ -329,6 +330,9 @@ impl DeviceWorkspace {
                 .submit_on_enter(true)
                 .placeholder("输入发送内容")
         });
+        let filter = cx.new(|cx| {
+            InputState::new(w, cx).default_value(if idx == 1 { "qa/+/temp" } else { "lab/+/temp" })
+        });
         let config = cx.new(|cx| InputState::new(w, cx).default_value(fixture.applied));
         let folder = cx.new(|cx| InputState::new(w, cx).default_value(fixture.recording.folder));
         cx.subscribe_in(
@@ -358,6 +362,7 @@ impl DeviceWorkspace {
             id,
             Fields {
                 draft,
+                filter,
                 config,
                 folder,
                 scroll: UniformListScrollHandle::new(),
@@ -440,14 +445,57 @@ impl DeviceWorkspace {
                     Err(e) => s.error = e,
                 }
             }
-            Action::History => {
-                if let Some(entry) = s.history.back() {
+            Action::History | Action::Forward => {
+                if let Some(entry) = s.recall(
+                    matches!(act, Action::History),
+                    f.draft.read(cx).value().to_string(),
+                ) {
                     f.draft
-                        .update(cx, |input, cx| input.set_value(entry.clone(), w, cx));
+                        .update(cx, |input, cx| input.set_value(entry, w, cx));
                 }
             }
+            Action::Indicate => {
+                s.indicate = !s.indicate;
+                s.notify = true
+            }
+            Action::WriteMode => s.command = !s.command,
+            Action::Read => {
+                s.route = 3;
+                s.ingest(
+                    epoch,
+                    false,
+                    vec![87],
+                    self.mock.time,
+                    "180F / 2A19 · 87%".into(),
+                )
+            }
+            Action::Timeout => s.simulate_timeout = !s.simulate_timeout,
+            Action::PeerGone => {
+                s.route = 0;
+                s.error = "对端已关闭 · 监听仍在运行"
+            }
+            Action::Subscribe => {
+                s.error = s
+                    .subscribe_filter(&f.filter.read(cx).value(), self.mock.time)
+                    .err()
+                    .unwrap_or("")
+            }
+            Action::Denied => {
+                s.error = s
+                    .subscribe_filter("test/#", self.mock.time)
+                    .err()
+                    .unwrap_or("")
+            }
+            Action::Remove(i) => {
+                if i < s.subscriptions.len() {
+                    s.subscriptions.remove(i);
+                    s.notify = s.subscriptions.iter().any(|(_, q)| q.is_some());
+                    s.error = ""
+                }
+            }
+
             Action::Route => {
-                s.route = s.route % 2 + 1;
+                s.route = if s.route == 1 { 2 } else { 1 };
                 s.error = ""
             }
             Action::Notify => s.notify = !s.notify,
@@ -554,6 +602,15 @@ enum Action {
     Eol,
     Send,
     History,
+    Forward,
+    Indicate,
+    WriteMode,
+    Read,
+    Timeout,
+    PeerGone,
+    Subscribe,
+    Denied,
+    Remove(usize),
     Route,
     Notify,
     Qos,
@@ -1202,6 +1259,16 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, cx: &mut Cx<'_>) -> AnyElement 
                     false,
                     cx,
                 ))
+                .child(b(
+                    Action::Timeout,
+                    if s.simulate_timeout {
+                        "取消模拟超时"
+                    } else {
+                        "模拟发送超时"
+                    },
+                    !s.online,
+                    cx,
+                ))
                 .child(b(Action::Lost, "模拟掉线", !s.online, cx)),
         );
     }
@@ -1219,44 +1286,52 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, cx: &mut Cx<'_>) -> AnyElement 
             cx,
         ));
         if s.native_ble() {
+            let unready = s.route == 0 || !s.online;
+            routes = routes
+                .child(b(Action::Read, "读 2A19", unready, cx))
+                .child(b(
+                    Action::WriteMode,
+                    if s.command { "Command" } else { "Request" },
+                    unready || s.route == 3,
+                    cx,
+                ))
+                .child(b(
+                    Action::Notify,
+                    if s.notify {
+                        "取消订阅"
+                    } else {
+                        "订阅通知"
+                    },
+                    unready,
+                    cx,
+                ))
+                .child(b(
+                    Action::Indicate,
+                    if s.indicate { "Indicate" } else { "Notify" },
+                    unready,
+                    cx,
+                ))
+                .child(text(format!("MTU {} · PHY 未知", s.mtu()), t.ink_muted));
+        } else {
             routes = routes.child(b(
-                Action::Notify,
-                if s.notify {
-                    "取消通知"
-                } else {
-                    "订阅 Notify"
-                },
+                Action::PeerGone,
+                "对端关闭",
                 s.route == 0 || !s.online,
                 cx,
             ))
         }
         page = page.child(routes);
     } else if s.kind == "mqtt" {
-        let topic = if s.target == 1 {
-            "qa/+/temp"
-        } else {
-            "lab/+/temp"
-        };
         page = page.child(
             line()
-                .child(b(
-                    Action::Notify,
-                    if s.notify { "取消订阅" } else { "订阅" },
-                    !s.online,
-                    cx,
-                ))
-                .child(text(
-                    format!(
-                        "{}  {}",
-                        topic,
-                        if s.notify {
-                            "SUBACK · QoS 1"
-                        } else {
-                            "未订阅"
-                        }
-                    ),
-                    t.ink_muted,
-                ))
+                .child(text("过滤器", t.ink_muted))
+                .child(
+                    div()
+                        .w(px(190.))
+                        .child(Input::new(&f.filter).aria_label("订阅过滤器")),
+                )
+                .child(b(Action::Subscribe, "订阅", !s.online, cx))
+                .child(b(Action::Denied, "拒绝示例", !s.online, cx))
                 .child(b(Action::Qos, &format!("QoS {}", s.qos), false, cx))
                 .child(b(
                     Action::Retain,
@@ -1268,8 +1343,25 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, cx: &mut Cx<'_>) -> AnyElement 
                     false,
                     cx,
                 ))
-                .child(text(s.applied.clone(), t.ink)),
+                .child(text(format!("发布：{}", s.applied), t.ink)),
         );
+        let mut results = line();
+        for (i, (filter, q)) in s.subscriptions.iter().enumerate() {
+            let state = q.map_or("拒绝".to_owned(), |v| format!("QoS {v}"));
+            results = results.child(b(
+                Action::Remove(i),
+                &format!(
+                    "{} · SUBACK {} ×",
+                    filter.chars().take(20).collect::<String>(),
+                    state
+                ),
+                false,
+                cx,
+            ));
+        }
+        if !s.subscriptions.is_empty() {
+            page = page.child(results)
+        }
     }
     let count = s.paused.as_ref().map_or(s.lines.len(), Vec::len);
     let id = s.id;
@@ -1366,6 +1458,16 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, cx: &mut Cx<'_>) -> AnyElement 
             t.danger,
         ))
     }
+    if !s.receipt.is_empty() {
+        page = page.child(text(
+            s.receipt,
+            if s.receipt.contains("超时") {
+                t.warn
+            } else {
+                t.ink_muted
+            },
+        ))
+    }
     if !s.error.is_empty() {
         page = page.child(text(s.error, t.danger))
     }
@@ -1393,7 +1495,8 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, cx: &mut Cx<'_>) -> AnyElement 
                 false,
                 cx,
             ))
-            .child(b(Action::History, "上次", s.history.is_empty(), cx))
+            .child(b(Action::History, "上条", s.history.is_empty(), cx))
+            .child(b(Action::Forward, "下条", s.history_idx.is_none(), cx))
             .child(
                 b(
                     Action::Send,

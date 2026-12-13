@@ -231,3 +231,59 @@ fn each_session_enforces_both_display_budgets_independently() {
     a.clear();
     assert_eq!(a.buffered, 0);
 }
+
+// UI-07/08 · BLE-01, MQTT-01, DBG-04
+#[test]
+fn subscriptions_and_characteristics_follow_the_current_epoch() {
+    let mut s = Session::new(1, "ble", 0);
+    s.route = 3;
+    assert!(!s.can_send());
+    s.route = 1;
+    assert!(s.send(1, &"x".repeat(185), 0).is_err());
+    s.command = true;
+    s.send(1, "hello", 1).unwrap();
+    assert!(s.lines[0].route.ends_with("Command"));
+    s.notify = true;
+    s.lost();
+    s.reconnect();
+    assert!(!s.notify && !s.can_send());
+    s.route = 2;
+    assert!(s.route_label().ends_with("#2"));
+    let mut a = Session::new(2, "mqtt", 0);
+    let mut b = Session::new(3, "mqtt", 1);
+    for bad in ["", "bad#/x", "x/#/a", "lab/t+", "bad\0"] {
+        assert!(a.subscribe_filter(bad, 1).is_err())
+    }
+    a.qos = 2;
+    a.subscribe_filter("lab/+/temp", 2).unwrap();
+    assert_eq!(a.subscriptions[0].1, Some(1));
+    assert!(a.lines[0].route.contains("保留"));
+    assert!(a.subscribe_filter("test/#", 3).is_err());
+    assert!(a.online);
+    a.tick(4);
+    b.tick(4);
+    assert!(a.lines[1].route.contains("新消息"));
+    assert!(b.lines.is_empty());
+    a.send(1, "query", 5).unwrap();
+    assert!(a.receipt.contains("PUBCOMP"));
+    a.simulate_timeout = true;
+    a.send(1, "query", 6).unwrap();
+    let tx = a.tx;
+    a.lost();
+    a.reconnect();
+    a.tick(8);
+    assert_eq!(a.tx, tx);
+    assert!(!a.notify);
+}
+// DBG-03 / DBG-07
+#[test]
+fn history_restores_unsent_draft_without_resending() {
+    let mut a = Session::new(4, "uart", 0);
+    a.send(1, "first", 0).unwrap();
+    a.send(1, "second", 1).unwrap();
+    assert_eq!(a.recall(true, "draft".into()).unwrap(), "second");
+    assert_eq!(a.recall(true, "second".into()).unwrap(), "first");
+    assert_eq!(a.recall(false, "first".into()).unwrap(), "second");
+    assert_eq!(a.recall(false, "second".into()).unwrap(), "draft");
+    assert_eq!(a.seq, 2);
+}
