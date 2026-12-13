@@ -851,6 +851,25 @@ pub fn run() {
                                     eprintln!("JANUS_SMOKE_ROUTE {route:?} compact={compact} session");
                                     eprintln!("JANUS_SMOKE_ROUTE {route:?} compact={compact} recorder");
                                 }
+                                if route == Route::Plot {
+                                    let ids = app.update(cx, |model, _| model.plot_workspace.smoke_documents());
+                                    for id in ids {
+                                        app.update(cx, |model, cx| {
+                                            model.plot_workspace.select_tab(id);
+                                            cx.notify();
+                                        });
+                                        handle.update(cx, |_, window, cx| {
+                                            window.refresh();
+                                            window.draw(cx).clear(cx);
+                                        }).expect("draw hidden Mock plotting document");
+                                        draws += 1;
+                                        eprintln!("JANUS_SMOKE_ROUTE Plot compact={compact} document={id}");
+                                    }
+                                    app.update(cx, |model, cx| {
+                                        model.plot_workspace.select_tab(0);
+                                        cx.notify();
+                                    });
+                                }
                                 if route == Route::Settings {
                                     for index in 1..8 {
                                         app.update(cx, |model, cx| {
@@ -867,7 +886,7 @@ pub fn run() {
                                 }
                             }
                         }
-                        assert_eq!(draws, 48);
+                        assert_eq!(draws, 54);
                         eprintln!("JANUS_SMOKE_OK {draws} native Mock views (hidden)");
                         cx.quit();
                     });

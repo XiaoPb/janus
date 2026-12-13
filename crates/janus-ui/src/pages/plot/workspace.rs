@@ -141,6 +141,27 @@ impl PlotWorkspace {
             playback: 0,
         }
     }
+    pub(crate) fn smoke_documents(&mut self) -> Vec<usize> {
+        if self.csv.documents.is_empty() {
+            for name in ["optical-demo.csv", "repeat-demo.csv"] {
+                let dataset = Import::sample().parse().expect("valid built-in smoke CSV");
+                self.csv
+                    .insert(name.into(), dataset)
+                    .expect("room for two smoke tabs");
+            }
+        }
+        if self.live.is_none() {
+            let mut live = Document::live();
+            for i in 0..24 {
+                live.receive(&Source::demo(), live.generation, i as f64)
+            }
+            self.live = Some(live);
+        }
+        let mut ids: Vec<_> = self.csv.documents.keys().copied().collect();
+        ids.push(LIVE_TAB);
+        ids
+    }
+
     pub fn active_tab(&self) -> usize {
         self.active
     }
