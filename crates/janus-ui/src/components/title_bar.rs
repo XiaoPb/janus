@@ -16,6 +16,7 @@ use gpui_kit::{
         menu::{DropdownMenu, PopupMenuItem},
         tooltip::Tooltip,
     },
+    prelude::FluentBuilder,
     *,
 };
 use janus_services::{Language, ThemeMode};
@@ -288,96 +289,118 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
     } else {
         sidebar::item(Route::Home, app, false, t, cx)
     };
-    let tab = |control: Stateful<Div>, selected: bool| {
-        let control = control
+    // Keep tab and close as sibling hit targets inside one painted tile.
+    // Reserving the close slot avoids relayout when another tab is hovered.
+    let tile = |id, title: String, glyph| {
+        let selected = tabs.selected == id;
+        let key = id.map_or_else(|| "pinned".to_owned(), |id| format!("tab-{id}"));
+        let group = SharedString::from(format!("tile-{key}"));
+        let close_label = format!("{} {}", word("关闭", "Close"), title);
+        let label = div()
+            .id(key)
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .pl(px(6.))
+            .pr(px(4.))
+            .gap(px(8.))
+            .rounded(px(7.))
+            .border_2()
+            .border_color(rgba(0))
+            .text_sm()
+            .tab_index(0)
             .role(Role::Tab)
+            .aria_label(title.clone())
             .aria_selected(selected)
-            .tab_stop(!locked && selected);
-        if selected {
-            control.track_focus(&app.input.tab)
-        } else {
-            control
-        }
-    };
-    let entry = tab(
-        control(
-            "pinned",
-            route.pinned(app.language),
-            if route == Route::Plot {
-                IconId::OpenFolder
-            } else {
-                route.icon()
-            },
-            true,
-            tabs.selected.is_none(),
-            t,
-            cx.listener(|this, _, window, cx| {
-                this.focus_tab(None, window, cx);
+            .when(selected, |s| {
+                s.track_focus(&app.input.tab)
+                    .font_weight(FontWeight::MEDIUM)
+            })
+            .tab_stop(!locked && selected)
+            .cursor_pointer()
+            .focus_visible(move |s| s.border_color(rgb(t.focus_ring())))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.focus_tab(id, window, cx);
                 cx.notify()
-            }),
-        ),
-        tabs.selected.is_none(),
+            }))
+            .child(Icon::new(glyph).size(px(16.)))
+            .child(div().min_w_0().flex_1().truncate().child(title.clone()))
+            .tooltip(move |w, cx| Tooltip::new(title.clone()).build(w, cx));
+        div()
+            .id(group.clone())
+            .group(group.clone())
+            .flex()
+            .items_center()
+            .h(px(TAB_HEIGHT))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(if selected { rgb(t.line) } else { rgba(0) })
+            .text_color(rgb(if selected { t.ink } else { t.ink_muted }))
+            .when(selected, |s| s.bg(rgb(t.overlay())))
+            .when(!selected, |s| {
+                s.hover(move |s| s.bg(rgba((t.ink << 8) | 0x0d)).text_color(rgb(t.ink)))
+            })
+            .child(label)
+            .when_some(id, |s, id| {
+                s.child(
+                    div()
+                        .id(format!("close-{id}"))
+                        .size(px(24.))
+                        .mr(px(4.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.))
+                        .border_2()
+                        .border_color(rgba(0))
+                        .tab_index(0)
+                        .tab_stop(!locked)
+                        .role(Role::Button)
+                        .aria_label(close_label.clone())
+                        .cursor_pointer()
+                        .when(!selected, |s| {
+                            s.opacity(0.).group_hover(group, |s| s.opacity(1.))
+                        })
+                        .hover(move |s| s.bg(rgb(t.surface_hover)).text_color(rgb(t.ink)))
+                        .focus_visible(move |s| s.opacity(1.).border_color(rgb(t.focus_ring())))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.close_tab(id);
+                            this.input.tab.focus(window, cx);
+                            cx.notify()
+                        }))
+                        .child(Icon::new(IconId::Close).size(px(14.)))
+                        .tooltip(move |w, cx| Tooltip::new(close_label.clone()).build(w, cx)),
+                )
+            })
+    };
+    let entry = tile(
+        None,
+        route.pinned(app.language),
+        if route == Route::Plot {
+            IconId::OpenFolder
+        } else {
+            route.icon()
+        },
     )
     .ml(px(FRAME_INSET))
-    .min_w(px(106.))
-    .border_b_2()
-    .border_color(if tabs.selected.is_none() {
-        rgb(t.accent)
-    } else {
-        rgba(0)
-    });
+    .flex_shrink_0()
+    .w(px(if en { 160. } else { 132. }));
     let list = div()
         .id("instance-strip")
         .track_scroll(&app.input.instance_list)
         .flex_1()
         .min_w_0()
+        .h(px(TAB_HEIGHT))
         .flex()
-        .gap_1()
+        .gap(px(4.))
         .overflow_x_scroll()
         .children(tabs.items.iter().map(|(id, title)| {
-            let id = *id;
-            div()
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .border_b_2()
-                .border_color(if tabs.selected == Some(id) {
-                    rgb(t.accent)
-                } else {
-                    rgba(0)
-                })
-                .child(tab(
-                    control(
-                        format!("tab-{id}"),
-                        tabs.label(id, title),
-                        route.icon(),
-                        true,
-                        tabs.selected == Some(id),
-                        t,
-                        cx.listener(move |this, _, window, cx| {
-                            this.focus_tab(Some(id), window, cx);
-                            cx.notify()
-                        }),
-                    )
-                    .max_w(px(195.)),
-                    tabs.selected == Some(id),
-                ))
-                .child(
-                    control(
-                        format!("close-{id}"),
-                        format!("{} {}", word("关闭", "Close"), title),
-                        IconId::Close,
-                        false,
-                        false,
-                        t,
-                        cx.listener(move |this, _, window, cx| {
-                            this.close_tab(id);
-                            this.input.tab.focus(window, cx);
-                            cx.notify()
-                        }),
-                    )
-                    .tab_stop(!locked),
-                )
+            tile(Some(*id), tabs.label(*id, title), route.icon())
+                .w(px(200.))
+                .min_w(px(120.))
         }));
     let mut body = div()
         .w_full()
