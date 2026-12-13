@@ -10,7 +10,10 @@ fn protocol_revision_and_route() {
     assert_eq!(scope.apply(0, true, Field::Temperature), Ok(1));
     let original = scope.plot_sources()[0].clone();
     assert_eq!(scope.apply(0, false, Field::Voltage), Err(StaleBinding));
-    assert_eq!(scope.plot_sources(), [original.clone()]);
+    assert_eq!(
+        scope.plot_sources().as_slice(),
+        std::slice::from_ref(&original)
+    );
     assert_eq!(scope.apply(1, false, Field::HeartRate), Ok(2));
     assert_eq!(scope.rollback(2), Ok(3));
     let replacement = scope.plot_sources()[0].clone();
@@ -54,7 +57,7 @@ fn plot_consumes_only_current_route_and_revision() {
     assert!(after.contains(b));
     assert_eq!(after[0].channel, "voltage");
     scope.clear(after[0].revision).unwrap();
-    assert_eq!(scope.plot_sources(), [b.clone()]);
+    assert_eq!(scope.plot_sources().as_slice(), std::slice::from_ref(&b));
 }
 
 #[test]

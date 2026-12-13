@@ -87,19 +87,21 @@ pub enum ActionError {
     Unbound,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandState {
+    #[default]
     Idle,
-    Waiting { ticket: u64, revision: u64 },
-    Replied { ticket: u64 },
-    TimedOut { ticket: u64 },
+    Waiting {
+        ticket: u64,
+        revision: u64,
+    },
+    Replied {
+        ticket: u64,
+    },
+    TimedOut {
+        ticket: u64,
+    },
 }
-impl Default for CommandState {
-    fn default() -> Self {
-        Self::Idle
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preview {
     pub target: Target,

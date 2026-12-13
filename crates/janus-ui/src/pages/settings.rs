@@ -201,37 +201,6 @@ fn labels(locale: &str, key: &'static str) -> &'static str {
     }
 }
 
-#[cfg(test)]
-mod localization_tests {
-    use super::labels;
-    #[test]
-    fn settings_has_both_locales_for_all_static_control_labels() {
-        let source = include_str!("../../../../locales/zh-CN.yml");
-        let english = include_str!("../../../../locales/en.yml");
-        let keys = |source: &'static str| {
-            source
-                .lines()
-                .filter_map(|line| {
-                    let (key, _) = line.split_once(": ")?;
-                    key.starts_with("prefs_").then_some(key)
-                })
-                .collect::<std::collections::BTreeSet<_>>()
-        };
-        let expected = keys(source);
-        assert!(expected.len() >= 100);
-        assert_eq!(expected, keys(english));
-        for key in expected {
-            for locale in ["zh-CN", "en"] {
-                let label = labels(locale, key);
-                assert!(
-                    !label.is_empty() && label != "—" && label != key,
-                    "{locale} {key}"
-                );
-            }
-        }
-    }
-}
-
 pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyElement {
     let locale = context.locale();
     let l = move |key: &'static str| labels(locale, key);
@@ -739,4 +708,35 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
         .child(nav)
         .child(content)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod localization_tests {
+    use super::labels;
+    #[test]
+    fn settings_has_both_locales_for_all_static_control_labels() {
+        let source = include_str!("../../../../locales/zh-CN.yml");
+        let english = include_str!("../../../../locales/en.yml");
+        let keys = |source: &'static str| {
+            source
+                .lines()
+                .filter_map(|line| {
+                    let (key, _) = line.split_once(": ")?;
+                    key.starts_with("prefs_").then_some(key)
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let expected = keys(source);
+        assert!(expected.len() >= 100);
+        assert_eq!(expected, keys(english));
+        for key in expected {
+            for locale in ["zh-CN", "en"] {
+                let label = labels(locale, key);
+                assert!(
+                    !label.is_empty() && label != "—" && label != key,
+                    "{locale} {key}"
+                );
+            }
+        }
+    }
 }
