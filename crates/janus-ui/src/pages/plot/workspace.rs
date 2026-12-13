@@ -80,6 +80,21 @@ impl Default for CsvTabs {
 }
 
 impl CsvTabs {
+    fn example(&mut self, defaults: Defaults) -> Result<usize, &'static str> {
+        if let Some((&id, _)) = self.documents.iter().find(|(_, (_, doc))| doc.is_example) {
+            return Ok(id);
+        }
+        let file = Import::sample();
+        let data = file.parse().expect("valid built-in example");
+        let id = self.insert("Optical · Demo.csv".into(), data)?;
+        let (_, doc) = self.documents.get_mut(&id).expect("just inserted");
+        defaults.apply(doc);
+        doc.is_example = true;
+        doc.import = Some((2, true));
+        doc.original_file = Some(file);
+        Ok(id)
+    }
+
     fn insert(&mut self, label: String, data: Dataset) -> Result<usize, &'static str> {
         if self.documents.len() >= MAX_CSV_TABS {
             return Err("已达 8 个 CSV 标签上限，请先关闭一个标签");
@@ -278,6 +293,17 @@ impl PlotWorkspace {
         let mut ids: Vec<_> = self.csv.documents.keys().copied().collect();
         ids.push(LIVE_TAB);
         ids
+    }
+
+    pub(crate) fn open_example(&mut self) {
+        match self.csv.example(self.defaults) {
+            Ok(id) => self.select_tab(id),
+            Err(e) => {
+                self.select_tab(0);
+                self.entry = SourcePage::Csv;
+                self.preview.error = Some(e.into());
+            }
+        }
     }
 
     pub fn active_tab(&self) -> usize {
@@ -1077,30 +1103,7 @@ fn choose_sources(t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
                     "查看示例波形 →"
                 },
                 cx,
-                |w, _, _| {
-                    if let Some((&id, _)) =
-                        w.csv.documents.iter().find(|(_, (_, doc))| doc.is_example)
-                    {
-                        w.select_tab(id);
-                        return;
-                    }
-                    let data = Import::sample().parse().expect("valid built-in example");
-                    match w.csv.insert("Optical · Demo.csv".into(), data) {
-                        Ok(id) => {
-                            if let Some((_, doc)) = w.csv.documents.get_mut(&id) {
-                                w.defaults.apply(doc);
-                                doc.is_example = true;
-                                doc.import = Some((2, true));
-                                doc.original_file = Some(Import::sample());
-                            }
-                            w.select_tab(id);
-                        }
-                        Err(e) => {
-                            w.entry = SourcePage::Csv;
-                            w.preview.error = Some(e.into());
-                        }
-                    }
-                },
+                |w, _, _| w.open_example(),
             )
             .ghost(),
         )
@@ -3390,6 +3393,34 @@ pub fn render(
 
 #[cfg(test)]
 mod csv_tab_tests {
+    #[test]
+    fn example_reuses_edited_tab_without_replacing_other_documents() {
+        let mut tabs = CsvTabs::default();
+        let defaults = Defaults {
+            skip: 0,
+            header: false,
+            stats: true,
+            linked: true,
+            window: 30,
+        };
+        let other = tabs
+            .insert(
+                "Optical · Demo.csv".into(),
+                Import::sample().parse().unwrap(),
+            )
+            .unwrap();
+        let id = tabs.example(defaults).unwrap();
+        assert_ne!(id, other);
+        let doc = &mut tabs.documents.get_mut(&id).unwrap().1;
+        assert!(doc.is_example && doc.show_stats && doc.original_file.is_some());
+        assert_eq!(doc.import, Some((2, true)));
+        doc.seconds = 17;
+        assert_eq!(tabs.example(defaults), Ok(id));
+        assert_eq!(tabs.documents[&id].1.seconds, 17);
+        assert_eq!(tabs.documents.len(), 2);
+        assert!(!tabs.documents[&other].1.is_example);
+    }
+
     use super::*;
 
     #[test]

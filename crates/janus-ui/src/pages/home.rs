@@ -314,6 +314,12 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
     };
     let mut recent = section(word("最近使用", "Recent in this session")).flex_1();
     if no_recents {
+        let open_example = |this: &mut JanusApp, cx: &mut Context<JanusApp>| {
+            this.goto(Route::Plot);
+            this.plot_workspace.open_example();
+            cx.notify();
+        };
+        let example = word("示例记录", "Example waveform");
         recent = recent.child(
             div()
                 .flex_1()
@@ -330,7 +336,30 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
                 .child(div().text_sm().text_color(rgb(t.ink_muted)).child(word(
                     "打开文件或创建连接后，可从这里继续。",
                     "Open a file or connect a device to continue here later.",
-                ))),
+                )))
+                .child(
+                    div()
+                        .id("welcome-example")
+                        .role(Role::Button)
+                        .tab_index(0)
+                        .aria_label(example)
+                        .cursor_pointer()
+                        .rounded_md()
+                        .px_2()
+                        .py_1()
+                        .text_sm()
+                        .text_color(rgb(t.accent))
+                        .hover(move |s| s.bg(rgb(t.surface_hover)))
+                        .focus(move |s| s.bg(rgb(t.accent_soft)))
+                        .child(example)
+                        .on_click(cx.listener(move |this, _, _, cx| open_example(this, cx)))
+                        .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
+                            if matches!(e.keystroke.key.as_str(), "space" | "enter") && !e.is_held {
+                                open_example(this, cx);
+                                cx.stop_propagation();
+                            }
+                        })),
+                ),
         );
     }
     for (i, path) in paths.into_iter().take(4).enumerate() {
