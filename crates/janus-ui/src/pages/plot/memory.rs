@@ -1,0 +1,767 @@
+//! Bounded, deterministic, memory-only stand-in for DatasetApi/PlotApi.
+//! No device, file, network, clipboard, or protocol parser access.
+use std::collections::HashSet;
+
+pub(super) const MAX_TRACES: usize = 4;
+const NS: i64 = 1_000_000_000;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Axis {
+    Index,
+    Regular { hz: f64 },
+    Time { unix: bool, quantum: i64 },
+}
+impl Axis {
+    pub fn unit(&self) -> &'static str {
+        match self {
+            Self::Index => "行",
+            Self::Regular { .. } => "点",
+            Self::Time { .. } => "ms",
+        }
+    }
+    pub fn display(&self, x: i64) -> String {
+        match self {
+            Self::Index => x.to_string(),
+            Self::Regular { hz } => format!("{:.4} s", x as f64 / hz),
+            Self::Time { unix, .. } => format!(
+                "{}{}.{:09} s",
+                if *unix { "UTC " } else { "" },
+                x.div_euclid(NS),
+                x.rem_euclid(NS)
+            )
+            .replace(".000000000 ", " "),
+        }
+    }
+    pub fn offset(&self, s: &str) -> Result<i64, String> {
+        let s = s.trim();
+        match self {
+            Self::Time { quantum, .. } => {
+                let delta = decimal(s, 6).ok_or("请输入有效毫秒数")?;
+                if delta % quantum != 0 {
+                    return Err("超出源时间精度".into());
+                }
+                Ok(delta)
+            }
+            _ => s
+                .parse::<i64>()
+                .ok()
+                .filter(|v| (-1000..=1000).contains(v))
+                .ok_or_else(|| format!("请输入 −1000 至 1000 的整数{}", self.unit())),
+        }
+    }
+    pub fn step(&self) -> i64 {
+        match self {
+            Self::Time { quantum, .. } => 1_000_000.max(*quantum),
+            _ => 1,
+        }
+    }
+    pub fn amount(&self, v: i64) -> String {
+        match self {
+            Self::Time { .. } => format!("{}", v as f64 / 1e6),
+            _ => v.to_string(),
+        }
+    }
+}
+
+// Decimal to integer ticks, without a floating-point round trip through Unix time.
+fn decimal(s: &str, precision: u32) -> Option<i64> {
+    let abs = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let (whole, frac) = abs.split_once('.').unwrap_or((abs, ""));
+    if whole.is_empty()
+        || s.ends_with('.')
+        || !whole
+            .bytes()
+            .chain(frac.bytes())
+            .all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let frac = frac.trim_end_matches('0');
+    if frac.len() > precision as usize {
+        return None;
+    }
+    let base = whole
+        .parse::<i64>()
+        .ok()?
+        .checked_mul(10_i64.pow(precision))?;
+    let tail = if frac.is_empty() {
+        0
+    } else {
+        frac.parse::<i64>().ok()? * 10_i64.pow(precision - frac.len() as u32)
+    };
+    let v = base.checked_add(tail)?;
+    if s.starts_with('-') {
+        v.checked_neg()
+    } else {
+        Some(v)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Dataset {
+    pub axis: Axis,
+    pub x: Vec<i64>,
+    pub names: Vec<String>,
+    pub values: Vec<Vec<Option<f64>>>,
+}
+impl Dataset {
+    pub fn extent(&self) -> (i64, i64) {
+        let last = *self.x.last().expect("checked dataset");
+        let step = match self.axis {
+            Axis::Time { quantum, .. } => quantum,
+            _ => 1,
+        };
+        (self.x[0], last.saturating_add(step))
+    }
+    pub fn window(&self, column: usize, (start, end): (i64, i64), delta: i64) -> WindowData {
+        let mut output = WindowData::default();
+        let shift = |v: i64| v as i128 + delta as i128;
+        let first = self.x.partition_point(|&v| shift(v) < start as i128);
+        let last = self.x.partition_point(|&v| shift(v) < end as i128);
+        let mut gap = true;
+        for row in first..last {
+            let Some(v) = self.values[column][row].filter(|v| v.is_finite()) else {
+                gap = true;
+                continue;
+            };
+            let x = shift(self.x[row]) as i64;
+            output.points.push((x, v, gap));
+            gap = false;
+            output.stats.push(v);
+        }
+        output
+    }
+    pub fn slice_csv(&self, column: usize, (lo, hi): (i64, i64), delta: i64) -> String {
+        let axis = match self.axis {
+            Axis::Time { unix: true, .. } => "Timestamp",
+            Axis::Time { .. } => "Time",
+            Axis::Index => "Index",
+            Axis::Regular { .. } => "Time",
+        };
+        let mut s = format!("{axis},\"{}\"\n", self.names[column].replace('"', "\"\""));
+        for (i, &x) in self.x.iter().enumerate() {
+            let dx = x as i128 + delta as i128;
+            if dx < lo as i128 || dx >= hi as i128 {
+                continue;
+            }
+            let key = match self.axis {
+                Axis::Index => x.to_string(),
+                Axis::Regular { hz } => (x as f64 / hz).to_string(),
+                Axis::Time { .. } => format!(
+                    "{}{}.{:09}",
+                    if x < 0 { "-" } else { "" },
+                    x.unsigned_abs() / NS as u64,
+                    x.unsigned_abs() % NS as u64
+                ),
+            };
+            s.push_str(&format!(
+                "{key},{}\n",
+                self.values[column][i]
+                    .map(|n| n.to_string())
+                    .unwrap_or_default()
+            ));
+        }
+        s
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub(super) struct WindowData {
+    pub points: Vec<(i64, f64, bool)>, // shifted x, raw y, start of a continuous segment
+    pub stats: Stats,
+}
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct Stats {
+    pub n: usize,
+    pub min: f64,
+    pub max: f64,
+    pub mean: f64,
+}
+impl Stats {
+    fn push(&mut self, v: f64) {
+        if self.n == 0 {
+            self.min = v;
+            self.max = v;
+        }
+        self.n += 1;
+        self.min = self.min.min(v);
+        self.max = self.max.max(v);
+        self.mean = self.mean * ((self.n - 1) as f64 / self.n as f64) + v / self.n as f64;
+    }
+    pub fn summary(self) -> String {
+        if self.n == 0 {
+            return "n 0   ·   —".into();
+        }
+        format!(
+            "n {}   Min {:.3}   Max {:.3}   Mean {:.3}   Diff {:.3}",
+            self.n,
+            self.min,
+            self.max,
+            self.mean,
+            self.max - self.min
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Import {
+    pub raw: String,
+    pub skip: String,
+    pub rate: String,
+    pub header: bool,
+    pub time_column: Option<usize>,
+}
+impl Import {
+    pub fn sample() -> Self {
+        let mut raw = String::from("Janus · Demo\n100 Hz\nRed,IR,Green,Blue,AccX,AccY,AccZ\n");
+        for i in 0..600 {
+            let t = i as f64 / 100.;
+            let row = (0..7)
+                .map(|c| {
+                    if (200..210).contains(&i) && c == 0 {
+                        return String::new();
+                    }
+                    let k = c as f64;
+                    let v = if c < 4 {
+                        500. + k * 45.
+                            + 30. * (t * std::f64::consts::TAU + k).sin()
+                            + 10. * (2. * t * std::f64::consts::TAU).cos()
+                    } else {
+                        (t * 3. + k).sin()
+                    };
+                    format!("{v:.3}")
+                })
+                .collect::<Vec<_>>();
+            raw.push_str(&row.join(","));
+            raw.push('\n');
+        }
+        Self {
+            raw,
+            skip: "2".into(),
+            rate: "100".into(),
+            header: true,
+            time_column: None,
+        }
+    }
+    pub fn parse(&self) -> Result<Dataset, String> {
+        if self.raw.len() > 1_048_576 {
+            return Err("预览仅接受 1 MiB 以内的 CSV 文本".into());
+        }
+        let skip = self
+            .skip
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| "跳过行数必须是非负整数")?;
+        let mut src = self.raw.trim_start_matches('\u{feff}');
+        for _ in 0..skip {
+            src = src.split_once('\n').ok_or("跳过行数过多")?.1;
+        }
+        let rows = records(src, skip + 1)?;
+        let Some((_, head)) = rows.first() else {
+            return Err("缺少 CSV 数据".into());
+        };
+        let width = head.len();
+        let mut names = if self.header {
+            head.clone()
+        } else {
+            (1..=width).map(|n| format!("C{n}")).collect()
+        };
+        let mut seen = HashSet::new();
+        for (i, col) in names.iter_mut().enumerate() {
+            *col = col.trim().to_owned();
+            if col.is_empty() || !seen.insert(col.to_lowercase()) {
+                return Err(format!("第 {} 行第 {} 列：列名为空或重复", skip + 1, i + 1));
+            }
+        }
+        let time = self.time_column.or_else(|| {
+            names
+                .iter()
+                .position(|n| n.eq_ignore_ascii_case("time") || n.eq_ignore_ascii_case("timestamp"))
+        });
+        if time.is_some_and(|i| i >= width) {
+            return Err("时间列超出范围".into());
+        }
+        let mut axis = if let Some(i) = time {
+            Axis::Time {
+                unix: names.remove(i).eq_ignore_ascii_case("timestamp"),
+                quantum: NS,
+            }
+        } else if self.rate.trim().is_empty() {
+            Axis::Index
+        } else {
+            let hz = self
+                .rate
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite() && *n > 0. && (10_000.0 / *n).is_finite())
+                .ok_or("采样率必须为正数；未知请留空")?;
+            Axis::Regular { hz }
+        };
+        if names.is_empty() {
+            return Err("至少选择一列数值".into());
+        }
+        let mut x = Vec::new();
+        let mut values = vec![Vec::new(); names.len()];
+        for (line, row) in rows.into_iter().skip(usize::from(self.header)) {
+            if row.len() != width {
+                return Err(format!(
+                    "第 {line} 行：需要 {width} 列，实际 {} 列",
+                    row.len()
+                ));
+            }
+            let mut ts = x.len() as i64;
+            let mut col = 0;
+            for (i, cell) in row.iter().enumerate() {
+                let s = cell.trim();
+                let err = || format!("第 {line} 行第 {} 列：无效数值", i + 1);
+                if time == Some(i) {
+                    ts = decimal(s, 9).ok_or_else(err)?;
+                    if let Axis::Time {
+                        ref mut quantum, ..
+                    } = axis
+                    {
+                        let precision = s.split_once('.').map_or(0, |(_, p)| p.len().min(9));
+                        *quantum = (*quantum).min(10_i64.pow(9 - precision as u32));
+                    }
+                    if x.last().is_some_and(|last| *last > ts) {
+                        return Err(format!("第 {line} 行第 {} 列：时间倒序", i + 1));
+                    }
+                } else {
+                    let value = if s.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            s.parse::<f64>()
+                                .ok()
+                                .filter(|n| n.is_finite())
+                                .ok_or_else(err)?,
+                        )
+                    };
+                    values[col].push(value);
+                    col += 1;
+                }
+            }
+            x.push(ts);
+        }
+        if x.is_empty() {
+            return Err("缺少数据行".into());
+        }
+        let data = Dataset {
+            axis,
+            x,
+            names,
+            values,
+        };
+        let (start, end) = data.extent();
+        if end == i64::MAX || end.checked_sub(start).is_none() {
+            return Err("时间跨度超出范围".into());
+        }
+        Ok(data)
+    }
+}
+
+// Skip physical metadata lines first, then parse quoted CSV records. Keep source locations.
+fn records(src: &str, start: usize) -> Result<Vec<(usize, Vec<String>)>, String> {
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut field = String::new();
+    let (mut line, mut origin) = (start, start);
+    let mut chars = src.chars().peekable();
+    let (mut quoted, mut closed) = (false, false);
+    while let Some(c) = chars.next() {
+        if quoted {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    quoted = false;
+                    closed = true
+                }
+            } else {
+                if c == '\n' {
+                    line += 1
+                };
+                field.push(c)
+            }
+            continue;
+        }
+        if c == ',' || c == '\n' || c == '\r' {
+            row.push(std::mem::take(&mut field));
+            closed = false;
+            if row.len() > 64 {
+                return Err("预览最多 64 列".into());
+            }
+            if c != ',' {
+                if c == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                rows.push((origin, std::mem::take(&mut row)));
+                line += 1;
+                origin = line;
+                if rows.len() > 10_001 {
+                    return Err("预览最多 10000 个样本".into());
+                }
+            }
+        } else if c == '"' && field.is_empty() && !closed {
+            quoted = true
+        } else if c == '"' || closed {
+            return Err(format!("第 {line} 行：引号位置无效"));
+        } else {
+            field.push(c)
+        }
+    }
+    if quoted {
+        return Err(format!("第 {origin} 行：引号未闭合"));
+    }
+    if !field.is_empty() || !row.is_empty() || closed {
+        row.push(field);
+        rows.push((origin, row))
+    }
+    Ok(rows)
+}
+
+#[derive(Default, Debug)]
+pub(super) struct Preview {
+    pub revision: u64,
+    pub ready: Option<(u64, Dataset)>,
+    pub error: Option<String>,
+}
+impl Preview {
+    pub fn invalidate(&mut self) {
+        self.revision += 1;
+        self.ready = None;
+        self.error = None;
+    }
+    pub fn resolve(&mut self, id: u64, result: Result<Dataset, String>) {
+        if id != self.revision {
+            return;
+        }
+        match result {
+            Ok(data) => {
+                self.ready = Some((id, data));
+                self.error = None;
+            }
+            Err(msg) => {
+                self.error = Some(msg);
+                self.ready = None;
+            }
+        }
+    }
+    pub fn take(&mut self) -> Option<Dataset> {
+        let (token, data) = self.ready.take()?;
+        if token != self.revision {
+            return None;
+        }
+        self.revision += 1;
+        Some(data)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Source {
+    pub endpoint: String,
+    pub route: String,
+    pub binding: u64,
+    pub revision: u64,
+    pub epoch: u64,
+    pub channel: String,
+}
+impl Source {
+    pub fn demo() -> Self {
+        Self {
+            endpoint: "Mock / gateway".into(),
+            route: "lab/a/data".into(),
+            binding: 1,
+            revision: 1,
+            epoch: 1,
+            channel: "temp".into(),
+        }
+    }
+}
+#[derive(Debug, Clone)]
+pub(super) struct Line {
+    pub col: usize,
+    pub visible: bool,
+    pub delta: i64,
+}
+impl Line {
+    fn new(col: usize) -> Self {
+        Self {
+            col,
+            visible: true,
+            delta: 0,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Chart {
+    pub lines: Vec<Line>,
+    pub range: (i64, i64),
+    pub offsets: bool,
+    pub configure: bool,
+    pub shared: bool,
+    pub height: f32,
+    pub history: Vec<(i64, i64)>,
+    pub error: Option<String>,
+    pub selection: Option<(i64, i64)>,
+    pub scale: f64,
+}
+impl Chart {
+    pub fn new(data: &Dataset, cols: impl Iterator<Item = usize>) -> Self {
+        Self {
+            lines: cols.take(MAX_TRACES).map(Line::new).collect(),
+            range: data.extent(),
+            offsets: false,
+            configure: false,
+            shared: false,
+            height: 178.,
+            history: vec![],
+            error: None,
+            selection: None,
+            scale: 1.0,
+        }
+    }
+    pub fn assign(&mut self, col: usize) {
+        self.error = None;
+        if let Some(i) = self.lines.iter().position(|l| l.col == col) {
+            self.lines.remove(i);
+        } else if self.lines.len() == MAX_TRACES {
+            self.error = Some("每图限 4 条。请先移除一条，或新建分图。".into())
+        } else {
+            self.lines.push(Line::new(col))
+        }
+    }
+    pub fn edit(&mut self, axis: &Axis, col: usize, input: &str) -> Result<(), String> {
+        let proposed = axis.offset(input)?;
+        let l = self
+            .lines
+            .iter_mut()
+            .find(|l| l.col == col)
+            .ok_or("通道已移除")?;
+        l.delta = proposed;
+        Ok(())
+    }
+    pub fn navigate(&mut self, new: (i64, i64)) {
+        if new.0 >= new.1 || new == self.range {
+            return;
+        }
+        if self.history.len() >= 32 {
+            self.history.remove(0);
+        }
+        self.history.push(self.range);
+        self.range = new;
+        self.selection = None;
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Document {
+    pub data: Dataset,
+    pub charts: Vec<Chart>,
+    pub linked: bool,
+    pub source: Option<Source>,
+    pub paused: bool,
+    pub generation: u64,
+    pub output: Option<String>,
+    pub running: bool,
+    pub speed: f64,
+    pub repeat: bool,
+    pub follow: bool,
+}
+impl Document {
+    pub fn build(data: Dataset) -> Self {
+        let len = data.names.len();
+        let mut charts = vec![Chart::new(&data, 0..len)];
+        if len > 4 {
+            charts.push(Chart::new(&data, 4..len));
+        }
+        Self {
+            data,
+            charts,
+            linked: false,
+            source: None,
+            paused: false,
+            generation: 0,
+            output: None,
+            running: false,
+            speed: 1.,
+            repeat: false,
+            follow: false,
+        }
+    }
+    pub fn live() -> Self {
+        let mut d = Self::build(Dataset {
+            axis: Axis::Regular { hz: 10. },
+            x: vec![0],
+            names: vec!["temp".into()],
+            values: vec![vec![None]],
+        });
+        d.source = Some(Source::demo());
+        d.follow = true;
+        d
+    }
+    // Only previously decoded, scope-checked mock samples are accepted here.
+    pub fn receive(&mut self, src: &Source, epoch: u64, value: f64) {
+        if self.source.as_ref() != Some(src) || epoch != self.generation || !value.is_finite() {
+            return;
+        }
+        let x = self.data.x.last().copied().unwrap_or(-1) + 1;
+        self.data.x.push(x);
+        self.data.values[0].push(Some(value));
+        if self.data.x.len() > 2000 {
+            self.data.x.remove(0);
+            self.data.values[0].remove(0);
+        }
+        if self.follow && !self.paused {
+            self.latest()
+        }
+    }
+    pub fn latest(&mut self) {
+        self.follow = true;
+        let (base, end) = self.data.extent();
+        for chart in &mut self.charts {
+            chart.range = (base.max(end - 100), end);
+        }
+    }
+    pub fn navigate(&mut self, index: usize, start: i64, end: i64) {
+        self.follow = false;
+        let bounds = self.data.extent();
+        let new = (start.max(bounds.0), end.min(bounds.1));
+        for (i, c) in self.charts.iter_mut().enumerate() {
+            if self.linked || index == i {
+                c.navigate(new)
+            }
+        }
+        self.output = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> Import {
+        Import {
+            raw: "sensor\n100 Hz\nRed,Blue\n10,1\n20,2\n,3\n40,4\n50,5".into(),
+            skip: "2".into(),
+            rate: "100".into(),
+            header: true,
+            time_column: None,
+        }
+    }
+    #[test]
+    fn csv_preview_transaction() {
+        let mut preview = Preview::default();
+        let data = fixture().parse().unwrap();
+        assert_eq!(data.names, ["Red", "Blue"]);
+        let old = preview.revision;
+        preview.invalidate();
+        preview.resolve(old, Ok(data));
+        assert!(preview.take().is_none());
+        preview.resolve(preview.revision, fixture().parse());
+        assert_eq!(preview.take().unwrap().x.len(), 5);
+        assert!(preview.take().is_none());
+        let mut f = fixture();
+        f.raw = f.raw.replace("40", "bad");
+        assert!(f.parse().unwrap_err().contains("第 7 行第 1 列"));
+        for bad in ["a,a\n1,2", "Time,A\n2,9\n1,3", "a\nNaN", "a\n", "a\n1,2"] {
+            f.skip = "0".into();
+            f.raw = bad.into();
+            assert!(f.parse().is_err());
+        }
+        assert_eq!(
+            records("\"a,b\",\"quoted\nfield\"\r\n1,2", 1).unwrap()[1].0,
+            3
+        );
+    }
+    #[test]
+    fn raw_window_not_decimated() {
+        let data = Import {
+            raw: "X\n99\n-2\n\"\"\n4\n1\n88".into(),
+            skip: "0".into(),
+            ..fixture()
+        }
+        .parse()
+        .unwrap();
+        let w = data.window(0, (1, 5), 0);
+        assert_eq!(
+            (w.stats.n, w.stats.min, w.stats.max, w.stats.mean),
+            (3, -2., 4., 1.)
+        );
+        assert!(w.points[1].2);
+        assert_eq!(data.window(0, (2, 3), 0).stats.n, 0);
+        assert_eq!(data.window(0, (3, 4), 0).stats.min, 4.);
+    }
+    #[test]
+    fn offset_atomic_and_scoped() {
+        let data = fixture().parse().unwrap();
+        let mut a = Chart::new(&data, 0..2);
+        let b = Chart::new(&data, 0..2);
+        a.edit(&data.axis, 0, "+8").unwrap();
+        assert_eq!(data.axis.display(8), "0.0800 s");
+        for bad in ["3.2", "1001", "-", "999999999999999999999999"] {
+            assert!(a.edit(&data.axis, 0, bad).is_err());
+        }
+        assert_eq!(a.lines[0].delta, 8);
+        assert_eq!(b.lines[0].delta, 0);
+        for (shift, mean) in [(0, 30.), (1, 15.), (-1, 45.)] {
+            assert_eq!(data.window(0, (1, 4), shift).stats.mean, mean)
+        }
+        let tm = Axis::Time {
+            unix: false,
+            quantum: 1000,
+        };
+        assert_eq!(tm.offset("0.125"), Ok(125000));
+        assert!(tm.offset("0.0001").is_err());
+        assert!(Axis::Index.offset("1.2").is_err());
+    }
+    #[test]
+    fn visibility_does_not_release_slot() {
+        let data = Import::sample().parse().unwrap();
+        let mut a = Chart::new(&data, 0..4);
+        a.lines[0].visible = false;
+        a.assign(4);
+        assert_eq!(a.lines.len(), 4);
+        assert!(a.error.is_some());
+        a.assign(0);
+        a.assign(4);
+        assert_eq!(a.lines.last().unwrap().col, 4);
+    }
+    #[test]
+    fn live_revision_race() {
+        let mut d = Document::live();
+        let mut src = Source::demo();
+        src.route = "lab/b/data".into();
+        d.receive(&src, 0, 1.);
+        src = Source::demo();
+        src.revision += 1;
+        d.receive(&src, 0, 2.);
+        d.receive(&Source::demo(), 1, 3.);
+        assert_eq!(d.data.x.len(), 1);
+        d.receive(&Source::demo(), 0, 4.);
+        assert_eq!(d.data.values[0][1], Some(4.));
+    }
+    #[test]
+    fn analysis_raw_export() {
+        let data = fixture().parse().unwrap();
+        assert_eq!(
+            data.slice_csv(0, (1, 4), 1),
+            "Time,\"Red\"\n0,10\n0.01,20\n0.02,\n"
+        );
+        let stamp = Import {
+            raw: "Timestamp,V\n1704067200.000,5\n1704067200.125,8".into(),
+            skip: "0".into(),
+            ..fixture()
+        }
+        .parse()
+        .unwrap();
+        assert_eq!(stamp.x[1] - stamp.x[0], 125_000_000);
+        assert!(
+            stamp
+                .slice_csv(0, stamp.extent(), 0)
+                .contains("1704067200.125000000,8")
+        );
+    }
+}
