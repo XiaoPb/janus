@@ -2,6 +2,9 @@ use std::time::Instant;
 
 use thiserror::Error;
 
+mod source;
+pub use source::{LiveSource, PlotSource, SessionKey};
+
 pub type DeviceId = u64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +19,7 @@ pub enum TransportType {
     BleNative,
     BleAt,
     Tcp,
+    Mqtt,
     CsvReplay,
 }
 
@@ -116,6 +120,7 @@ mod tests {
             TransportType::BleNative,
             TransportType::BleAt,
             TransportType::Tcp,
+            TransportType::Mqtt,
             TransportType::CsvReplay,
         ];
         let unique: HashSet<_> = kinds.into_iter().collect();
