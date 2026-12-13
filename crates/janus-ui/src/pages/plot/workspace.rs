@@ -2070,14 +2070,11 @@ fn render_chart(
             .filter(|&col| !c.lines.iter().any(|l| l.col == col))
             .collect();
         if let Some((old, new)) = c.replacement {
-            let mut choose = row()
-                .gap_1()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
-                    "{} {}  →  {}",
-                    if en { "Replace" } else { "替换" },
-                    d.data.names[old],
-                    d.data.names[new]
-                )));
+            let mut choose = row().gap_1().child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(add_chart::preview(d, c, old, new, en)),
+            );
             for col in candidates {
                 let control = button(
                     &format!("{prefix}-pick-{col}"),
@@ -2128,7 +2125,13 @@ fn render_chart(
                     ),
             );
         } else {
-            body = body.child(add_chart::assignments(d, c, Some(id), t, en, cx));
+            body = body
+                .child(div().text_sm().text_color(rgb(t.ink_muted)).child(if en {
+                    "Hidden channels still count toward the four-channel limit."
+                } else {
+                    "每图最多 4 个通道，隐藏仍占用名额。"
+                }))
+                .child(add_chart::assignments(d, c, Some(id), t, en, cx));
         }
         let mut axis = row().child(button(
             &format!("{prefix}-share"),
@@ -2622,7 +2625,13 @@ pub fn render(
     let t = context.tokens;
     let en = context.language == janus_services::Language::English;
     let mut root = div()
-        .id("plot-scroll")
+        .id(if w.current().is_some_and(|doc| doc.draft.is_some()) {
+            "plot-draft-scroll"
+        } else if w.current().is_some() {
+            "plot-scroll"
+        } else {
+            "plot-source-scroll"
+        })
         .size_full()
         .overflow_y_scroll()
         .flex()
@@ -2932,6 +2941,16 @@ pub fn render(
         return root
             .child(add_chart::panel(d, draft, t, en, cx))
             .into_any_element();
+    }
+    // Separate the draft scroll from the per-document chart viewport. Reveal once
+    // on commit, accounting for optional rows and an open CSV snapshot below it.
+    root = root.track_scroll(&d.chart_scroll);
+    if let Some(index) = d.reveal_chart.take() {
+        let prior = 2
+            + usize::from(d.playback_tools || d.running)
+            + usize::from(d.notice.is_some())
+            + usize::from(w.error.is_some());
+        d.chart_scroll.scroll_to_item(prior + index);
     }
     for id in 0..d.charts.len() {
         root = root.child(render_chart(id, d, w, y, t, en, cx));

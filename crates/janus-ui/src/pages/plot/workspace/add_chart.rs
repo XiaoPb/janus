@@ -158,33 +158,8 @@ pub(super) fn assignments(
         .flex_col();
     for (col, name) in doc.data.names.iter().enumerate() {
         let slot = draft.lines.iter().position(|l| l.col == col);
-        let visible = slot
-            .filter(|&i| draft.lines[i].visible)
-            .map(|i| draft.lines[..i].iter().filter(|l| l.visible).count());
-        let axis = match (visible, en, draft.shared) {
-            (None, _, _) => "—".to_owned(),
-            (Some(_), true, true) => "Shared".into(),
-            (Some(_), false, true) => "共轴".into(),
-            (Some(i), _, false) => format!(
-                "{} {}",
-                match (en, i % 2) {
-                    (true, 0) => "Left",
-                    (true, _) => "Right",
-                    (false, 0) => "左轴",
-                    (false, _) => "右轴",
-                },
-                i / 2 + 1
-            ),
-        };
-        let units = if doc.is_example && matches!(name.as_str(), "Green" | "IR" | "Red" | "Blue") {
-            "ADC"
-        } else if doc.is_example && matches!(name.as_str(), "AccX" | "AccY" | "AccZ") {
-            "g"
-        } else {
-            name.strip_suffix(']')
-                .and_then(|s| s.rsplit_once('['))
-                .map_or("—", |(_, u)| u)
-        };
+        let axis = axis_label(draft, slot, draft.shared, en);
+        let units = units(doc, name);
         let control = button(
             &format!("select-{id:?}-{col}"),
             format!(
@@ -284,4 +259,55 @@ pub(super) fn assignments(
         .child(heading)
         .child(columns)
         .into_any_element()
+}
+
+fn axis_label(draft: &Chart, slot: Option<usize>, shared: bool, en: bool) -> String {
+    let visible = slot
+        .filter(|&i| draft.lines[i].visible)
+        .map(|i| draft.lines[..i].iter().filter(|l| l.visible).count());
+    match (visible, en, shared) {
+        (None, _, _) => "—".to_owned(),
+        (Some(_), true, true) => "Shared".into(),
+        (Some(_), false, true) => "共轴".into(),
+        (Some(i), _, false) => side(i, en),
+    }
+}
+fn units<'a>(doc: &Document, name: &'a str) -> &'a str {
+    if doc.is_example && matches!(name, "Green" | "IR" | "Red" | "Blue") {
+        "ADC"
+    } else if doc.is_example && matches!(name, "AccX" | "AccY" | "AccZ") {
+        "g"
+    } else {
+        name.strip_suffix(']')
+            .and_then(|s| s.rsplit_once('['))
+            .map_or("—", |(_, u)| u)
+    }
+}
+// Applying a replacement always returns to independent axes and reveals the new trace.
+pub(super) fn preview(doc: &Document, chart: &Chart, old: usize, new: usize, en: bool) -> String {
+    let slot = chart.lines.iter().position(|l| l.col == old).unwrap();
+    let i = chart.lines[..slot].iter().filter(|l| l.visible).count();
+    let axis = side(i, en);
+    let name = &doc.data.names[new];
+    format!(
+        "{} {} [{}]  →  {} [{}] · {}",
+        if en { "Replace" } else { "替换" },
+        doc.data.names[old],
+        units(doc, &doc.data.names[old]),
+        name,
+        units(doc, name),
+        axis
+    )
+}
+fn side(i: usize, en: bool) -> String {
+    format!(
+        "{} {}",
+        match (en, i % 2) {
+            (true, 0) => "Left",
+            (true, _) => "Right",
+            (false, 0) => "左轴",
+            (false, _) => "右轴",
+        },
+        i / 2 + 1
+    )
 }

@@ -706,6 +706,8 @@ impl Chart {
 
 #[derive(Debug)]
 pub(super) struct Document {
+    pub chart_scroll: gpui_kit::ScrollHandle,
+    pub reveal_chart: std::cell::Cell<Option<usize>>,
     pub data: Dataset,
     pub charts: Vec<Chart>,
     pub draft: Option<Chart>,
@@ -741,6 +743,8 @@ impl Document {
         Self {
             data,
             charts,
+            chart_scroll: Default::default(),
+            reveal_chart: Default::default(),
             draft: None,
             linked: false,
             source: None,
@@ -799,6 +803,7 @@ impl Document {
         } else {
             self.data.extent()
         };
+        self.reveal_chart.set(Some(self.charts.len()));
         self.charts.push(chart);
         true
     }

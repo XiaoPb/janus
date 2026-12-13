@@ -41,6 +41,21 @@ const SCENES: &[&str] = &[
 
 fn input(id: &str) -> Import {
     let mut file = Import::sample();
+    // Reorder complete synthetic columns for the R5 atlas, not imported files.
+    file.raw = file
+        .raw
+        .lines()
+        .enumerate()
+        .map(|(i, row)| {
+            if i < 2 {
+                return row.to_owned();
+            }
+            let mut fields = row.split(',').collect::<Vec<_>>();
+            fields[..3].rotate_right(1);
+            fields.join(",")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     match id {
         "plot-error" => {
             file.raw = file
@@ -108,7 +123,7 @@ fn stage_chart(doc: &mut Document, id: &str) -> bool {
         "plot-offset" => first.offsets = true,
         "plot-aligned" => {
             first.offsets = true;
-            if first.edit(&doc.data.axis, 0, "8").is_err() {
+            if first.edit(&doc.data.axis, 1, "8").is_err() {
                 return false;
             }
         }
@@ -138,7 +153,7 @@ fn stage_chart(doc: &mut Document, id: &str) -> bool {
             let Some(draft) = doc.draft.as_mut() else {
                 return false;
             };
-            draft.assign(2);
+            draft.assign(0);
             draft.assign(4);
         }
         "plot-three" => {
@@ -307,13 +322,18 @@ mod tests {
             match *id {
                 "plot-switch" => {
                     assert_eq!(doc.charts[0].replacement, Some((3, 4)));
+                    assert_eq!(&doc.data.names[..4], ["Green", "Red", "IR", "Blue"]);
+                    assert_eq!(
+                        add_chart::preview(&doc, &doc.charts[0], 3, 4, false),
+                        "替换 Blue [ADC]  →  AccX [g] · 右轴 2"
+                    );
                     assert_eq!(doc.charts[0].lines[3].col, 3);
                 }
                 "plot-switched" => {
                     assert_eq!(doc.charts[0].replacement, None);
                     assert_eq!(doc.charts[0].lines[3].col, 4);
                 }
-                "plot-aligned" => assert_eq!(doc.charts[0].lines[0].delta, 8),
+                "plot-aligned" => assert_eq!(doc.charts[0].lines[1].delta, 8),
                 "plot-zoom" => assert!(doc.charts.iter().all(|c| c.range == (100, 300))),
                 "plot-independent" => assert_ne!(doc.charts[0].range, doc.charts[1].range),
                 "plot-limit" => assert_eq!(doc.charts[0].lines.len(), 4),
@@ -321,8 +341,16 @@ mod tests {
                     assert_eq!(doc.charts.len(), 2);
                     let draft = doc.draft.as_ref().unwrap();
                     assert_eq!(draft.lines.len(), 2);
-                    assert_eq!(draft.lines[0].col, 2);
+                    assert_eq!(draft.lines[0].col, 0);
                     assert_eq!(draft.lines[1].col, 4);
+                    doc.running = true;
+                    doc.elapsed = 1.25;
+                    assert_eq!(doc.reveal_chart.get(), None);
+                    assert!(doc.commit_chart());
+                    assert_eq!(doc.reveal_chart.take(), Some(2));
+                    assert_eq!(doc.reveal_chart.take(), None);
+                    assert!(doc.running);
+                    assert_eq!(doc.elapsed, 1.25);
                 }
                 "plot-three" => assert_eq!(doc.charts.len(), 3),
                 "plot-indexed" => assert_eq!(doc.data.axis, Axis::Index),
