@@ -57,6 +57,47 @@ pub struct DeviceWorkspace {
     last: Option<Instant>,
 }
 impl DeviceWorkspace {
+    pub fn is_modal(&self, kind: &str) -> bool {
+        self.active_tab(kind)
+            .and_then(|id| self.mock.sessions.get(&id))
+            .is_some_and(|s| s.panel.is_some())
+    }
+    pub fn escape_modal(
+        &mut self,
+        kind: &str,
+        window: &mut Window,
+        cx: &mut Context<JanusApp>,
+    ) -> bool {
+        let Some(id) = self.active_tab(kind) else {
+            return false;
+        };
+        let Some(s) = self.mock.sessions.get(&id).filter(|s| s.panel.is_some()) else {
+            return false;
+        };
+        self.action(id, s.epoch, Action::Dismiss, window, cx);
+        cx.notify();
+        true
+    }
+    pub fn prefill(&mut self, kind: &str, target: &str) -> bool {
+        let Some(i) = targets(kind)
+            .iter()
+            .position(|t| t.name.eq_ignore_ascii_case(target.trim()))
+        else {
+            return false;
+        };
+        let l = self.mock.land.entry(kind.into()).or_default();
+        if l.pending.is_some() {
+            return false;
+        }
+        l.selected = i;
+        l.active = None;
+        l.message = "";
+        l.empty = false;
+        l.query.clear();
+        self.searches.remove(kind);
+        true
+    }
+
     pub fn tabs(&self, kind: &str) -> Vec<(u64, String)> {
         self.mock
             .sessions
@@ -1088,6 +1129,16 @@ fn follow(f: &Fields) {
 mod defaults_tests {
     use super::*;
 
+    #[test]
+    fn recent_link_only_prefills_a_valid_target() {
+        let mut ui = DeviceWorkspace::default();
+        assert!(ui.prefill("uart", "com7"));
+        assert_eq!(ui.mock.land["uart"].selected, 1);
+        assert!(!ui.prefill("uart", "missing"));
+        assert!(ui.tabs("uart").is_empty());
+        assert!(!ui.is_modal("uart"));
+        assert!(ui.requests.is_empty());
+    }
     #[test]
     fn new_mock_session_copies_recording_and_display_defaults_without_touching_other_sessions() {
         let existing = Session::new(1, "uart", 0);
