@@ -55,6 +55,8 @@ pub struct Values {
     pub hex: bool,
     pub ending: usize,
     pub timestamp: bool,
+    #[serde(default)]
+    pub rx_only: bool,
     pub wrap: bool,
     pub scroll: bool,
     pub baud: u32,
@@ -100,6 +102,7 @@ impl Default for Values {
             hex: false,
             ending: 0,
             timestamp: true,
+            rx_only: false,
             wrap: true,
             scroll: true,
             baud: 115200,
@@ -138,7 +141,16 @@ impl Values {
                 contrast
             ),
             Language => copy!(english, utc, slash, twelve, millis),
-            Terminal => copy!(font, terminal_size, hex, ending, timestamp, wrap, scroll),
+            Terminal => copy!(
+                font,
+                terminal_size,
+                hex,
+                ending,
+                timestamp,
+                rx_only,
+                wrap,
+                scroll
+            ),
             Connection => copy!(baud, frame, flow, ble, tcp, mqtt),
             Plot => copy!(header, skip, stats, linked, window),
             Storage => copy!(path, lines, mib, raw, text),
@@ -293,6 +305,23 @@ pub fn copy_result(summary: &str, write: impl FnOnce(&str) -> Result<(), ()>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn terminal_scope_is_backward_compatible_and_isolated() {
+        let mut old = serde_json::to_value(Values::default()).unwrap();
+        old.as_object_mut().unwrap().remove("rx_only");
+        let mut values: Values = serde_json::from_value(old).unwrap();
+        assert!(!values.rx_only);
+        let mut draft = values.clone();
+        draft.rx_only = true;
+        values.copy_section(&draft, Connection);
+        assert!(!values.rx_only);
+        values.copy_section(&draft, Terminal);
+        assert!(values.rx_only);
+        assert_eq!(
+            values,
+            serde_json::from_str(&serde_json::to_string(&values).unwrap()).unwrap()
+        );
+    }
     #[test]
     fn settings_draft_isolation() {
         let mut p = Drafts::default();

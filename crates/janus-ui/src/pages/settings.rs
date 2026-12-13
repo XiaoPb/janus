@@ -354,6 +354,12 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                 l("prefs_show"),
                 l("prefs_hide")
             );
+            pair!(
+                rx_only,
+                l("prefs_log_scope"),
+                l("prefs_receive_only"),
+                l("prefs_receive_and_send")
+            );
             pair!(wrap, l("prefs_wrap_lines"), l("prefs_on"), l("prefs_off"));
             pair!(
                 scroll,

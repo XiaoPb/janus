@@ -268,6 +268,7 @@ fn sample_defaults(k: &str, target: usize, profile: Profile) -> MockDefaults {
         raw: true,
         text: false,
         stamp: true,
+        rx_only: false,
         hex: false,
         eol: match (k, target) {
             ("ble", 3) => 3,

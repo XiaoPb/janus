@@ -780,6 +780,8 @@ impl Render for JanusApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.devices_ui.ensure_searches(window, cx);
         if self.route.is_device() {
+            self.devices_ui
+                .sync_log(self.route.key(), &self.preferences, window, cx);
             let tabs = self.tabs();
             if let Some((_, name)) = tabs.items.iter().find(|(id, _)| Some(*id) == tabs.selected) {
                 self.input.remember(self.route, name);
