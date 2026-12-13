@@ -849,6 +849,7 @@ fn custom(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
             v.accent,
             v.custom_background.unwrap_or(t.background),
         ),
+        (w("高对比", "High contrast"), 2, 0, 0x000000),
     ]
     .into_iter()
     .enumerate()
@@ -856,7 +857,7 @@ fn custom(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
         presets =
             presets.child(
                 div()
-                    .w(px(114.))
+                    .w(px(101.))
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -865,7 +866,9 @@ fn custom(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
                             div()
                                 .h(px(5.))
                                 .w(px(43.))
-                                .bg(rgb(if i == 7 {
+                                .bg(rgb(if i == 8 {
+                                    0xffffff
+                                } else if i == 7 {
                                     v.accent_rgb()
                                 } else {
                                     COLORS[accent]
@@ -883,7 +886,8 @@ fn custom(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
                                 v.custom_accent = None;
                                 v.accent = accent;
                             }
-                            v.custom_background = Some(bg);
+                            v.contrast = i == 8;
+                            v.custom_background = (i != 8).then_some(bg);
                             v.theme = theme;
                             p.edits.clear(1);
                             p.edits.clear(2);
@@ -920,11 +924,26 @@ fn custom(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
             ),
         );
     }
+    colors = colors.child(
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(w("不透明度", "Opacity"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(appearance::entry(3, p, t, cx))
+                    .child("%"),
+            ),
+    );
     div().flex().flex_col().gap_2().child(div().flex().items_center().justify_between().child(caption(w("主题预设","Theme presets")))
-        .child(Button::new("back-appearance").outline().label(w("返回外观","Back to appearance")).disabled(p.edits.bad_colors()).on_click(cx.listener(|app,_,_,cx|{app.preferences.advanced=false;app.preferences.edits.close();cx.notify()}))))
+        .child(Button::new("back-appearance").outline().label(w("返回外观","Back to appearance")).disabled(p.edits.bad_custom()).on_click(cx.listener(|app,_,_,cx|{app.preferences.advanced=false;app.preferences.edits.close();cx.notify()}))))
         .child(group(&t).child(presets))
         .child(caption(w("自定义 · 颜色与背景","Custom colors and background")))
-        .child(group(&t).child(colors).child(help(&t,w("点击色值编辑。底色与主题不匹配或启用高对比时回退默认色。","Edit a color value. Incompatible or high-contrast backgrounds use theme defaults.")))
+        .child(group(&t).child(colors).child(help(&t,w("不透明度仅混合应用内底色，不影响系统窗口。高对比时使用默认底色。","Opacity blends the app background only. High contrast uses the default background.")))
         .child(field(&t,IconId::WindowMaximize,w("窗口材质","Material"),w("不可用时回退纯色。","Solid fallback."),appearance::picker(true,p,en,t,cx)))
         .child(field(&t,IconId::Record,w("高对比度","High contrast"),w("增强文字与边框对比度。","Increase text and border contrast."),switch(w("高对比度","High contrast"),v.contrast,t,|d|d.contrast = !d.contrast,cx))))
 }

@@ -41,6 +41,8 @@ pub struct Values {
     pub compact: bool,
     pub size: u8,
     pub material: usize,
+    #[serde(default = "opaque")]
+    pub opacity: u8,
     pub reduce: bool,
     pub contrast: bool,
     pub english: bool,
@@ -72,6 +74,9 @@ pub struct Values {
     pub raw: bool,
     pub text: bool,
 }
+fn opaque() -> u8 {
+    100
+}
 impl Default for Values {
     fn default() -> Self {
         Self {
@@ -82,6 +87,7 @@ impl Default for Values {
             compact: false,
             size: 14,
             material: 0,
+            opacity: opaque(),
             reduce: false,
             contrast: false,
             english: false,
@@ -127,6 +133,7 @@ impl Values {
                 compact,
                 size,
                 material,
+                opacity,
                 reduce,
                 contrast
             ),
@@ -144,6 +151,7 @@ impl Values {
                 if !(10..=24).contains(&self.size)
                     || self.theme >= 3
                     || self.material >= 4
+                    || self.opacity > 100
                     || [self.custom_accent, self.custom_background]
                         .into_iter()
                         .flatten()

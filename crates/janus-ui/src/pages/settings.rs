@@ -245,7 +245,13 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
         div()
             .text_size(px(22.))
             .font_weight(FontWeight::BOLD)
-            .child(if section == About {
+            .child(if section == Appearance && prefs.advanced {
+                if locale == "en" {
+                    "Theme and material"
+                } else {
+                    "主题与材质"
+                }
+            } else if section == About {
                 if locale == "en" {
                     "About & updates"
                 } else {
@@ -536,9 +542,9 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
         let dirty = state.dirty(section) || invalid;
         let result = if invalid {
             Err(if locale == "en" {
-                "Enter 10–24 px or #RRGGBB."
+                "Use 10–24 px, #RRGGBB or 0–100% opacity."
             } else {
-                "字号应为 10–24 的整数，颜色应为 #RRGGBB。"
+                "字号限 10–24，颜色用 #RRGGBB，不透明度限 0–100 的整数。"
             })
         } else {
             state.draft.validate(section)

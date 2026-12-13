@@ -2,13 +2,13 @@ use super::*;
 use crate::components::app_icon::{Icon, IconId};
 #[derive(Default)]
 pub(super) struct Edits {
-    input: [Option<Entity<InputState>>; 3],
-    bad: [bool; 3],
+    input: [Option<Entity<InputState>>; 4],
+    bad: [bool; 4],
     menu: Option<bool>,
 }
 impl Edits {
-    pub(super) fn bad_colors(&self) -> bool {
-        self.bad[1] || self.bad[2]
+    pub(super) fn bad_custom(&self) -> bool {
+        self.bad[1..].contains(&true)
     }
     pub(super) fn close(&mut self) {
         self.menu = None;
@@ -35,11 +35,28 @@ impl Values {
                 t.background = bg;
             }
         }
+        // Blend the Janus background into its own surface. This changes neither the
+        // OS window alpha nor the contrast of text or controls above the surface.
+        if self.opacity < 100 && !self.contrast {
+            let alpha = u32::from(self.opacity);
+            let channel = |shift: u32| {
+                let front = (t.background >> shift) & 255;
+                let back = (t.surface >> shift) & 255;
+                ((front * alpha + back * (100 - alpha) + 50) / 100) << shift
+            };
+            t.background = channel(16) | channel(8) | channel(0);
+        }
         t.with_appearance(self.accent_rgb(), self.contrast)
     }
     fn edit(&mut self, i: usize, s: &str) -> Option<()> {
         let s = s.trim();
-        if i == 0 {
+        if i == 3 {
+            let n = s.strip_suffix('%').unwrap_or(s).trim();
+            if !n.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            self.opacity = n.parse::<u8>().ok().filter(|&n| n <= 100)?;
+        } else if i == 0 {
             if !s.bytes().all(|c| c.is_ascii_digit()) {
                 return None;
             }
@@ -69,17 +86,25 @@ pub(super) fn entry(
     let v = &p.state.draft;
     let label = match i {
         0 => v.size.to_string(),
+        3 => v.opacity.to_string(),
         1 => format!("#{:06X}", v.accent_rgb()),
         _ => format!("#{:06X}", v.custom_background.unwrap_or(t.background)),
     };
-    let width = px(if i == 0 { 66. } else { 114. });
+    let width = px(if i == 0 || i == 3 { 66. } else { 114. });
     if let Some(input) = &p.edits.input[i] {
         return div()
             .w(width)
             .border_1()
             .rounded_md()
             .border_color(rgb(if p.edits.bad[i] { t.danger } else { t.line }))
-            .child(Input::new(input).aria_label(["px", "Accent #RRGGBB", "Background #RRGGBB"][i]))
+            .child(Input::new(input).aria_label(
+                [
+                    "px",
+                    "Accent #RRGGBB",
+                    "Background #RRGGBB",
+                    "Background opacity %",
+                ][i],
+            ))
             .into_any_element();
     }
     Button::new(("appearance-edit", i))
@@ -211,6 +236,36 @@ mod tests {
             Tokens::LIGHT.background
         );
         v.custom_accent = Some(0x1000000);
+        assert!(v.validate(Appearance).is_err());
+    }
+
+    #[test]
+    fn opacity_roundtrips_and_blends_only_window_background() {
+        let mut old = serde_json::to_value(Values::default()).unwrap();
+        old.as_object_mut().unwrap().remove("opacity");
+        let mut v: Values = serde_json::from_value(old).unwrap();
+        assert_eq!(v.opacity, 100);
+        for base in [Tokens::LIGHT, Tokens::DARK] {
+            v.edit(3, "100%").unwrap();
+            assert_eq!(v.appearance_tokens(base).background, base.background);
+            v.edit(3, "0").unwrap();
+            assert_eq!(v.appearance_tokens(base).background, base.surface);
+            v.edit(3, "50%").unwrap();
+            assert_ne!(v.appearance_tokens(base).background, base.background);
+            assert_ne!(v.appearance_tokens(base).background, base.surface);
+            v.contrast = true;
+            assert_eq!(v.appearance_tokens(base).background, base.background);
+            v.contrast = false;
+        }
+        for invalid in ["-1", "101", "88.5", "%", "100%%", ""] {
+            assert!(v.edit(3, invalid).is_none());
+            assert_eq!(v.opacity, 50);
+        }
+        assert_eq!(
+            v,
+            serde_json::from_str::<Values>(&serde_json::to_string(&v).unwrap()).unwrap()
+        );
+        v.opacity = 101;
         assert!(v.validate(Appearance).is_err());
     }
 }
