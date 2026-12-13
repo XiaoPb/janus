@@ -12,7 +12,7 @@ use gpui_kit::{
     KeyDownEvent, ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement,
     Styled, Window,
     base::input::{InputEvent, InputState},
-    component::{button::{Button, ButtonVariants}, input::Input},
+    component::{Sizable, Size, button::{Button, ButtonVariants}, input::Input},
     div, px, rgb,
 };
 use std::{cell::Cell, collections::BTreeMap, rc::Rc, time::Duration};
@@ -683,6 +683,8 @@ fn button(
     f: impl Fn(&mut PlotWorkspace, &mut Window, &mut Cx<'_>) + 'static,
 ) -> Button {
     Button::new(SharedString::from(format!("analysis-{id}")))
+        .with_size(Size::Small)
+        .ghost()
         .label(title.into())
         .on_click(cx.listener(move |app, _, w, cx| {
             f(&mut app.plot_workspace, w, cx);
@@ -1352,8 +1354,8 @@ fn chart_canvas(
             )
     };
     pane.w_full()
-        .h(px(if overview { 34. } else { c.height }))
-        .bg(rgb(t.background))
+        .h(px(if overview { 16. } else { c.height }))
+        .bg(rgb(if overview { t.accent_soft } else { t.surface }))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |app, e: &MouseDownEvent, window, cx| {
@@ -1439,6 +1441,190 @@ fn chart_canvas(
         .child(draw)
         .into_any_element()
 }
+fn concise(v: f64) -> String {
+    if !v.is_finite() {
+        return "—".into();
+    }
+    if v == 0. {
+        return "0".into();
+    }
+    if v.abs() >= 10000. || v.abs() < 0.001 {
+        return format!("{v:.1e}");
+    }
+    let precision = if v.abs() >= 100. { 1 } else { 3 };
+    format!("{v:.precision$}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_owned()
+}
+fn tick_label(axis: &Axis, x: i64) -> String {
+    match axis {
+        Axis::Time { unix: true, .. } => format!("{}s", x.div_euclid(1_000_000_000)),
+        Axis::Time { .. } => format!("{}s", concise(x as f64 / 1e9)),
+        Axis::Index => x.to_string(),
+        Axis::Regular { hz } => format!("{}s", concise(x as f64 / hz)),
+    }
+}
+fn title_for_chart(d: &Document, id: usize, en: bool) -> String {
+    let labels: Vec<_> = d.charts[id]
+        .lines
+        .iter()
+        .map(|l| d.data.names[l.col].as_str())
+        .collect();
+    let tag = if !labels.is_empty()
+        && labels
+            .iter()
+            .all(|v| matches!(*v, "IR" | "Green" | "Red" | "Blue"))
+    {
+        if en { "Optical" } else { "光学信号" }
+    } else if !labels.is_empty() && labels.iter().all(|v| v.starts_with("Acc")) {
+        if en {
+            "Acceleration"
+        } else {
+            "三轴加速度"
+        }
+    } else if labels.len() == 1 {
+        labels[0]
+    } else if en {
+        "Comparison"
+    } else {
+        "通道对比"
+    };
+    format!(
+        "{} {}  {}",
+        if en { "Chart" } else { "图" },
+        id + 1,
+        tag.chars().take(18).collect::<String>()
+    )
+}
+fn scale_labels(stats: Stats, c: &Chart, color: u32) -> gpui_kit::Div {
+    let (lo, hi) = c.fixed.unwrap_or((stats.min, stats.max));
+    let mid = lo * 0.5 + hi * 0.5;
+    let half = if lo == hi {
+        (lo.abs() * 0.05).max(0.5)
+    } else {
+        (hi * 0.5 - lo * 0.5) / if c.fixed.is_some() { 1. } else { 0.88 }
+    } / c.scale;
+    let mut side = div()
+        .w(px(43.))
+        .flex_none()
+        .flex()
+        .flex_col()
+        .justify_between()
+        .h(px(c.height))
+        .text_size(px(10.))
+        .text_color(rgb(color));
+    for v in [mid + half, mid, mid - half] {
+        side = side.child(
+            div()
+                .truncate()
+                .child(if stats.n == 0 && c.fixed.is_none() {
+                    "—".into()
+                } else {
+                    concise(v)
+                }),
+        );
+    }
+    side
+}
+fn plot_frame(
+    d: &Document,
+    id: usize,
+    w: &PlotWorkspace,
+    t: Tokens,
+    en: bool,
+    cx: &mut Cx<'_>,
+) -> gpui_kit::Div {
+    let c = &d.charts[id];
+    let data = &d.data;
+    let (lo, hi) = c.range;
+    let mut left = div().flex();
+    let mut right = div().flex();
+    let mut scales = vec![];
+    for line in c.lines.iter().filter(|l| l.visible) {
+        let stats = data.window(line.col, c.range, line.delta).stats;
+        let color = channel_color(&t, line.col);
+        scales.push((stats, color));
+    }
+    if c.fixed.is_some() || c.shared {
+        let mut total = Stats::default();
+        for (stats, _) in &scales {
+            if stats.n == 0 {
+                continue;
+            }
+            if total.n == 0 {
+                total = *stats;
+            } else {
+                total.min = total.min.min(stats.min);
+                total.max = total.max.max(stats.max);
+            }
+        }
+        scales = vec![(total, t.ink_muted)];
+    }
+    let n = scales.len();
+    for (i, (stats, color)) in scales.into_iter().enumerate() {
+        if i % 2 == 0 {
+            left = left.child(scale_labels(stats, c, color))
+        } else {
+            right = right.child(scale_labels(stats, c, color))
+        }
+    }
+    let mut ticks = div()
+        .flex()
+        .w_full()
+        .justify_between()
+        .text_size(px(10.))
+        .text_color(rgb(t.ink_muted));
+    let count = if matches!(data.axis, Axis::Time { unix: true, .. }) {
+        2
+    } else {
+        (hi - lo).min(6)
+    };
+    for k in 0..=count {
+        let x = lo + ((hi - lo) as i128 * k as i128 / count as i128) as i64;
+        ticks = ticks.child(tick_label(&data.axis, x));
+    }
+    let center = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .child(chart_canvas(data, c, id, t, false, &w.handles[id], cx))
+        .child(ticks);
+    let overview = div()
+        .flex()
+        .items_center()
+        .w_full()
+        .text_size(px(10.))
+        .text_color(rgb(t.ink_muted))
+        .child(
+            div()
+                .w(px((43 * n.div_ceil(2)) as f32))
+                .child(if en { "Extent" } else { "全局" }),
+        )
+        .child(div().flex_1().min_w_0().child(chart_canvas(
+            data,
+            c,
+            id,
+            t,
+            true,
+            &w.handles[id],
+            cx,
+        )))
+        .child(
+            div()
+                .w(px((43 * (n / 2).max(1)) as f32))
+                .text_right()
+                .child(tick_label(&data.axis, data.extent().1)),
+        );
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap_1()
+        .child(div().flex().w_full().child(left).child(center).child(right))
+        .child(overview)
+}
 fn render_chart(
     id: usize,
     d: &Document,
@@ -1454,13 +1640,16 @@ fn render_chart(
     let (a, b) = c.range;
     let span = b - a;
     let mut header = row()
-        .child(label(format!(
-            "{} {}   {}  –  {}",
-            if en { "Chart" } else { "图" },
-            id + 1,
-            axis.display(a),
-            axis.display(b)
-        )))
+        .gap_1()
+        .pb_1()
+        .border_b_1()
+        .border_color(rgb(t.line))
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_sm()
+                .child(title_for_chart(d, id, en)),
+        )
         .child(div().flex_1());
     header = header
         .child(button(
@@ -1493,11 +1682,17 @@ fn render_chart(
         ))
         .child(button(
             &format!("{prefix}-h"),
-            if en { "Height" } else { "图高" },
+            format!("{:.0} px", c.height),
             cx,
             move |w, _, _| {
                 let c = &mut w.current_mut().unwrap().charts[id];
-                c.height = if c.height < 230. { 285. } else { 178. };
+                c.height = if c.height < 170. {
+                    210.
+                } else if c.height < 250. {
+                    285.
+                } else {
+                    132.
+                };
             },
         ));
     if d.charts.len() > 1 {
@@ -1519,7 +1714,17 @@ fn render_chart(
             },
         ));
     }
-    let mut body = card(t).child(header);
+    header = header.child(button(
+        &format!("{prefix}-more"),
+        if en { "Tools" } else { "分析与导出" },
+        cx,
+        move |w, _, _| {
+            if let Some(d) = w.current_mut() {
+                d.charts[id].tools = !d.charts[id].tools;
+            }
+        },
+    ));
+    let mut body = card(t).p_2().gap_1().child(header);
     if c.configure {
         let mut choices = row();
         for (col, name) in d.data.names.iter().enumerate() {
@@ -1686,10 +1891,15 @@ fn render_chart(
             }
         },
     ));
-    body = body
-        .child(actions)
-        .child(chart_canvas(&d.data, c, id, t, false, &w.handles[id], cx))
-        .child(chart_canvas(&d.data, c, id, t, true, &w.handles[id], cx));
+    if c.tools {
+        body = body.child(actions);
+    }
+    let mut legend = div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .w_full()
+        .text_size(px(11.));
     if !c.lines.iter().any(|l| l.visible) {
         body = body.child(label(if en {
             "No visible curves. Add or show a channel."
@@ -1731,6 +1941,60 @@ fn render_chart(
         let tag = format!("{prefix}-{col}");
         let name = &d.data.names[col];
         let stats = d.data.window(col, c.range, line.delta).stats;
+        let color = channel_color(&t, col);
+        let mut metric = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .pr_2()
+            .min_w(px(306.))
+            .flex_1()
+            .text_size(px(11.));
+        metric = metric.child(
+            div().w(px(74.)).min_w_0().truncate().child(
+                button(
+                    &format!("{tag}-toggle"),
+                    format!("{} {}", if line.visible { "●" } else { "○" }, name),
+                    cx,
+                    move |w, _, _| {
+                        if let Some(doc) = w.current_mut()
+                            && let Some(l) = doc.charts[id].lines.iter_mut().find(|l| l.col == col)
+                        {
+                            l.visible = !l.visible;
+                        }
+                    },
+                )
+                .with_size(Size::XSmall)
+                .text_color(rgb(if line.visible { color } else { t.ink_muted })),
+            ),
+        );
+        if line.visible && d.show_stats {
+            let mut summary = vec![];
+            for (title, value) in [
+                ("n", stats.n as f64),
+                ("Min", stats.min),
+                ("Max", stats.max),
+                ("Mean", stats.mean),
+                ("Diff", stats.max - stats.min),
+            ] {
+                let v = if title == "n" {
+                    stats.n.to_string()
+                } else if stats.n == 0 {
+                    "—".to_owned()
+                } else {
+                    concise(value)
+                };
+                summary.push(format!("{title} {v}"));
+            }
+            metric = metric.child(
+                div()
+                    .text_size(px(10.))
+                    .min_w_0()
+                    .flex_1()
+                    .child(summary.join("   ")),
+            );
+        }
+        legend = legend.child(metric);
         let mut bar = row()
             .child(
                 div()
@@ -1807,7 +2071,9 @@ fn render_chart(
                 doc.output = Some(text);
             },
         ));
-        body = body.child(bar);
+        if c.tools || c.configure || c.offsets {
+            body = body.child(bar);
+        }
         if let Some(selection) = c.selection.filter(|_| line.visible) {
             body = body.child(div().text_color(rgb(t.accent)).child(label(format!(
                 "{} ΔX {}  ·  {}",if en{"Selection"}else{"选区"},
@@ -1896,7 +2162,9 @@ fn render_chart(
             body = body.child(editrow);
         }
     }
-    body.into_any_element()
+    body.child(legend)
+        .child(plot_frame(d, id, w, t, en, cx))
+        .into_any_element()
 }
 pub fn render(
     context: &PageContext<'_>,
@@ -1912,16 +2180,36 @@ pub fn render(
         .overflow_y_scroll()
         .flex()
         .flex_col()
-        .gap_3()
+        .gap_2()
         .p_2()
         .text_color(rgb(t.ink));
     let Some(d) = w.current() else {
         return root.child(source_page(w, t, en, cx)).into_any_element();
     };
     let mut header = row()
-        .child(label(
+        .gap_1()
+        .child(button(
+            "switch-source",
+            if en { "Sources" } else { "切换数据源" },
+            cx,
+            |w, _, _| {
+                w.entry = SourcePage::Choose;
+                w.select_tab(0)
+            },
+        ))
+        .child(button(
+            "open-file",
+            if en { "Open file" } else { "打开文件" },
+            cx,
+            |w, window, cx| {
+                w.entry = SourcePage::Csv;
+                w.select_tab(0);
+                w.preview(true, window, cx);
+            },
+        ))
+        .child(div().text_size(px(11.)).text_color(rgb(t.ink_muted)).child(
             if let Some((title, _)) = w.csv.documents.get(&w.active) {
-                title.clone()
+                title.chars().take(28).collect::<String>()
             } else {
                 d.source.as_ref().map(Source::caption).unwrap_or_default()
             },
