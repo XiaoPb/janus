@@ -2,7 +2,7 @@
 //! tooltip, focus ring, disabled semantics and hit area; glyph size is independent.
 //! Use the theme's foreground token via Styled::text_color, not a hardcoded fill.
 
-use gpui_kit::{IntoElement, StyleRefinement, Styled, Svg, px, svg};
+use gpui_kit::{App, Hsla, IntoElement, RenderOnce, StyleRefinement, Styled, Svg, Window, px, svg};
 
 /// Display these notices together when packaging Janus or building its About view.
 pub const REMIX_NOTICE: &str = include_str!("../../../../assets/icons/remix/NOTICE.md");
@@ -86,11 +86,20 @@ icon_map! {
 }
 
 /// Inline GPUI SVG: no filesystem, default icon pack or application asset-source setup.
+#[derive(IntoElement)]
 pub struct Icon(Svg);
 
 impl Icon {
     pub fn new(id: IconId) -> Self {
         Self(svg().data(id.bytes()).size(px(18.)).flex_none())
+    }
+
+    // gpui-pre's inline Svg::paint skips the draw entirely when its *own*
+    // text.color is absent. Resolve currentColor after the parent is styled,
+    // preserving explicit glyph colors and other caller-specified styles.
+    fn into_svg(mut self, inherited: Hsla) -> Svg {
+        self.0.text_style().color.get_or_insert(inherited);
+        self.0
     }
 }
 
@@ -100,11 +109,9 @@ impl Styled for Icon {
     }
 }
 
-impl IntoElement for Icon {
-    type Element = Svg;
-
-    fn into_element(self) -> Svg {
-        self.0
+impl RenderOnce for Icon {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        self.into_svg(window.text_style().color)
     }
 }
 
@@ -142,11 +149,23 @@ mod tests {
         for id in [IconId::Home, IconId::Close, IconId::Search] {
             for size in [16., 18., 20.] {
                 for ink in [0x18222b, 0xf4f7ff, 0x798392] {
-                    let _: Svg = Icon::new(id)
+                    let mut glyph = Icon::new(id)
                         .size(px(size))
                         .text_color(rgb(ink))
-                        .into_element();
+                        .into_svg(rgb(0x010203).into());
+                    assert_eq!(glyph.text_style().color, Some(rgb(ink).into()));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn uncolored_shell_glyphs_bind_the_visible_parent_ink() {
+        for &id in IconId::ALL {
+            for ink in [0x18222b, 0xf4f7ff, 0x0067bf, 0xffffff] {
+                let inherited = Hsla::from(rgb(ink));
+                let mut glyph = Icon::new(id).into_svg(inherited);
+                assert_eq!(glyph.text_style().color, Some(inherited), "{id:?}");
             }
         }
     }
