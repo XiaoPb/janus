@@ -278,6 +278,8 @@ fn palette(v: &Values, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
     for i in [3, 0, 4, 2, 5, 6, 7, 1, 8, 9] {
         let choose = move |app: &mut JanusApp, cx: &mut Cx<'_>| {
             app.preferences.state.draft.accent = i;
+            app.preferences.state.draft.custom_accent = None;
+            app.preferences.edits.clear(1);
             app.preferences.state.note = None;
             cx.notify()
         };
@@ -291,12 +293,16 @@ fn palette(v: &Values, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
                 .cursor_pointer()
                 .rounded_full()
                 .border_2()
-                .border_color(rgb(if i == v.accent { t.ink } else { t.surface }))
+                .border_color(rgb(if v.custom_accent.is_none() && i == v.accent {
+                    t.ink
+                } else {
+                    t.surface
+                }))
                 .focus(move |s| s.border_color(rgb(t.accent)))
                 .hover(move |s| s.border_color(rgb(t.ink_muted)))
                 .role(Role::RadioButton)
                 .aria_label(names[i])
-                .aria_selected(i == v.accent)
+                .aria_selected(v.custom_accent.is_none() && i == v.accent)
                 .tab_index(0)
                 .on_click(cx.listener(move |app, _, _, cx| choose(app, cx)))
                 .on_key_down(cx.listener(move |app, e: &KeyDownEvent, _, cx| {
@@ -329,7 +335,14 @@ fn palette(v: &Values, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
                         "For selection, primary actions and focus.",
                     ),
                 ))
-                .child(help(&t, names[v.accent])),
+                .child(help(
+                    &t,
+                    if v.custom_accent.is_some() {
+                        word(en, "自定义", "Custom")
+                    } else {
+                        names[v.accent]
+                    },
+                )),
         )
         .child(strip)
 }
@@ -381,6 +394,9 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
     let en = locale == "en";
     let w = |z, e| word(en, z, e);
     let l = |k| labels(locale, k);
+    if p.advanced {
+        return custom(p, en, t, cx);
+    }
     let mut strip = div()
         .flex()
         .gap_2()
@@ -405,6 +421,7 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
                 "Preview the light, dark and system themes.",
             ),
             Button::new("advanced-theme")
+                .disabled(p.edits.invalid())
                 .label(if p.advanced {
                     w("收起 ›", "Less ›")
                 } else {
@@ -412,7 +429,8 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
                 })
                 .ghost()
                 .on_click(cx.listener(|app, _, _, cx| {
-                    app.preferences.advanced = !app.preferences.advanced;
+                    app.preferences.advanced = true;
+                    app.preferences.edits.close();
                     cx.notify()
                 })),
         ))
@@ -426,38 +444,16 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
                 "材质不可用时回退纯色。",
                 "Falls back to a solid background.",
             ),
-            change(
-                "material",
-                format!(
-                    "{}      ∨",
-                    [l("prefs_solid"), "Mica", "Acrylic"][v.material]
-                ),
-                cx,
-                |d| d.material = (d.material + 1) % 3,
-            )
-            .w(px(136.)),
+            appearance::picker(true, p, en, t, cx),
         ));
     let size = div()
         .flex()
         .items_center()
-        .gap_2()
-        .child(
-            change("size-dec", "−", cx, |d| {
-                d.size = d.size.saturating_sub(1).max(10)
-            })
-            .disabled(v.size <= 10),
-        )
-        .child(
-            div()
-                .w(px(56.))
-                .text_center()
-                .text_sm()
-                .child(format!("{} px", v.size)),
-        )
-        .child(
-            change("size-inc", "+", cx, |d| d.size = (d.size + 1).min(24)).disabled(v.size >= 24),
-        );
-    let mut font = group(&t)
+        .gap_1()
+        .child(step_size(false, cx).disabled(v.size <= 10))
+        .child(appearance::entry(0, p, t, cx))
+        .child(step_size(true, cx).disabled(v.size >= 24));
+    let font = group(&t)
         .child(field(
             &t,
             IconId::Terminal,
@@ -476,20 +472,7 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
                 "紧凑布局可同时查看更多内容。",
                 "Compact spacing fits more content.",
             ),
-            change(
-                "compact",
-                format!(
-                    "{}      ∨",
-                    if v.compact {
-                        l("prefs_compact")
-                    } else {
-                        l("prefs_comfortable")
-                    }
-                ),
-                cx,
-                |d| d.compact = !d.compact,
-            )
-            .w(px(136.)),
+            appearance::picker(false, p, en, t, cx),
         ))
         .child(field(
             &t,
@@ -504,24 +487,6 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
                 cx,
             ),
         ));
-    if p.advanced {
-        font = font.child(field(
-            &t,
-            IconId::Record,
-            l("prefs_high_contrast"),
-            w(
-                "增强文字与边框的对比度。",
-                "Increase text and border contrast.",
-            ),
-            switch(
-                l("prefs_high_contrast"),
-                v.contrast,
-                t,
-                |d| d.contrast = !d.contrast,
-                cx,
-            ),
-        ));
-    }
     div()
         .flex()
         .flex_col()
@@ -709,17 +674,23 @@ pub(super) fn about(
             "版本检查与更新说明",
             "Version checks and release information",
         ),
-        Button::new("update-details")
-            .ghost()
-            .label(if p.update_info {
-                w("收起  ∧", "Hide  ∧")
-            } else {
-                w("未接入  ∨", "Unavailable  ∨")
-            })
-            .on_click(cx.listener(|app, _, _, cx| {
-                app.preferences.update_info = !app.preferences.update_info;
-                cx.notify()
-            })),
+        div()
+            .flex()
+            .items_center()
+            .child(glyph(IconId::Expand, t.ink))
+            .child(
+                Button::new("update-details")
+                    .ghost()
+                    .label(if p.update_info {
+                        w("收起  ∧", "Hide  ∧")
+                    } else {
+                        w("未接入", "Unavailable")
+                    })
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.preferences.update_info = !app.preferences.update_info;
+                        cx.notify()
+                    })),
+            ),
     ));
     let info = if p.update_info {
         info.child(note(&t, l("prefs_unavailable_latest_version_not_checked")))
@@ -751,18 +722,24 @@ pub(super) fn about(
                 "先查看摘要，再手动复制。",
                 "Preview diagnostics before copying.",
             ),
-            Button::new("diagnostics")
-                .label(if p.summary {
-                    w("收起  ∧", "Hide  ∧")
-                } else {
-                    w("诊断摘要  ∨", "Diagnostics  ∨")
-                })
-                .ghost()
-                .on_click(cx.listener(|app, _, _, cx| {
-                    app.preferences.summary = !app.preferences.summary;
-                    app.preferences.transfer = None;
-                    cx.notify()
-                })),
+            div()
+                .flex()
+                .items_center()
+                .child(glyph(IconId::Expand, t.ink))
+                .child(
+                    Button::new("diagnostics")
+                        .label(if p.summary {
+                            w("收起  ∧", "Hide  ∧")
+                        } else {
+                            w("诊断摘要", "Diagnostics")
+                        })
+                        .ghost()
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.preferences.summary = !app.preferences.summary;
+                            app.preferences.transfer = None;
+                            cx.notify()
+                        })),
+                ),
         ));
     result
         .child(caption(w("更新与帮助", "Updates and help")))
@@ -834,4 +811,120 @@ pub(super) fn locations(p: &Preferences, t: Tokens, locale: &'static str, cx: &m
         .gap_2()
         .child(caption(w("网络与文件位置", "Network and files")))
         .child(fields)
+}
+
+fn step_size(inc: bool, cx: &mut Cx<'_>) -> Button {
+    Button::new(("size-step", inc as usize))
+        .label(if inc { "+" } else { "−" })
+        .outline()
+        .on_click(cx.listener(move |app, _, _, cx| {
+            let p = &mut app.preferences;
+            p.edits.clear(0);
+            let d = &mut p.state.draft;
+            d.size = if inc {
+                (d.size + 1).min(24)
+            } else {
+                d.size.saturating_sub(1).max(10)
+            };
+            p.state.note = None;
+            cx.notify()
+        }))
+}
+#[inline(never)]
+fn custom(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
+    let w = |a, b| word(en, a, b);
+    let v = &p.state.draft;
+    let mut presets = div().flex().flex_wrap().gap_2().py_2();
+    for (i, (label, theme, accent, bg)) in [
+        (w("浅色", "Light"), 1, 0, 0xf2f5fa),
+        (w("深色", "Dark"), 2, 0, 0x182331),
+        (w("深灰", "Slate"), 2, 9, 0x31363e),
+        (w("蓝色", "Blue"), 1, 0, 0xdfeeff),
+        (w("绿色", "Green"), 1, 1, 0xe1f4e9),
+        (w("紫色", "Purple"), 1, 2, 0xede7ff),
+        (w("琥珀", "Amber"), 1, 7, 0xfdf0dc),
+        (
+            w("自定义", "Custom"),
+            v.theme,
+            v.accent,
+            v.custom_background.unwrap_or(t.background),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        presets =
+            presets.child(
+                div()
+                    .w(px(114.))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div().h(px(26.)).bg(rgb(bg)).rounded_md().p_2().child(
+                            div()
+                                .h(px(5.))
+                                .w(px(43.))
+                                .bg(rgb(if i == 7 {
+                                    v.accent_rgb()
+                                } else {
+                                    COLORS[accent]
+                                }))
+                                .rounded_md(),
+                        ),
+                    )
+                    .child(Button::new(("preset", i)).outline().label(label).on_click(
+                        cx.listener(move |app, _, _, cx| {
+                            let p = &mut app.preferences;
+                            let v = &mut p.state.draft;
+                            if i == 7 {
+                                v.custom_accent = Some(v.accent_rgb())
+                            } else {
+                                v.custom_accent = None;
+                                v.accent = accent;
+                            }
+                            v.custom_background = Some(bg);
+                            v.theme = theme;
+                            p.edits.clear(1);
+                            p.edits.clear(2);
+                            p.state.note = None;
+                            cx.notify()
+                        }),
+                    )),
+            );
+    }
+    let mut colors = div().flex().flex_wrap().gap_3().py_2();
+    for (i, label, c) in [
+        (1, w("强调色", "Accent"), v.accent_rgb()),
+        (
+            2,
+            w("窗口底色", "Background"),
+            v.custom_background.unwrap_or(t.background),
+        ),
+    ] {
+        colors = colors.child(
+            div().flex().flex_col().gap_1().child(label).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .size(px(16.))
+                            .rounded_full()
+                            .bg(rgb(c))
+                            .border_1()
+                            .border_color(rgb(t.line)),
+                    )
+                    .child(appearance::entry(i, p, t, cx)),
+            ),
+        );
+    }
+    div().flex().flex_col().gap_2().child(div().flex().items_center().justify_between().child(caption(w("主题预设","Theme presets")))
+        .child(Button::new("back-appearance").outline().label(w("返回外观","Back to appearance")).disabled(p.edits.bad_colors()).on_click(cx.listener(|app,_,_,cx|{app.preferences.advanced=false;app.preferences.edits.close();cx.notify()}))))
+        .child(group(&t).child(presets))
+        .child(caption(w("自定义 · 颜色与背景","Custom colors and background")))
+        .child(group(&t).child(colors).child(help(&t,w("点击色值编辑。底色与主题不匹配或启用高对比时回退默认色。","Edit a color value. Incompatible or high-contrast backgrounds use theme defaults.")))
+        .child(field(&t,IconId::WindowMaximize,w("窗口材质","Material"),w("不可用时回退纯色。","Solid fallback."),appearance::picker(true,p,en,t,cx)))
+        .child(field(&t,IconId::Record,w("高对比度","High contrast"),w("增强文字与边框对比度。","Increase text and border contrast."),switch(w("高对比度","High contrast"),v.contrast,t,|d|d.contrast = !d.contrast,cx))))
 }

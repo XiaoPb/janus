@@ -34,6 +34,10 @@ impl Section {
 pub struct Values {
     pub theme: usize,
     pub accent: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_accent: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_background: Option<u32>,
     pub compact: bool,
     pub size: u8,
     pub material: usize,
@@ -73,6 +77,8 @@ impl Default for Values {
         Self {
             theme: 0,
             accent: 0,
+            custom_accent: None,
+            custom_background: None,
             compact: false,
             size: 14,
             material: 0,
@@ -113,7 +119,17 @@ impl Values {
     fn copy_section(&mut self, other: &Self, section: Section) {
         macro_rules! copy {($($f:ident),+) => {{$(self.$f=other.$f.clone();)+}}}
         match section {
-            Appearance => copy!(theme, accent, compact, size, material, reduce, contrast),
+            Appearance => copy!(
+                theme,
+                accent,
+                custom_accent,
+                custom_background,
+                compact,
+                size,
+                material,
+                reduce,
+                contrast
+            ),
             Language => copy!(english, utc, slash, twelve, millis),
             Terminal => copy!(font, terminal_size, hex, ending, timestamp, wrap, scroll),
             Connection => copy!(baud, frame, flow, ble, tcp, mqtt),
@@ -127,7 +143,11 @@ impl Values {
             Appearance
                 if !(10..=24).contains(&self.size)
                     || self.theme >= 3
-                    || self.material >= 3
+                    || self.material >= 4
+                    || [self.custom_accent, self.custom_background]
+                        .into_iter()
+                        .flatten()
+                        .any(|v| v > 0xffffff)
                     || self.accent >= super::visual::COLORS.len() =>
             {
                 Err("请检查主题、材质与字号（10–24 px）。")

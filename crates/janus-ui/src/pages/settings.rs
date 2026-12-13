@@ -1,4 +1,5 @@
 //! One persistent settings tab. Changes are staged until explicitly applied.
+mod appearance;
 mod preferences;
 mod sharing;
 mod storage;
@@ -28,6 +29,7 @@ pub struct Preferences {
     revision: u64,
     path: Option<Entity<InputState>>,
     advanced: bool,
+    edits: appearance::Edits,
     version_copied: bool,
     summary: bool,
     transfer: Option<&'static str>,
@@ -52,15 +54,13 @@ impl Values {
         }
     }
     pub fn accent_rgb(&self) -> u32 {
-        visual::COLORS[self.accent]
+        self.custom_accent.unwrap_or(visual::COLORS[self.accent])
     }
 }
 impl Preferences {
-    /// Select only pages that have an actual implementation. The custom preset
-    /// editor is not equivalent to expanding the high-contrast preference.
     pub fn stage_scene(&mut self, scene: &str) -> bool {
         self.state.section = match scene {
-            "settings" => Appearance,
+            "settings" | "settings-custom" => Appearance,
             "settings-language" => Language,
             "settings-terminal" => Terminal,
             "settings-serial" => Connection,
@@ -71,7 +71,7 @@ impl Preferences {
             _ => return false,
         };
         self.sharing.open = false;
-        self.advanced = false;
+        self.advanced = scene == "settings-custom";
         self.summary = false;
         self.license = false;
         self.update_info = false;
@@ -128,6 +128,9 @@ fn select(this: &mut JanusApp, section: Section, cx: &mut Context<JanusApp>) {
 }
 fn apply(this: &mut JanusApp, cx: &mut Context<JanusApp>, persist: bool) {
     let p = &mut this.preferences;
+    if p.state.section == Appearance && p.edits.invalid() {
+        return;
+    }
     let s = &mut p.state;
     let dirty = s.dirty(s.section);
     let result = if persist {
@@ -235,7 +238,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
     let state = &prefs.state;
     let v = &state.draft;
     let section = state.section;
-    let t = &t.with_appearance(v.accent_rgb(), v.contrast);
+    let t = &v.appearance_tokens(*t);
     let nav = visual::rail(locale, *t, state, cx);
     let mut body = div().flex().flex_col().gap_2();
     let mut head = div().flex().items_center().justify_between().child(
@@ -255,17 +258,31 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
     let editable = !matches!(section, About | Shortcuts);
     if editable {
         head = head.child(
-            Button::new("reset-section")
-                .label(l("prefs_reset_this_section"))
-                .ghost()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let p = &mut this.preferences;
-                    p.state.reset();
-                    if p.state.section == Storage {
-                        p.path = None
-                    }
-                    cx.notify();
-                })),
+            div()
+                .flex()
+                .items_center()
+                .child(
+                    crate::components::app_icon::Icon::new(
+                        crate::components::app_icon::IconId::Retry,
+                    )
+                    .size(px(14.)),
+                )
+                .child(
+                    Button::new("reset-section")
+                        .label(l("prefs_reset_this_section"))
+                        .ghost()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let p = &mut this.preferences;
+                            p.state.reset();
+                            if p.state.section == Appearance {
+                                p.edits = Default::default();
+                            }
+                            if p.state.section == Storage {
+                                p.path = None
+                            }
+                            cx.notify();
+                        })),
+                ),
         );
     }
     macro_rules! cycle{($field:ident,$title:expr,[$($val:expr),+])=>{{
@@ -501,7 +518,10 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
         .child(head.flex_shrink_0())
         .child(
             div()
-                .id(("settings-body", section as usize))
+                .id((
+                    "settings-body",
+                    section as usize * 2 + usize::from(prefs.advanced),
+                ))
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
@@ -512,8 +532,17 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                 }),
         );
     if editable {
-        let dirty = state.dirty(section);
-        let result = state.draft.validate(section);
+        let invalid = section == Appearance && prefs.edits.invalid();
+        let dirty = state.dirty(section) || invalid;
+        let result = if invalid {
+            Err(if locale == "en" {
+                "Enter 10–24 px or #RRGGBB."
+            } else {
+                "字号应为 10–24 的整数，颜色应为 #RRGGBB。"
+            })
+        } else {
+            state.draft.validate(section)
+        };
         let message = result.err().or(state.note).unwrap_or(if dirty {
             l("prefs_this_section_has_unapplied_changes")
         } else {
@@ -542,6 +571,9 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let p = &mut this.preferences;
                                 p.state.discard();
+                                if p.state.section == Appearance {
+                                    p.edits = Default::default();
+                                }
                                 if p.state.section == Storage {
                                     p.path = None
                                 }
@@ -587,7 +619,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
 mod localization_tests {
     use super::labels;
     #[test]
-    fn capture_routes_exclude_unimplemented_preset_editor() {
+    fn capture_routes_include_preset_editor() {
         let mut prefs = super::Preferences::default();
         for (slug, section) in [
             "settings",
@@ -605,8 +637,10 @@ mod localization_tests {
             assert!(prefs.stage_scene(slug));
             assert_eq!(prefs.state.section, section);
         }
-        assert!(!prefs.stage_scene("settings-custom"));
-        assert_eq!(prefs.state.section, super::About);
+        assert!(prefs.stage_scene("settings-custom"));
+        assert!(prefs.advanced);
+        assert!(!prefs.stage_scene("settings-unknown"));
+        assert_eq!(prefs.state.section, super::Appearance);
     }
     #[test]
     fn settings_has_both_locales_for_all_static_control_labels() {
