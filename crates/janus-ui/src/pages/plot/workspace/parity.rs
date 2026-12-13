@@ -172,7 +172,8 @@ fn stage_chart(doc: &mut Document, id: &str) -> bool {
         }
         "plot-three" => {
             doc.show_stats = false;
-            doc.charts.push(Chart::new(&doc.data, [0, 4].into_iter()));
+            doc.charts
+                .push(Chart::new(&doc.data, [0, 4].into_iter()).numbered(3));
         }
         "plot-hide" => first.lines[3].visible = false,
         "plot-hover" => first.cursor = Some(324),

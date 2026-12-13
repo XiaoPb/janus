@@ -105,9 +105,14 @@ pub(super) fn height(c: &Chart, id: Option<usize>, en: bool, cx: &mut Cx<'_>) ->
     single(
         trigger(
             format!("chart-{id:?}-height"),
-            format!("{} px", c.height),
+            format!("{} {} px", if en { "Height" } else { "高度" }, c.height),
             if en { "Chart height" } else { "图表高度" },
-        ),
+        )
+        .accessibility_label(if en {
+            format!("Chart {} height: {} px", c.number, c.height)
+        } else {
+            format!("图 {} 高度：{} px", c.number, c.height)
+        }),
         SIZES
             .iter()
             .map(|&v| (format!("{v} px"), v == c.height, false))

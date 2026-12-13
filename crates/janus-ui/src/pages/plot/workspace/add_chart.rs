@@ -15,7 +15,7 @@ pub(super) fn panel(
             row()
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
                     "{caption} {} · {}",
-                    doc.charts.len() + 1,
+                    draft.number,
                     if en {
                         "Compare channels"
                     } else {

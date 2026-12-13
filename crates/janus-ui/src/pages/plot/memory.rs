@@ -600,6 +600,8 @@ impl Line {
 
 #[derive(Debug)]
 pub(super) struct Chart {
+    /// Document-local display number. Vec indices are transient action targets.
+    pub number: usize,
     pub lines: Vec<Line>,
     pub range: (i64, i64),
     pub offsets: bool,
@@ -620,6 +622,7 @@ pub(super) struct Chart {
 impl Chart {
     pub fn new(data: &Dataset, cols: impl Iterator<Item = usize>) -> Self {
         Self {
+            number: 1,
             lines: cols.take(MAX_TRACES).map(Line::new).collect(),
             range: data.extent(),
             offsets: false,
@@ -637,6 +640,10 @@ impl Chart {
             cursor: None,
             scale: 1.0,
         }
+    }
+    pub fn numbered(mut self, number: usize) -> Self {
+        self.number = number;
+        self
     }
     pub fn compatible(&self, data: &Dataset) -> bool {
         let mut unit = None;
@@ -812,7 +819,7 @@ impl Document {
         let len = data.names.len();
         let mut charts = vec![Chart::new(&data, 0..len)];
         if len > 4 {
-            charts.push(Chart::new(&data, 4..len));
+            charts.push(Chart::new(&data, 4..len).numbered(2));
         }
         Self {
             data,
@@ -849,7 +856,10 @@ impl Document {
             return false;
         }
         if self.draft.is_none() {
-            let mut draft = Chart::new(&self.data, std::iter::empty());
+            // Charts are appended in order. Don't recycle a removed slot
+            // while a later chart still displays its original number.
+            let number = self.charts.last().map_or(1, |c| c.number + 1);
+            let mut draft = Chart::new(&self.data, std::iter::empty()).numbered(number);
             draft.height = 183.;
             self.draft = Some(draft);
         }

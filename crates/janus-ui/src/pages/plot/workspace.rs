@@ -2012,7 +2012,7 @@ fn title_for_chart(d: &Document, id: usize, en: bool) -> String {
     format!(
         "{} {}  {}",
         if en { "Chart" } else { "图" },
-        id + 1,
+        d.charts[id].number,
         tag.chars().take(18).collect::<String>()
     )
 }
@@ -2234,6 +2234,7 @@ fn render_chart(
         .child(choices::axis(d, c, Some(id), en, cx));
     header = header
         .child(axes)
+        .child(choices::height(c, Some(id), en, cx))
         .child(
             div()
                 .text_size(px(11.))
@@ -2278,31 +2279,29 @@ fn render_chart(
                 doc.charts[id].configure = opening;
             },
         ));
-    let dimensions = action_group()
-        .child(button(
-            &format!("{prefix}-offset"),
-            if c.offsets {
-                if en { "Collapse" } else { "收起偏移" }
-            } else if en {
-                "X offset"
-            } else {
-                "X 偏移"
-            },
-            cx,
-            move |w, _, _| {
-                w.fixed_editor = None;
-                let c = &mut w.current_mut().unwrap().charts[id];
-                c.offsets = !c.offsets;
-                c.configure = false;
-                c.channel_draft = None;
-                c.tools = false;
-                c.replacement = None;
-                w.editor = None;
-                w.error = None;
-            },
-        ))
-        .child(choices::height(c, Some(id), en, cx));
-    header = header.child(chart_edit).child(dimensions);
+    let offset = button(
+        &format!("{prefix}-offset"),
+        if c.offsets {
+            if en { "Collapse" } else { "收起偏移" }
+        } else if en {
+            "X offset"
+        } else {
+            "X 偏移"
+        },
+        cx,
+        move |w, _, _| {
+            w.fixed_editor = None;
+            let c = &mut w.current_mut().unwrap().charts[id];
+            c.offsets = !c.offsets;
+            c.configure = false;
+            c.channel_draft = None;
+            c.tools = false;
+            c.replacement = None;
+            w.editor = None;
+            w.error = None;
+        },
+    );
+    header = header.child(chart_edit).child(offset);
     header = header.child(button(
         &format!("{prefix}-more"),
         if en { "Tools" } else { "分析导出" },
@@ -2540,7 +2539,7 @@ fn render_chart(
                 .child(format!(
                     "{} {} · X / {}",
                     if en { "Fig." } else { "图" },
-                    id + 1,
+                    c.number,
                     unit(axis, en)
                 )),
         );
@@ -3157,12 +3156,8 @@ pub fn render(
                 cx.notify();
             }
         }));
-    if w.active == LIVE_TAB {
-        details = details.child(link);
-    } else {
-        header = header.child(link);
-    }
-    details = details.child(
+    // Keep both switches on the settings row, leaving room for Add chart.
+    details = details.child(link).child(
         Switch::new("plot-stats")
             .with_size(Size::Small)
             .checked(d.show_stats)
@@ -3429,6 +3424,23 @@ mod csv_tab_tests {
         assert_eq!(tick_label(&Axis::Index, 10), "10");
         assert_eq!(tick_label(&Axis::Regular { hz: 100. }, 10), "0.1s");
         assert_eq!(concise(0.), "0");
+    }
+    #[test]
+    fn removing_first_chart_preserves_its_sibling_and_next_draft_number() {
+        let mut doc = Document::build(Import::sample().parse().unwrap());
+        doc.charts[1].height = 285.;
+        doc.charts[1].lines[0].delta = 17;
+        doc.charts.remove(0);
+        assert_eq!(title_for_chart(&doc, 0, true), "Chart 2  Acceleration");
+        assert!(doc.begin_chart());
+        assert_eq!(doc.draft.as_ref().unwrap().number, 3);
+        doc.draft.as_mut().unwrap().assign(4);
+        assert!(doc.commit_chart());
+        assert_eq!(doc.charts[0].height, 285.);
+        assert_eq!(doc.charts[0].lines[0].delta, 17);
+        assert_eq!(doc.charts[1].lines[0].delta, 0);
+        assert_eq!(doc.charts[1].number, 3);
+        assert_eq!(doc.reveal_chart.get(), Some(1));
     }
     #[test]
     fn aligned_fixture_uses_shifted_sample_for_hover_and_visible_stats() {
