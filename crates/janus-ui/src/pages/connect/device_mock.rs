@@ -124,7 +124,8 @@ pub(super) struct Session {
     pub receipt: &'static str,
     pub history_idx: Option<usize>,
     pub saved_draft: String,
-    pub qos: u8,
+    pub publish_qos: u8,
+    pub request_qos: u8,
     pub retain: bool,
     pub applied: String,
     pub config_epoch: u64,
@@ -209,7 +210,8 @@ impl Session {
             receipt: "",
             history_idx: None,
             saved_draft: String::new(),
-            qos: 1,
+            publish_qos: 1,
+            request_qos: 1,
             retain: false,
             applied: applied.into(),
             config_epoch: 1,
@@ -252,11 +254,14 @@ impl Session {
         self.kind == "ble" && self.target != 3
     }
     pub fn route_label(&self) -> String {
+        self.route_option(self.route)
+    }
+    pub fn route_option(&self, route: usize) -> String {
         if self.listener() {
-            return ["无对端", "127.0.0.1:50822", "127.0.0.1:50826"][self.route].into();
+            return ["无对端", "127.0.0.1:50822", "127.0.0.1:50826"][route].into();
         }
         if self.native_ble() {
-            return match (self.target, self.route) {
+            return match (self.target, route) {
                 (_, 0) => "等待 GATT",
                 (_, 3) => "180F / 2A19 · 只读",
                 (1, 1) => "FFE0 / FFE2 #1",
@@ -270,7 +275,7 @@ impl Session {
             return format!(
                 "{} · QoS {}{}",
                 self.applied,
-                self.qos,
+                self.publish_qos,
                 if self.retain { " · retain" } else { "" }
             );
         }
@@ -442,7 +447,7 @@ impl Session {
                 "已提交 · QoS 0 无确认",
                 "已收到 PUBACK · 非业务应答",
                 "已收到 PUBCOMP · 非业务应答",
-            ][self.qos as usize]
+            ][self.publish_qos as usize]
         } else if self.native_ble() && !self.command {
             "ATT 写响应 · 非业务应答"
         } else if self.kind == "ble" && self.target == 3 {
@@ -679,9 +684,19 @@ impl Landing {
 
 impl Session {
     pub fn select_rx(&mut self, indicate: bool) {
-        if self.online && self.native_ble() {
-            self.notify = true;
+        if self.online && self.native_ble() && !self.notify {
             self.indicate = indicate;
+        }
+    }
+    pub fn toggle_notifications(&mut self) {
+        if self.online && self.native_ble() {
+            self.notify = !self.notify;
+        }
+    }
+    pub fn select_peer(&mut self, route: usize) {
+        if self.online && self.listener() && matches!(route, 1 | 2) {
+            self.route = route;
+            self.error = "";
         }
     }
     pub fn select_write(&mut self, route: usize, command: bool) {
@@ -724,7 +739,7 @@ impl Session {
         }
         let item = Subscription {
             filter: filter.into(),
-            requested: self.qos,
+            requested: self.request_qos,
             granted: None,
             pending: true,
         };

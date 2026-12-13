@@ -250,7 +250,7 @@ fn subscriptions_and_characteristics_follow_the_current_epoch() {
     for bad in ["", "bad#/x", "x/#/a", "lab/t+", "bad\0"] {
         assert!(a.subscribe_filter(bad, 1).is_err())
     }
-    a.qos = 2;
+    a.publish_qos = 2;
     a.subscribe_filter("lab/+/temp", 2).unwrap();
     assert_eq!(a.subscriptions[0].granted, Some(1));
     assert!(a.lines[0].route.contains("保留"));
@@ -317,11 +317,17 @@ fn gatt_choices_do_not_cross_devices_or_write_battery() {
     let b = Session::new(2, "ble", 1);
     a.select_rx(true);
     a.select_write(2, true);
-    assert!(a.indicate && a.notify && a.command);
+    assert!(a.indicate && !a.notify && a.command);
+    a.tick(1);
+    assert!(a.lines.is_empty());
+    a.toggle_notifications();
+    a.select_rx(false);
+    assert!(a.indicate && a.notify);
+    a.toggle_notifications();
     a.select_write(3, false);
     assert_eq!(a.route, 2);
     a.select_rx(false);
-    assert!(!a.indicate && a.notify);
+    assert!(!a.indicate && !a.notify);
     assert!(!b.notify && !b.command && b.route == 0);
     a.lost();
     a.select_rx(true);
@@ -332,13 +338,15 @@ fn gatt_choices_do_not_cross_devices_or_write_battery() {
 #[test]
 fn requested_granted_and_rejected_filters_are_distinct() {
     let mut s = Session::new(1, "mqtt", 0);
-    s.qos = 2;
+    s.request_qos = 2;
     let i = s.request_filter("room/+/temp", None).unwrap();
     assert_eq!(s.subscriptions[i].status(), "等待 SUBACK");
-    s.qos = 0;
+    s.request_qos = 0;
     s.suback(i, 1).unwrap();
     assert_eq!(s.subscriptions[i].status(), "已降级");
     assert_eq!(s.subscriptions[i].requested, 2);
+    assert_eq!(s.publish_qos, 1);
+    assert!(s.route_label().contains("QoS 1"));
     assert_eq!(s.subscriptions[i].granted, Some(1));
     assert!(s.request_filter("bad/#/child", Some(i)).is_err());
     assert_eq!(s.subscriptions[i].filter, "room/+/temp");
@@ -378,4 +386,18 @@ fn explicit_profile_choices_respect_device_constraints() {
     assert!(p.verify("mqtt", 0).is_err());
     p.select(Auth, 0);
     assert!(p.verify("mqtt", 0).is_ok());
+}
+
+#[test]
+fn listener_choice_only_changes_destination() {
+    let mut s = Session::new(1, "tcp", 1);
+    s.select_peer(2);
+    s.select_peer(3);
+    assert_eq!(s.route, 2);
+    assert!(s.lines.is_empty());
+    assert_eq!(s.route_label(), "127.0.0.1:50826");
+    s.lost();
+    s.select_peer(1);
+    assert_eq!(s.route, 0);
+    assert!(!s.online);
 }

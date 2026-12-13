@@ -453,9 +453,6 @@ impl DeviceWorkspace {
                     | Action::SetWrite(_)
                     | Action::Instance(_)
                     | Action::Read
-                    | Action::Route
-                    | Action::WriteMode
-                    | Action::Indicate
                     | Action::Notify
             ),
             Some(Panel::Subscriptions) => matches!(
@@ -466,13 +463,13 @@ impl DeviceWorkspace {
                     | Action::Subscribe
                     | Action::Denied
                     | Action::Remove(_)
-                    | Action::Qos
+                    | Action::RequestQos(_)
                     | Action::QueuePublish
                     | Action::Acknowledge
             ),
             Some(Panel::Config) => matches!(
                 act,
-                Action::Advanced | Action::StageCommand | Action::StageIndicate
+                Action::Advanced | Action::StageCommand(_) | Action::StageIndicate(_)
             ),
             _ => false,
         };
@@ -501,7 +498,7 @@ impl DeviceWorkspace {
             Action::Pause => s.pause(),
             Action::Clear => s.clear(),
             Action::Extra => s.extras = !s.extras,
-            Action::Display => s.display_hex = !s.display_hex,
+            Action::Display(hex) => s.display_hex = hex,
             Action::Stamp => s.stamp = !s.stamp,
             Action::Scope => {
                 s.rx_only = !s.rx_only;
@@ -576,11 +573,6 @@ impl DeviceWorkspace {
             Action::SetRx(indicate) => s.select_rx(indicate),
             Action::SetWrite(command) => s.select_write(s.route, command),
             Action::Instance(route) => s.select_write(route, s.command),
-            Action::Indicate => {
-                s.indicate = !s.indicate;
-                s.notify = true
-            }
-            Action::WriteMode => s.command = !s.command,
             Action::Read => {
                 f.tools.read_battery = true;
                 // Reading battery level must not replace the active write target.
@@ -600,7 +592,7 @@ impl DeviceWorkspace {
             Action::EditFilter(i) => {
                 if let Some(r) = s.subscriptions.get(i) {
                     f.tools.editing = Some(i);
-                    s.qos = r.requested;
+                    s.request_qos = r.requested;
                     set(&f.filter, r.filter.clone(), w, cx);
                 }
             }
@@ -638,12 +630,10 @@ impl DeviceWorkspace {
                 }
             }
 
-            Action::Route => {
-                s.route = if s.route == 1 { 2 } else { 1 };
-                s.error = ""
-            }
-            Action::Notify => s.notify = !s.notify,
-            Action::Qos => s.qos = (s.qos + 1) % 3,
+            Action::Peer(route) => s.select_peer(route),
+            Action::Notify => s.toggle_notifications(),
+            Action::RequestQos(q) => s.request_qos = q,
+            Action::PublishQos(q) => s.publish_qos = q,
             Action::Retain => s.retain = !s.retain,
             Action::Lost => {
                 f.tools.ack_done = None;
@@ -662,8 +652,8 @@ impl DeviceWorkspace {
                 }
             }
             Action::Advanced => f.tools.advanced = !f.tools.advanced,
-            Action::StageCommand => f.tools.command = !f.tools.command,
-            Action::StageIndicate => f.tools.indicate = !f.tools.indicate,
+            Action::StageCommand(command) => f.tools.command = command,
+            Action::StageIndicate(indicate) => f.tools.indicate = indicate,
             Action::Gatt | Action::Subscriptions => {
                 let handle = f.modal_focus.clone();
                 w.on_next_frame(move |window, cx| window.focus(&handle, cx));
@@ -737,7 +727,7 @@ impl DeviceWorkspace {
                 } else {
                     if s.native_ble() {
                         s.command = f.tools.command;
-                        s.indicate = f.tools.indicate;
+                        s.select_rx(f.tools.indicate);
                     }
                     s.configure(p)
                 }
@@ -794,7 +784,7 @@ enum Action {
     Pause,
     Clear,
     Extra,
-    Display,
+    Display(bool),
     Stamp,
     Scope,
     Wrap,
@@ -810,11 +800,9 @@ enum Action {
     HistoryList,
     Recall(usize),
     Forward,
-    Indicate,
     SetRx(bool),
     SetWrite(bool),
     Instance(usize),
-    WriteMode,
     Read,
     Timeout,
     PeerGone,
@@ -824,9 +812,10 @@ enum Action {
     CancelEdit,
     Denied,
     Remove(usize),
-    Route,
+    Peer(usize),
     Notify,
-    Qos,
+    RequestQos(u8),
+    PublishQos(u8),
     Retain,
     Lost,
     Connection,
@@ -836,8 +825,8 @@ enum Action {
     Subscriptions,
     QueuePublish,
     Acknowledge,
-    StageCommand,
-    StageIndicate,
+    StageCommand(bool),
+    StageIndicate(bool),
     Dismiss,
     Apply,
     Recorder,
@@ -1496,15 +1485,6 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                 .bg(rgb(t.accent_soft))
                 .rounded_md()
         };
-        let option = |a, label: &str, selected: bool, blocked: bool, cx: &mut Cx<'_>| {
-            let button = b(a, label, !s.online || blocked, cx);
-            if selected {
-                button.with_variant(ButtonVariant::Primary)
-            } else {
-                button
-            }
-        };
-        let writable = matches!(s.route, 1 | 2);
         content = content
             .child(text(
                 format!("GATT · {} · MTU {} · 仅当前设备", s.name(), s.mtu()),
@@ -1529,57 +1509,23 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
             .child(
                 line()
                     .child(text(format!("{rx}   RX"), t.ink))
-                    .child(option(
-                        Action::SetRx(false),
-                        "Notify",
-                        s.notify && !s.indicate,
-                        false,
+                    .child(selector(s, Field::Rx, en, cx))
+                    .child(b(
+                        Action::Notify,
+                        if s.notify {
+                            "取消订阅"
+                        } else {
+                            "订阅通知"
+                        },
+                        !s.online,
                         cx,
-                    ))
-                    .child(option(
-                        Action::SetRx(true),
-                        "Indicate",
-                        s.notify && s.indicate,
-                        false,
-                        cx,
-                    ))
-                    .child(b(Action::Notify, "取消订阅", !s.online || !s.notify, cx)),
+                    )),
             )
             .child(
                 line()
                     .child(text(format!("{tx}   TX"), t.ink))
-                    .child(option(
-                        Action::Instance(1),
-                        "实例 #1",
-                        s.route == 1,
-                        false,
-                        cx,
-                    ))
-                    .child(option(
-                        Action::Instance(2),
-                        "实例 #2",
-                        s.route == 2,
-                        false,
-                        cx,
-                    )),
-            )
-            .child(
-                line()
-                    .child(text("写入方式", t.ink_muted))
-                    .child(option(
-                        Action::SetWrite(false),
-                        "Write Request",
-                        writable && !s.command,
-                        !writable,
-                        cx,
-                    ))
-                    .child(option(
-                        Action::SetWrite(true),
-                        "Write Command",
-                        writable && s.command,
-                        !writable,
-                        cx,
-                    )),
+                    .child(selector(s, Field::Route, en, cx))
+                    .child(selector(s, Field::Write, en, cx)),
             )
             .child(text(
                 format!("{} · 单次最多 {} B", s.route_label(), s.mtu() - 3),
@@ -1596,7 +1542,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
             .child(Input::new(&f.filter).aria_label("订阅过滤器"))
             .child(
                 line()
-                    .child(b(Action::Qos, &format!("请求 QoS {}", s.qos), false, cx))
+                    .child(selector(s, Field::Request, en, cx))
                     .child(b(
                         Action::Subscribe,
                         if f.tools.editing.is_some() {
@@ -1735,26 +1681,8 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                     ))
                     .child(
                         line()
-                            .child(b(
-                                Action::StageCommand,
-                                if f.tools.command {
-                                    "Write Command"
-                                } else {
-                                    "Write Request"
-                                },
-                                !matches!(s.route, 1 | 2),
-                                cx,
-                            ))
-                            .child(b(
-                                Action::StageIndicate,
-                                if f.tools.indicate {
-                                    "Indicate"
-                                } else {
-                                    "Notify"
-                                },
-                                false,
-                                cx,
-                            )),
+                            .child(selector(s, Field::StageWrite(f.tools.command), en, cx))
+                            .child(selector(s, Field::StageRx(f.tools.indicate), en, cx)),
                     ),
                 "mqtt" => content
                     .child(text(
@@ -2100,6 +2028,176 @@ const fn composer_height(rows: usize) -> f32 {
     COMPOSER_LINE * visible as f32 + 2. * (2. + 1.)
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Field {
+    Route,
+    Write,
+    Rx,
+    StageWrite(bool),
+    StageRx(bool),
+    Display,
+    Request,
+    Publish,
+}
+
+// Use the kit popup just like the composer. Terminal changes also need a
+// Window and the originating epoch/panel for action dispatch.
+fn selector(s: &Session, field: Field, en: bool, cx: &mut Cx<'_>) -> AnyElement {
+    let (id, epoch, panel) = (s.id, s.epoch, s.panel);
+    let (key, label, value, blocked, options): (_, _, String, _, Vec<(String, Action)>) =
+        match field {
+            Field::Route => (
+                "route",
+                if s.listener() {
+                    if en { "Peer" } else { "对端" }
+                } else {
+                    if en { "Write target" } else { "写入目标" }
+                },
+                route_caption(s, en),
+                !s.online,
+                (1..=2)
+                    .map(|i| {
+                        (
+                            s.route_option(i),
+                            if s.listener() {
+                                Action::Peer(i)
+                            } else {
+                                Action::Instance(i)
+                            },
+                        )
+                    })
+                    .collect(),
+            ),
+            Field::Write | Field::StageWrite(_) => {
+                let (command, action): (_, fn(bool) -> Action) = match field {
+                    Field::StageWrite(v) => (v, Action::StageCommand),
+                    _ => (s.command, Action::SetWrite),
+                };
+                (
+                    "write",
+                    if en { "Write mode" } else { "写入方式" },
+                    if command { "Command" } else { "Request" }.into(),
+                    !s.online || !matches!(s.route, 1 | 2),
+                    vec![
+                        ("Request".into(), action(false)),
+                        ("Command".into(), action(true)),
+                    ],
+                )
+            }
+            Field::Rx | Field::StageRx(_) => {
+                let (indicate, action): (_, fn(bool) -> Action) = match field {
+                    Field::StageRx(v) => (v, Action::StageIndicate),
+                    _ => (s.indicate, Action::SetRx),
+                };
+                (
+                    "rx",
+                    if s.notify {
+                        if en {
+                            "Unsubscribe before changing mode"
+                        } else {
+                            "请先取消订阅再更改模式"
+                        }
+                    } else if en {
+                        "Notification mode"
+                    } else {
+                        "通知方式"
+                    },
+                    if indicate { "Indicate" } else { "Notify" }.into(),
+                    !s.online || s.notify,
+                    vec![
+                        ("Notify".into(), action(false)),
+                        ("Indicate".into(), action(true)),
+                    ],
+                )
+            }
+            Field::Display => {
+                let plain = if en { "Text" } else { "文本" };
+                (
+                    "display",
+                    if en { "Display" } else { "显示格式" },
+                    if s.display_hex { "HEX" } else { plain }.into(),
+                    false,
+                    vec![
+                        (plain.into(), Action::Display(false)),
+                        ("HEX".into(), Action::Display(true)),
+                    ],
+                )
+            }
+            Field::Request | Field::Publish => {
+                let request = matches!(field, Field::Request);
+                let label = match (request, en) {
+                    (true, true) => "Sub QoS",
+                    (true, false) => "请求 QoS",
+                    (false, true) => "Pub QoS",
+                    (false, false) => "发布 QoS",
+                };
+                let level = if request {
+                    s.request_qos
+                } else {
+                    s.publish_qos
+                };
+                (
+                    if request { "request" } else { "publish" },
+                    label,
+                    format!("{label} {level}"),
+                    !s.online,
+                    (0..=2)
+                        .map(|q| {
+                            (
+                                format!("{label} {q}"),
+                                if request {
+                                    Action::RequestQos(q)
+                                } else {
+                                    Action::PublishQos(q)
+                                },
+                            )
+                        })
+                        .collect(),
+                )
+            }
+        };
+    let button = Button::new(format!("terminal-{id}-{key}-{}", panel.is_some()))
+        .small()
+        .h(px(28.))
+        .accessibility_label(format!("{label}: {value}"))
+        .tooltip(label)
+        .label(value.clone())
+        .child(Icon::new(IconId::Expand).size(px(14.)));
+    if blocked {
+        return button.disabled(true).into_any_element();
+    }
+    let view = cx.entity().downgrade();
+    button
+        .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
+            for (name, act) in &options {
+                let view = view.clone();
+                let act = *act;
+                let selected = name == &value;
+                menu = menu.item(PopupMenuItem::new(name.clone()).checked(selected).on_click(
+                    move |_, w, cx| {
+                        if selected {
+                            return;
+                        }
+                        let _ = view.update(cx, |app, cx| {
+                            if app
+                                .devices_ui
+                                .mock
+                                .sessions
+                                .get(&id)
+                                .is_some_and(|s| s.panel == panel)
+                            {
+                                app.devices_ui.action(id, epoch, act, w, cx);
+                                cx.notify();
+                            }
+                        });
+                    },
+                ));
+            }
+            menu
+        })
+        .into_any_element()
+}
+
 fn send_selector(s: &Session, endings: bool, en: bool, cx: &mut Cx<'_>) -> AnyElement {
     let (id, epoch) = (s.id, s.epoch);
     let (key, label, values, current) = if endings {
@@ -2362,16 +2460,7 @@ fn terminal(
                 .child(
                     control_group()
                         .child(tool(Action::Latest, "最新", false, cx).ghost())
-                        .child(tool(
-                            Action::Display,
-                            if s.display_hex {
-                                "显示 HEX"
-                            } else {
-                                "显示文本"
-                            },
-                            false,
-                            cx,
-                        )),
+                        .child(selector(s, Field::Display, en, cx)),
                 )
                 .child(
                     control_group()
@@ -2418,22 +2507,8 @@ fn terminal(
         );
     }
     if s.native_ble() || s.listener() {
-        let mut routes = terminal_row().child(
-            control_group()
-                .child(text(route_caption(s, en), t.ink))
-                .child(tool(
-                    Action::Route,
-                    if s.listener() {
-                        "接入 / 切换对端"
-                    } else if s.route == 0 {
-                        "发现 GATT 服务"
-                    } else {
-                        "切换写入特征"
-                    },
-                    !s.online,
-                    cx,
-                )),
-        );
+        let mut routes =
+            terminal_row().child(control_group().child(selector(s, Field::Route, en, cx)));
         if s.native_ble() {
             let unready = s.route == 0 || !s.online;
             routes = routes
@@ -2441,15 +2516,11 @@ fn terminal(
                     control_group()
                         .child(tool(Action::Gatt, "GATT", !s.online, cx))
                         .child(tool(Action::Read, "读 2A19", unready, cx))
-                        .child(tool(
-                            Action::WriteMode,
-                            if s.command { "Command" } else { "Request" },
-                            unready || s.route == 3,
-                            cx,
-                        )),
+                        .child(selector(s, Field::Write, en, cx)),
                 )
                 .child(
                     control_group()
+                        .child(selector(s, Field::Rx, en, cx))
                         .child(tool(
                             Action::Notify,
                             if s.notify {
@@ -2457,13 +2528,7 @@ fn terminal(
                             } else {
                                 "订阅通知"
                             },
-                            unready,
-                            cx,
-                        ))
-                        .child(tool(
-                            Action::Indicate,
-                            if s.indicate { "Indicate" } else { "Notify" },
-                            unready,
+                            !s.online,
                             cx,
                         )),
                 )
@@ -2510,12 +2575,13 @@ fn terminal(
                             !s.online,
                             cx,
                         ))
+                        .child(selector(s, Field::Request, en, cx))
                         .child(tool(Action::Subscribe, "订阅", !s.online, cx))
                         .child(tool(Action::Denied, "拒绝示例", !s.online, cx)),
                 )
                 .child(
                     control_group()
-                        .child(tool(Action::Qos, &format!("QoS {}", s.qos), false, cx))
+                        .child(selector(s, Field::Publish, en, cx))
                         .child(tool(
                             Action::Retain,
                             if s.retain {

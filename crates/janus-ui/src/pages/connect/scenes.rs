@@ -210,11 +210,11 @@ impl DeviceWorkspace {
         }
         if state == Subscribe {
             s.panel = Some(Panel::Subscriptions);
-            s.qos = 2;
+            s.request_qos = 2;
             if s.subscribe_filter("lab/+/volt", 1700).is_err() {
                 return false;
             }
-            s.qos = 1;
+            s.request_qos = 1;
             if s.subscribe_filter("test/#", 1750).is_ok() {
                 return false;
             }
@@ -447,7 +447,7 @@ fn seed(s: &mut Session, state: State) -> Option<String> {
         }
         "mqtt" => {
             draft = r#"{"cmd":"status"}"#.into();
-            s.qos = 1;
+            s.request_qos = 1;
             let root = if target == 1 { "qa" } else { "lab" };
             s.subscribe_filter(&format!("{root}/+/temp"), 0).ok()?;
             for (sensor, n) in [("A", 64), ("B", 18), ("A", 65)] {
