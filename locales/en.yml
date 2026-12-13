@@ -248,7 +248,7 @@ prefs_for_new_plots_and_import_previews_existing_column_selections_offsets_and_v
 prefs_recording_folder: "Recording folder"
 prefs_display_budget_lines: "Display budget · lines"
 prefs_segment_size_mib: "Segment size · MiB"
-prefs_raw_binary: "Raw binary"
+prefs_raw_binary: "Raw (binary)"
 prefs_preselected: "☑ Preselected"
 prefs_not_preselected: "☐ Not preselected"
 prefs_utf_8_text: "UTF-8 text"

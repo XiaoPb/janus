@@ -570,8 +570,8 @@ pub(super) fn language(v: &Values, t: Tokens, locale: &'static str, cx: &mut Cx<
             IconId::World,
             w("日志显示时区", "Log time zone"),
             w(
-                "原始 UTC 和单调时间不变。",
-                "Keeps UTC and monotonic timestamps.",
+                "模拟日志的本地时间固定为 UTC+8。",
+                "Mock logs use UTC+8 for local time.",
             ),
             picker!(
                 utc,
@@ -596,19 +596,15 @@ pub(super) fn language(v: &Values, t: Tokens, locale: &'static str, cx: &mut Cx<
             ),
         ));
     let sample = v.example();
-    let sample = if en {
-        sample.replace("本地示例", "Sample")
-    } else {
-        sample
-    };
     div()
         .flex()
         .flex_col()
         .gap_2()
+        .pb_4()
         .child(help(
             &t,
             w(
-                "只改显示与文件名格式，不改采集时间。",
+                "仅调整显示格式，不改采集时间。",
                 "Display formatting never changes the capture time.",
             ),
         ))

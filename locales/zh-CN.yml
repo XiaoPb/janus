@@ -248,7 +248,7 @@ prefs_for_new_plots_and_import_previews_existing_column_selections_offsets_and_v
 prefs_recording_folder: "记录目录"
 prefs_display_budget_lines: "显示预算 · 行"
 prefs_segment_size_mib: "分段大小 · MiB"
-prefs_raw_binary: "原始记录"
+prefs_raw_binary: "原始（二进制）"
 prefs_preselected: "☑ 预选"
 prefs_not_preselected: "☐ 未预选"
 prefs_utf_8_text: "UTF-8 文本"

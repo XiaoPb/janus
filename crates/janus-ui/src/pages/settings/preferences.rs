@@ -221,13 +221,9 @@ impl Values {
         };
         let (base, ampm) = time.split_at(8);
         format!(
-            "{date}   {base}{}{ampm}  {}",
+            "{date} {base}{}{ampm} {}",
             if self.millis { ".427" } else { "" },
-            if self.utc {
-                "UTC"
-            } else {
-                "本地示例 UTC+8"
-            }
+            if self.utc { "UTC" } else { "UTC+8" }
         )
     }
 }
@@ -350,6 +346,23 @@ mod tests {
         p.discard();
         assert_eq!(p.draft.ending, 3);
     }
+    #[test]
+    fn clock_preview_matches_mock_offset_without_localized_suffixes() {
+        let mut v = Values {
+            slash: false,
+            utc: false,
+            twelve: true,
+            millis: true,
+            ..Default::default()
+        };
+        assert_eq!(v.example(), "2026-12-13 09:25:18.427 PM UTC+8");
+        v.utc = true;
+        v.slash = true;
+        v.twelve = false;
+        v.millis = false;
+        assert_eq!(v.example(), "2026/12/13 13:25:18 UTC");
+    }
+
     #[test]
     fn settings_draft_isolation() {
         let mut p = Drafts::default();

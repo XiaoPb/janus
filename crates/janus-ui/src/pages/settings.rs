@@ -545,7 +545,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                 .child(visual::help(t,w("先跳过说明行，再判断下一行是否为表头。","Skip metadata rows before reading the optional header.")))
                 .child(visual::defaults_heading(t,IconId::Plot,w("图表显示","Chart display")))
                 .child(body)
-                .child(visual::help(t,w("联动时，各图表同步缩放和平移 X 轴。","Linked charts zoom and pan together on the X axis.")))
+                .child(visual::help(t,w("统计使用可视范围内的有效原始样本。仅同一文档内共用 X 轴基准的图表联动缩放和平移。","Statistics use valid raw samples in view. Linked zoom and pan apply only to charts sharing this document’s X axis.")))
         }),
         Storage => render_section(|| {
             use crate::components::app_icon::IconId;
