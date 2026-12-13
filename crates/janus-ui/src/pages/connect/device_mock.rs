@@ -22,7 +22,7 @@ const UART: [Target; 4] = [
     entry(
         "COM5",
         "CH340 · 1A86:7523",
-        Some("端口已占用，请刷新后重试"),
+        Some("COM5 打开失败：访问被拒绝。请检查权限和占用情况。"),
     ),
     entry("COM9", "USB UART", Some("权限不足，检查设备访问权限")),
 ];
@@ -246,6 +246,14 @@ impl Session {
             return "TLS · 校验失败";
         }
         targets(self.kind)[self.target].name
+    }
+    /// Rejection belongs to the endpoint, not to transient modal validation.
+    pub fn uart_open_failure(&self) -> Option<&'static str> {
+        if self.kind == "uart" && !self.online {
+            targets("uart")[self.target].failure
+        } else {
+            None
+        }
     }
     pub fn listener(&self) -> bool {
         self.kind == "tcp" && self.target == 1

@@ -317,7 +317,7 @@ fn retain_failed_draft(mock: &mut Mock, scene: Scene, id: u64, profile: Profile)
     s.configure(profile);
     s.lost();
     s.error = match k {
-        "uart" => "COM5 打开失败：访问被拒绝。请检查权限和占用情况。",
+        "uart" => land.message,
         "mqtt" => "TLS 主机名校验失败：证书与 broker.example.org 不匹配，未发送凭据。",
         _ => return false,
     };

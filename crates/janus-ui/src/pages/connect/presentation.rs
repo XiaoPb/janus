@@ -120,6 +120,12 @@ pub(super) fn tr(english: bool, v: &str) -> &str {
         "TXT 过载" => "TXT overload",
         "离线演示 · 未访问设备或网络" => "Offline demo · No device or network access",
         "已断开" => "Disconnected",
+        "打开失败" => "Open failed",
+        "检查端口" => "Check port",
+        "COM5 打开失败：访问被拒绝。请检查权限和占用情况。" => {
+            "COM5 open failed: access denied. Check permissions and port use."
+        }
+        "权限不足，检查设备访问权限" => "Access denied. Check device permissions.",
         "已连接" => "Connected",
         "监听中" => "Listening",
         "未记录" => "Not recording",

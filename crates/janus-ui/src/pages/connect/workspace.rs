@@ -226,6 +226,20 @@ impl DeviceWorkspace {
         true
     }
 
+    fn check_uart_port(&mut self, id: u64, epoch: u64) -> bool {
+        let Some(session) = self.mock.sessions.get(&id) else {
+            return false;
+        };
+        if self.active_tab("uart") != Some(id)
+            || session.epoch != epoch
+            || session.panel.is_some()
+            || session.uart_open_failure().is_none()
+        {
+            return false;
+        }
+        // Only open the pinned port list; do not connect or resend.
+        self.prefill("uart", session.name())
+    }
     pub fn tabs(&self, kind: &str) -> Vec<(u64, String)> {
         self.mock
             .sessions
@@ -311,7 +325,9 @@ impl DeviceWorkspace {
             tr(en, s.name()),
             tr(
                 en,
-                if !s.online {
+                if s.uart_open_failure().is_some() {
+                    "打开失败"
+                } else if !s.online {
                     "已断开"
                 } else if s.listener() {
                     "监听中"
@@ -685,6 +701,9 @@ impl DeviceWorkspace {
                     s.receipt = "代理已确认 · 非业务应答";
                 }
             }
+            Action::CheckPort => {
+                self.check_uart_port(id, epoch);
+            }
             Action::Config => {
                 f.tools.advanced = false;
                 f.tools.command = s.command;
@@ -824,6 +843,7 @@ enum Action {
     Lost,
     Connection,
     Config,
+    CheckPort,
     Advanced,
     Gatt,
     Subscriptions,
@@ -1786,7 +1806,17 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
             .child(text(format!("{field}    当前：{}", s.applied), t.ink))
             .child(Input::new(&f.config).aria_label(field))
             .child(profile_form::session_controls(s, f, en, cx))
-            .child(text(s.error, t.danger))
+            .child(text(
+                tr(
+                    en,
+                    if s.error.is_empty() {
+                        s.uart_open_failure().unwrap_or("")
+                    } else {
+                        s.error
+                    },
+                ),
+                t.danger,
+            ))
             .child(
                 line()
                     .child(b(
@@ -2730,11 +2760,20 @@ fn terminal(
     if s.dropped > 0 {
         page = page.child(text(format!("较早记录已淘汰 {} 行", s.dropped), t.warn))
     }
-    if !s.online {
-        page = page.child(text(
-            tr(en, "已断开 · 保留日志与发送草稿，重连不自动补发。").to_owned(),
-            t.danger,
-        ))
+    if let Some(reason) = s.uart_open_failure() {
+        page = page.child(
+            terminal_row()
+                .child(text(tr(en, reason), t.danger))
+                .child(tool(Action::CheckPort, "检查端口", false, cx)),
+        );
+    } else if !s.online {
+        page = page.child(
+            text(
+                tr(en, "已断开 · 保留日志与发送草稿，重连不自动补发。").to_owned(),
+                t.danger,
+            )
+            .px_3(),
+        )
     }
     if !s.receipt.is_empty() {
         let notice = text(
@@ -2751,7 +2790,7 @@ fn terminal(
             notice
         })
     }
-    if !s.error.is_empty() {
+    if !s.error.is_empty() && s.uart_open_failure() != Some(s.error) {
         page = page.child(text(s.error, t.danger))
     }
     // Normally the read-only editor is the only scroll owner. If the
@@ -3074,6 +3113,54 @@ mod defaults_tests {
         for rows in [7, 8, usize::MAX, 6, 2, 1] {
             assert_eq!(composer_height(rows), 6. + rows.min(6) as f32 * 24.);
         }
+    }
+    #[test]
+    fn rejected_uart_survives_modal_cleanup_and_check_preserves_instance() {
+        let mut ui = DeviceWorkspace::default();
+        let mut failed = Session::new(11, "uart", 2);
+        failed.lost();
+        failed.saved_draft = "pending".into();
+        failed.history.push_back("earlier".into());
+        failed.reconnect();
+        failed.error = ""; // Cancel clears transient validation.
+        let epoch = failed.epoch;
+        assert!(failed.uart_open_failure().unwrap().contains("访问被拒绝"));
+        ui.mock.sessions.insert(11, failed);
+        ui.select_tab("uart", Some(11));
+        assert!(ui.status("uart", Language::English).contains("Open failed"));
+        assert!(!ui.check_uart_port(11, epoch + 1));
+        ui.mock.sessions.get_mut(&11).unwrap().panel = Some(Panel::Config);
+        assert!(!ui.check_uart_port(11, epoch));
+        ui.mock.sessions.get_mut(&11).unwrap().panel = None;
+        assert!(ui.check_uart_port(11, epoch));
+        assert_eq!(ui.active_tab("uart"), None);
+        assert_eq!(ui.mock.land["uart"].selected, 2);
+        assert!(ui.mock.land["uart"].pending.is_none() && ui.requests.is_empty());
+        let s = &ui.mock.sessions[&11];
+        assert!(!s.online && s.tx == 0 && s.lines.is_empty());
+        assert_eq!(s.saved_draft, "pending");
+        assert_eq!(s.history[0], "earlier");
+        assert!(!ui.check_uart_port(11, epoch));
+        ui.select_tab("uart", Some(11));
+        assert!(
+            ui.status("uart", Language::SimplifiedChinese)
+                .contains("打开失败")
+        );
+    }
+    #[test]
+    fn ordinary_disconnect_is_not_an_open_failure() {
+        let mut ui = DeviceWorkspace::default();
+        let mut session = Session::new(12, "uart", 0);
+        session.disconnect();
+        let epoch = session.epoch;
+        ui.mock.sessions.insert(12, session);
+        ui.select_tab("uart", Some(12));
+        assert!(
+            ui.status("uart", Language::English)
+                .contains("Disconnected")
+        );
+        assert!(!ui.check_uart_port(12, epoch));
+        assert_eq!(ui.active_tab("uart"), Some(12));
     }
     #[test]
     fn recent_link_only_prefills_a_valid_target() {
