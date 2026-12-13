@@ -515,6 +515,72 @@ const BAD: &str = r#"{"ts":1797143538170,"ppg":{"g":"NaN"}}"#;
 const SECOND: &str =
     r#"{"ts":1797143538210,"ppg":{"g":18214,"r":16012,"ir":19130},"acc":{"x":125,"y":-8}}"#;
 
+// Local validation of the two immutable UI examples, not a registered codec.
+// No sample is emitted for a malformed row; LF starts an independent frame.
+#[derive(Debug, PartialEq)]
+struct FrameCheck {
+    timestamp: Option<u64>,
+    values: Result<[String; 5], &'static str>,
+}
+
+fn check_frame(line: &str) -> FrameCheck {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(line) else {
+        return FrameCheck {
+            timestamp: None,
+            values: Err("JSON"),
+        };
+    };
+    let timestamp = json["ts"].as_u64();
+    let count = |key: &str, path| {
+        json["ppg"][key]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .map(|n| n.to_string())
+            .ok_or(path)
+    };
+    let gravity = |key: &str, path| {
+        json["acc"][key]
+            .as_f64()
+            .map(|n| (n / 1000.) as f32)
+            .filter(|n| n.is_finite())
+            .map(|n| format!("{n:.3}").replace('-', "−"))
+            .ok_or(path)
+    };
+    let values = (|| {
+        timestamp.ok_or("$.ts")?;
+        Ok([
+            count("g", "$.ppg.g")?,
+            count("r", "$.ppg.r")?,
+            count("ir", "$.ppg.ir")?,
+            gravity("x", "$.acc.x")?,
+            gravity("y", "$.acc.y")?,
+        ])
+    })();
+    FrameCheck { timestamp, values }
+}
+
+fn sample_row(t: Tokens, frame: &FrameCheck) -> Div {
+    let mut r = row()
+        .px_2()
+        .py_1()
+        .border_b_1()
+        .border_color(rgb(t.line))
+        .child(
+            plain(
+                frame
+                    .timestamp
+                    .map_or_else(|| "—".into(), |v| v.to_string()),
+            )
+            .w(px(114.))
+            .flex_shrink_0(),
+        );
+    for i in 0..5 {
+        let value = frame.values.as_ref().map_or("—", |v| v[i].as_str());
+        r = r.child(plain(value.to_owned()).min_w_0().flex_1());
+    }
+    r
+}
+
 pub(super) fn example(v: View, t: Tokens, lang: Language, cx: &mut Context<JanusApp>) -> Div {
     let w = |zh, en| wf(lang, zh, en);
     let title = match v {
@@ -529,7 +595,7 @@ pub(super) fn example(v: View, t: Tokens, lang: Language, cx: &mut Context<Janus
         .flex_wrap()
         .child(heading(title))
         .child(div().flex_1());
-    let mut body = stack().gap_3();
+    let mut body = stack().gap_2();
     let map = go(w("字段与命令", "Field map"), "proto-fields", Map, None, cx);
     let test = go(w("测试解析", "Test decoding"), "proto-test", Test, None, cx);
     let invalid = go(
@@ -619,38 +685,72 @@ pub(super) fn example(v: View, t: Tokens, lang: Language, cx: &mut Context<Janus
         }
         Test | Invalid => {
             let bad = v == Invalid;
-            actions = actions.child(if bad {
-                test.primary()
-            } else {
-                invalid.outline()
-            });
+            actions = actions
+                .child(go(w("原始诊断", "Raw diagnostics"), "proto-raw", Raw, None, cx).outline())
+                .child(if bad {
+                    go(
+                        w("切换到正常帧", "Show valid frame"),
+                        "proto-normal",
+                        Test,
+                        None,
+                        cx,
+                    )
+                    .primary()
+                } else {
+                    invalid.outline()
+                });
             let first = if bad { BAD } else { NORMAL };
-            let first_row = if bad {
-                ["1797143538170", "—", "—", "—", "—", "—"]
-            } else {
-                [
-                    "1797143538170",
-                    "18208",
-                    "16021",
-                    "19134",
-                    "0.122",
-                    "−0.009",
-                ]
-            };
-            let outcome = if bad {
+            let frames = [first, SECOND].map(check_frame);
+            let recovered = frames[0].values.is_err() && frames[1].values.is_ok();
+            let valid = frames.iter().all(|f| f.values.is_ok());
+            let outcome = if recovered {
                 w(
                     "已跳过第 1 帧 · 第 2 帧恢复",
                     "Frame 1 skipped · frame 2 recovered",
                 )
-            } else {
+            } else if valid {
                 w(
                     "示例通过 · 2 帧，10 个样本",
                     "Example passed · 2 frames, 10 samples",
                 )
+            } else {
+                w("示例校验失败", "Example validation failed")
             };
+            let explanation = if let Some(path) =
+                frames.iter().find_map(|f| f.values.as_ref().err())
+            {
+                if *path == "$.ppg.g" && first == BAD {
+                    w("第 1 帧 · $.ppg.g 需要 u32，收到字符串。保留原始字节，从下一行继续。",
+                        "Frame 1 · $.ppg.g requires u32, not a string. Bytes retained; continuing at LF.").to_string()
+                } else {
+                    format!("{}: {path}", w("字段或语法错误", "Invalid field or syntax"))
+                }
+            } else {
+                w(
+                    "已校验时间戳、数值范围和字段类型；不会应用到设备。",
+                    "Timestamp, ranges and types checked. No device changes.",
+                )
+                .to_string()
+            };
+            let mut headers = row()
+                .px_2()
+                .py_1()
+                .bg(rgb(t.surface_hover))
+                .rounded_md()
+                .child(plain("Unix ms").w(px(114.)).flex_shrink_0());
+            for key in [
+                "Green · ADC",
+                "Red · ADC",
+                "IR · ADC",
+                "AccX · g",
+                "AccY · g",
+            ] {
+                headers = headers.child(plain(key).flex_1().min_w_0());
+            }
             body = body
                 .child(
                     panel(t)
+                        .gap_1()
                         .child(heading(w(
                             "原始输入 · JSON Lines / UTF-8 / LF",
                             "Input · JSON Lines / UTF-8 / LF",
@@ -660,91 +760,72 @@ pub(super) fn example(v: View, t: Tokens, lang: Language, cx: &mut Context<Janus
                 )
                 .child(
                     panel(t)
-                        .child(heading(outcome).text_color(rgb(if bad { t.danger } else { t.ok })))
-                        .child(table(
-                            t,
-                            [
-                                "Unix ms",
-                                "Green · ADC",
-                                "Red · ADC",
-                                "IR · ADC",
-                                "AccX · g",
-                                "AccY · g",
-                            ],
-                            &[
-                                first_row,
-                                [
-                                    "1797143538210",
-                                    "18214",
-                                    "16012",
-                                    "19130",
-                                    "0.125",
-                                    "−0.008",
-                                ],
-                            ],
-                        ))
-                        .child(hint(
-                            if bad {
-                                w(
-                                    "$.ppg.g 需要 u32，实际为字符串。异常帧不生成数值。",
-                                    "$.ppg.g requires u32, not a string. No sample produced.",
-                                )
-                            } else {
-                                w(
-                                    "固定样本的期望结果，不代表设备验证通过。",
-                                    "Expected fixture output, not a hardware test.",
-                                )
-                            },
-                            t,
-                        )),
+                        .gap_1()
+                        .child(heading(outcome).text_color(rgb(if valid {
+                            t.ok
+                        } else {
+                            t.danger
+                        })))
+                        .child(hint(explanation, t))
+                        .child(headers)
+                        .child(sample_row(t, &frames[0]))
+                        .child(sample_row(t, &frames[1])),
                 );
-            body = body.child(row().flex_wrap().child(map.outline()).child(if bad {
-                go(w("原始诊断", "Raw diagnostics"), "proto-raw", Raw, None, cx).primary()
-            } else {
-                publish.primary()
-            }));
+            let mut links = row().flex_wrap().child(map.outline());
+            if valid {
+                links = links.child(publish.primary());
+            }
+            body = body.child(links);
         }
         Raw => {
-            actions = actions.child(invalid.outline());
-            let prefix = |s: &str| {
-                s.bytes()
-                    .take(8)
+            actions = actions.child(
+                go(
+                    w("查看异常解析", "Inspect failed frame"),
+                    "proto-raw-error",
+                    Invalid,
+                    None,
+                    cx,
+                )
+                .outline(),
+            );
+            let mut history = panel(t)
+                .gap_1()
+                .child(heading(w("接收记录 · S-041", "RX history · S-041")));
+            for (i, line) in [BAD, SECOND].into_iter().enumerate() {
+                let frame = check_frame(line);
+                let ok = frame.values.is_ok();
+                let prefix = line
+                    .bytes()
+                    .take(12)
                     .map(|b| format!("{b:02X}"))
                     .collect::<Vec<_>>()
-                    .join(" ")
-            };
-            body = body.child(
-                panel(t)
-                    .child(heading(w("接收记录 · S-041", "RX history · S-041")))
-                    .child(table(
-                        t,
-                        [
-                            "#",
-                            "Unix ms",
-                            w("方向", "Direction"),
-                            "HEX",
-                            w("解析状态", "Status"),
-                        ],
-                        &[
-                            [
-                                "01",
-                                "1797143538170",
-                                "RX",
-                                &prefix(BAD),
-                                w("字段异常", "Invalid field"),
-                            ],
-                            [
-                                "02",
-                                "1797143538210",
-                                "RX",
-                                &prefix(SECOND),
-                                w("通过", "Passed"),
-                            ],
-                        ],
-                    )),
-            );
+                    .join(" ");
+                let time = frame
+                    .timestamp
+                    .map_or_else(|| "—".to_owned(), |v| v.to_string());
+                history = history.child(
+                    row()
+                        .flex_wrap()
+                        .child(plain(format!("{:02}   {time}   RX", i + 1)))
+                        .child(hint(format!("HEX  {prefix} …"), t))
+                        .child(
+                            plain(if ok {
+                                w("通过", "Passed")
+                            } else {
+                                w("字段异常", "Invalid field")
+                            })
+                            .text_color(rgb(if ok {
+                                t.ok
+                            } else {
+                                t.danger
+                            })),
+                        ),
+                );
+            }
+            body = body.child(history);
             let raw = format!("{BAD}\n");
             let mut details = panel(t)
+                .gap_1()
                 .child(heading(w("第 1 帧 · 原始内容", "Frame 1 · bytes")))
                 .child(plain(format!("{BAD}  ␊")));
             for chunk in raw.as_bytes().chunks(16) {
@@ -788,6 +869,13 @@ pub(super) fn example(v: View, t: Tokens, lang: Language, cx: &mut Context<Janus
                 )
                 .outline()
             });
+            actions = actions.child(Button::new("protocol-no-commit").disabled(true).label(
+                if back {
+                    w("确认回退 · 未接入", "Rollback unavailable")
+                } else {
+                    w("应用 r4 · 未接入", "Apply r4 unavailable")
+                },
+            ));
             let device = w("设备时间优先", "Device first");
             body = body
                 .child(
@@ -819,7 +907,7 @@ pub(super) fn example(v: View, t: Tokens, lang: Language, cx: &mut Context<Janus
                                         device
                                     },
                                 ],
-                                [w("采样字段", "Fields"), "5", if back { "3" } else { "5" }],
+                                [w("采样字段", "Fields"), "5", if back { w("3 项 · 无加速度", "3 · no acceleration") } else { "5" }],
                                 [
                                     w("命令映射", "Commands"),
                                     "sample.start",
@@ -849,7 +937,7 @@ pub(super) fn example(v: View, t: Tokens, lang: Language, cx: &mut Context<Janus
                         .child(hint(
                             w(
                                 "仅影响当前端点。加载失败保留 r3 与原始输入。",
-                                "This endpoint only. Failure keeps r3 and raw input.",
+                                "Only this endpoint switches at a frame boundary. Failure keeps r3 and raw input.",
                             ),
                             t,
                         )),
@@ -859,21 +947,13 @@ pub(super) fn example(v: View, t: Tokens, lang: Language, cx: &mut Context<Janus
                         .flex_wrap()
                         .child(map.outline())
                         .child(test.outline())
-                        .child(
-                            Button::new("protocol-no-commit")
-                                .disabled(true)
-                                .label(if back {
-                                    w("确认回退 · 未接入", "Rollback unavailable")
-                                } else {
-                                    w("应用 r4 · 未接入", "Apply r4 unavailable")
-                                }),
-                        ),
+
                 );
         }
         _ => unreachable!(),
     }
     stack()
-        .gap_3()
+        .gap_1()
         .w_full()
         .child(nav(true,t, title, lang, cx))
         .child(actions)
@@ -883,8 +963,8 @@ pub(super) fn example(v: View, t: Tokens, lang: Language, cx: &mut Context<Janus
                 .justify_between()
                 .child(hint(
                     w(
-                        "COM3 / bench-01 / uart:main   ·   Telemetry v2 · r3 只读示例（未接入 JSON）",
-                        "COM3 / bench-01 / uart:main   ·   Telemetry v2 · r3 example only, no JSON codec",
+                        "COM3 / bench-01 / uart:main   ·   Telemetry v2 · r3 只读样本，不写入设备",
+                        "COM3 / bench-01 / uart:main   ·   Telemetry v2 · r3 read-only fixture, no device changes",
                     ),
                     t,
                 ))
@@ -939,6 +1019,30 @@ mod tests {
         ] {
             assert!(!ProtocolPanel::supports_scene(id));
         }
+    }
+    #[test]
+    fn sample_validation_skips_invalid_rows_and_recovers_after_lf() {
+        let lines = format!("{BAD}\n{SECOND}\n");
+        let rows: Vec<_> = lines.lines().map(check_frame).collect();
+        assert_eq!(rows[0].timestamp, Some(1797143538170));
+        assert_eq!(rows[0].values, Err("$.ppg.g"));
+        assert_eq!(
+            rows[1].values.as_ref().unwrap(),
+            &["18214", "16012", "19130", "0.125", "−0.008"]
+        );
+        assert_eq!(check_frame(NORMAL).values.unwrap()[0], "18208");
+        assert_eq!(check_frame("{").values, Err("JSON"));
+        assert_eq!(check_frame("{}").values, Err("$.ts"));
+        for value in ["4294967296", "-1", "1.2"] {
+            assert_eq!(
+                check_frame(&NORMAL.replace("18208", value)).values,
+                Err("$.ppg.g")
+            );
+        }
+        assert_eq!(
+            check_frame(&NORMAL.replace("122", "1e100")).values,
+            Err("$.acc.x")
+        );
     }
     #[test]
     fn fixture_expectations_do_not_mutate_real_catalog() {
