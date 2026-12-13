@@ -97,3 +97,62 @@ current_port: Port
 current_frame: Frame
 recent_error_title: Last error
 mock_port_hint: Virtual port provided by the mock backend.
+plot_total_samples: Total samples
+plot_channel_count: Channels
+plot_window_points: Window points
+plot_window_capacity: "window %{count}"
+plot_dropped: Dropped
+plot_paused: Paused
+plot_live: Live
+plot_show_all: Show all
+plot_hide_all: Hide all
+plot_empty_mock: Connect a mock device on the Connect page to see the stub signal.
+plot_empty_description: "Send key=value lines from the terminal to drive the plot."
+plot_no_channels: No channels yet
+plot_no_visible_channel: "All channels are hidden. Use \"Show all\" to plot again."
+plot_chart_accessibility: Channel samples over time
+plot_channels: Channels
+plot_channel_samples: "%{count} samples"
+plot_latest: "latest %{value}"
+plot_show_channel: Show
+plot_hide_channel: Hide
+plot_disconnected_hint: Connect a device to plot live samples.
+plot_y_auto: Auto
+plot_y_fixed: Fixed
+plot_y_hint: Y range
+plot_y_auto_hint: Fits the visible data
+plot_range_now: "%{min} … %{max}"
+plot_y_min: min
+plot_y_max: max
+plot_y_apply: Apply
+plot_y_invalid: min must be below max
+terminal_empty_title: No device connected
+terminal_empty_description: Connect a serial device first, then received and sent lines appear here.
+terminal_waiting_lines: Waiting for data…
+terminal_auto_scroll_on: "Auto-scroll: on"
+terminal_auto_scroll_off: "Auto-scroll: off"
+terminal_auto_scroll_hint: Keep the newest line in view
+terminal_scroll_bottom: Scroll to bottom
+terminal_rx_count: RX %{count}
+terminal_tx_count: TX %{count}
+terminal_line_count: "%{count} lines"
+terminal_folded: +%{count} lines folded
+terminal_send: Send
+terminal_send_hint: Enter sends as %{format} · ↑/↓ recalls history
+terminal_format_text: Text
+terminal_format_hex: HEX
+terminal_toggle_format_hint: Switch between text and HEX sending
+terminal_input_placeholder: Type a command, Enter to send
+terminal_hex_invalid_char: "HEX input contains an invalid character: %{ch}"
+terminal_hex_odd_digits: "HEX input has %{count} digits; pairs of digits are required"
+terminal_history_empty: No send history yet
+terminal_history_count: "History: %{count}/10"
+terminal_ready: Ready
+terminal_not_connected: Not connected
+terminal_input_placeholder_hex: "HEX bytes, e.g. 01 ff 0A"
+terminal_history_last: "Last sent: %{line}"
+terminal_line_range: "Lines %{first}–%{last} · %{total} in buffer"
+title_bar_minimize: Minimize
+title_bar_maximize: Maximize
+title_bar_restore: Restore
+title_bar_close: Close

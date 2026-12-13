@@ -396,6 +396,18 @@ impl AppService {
     pub fn is_connected(&self, device_id: DeviceId) -> bool {
         self.connections.contains_key(&device_id)
     }
+
+    /// Received/sent byte counters for one device, forwarded from
+    /// [`DeviceManager::stats`].
+    ///
+    /// Returns `None` while the device is not connected to a real transport:
+    /// mock connections have no transport, so the UI shows no counter for them.
+    pub fn devices_stats(&self, device_id: DeviceId) -> Option<(u64, u64)> {
+        if !self.is_connected(device_id) {
+            return None;
+        }
+        self.devices.stats(device_id)
+    }
 }
 
 impl Drop for AppService {
@@ -637,5 +649,19 @@ mod tests {
 
         assert!(service.pipeline().total_samples() <= service.pipeline().capacity());
         assert_eq!(service.pipeline().channels(), vec!["hr"]);
+    }
+
+    #[test]
+    fn devices_stats_reports_none_without_a_transport() {
+        let mut service = AppService::with_mode(ServiceMode::Mock);
+        assert_eq!(service.devices_stats(0), None);
+
+        let device_id = service.connect(ConnectParams::default()).unwrap();
+        // Mock connections own no transport, so there is nothing to count.
+        assert_eq!(service.devices_stats(device_id), None);
+        assert_eq!(service.devices_stats(device_id + 1), None);
+
+        service.disconnect(device_id).unwrap();
+        assert_eq!(service.devices_stats(device_id), None);
     }
 }

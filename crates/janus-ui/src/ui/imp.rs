@@ -3,18 +3,27 @@
 //! Each helper returns an element the pages can compose; none of them own state
 //! or hard-code copy, so every string arrives from the caller's translation.
 
+use super::{BadgeTone, Tokens};
 use gpui_kit::{
-    AnyElement, Div, IntoElement, ParentElement, Styled, component::button::Button,
+    AnyElement, Div, ParentElement, SharedString, Styled, component::button::Button,
     component::label::Label, div, px, rgb,
 };
-use janus_services::Language;
 
-use super::{BadgeTone, Tokens};
-use crate::locale_id;
+fn text(value: impl Into<SharedString>) -> SharedString {
+    value.into()
+}
 
 /// Page heading with an optional secondary line.
-pub fn page_header(title: impl Into<String>, subtitle: Option<String>, tokens: &Tokens) -> Div {
-    let mut header = div().flex().flex_col().gap_1().child(Label::new(title));
+pub fn page_header(
+    title: impl Into<SharedString>,
+    subtitle: Option<SharedString>,
+    tokens: &Tokens,
+) -> Div {
+    let mut header = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(Label::new(text(title)));
     if let Some(subtitle) = subtitle {
         header = header.child(
             div()
@@ -27,9 +36,8 @@ pub fn page_header(title: impl Into<String>, subtitle: Option<String>, tokens: &
 }
 
 /// Card container: title row plus body, consistent radius, border and padding.
-pub fn card(id: impl Into<gpui_kit::ElementId>, tokens: &Tokens, title: Option<String>, body: AnyElement) -> Div {
+pub fn card(tokens: &Tokens, title: Option<SharedString>, body: AnyElement) -> Div {
     let mut container = div()
-        .id(id)
         .flex()
         .flex_col()
         .gap_3()
@@ -39,38 +47,57 @@ pub fn card(id: impl Into<gpui_kit::ElementId>, tokens: &Tokens, title: Option<S
         .border_color(rgb(tokens.line))
         .bg(rgb(tokens.surface));
     if let Some(title) = title {
-        container = container.child(div().text_sm().text_color(rgb(tokens.ink_muted)).child(Label::new(title)));
+        container = container.child(
+            div()
+                .text_sm()
+                .text_color(rgb(tokens.ink_muted))
+                .child(Label::new(title)),
+        );
     }
     container.child(body)
 }
 
-/// Small uppercase-ish label that groups rows inside a card.
-pub fn section_label(tokens: &Tokens, text: impl Into<String>) -> Div {
+/// Small label that groups rows inside a card.
+pub fn section_label(tokens: &Tokens, value: impl Into<SharedString>) -> Div {
     div()
         .flex()
         .items_center()
         .text_xs()
         .text_color(rgb(tokens.ink_muted))
-        .child(Label::new(text))
+        .child(Label::new(text(value)))
         .border_b_1()
         .border_color(rgb(tokens.line))
         .pb_1()
 }
 
 /// Key/value row: muted key on the left, value on the right.
-pub fn kv_row(tokens: &Tokens, key: impl Into<String>, value: impl Into<String>) -> Div {
+pub fn kv_row(
+    tokens: &Tokens,
+    key: impl Into<SharedString>,
+    value: impl Into<SharedString>,
+) -> Div {
     div()
         .flex()
         .items_center()
         .justify_between()
         .gap_3()
         .py_1()
-        .child(div().text_sm().text_color(rgb(tokens.ink_muted)).child(Label::new(key)))
-        .child(div().text_sm().child(Label::new(value)))
+        .child(
+            div()
+                .text_sm()
+                .text_color(rgb(tokens.ink_muted))
+                .child(Label::new(text(key))),
+        )
+        .child(div().text_sm().child(Label::new(text(value))))
 }
 
 /// Compact metric tile used in status strips.
-pub fn stat_tile(tokens: &Tokens, label: impl Into<String>, value: impl Into<String>, hint: Option<String>) -> Div {
+pub fn stat_tile(
+    tokens: &Tokens,
+    label: impl Into<SharedString>,
+    value: impl Into<SharedString>,
+    hint: Option<SharedString>,
+) -> Div {
     let mut tile = div()
         .flex()
         .flex_col()
@@ -83,9 +110,9 @@ pub fn stat_tile(tokens: &Tokens, label: impl Into<String>, value: impl Into<Str
             div()
                 .text_xs()
                 .text_color(rgb(tokens.ink_muted))
-                .child(Label::new(label)),
+                .child(Label::new(text(label))),
         )
-        .child(div().text_lg().child(Label::new(value)));
+        .child(div().text_lg().child(Label::new(text(value))));
     if let Some(hint) = hint {
         tile = tile.child(
             div()
@@ -98,7 +125,7 @@ pub fn stat_tile(tokens: &Tokens, label: impl Into<String>, value: impl Into<Str
 }
 
 /// Status pill.
-pub fn badge(tokens: &Tokens, tone: BadgeTone, text: impl Into<String>) -> Div {
+pub fn badge(tokens: &Tokens, tone: BadgeTone, value: impl Into<SharedString>) -> Div {
     div()
         .px_2()
         .py_1()
@@ -108,15 +135,15 @@ pub fn badge(tokens: &Tokens, tone: BadgeTone, text: impl Into<String>) -> Div {
             div()
                 .text_xs()
                 .text_color(rgb(tone.foreground(tokens)))
-                .child(Label::new(text)),
+                .child(Label::new(text(value))),
         )
 }
 
 /// Centered placeholder for an empty page or list.
 pub fn empty_state(
     tokens: &Tokens,
-    title: impl Into<String>,
-    description: impl Into<String>,
+    title: impl Into<SharedString>,
+    description: impl Into<SharedString>,
     action: Option<Button>,
 ) -> Div {
     let mut state = div()
@@ -131,12 +158,12 @@ pub fn empty_state(
         .border_1()
         .border_color(rgb(tokens.line))
         .bg(rgb(tokens.surface))
-        .child(div().text_lg().child(Label::new(title)))
+        .child(div().text_lg().child(Label::new(text(title))))
         .child(
             div()
                 .text_sm()
                 .text_color(rgb(tokens.ink_muted))
-                .child(Label::new(description)),
+                .child(Label::new(text(description))),
         );
     if let Some(action) = action {
         state = state.child(action);
@@ -144,7 +171,7 @@ pub fn empty_state(
     state
 }
 
-/// Horizontal strip that groups buttons above a list.
+/// Horizontal strip that groups controls above a list.
 pub fn toolbar(items: Vec<AnyElement>) -> Div {
     let mut bar = div().flex().items_center().gap_2();
     for item in items {
@@ -158,37 +185,9 @@ pub fn divider(tokens: &Tokens) -> Div {
     div().h(px(1.)).w_full().bg(rgb(tokens.line))
 }
 
-/// Applies a font size (px) to a text container; pages call this once at the
-/// root so a settings change scales body copy without per-widget edits.
-pub fn body_text(size: u8) -> Div {
-    div().text_size(px(f32::from(size)))
-}
-
-/// Human readable language name, sharing the locale lookup with the shell.
-pub fn language_label(language: Language) -> String {
-    let locale = locale_id(language);
-    match language {
-        Language::English => "English".to_owned(),
-        Language::SimplifiedChinese => rust_i18n::t!("language_chinese", locale = locale).to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn language_label_is_stable_per_locale() {
-        assert_eq!(language_label(Language::English), "English");
-        assert!(!language_label(Language::SimplifiedChinese).is_empty());
-    }
-
-    #[test]
-    fn body_text_accepts_the_settings_range() {
-        for size in [10_u8, 14, 24] {
-            let _ = body_text(size);
-        }
-    }
 
     #[test]
     fn badge_composes_without_panicking() {
@@ -196,7 +195,7 @@ mod tests {
         let _ = badge(&tokens, BadgeTone::Warn, "preview");
         let _ = divider(&tokens);
         let _ = kv_row(&tokens, "key", "value");
-        let _ = stat_tile(&tokens, "label", "1.0", Some("hint".to_owned()));
+        let _ = stat_tile(&tokens, "label", "1.0", Some(SharedString::from("hint")));
         let _ = section_label(&tokens, "section");
     }
 }

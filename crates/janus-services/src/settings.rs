@@ -60,6 +60,7 @@ impl SettingsStore {
 
     pub fn save(&self) {
         // Phase 1 keeps preferences in memory; disk persistence is scheduled later.
+        // Phase 5.2
     }
 
     pub fn language(&self) -> Language {

@@ -5,19 +5,39 @@
 //! page renders. Backend access always goes through
 //! [`janus_services::AppService`]; pages never touch transports or protocols.
 
+mod components;
 mod pages;
 mod theme;
+mod title_bar;
+mod ui;
 
 rust_i18n::i18n!("../../locales", fallback = "en");
 
-use std::{collections::HashMap, sync::mpsc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
-use gpui_kit::{component::button::Button, *};
+use gpui_kit::{
+    base::input::{InputEvent, InputState},
+    component::button::Button,
+    *,
+};
 use janus_services::{
-    AppEvent, AppService, ConnectParams, DeviceId, Direction, Error, EventFilter, Language,
+    AppEvent, AppService, ConnectParams, DeviceId, Direction, Error, EventFilter, Language, Parity,
     PlotSample, SerialPortInfo, ServiceMode, ThemeMode,
 };
 use rust_i18n::t;
+
+use pages::plot::{PlotChannels, YRange, YRangeInputs};
+use pages::terminal::{
+    HistoryStep, TerminalDirection, TerminalHistory, TerminalLineBuffer, TerminalPageData,
+    TerminalPayload, TerminalSendFormat, is_submit_enter,
+};
+use title_bar::WindowControlState;
+
+pub use pages::Route;
 
 /// One device tab shown on the connect/terminal/plot pages.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +56,9 @@ pub struct DeviceView {
     pub plot_points: Vec<(f64, f64)>,
     pub plot_generation: u64,
     pub plot_samples: u64,
+    /// Per-channel plot windows keyed by channel name.
+    pub channels: PlotChannels,
+    pub y_range: YRange,
 }
 
 pub struct JanusApp {
@@ -51,11 +74,25 @@ pub struct JanusApp {
     views: HashMap<DeviceId, DeviceView>,
     plot_paused: bool,
     last_error: Option<String>,
+    /// Frame settings edited on the connect page; used for the next connect.
+    serial_params: ConnectParams,
+    /// Time origin for terminal line timestamps.
+    terminal_clock: Instant,
+    /// Bounded per-device terminal logs.
+    terminal_log: HashMap<DeviceId, TerminalLineBuffer>,
+    terminal_input: Entity<InputState>,
+    terminal_format: TerminalSendFormat,
+    terminal_auto_scroll: bool,
+    terminal_history: TerminalHistory,
+    terminal_history_cursor: Option<usize>,
+    terminal_input_error: Option<String>,
+    terminal_scroll: ScrollHandle,
+    plot_y_min_input: Entity<InputState>,
+    plot_y_max_input: Entity<InputState>,
+    plot_y_error: Option<String>,
+    /// Sidebar collapsed state
+    sidebar_collapsed: bool,
 }
-
-/// Routes are re-exported from the page module so pages and the shell agree on
-/// one enum.
-pub use pages::Route;
 
 /// Mock devices are reachable through `JANUS_BACKEND=mock`; the shipped app
 /// talks to real serial ports.
@@ -71,7 +108,7 @@ fn initial_mode() -> ServiceMode {
 }
 
 impl JanusApp {
-    fn new(cx: &mut Context<Self>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let service = AppService::with_mode(initial_mode());
         let events = service.subscribe(EventFilter::all());
         cx.spawn(async move |this, cx| {
@@ -96,6 +133,26 @@ impl JanusApp {
             .first()
             .map(|port| port.port_name.clone())
             .unwrap_or_else(|| "COM1".to_owned());
+
+        let placeholder = t!(
+            "terminal_input_placeholder",
+            locale = locale_id(Language::SimplifiedChinese)
+        )
+        .to_string();
+        let terminal_input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        cx.subscribe_in(
+            &terminal_input,
+            window,
+            |this, _input, event: &InputEvent, window, cx| {
+                if is_submit_enter(event) {
+                    let device_id = this.active_device().device_id;
+                    this.submit_terminal_input(device_id, window, cx);
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+
         Self {
             service,
             events,
@@ -104,7 +161,7 @@ impl JanusApp {
                 port_name: active_port.clone(),
                 connected: false,
             }],
-            active_port,
+            active_port: active_port.clone(),
             available_ports,
             scan_error: None,
             route: Route::Connect,
@@ -113,6 +170,23 @@ impl JanusApp {
             views: HashMap::new(),
             plot_paused: false,
             last_error: None,
+            serial_params: ConnectParams {
+                port_name: active_port,
+                ..ConnectParams::default()
+            },
+            terminal_clock: Instant::now(),
+            terminal_log: HashMap::new(),
+            terminal_input,
+            terminal_format: TerminalSendFormat::Text,
+            terminal_auto_scroll: true,
+            terminal_history: TerminalHistory::new(),
+            terminal_history_cursor: None,
+            terminal_input_error: None,
+            terminal_scroll: ScrollHandle::default(),
+            plot_y_min_input: cx.new(|cx| InputState::new(window, cx).placeholder("min")),
+            plot_y_max_input: cx.new(|cx| InputState::new(window, cx).placeholder("max")),
+            plot_y_error: None,
+            sidebar_collapsed: false,
         }
     }
 
@@ -125,6 +199,21 @@ impl JanusApp {
 
     pub fn is_mock(&self) -> bool {
         self.service.mode() == ServiceMode::Mock
+    }
+
+    /// Switches the active device tab to `port`, adding one when the port has no
+    /// tab yet. Pages call this when a row in the port list is clicked.
+    pub fn select_port(&mut self, port: String) {
+        if !self.devices.iter().any(|device| device.port_name == port) {
+            self.devices.push(DeviceTab {
+                device_id: 0,
+                port_name: port.clone(),
+                connected: false,
+            });
+        }
+        self.active_port = port.clone();
+        self.serial_params.port_name = port;
+        self.last_error = None;
     }
 
     pub fn toggle_active_connection(&mut self) -> Result<(), Error> {
@@ -143,11 +232,49 @@ impl JanusApp {
                 device.connected = false;
             }
             self.views.remove(&device_id);
+            self.terminal_log.remove(&device_id);
         } else {
-            let device_id = self.service.connect(ConnectParams {
-                port_name: port_name.clone(),
-                ..ConnectParams::default()
-            })?;
+            self.connect_port(port_name)?;
+        }
+        self.last_error = None;
+        Ok(())
+    }
+
+    /// Serial frame settings edited on the connect page.
+    pub fn serial_params(&self) -> &ConnectParams {
+        &self.serial_params
+    }
+
+    pub fn set_serial_params(&mut self, params: ConnectParams) {
+        self.serial_params = params;
+    }
+
+    pub fn set_baud_rate(&mut self, baud_rate: u32) {
+        self.serial_params.baud_rate = baud_rate;
+    }
+
+    pub fn set_data_bits(&mut self, data_bits: u8) {
+        self.serial_params.data_bits = data_bits;
+    }
+
+    pub fn set_parity(&mut self, parity: Parity) {
+        self.serial_params.parity = parity;
+    }
+
+    pub fn set_stop_bits(&mut self, stop_bits: u8) {
+        self.serial_params.stop_bits = stop_bits;
+    }
+
+    /// Connects `port_name` with the frame settings from the connect page.
+    ///
+    /// Errors are stored in `last_error` before being returned so the page can
+    /// render them without another match arm.
+    pub fn connect_port(&mut self, port_name: String) -> Result<(), Error> {
+        let params = ConnectParams {
+            port_name: port_name.clone(),
+            ..self.serial_params.clone()
+        };
+        let result = self.service.connect(params).map(|device_id| {
             if let Some(device) = self
                 .devices
                 .iter_mut()
@@ -155,11 +282,45 @@ impl JanusApp {
             {
                 device.device_id = device_id;
                 device.connected = true;
+            } else {
+                self.devices.push(DeviceTab {
+                    device_id,
+                    port_name: port_name.clone(),
+                    connected: true,
+                });
             }
             self.views.insert(device_id, DeviceView::default());
+        });
+        match &result {
+            Ok(()) => self.last_error = None,
+            Err(error) => self.last_error = Some(error.to_string()),
         }
-        self.last_error = None;
-        Ok(())
+        result
+    }
+
+    /// Whether some device tab currently owns `port_name`.
+    pub fn is_port_connected(&self, port_name: &str) -> bool {
+        self.devices
+            .iter()
+            .any(|device| device.connected && device.port_name == port_name)
+    }
+
+    /// Ports that currently own a connected device tab.
+    pub fn connected_ports(&self) -> Vec<String> {
+        self.devices
+            .iter()
+            .filter(|device| device.connected)
+            .map(|device| device.port_name.clone())
+            .collect()
+    }
+
+    /// Frame settings that apply to the active device.
+    pub fn active_connect_params(&self) -> ConnectParams {
+        let active = self.active_device();
+        ConnectParams {
+            port_name: active.port_name.clone(),
+            ..self.serial_params.clone()
+        }
     }
 
     /// Re-enumerates ports and drops tabs whose port disappeared.
@@ -197,6 +358,7 @@ impl JanusApp {
             && let Some(device) = self.devices.first()
         {
             self.active_port = device.port_name.clone();
+            self.serial_params.port_name = device.port_name.clone();
         }
     }
 
@@ -210,6 +372,7 @@ impl JanusApp {
         }) {
             let port_name = port.port_name.clone();
             self.active_port = port_name.clone();
+            self.serial_params.port_name = port_name.clone();
             self.devices.push(DeviceTab {
                 device_id: 0,
                 port_name,
@@ -219,18 +382,88 @@ impl JanusApp {
         }
     }
 
-    /// Switches the active device tab to `port`, adding one when the port has no
-    /// tab yet. Pages call this when a row in the port list is clicked.
-    pub fn select_port(&mut self, port: String) {
-        if !self.devices.iter().any(|device| device.port_name == port) {
-            self.devices.push(DeviceTab {
-                device_id: 0,
-                port_name: port.clone(),
-                connected: false,
-            });
+    /// Clears one device's terminal log, keeping its byte counters reset too.
+    pub fn clear_terminal_log(&mut self, device_id: DeviceId) {
+        self.terminal_log.entry(device_id).or_default().clear();
+        self.terminal_input_error = None;
+    }
+
+    pub fn toggle_terminal_auto_scroll(&mut self) {
+        self.terminal_auto_scroll = !self.terminal_auto_scroll;
+        if self.terminal_auto_scroll {
+            self.terminal_scroll.scroll_to_bottom();
         }
-        self.active_port = port;
-        self.last_error = None;
+    }
+
+    pub fn set_terminal_auto_scroll(&mut self, on: bool) {
+        self.terminal_auto_scroll = on;
+        if on {
+            self.terminal_scroll.scroll_to_bottom();
+        }
+    }
+
+    pub fn scroll_terminal_to_bottom(&mut self) {
+        self.terminal_scroll.scroll_to_bottom();
+    }
+
+    pub fn toggle_terminal_format(&mut self) {
+        self.terminal_format = self.terminal_format.toggle();
+        self.terminal_input_error = None;
+    }
+
+    /// Parses the terminal input and sends it to `device_id`.
+    ///
+    /// Invalid HEX stays in the input so the operator can fix it; a successful
+    /// send records history and clears the field.
+    pub fn submit_terminal_input(
+        &mut self,
+        device_id: DeviceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = self.terminal_input.read(cx).value().to_string();
+        let locale = locale_id(self.language);
+        match pages::terminal::parse_payload(&raw, self.terminal_format) {
+            TerminalPayload::Empty => {
+                self.terminal_input_error = None;
+            }
+            TerminalPayload::InvalidHex(error) => {
+                self.terminal_input_error = Some(error.message(locale));
+                self.terminal_history_cursor = None;
+            }
+            TerminalPayload::Ready(bytes) => match self.service.send(device_id, &bytes) {
+                Ok(()) => {
+                    self.terminal_input_error = None;
+                    self.terminal_history.record(raw);
+                    self.terminal_history_cursor = None;
+                    self.terminal_input.update(cx, |input, cx| {
+                        input.set_value("", window, cx);
+                    });
+                }
+                Err(error) => {
+                    self.terminal_input_error = Some(
+                        t!("send_failed", locale = locale, message = error.to_string()).to_string(),
+                    );
+                }
+            },
+        }
+    }
+
+    /// Moves through the send history with the arrow keys.
+    pub fn recall_terminal_history(
+        &mut self,
+        step: HistoryStep,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let draft = self.terminal_input.read(cx).value().to_string();
+        let (cursor, text) =
+            self.terminal_history
+                .navigate(self.terminal_history_cursor, step, &draft);
+        self.terminal_history_cursor = cursor;
+        self.terminal_input.update(cx, |input, cx| {
+            input.set_value(text, window, cx);
+        });
     }
 
     /// Sends one line of text to a connected device, appending a newline.
@@ -243,19 +476,14 @@ impl JanusApp {
     }
 
     pub fn clear_terminal(&mut self, device_id: DeviceId) {
-        if let Some(view) = self.views.get_mut(&device_id) {
-            view.latest_rx.clear();
-            view.latest_tx.clear();
-        }
+        self.clear_terminal_log(device_id);
     }
 
-    /// Pauses or resumes plot ingestion without dropping buffered samples.
     pub fn toggle_plot_paused(&mut self) {
         self.plot_paused = !self.plot_paused;
     }
 
     /// Clears one device's plot window and bumps the generation so queued
-    /// samples from before the clear are rejected.
     pub fn clear_plot(&mut self, device_id: DeviceId) {
         let generation = self.service.clear_plot(device_id).unwrap_or_else(|_| {
             self.views
@@ -269,6 +497,75 @@ impl JanusApp {
         view.plot_samples = 0;
         view.latest_plot = None;
         view.plot_points.clear();
+        view.channels.clear();
+    }
+
+    pub fn toggle_plot_channel(&mut self, device_id: DeviceId, channel: &str) {
+        if let Some(view) = self.views.get_mut(&device_id) {
+            view.channels.toggle_channel(channel);
+        }
+    }
+
+    /// Shows every channel, or hides them all when any channel is hidden.
+    pub fn toggle_all_plot_channels(&mut self, device_id: DeviceId) {
+        if let Some(view) = self.views.get_mut(&device_id) {
+            view.channels.toggle_all();
+        }
+    }
+
+    /// Explicitly shows or hides every channel, used by the legend buttons.
+    pub fn set_all_plot_channels(&mut self, device_id: DeviceId, visible: bool) {
+        if let Some(view) = self.views.get_mut(&device_id) {
+            view.channels.set_all_visible(visible);
+        }
+    }
+
+    pub fn set_plot_y_range(&mut self, device_id: DeviceId, range: YRange) {
+        let view = self.views.entry(device_id).or_default();
+        view.y_range = range;
+    }
+
+    /// Reads the Y-axis min/max inputs and applies them as a fixed range.
+    ///
+    /// Invalid text keeps the previous range and surfaces a message instead of
+    /// silently clamping to something the operator did not type.
+    pub fn apply_plot_y_inputs(
+        &mut self,
+        device_id: DeviceId,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let min = self.plot_y_min_input.read(cx).value().to_string();
+        let max = self.plot_y_max_input.read(cx).value().to_string();
+        let locale = locale_id(self.language);
+        match YRange::parse(&min, &max) {
+            Some(range) => {
+                self.set_plot_y_range(device_id, range);
+                self.plot_y_error = None;
+                cx.notify();
+            }
+            None => {
+                self.plot_y_error = Some(t!("plot_y_invalid", locale = locale).to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        self.theme = mode;
+        let settings = self.service.settings_mut();
+        settings.set_theme_mode(mode);
+        settings.save();
+        theme::apply(cx, mode);
+        cx.notify();
+    }
+
+    pub fn set_language_choice(&mut self, language: Language, cx: &mut Context<Self>) {
+        self.language = language;
+        let settings = self.service.settings_mut();
+        settings.set_language(language);
+        settings.save();
+        cx.notify();
     }
 
     pub fn set_last_error(&mut self, error: impl Into<String>) {
@@ -291,6 +588,11 @@ impl JanusApp {
         let settings = self.service.settings_mut();
         settings.set_data_path("Documents/Janus".to_owned());
         settings.save();
+    }
+
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+        cx.notify();
     }
 
     fn drain_events(&mut self) -> bool {
@@ -320,6 +622,7 @@ impl JanusApp {
                         device.connected = false;
                     }
                     self.views.remove(&device_id);
+                    self.terminal_log.remove(&device_id);
                     self.last_error = Some(reason);
                     changed = true;
                 }
@@ -338,19 +641,30 @@ impl JanusApp {
                     direction,
                     line,
                 } => {
-                    let view = self.views.entry(device_id).or_default();
-                    match direction {
-                        Direction::Rx => view.latest_rx = line,
-                        Direction::Tx => view.latest_tx = line,
+                    let timestamp_ms = self.terminal_clock.elapsed().as_millis() as u64;
+                    {
+                        let view = self.views.entry(device_id).or_default();
+                        match direction {
+                            Direction::Rx => view.latest_rx = line.clone(),
+                            Direction::Tx => view.latest_tx = line.clone(),
+                        }
+                    }
+                    self.terminal_log.entry(device_id).or_default().push(
+                        timestamp_ms,
+                        TerminalDirection::from_direction(direction),
+                        line,
+                    );
+                    if self.terminal_auto_scroll {
+                        self.terminal_scroll.scroll_to_bottom();
                     }
                     changed = true;
                 }
                 AppEvent::PlotPoint {
                     device_id,
+                    channel,
                     ts,
                     value,
                     generation,
-                    ..
                 } => {
                     let generation_current = self
                         .views
@@ -360,12 +674,14 @@ impl JanusApp {
                     if !accepts_plot_sample(self.plot_paused, generation, generation_current) {
                         continue;
                     }
+                    let capacity = self
+                        .service
+                        .pipeline()
+                        .capacity()
+                        .min(pages::plot::PLOT_WINDOW_CAPACITY);
                     let view = self.views.entry(device_id).or_default();
+                    view.channels.ingest(&channel, ts, value, capacity);
                     view.latest_plot = Some(value);
-                    view.plot_points.push((ts, value));
-                    if view.plot_points.len() > 200 {
-                        view.plot_points.remove(0);
-                    }
                     view.plot_samples += 1;
                     // The bounded pipeline is the long-running store; the UI
                     // window above stays small so the chart scale is stable.
@@ -379,8 +695,13 @@ impl JanusApp {
         changed
     }
 
-    fn context(&self) -> pages::PageContext<'_> {
-        pages::PageContext {
+    /// Runs `f` with a page context that borrows `connected_ports`.
+    ///
+    /// `PageContext` only borrows for the duration of the call, so this keeps
+    /// the derived port list alive exactly as long as the render needs it.
+    fn with_page_context<R>(&self, f: impl FnOnce(&pages::PageContext<'_>) -> R) -> R {
+        let connected_ports = self.connected_ports();
+        let context = pages::PageContext {
             service: &self.service,
             active: self.active_device(),
             view: self.views.get(&self.active_device().device_id),
@@ -390,7 +711,10 @@ impl JanusApp {
             language: self.language,
             theme: self.theme,
             plot_paused: self.plot_paused,
-        }
+            serial_params: &self.serial_params,
+            connected_ports: &connected_ports,
+        };
+        f(&context)
     }
 
     fn nav_button(
@@ -451,21 +775,41 @@ impl JanusApp {
             }
         }
 
-        let context = self.context();
-        let content = match self.route {
-            Route::Connect => pages::connect::render(&context, cx),
-            Route::Terminal => pages::terminal::render(&context, cx),
-            Route::Plot => pages::plot::render(&context, cx),
-            Route::Tools => pages::tools::render(&context),
-            Route::Settings => pages::settings::render(&context, cx),
+        let content = if self.route == Route::Terminal {
+            let device_id = self.active_device().device_id;
+            let terminal = TerminalPageData {
+                log: self.terminal_log.get(&device_id),
+                input: Some(&self.terminal_input),
+                format: self.terminal_format,
+                auto_scroll: self.terminal_auto_scroll,
+                history: Some(&self.terminal_history),
+                input_error: self.terminal_input_error.as_deref(),
+                scroll: Some(&self.terminal_scroll.clone()),
+            };
+            self.with_page_context(|context| pages::terminal::render(context, &terminal, cx))
+        } else {
+            let y_inputs = YRangeInputs {
+                min: Some(&self.plot_y_min_input),
+                max: Some(&self.plot_y_max_input),
+                error: self.plot_y_error.as_deref(),
+            };
+            self.with_page_context(|context| match self.route {
+                Route::Connect => pages::connect::render(context, cx),
+                Route::Terminal => unreachable!("terminal handled above"),
+                Route::Plot => pages::plot::render(context, &y_inputs, cx),
+                Route::Tools => pages::tools::render(context),
+                Route::Settings => pages::settings::render(context, cx),
+            })
         };
 
+        let body_size = self.service.settings().font_size();
         div()
             .size_full()
             .flex()
             .flex_col()
             .gap_4()
             .p_6()
+            .text_size(px(f32::from(body_size)))
             .child(
                 div()
                     .text_2xl()
@@ -480,12 +824,8 @@ impl JanusApp {
 }
 
 impl Render for JanusApp {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let light = self.theme != ThemeMode::Dark;
-        let ground = if light { 0xf3f3f3 } else { 0x202020 };
-        let surface = if light { 0xfbfbfb } else { 0x1a1a1a };
-        let ink = if light { 0x1b1b1b } else { 0xececec };
-        let line = if light { 0xe0e0e0 } else { 0x383838 };
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = ui::Tokens::for_theme(self.theme);
         let locale = locale_id(self.language);
         let device = self.active_device();
         let device_status = if device.connected {
@@ -493,74 +833,56 @@ impl Render for JanusApp {
         } else {
             t!("device_disconnected", locale = locale).to_string()
         };
-        let language_label = match self.language {
-            Language::English => t!("toggle_chinese", locale = locale).to_string(),
-            Language::SimplifiedChinese => t!("toggle_english", locale = locale).to_string(),
-        };
-        let theme_label = match self.theme {
-            ThemeMode::Dark => t!("toggle_light", locale = locale).to_string(),
-            ThemeMode::System | ThemeMode::Light => t!("toggle_dark", locale = locale).to_string(),
-        };
+
+        // New TitleBar state
+        let title_bar_state = components::title_bar::TitleBarState::from_window(window, self.sidebar_collapsed);
+
+        // Render new TitleBar Row 1
+        let title_bar = components::title_bar::render(
+            &tokens,
+            &title_bar_state,
+            self.language,
+            cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)),
+        );
+
+        // Sidebar width
+        let sidebar_width = title_bar_state.sidebar_width();
+
+        // Render new Sidebar
+        let sidebar = components::sidebar::render(
+            &tokens,
+            sidebar_width,
+            self.sidebar_collapsed,
+            self.route,
+            locale,
+            cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)),
+            |route| {
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.goto(route);
+                    cx.notify();
+                }))
+            },
+        );
 
         div()
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(ground))
-            .text_color(rgb(ink))
-            .child(
-                div()
-                    .h_12()
-                    .px_4()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .bg(rgb(surface))
-                    .child(
-                        div()
-                            .text_lg()
-                            .child(gpui_kit::component::label::Label::new(
-                                t!("app_title", locale = locale).to_string(),
-                            )),
-                    )
-                    .child(gpui_kit::component::label::Label::new(
-                        t!("native_workbench", locale = locale).to_string(),
-                    )),
-            )
+            .bg(rgb(tokens.background))
+            .text_color(rgb(tokens.ink))
+            .child(title_bar)
             .child(
                 div()
                     .flex_1()
                     .flex()
+                    .child(sidebar)
                     .child(
                         div()
-                            .w(px(220.))
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .p_3()
-                            .bg(rgb(surface))
-                            .child(self.nav_button(
-                                "nav-connect",
-                                t!("connections", locale = locale).to_string(),
-                                Route::Connect,
-                                cx,
-                            ))
-                            .child(self.nav_button(
-                                "nav-terminal",
-                                t!("terminal", locale = locale).to_string(),
-                                Route::Terminal,
-                                cx,
-                            ))
-                            .child(self.nav_button(
-                                "nav-plot",
-                                t!("plot", locale = locale).to_string(),
-                                Route::Plot,
-                                cx,
-                            ))
-                            .child(self.nav_button(
-                                "nav-tools",
-                                t!("tools", locale = locale).to_string(),
-                                Route::Tools,
+                            .flex_1()
+                            .bg(rgb(tokens.background))
+                            .child(self.workspace(cx)),
+                    ),
+            )
                                 cx,
                             ))
                             .child(self.nav_button(
@@ -570,7 +892,12 @@ impl Render for JanusApp {
                                 cx,
                             )),
                     )
-                    .child(div().flex_1().bg(rgb(ground)).child(self.workspace(cx))),
+                    .child(
+                        div()
+                            .flex_1()
+                            .bg(rgb(tokens.background))
+                            .child(self.workspace(cx)),
+                    ),
             )
             .child(
                 div()
@@ -580,8 +907,8 @@ impl Render for JanusApp {
                     .items_center()
                     .justify_between()
                     .border_t_1()
-                    .border_color(rgb(line))
-                    .bg(rgb(surface))
+                    .border_color(rgb(tokens.line))
+                    .bg(rgb(tokens.surface))
                     .child(gpui_kit::component::label::Label::new(
                         t!(
                             "device_status",
@@ -591,34 +918,6 @@ impl Render for JanusApp {
                         )
                         .to_string(),
                     ))
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                Button::new("toggle-language")
-                                    .label(language_label)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.language = match this.language {
-                                            Language::English => Language::SimplifiedChinese,
-                                            Language::SimplifiedChinese => Language::English,
-                                        };
-                                        this.service.settings_mut().set_language(this.language);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(Button::new("toggle-theme").label(theme_label).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.theme = match this.theme {
-                                        ThemeMode::Dark => ThemeMode::Light,
-                                        ThemeMode::System | ThemeMode::Light => ThemeMode::Dark,
-                                    };
-                                    this.service.settings_mut().set_theme_mode(this.theme);
-                                    theme::apply(cx, this.theme);
-                                    cx.notify();
-                                }),
-                            )),
-                    ),
             )
     }
 }
@@ -635,6 +934,14 @@ pub fn language_name(language: Language) -> String {
     match language {
         Language::English => t!("language_english", locale = locale).to_string(),
         Language::SimplifiedChinese => t!("language_chinese", locale = locale).to_string(),
+    }
+}
+
+/// Short language label for the settings page selectors.
+pub fn language_label(language: Language) -> String {
+    match language {
+        Language::English => "English".to_owned(),
+        Language::SimplifiedChinese => language_name(Language::SimplifiedChinese),
     }
 }
 
@@ -660,20 +967,28 @@ fn main() {
         })
         .detach();
 
+        // The app draws its own title bar: the window keeps a transparent
+        // client-side decoration so dragging, resizing and the window controls
+        // stay native, while the look is fully ours.
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
                 size(px(1024.), px(720.)),
                 cx,
             ))),
+            window_min_size: Some(size(px(880.), px(560.))),
             titlebar: Some(TitlebarOptions {
-                title: Some("Janus".into()),
-                ..Default::default()
+                title: None,
+                appears_transparent: true,
+                traffic_light_position: None,
             }),
+            app_owns_titlebar_drag: false,
             ..Default::default()
         };
-        gpui_kit::open_window(options, cx, |_, cx| cx.new(JanusApp::new))
-            .expect("failed to open the Janus window");
+        gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| JanusApp::new(window, cx))
+        })
+        .expect("failed to open the Janus window");
         cx.activate(true);
     });
 }
