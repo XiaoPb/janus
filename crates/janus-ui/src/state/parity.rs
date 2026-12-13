@@ -12,6 +12,7 @@ enum Fixture {
     Plot,
     Protocol,
     Tool,
+    RecordSessions,
     Setting(usize),
 }
 
@@ -34,6 +35,7 @@ fn fixture(id: &str) -> Option<Fixture> {
         id if crate::pages::plot::PlotWorkspace::supports_scene(id) => Fixture::Plot,
         id if crate::pages::protocols::ProtocolPanel::supports_scene(id) => Fixture::Protocol,
         "tools" => Entry(Tools),
+        "tools-record-sessions" => RecordSessions,
         "settings" => Entry(Settings),
         id if crate::pages::connect::DeviceWorkspace::supports_scene(id) => {
             Device(match id.split('-').next()? {
@@ -109,6 +111,16 @@ pub(crate) fn stage(
             app.goto(route);
             app.devices_ui.stage_scene(id, window, cx)
         }
+        Fixture::RecordSessions => {
+            // Opt-in only: COM3 and COM7 exercise selection within one route;
+            // BLE exercises cross-route dispatch. No recorder is started.
+            app.goto(Route::Tools);
+            app.devices_ui.stage_scene("uart-second", window, cx)
+                && app.devices_ui.smoke_open_session("ble", window, cx)
+                && app.devices_ui.tabs("uart").len() == 2
+                && app.devices_ui.tabs("ble").len() == 1
+                && app.toolbox.stage_scene("tools-record", window, cx)
+        }
         Fixture::Tool => {
             app.goto(Route::Tools);
             app.toolbox.stage_scene(id, window, cx)
@@ -147,6 +159,12 @@ mod tests {
         assert_eq!(fixture("settings-custom"), Some(Fixture::Setting(0)));
         assert!(supported("plot-failure"));
         assert_eq!(fixture("plot-channel-dropdown"), Some(Fixture::Plot));
+        assert_eq!(fixture("tools-record"), Some(Fixture::Tool));
+        assert_eq!(
+            fixture("tools-record-sessions"),
+            Some(Fixture::RecordSessions)
+        );
+        assert!(!supported("tools-record-sessions-extra"));
         assert!(!supported("plot-unknown"));
         assert!(!supported(""));
     }

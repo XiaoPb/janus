@@ -327,6 +327,16 @@ impl DeviceWorkspace {
         }
         self.active_tab(kind).is_some()
     }
+    /// A menu can outlive its session. Never open another active tab by fallback.
+    pub(crate) fn open_record_target(&mut self, kind: &str, id: u64) -> bool {
+        if self.mock.sessions.get(&id).is_none_or(|s| s.kind != kind) {
+            return false;
+        }
+        self.select_tab(kind, Some(id));
+        self.open_record_panel(kind);
+        true
+    }
+
     pub fn open_record_panel(&mut self, kind: &str) {
         if let Some(s) = self
             .active_tab(kind)
@@ -3085,6 +3095,36 @@ fn history_boundary(key: &str, line: usize, rows: usize) -> bool {
 #[cfg(test)]
 mod defaults_tests {
     use super::*;
+
+    #[test]
+    fn record_target_checks_route_and_id_and_never_starts_capture() {
+        let mut ui = DeviceWorkspace::default();
+        let first = ui.mock.begin("uart").unwrap();
+        ui.mock.complete("uart", first);
+        ui.mock.land.get_mut("uart").unwrap().selected = 1;
+        let second = ui.mock.begin("uart").unwrap();
+        ui.mock.complete("uart", second);
+        let ble = ui.mock.begin("ble").unwrap();
+        ui.mock.complete("ble", ble);
+        assert!(!ui.open_record_target("uart", ble));
+        assert_eq!(ui.active_tab("uart"), Some(second));
+        assert!(ui.open_record_target("uart", first));
+        assert_eq!(ui.active_tab("uart"), Some(first));
+        assert_eq!(ui.mock.sessions[&first].panel, Some(Panel::Recorder));
+        assert_eq!(ui.mock.sessions[&first].recording.phase, Phase::Idle);
+        assert!(ui.mock.sessions[&second].panel.is_none());
+        assert!(ui.mock.sessions[&ble].panel.is_none());
+        ui.close_tab("uart", first);
+        assert!(!ui.open_record_target("uart", first));
+        assert_eq!(ui.active_tab("uart"), Some(second));
+        assert!(ui.mock.sessions[&second].panel.is_none());
+        assert!(ui.open_record_target("ble", ble));
+        assert_eq!(ui.mock.sessions[&ble].panel, Some(Panel::Recorder));
+        for s in ui.mock.sessions.values() {
+            assert_eq!(s.recording.phase, Phase::Idle);
+            assert_eq!(s.recording.serial, 0);
+        }
+    }
 
     #[test]
     fn compact_terminal_wraps_groups_without_losing_insets_or_row_height() {

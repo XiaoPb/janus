@@ -218,15 +218,8 @@ fn record_picker(en: bool, cx: &mut Context<JanusApp>) -> Div {
                             .on_click(move |_, _, cx| {
                                 let _ = view.update(cx, |app, cx| {
                                     let kind = route.key();
-                                    if app
-                                        .devices_ui
-                                        .tabs(kind, app.language)
-                                        .iter()
-                                        .any(|t| t.0 == id)
-                                    {
+                                    if app.devices_ui.open_record_target(kind, id) {
                                         app.goto(route);
-                                        app.devices_ui.select_tab(kind, Some(id));
-                                        app.devices_ui.open_record_panel(kind);
                                         cx.notify();
                                     } else {
                                         app.open_record_panel(cx);
