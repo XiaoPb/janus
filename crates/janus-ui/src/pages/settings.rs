@@ -95,6 +95,9 @@ impl Preferences {
         prefs
     }
 
+    pub(crate) fn smoke_date(&self) -> bool {
+        self.state.draft.slash
+    }
     pub fn applied(&self) -> &Values {
         &self.state.applied
     }
@@ -122,7 +125,7 @@ fn choice(
         .iter()
         .map(|s| SharedString::from(s.as_ref().to_owned()))
         .collect();
-    Button::new(id)
+    crate::state::keyboard_smoke::trigger(Button::new(id), id, cx)
         .outline()
         .label(names[current].clone())
         .child(Icon::new(IconId::Expand).size(px(14.)))

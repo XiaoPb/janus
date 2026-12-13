@@ -33,7 +33,7 @@ pub(super) fn choice<T: Copy + Eq + 'static>(
         .gap_2()
         .child(label)
         .child(
-            Button::new(id)
+            crate::state::keyboard_smoke::trigger(Button::new(id), id, cx)
                 .outline()
                 .accessibility_label(format!("{label}: {value}"))
                 .label(value.to_owned())

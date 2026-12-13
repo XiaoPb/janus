@@ -132,6 +132,9 @@ impl ProtocolPanel {
             (_, r) => action_message(r, lang),
         });
     }
+    pub(crate) fn smoke_target(&self) -> usize {
+        self.scope.index()
+    }
     pub(crate) fn smoke_protocol(&mut self) -> bool {
         // A hidden smoke window exercises the same state transitions as button callbacks.
         if !self.select_target("mqtt", "lab/a/data") {

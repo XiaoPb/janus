@@ -1,7 +1,7 @@
 //! Hidden windows only. This sends GPUI events directly into this App's
 //! window; it never synthesizes OS events or reads the Windows clipboard.
 use crate::{JanusApp, Route};
-use gpui_kit::{App, Entity, Keystroke, Window};
+use gpui_kit::{App, Entity, FocusHandle, Global, Keystroke, Window, component::button::Button};
 
 fn draw(window: &mut Window, cx: &mut App) {
     window.refresh();
@@ -15,6 +15,7 @@ fn press(window: &mut Window, cx: &mut App, key: &'static str) {
 
 pub(crate) fn exercise(app: &Entity<JanusApp>, window: &mut Window, cx: &mut App) {
     assert!(app.read(cx).is_mock());
+
     // Exercise a single live window across the header's responsive breakpoint,
     // including collapse and restore after resizing to a non-default width.
     for (width, expected) in [
@@ -223,4 +224,74 @@ pub(crate) fn exercise(app: &Entity<JanusApp>, window: &mut Window, cx: &mut App
     }
     crate::pages::connect::DeviceWorkspace::smoke_live_log(app, window, cx);
     crate::pages::connect::DeviceWorkspace::smoke_composer(app, window, cx);
+}
+
+// Caller-owned focus handles are installed only during this hidden smoke.
+// All activation, selection and dismissal still go through kit controls.
+pub(crate) const CHOICE_KEYS: [&str; 8] = [
+    "enter", "down", "escape", "enter", "down", "down", "enter", "tab",
+];
+struct Triggers(FocusHandle, FocusHandle);
+impl Global for Triggers {}
+
+pub(crate) fn trigger(button: Button, id: &str, cx: &App) -> Button {
+    let Some(handles) = cx.try_global::<Triggers>() else {
+        return button;
+    };
+    match id {
+        "slash" | "protocol-target" => button.track_focus(&handles.0),
+        "twelve" | "protocol-field" => button.track_focus(&handles.1),
+        _ => button,
+    }
+}
+
+pub(crate) fn choices(
+    app: &Entity<JanusApp>,
+    window: &mut Window,
+    cx: &mut App,
+    route: Route,
+    step: usize,
+) {
+    if step == 0 {
+        cx.set_global(Triggers(cx.focus_handle(), cx.focus_handle()));
+        app.update(cx, |m, cx| {
+            m.goto(route);
+            if route == Route::Settings {
+                assert!(m.preferences.stage_scene("settings-language"));
+            } else {
+                assert!(m.protocol_panel.select_target("mqtt", "lab/a/data"));
+            }
+            cx.notify();
+        });
+        draw(window, cx);
+        cx.global::<Triggers>().0.clone().focus(window, cx);
+    }
+    draw(window, cx);
+    let Triggers(first, next) = cx.global::<Triggers>();
+    let value = if route == Route::Settings {
+        usize::from(app.read(cx).preferences.smoke_date())
+    } else {
+        app.read(cx).protocol_panel.smoke_target()
+    };
+    assert_eq!(app.read(cx).route, route);
+    let initial = if route == Route::Settings { 0 } else { 3 };
+    assert_eq!(
+        value,
+        if step < 7 { initial } else { 1 },
+        "{route:?} draft at step {step}"
+    );
+    match step {
+        0 | 3 | 7 => assert!(first.is_focused(window), "{route:?} trigger at step {step}"),
+        8 => assert!(next.is_focused(window), "{route:?} Tab order"),
+        _ => assert!(
+            window.focused(cx).is_some() && !first.is_focused(window) && !next.is_focused(window),
+            "{route:?} popup at step {step}"
+        ),
+    }
+    if let Some(key) = CHOICE_KEYS.get(step) {
+        press(window, cx, key);
+    } else {
+        cx.remove_global::<Triggers>();
+        eprintln!("JANUS_CHOICE route={route:?} escape=restored enter={initial}->{value} tab=next");
+    }
 }

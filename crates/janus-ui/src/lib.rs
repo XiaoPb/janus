@@ -977,7 +977,7 @@ pub fn run() {
                             }).expect("hidden Windows UIA window");
                         });
                     }
-                    cx.update(|cx| {
+                    let draws = cx.update(|cx| {
                         assert!(app.read(cx).is_mock());
                         if let Some((language, mode)) = variant {
                             app.update(cx, |model, cx| {
@@ -1091,6 +1091,20 @@ pub fn run() {
                         }
                         assert_eq!(draws, 78);
                         handle.update(cx,|_,window,cx|state::keyboard_smoke::exercise(&app,window,cx)).expect("hidden keyboard exercises");
+                        draws
+                    });
+                    // A dismissal emits a deferred GPUI event: finish each update
+                    // before probing focus or sending the following keystroke.
+                    for route in [Route::Settings, Route::Protocols] {
+                        for step in 0..=state::keyboard_smoke::CHOICE_KEYS.len() {
+                            cx.update(|cx| {
+                                handle.update(cx, |_, window, cx| {
+                                    state::keyboard_smoke::choices(&app, window, cx, route, step)
+                                }).expect("hidden form choices");
+                            });
+                        }
+                    }
+                    cx.update(|cx| {
                         eprintln!("JANUS_SMOKE_OK {draws} native Mock views (hidden)");
                         cx.quit();
                     });
