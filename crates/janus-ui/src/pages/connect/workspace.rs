@@ -372,7 +372,8 @@ impl DeviceWorkspace {
         defaults.apply(&mut fixture);
         let draft = cx.new(|cx| {
             TextareaState::new(w, cx)
-                .rows(1)
+                .auto_grow(1, COMPOSER_MAX_ROWS)
+                .soft_wrap(true)
                 .submit_on_enter(true)
                 .placeholder("输入发送内容")
         });
@@ -386,16 +387,10 @@ impl DeviceWorkspace {
             w,
             move |this, input, event: &InputEvent, window, cx| {
                 let ui = &mut this.devices_ui;
-                if let InputEvent::PressEnter { secondary, shift } = event
+                if let InputEvent::PressEnter { shift, .. } = event
                     && ui.active_tab(k) == Some(id)
                     && let Some(s) = ui.mock.sessions.get(&id).filter(|s| {
-                        s.panel.is_none()
-                            && should_send(
-                                s.expanded,
-                                *secondary,
-                                *shift,
-                                input.read(cx).is_composing(),
-                            )
+                        s.panel.is_none() && should_send(*shift, input.read(cx).is_composing())
                     })
                 {
                     ui.action(id, s.epoch, Action::Send, window, cx);
@@ -516,11 +511,6 @@ impl DeviceWorkspace {
                 }
             }
             Action::Change(key) => s.staged.change(key),
-            Action::Expand => {
-                s.expanded = !s.expanded;
-                f.draft
-                    .update(cx, |input, cx| input.set_submit_on_enter(!s.expanded, cx));
-            }
             Action::Latest => f.log.latest = true,
             Action::Find => {
                 f.tools.finding = !f.tools.finding;
@@ -807,7 +797,6 @@ enum Action {
     Wrap,
     Follow,
     Change(OptionKey),
-    Expand,
     Latest,
     Find,
     Preview,
@@ -1481,11 +1470,6 @@ fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) 
         Action::Recorder => Some(IconId::Record),
         Action::Send => Some(IconId::Send),
         Action::HistoryList => Some(IconId::History),
-        Action::Expand => Some(if s.expanded {
-            IconId::WindowRestore
-        } else {
-            IconId::WindowMaximize
-        }),
         Action::Extra => Some(IconId::More),
         Action::Connection if !s.online => Some(IconId::Retry),
         _ => None,
@@ -1496,7 +1480,7 @@ fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) 
                 .accessibility_label(label.to_owned())
                 .tooltip(label.to_owned())
                 .child(Icon::new(i).size(px(15.)));
-            if matches!(a, Action::HistoryList | Action::Expand) {
+            if matches!(a, Action::HistoryList) {
                 b.ghost().w(px(30.))
             } else {
                 b.child(label.to_owned())
@@ -2131,6 +2115,21 @@ fn export_sample(s: &Session, query: &str) -> (usize, String) {
     (count, sample)
 }
 /// Use the same session and epoch guard as toolbar actions.
+// gpui-kit Small textarea: 2 px inset and 1 px border on each side.
+// Keep the editor on its intrinsic auto-grow path, never pin its current height.
+const COMPOSER_MAX_ROWS: usize = 6;
+const COMPOSER_LINE: f32 = 24.;
+const fn composer_height(rows: usize) -> f32 {
+    let visible = if rows == 0 {
+        1
+    } else if rows > COMPOSER_MAX_ROWS {
+        COMPOSER_MAX_ROWS
+    } else {
+        rows
+    };
+    COMPOSER_LINE * visible as f32 + 2. * (2. + 1.)
+}
+
 fn send_selector(s: &Session, endings: bool, en: bool, cx: &mut Cx<'_>) -> AnyElement {
     let (id, epoch) = (s.id, s.epoch);
     let (key, label, values, current) = if endings {
@@ -2152,7 +2151,9 @@ fn send_selector(s: &Session, endings: bool, en: bool, cx: &mut Cx<'_>) -> AnyEl
             usize::from(s.send_hex),
         )
     };
-    let button = Button::new(format!("terminal-{id}-{key}")).small();
+    let button = Button::new(format!("terminal-{id}-{key}"))
+        .small()
+        .h(px(composer_height(1)));
     if endings && s.send_hex {
         let hint = if en {
             "HEX sends exact bytes without a line ending"
@@ -2610,11 +2611,14 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
         {
             return;
         }
-        let line = draft.cursor_position().line as usize;
+        // Arrow keys navigate wrapped lines first, including the hidden rows of
+        // a long draft. Never replace it with history at an ambiguous wrap edge.
+        let map = draft.display_map();
+        let line = map.offset_to_display_row(draft.cursor(), key == "down");
         let Some(s) = ui.mock.sessions.get(&id) else {
             return;
         };
-        if !history_boundary(key, line, &draft.value())
+        if !history_boundary(key, line, map.display_row_count())
             || s.history.is_empty()
             || (key == "down" && s.history_idx.is_none())
         {
@@ -2696,9 +2700,12 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
         }
         container = container.child(menu);
     }
+    let compose_button =
+        |act, n: &str, off, cx: &mut Cx<'_>| b(act, n, off, cx).h(px(composer_height(1)));
     let terminal = container
         .child(
             line()
+                .items_end()
                 .flex_shrink_0()
                 .p_2()
                 .bg(rgb(t.surface))
@@ -2714,25 +2721,29 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                         .capture_key_down(keyboard)
                         .child(
                             Textarea::new(&f.draft)
-                                .h(px(if s.expanded { 96. } else { 34. }))
-                                .aria_label("发送草稿"),
+                                .small()
+                                .line_height(px(COMPOSER_LINE))
+                                .min_h(px(composer_height(1)))
+                                .max_h(px(composer_height(COMPOSER_MAX_ROWS)))
+                                .aria_label(if en {
+                                    "Message: Enter to send, Shift+Enter for a new line"
+                                } else {
+                                    "发送草稿：Enter 发送，Shift+Enter 换行"
+                                }),
                         ),
                 )
-                .child(b(
-                    Action::Expand,
-                    if s.expanded { "收起" } else { "多行" },
-                    false,
-                    cx,
-                ))
-                .child(b(
+                .child(compose_button(
                     Action::HistoryList,
                     if en { "Send history" } else { "发送历史" },
                     s.history.is_empty(),
                     cx,
                 ))
-                .children(s.history_idx.map(|_| b(Action::Forward, "下条", false, cx)))
+                .children(
+                    s.history_idx
+                        .map(|_| compose_button(Action::Forward, "下条", false, cx)),
+                )
                 .child(
-                    b(
+                    compose_button(
                         Action::Send,
                         if s.kind == "mqtt" {
                             "模拟发布"
@@ -2806,10 +2817,10 @@ pub fn render_workspace_with_tokens(
     landing(ui, preferences, k, &t, language == Language::English, cx)
 }
 
-fn history_boundary(key: &str, line: usize, text: &str) -> bool {
+fn history_boundary(key: &str, line: usize, rows: usize) -> bool {
     match key {
         "up" => line == 0,
-        "down" => line == text.bytes().filter(|&b| b == b'\n').count(),
+        "down" => line + 1 == rows,
         _ => false,
     }
 }
@@ -2910,13 +2921,22 @@ mod defaults_tests {
     }
     #[test]
     fn only_boundary_arrows_recall_history() {
-        let body = "α\nβ\nγ";
-        assert!(history_boundary("up", 0, body));
-        assert!(!history_boundary("down", 0, body));
-        assert!(!history_boundary("up", 1, body));
-        assert!(!history_boundary("down", 1, body));
-        assert!(history_boundary("down", 2, body));
-        assert!(history_boundary("down", 1, "trailing\n"));
+        for rows in [1, 2, 3, 6, 7, 200] {
+            for line in 0..rows {
+                assert_eq!(history_boundary("up", line, rows), line == 0);
+                assert_eq!(history_boundary("down", line, rows), line + 1 == rows);
+            }
+        }
+    }
+    #[test]
+    fn composer_uses_one_to_six_visible_rows_even_after_reflow() {
+        assert_eq!(composer_height(0), 30.);
+        for rows in 1..=6 {
+            assert_eq!(composer_height(rows), 30. + (rows - 1) as f32 * 24.);
+        }
+        for rows in [7, 8, usize::MAX, 6, 2, 1] {
+            assert_eq!(composer_height(rows), 6. + rows.min(6) as f32 * 24.);
+        }
     }
     #[test]
     fn recent_link_only_prefills_a_valid_target() {

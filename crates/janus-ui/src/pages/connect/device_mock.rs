@@ -130,7 +130,6 @@ pub(super) struct Session {
     pub config_epoch: u64,
     pub discard: bool,
     pub disconnect_after_flush: bool,
-    pub expanded: bool,
     pub profile: Profile,
     pub staged: Profile,
     pub scroll: bool,
@@ -216,7 +215,6 @@ impl Session {
             config_epoch: 1,
             discard: false,
             disconnect_after_flush: false,
-            expanded: false,
             profile: Profile::sample(kind, target),
             staged: Profile::sample(kind, target),
             scroll: true,
@@ -650,8 +648,8 @@ pub(super) fn matches_query(t: &Target, query: &str) -> bool {
         .split_whitespace()
         .all(|word| haystack.contains(&word.to_lowercase()))
 }
-pub(super) fn should_send(expanded: bool, secondary: bool, shift: bool, composing: bool) -> bool {
-    !composing && !shift && expanded == secondary
+pub(super) fn should_send(shift: bool, composing: bool) -> bool {
+    !composing && !shift
 }
 
 impl Landing {

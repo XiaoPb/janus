@@ -190,6 +190,16 @@ impl DeviceWorkspace {
         let Some(draft) = seed(s, state) else {
             return false;
         };
+        // Only named offline screenshots may replace a draft, never a live tab.
+        #[cfg(debug_assertions)]
+        let draft = if state == Ready && !scene.params {
+            std::env::var("JANUS_COMPOSER_FIXTURE")
+                .ok()
+                .and_then(|name| composer_fixture(&name))
+                .unwrap_or(draft)
+        } else {
+            draft
+        };
         f.tools.history = state == History;
         f.draft
             .update(cx, |input, cx| input.set_value(draft, w, cx));
@@ -458,9 +468,53 @@ fn seed(s: &mut Session, state: State) -> Option<String> {
     Some(draft)
 }
 
+#[cfg(any(debug_assertions, test))]
+fn composer_fixture(name: &str) -> Option<String> {
+    let count = match name {
+        "three" => 3,
+        "six" => 6,
+        "overflow" => 10,
+        "wrap" => return Some("sensor_01=24.50; sensor_02=41.20; ".repeat(40)),
+        _ => return None,
+    };
+    Some(
+        (1..=count)
+            .map(|n| format!("READ SENSOR {n:02}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn oversized_drafts_keep_all_rows_and_restore_independently_across_sessions() {
+        for (name, rows) in [("three", 3), ("six", 6), ("overflow", 10), ("wrap", 1)] {
+            let text = composer_fixture(name).unwrap();
+            assert_eq!(text.lines().count(), rows);
+            let mut sessions: Vec<_> = ["uart", "ble", "tcp", "mqtt"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, k)| {
+                    let mut s = Session::new(i as u64 + 1, k, 0);
+                    s.history.push_back(format!("prior {k}"));
+                    assert_eq!(
+                        s.recall(true, format!("{k}:{text}")),
+                        Some(format!("prior {k}"))
+                    );
+                    s
+                })
+                .collect();
+            for s in sessions.iter_mut().rev() {
+                assert_eq!(
+                    s.recall(false, String::new()),
+                    Some(format!("{}:{text}", s.kind))
+                );
+            }
+        }
+        assert!(composer_fixture("other").is_none());
+    }
     #[test]
     fn r54_inventory_is_closed_and_unique() {
         let mut ids = std::collections::BTreeSet::new();

@@ -140,14 +140,10 @@ fn discovery_filter_matches_endpoint_metadata() {
 }
 #[test]
 fn compose_gestures_do_not_submit_newlines_or_ime() {
-    assert!(should_send(false, false, false, false));
-    assert!(should_send(true, true, false, false));
-    assert!(!should_send(true, false, false, false));
-    assert!(!should_send(false, true, false, false));
-    for expanded in [false, true] {
-        assert!(!should_send(expanded, expanded, true, false));
-        assert!(!should_send(expanded, expanded, false, true))
-    }
+    assert!(should_send(false, false));
+    assert!(!should_send(true, false));
+    assert!(!should_send(false, true));
+    assert!(!should_send(true, true));
     let mut s = Session::new(2, "tcp", 0);
     s.eol = 0;
     s.send(1, "first\nsecond", 10).unwrap();
