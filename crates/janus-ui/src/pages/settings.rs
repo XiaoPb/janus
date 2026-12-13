@@ -32,11 +32,11 @@ impl Preferences {
         &self.state.applied
     }
 }
-type Cx = Context<JanusApp>;
+
 fn change(
     id: &'static str,
     label: impl Into<SharedString>,
-    cx: &mut Cx,
+    cx: &mut Context<JanusApp>,
     f: impl Fn(&mut Values) + 'static,
 ) -> Button {
     Button::new(id)
@@ -49,12 +49,12 @@ fn change(
             cx.notify();
         }))
 }
-fn select(this: &mut JanusApp, section: Section, cx: &mut Cx) {
+fn select(this: &mut JanusApp, section: Section, cx: &mut Context<JanusApp>) {
     this.preferences.state.section = section;
     this.preferences.state.note = None;
     cx.notify();
 }
-fn apply(this: &mut JanusApp, cx: &mut Cx) {
+fn apply(this: &mut JanusApp, cx: &mut Context<JanusApp>) {
     let s = &mut this.preferences.state;
     if let Err(e) = s.apply(&mut MemoryOnly) {
         s.note = Some(e);
@@ -84,11 +84,11 @@ fn apply(this: &mut JanusApp, cx: &mut Cx) {
     }
     cx.notify();
 }
-fn editor(this: &mut JanusApp, window: &mut Window, cx: &mut Cx) {
+fn editor(this: &mut JanusApp, window: &mut Window, cx: &mut Context<JanusApp>) {
     let value = this.preferences.state.draft.path.clone();
     let input = cx.new(|cx| InputState::new(window, cx).default_value(value));
     cx.subscribe_in(&input, window, |this, input, event: &InputEvent, _, cx| {
-        if matches!(event, InputEvent::Change) && this.preferences.path.as_ref() == Some(&input) {
+        if matches!(event, InputEvent::Change) && this.preferences.path.as_ref() == Some(input) {
             this.preferences.state.draft.path = input.read(cx).value().to_string();
             this.preferences.state.note = None;
             cx.notify();
@@ -114,7 +114,7 @@ fn note(t: &Tokens, s: impl Into<SharedString>) -> Div {
     let text: SharedString = s.into();
     div().text_sm().text_color(rgb(t.ink_muted)).child(text)
 }
-pub fn render(context: &PageContext<'_>, cx: &mut Cx) -> AnyElement {
+pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyElement {
     let t = &Tokens::for_theme(context.theme);
     let prefs = context.preferences;
     let state = &prefs.state;

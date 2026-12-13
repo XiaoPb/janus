@@ -70,7 +70,7 @@ impl Tool {
         }
     }
 }
-type Cx = Context<JanusApp>;
+
 #[derive(Default)]
 pub struct Toolbox {
     active: Tool,
@@ -83,7 +83,7 @@ pub struct Toolbox {
     frame: Option<usize>,
 }
 impl Toolbox {
-    fn open(&mut self, tool: Tool, mode: usize, window: &mut Window, cx: &mut Cx) {
+    fn open(&mut self, tool: Tool, mode: usize, window: &mut Window, cx: &mut Context<JanusApp>) {
         self.active = tool;
         self.mode = mode;
         if let Some((_, _, sample)) = tool.modes().get(mode) {
@@ -100,7 +100,7 @@ impl Toolbox {
         }
         cx.notify();
     }
-    fn toggle(&mut self, cx: &mut Cx) {
+    fn toggle(&mut self, cx: &mut Context<JanusApp>) {
         self.clock.toggle(Instant::now());
         self.tick = self.clock.running().then(|| {
             cx.spawn(async move |this, cx| {
@@ -124,7 +124,13 @@ impl Toolbox {
         cx.notify();
     }
 }
-fn go(id: &'static str, i: usize, tool: Tool, label: &'static str, cx: &mut Cx) -> Button {
+fn go(
+    id: &'static str,
+    i: usize,
+    tool: Tool,
+    label: &'static str,
+    cx: &mut Context<JanusApp>,
+) -> Button {
     Button::new((id, i))
         .label(label)
         .outline()
@@ -133,7 +139,7 @@ fn go(id: &'static str, i: usize, tool: Tool, label: &'static str, cx: &mut Cx) 
 fn note(t: &Tokens, msg: &'static str) -> Div {
     div().text_sm().text_color(rgb(t.ink_muted)).child(msg)
 }
-pub fn render(context: &PageContext<'_>, cx: &mut Cx) -> AnyElement {
+pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyElement {
     let t = &Tokens::for_theme(context.theme);
     let tb = context.toolbox;
     let mut page = div().flex().flex_col().gap_3();
