@@ -64,6 +64,15 @@ impl Axis {
     }
 }
 
+// Only exact seconds headers qualify; the flag distinguishes Unix from relative time.
+fn seconds_header(name: &str) -> Option<bool> {
+    match name.to_ascii_lowercase().as_str() {
+        "time" | "time (s)" => Some(false),
+        "timestamp" | "timestamp (s)" => Some(true),
+        _ => None,
+    }
+}
+
 // Decimal to integer ticks, without a floating-point round trip through Unix time.
 fn decimal(s: &str, precision: u32) -> Option<i64> {
     let abs = s.strip_prefix(['+', '-']).unwrap_or(s);
@@ -293,17 +302,15 @@ impl Import {
                 return Err(format!("第 {} 行第 {} 列：列名为空或重复", skip + 1, i + 1));
             }
         }
-        let time = self.time_column.or_else(|| {
-            names
-                .iter()
-                .position(|n| n.eq_ignore_ascii_case("time") || n.eq_ignore_ascii_case("timestamp"))
-        });
+        let time = self
+            .time_column
+            .or_else(|| names.iter().position(|n| seconds_header(n).is_some()));
         if time.is_some_and(|i| i >= width) {
             return Err("时间列超出范围".into());
         }
         let mut axis = if let Some(i) = time {
             Axis::Time {
-                unix: names[i].eq_ignore_ascii_case("timestamp"),
+                unix: seconds_header(&names[i]).unwrap_or(false),
                 quantum: NS,
             }
         } else if self.rate.trim().is_empty() {
@@ -1038,6 +1045,47 @@ mod tests {
             Import::picked("A,B\n0,1\n2,3".into()).parse().unwrap().axis,
             Axis::Index
         );
+    }
+    #[test]
+    fn seconds_header_wins_over_rate_but_not_explicit_column() {
+        let mut file = Import::picked("Time (s),Tick,Red\n0.25,2,10\n0.75,3,11".into());
+        file.rate = "100".into();
+        let data = file.parse().unwrap();
+        assert_eq!(data.names, ["Tick", "Red"]);
+        assert_eq!(data.x, [NS / 4, 3 * NS / 4]);
+        assert!(matches!(data.axis, Axis::Time { unix: false, .. }));
+        file.time_column = Some(1);
+        let data = file.parse().unwrap();
+        assert_eq!(data.names, ["Time (s)", "Red"]);
+        assert_eq!(data.x, [2 * NS, 3 * NS]);
+
+        let stamp = Import::picked(" A , TIMESTAMP (s) \n1,2.25\n2,3.25".into())
+            .parse()
+            .unwrap();
+        assert!(matches!(stamp.axis, Axis::Time { unix: true, .. }));
+        assert_eq!(stamp.x, [2 * NS + NS / 4, 3 * NS + NS / 4]);
+        assert!(
+            Import::picked("Time (s),A\n1,2\n0,1".into())
+                .parse()
+                .is_err()
+        );
+    }
+    #[test]
+    fn unsupported_units_never_infer_seconds() {
+        for header in [
+            "Time (ms)",
+            "Timestamp (us)",
+            "Time (ticks)",
+            "Time (s) extra",
+        ] {
+            let mut file = Import::picked(format!("{header},A\n500,4\n1000,7"));
+            let data = file.parse().unwrap();
+            assert_eq!(data.axis, Axis::Index);
+            assert_eq!(data.x, [0, 1]);
+            assert_eq!(data.names, [header, "A"]);
+            file.rate = "25".into();
+            assert_eq!(file.parse().unwrap().axis, Axis::Regular { hz: 25. });
+        }
     }
     #[test]
     fn csv_preview_transaction() {

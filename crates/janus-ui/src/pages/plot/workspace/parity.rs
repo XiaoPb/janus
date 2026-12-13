@@ -5,6 +5,7 @@ use super::*;
 const SCENES: &[&str] = &[
     "plot-empty",
     "plot-import",
+    "plot-time-seconds",
     "plot-metadata",
     "plot-error",
     "plot-index",
@@ -53,7 +54,12 @@ fn input(id: &str) -> Import {
             }
             let mut fields = row.split(',').collect::<Vec<_>>();
             fields[..3].rotate_right(1);
-            fields.join(",")
+            let row = fields.join(",");
+            match (id, i) {
+                ("plot-time-seconds", 2) => format!("Time (s),{row}"),
+                ("plot-time-seconds", _) => format!("{}.{:02},{row}", (i - 3) / 100, (i - 3) % 100),
+                _ => row,
+            }
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -207,7 +213,8 @@ impl PlotWorkspace {
                 self.entry = SourcePage::Choose;
                 true
             }
-            "plot-import" | "plot-index" | "plot-error" | "plot-metadata" | "plot-nohead" => {
+            "plot-import" | "plot-time-seconds" | "plot-index" | "plot-error" | "plot-metadata"
+            | "plot-nohead" => {
                 let file = input(id);
                 let parsed = file.parse();
                 if parsed.is_err() != matches!(id, "plot-metadata" | "plot-error") {
@@ -318,6 +325,11 @@ mod tests {
                 .unwrap_err()
                 .contains("第 5 行第 2 列")
         );
+        let timed = input("plot-time-seconds").parse().unwrap();
+        assert!(matches!(timed.axis, Axis::Time { unix: false, .. }));
+        assert_eq!(timed.names.len(), 7);
+        assert_eq!(&timed.x[..2], &[0, 10_000_000]);
+        assert_eq!(input("plot-index").parse().unwrap().axis, Axis::Index);
         assert!(input("plot-metadata").parse().is_err());
         assert_eq!(input("plot-nohead").parse().unwrap().names[0], "C1");
         for id in &SCENES[SCENES.iter().position(|id| *id == "plot").unwrap()..] {

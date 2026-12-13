@@ -16,7 +16,7 @@ if (-not (Test-Path -LiteralPath $product -PathType Leaf) -or [IO.Path]::GetFile
 $source = Join-Path $PSScriptRoot '..\crates\janus-ui\tests\fixtures\r54-scenes.json'
 $catalog = (Get-Content -LiteralPath $source -Raw -Encoding utf8 | ConvertFrom-Json).scenes.id
 foreach ($s in $Scene) {
-    if ($s -cnotin ($catalog + @('home-compact','protocols-bound','plot-channel-dropdown','tools-record-sessions'))) { throw "Unknown audit scene: $s" }
+    if ($s -cnotin ($catalog + @('home-compact','protocols-bound','plot-channel-dropdown','tools-record-sessions','plot-time-seconds'))) { throw "Unknown audit scene: $s" }
 }
 $dir = New-Item -ItemType Directory -Path $EvidenceDirectory
 if (Get-ChildItem -LiteralPath $dir.FullName -Force) { throw 'Use a fresh, empty evidence directory.' }
