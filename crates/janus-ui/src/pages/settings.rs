@@ -28,6 +28,7 @@ pub struct Preferences {
     revision: u64,
     path: Option<Entity<InputState>>,
     advanced: bool,
+    version_copied: bool,
     summary: bool,
     transfer: Option<&'static str>,
     license: bool,
@@ -474,12 +475,20 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
         .p_3()
         .bg(rgb(t.background))
         .rounded_lg()
-        .child(head)
-        .child(if matches!(section, Appearance | Language | About) {
-            body
-        } else {
-            card(t, None, body.into_any_element())
-        });
+        .min_h_0()
+        .child(head.flex_shrink_0())
+        .child(
+            div()
+                .id(("settings-body", section as usize))
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(if matches!(section, Appearance | Language | About) {
+                    body
+                } else {
+                    card(t, None, body.into_any_element())
+                }),
+        );
     if editable {
         let dirty = state.dirty(section);
         let result = state.draft.validate(section);
@@ -488,46 +497,66 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
         } else {
             l("prefs_apply_for_this_run_only_saving_commits_this_section_and_stores_all_applied_values")
         });
-        content = content.child(note(t, message)).child(
-            div()
-                .flex()
-                .justify_end()
-                .gap_2()
-                .child(
-                    Button::new("discard")
-                        .label(l("prefs_discard_changes"))
-                        .outline()
-                        .disabled(!dirty)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let p = &mut this.preferences;
-                            p.state.discard();
-                            if p.state.section == Storage {
-                                p.path = None
-                            }
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("save-prefs")
-                        .label(l("prefs_save_locally"))
-                        .outline()
-                        .disabled(result.is_err())
-                        .on_click(cx.listener(|this, _, _, cx| apply(this, cx, true))),
-                )
-                .child(
-                    Button::new("apply")
-                        .label(l("prefs_apply"))
-                        .primary()
-                        .disabled(!dirty || result.is_err())
-                        .on_click(cx.listener(|this, _, _, cx| apply(this, cx, false))),
-                ),
-        );
+        content = content
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .border_t_1()
+                    .border_color(rgb(t.line))
+                    .pt_1()
+                    .child(note(t, message)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .flex_shrink_0()
+                    .gap_2()
+                    .child(
+                        Button::new("discard")
+                            .label(l("prefs_discard_changes"))
+                            .outline()
+                            .disabled(!dirty)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let p = &mut this.preferences;
+                                p.state.discard();
+                                if p.state.section == Storage {
+                                    p.path = None
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("save-prefs")
+                            .label(l("prefs_save_locally"))
+                            .outline()
+                            .disabled(result.is_err())
+                            .on_click(cx.listener(|this, _, _, cx| apply(this, cx, true))),
+                    )
+                    .child(
+                        Button::new("apply")
+                            .label(l("prefs_apply"))
+                            .primary()
+                            .disabled(!dirty || result.is_err())
+                            .on_click(cx.listener(|this, _, _, cx| apply(this, cx, false))),
+                    ),
+            );
     }
     div()
         .flex()
         .gap_1()
         .items_stretch()
-        .child(nav)
+        .size_full()
+        .min_h_0()
+        .overflow_hidden()
+        .child(
+            div()
+                .id("settings-rail-scroll")
+                .flex_shrink_0()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(nav),
+        )
         .child(content)
         .into_any_element()
 }

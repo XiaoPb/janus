@@ -151,10 +151,11 @@ fn field(
         .items_center()
         .gap_2()
         .justify_between()
+        .flex_shrink_0()
         .min_h(px(53.))
         .py_2()
         .border_b_1()
-        .border_color(rgb(t.line))
+        .border_color(rgba((t.ink_muted << 8) | 0x50))
         .child(copy(t, id, title, desc))
         .child(control)
 }
@@ -427,11 +428,14 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
             ),
             change(
                 "material",
-                format!("{}  ›", [l("prefs_solid"), "Mica", "Acrylic"][v.material]),
+                format!(
+                    "{}      ∨",
+                    [l("prefs_solid"), "Mica", "Acrylic"][v.material]
+                ),
                 cx,
                 |d| d.material = (d.material + 1) % 3,
             )
-            .w(px(124.)),
+            .w(px(136.)),
         ));
     let size = div()
         .flex()
@@ -443,7 +447,13 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
             })
             .disabled(v.size <= 10),
         )
-        .child(div().text_size(px(v.size as f32)).child(v.size.to_string()))
+        .child(
+            div()
+                .w(px(56.))
+                .text_center()
+                .text_sm()
+                .child(format!("{} px", v.size)),
+        )
         .child(
             change("size-inc", "+", cx, |d| d.size = (d.size + 1).min(24)).disabled(v.size >= 24),
         );
@@ -469,7 +479,7 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
             change(
                 "compact",
                 format!(
-                    "{}  ›",
+                    "{}      ∨",
                     if v.compact {
                         l("prefs_compact")
                     } else {
@@ -479,7 +489,7 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
                 cx,
                 |d| d.compact = !d.compact,
             )
-            .w(px(124.)),
+            .w(px(136.)),
         ))
         .child(field(
             &t,
@@ -663,7 +673,24 @@ pub(super) fn about(
                     "A Windows workspace for device debugging, protocols and waveform analysis.",
                 )))
                 .child(note(&t, summary))
-                .child(div().flex().child(license)),
+                .child(
+                    div().flex().flex_wrap().gap_2().child(license).child(
+                        Button::new("copy-version")
+                            .outline()
+                            .label(if p.version_copied {
+                                w("已请求复制版本", "Copy requested")
+                            } else {
+                                w("复制版本", "Copy version")
+                            })
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    concat!("Janus ", env!("CARGO_PKG_VERSION")).to_owned(),
+                                ));
+                                app.preferences.version_copied = true;
+                                cx.notify();
+                            })),
+                    ),
+                ),
         );
     let mut result = div().flex().flex_col().gap_2().child(header);
     if p.license {
@@ -685,9 +712,9 @@ pub(super) fn about(
         Button::new("update-details")
             .ghost()
             .label(if p.update_info {
-                w("收起", "Hide")
+                w("收起  ∧", "Hide  ∧")
             } else {
-                w("未接入  ›", "Unavailable  ›")
+                w("未接入  ∨", "Unavailable  ∨")
             })
             .on_click(cx.listener(|app, _, _, cx| {
                 app.preferences.update_info = !app.preferences.update_info;
@@ -726,9 +753,9 @@ pub(super) fn about(
             ),
             Button::new("diagnostics")
                 .label(if p.summary {
-                    w("收起", "Hide")
+                    w("收起  ∧", "Hide  ∧")
                 } else {
-                    l("prefs_diagnostics_summary")
+                    w("诊断摘要  ∨", "Diagnostics  ∨")
                 })
                 .ghost()
                 .on_click(cx.listener(|app, _, _, cx| {
@@ -788,7 +815,7 @@ pub(super) fn locations(p: &Preferences, t: Tokens, locale: &'static str, cx: &m
             w("仅提供操作说明。", "Instructions only."),
             Button::new("uninstall-help")
                 .label(if p.uninstall {
-                    w("收起", "Hide")
+                    w("收起  ∧", "Hide  ∧")
                 } else {
                     w("查看", "Show")
                 })
