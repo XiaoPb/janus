@@ -4,6 +4,12 @@
 //! `JanusApp`（选端口 / 连接 / 断开 / 重扫 / 改串口参数）。纯逻辑放在
 //! [`models`]，串口参数控件放在 [`form`]，两者都不碰窗口状态，可直接单测。
 
+mod device_mock;
+#[cfg(test)]
+mod mock_tests;
+mod recording;
+mod workspace;
+pub use workspace::{DeviceWorkspace, render_workspace};
 mod form;
 mod models;
 
