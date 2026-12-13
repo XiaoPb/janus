@@ -9,13 +9,14 @@ enum Fixture {
     Home(bool),
     Entry(Route),
     Session(Route),
+    Plot,
     Tool,
     Setting(usize),
 }
 
 fn fixture(id: &str) -> Option<Fixture> {
     use Fixture::*;
-    use Route::{Ble, Mqtt, Plot, Protocols, Settings, Tcp, Tools, Uart};
+    use Route::{Ble, Mqtt, Protocols, Settings, Tcp, Tools, Uart};
     Some(match id {
         "home" | "home-new" => Home(false),
         "home-compact" => Home(true),
@@ -23,7 +24,7 @@ fn fixture(id: &str) -> Option<Fixture> {
         "ble-discover" => Entry(Ble),
         "tcp-new" => Entry(Tcp),
         "mqtt-new" => Entry(Mqtt),
-        "plot-empty" => Entry(Plot),
+        id if crate::pages::plot::PlotWorkspace::supports_scene(id) => Fixture::Plot,
         "protocols" => Entry(Protocols),
         "tools" => Entry(Tools),
         "settings" => Entry(Settings),
@@ -63,6 +64,10 @@ pub(crate) fn stage(
             app.goto(Route::Home);
             app.rail.compact = compact;
             true
+        }
+        Fixture::Plot => {
+            app.goto(Route::Plot);
+            app.plot_workspace.stage_scene(id, window, cx)
         }
         Fixture::Entry(route) => {
             app.goto(route);

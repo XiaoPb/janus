@@ -145,12 +145,11 @@ pub fn render(app: &JanusApp, t: Tokens, cx: &Context<JanusApp>) -> AnyElement {
                                 .into_iter()
                                 .filter(|r| *r != Route::Settings && (compact || *r != Route::Home))
                                 .flat_map(|r| {
-                                    let rule =
-                                        if r == Route::Protocols || (r == Route::Uart && compact) {
-                                            Some(divider().into_any_element())
-                                        } else {
-                                            None
-                                        };
+                                    let rule = if r == Route::Protocols {
+                                        Some(divider().into_any_element())
+                                    } else {
+                                        None
+                                    };
                                     rule.into_iter().chain(std::iter::once(nav(r)))
                                 }),
                         ),

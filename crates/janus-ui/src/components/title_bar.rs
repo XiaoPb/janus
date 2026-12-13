@@ -9,7 +9,15 @@ use crate::{
     state::navigation::*,
     ui::Tokens,
 };
-use gpui_kit::{component::tooltip::Tooltip, *};
+use gpui_kit::{
+    base::Disableable,
+    component::{
+        button::{Button, ButtonVariants},
+        menu::{DropdownMenu, PopupMenuItem},
+        tooltip::Tooltip,
+    },
+    *,
+};
 use janus_services::{Language, ThemeMode};
 
 pub fn action(
@@ -67,7 +75,7 @@ fn control(
 pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>) -> AnyElement {
     let compact = app.rail.compact;
     let en = app.language == Language::English;
-    let word = |cn: &'static str, eng: &'static str| if en { eng } else { cn };
+    let word = move |cn: &'static str, eng: &'static str| if en { eng } else { cn };
     let locked = app.shell_locked();
     let detailed = !compact
         && app
@@ -151,6 +159,66 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             .h_full()
             .window_control_area(WindowControlArea::Drag)
     };
+    let menu_button = |id: &'static str, label: String, glyph| {
+        Button::new(id)
+            .ghost()
+            .accessibility_label(label.clone())
+            .tooltip(label.clone())
+            .disabled(locked)
+            .child(Icon::new(glyph).size(px(17.)))
+            .children(detailed.then(|| div().child(label)))
+            .children(detailed.then(|| Icon::new(IconId::Expand).size(px(13.))))
+    };
+    let lang_view = cx.entity().downgrade();
+    let lang_menu = menu_button(
+        "header-language",
+        word("简体中文", "English").into(),
+        IconId::Language,
+    )
+    .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+        for (label, chosen) in [
+            ("简体中文", Language::SimplifiedChinese),
+            ("English", Language::English),
+        ] {
+            let view = lang_view.clone();
+            menu = menu.item(
+                PopupMenuItem::new(label)
+                    .checked((chosen == Language::English) == en)
+                    .on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |app, cx| app.set_language_choice(chosen, cx));
+                    }),
+            );
+        }
+        menu
+    });
+    let theme_view = cx.entity().downgrade();
+    let requested = app.service.settings().theme_mode();
+    let theme_menu = menu_button(
+        "header-appearance",
+        if requested == ThemeMode::System {
+            word("跟随系统", "System").into()
+        } else {
+            crate::theme_name(app.theme, crate::locale_id(app.language))
+        },
+        IconId::Theme,
+    )
+    .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+        for (label, chosen) in [
+            (word("跟随系统", "System"), ThemeMode::System),
+            (word("浅色", "Light"), ThemeMode::Light),
+            (word("深色", "Dark"), ThemeMode::Dark),
+        ] {
+            let view = theme_view.clone();
+            menu = menu.item(
+                PopupMenuItem::new(label)
+                    .checked(chosen == requested)
+                    .on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |app, cx| app.set_theme_mode(chosen, cx));
+                    }),
+            );
+        }
+        menu
+    });
     let row = div()
         .w_full()
         .h(px(TITLE_ROW))
@@ -183,49 +251,9 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             }))
             .aria_keyshortcuts("Control+K"),
         )
-        .child(drag())
-        .child(
-            control(
-                "language",
-                word("简体中文", "English").into(),
-                IconId::Language,
-                detailed,
-                false,
-                t,
-                cx.listener(move |this, _, _, cx| {
-                    this.set_language_choice(
-                        if en {
-                            Language::SimplifiedChinese
-                        } else {
-                            Language::English
-                        },
-                        cx,
-                    )
-                }),
-            )
-            .tab_stop(!locked),
-        )
-        .child(
-            control(
-                "appearance",
-                crate::theme_name(app.theme, crate::locale_id(app.language)),
-                IconId::Theme,
-                detailed,
-                false,
-                t,
-                cx.listener(|this, _, _, cx| {
-                    this.set_theme_mode(
-                        if this.theme == ThemeMode::Dark {
-                            ThemeMode::Light
-                        } else {
-                            ThemeMode::Dark
-                        },
-                        cx,
-                    )
-                }),
-            )
-            .tab_stop(!locked),
-        )
+        .children(detailed.then(drag))
+        .child(lang_menu)
+        .child(theme_menu)
         .child(controls(
             "window-min",
             word("最小化", "Minimize"),
@@ -377,6 +405,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                 .gap_1()
                 .border_b_1()
                 .border_color(rgb(t.line))
+                .relative()
                 .child(
                     observed(app.layout_probe.as_ref(), div(), 0, Part::Slot)
                         .flex_shrink_0()
@@ -387,7 +416,16 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                         .child(home),
                 )
                 .child(entry)
-                .child(list),
+                .child(list)
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(4.))
+                        .bottom_0()
+                        .h(px(1.))
+                        .w(px(app.rail.width() - 8.))
+                        .bg(rgb(t.control_border())),
+                ),
         );
     if locked {
         body = body
