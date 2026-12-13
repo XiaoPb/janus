@@ -20,11 +20,23 @@ pub(super) fn choice<T: Copy + Eq + 'static>(
     change: impl Fn(&mut JanusApp, T) + Copy + 'static,
     cx: &mut Context<JanusApp>,
 ) -> Div {
+    choice_with_placeholder(id, label, "…", selected, options, change, cx)
+}
+
+pub(super) fn choice_with_placeholder<T: Copy + Eq + 'static>(
+    id: &'static str,
+    label: &'static str,
+    placeholder: &'static str,
+    selected: Option<T>,
+    options: Vec<(T, String)>,
+    change: impl Fn(&mut JanusApp, T) + Copy + 'static,
+    cx: &mut Context<JanusApp>,
+) -> Div {
     let value = options
         .iter()
         .find(|(k, _)| Some(*k) == selected)
         .map(|(_, v)| v.as_str())
-        .unwrap_or("…");
+        .unwrap_or(placeholder);
     let view = cx.entity().downgrade();
     div()
         .flex()

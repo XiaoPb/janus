@@ -77,7 +77,11 @@ impl Segment {
             },
         );
         if count == 0 {
-            return Err("索引缺失或版本不兼容，不能回放。");
+            return Err(match self {
+                Self::Incomplete => "缺少索引，请选择带有配套 .idx 文件的样本。",
+                Self::UnknownVersion => "版本不兼容，请选择版本 1 的样本。",
+                _ => "未找到可验证的帧，请选择其他样本。",
+            });
         }
         Ok(ReadOnlyReplay { count })
     }

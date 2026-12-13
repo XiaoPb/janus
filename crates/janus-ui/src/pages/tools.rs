@@ -529,9 +529,10 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
             .into_iter()
             .map(|(seg, label)| (seg, label.to_owned()))
             .collect();
-            body = body.child(super::choice::choice(
+            body = body.child(super::choice::choice_with_placeholder(
                 "fixture",
-                if en { "Replay sample" } else { "回放样本" },
+                tr("回放样本"),
+                tr("选择样本"),
                 tb.segment,
                 samples,
                 |app, seg| app.toolbox.select_sample(seg),
@@ -637,6 +638,29 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
 #[cfg(test)]
 mod selection_tests {
     use super::{Segment, Toolbox};
+    #[test]
+    fn replay_starts_unselected_and_requires_explicit_playback() {
+        let mut tb = Toolbox::default();
+        assert_eq!(tb.segment, None);
+        assert_eq!(tb.frame, None);
+        assert_eq!(super::labels::label(true, "选择样本"), "Select sample");
+        assert_eq!(super::labels::label(false, "选择样本"), "选择样本");
+        for (sample, hint) in [
+            (Segment::Incomplete, ".idx"),
+            (Segment::UnknownVersion, "1"),
+        ] {
+            tb.select_sample(sample);
+            let message = sample.replay().unwrap_err();
+            assert_ne!(super::labels::label(true, message), message);
+            for en in [false, true] {
+                assert!(super::labels::label(en, message).contains(hint));
+            }
+            assert_eq!(tb.frame, None);
+        }
+        tb.select_sample(Segment::VerifiedFixture);
+        assert_eq!(tb.frame, None);
+    }
+
     #[test]
     fn changing_sample_discards_frame_but_reselection_does_not() {
         let mut tb = Toolbox {

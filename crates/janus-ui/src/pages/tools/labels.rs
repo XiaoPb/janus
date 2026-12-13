@@ -121,8 +121,16 @@ pub(super) fn label(en: bool, key: &'static str) -> &'static str {
         "文本仅供阅读：RX 中 · TX A，不含可验证的字节边界。" => {
             "Text only: RX 中 · TX A. Byte boundaries cannot be verified."
         }
-        "索引缺失或版本不兼容，不能回放。" => {
-            "Replay unavailable: missing index or incompatible version."
+        "回放样本" => "Replay sample",
+        "选择样本" => "Select sample",
+        "缺少索引，请选择带有配套 .idx 文件的样本。" => {
+            "Missing index. Choose a sample with a matching .idx file."
+        }
+        "版本不兼容，请选择版本 1 的样本。" => {
+            "Unsupported version. Choose a version 1 sample."
+        }
+        "未找到可验证的帧，请选择其他样本。" => {
+            "No verified frames. Choose another sample."
         }
         "排队" => "Queued",
         "运行中" => "Running",
