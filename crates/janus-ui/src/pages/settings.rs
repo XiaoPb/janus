@@ -1,5 +1,6 @@
 //! One persistent settings tab. Changes are staged until explicitly applied.
 mod preferences;
+mod sharing;
 mod storage;
 use super::PageContext;
 use crate::{
@@ -29,6 +30,7 @@ pub struct Preferences {
     summary: bool,
     transfer: Option<&'static str>,
     license: bool,
+    sharing: sharing::Preview,
 }
 impl Values {
     pub fn theme_mode(&self) -> ThemeMode {
@@ -72,6 +74,7 @@ impl Preferences {
             return false;
         };
         self.state.section = *section;
+        self.sharing.open = *section == Storage;
         true
     }
 }
@@ -422,7 +425,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                     t,
                     "只校验路径格式，不访问磁盘。预选不会启动录制或移动已有记录。",
                 ));
-                body
+                body.child(sharing::panel(t, &prefs.sharing, cx))
             }),
             Shortcuts => render_section(|| {
                 for (key, action) in [
