@@ -143,6 +143,7 @@ impl DeviceWorkspace {
             Scan => {
                 l.toggle_scan();
                 l.results = 3;
+                l.hold_scan = true;
                 return l.scan;
             }
             Failure if params => {

@@ -1140,7 +1140,9 @@ fn landing(
                     "刷新端口"
                 }
             } else if l.scan {
-                "停止扫描"
+                if en { "Pause scan" } else { "暂停扫描" }
+            } else if l.scan_paused() {
+                if en { "Resume scan" } else { "继续扫描" }
             } else {
                 "扫描设备"
             },
@@ -1167,14 +1169,7 @@ fn landing(
     }
     let mut page = card().flex_1().min_w(px(332.)).child(bar);
     if k == "ble" && l.scan_gen > 0 {
-        page = page.child(text(
-            format!(
-                "{} · 已发现 {} 项",
-                if l.scan { "扫描中" } else { "已停止" },
-                l.results
-            ),
-            t.ink_muted,
-        ));
+        page = page.child(text(l.scan_label(en), t.ink_muted));
     }
     // Narrow windows stack the options card below the list. Keep a
     // failed open and its recovery action together above the fold.

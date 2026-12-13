@@ -194,7 +194,7 @@ fn profiles_are_validated_before_open_and_scans_have_leases() {
     assert!(!ble.discovered(generation));
     ble.toggle_scan();
     assert!(!ble.discovered(generation));
-    assert_eq!(ble.results, 0);
+    assert_eq!(ble.results, 1); // Resume retains the previous discovery.
     let mut tcp = Profile::sample("tcp", 0);
     tcp.port = "65536".into();
     assert_eq!(m.begin_profile("tcp", &tcp), None);
@@ -432,4 +432,31 @@ fn uart_filter_preserves_offline_draft_and_clears_previous_port_failure() {
     assert_eq!(land.selected, 1);
     assert_eq!(land.message, "");
     assert!(mock.sessions.is_empty());
+}
+
+#[test]
+fn staged_ble_scan_holds_until_pause_then_resumes_and_restarts() {
+    let mut l = Landing::default();
+    l.toggle_scan();
+    l.results = 3;
+    l.hold_scan = true;
+    let old_gen = l.scan_gen;
+    for _ in 0..20 {
+        assert!(!l.discovered(old_gen));
+    }
+    assert_eq!(l.scan_label(true), "Scanning · 3 found");
+    assert_eq!(l.scan_label(false), "扫描中 · 已发现 3 项");
+    l.toggle_scan();
+    assert!(l.scan_paused() && !l.hold_scan);
+    assert!(!l.discovered(l.scan_gen));
+    assert_eq!(l.scan_label(true), "Paused · 3 found");
+    l.toggle_scan();
+    assert!(!l.discovered(old_gen));
+    assert!(l.discovered(l.scan_gen));
+    assert_eq!(l.scan_label(true), "Scan complete · 4 found");
+    assert!(!l.scan && !l.scan_paused());
+    assert!(l.message.is_empty());
+    l.toggle_scan();
+    assert!(l.scan && l.results == 0);
+    assert!(l.discovered(l.scan_gen));
 }

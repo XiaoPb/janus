@@ -70,6 +70,8 @@ pub(super) struct Landing {
     pub pending: Option<(u64, usize)>,
     pub scan: bool,
     pub scan_gen: u64,
+    // Only the staged screenshot fixture holds a scan until the first user action.
+    pub hold_scan: bool,
     pub results: usize,
     pub recent: Vec<(usize, Profile)>,
     pub query: String,
@@ -711,25 +713,45 @@ impl Landing {
         }
     }
 
-    pub fn toggle_scan(&mut self) {
-        self.scan_gen += 1;
-        self.scan = !self.scan;
-        if self.scan {
-            self.results = 0;
-            self.empty = false;
-            self.message = "扫描中…"
+    pub fn scan_paused(&self) -> bool {
+        self.scan_gen > 0 && !self.scan && self.results < BLE.len()
+    }
+    pub fn scan_label(&self, en: bool) -> String {
+        let state = if self.scan {
+            ["扫描中", "Scanning"]
+        } else if self.scan_paused() {
+            ["已暂停", "Paused"]
         } else {
-            self.message = "扫描已停止，保留发现结果"
+            ["扫描完成", "Scan complete"]
+        }[en as usize];
+        if en {
+            format!("{state} · {} found", self.results)
+        } else {
+            format!("{state} · 已发现 {} 项", self.results)
         }
     }
+    pub fn toggle_scan(&mut self) {
+        let resume = self.scan_paused();
+        self.scan_gen += 1;
+        self.hold_scan = false;
+        self.scan = !self.scan;
+        if self.scan {
+            if !resume {
+                self.results = 0;
+            }
+            self.empty = false;
+        }
+        // Scan progress lives in the list header, not the connection error slot.
+        self.message = "";
+    }
     pub fn discovered(&mut self, generation: u64) -> bool {
-        if !self.scan || generation != self.scan_gen || self.results >= BLE.len() {
+        if self.hold_scan || !self.scan || generation != self.scan_gen || self.results >= BLE.len()
+        {
             return false;
         }
         self.results += 1;
         if self.results == BLE.len() {
             self.scan = false;
-            self.message = "扫描完成"
         }
         true
     }
