@@ -83,7 +83,7 @@ plot-config-acc,编辑图 2 · 运动通道,cd139d8,parity-09/plot-config-acc.jp
 plot-offset,图 1 · 行内 X 偏移,,,pending,模版可定位；尚无独立验收证据
 plot-aligned,行内偏移 · 红光右移 8 点,f9ce6ed,parity-08/plot-aligned.jpg,visual-scoped-pass,Red +8点/80ms、偏移替换标题；6 秒合成，不等同于原窗口
 plot-shared,共用 Y 轴,fe95166,parity-42-y-range/plot-shared.png;plot-shared-menu.png;plot-shared-switched-separate.png,partial,锚定菜单切换共享/独立 Y 实拍，统计和 X 范围不变；未验固定范围或第二图隔离。
-plot-independent,独立 X 窗口,7d15cc4,parity-43-independent/01-initial.png;02-first-zoom.png;03-second-unchanged.png,partial;parity-43-axis/fixed/01–06 (83a97a5),Link X 关闭后第一图 1.10–3.68 s / 258，滚动同屏第二图 1–3 s / 200；符合第二图预设，但缺操作前第二图实拍。
+plot-independent,独立 X 窗口,7d15cc4,parity-43-independent/01-initial.png;02-first-zoom.png;03-second-unchanged.png;parity-43-axis/fixed/01–06 (83a97a5),partial,Link X 关闭后第一图 1.10–3.68 s / 258，滚动同屏第二图 1–3 s / 200；符合第二图预设，但缺操作前第二图实拍。
 plot-clean,隐藏统计 · 放大画布,,,pending,模版可定位；尚无独立验收证据
 plot-hover,悬停 · 查看原始点,,,pending,模版可定位；尚无独立验收证据
 plot-hide,隐藏一条曲线,,,pending,模版可定位；尚无独立验收证据
