@@ -13,7 +13,6 @@ use gpui_kit::{
         button::{Button, ButtonVariant, ButtonVariants},
         checkbox::Checkbox,
         input::{Input, Textarea},
-        label::Label,
     },
     div, px, rgb, uniform_list,
 };
@@ -653,7 +652,7 @@ fn text(v: impl Into<String>, color: u32) -> Div {
     div()
         .text_sm()
         .text_color(rgb(color))
-        .child(Label::new(v.into()))
+        .child(Into::<String>::into(v))
 }
 fn pick(k: &'static str, n: usize, label: &str, disabled: bool, cx: &mut Cx<'_>) -> Button {
     Button::new(format!("discover-{k}-{n}"))
