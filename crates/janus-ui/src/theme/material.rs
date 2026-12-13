@@ -1,10 +1,11 @@
 use serde::{Deserialize, Serialize};
 
 /// Material types for window surfaces
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub enum Material {
     /// Solid color, best performance
+    #[default]
     Solid,
     /// Semi-transparent with blur, modern look
     Acrylic,
@@ -97,12 +98,6 @@ impl Material {
             Material::Mica,
             Material::MicaAlt,
         ]
-    }
-}
-
-impl Default for Material {
-    fn default() -> Self {
-        Material::Solid
     }
 }
 

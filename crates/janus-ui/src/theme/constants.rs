@@ -1,4 +1,4 @@
-/// Design system constants for spacing, radius, and shadows
+//! Design system constants for spacing, radius, and shadows.
 
 /// Spacing scale (in pixels)
 pub mod spacing {
@@ -192,7 +192,6 @@ mod tests {
         assert_eq!(TITLE_BAR_HEIGHT, 40.0);
         assert_eq!(TOOLBAR_HEIGHT, 36.0);
         assert_eq!(STATUS_BAR_HEIGHT, 32.0);
-        assert!(SIDEBAR_WIDTH >= SIDEBAR_MIN_WIDTH);
-        assert!(SIDEBAR_WIDTH <= SIDEBAR_MAX_WIDTH);
+        const { assert!(SIDEBAR_WIDTH >= SIDEBAR_MIN_WIDTH && SIDEBAR_WIDTH <= SIDEBAR_MAX_WIDTH) };
     }
 }
