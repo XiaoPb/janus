@@ -671,46 +671,136 @@ fn field(name: &'static str, input: &Field, width: f32) -> gpui_kit::Div {
         .child(label(name))
         .child(div().w(px(width)).child(Input::new(input).aria_label(name)))
 }
-fn source_page(w: &PlotWorkspace, t: Tokens, cx: &mut Cx<'_>) -> AnyElement {
+fn unit(axis: &Axis, en: bool) -> &'static str {
+    if !en {
+        return axis.unit();
+    }
+    match axis {
+        Axis::Time { .. } => "ms",
+        Axis::Index => "rows",
+        Axis::Regular { .. } => "samples",
+    }
+}
+fn status(message: &str, en: bool) -> String {
+    if !en {
+        return message.to_owned();
+    }
+    match message {
+        "已取消导出" => "Export canceled",
+        "等待选择保存位置…" => "Choose a destination…",
+        "无法打开保存对话框" => "Save dialog unavailable",
+        "文件已存在，请另选新名称" => "File already exists. Choose a new name.",
+        "无法新建文件，检查目录权限" => {
+            "Cannot create file. Check folder permissions."
+        }
+        "已取消，原图未更改" => "Canceled. Existing plots unchanged.",
+        "当前视窗没有可见样本" | "选区没有有效原始样本" => {
+            "No valid samples in this range"
+        }
+        "共轴要求所有列名以相同 [单位] 结尾" => {
+            "All columns must end with the same [unit]."
+        }
+        "请输入有限数字，且 Y 下限小于上限" => {
+            "Use finite numbers with Y min below Y max."
+        }
+        "每图限 4 条。请先移除一条，或新建分图。" => {
+            "Four traces maximum. Remove one or add a chart."
+        }
+        "请输入有效毫秒数" => "Enter a valid offset in ms.",
+        "超出源时间精度" => "Offset exceeds the source precision.",
+        "偏移量超出范围" => "Offset out of range",
+        "采样率必须为正数；未知请留空" => {
+            "Enter a positive sample rate or leave it blank."
+        }
+        "跳过行数过多" => "Too many skipped rows",
+        "缺少 CSV 数据" => "Missing CSV data",
+        m if m.starts_with("请输入 −1000") => "Enter an integer from −1000 to 1000.",
+        m if m.starts_with("已保存 ") => {
+            return format!(
+                "Saved {}",
+                m.trim_start_matches("已保存 ")
+                    .trim_end_matches(" 字节")
+                    .to_owned()
+                    + " bytes"
+            );
+        }
+        _ => message,
+    }
+    .to_owned()
+}
+fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
     let mut panel = card(t)
         .child(
             row()
-                .child(label("CSV  ·  离线分析"))
-                .child(div().flex_1())
-                .child(button("sample", "载入样例", cx, |w, win, cx| {
-                    w.invalidate();
-                    w.file = Import::sample();
-                    w.draft_path = None;
-                    w.title = "Demo · Optical.csv".into();
-                    for (field, value) in [
-                        (&w.skip, "2"),
-                        (&w.rate, "100"),
-                        (&w.time, ""),
-                        (&w.columns, ""),
-                    ] {
-                        field.update(cx, |input, cx| input.set_value(value, win, cx));
-                    }
+                .child(label(if en {
+                    "CSV  ·  Offline analysis"
+                } else {
+                    "CSV  ·  离线分析"
                 }))
-                .child(button("picker", "选择 CSV…", cx, |w, win, cx| {
-                    w.preview(true, win, cx)
-                })),
+                .child(div().flex_1())
+                .child(button(
+                    "sample",
+                    if en { "Load example" } else { "载入样例" },
+                    cx,
+                    |w, win, cx| {
+                        w.invalidate();
+                        w.file = Import::sample();
+                        w.draft_path = None;
+                        w.title = "Demo · Optical.csv".into();
+                        for (field, value) in [
+                            (&w.skip, "2"),
+                            (&w.rate, "100"),
+                            (&w.time, ""),
+                            (&w.columns, ""),
+                        ] {
+                            field.update(cx, |input, cx| input.set_value(value, win, cx));
+                        }
+                    },
+                ))
+                .child(button(
+                    "picker",
+                    if en { "Choose CSV…" } else { "选择 CSV…" },
+                    cx,
+                    |w, win, cx| w.preview(true, win, cx),
+                )),
         )
         .child(div().text_color(rgb(t.ink_muted)).child(label(format!(
-            "{}   ·   UTF-8   ·   ≤1 MiB / 10,000 行   ·   无采样率时使用行号",
-            w.title
+            "{}   ·   UTF-8   ·   ≤1 MiB / 10,000 {}",
+            w.title,
+            if en {
+                "rows   ·   Row index without time or rate"
+            } else {
+                "行   ·   无采样率时使用行号"
+            }
         ))))
         .child(
             row()
-                .child(field("跳过行数", &w.skip, 68.))
-                .child(field("采样率 Hz", &w.rate, 84.))
-                .child(field("时间列 #", &w.time, 62.))
-                .child(field("数据列 #（如 2,3）", &w.columns, 98.))
+                .child(field(
+                    if en { "Skip rows" } else { "跳过行数" },
+                    &w.skip,
+                    68.,
+                ))
+                .child(field(
+                    if en { "Rate Hz" } else { "采样率 Hz" },
+                    &w.rate,
+                    84.,
+                ))
+                .child(field(if en { "Time #" } else { "时间列 #" }, &w.time, 62.))
+                .child(field(
+                    if en {
+                        "Columns (2,3)"
+                    } else {
+                        "数据列 #（如 2,3）"
+                    },
+                    &w.columns,
+                    98.,
+                ))
                 .child(button(
                     "head",
                     if w.file.header {
-                        "表头 · 开"
+                        if en { "Header on" } else { "表头 · 开" }
                     } else {
-                        "表头 · 关"
+                        if en { "Header off" } else { "表头 · 关" }
                     },
                     cx,
                     |w, _, _| {
@@ -718,33 +808,54 @@ fn source_page(w: &PlotWorkspace, t: Tokens, cx: &mut Cx<'_>) -> AnyElement {
                         w.invalidate();
                     },
                 ))
-                .child(button("preview", "预览", cx, |w, win, cx| {
-                    w.preview(false, win, cx)
-                })),
+                .child(button(
+                    "preview",
+                    if en { "Preview" } else { "预览" },
+                    cx,
+                    |w, win, cx| w.preview(false, win, cx),
+                )),
         );
     if w.pending {
-        panel = panel.child(row().child(label("等待选择或读取…")).child(button(
-            "cancel",
-            "取消",
-            cx,
-            |w, _, _| w.invalidate(),
-        )));
+        panel = panel.child(
+            row()
+                .child(label(if en {
+                    "Selecting or reading…"
+                } else {
+                    "等待选择或读取…"
+                }))
+                .child(button(
+                    "cancel",
+                    if en { "Cancel" } else { "取消" },
+                    cx,
+                    |w, _, _| w.invalidate(),
+                )),
+        );
     }
     if let Some(error) = &w.preview.error {
-        panel = panel.child(div().text_color(rgb(t.danger)).child(label(error.clone())));
+        panel = panel.child(
+            div()
+                .text_color(rgb(t.danger))
+                .child(label(status(error, en))),
+        );
     }
     if let Some((_, data)) = &w.preview.ready {
         panel = panel.child(
             row()
                 .child(label(format!(
-                    "{} 行  ·  {} 通道  ·  X 单位 {}",
+                    "{} {}  ·  {} {}  ·  X: {}",
                     data.x.len(),
+                    if en { "rows" } else { "行" },
                     data.names.len(),
-                    data.axis.unit()
+                    if en { "channels" } else { "通道" },
+                    unit(&data.axis, en)
                 )))
                 .child(button(
                     "commit",
-                    "打开为新 CSV 标签",
+                    if en {
+                        "Open in new tab"
+                    } else {
+                        "打开为新 CSV 标签"
+                    },
                     cx,
                     |w, _, _| {
                         if w.csv.documents.len() >= MAX_CSV_TABS {
@@ -770,9 +881,16 @@ fn source_page(w: &PlotWorkspace, t: Tokens, cx: &mut Cx<'_>) -> AnyElement {
                         }
                     },
                 ))
-                .child(button("discard", "取消预览", cx, |w, _, _| {
-                    w.invalidate()
-                })),
+                .child(button(
+                    "discard",
+                    if en {
+                        "Discard preview"
+                    } else {
+                        "取消预览"
+                    },
+                    cx,
+                    |w, _, _| w.invalidate(),
+                )),
         );
         for (name, col) in data.names.iter().zip(&data.values).take(8) {
             let values = col
@@ -788,26 +906,51 @@ fn source_page(w: &PlotWorkspace, t: Tokens, cx: &mut Cx<'_>) -> AnyElement {
             );
         }
     }
-    let mut live = card(t).child(label("实时窗口  ·  已发布协议字段 / Mock 10 Hz"));
+    let mut live = card(t).child(label(if en {
+        "Live sources · Published fields / Mock 10 Hz"
+    } else {
+        "实时窗口  ·  已发布协议字段 / Mock 10 Hz"
+    }));
     if let Some(doc) = &w.live {
         live = live
             .child(label(if doc.stale {
-                "原绑定已失效，关闭保留的实时图后可选择新来源"
+                if en {
+                    "Binding expired. Close the retained plot to choose another source."
+                } else {
+                    "原绑定已失效，关闭保留的实时图后可选择新来源"
+                }
             } else {
-                "关闭当前实时图后可切换来源"
+                if en {
+                    "Close the current live plot to change source."
+                } else {
+                    "关闭当前实时图后可切换来源"
+                }
             }))
-            .child(button("active-live", "查看当前图", cx, |w, _, _| {
-                w.select_tab(LIVE_TAB)
-            }));
+            .child(button(
+                "active-live",
+                if en {
+                    "Show current plot"
+                } else {
+                    "查看当前图"
+                },
+                cx,
+                |w, _, _| w.select_tab(LIVE_TAB),
+            ));
     } else if w.sources.is_empty() {
-        live = live.child(label(
-            "暂无已绑定通道。请先在「设备协议」应用一条字段绑定。",
-        ));
+        live = live.child(label(if en {
+            "No bound channels. Apply a field binding in Device protocol."
+        } else {
+            "暂无已绑定通道。请先在「设备协议」应用一条字段绑定。"
+        }));
     } else {
         for (i, source) in w.sources.iter().cloned().enumerate() {
             live = live.child(row().child(label(source.caption())).child(button(
                 &format!("live-{i}"),
-                "打开模拟流",
+                if en {
+                    "Open mock stream"
+                } else {
+                    "打开模拟流"
+                },
                 cx,
                 move |w, _, cx| w.start_live(source.clone(), cx),
             )));
@@ -1027,6 +1170,7 @@ fn render_chart(
     w: &PlotWorkspace,
     y: &YRangeInputs<'_>,
     t: Tokens,
+    en: bool,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
     let c = &d.charts[id];
@@ -1036,7 +1180,8 @@ fn render_chart(
     let span = b - a;
     let mut header = row()
         .child(label(format!(
-            "图 {}   {}  –  {}",
+            "{} {}   {}  –  {}",
+            if en { "Chart" } else { "图" },
             id + 1,
             axis.display(a),
             axis.display(b)
@@ -1045,7 +1190,11 @@ fn render_chart(
     header = header
         .child(button(
             &format!("{prefix}-channels"),
-            format!("通道 {}/4", c.lines.len()),
+            format!(
+                "{} {}/4",
+                if en { "Channels" } else { "通道" },
+                c.lines.len()
+            ),
             cx,
             move |w, _, _| {
                 let doc = w.current_mut().unwrap();
@@ -1058,7 +1207,7 @@ fn render_chart(
         ))
         .child(button(
             &format!("{prefix}-offset"),
-            "X 偏移",
+            if en { "X offset" } else { "X 偏移" },
             cx,
             move |w, _, _| {
                 let c = &mut w.current_mut().unwrap().charts[id];
@@ -1069,7 +1218,7 @@ fn render_chart(
         ))
         .child(button(
             &format!("{prefix}-h"),
-            "图高",
+            if en { "Height" } else { "图高" },
             cx,
             move |w, _, _| {
                 let c = &mut w.current_mut().unwrap().charts[id];
@@ -1098,9 +1247,9 @@ fn render_chart(
         let mut axis = row().child(button(
             &format!("{prefix}-share"),
             if c.shared {
-                "同单位共轴"
+                if en { "Shared Y" } else { "同单位共轴" }
             } else {
-                "独立 Y"
+                if en { "Separate Y" } else { "独立 Y" }
             },
             cx,
             move |w, _, _| {
@@ -1117,11 +1266,11 @@ fn render_chart(
         if let (Some(min), Some(max)) = (y.min, y.max) {
             let (lo, hi) = (min.clone(), max.clone());
             axis = axis
-                .child(field("Y 下限", min, 76.))
-                .child(field("Y 上限", max, 76.))
+                .child(field(if en { "Y min" } else { "Y 下限" }, min, 76.))
+                .child(field(if en { "Y max" } else { "Y 上限" }, max, 76.))
                 .child(button(
                     &format!("{prefix}-fixed"),
-                    "固定",
+                    if en { "Set" } else { "固定" },
                     cx,
                     move |w, _, cx| {
                         let c = &mut w.current_mut().unwrap().charts[id];
@@ -1139,7 +1288,7 @@ fn render_chart(
                 ))
                 .child(button(
                     &format!("{prefix}-auto"),
-                    "自动",
+                    if en { "Auto" } else { "自动" },
                     cx,
                     move |w, _, _| {
                         let c = &mut w.current_mut().unwrap().charts[id];
@@ -1151,15 +1300,15 @@ fn render_chart(
         }
         body = body.child(axis);
         if let Some(e) = &c.error {
-            body = body.child(div().text_color(rgb(t.danger)).child(label(e.clone())))
+            body = body.child(div().text_color(rgb(t.danger)).child(label(status(e, en))))
         }
     }
     let mut actions = row().child(button(
         &format!("{prefix}-box"),
         if c.box_zoom {
-            "框选放大"
+            if en { "Box zoom" } else { "框选放大" }
         } else {
-            "拖动平移"
+            if en { "Pan" } else { "拖动平移" }
         },
         cx,
         move |w, _, _| {
@@ -1169,12 +1318,12 @@ fn render_chart(
     ));
     for (slug, caption) in [
         ("back", "←"),
-        ("in", "放大"),
-        ("out", "缩小"),
+        ("in", if en { "Zoom in" } else { "放大" }),
+        ("out", if en { "Zoom out" } else { "缩小" }),
         ("next", "→"),
-        ("undo", "撤销"),
-        ("fit", "适配"),
-        ("select", "测量中段"),
+        ("undo", if en { "Undo" } else { "撤销" }),
+        ("fit", if en { "Fit" } else { "适配" }),
+        ("select", if en { "Measure center" } else { "测量中段" }),
     ] {
         actions = actions.child(button(
             &format!("{prefix}-{slug}"),
@@ -1217,7 +1366,7 @@ fn render_chart(
     }
     actions = actions.child(button(
         &format!("{prefix}-png"),
-        "保存 PNG",
+        if en { "Save PNG" } else { "保存 PNG" },
         cx,
         move |w, _, cx| {
             let Some(d) = w.current_mut() else { return };
@@ -1232,15 +1381,28 @@ fn render_chart(
         .child(chart_canvas(&d.data, c, id, t, false, &w.handles[id], cx))
         .child(chart_canvas(&d.data, c, id, t, true, &w.handles[id], cx));
     if !c.lines.iter().any(|l| l.visible) {
-        body = body.child(label("没有可见曲线，请选择通道或恢复显示。"));
+        body = body.child(label(if en {
+            "No visible curves. Add or show a channel."
+        } else {
+            "没有可见曲线，请选择通道或恢复显示。"
+        }));
     }
     if c.offsets {
         body = body.child(
             row()
-                .child(label(format!("X 偏移 / {}   ·   正右负左", axis.unit())))
+                .child(label(format!(
+                    "{} / {}   ·   {}",
+                    if en { "X offset" } else { "X 偏移" },
+                    unit(axis, en),
+                    if en {
+                        "+ right / − left"
+                    } else {
+                        "正右负左"
+                    }
+                )))
                 .child(button(
                     &format!("{prefix}-reset"),
-                    "本图归零",
+                    if en { "Reset offsets" } else { "本图归零" },
                     cx,
                     move |w, _, _| {
                         w.editor = None;
@@ -1281,7 +1443,7 @@ fn render_chart(
         }
         bar = bar.child(div().flex_1()).child(button(
             &format!("{tag}-slice"),
-            "CSV 预览",
+            if en { "Preview CSV" } else { "CSV 预览" },
             cx,
             move |w, _, _| {
                 let doc = w.current_mut().unwrap();
@@ -1314,7 +1476,7 @@ fn render_chart(
         body = body.child(bar);
         if let Some(selection) = c.selection.filter(|_| line.visible) {
             body = body.child(div().text_color(rgb(t.accent)).child(label(format!(
-                "选区 ΔX {}  ·  {}",
+                "{} ΔX {}  ·  {}",if en{"Selection"}else{"选区"},
                 axis.display(selection.1 - selection.0).trim_start_matches("UTC "),
                 d.data.window(col, selection, line.delta).stats.summary()
             ))))
@@ -1366,12 +1528,16 @@ fn render_chart(
                             cx.stop_propagation();
                             cx.notify();
                         }))
-                        .child(Input::new(&w.offset).aria_label("X 偏移")),
+                        .child(Input::new(&w.offset).aria_label(if en {
+                            "X offset"
+                        } else {
+                            "X 偏移"
+                        })),
                 );
             } else {
                 editrow = editrow.child(button(
                     &format!("{tag}-edit"),
-                    format!("{} {}", axis.amount(line.delta), axis.unit()),
+                    format!("{} {}", axis.amount(line.delta), unit(axis, en)),
                     cx,
                     move |w, win, cx| w.begin_edit(id, col, win, cx),
                 ));
@@ -1398,6 +1564,7 @@ pub fn render(
     cx: &mut Cx<'_>,
 ) -> AnyElement {
     let t = Tokens::for_theme(context.theme);
+    let en = context.language == janus_services::Language::English;
     let mut root = div()
         .id("plot-scroll")
         .size_full()
@@ -1408,7 +1575,7 @@ pub fn render(
         .p_2()
         .text_color(rgb(t.ink));
     let Some(d) = w.current() else {
-        return root.child(source_page(w, t, cx)).into_any_element();
+        return root.child(source_page(w, t, en, cx)).into_any_element();
     };
     let mut header = row()
         .child(label(
@@ -1420,16 +1587,20 @@ pub fn render(
         ))
         .child(div().flex_1());
     if d.stale {
-        header = header.child(
-            div()
-                .text_color(rgb(t.danger))
-                .child(label("来源已失效 · 已保留末帧")),
-        );
+        header = header.child(div().text_color(rgb(t.danger)).child(label(if en {
+            "Stale source · last frame retained"
+        } else {
+            "来源已失效 · 已保留末帧"
+        })));
     } else if w.active == LIVE_TAB {
         header = header
             .child(button(
                 "pause",
-                if d.paused { "恢复" } else { "暂停" },
+                if d.paused {
+                    if en { "Resume" } else { "恢复" }
+                } else {
+                    if en { "Pause" } else { "暂停" }
+                },
                 cx,
                 |w, _, _| {
                     let d = w.current_mut().unwrap();
@@ -1439,11 +1610,16 @@ pub fn render(
                     }
                 },
             ))
-            .child(button("follow", "跟随最新", cx, |w, _, _| {
-                let d = w.current_mut().unwrap();
-                d.paused = false;
-                d.latest()
-            }));
+            .child(button(
+                "follow",
+                if en { "Follow latest" } else { "跟随最新" },
+                cx,
+                |w, _, _| {
+                    let d = w.current_mut().unwrap();
+                    d.paused = false;
+                    d.latest()
+                },
+            ));
     }
     if w.csv.documents.contains_key(&w.active) {
         if d.time_base().is_some() {
@@ -1461,15 +1637,24 @@ pub fn render(
                 }))
                 .child(button(
                     "play",
-                    if d.running { "暂停" } else { "回放" },
+                    if d.running {
+                        if en { "Pause" } else { "暂停" }
+                    } else {
+                        if en { "Play" } else { "回放" }
+                    },
                     cx,
                     |w, _, cx| w.play(cx),
                 ))
-                .child(button("stop", "停止", cx, |w, _, _| {
-                    if let Some(doc) = w.current_mut() {
-                        doc.stop()
-                    }
-                }))
+                .child(button(
+                    "stop",
+                    if en { "Stop" } else { "停止" },
+                    cx,
+                    |w, _, _| {
+                        if let Some(doc) = w.current_mut() {
+                            doc.stop()
+                        }
+                    },
+                ))
                 .child(button("speed", format!("{}×", d.speed), cx, |w, _, _| {
                     if let Some(doc) = w.current_mut() {
                         doc.speed = if doc.speed >= 2. { 0.5 } else { doc.speed * 2. }
@@ -1478,9 +1663,9 @@ pub fn render(
                 .child(button(
                     "loop",
                     if d.repeat {
-                        "循环 · 开"
+                        if en { "Loop on" } else { "循环 · 开" }
                     } else {
-                        "循环 · 关"
+                        if en { "Loop off" } else { "循环 · 关" }
                     },
                     cx,
                     |w, _, _| {
@@ -1490,13 +1675,21 @@ pub fn render(
                     },
                 ));
         } else {
-            header = header.child(label("行号轴 · 设置采样率后可回放"))
+            header = header.child(label(if en {
+                "Row index · Set a sample rate to play"
+            } else {
+                "行号轴 · 设置采样率后可回放"
+            }))
         }
     }
     header = header
         .child(button(
             "link",
-            if d.linked { "X 联动" } else { "X 独立" },
+            if d.linked {
+                if en { "Link X: on" } else { "X 联动" }
+            } else {
+                if en { "Link X: off" } else { "X 独立" }
+            },
             cx,
             |w, _, _| {
                 let d = w.current_mut().unwrap();
@@ -1513,9 +1706,9 @@ pub fn render(
         .child(button(
             "stats",
             if d.show_stats {
-                "统计 · 开"
+                if en { "Stats on" } else { "统计 · 开" }
             } else {
-                "统计 · 关"
+                if en { "Stats off" } else { "统计 · 关" }
             },
             cx,
             |w, _, _| {
@@ -1524,18 +1717,27 @@ pub fn render(
                 }
             },
         ))
-        .child(button("add-chart", "+ 分图", cx, |w, _, _| {
-            let d = w.current_mut().unwrap();
-            if d.charts.len() < 6 {
-                d.charts.push(Chart::new(&d.data, 0..1))
-            }
-        }));
+        .child(button(
+            "add-chart",
+            if en { "+ Chart" } else { "+ 分图" },
+            cx,
+            |w, _, _| {
+                let d = w.current_mut().unwrap();
+                if d.charts.len() < 6 {
+                    d.charts.push(Chart::new(&d.data, 0..1))
+                }
+            },
+        ));
     header = header.child(button(
         "csv-stats",
         if d.include_stats {
-            "CSV · 含统计"
+            if en {
+                "CSV + stats"
+            } else {
+                "CSV · 含统计"
+            }
         } else {
-            "CSV · 原始点"
+            if en { "Raw CSV" } else { "CSV · 原始点" }
         },
         cx,
         |w, _, _| {
@@ -1547,30 +1749,53 @@ pub fn render(
     ));
     root = root.child(header);
     if let Some(msg) = &d.notice {
-        root = root.child(label(msg.clone()));
+        root = root.child(label(status(msg, en)));
     }
     if let Some(error) = &w.error {
-        root = root.child(div().text_color(rgb(t.danger)).child(label(error.clone())));
+        root = root.child(
+            div()
+                .text_color(rgb(t.danger))
+                .child(label(status(error, en))),
+        );
     }
     for id in 0..d.charts.len() {
-        root = root.child(render_chart(id, d, w, y, t, cx));
+        root = root.child(render_chart(id, d, w, y, t, en, cx));
     }
     if let Some(output) = &d.output {
         root = root.child(
             card(t)
-                .child(label(format!("CSV 快照 · {} 字节", output.len())))
+                .child(label(format!(
+                    "{} · {} {}",
+                    if en { "CSV snapshot" } else { "CSV 快照" },
+                    output.len(),
+                    if en { "bytes" } else { "字节" }
+                )))
                 .child(
                     row()
-                        .child(button("save-csv", "另存 CSV…", cx, |w, _, cx| {
-                            if let Some(text) = w.current().and_then(|d| d.output.clone()) {
-                                w.save(Export::Csv(text), cx);
-                            }
-                        }))
-                        .child(button("close-preview", "关闭快照", cx, |w, _, _| {
-                            if let Some(d) = w.current_mut() {
-                                d.output = None;
-                            }
-                        })),
+                        .child(button(
+                            "save-csv",
+                            if en {
+                                "Save CSV as…"
+                            } else {
+                                "另存 CSV…"
+                            },
+                            cx,
+                            |w, _, cx| {
+                                if let Some(text) = w.current().and_then(|d| d.output.clone()) {
+                                    w.save(Export::Csv(text), cx);
+                                }
+                            },
+                        ))
+                        .child(button(
+                            "close-preview",
+                            if en { "Close snapshot" } else { "关闭快照" },
+                            cx,
+                            |w, _, _| {
+                                if let Some(d) = w.current_mut() {
+                                    d.output = None;
+                                }
+                            },
+                        )),
                 )
                 .child(label(output.lines().take(6).collect::<Vec<_>>().join("\n"))),
         );
@@ -1582,6 +1807,16 @@ pub fn render(
 mod csv_tab_tests {
     use super::*;
 
+    #[test]
+    fn translated_units_and_export_status_keep_filenames_intact() {
+        assert_eq!(unit(&Axis::Index, true), "rows");
+        assert_eq!(unit(&Axis::Regular { hz: 100. }, true), "samples");
+        assert_eq!(
+            status("已保存 测试.csv · 22 字节", true),
+            "Saved 测试.csv · 22 bytes"
+        );
+        assert_eq!(status("已取消导出", false), "已取消导出");
+    }
     #[test]
     fn drag_coordinates_are_clamped_to_the_chart() {
         let bounds = Bounds {
