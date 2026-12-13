@@ -68,6 +68,7 @@ pub(super) fn targets(kind: &str) -> &'static [Target] {
 pub(super) struct Landing {
     pub selected: usize,
     pub pending: Option<(u64, usize)>,
+    pub show_tls_check: bool,
     pub scan: bool,
     pub scan_gen: u64,
     // Only the staged screenshot fixture holds a scan until the first user action.
@@ -610,6 +611,7 @@ impl Mock {
     }
     pub fn begin_profile(&mut self, k: &'static str, profile: &Profile) -> Option<u64> {
         let land = self.land.entry(k.into()).or_default();
+        land.show_tls_check = false;
         if let Err(e) = profile.verify(k, land.selected) {
             land.message = e;
             return None;
@@ -707,12 +709,18 @@ impl Landing {
                 .position(|t| matches_query(t, &self.query))
         {
             self.selected = i;
-            if kind == "uart" {
-                self.message = "";
-            }
+            self.message = "";
+            self.show_tls_check = false;
         }
     }
 
+    pub fn target_failure(&self, kind: &str) -> bool {
+        !self.empty
+            && self.pending.is_none()
+            && targets(kind).get(self.selected).is_some_and(|target| {
+                matches_query(target, &self.query) && target.failure == Some(self.message)
+            })
+    }
     pub fn scan_paused(&self) -> bool {
         self.scan_gen > 0 && !self.scan && self.results < BLE.len()
     }

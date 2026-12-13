@@ -65,6 +65,42 @@ pub(super) fn tr(english: bool, v: &str) -> &str {
             "No port selected · Offline draft only"
         }
         "波特率" => "Baud rate",
+        "主机" => "Host",
+        "客户端 · 192.0.2.24:9000" => "Client · 192.0.2.24:9000",
+        "客户端 · 192.0.2.10:9000" => "Client · 192.0.2.10:9000",
+        "客户端 · 127.0.0.1:9001" => "Client · 127.0.0.1:9001",
+        "服务端 · 127.0.0.1:9000" => "Listener · 127.0.0.1:9000",
+        "绑定地址" => "Bind address",
+        "端口" => "Port",
+        "超时 (s)" => "Timeout (s)",
+        "心跳 (s)" => "Keep alive (s)",
+        "代理" => "Broker",
+        "客户端 ID" => "Client ID",
+        "超时示例" => "Timeout example",
+        "旧证书示例" => "Legacy certificate",
+        "AT 模块 · 115200 / 8N1" => "AT module · 115200 / 8N1",
+        "连接超时，核对地址和端口" => {
+            "Connection timed out. Check the address and port."
+        }
+        "连接超时，请靠近设备重试" => "Connection timed out. Move closer and retry.",
+        "TLS 证书校验失败，未发送凭据" => {
+            "TLS certificate verification failed. No credentials sent."
+        }
+        "对端已关闭连接" => "The peer closed the connection.",
+        "放弃参数" => "Discard options",
+        "模拟重试" => "Retry (mock)",
+        "收起检查" => "Hide check",
+        "最近 · 点击回填" => "Recent · Select to load",
+        "请填写主机名或地址，不含路径或凭据" => {
+            "Enter a host without paths or credentials."
+        }
+        "端口范围为 1–65535" => "Enter a port from 1 to 65535.",
+        "请填写客户端标识" => "Enter a client ID.",
+        "凭据模式要求 TLS；请启用证书校验" => {
+            "Authentication requires TLS verification."
+        }
+        "心跳范围 1–65535 秒" => "Keep alive must be 1–65535 seconds.",
+        "超时范围 1–120 秒" => "Timeout must be 1–120 seconds.",
         "未发现匹配目标，请刷新或重置筛选。" => {
             "No matching targets. Refresh or clear the filter."
         }

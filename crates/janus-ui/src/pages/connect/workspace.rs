@@ -1017,6 +1017,9 @@ fn pick(k: &'static str, n: usize, label: &str, disabled: bool, cx: &mut Cx<'_>)
                         land.message = "";
                     }
                 }
+                108 if k == "mqtt" && land.target_failure(k) => {
+                    land.show_tls_check = !land.show_tls_check;
+                }
                 106 => {
                     land.empty = true;
                     land.message = "扫描失败，请刷新端口并检查访问权限"
@@ -1050,6 +1053,7 @@ fn pick(k: &'static str, n: usize, label: &str, disabled: bool, cx: &mut Cx<'_>)
                     }
                 }
                 _ => {
+                    land.show_tls_check = false;
                     land.selected = n;
                     land.message = ""
                 }
@@ -1132,7 +1136,7 @@ fn landing(
             .p_3()
             .min_w_0()
     };
-    let compact = !ui.wide_ports && matches!(k, "uart" | "ble");
+    let compact = !ui.wide_ports;
     let root = div()
         .id(format!("device-discovery-{k}"))
         .flex()
@@ -1141,7 +1145,7 @@ fn landing(
         .overflow_y_scroll()
         .p_3()
         .children(
-            (!matches!(k, "uart" | "ble"))
+            (!compact && !matches!(k, "uart" | "ble"))
                 .then(|| heading(tr(en, title), icon).mb_3().flex_shrink_0()),
         );
     let mut bar = heading(list[en as usize], icon).child(div().flex_1());
@@ -1195,19 +1199,46 @@ fn landing(
         page = page.child(text(l.scan_label(en), t.ink_muted));
     }
     // Keep the denial and its recovery action together above the fold.
-    let port_failure = k == "uart"
-        && !busy
-        && matches_query(&targets(k)[l.selected], &l.query)
-        && targets(k)[l.selected].failure == Some(l.message);
-    if k == "uart" && (l.empty || port_failure) {
-        page = page.child(
-            line()
-                .flex_shrink_0()
-                .px_2()
-                .py_1()
-                .child(Icon::new(icon).size(px(16.)).text_color(rgb(t.danger)))
-                .child(text(tr(en, l.message), t.danger).flex_1().min_w_0()),
-        );
+    let target_failure = l.target_failure(k);
+    if (k == "uart" && l.empty) || target_failure {
+        let mut alert = line()
+            .flex_shrink_0()
+            .px_2()
+            .py_1()
+            .child(Icon::new(icon).size(px(16.)).text_color(rgb(t.danger)))
+            .child(text(tr(en, l.message), t.danger).flex_1().min_w_0());
+        if k == "mqtt" {
+            alert = alert.child(pick(
+                k,
+                108,
+                if l.show_tls_check {
+                    "收起检查"
+                } else {
+                    "检查证书"
+                },
+                false,
+                cx,
+            ));
+        }
+        page = page.child(alert);
+        if k == "mqtt" && l.show_tls_check {
+            // Read-only guidance for the rejected fixture, not a network inspection.
+            page = page.child(
+                col()
+                    .flex_shrink_0()
+                    .bg(rgb(t.background))
+                    .rounded_md()
+                    .p_2()
+                    .child(text(tr(en, "检查证书 · 只读模拟"), t.ink))
+                    .child(text(
+                        tr(
+                            en,
+                            "请核对代理地址和证书中的主机名。未建立连接，未发送凭据。",
+                        ),
+                        t.ink_muted,
+                    )),
+            );
+        }
     }
     if let Some(e) = ui.searches.get(k)
         && !(k == "uart" && l.empty)
@@ -1267,7 +1298,7 @@ fn landing(
                 k,
                 105,
                 if ui.editors.contains_key(&(k, l.selected)) {
-                    "重置参数"
+                    "放弃参数"
                 } else {
                     "默认参数"
                 },
@@ -1296,7 +1327,7 @@ fn landing(
             .child(
                 page.w_full()
                     .child(footer)
-                    .children((k != "uart").then(|| text(l.message, t.danger)))
+                    .children((k != "uart" && l.empty).then(|| text(tr(en, l.message), t.danger)))
                     .child(text(
                         if k == "ble" && l.scan {
                             [
@@ -1374,7 +1405,7 @@ fn landing(
                                 } else if k == "uart" {
                                     target_identity(target.detail)
                                 } else {
-                                    target.detail
+                                    tr(en, target.detail)
                                 },
                             )),
                     )
@@ -1411,13 +1442,13 @@ fn landing(
                 .text_lg()
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(rgb(t.ink))
-                .child(target.name),
+                .child(tr(en, target.name)),
         )
         .child(text(
             if k == "uart" {
                 target_identity(target.detail)
             } else {
-                target.detail
+                tr(en, target.detail)
             },
             t.ink_muted,
         ));
@@ -1433,8 +1464,8 @@ fn landing(
                     } else {
                         203.
                     }))
-                    .child(text(*label, t.ink_muted))
-                    .child(Input::new(e).aria_label(*label).disabled(busy)),
+                    .child(text(tr(en, label), t.ink_muted))
+                    .child(Input::new(e).aria_label(tr(en, label)).disabled(busy)),
             );
         }
         details = details.child(fields);
@@ -1493,6 +1524,15 @@ fn landing(
             ],
             "mqtt" => vec![
                 (["客户端标识", "Client ID"], p.client),
+                (
+                    ["传输", "Transport"],
+                    if p.tls {
+                        "TLS"
+                    } else {
+                        ["明文", "Plaintext"][en as usize]
+                    }
+                    .to_owned(),
+                ),
                 (["端口", "Port"], p.port),
                 (["心跳", "Keep alive"], format!("{} s", p.seconds)),
             ],
@@ -1524,7 +1564,7 @@ fn landing(
         }
     }
     if !l.recent.is_empty() {
-        let mut recent = line().child(text("最近 · 点击回填", t.ink_muted));
+        let mut recent = line().child(text(tr(en, "最近 · 点击回填"), t.ink_muted));
         for (i, (index, p)) in l.recent.iter().take(3).enumerate() {
             let brief = match k {
                 "uart" => format!(
@@ -1554,6 +1594,7 @@ fn landing(
             100,
             match (k, l.selected) {
                 ("tcp", 1) => "模拟开始监听",
+                ("mqtt" | "tcp", _) if target_failure => "模拟重试",
                 ("uart", _) => "模拟打开串口",
                 _ => "模拟连接",
             },
@@ -1566,16 +1607,14 @@ fn landing(
         k,
         105,
         if editor.is_some() {
-            "重置参数"
-        } else if matches!(k, "tcp" | "mqtt") {
-            "手动配置"
+            "放弃参数"
         } else {
             "连接参数"
         },
         busy,
         cx,
     );
-    let notice = (!port_failure && !msg.is_empty()).then(|| {
+    let notice = (!target_failure && !msg.is_empty()).then(|| {
         text(
             tr(en, msg),
             if busy || matches!(msg, "已刷新" | "已取消" | "已回填，尚未连接") {
@@ -1591,7 +1630,7 @@ fn landing(
             .bg(rgb(t.background))
             .rounded_md()
             .p_2()
-            .child(text(target.name, t.ink).font_weight(gpui_kit::FontWeight::SEMIBOLD))
+            .child(text(tr(en, target.name), t.ink).font_weight(gpui_kit::FontWeight::SEMIBOLD))
             .child(text(brief, t.ink_muted).flex_1().min_w_0())
             .child(configure)
             .child(action);
@@ -1606,23 +1645,32 @@ fn landing(
             )
             .into_any_element();
     }
-    details = details
-        .child(line().child(configure))
-        .child(div().flex_1())
-        .children(notice)
-        .child(action.w_full());
     if compact {
+        // Keep cancellation and discard reachable even when the editor wraps.
+        let options = line()
+            .flex_shrink_0()
+            .child(configure)
+            .child(div().flex_1())
+            .child(action);
+        details = details.gap_2();
         // Opening options must not make the user hunt below the results.
         return root
             .child(
                 page.flex_none()
                     .w_full()
+                    .child(options)
+                    .children(notice)
                     .child(details.w_full())
                     .child(rows)
                     .child(footer),
             )
             .into_any_element();
     }
+    details = details
+        .child(line().child(configure))
+        .child(div().flex_1())
+        .children(notice)
+        .child(action.w_full());
     root.child(
         div()
             .flex_grow(1.)
@@ -3041,7 +3089,7 @@ fn terminal(
         page = page.child(if s.listener() && s.error == Session::PEER_CLOSED {
             text(tr(en, Session::PEER_CLOSED).to_owned(), t.warn).px_3()
         } else {
-            text(s.error, t.danger)
+            text(tr(en, s.error), t.danger).px_3()
         })
     }
     // Normally the read-only editor is the only scroll owner. If the
@@ -3241,6 +3289,27 @@ fn history_boundary(key: &str, line: usize, rows: usize) -> bool {
 #[cfg(test)]
 mod defaults_tests {
     use super::*;
+
+    #[test]
+    fn rejected_network_target_has_no_tab_and_clears_inspection_on_retarget() {
+        for (k, idx, filter) in [("mqtt", 2, "qa.example.org"), ("tcp", 3, "127.0.0.1")] {
+            let mut mock = Mock::default();
+            mock.land.entry(k.into()).or_default().selected = idx;
+            let request = mock.begin(k).unwrap();
+            assert!(!mock.land[k].target_failure(k));
+            mock.complete(k, request);
+            assert!(mock.sessions.is_empty());
+            let land = mock.land.get_mut(k).unwrap();
+            assert!(land.target_failure(k));
+            assert!(land.active.is_none());
+            land.show_tls_check = k == "mqtt";
+            land.filter_targets(k, filter.into());
+            assert!(!land.show_tls_check && !land.target_failure(k));
+            assert!(land.message.is_empty());
+            assert_eq!(land.selected, 1);
+        }
+        assert!(tr(true, targets("mqtt")[2].failure.unwrap()).contains("No credentials sent"));
+    }
 
     #[test]
     fn discovery_counts_and_device_identity_do_not_imply_sample_settings() {
