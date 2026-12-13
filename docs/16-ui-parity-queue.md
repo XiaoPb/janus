@@ -40,3 +40,8 @@
 - `97f1f69` 实窗逻辑 1024×720、Windows 150%。同一二进制保存 `parity-06\uart-discover.jpg`、`uart.jpg`、`uart-format-menu.jpg`、`plot-switch.jpg`、`plot-aligned.jpg`、`protocols.jpg`、`protocols-map.jpg`、`settings-custom.jpg`。取景时逐窗激活，并确认可访问性树和截图内容对应；UART 格式弹出实见文本/HEX。已分别送交四名未参与实现的 6.3 Astra 审查（`parity_review_uart06`、`parity_review_plot06`、`parity_review_protocol06`、`parity_review_settings06`）。尚无该批裁定；新建的临时窗口已关闭，最新 UART 预览仍开着。
 - 在这轮继续发挥真实离线边界：RX 分帧独立于 TX 行尾；状态栏真实 UTC、Mock 与收发分区；图表需要“应用配置”才确定替换；协议 JSON Telemetry 表与样例明确只读，不虚报厂商支持；自定义主题可编辑实际颜色，材质仍在能力不足时回退纯色。
 - 下一步：待这四个新截图验收返回，再按缺口派回实现、复拍换人。取景仍拒绝尚无状态的 9 个设备变体与 `plot-more`、`plot-ready`、`plot-failure`。后续不能将取景或局部通过折算为整项目通过。
+
+## 追加要求
+
+- 收发窗口须可选择并复制：支持跨行拖选、`Ctrl+A / Ctrl+C`，用只读多行文本而不是将日志变成可误编辑的输入。选择期间固定快照，退出选择后日志和记录继续；维持虚拟表和现有文本/HEX 视图。自动测试使用合成记录和内部复制替身，不读取用户现有剪贴板。
+- Windows 普通 GUI 启动不得弹出控制台。构建后校验 PE Subsystem 为 Windows GUI，并保留独立、有据可查的测试诊断途径；验收不能用 `Start-Process -WindowStyle Hidden` 来掩盖问题。
