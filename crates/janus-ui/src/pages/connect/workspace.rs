@@ -80,7 +80,14 @@ impl Editor {
     }
 }
 
+#[derive(Default)]
+struct LogTools {
+    finding: bool,
+    snapshot: Option<(usize, String)>,
+}
 struct Fields {
+    tools: LogTools,
+    query: Entity<InputState>,
     modal_focus: FocusHandle,
     draft: Entity<TextareaState>,
     filter: Entity<InputState>,
@@ -388,9 +395,18 @@ impl DeviceWorkspace {
             },
         )
         .detach();
+        let query = cx.new(|cx| InputState::new(w, cx).placeholder("查找 · TX / RX / 文本 / HEX"));
+        cx.subscribe(&query, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify()
+            }
+        })
+        .detach();
         self.fields.insert(
             id,
             Fields {
+                query,
+                tools: LogTools::default(),
                 modal_focus: cx.focus_handle(),
                 draft,
                 filter,
@@ -415,7 +431,7 @@ impl DeviceWorkspace {
         let Some(s) = self.mock.sessions.get_mut(&id) else {
             return;
         };
-        let Some(f) = self.fields.get(&id) else {
+        let Some(f) = self.fields.get_mut(&id) else {
             return;
         };
         if epoch != s.epoch {
@@ -462,6 +478,22 @@ impl DeviceWorkspace {
                     .update(cx, |input, cx| input.set_submit_on_enter(!s.expanded, cx));
             }
             Action::Latest => f.scroll.scroll_to_bottom(),
+            Action::Find => {
+                f.tools.finding = !f.tools.finding;
+                f.tools.snapshot = None;
+            }
+            Action::ClosePreview => f.tools.snapshot = None,
+            Action::Preview => {
+                f.tools.snapshot = if f.tools.snapshot.is_some() {
+                    None
+                } else {
+                    let query = f.query.read(cx).value();
+                    Some(export_sample(
+                        s,
+                        if f.tools.finding { query.as_ref() } else { "" },
+                    ))
+                };
+            }
             Action::Format => s.send_hex = !s.send_hex,
             Action::Eol => s.eol = (s.eol + 1) % 4,
             Action::Send => {
@@ -640,6 +672,9 @@ enum Action {
     Change(OptionKey),
     Expand,
     Latest,
+    Find,
+    Preview,
+    ClosePreview,
     Format,
     Eol,
     Send,
@@ -1229,6 +1264,8 @@ fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) 
             IconId::Pause
         }),
         Action::Clear => Some(IconId::Clear),
+        Action::Find => Some(IconId::Search),
+        Action::Preview => Some(IconId::Export),
         Action::Config => Some(IconId::Settings),
         Action::Recorder => Some(IconId::Record),
         Action::Send => Some(IconId::Send),
@@ -1512,6 +1549,79 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
         .into_any_element()
 }
 
+fn current_row(s: &Session, i: usize) -> Option<&super::device_mock::Line> {
+    match &s.paused {
+        Some(v) => v.get(i),
+        None => s.lines.get(i),
+    }
+}
+fn log_filter(s: &Session, query: &str) -> Option<Vec<usize>> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    let count = s.paused.as_ref().map_or(s.lines.len(), Vec::len);
+    let compact = q.replace(' ', "");
+    let bytes = if compact.len() >= 2
+        && compact.len().is_multiple_of(2)
+        && compact.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        (0..compact.len())
+            .step_by(2)
+            .filter_map(|i| u8::from_str_radix(&compact[i..i + 2], 16).ok())
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    Some(
+        (0..count)
+            .filter(|&i| {
+                current_row(s, i).is_some_and(|r| {
+                    (q == "tx" && r.tx)
+                        || (q == "rx" && !r.tx)
+                        || r.route.to_ascii_lowercase().contains(&q)
+                        || r.data
+                            .windows(q.len())
+                            .any(|chunk| chunk.eq_ignore_ascii_case(q.as_bytes()))
+                        || (!bytes.is_empty()
+                            && r.data.windows(bytes.len()).any(|chunk| chunk == bytes))
+                })
+            })
+            .collect(),
+    )
+}
+// Only a bounded preview is retained: no file picker, disk writes or clipboard.
+fn export_sample(s: &Session, query: &str) -> (usize, String) {
+    let rows = log_filter(s, query);
+    let count = rows.as_ref().map_or_else(
+        || s.paused.as_ref().map_or(s.lines.len(), Vec::len),
+        Vec::len,
+    );
+    let sample = if count == 0 {
+        String::new()
+    } else {
+        let index = rows.as_ref().map_or(0, |rows| rows[0]);
+        current_row(s, index)
+            .map(|row| {
+                let hex = row
+                    .data
+                    .iter()
+                    .take(12)
+                    .map(|v| format!("{v:02X}"))
+                    .collect::<String>();
+                format!(
+                    "seq,ms,dir,hex  ·  {},{},{},{}{}",
+                    row.seq,
+                    row.time,
+                    if row.tx { "TX" } else { "RX" },
+                    hex,
+                    if row.data.len() > 12 { "…" } else { "" }
+                )
+            })
+            .unwrap_or_default()
+    };
+    (count, sample)
+}
 fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
     if s.panel.is_some() {
         return div()
@@ -1552,7 +1662,29 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
             .ghost(),
         )
         .child(b(Action::Clear, "清屏", false, cx).ghost())
-        .child(b(Action::Latest, "最新", false, cx).ghost())
+        .child(
+            b(
+                Action::Find,
+                match (en, f.tools.finding) {
+                    (true, false) => "Find",
+                    (true, true) => "Close find",
+                    (false, true) => "收起查找",
+                    _ => "查找",
+                },
+                false,
+                cx,
+            )
+            .ghost(),
+        )
+        .child(
+            b(
+                Action::Preview,
+                if en { "Export" } else { "导出" },
+                false,
+                cx,
+            )
+            .ghost(),
+        )
         .child(
             b(
                 Action::Extra,
@@ -1582,9 +1714,69 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
             .bg(rgb(t.surface))
     };
     let mut page = card().flex_1().min_h(px(180.)).overflow_hidden().child(bar);
+    let query = f.query.read(cx).value();
+    let matches = if f.tools.finding {
+        log_filter(s, query.as_ref())
+    } else {
+        None
+    };
+    let count = matches.as_ref().map_or_else(
+        || s.paused.as_ref().map_or(s.lines.len(), Vec::len),
+        Vec::len,
+    );
+    if f.tools.finding {
+        page = page.child(
+            line()
+                .px_3()
+                .pb_2()
+                .flex_shrink_0()
+                .child(
+                    div().flex_1().child(
+                        Input::new(&f.query)
+                            .aria_label("查找收发记录")
+                            .cleanable(true),
+                    ),
+                )
+                .child(text(
+                    if en {
+                        format!("{count} results")
+                    } else {
+                        format!("{count} 条匹配")
+                    },
+                    t.ink_muted,
+                )),
+        );
+    }
+    if let Some((n, sample)) = &f.tools.snapshot {
+        page = page.child(
+            line()
+                .px_3()
+                .pb_2()
+                .flex_shrink_0()
+                .child(text(
+                    if en {
+                        format!("CSV preview · {n} rows · No file written")
+                    } else {
+                        format!("CSV 快照预览 · {n} 条 · 未写文件")
+                    },
+                    t.accent,
+                ))
+                .child(div().flex_1().text_xs().truncate().child(sample.clone()))
+                .child(
+                    b(
+                        Action::ClosePreview,
+                        if en { "Close" } else { "关闭" },
+                        false,
+                        cx,
+                    )
+                    .ghost(),
+                ),
+        );
+    }
     if s.extras {
         page = page.child(
             line()
+                .child(b(Action::Latest, "最新", false, cx).ghost())
                 .child(b(
                     Action::Display,
                     if s.display_hex {
@@ -1729,7 +1921,7 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
             page = page.child(results)
         }
     }
-    let count = s.paused.as_ref().map_or(s.lines.len(), Vec::len);
+
     let id = s.id;
     let colors = *t;
     let epoch = s.epoch;
@@ -1803,8 +1995,15 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
         .bg(rgb(t.surface))
         .rounded_md();
     let log = if count == 0 {
-        log.p_3()
-            .child(text(tr(en, "等待模拟数据").to_owned(), t.ink_muted))
+        log.p_3().child(text(
+            if matches.is_some() {
+                if en { "No matches" } else { "无匹配记录" }
+            } else {
+                tr(en, "等待模拟数据")
+            }
+            .to_owned(),
+            t.ink_muted,
+        ))
     } else {
         log.child(
             uniform_list(
@@ -1816,10 +2015,11 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                     };
                     range
                         .filter_map(|i| {
-                            let row = match session.paused.as_ref() {
-                                Some(v) => v.get(i),
-                                None => session.lines.get(i),
-                            }?;
+                            let index = match &matches {
+                                Some(rows) => *rows.get(i)?,
+                                None => i,
+                            };
+                            let row = current_row(session, index)?;
                             let s = session;
                             let t = &colors;
                             let rendered: String = if s.display_hex {
@@ -2055,6 +2255,25 @@ fn follow(f: &Fields) {
 mod defaults_tests {
     use super::*;
 
+    #[test]
+    fn find_and_preview_follow_the_frozen_session_without_writing() {
+        let mut s = Session::new(1, "uart", 0);
+        s.lines.clear();
+        s.ingest(s.epoch, false, b"TeMp".to_vec(), 12, "flow".into());
+        s.ingest(s.epoch, true, vec![0xff, 0x41], 14, "test".into());
+        assert_eq!(log_filter(&s, "temp"), Some(vec![0]));
+        assert_eq!(log_filter(&s, "FF 41"), Some(vec![1]));
+        assert_eq!(log_filter(&s, "tx"), Some(vec![1]));
+        assert_eq!(log_filter(&s, " "), None);
+        let old = export_sample(&s, "rx");
+        assert!(old.1.contains("54654D70"));
+        s.paused = Some(s.lines.iter().cloned().collect());
+        s.lines.clear();
+        assert_eq!(export_sample(&s, "rx"), old);
+        assert_eq!(export_sample(&s, "none"), (0, String::new()));
+        s.paused = None;
+        assert_eq!(export_sample(&s, "rx").0, 0);
+    }
     #[test]
     fn only_boundary_arrows_recall_history() {
         let body = "α\nβ\nγ";
