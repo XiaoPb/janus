@@ -1171,7 +1171,7 @@ fn metadata_skip(file: &Import) -> Option<usize> {
 
 // Keep physical line numbers even when the metadata exceeds the preview height.
 fn raw_preview(file: &Import) -> Vec<(usize, &str)> {
-    let skip = file.skip.parse::<usize>().unwrap_or_default();
+    let skip = file.skip.trim().parse::<usize>().unwrap_or_default();
     file.raw
         .lines()
         .enumerate()
@@ -1180,8 +1180,30 @@ fn raw_preview(file: &Import) -> Vec<(usize, &str)> {
         .map(|(i, s)| (i + 1, s))
         .collect()
 }
-fn raw_table(file: &Import, t: Tokens, en: bool) -> gpui_kit::Div {
-    let skip = file.skip.parse::<usize>().unwrap_or_default();
+fn source_fields(file: &Import) -> Option<Vec<String>> {
+    let skip = file.skip.trim().parse::<usize>().ok()?;
+    let line = file.raw.trim_start_matches('\u{feff}').lines().nth(skip)?;
+    if line.contains('\r') {
+        return None;
+    }
+    records(line, 1).ok()?.pop().map(|(_, fields)| fields)
+}
+fn csv_location(issue: &CsvIssue) -> Option<(usize, usize)> {
+    match *issue {
+        CsvIssue::Header(row, col)
+        | CsvIssue::InvalidNumber(row, col)
+        | CsvIssue::TimeOrder(row, col) => Some((row, col)),
+        _ => None,
+    }
+}
+fn raw_table(
+    file: &Import,
+    t: Tokens,
+    en: bool,
+    location: Option<(usize, usize)>,
+    width: usize,
+) -> gpui_kit::Div {
+    let skip = file.skip.trim().parse::<usize>().unwrap_or_default();
     let mut table = div()
         .w_full()
         .flex()
@@ -1190,7 +1212,37 @@ fn raw_table(file: &Import, t: Tokens, en: bool) -> gpui_kit::Div {
         .border_color(rgb(t.line))
         .rounded_md()
         .overflow_hidden();
-    for (i, line) in raw_preview(file) {
+    let mut rows = raw_preview(file);
+    if let Some((bad, _)) = location {
+        if rows.last().is_some_and(|(last, _)| bad > *last) {
+            if let Some(line) = file.raw.lines().nth(bad - 1) {
+                rows.pop();
+                rows.push((bad, line));
+            }
+        }
+    }
+    for (i, line) in rows {
+        if !file.header && i == skip.saturating_add(1) && width > 0 {
+            let mut mapping = div()
+                .flex()
+                .items_center()
+                .w_full()
+                .h(px(26.))
+                .px_2()
+                .text_sm()
+                .text_color(rgb(t.accent))
+                .bg(rgb(t.accent_soft))
+                .child(
+                    div()
+                        .w(px(113.))
+                        .child(if en { "Auto names" } else { "自动列名" }),
+                );
+            for col in 1..=width.min(8) {
+                mapping =
+                    mapping.child(div().flex_1().min_w_0().truncate().child(format!("C{col}")));
+            }
+            table = table.child(mapping);
+        }
         let header = file.header && i == skip.saturating_add(1);
         let kind = match (i <= skip, header, en) {
             (true, _, false) => "跳过",
@@ -1232,12 +1284,17 @@ fn raw_table(file: &Import, t: Tokens, en: bool) -> gpui_kit::Div {
                     .child(line.chars().take(120).collect::<String>()),
             );
         } else {
-            for val in line.split(',').take(8) {
+            for (col, val) in line.split(',').take(8).enumerate() {
                 cells = cells.child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
+                        .text_color(rgb(if location == Some((i, col + 1)) {
+                            t.danger
+                        } else {
+                            color
+                        }))
                         .child(val.chars().take(48).collect::<String>()),
                 );
             }
@@ -1338,7 +1395,11 @@ fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyEl
                     ))
                     .child(button(
                         "preview",
-                        if en { "Preview" } else { "预览" },
+                        if en {
+                            "Validate & preview"
+                        } else {
+                            "校验并预览"
+                        },
                         cx,
                         |w, win, cx| w.preview(false, win, cx),
                     )),
@@ -1359,14 +1420,24 @@ fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyEl
                     )),
             );
         }
+        let fields = source_fields(&w.file).unwrap_or_default();
+        let location = w.preview.error.as_ref().and_then(csv_location);
         if let Some(error) = &w.preview.error {
+            let mut status = csv_status(error, en);
+            if w.file.header {
+                if let Some(name) = location
+                    .and_then(|(_, c)| fields.get(c - 1))
+                    .filter(|name| !name.trim().is_empty())
+                {
+                    status.push_str(&format!(
+                        " · {}",
+                        name.trim().chars().take(32).collect::<String>()
+                    ));
+                }
+            }
             panel = panel.child(
                 row()
-                    .child(
-                        div()
-                            .text_color(rgb(t.danger))
-                            .child(label(csv_status(error, en))),
-                    )
+                    .child(div().text_color(rgb(t.danger)).child(label(status)))
                     .children(w.suggested_skip.map(|skip| {
                         button(
                             "skip-metadata",
@@ -1491,12 +1562,26 @@ fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyEl
         }
         if !w.pending {
             panel = panel
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(if en {
-                    "File preview · Original row numbers"
-                } else {
-                    "文件预览 · 原始行号"
+                .child(div().font_weight(FontWeight::SEMIBOLD).child({
+                    let mut caption = String::from(if en {
+                        "Original rows · Up to 8 rows"
+                    } else {
+                        "原始行号 · 最多预览 8 行"
+                    });
+                    if !fields.is_empty() {
+                        caption.push_str(&if en {
+                            format!(
+                                " · First {} of {} columns",
+                                fields.len().min(8),
+                                fields.len()
+                            )
+                        } else {
+                            format!(" · 显示前 {} / {} 列", fields.len().min(8), fields.len())
+                        });
+                    }
+                    caption
                 }))
-                .child(raw_table(&w.file, t, en));
+                .child(raw_table(&w.file, t, en, location, fields.len()));
         }
         return entry.child(panel).into_any_element();
     }
@@ -3669,6 +3754,19 @@ mod csv_tab_tests {
             let file = Import::picked(format!("{prefix}\nx,y\n1,2\n3,4"));
             assert_eq!(parse_preview(&file).1, None);
         }
+    }
+    #[test]
+    fn source_mapping_uses_physical_columns() {
+        let mut file = Import::picked("meta\n\"A,B\",IR,Red\n1,N/A,4".into());
+        file.skip = " 1 ".into();
+        assert_eq!(source_fields(&file).unwrap(), ["A,B", "IR", "Red"]);
+        assert_eq!(csv_location(&file.parse().unwrap_err()), Some((3, 2)));
+        file.header = false;
+        file.raw = "meta\n1,2,3\n4,5,6".into();
+        assert_eq!(source_fields(&file).unwrap().len(), 3);
+        assert_eq!(raw_preview(&file)[1], (2, "1,2,3"));
+        file.raw = "meta\n\"x\ny\",2,3".into();
+        assert!(source_fields(&file).is_none());
     }
     #[test]
     fn original_row_numbers_survive_long_metadata() {

@@ -450,7 +450,7 @@ impl Import {
 }
 
 // Skip physical metadata lines first, then parse quoted CSV records. Keep source locations.
-fn records(src: &str, start: usize) -> Result<Vec<(usize, Vec<String>)>, CsvIssue> {
+pub(super) fn records(src: &str, start: usize) -> Result<Vec<(usize, Vec<String>)>, CsvIssue> {
     let mut rows = Vec::new();
     let mut row = Vec::new();
     let mut field = String::new();
