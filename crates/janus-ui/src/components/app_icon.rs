@@ -1,0 +1,145 @@
+//! Janus functional glyphs. The parent button owns the accessible label,
+//! tooltip, focus ring, disabled semantics and hit area; glyph size is independent.
+//! Use the theme's foreground token via Styled::text_color, not a hardcoded fill.
+
+use gpui_kit::{IntoElement, StyleRefinement, Styled, Svg, px, svg};
+
+/// Display these notices together when packaging Janus or building its About view.
+pub const REMIX_NOTICE: &str = include_str!("../../../../assets/icons/remix/NOTICE.md");
+pub const REMIX_LICENSE: &str = include_str!("../../../../assets/icons/remix/License");
+
+macro_rules! icon_map {
+    ($($key:ident => $file:literal,)+) => {
+        #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+        pub enum IconId { $($key,)+ }
+
+        impl IconId {
+            pub const ALL: &'static [Self] = &[$(Self::$key,)+];
+
+            pub const fn key(self) -> &'static str {
+                match self { $(Self::$key => stringify!($key),)+ }
+            }
+
+            fn bytes(self) -> &'static [u8] {
+                match self {
+                    $(Self::$key => include_bytes!(concat!("../../../../assets/icons/remix/", $file)),)+
+                }
+            }
+        }
+
+        impl std::str::FromStr for IconId {
+            type Err = &'static str;
+            fn from_str(key: &str) -> Result<Self, Self::Err> {
+                match key {
+                    $(stringify!($key) => Ok(Self::$key),)+
+                    _ => Err("unknown Janus icon ID"),
+                }
+            }
+        }
+    }
+}
+
+icon_map! {
+    Home => "Buildings/home-5-line.svg",
+    Uart => "Device/usb-line.svg",
+    Ble => "Device/bluetooth-line.svg",
+    Tcp => "Business/global-line.svg",
+    Mqtt => "Finance/exchange-line.svg",
+    Protocols => "Development/code-box-line.svg",
+    Plot => "Business/line-chart-line.svg",
+    Tools => "Design/tools-line.svg",
+    Settings => "System/settings-3-line.svg",
+    Search => "System/search-2-line.svg",
+    ToggleSidebar => "System/side-bar-line.svg",
+    Add => "System/add-line.svg",
+    Close => "System/close-line.svg",
+    Expand => "Arrows/arrow-down-s-line.svg",
+    Pause => "Media/pause-line.svg",
+    Resume => "Media/play-line.svg",
+    Send => "Business/send-plane-2-line.svg",
+    Save => "Device/save-3-line.svg",
+    Record => "Media/record-circle-line.svg",
+    Export => "System/download-2-line.svg",
+    OpenFolder => "Document/folder-open-line.svg",
+    Clear => "System/delete-bin-6-line.svg",
+    Warning => "System/error-warning-line.svg",
+    Info => "System/information-line.svg",
+    Retry => "System/refresh-line.svg",
+    Time => "System/time-line.svg",
+    Terminal => "Development/terminal-box-line.svg",
+    History => "System/history-line.svg",
+    Copy => "Document/file-copy-line.svg",
+    Success => "System/checkbox-circle-line.svg",
+    More => "System/more-2-fill.svg",
+    WindowMinimize => "System/subtract-line.svg",
+    WindowMaximize => "Design/square-line.svg",
+    WindowRestore => "Document/file-copy-line.svg",
+
+}
+
+/// Inline GPUI SVG: no filesystem, default icon pack or application asset-source setup.
+pub struct Icon(Svg);
+
+impl Icon {
+    pub fn new(id: IconId) -> Self {
+        Self(svg().data(id.bytes()).size(px(18.)).flex_none())
+    }
+}
+
+impl Styled for Icon {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.0.style()
+    }
+}
+
+impl IntoElement for Icon {
+    type Element = Svg;
+
+    fn into_element(self) -> Svg {
+        self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::rgb;
+
+    #[test]
+    fn every_semantic_key_resolves_to_the_exact_offline_file() {
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../assets/icons/remix/manifest.json"))
+                .unwrap();
+        let icons = manifest["icons"].as_array().unwrap();
+        assert_eq!(icons.len(), IconId::ALL.len());
+        for (row, &id) in icons.iter().zip(IconId::ALL) {
+            assert_eq!(row["key"], id.key());
+            assert_eq!(id.key().parse::<IconId>(), Ok(id));
+            let path = row["upstreamPath"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("icons/")
+                .unwrap();
+            let root =
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icons/remix");
+            assert_eq!(id.bytes(), std::fs::read(root.join(path)).unwrap());
+        }
+        assert!("home-5-line".parse::<IconId>().is_err());
+        assert!(REMIX_LICENSE.starts_with("Remix Icon License v1.0"));
+        assert!(REMIX_NOTICE.contains("Remix Design"));
+    }
+
+    #[test]
+    fn construct_controls_at_supported_sizes_and_contrasts() {
+        for id in [IconId::Home, IconId::Close, IconId::Search] {
+            for size in [16., 18., 20.] {
+                for ink in [0x18222b, 0xf4f7ff, 0x798392] {
+                    let _: Svg = Icon::new(id)
+                        .size(px(size))
+                        .text_color(rgb(ink))
+                        .into_element();
+                }
+            }
+        }
+    }
+}
