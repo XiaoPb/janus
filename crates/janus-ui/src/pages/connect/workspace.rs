@@ -1490,16 +1490,8 @@ fn landing(
         let p = configured_profile(k, l.selected, preferences);
         let summary = match k {
             "uart" => vec![
-                (["波特率", "Baud"], p.baud),
-                (
-                    ["数据 / 校验 / 停止", "Frame"],
-                    format!(
-                        "{}{}{}",
-                        p.bits,
-                        ["N", "E", "O"][p.parity],
-                        ["1", "2", "1.5"][p.stop]
-                    ),
-                ),
+                (["波特率", "Baud"], p.baud.clone()),
+                (["数据 / 校验 / 停止", "Frame"], p.frame_shorthand()),
                 (
                     ["流控", "Flow control"],
                     [["无", "None"][en as usize], "RTS/CTS", "XON/XOFF"][p.flow].to_owned(),
@@ -1582,12 +1574,10 @@ fn landing(
         for (i, (index, p)) in l.recent.iter().take(3).enumerate() {
             let brief = match k {
                 "uart" => format!(
-                    "{} · {} / {}{}{}",
+                    "{} · {} / {}",
                     targets(k)[*index].name,
                     p.baud,
-                    p.bits,
-                    ["N", "E", "O"][p.parity],
-                    ["1", "2", "1.5"][p.stop]
+                    p.frame_shorthand()
                 ),
                 "ble" => targets(k)[*index].name.to_owned(),
                 _ => format!("{}:{}", p.host, p.port),
@@ -2743,7 +2733,11 @@ fn terminal(
                                 (true, false) => "已打开",
                                 (false, false) => "已关闭",
                             };
-                            format!("AT · {state} · {} 8N1", s.applied)
+                            format!(
+                                "AT · {state} · {} {}",
+                                s.applied,
+                                s.profile.frame_shorthand()
+                            )
                         } else {
                             tr(en, "收发记录").to_owned()
                         },

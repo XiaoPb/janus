@@ -34,6 +34,14 @@ pub(super) enum OptionKey {
     Auth,
 }
 impl Profile {
+    pub fn frame_shorthand(&self) -> String {
+        format!(
+            "{}{}{}",
+            self.bits,
+            ["N", "E", "O"][self.parity],
+            ["1", "2", "1.5"][self.stop]
+        )
+    }
     pub fn sample(k: &str, i: usize) -> Self {
         let host = match (k, i) {
             ("tcp", 1 | 2) => "127.0.0.1",
