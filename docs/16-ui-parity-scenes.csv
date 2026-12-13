@@ -74,10 +74,10 @@ plot-switched,更换后的波形,,,pending,模版可定位；尚无独立验收�
 plot-zoom,区间放大与原始统计,fe95166,parity-40-ticks/plot-axis/plot-zoom.png;plot-zoom-reset.png;plot-zoom-box.png;plot-zoom-linked-second.png,partial,1–3 s 复位为 0–6 s；实拖框选后两图 1.01–3.82 s 与 281 样本一致，Red 271 有效点；标签同网格对齐。未独立重算统计，未验长 UTC。
 plot-source,协议 · 选择端口与配置,5d7145b,parity-40-protocol/plot-source.png,partial,合成绑定源可见；缺端口/协议版本/输出字段选择、按单位分图预览。
 plot-unbound,协议 · 未绑定,5d7145b,parity-40-protocol/plot-unbound.png,partial,空绑定提示可见；缺留住所选端口、直达设备协议与返回原上下文。
-plot-ready,协议 · 等待解析帧,f9ce6ed,parity-08/plot-ready.jpg,visual-scoped-pass,首帧等待可见；仅 temp 真 Mock，不造多字段
+plot-ready,协议 · 等待解析帧,fe95166,parity-42-first-frame/plot-ready.png;plot-ready-cancel.png,partial,等待不建图；手动取消回到相同 UART/serial/rx、绑定 1、版本 3、temp。缺完整配置、字段列表和回图入口。
 plot-stream,协议 · 实时绘图,5d7145b,parity-40-protocol/plot-stream.png;plot-stream-paused.png;plot-stream-resumed.png,partial,单字段 100 样本 Mock 实时线与统计可见，恢复持续更新；源名截断、缺绑定详情和按单位分图；Raw CSV 为导出入口，易误解。
 plot-paused,协议 · 暂停,5d7145b,parity-40-protocol/plot-paused.png;plot-stream-paused.png;plot-stream-resumed.png,partial,同窗 Pause→Resume→Pause 与恢复推进已操作；未用两张间隔图确认冻结，缺独立暂停状态。
-plot-failure,协议 · 解析错误,f9ce6ed,parity-08/plot-failure.jpg,visual-scoped-pass,失败不建图提示；实际重试后成功待拍
+plot-failure,协议 · 解析错误,fe95166,parity-42-first-frame/plot-failure.png;plot-failure-retry.png;plot-failure-valid.png,partial,0/1 字段异常不建图不计数；同一源重试回等待，模拟有效帧后开实时图。还有占位时间槽文案、完整绑定和旧图回退差异。
 plot-four,单图四通道,,,pending,模版可定位；尚无独立验收证据
 plot-config-acc,编辑图 2 · 运动通道,cd139d8,parity-09/plot-config-acc.jpg,partial,7行分配轴/单位/线色/显隐；需名额提示，操作未验
 plot-offset,图 1 · 行内 X 偏移,,,pending,模版可定位；尚无独立验收证据
