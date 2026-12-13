@@ -44,14 +44,6 @@ fn rows(op: Operation, input: &str, en: bool) -> Result<Vec<(&'static str, Strin
                 format!("{hi:02X} {lo:02X}"),
             ));
         }
-        Baud => rows.push((
-            w("实际波特率", "Actual rate"),
-            if en {
-                result.replace("误差", "Error")
-            } else {
-                result
-            },
-        )),
     }
     Ok(rows)
 }

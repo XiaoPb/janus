@@ -7,7 +7,6 @@ pub enum Operation {
     HexToText,
     CrcAscii,
     CrcHex,
-    Baud,
     Base64,
     FromBase64,
 }
@@ -120,22 +119,6 @@ pub fn calculate(op: Operation, s: &str) -> Result<String, &'static str> {
             let [lo, hi] = value.to_le_bytes();
             Ok(format!("0x{value:04X}   ·   发送序 {lo:02X} {hi:02X}"))
         }
-        Baud => {
-            let values: Vec<_> = s
-                .split_ascii_whitespace()
-                .map(str::parse::<u32>)
-                .collect::<Result<_, _>>()
-                .map_err(|_| "时钟、分频与目标波特率必须为正整数。")?;
-            let [hz, div, target] = values.as_slice() else {
-                return Err("输入时钟 Hz、分频、目标速率，以空格分隔。");
-            };
-            if values.contains(&0) {
-                return Err("参数不能为零。");
-            }
-            let baud = f64::from(*hz) / f64::from(*div);
-            let error = (baud / f64::from(*target) - 1.) * 100.;
-            Ok(format!("{baud:.2} baud   ·   误差 {error:+.2}%"))
-        }
     }
 }
 #[derive(Default)]
@@ -173,10 +156,6 @@ mod tests {
             "0x4B37   ·   发送序 37 4B"
         );
         assert_eq!(calculate(CrcAscii, "Hi"), calculate(CrcHex, "48 69"));
-        assert_eq!(
-            calculate(Baud, "8000000 69 115200").unwrap(),
-            "115942.03 baud   ·   误差 +0.64%"
-        );
         assert_eq!(calculate(Base64, "Hi").unwrap(), "SGk=");
         for s in ["Hi", "🪶", "输入", "x", "123"] {
             assert_eq!(
@@ -190,7 +169,6 @@ mod tests {
         for s in ["0", "AAA", "ZZ", "FF", "0x11", "+1"] {
             assert!(calculate(HexToText, s).is_err())
         }
-        assert!(calculate(Baud, "8000000 0 9600").is_err());
     }
     #[test]
     fn paused_clock_does_not_tick() {

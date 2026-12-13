@@ -30,7 +30,6 @@ pub(super) fn label(en: bool, key: &'static str) -> &'static str {
         "HEX → 文本" => "HEX → Text",
         "文本 → Base64" => "Text → Base64",
         "Base64 → 文本" => "Base64 → Text",
-        "时钟 Hz   有效分频   目标波特率" => "Clock (Hz)    Divisor    Target baud",
         "前往会话记录" => "Open session recorder",
         "独立模拟 · 仅在此窗口推演，不发送命令或生成文件。" => {
             "Simulation only. No commands are sent and no files are created."
@@ -166,14 +165,6 @@ pub(super) fn label(en: bool, key: &'static str) -> &'static str {
         "请输入 1–4096 字节。" => "Enter 1–4096 bytes.",
         "结果不是有效 UTF-8。" => "The result is not valid UTF-8.",
         "ASCII 模式只接受 ASCII 字符。" => "ASCII mode only accepts ASCII characters.",
-
-        "时钟、分频与目标波特率必须为正整数。" => {
-            "Clock, divisor and target baud must be positive integers."
-        }
-        "输入时钟 Hz、分频、目标速率，以空格分隔。" => {
-            "Enter clock (Hz), divisor and target baud separated by spaces."
-        }
-        "参数不能为零。" => "Parameters cannot be zero.",
 
         "请完成全部升级预检。" => "Complete all firmware checks first.",
         "不支持的模拟任务。" => "Unsupported simulation.",

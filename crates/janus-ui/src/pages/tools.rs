@@ -1,4 +1,5 @@
 //! Single-tab tools directory; mock jobs and replay never own transport handles.
+mod baud;
 mod catalog;
 mod jobs;
 mod labels;
@@ -72,7 +73,6 @@ impl Tool {
                 (Base64, "文本 → Base64", "Hi"),
                 (FromBase64, "Base64 → 文本", "SGk="),
             ],
-            Rate => &[(Baud, "时钟 Hz   有效分频   目标波特率", "8000000 69 115200")],
             _ => &[],
         }
     }
@@ -83,6 +83,7 @@ pub struct Toolbox {
     active: Tool,
     mode: usize,
     inputs: std::collections::HashMap<(usize, usize), Entity<InputState>>,
+    baud: Option<[Entity<InputState>; 4]>,
     clock: Stopwatch,
     tick: Option<Task<()>>,
     jobs: MockJobs,
@@ -140,6 +141,9 @@ impl Toolbox {
     fn open(&mut self, tool: Tool, mode: usize, window: &mut Window, cx: &mut Context<JanusApp>) {
         self.active = tool;
         self.mode = mode;
+        if tool == Rate {
+            self.baud.get_or_insert_with(|| baud::fields(window, cx));
+        }
         if let Some((_, _, sample)) = tool.modes().get(mode) {
             self.inputs.entry((tool as usize, mode)).or_insert_with(|| {
                 let e = cx.new(|cx| InputState::new(window, cx).default_value(*sample));
@@ -404,7 +408,12 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
         .child(note(t, tr(desc)));
     let mut body = div().flex().flex_col().gap_3();
     match tb.active {
-        Hex | Crc | Codec | Rate => {
+        Rate => {
+            if let Some(fields) = &tb.baud {
+                body = baud::view(fields, t, en, cx);
+            }
+        }
+        Hex | Crc | Codec => {
             let modes = tb.active.modes();
             let tool = tb.active;
             let mut actions = div().flex().flex_wrap().gap_2();
