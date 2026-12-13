@@ -415,19 +415,19 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                         .child(note(t, summary.clone()))
                         .child(note(
                             t,
-                            "离线演示：仅模拟复制失败，不访问系统剪贴板或发送信息。",
+                            "只在你点击后将上方摘要交给系统剪贴板，不发送消息。",
                         ))
                         .child(
-                            Button::new("mock-copy")
-                                .label(if prefs.transfer.is_some() {
-                                    "重试模拟复制"
-                                } else {
-                                    "模拟复制失败"
-                                })
+                            Button::new("copy-diagnostics")
+                                .label("复制诊断摘要")
                                 .outline()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.preferences.transfer =
-                                        Some(preferences::copy_result(&summary, |_| Err(())));
+                                    // This is a user-initiated write, not part of startup,
+                                    // render smoke, or the in-memory diagnostics tests.
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        summary.clone(),
+                                    ));
+                                    this.preferences.transfer = Some("已请求系统复制。");
                                     cx.notify();
                                 })),
                         );

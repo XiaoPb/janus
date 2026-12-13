@@ -254,6 +254,7 @@ pub fn diagnostic(version: &str, platform: &str, mock: bool) -> String {
     )
 }
 /// UI-only boundary: never infer success from a copy request.
+#[cfg(test)]
 pub fn copy_result(summary: &str, write: impl FnOnce(&str) -> Result<(), ()>) -> &'static str {
     match write(summary) {
         Ok(()) => "已复制诊断摘要。",
