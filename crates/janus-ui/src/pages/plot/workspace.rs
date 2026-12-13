@@ -1668,7 +1668,7 @@ fn concise(v: f64) -> String {
         .trim_end_matches('.')
         .to_owned()
 }
-fn metric_cells(stats: Stats, en: bool) -> [(&'static str, String); 5] {
+fn metric_cells(stats: Stats, en: bool) -> MetricCells {
     let number = |v| {
         if stats.n == 0 {
             "—".to_owned()
@@ -1680,9 +1680,72 @@ fn metric_cells(stats: Stats, en: bool) -> [(&'static str, String); 5] {
         ("n", stats.n.to_string()),
         (if en { "Min" } else { "最小" }, number(stats.min)),
         (if en { "Max" } else { "最大" }, number(stats.max)),
-        (if en { "Mean" } else { "均值" }, number(stats.mean)),
+        (if en { "Avg" } else { "均值" }, number(stats.mean)),
         ("Diff", number(stats.max - stats.min)),
     ]
+}
+// The figure shares one geometry. Reserve the full concise range
+// (-1.0e-324) and maximum sample count even in a small zoom window.
+#[derive(Clone, Copy)]
+struct MetricGrid([usize; 5]);
+type MetricCells = [(&'static str, String); 5];
+impl MetricGrid {
+    fn new(samples: usize) -> Self {
+        Self([samples.to_string().len().max(6), 9, 9, 9, 9])
+    }
+    fn detail(&mut self, stats: Stats, en: bool) -> MetricCells {
+        let mut cells = metric_cells(stats, en);
+        if stats.n != 0 {
+            for (cell, value) in
+                cells[1..]
+                    .iter_mut()
+                    .zip([stats.min, stats.max, stats.mean, stats.max - stats.min])
+            {
+                cell.1 = format!("{value:.3}");
+            }
+        }
+        for (width, (_, value)) in self.0.iter_mut().zip(&cells) {
+            *width = (*width).max(value.chars().count());
+        }
+        cells
+    }
+    fn width(self, i: usize) -> f32 {
+        // Consolas at 11 logical px plus rounding room; separate space
+        // for the count caption or a two-character CJK label / English Diff.
+        (if i == 0 { 12. } else { 26. }) + self.0[i] as f32 * 6.5
+    }
+    fn append(self, mut row: gpui_kit::Div, cells: MetricCells, muted: u32) -> gpui_kit::Div {
+        for (i, (caption, value)) in cells.into_iter().enumerate() {
+            row = row.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .w(px(self.width(i)))
+                    .justify_between()
+                    .items_center()
+                    .text_size(px(11.))
+                    .child(div().flex_none().text_color(rgb(muted)).child(caption))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family("Consolas")
+                            .whitespace_nowrap()
+                            .child(value),
+                    ),
+            );
+        }
+        row
+    }
+}
+fn metric_row() -> gpui_kit::Div {
+    div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap(px(8.))
+        .w_full()
+        .min_w_0()
+        .flex_none()
 }
 fn tick_label(axis: &Axis, x: i64) -> String {
     match axis {
@@ -2251,24 +2314,39 @@ fn render_chart(
                     unit(axis, en)
                 )),
         );
-    for line in &c.lines {
+    let grid = MetricGrid::new(d.data.x.len());
+    let mut details = grid;
+    let traces = c
+        .lines
+        .iter()
+        .map(|line| {
+            let read = |range| d.data.window(line.col, range, line.delta).stats;
+            let stats = (line.visible && d.show_stats).then(|| read(c.range));
+            let tools = stats
+                .filter(|_| c.tools && !c.configure)
+                .map(|s| details.detail(s, en));
+            let selected = c
+                .selection
+                .filter(|_| line.visible)
+                .map(|r| (r, details.detail(read(r), en)));
+            (line, stats, tools, selected)
+        })
+        .collect::<Vec<_>>();
+    for (line, stats, tools, selected) in traces {
         let col = line.col;
         let tag = format!("{prefix}-{col}");
         let name = &d.data.names[col];
-        let stats = d.data.window(col, c.range, line.delta).stats;
         let color = channel_color(&t, line.color);
-        // Prefer one complete trace per 384 logical px, growing into spare space.
-        // On smaller cards (or unusually long values), wrap only between cells.
-        let mut metric = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.))
-            .pr_2()
-            .w(px(if d.show_stats { 384. } else { 80. }))
-            .max_w_full()
-            .flex_grow(1.)
-            .text_size(px(11.));
+        let mut metric = if d.show_stats {
+            metric_row()
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .w(px(80.))
+                .max_w_full()
+                .flex_grow(1.)
+        };
         metric = metric.child(
             div().w(px(64.)).flex_none().truncate().child(
                 button(
@@ -2287,24 +2365,8 @@ fn render_chart(
                 .text_color(rgb(if line.visible { color } else { t.ink_muted })),
             ),
         );
-        if line.visible && d.show_stats {
-            for (caption, value) in metric_cells(stats, en) {
-                metric = metric.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .gap(px(3.))
-                        .items_center()
-                        .text_size(px(10.))
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_color(rgb(t.ink_muted))
-                                .child(caption),
-                        )
-                        .child(div().flex_none().child(value)),
-                );
-            }
+        if let Some(stats) = stats {
+            metric = grid.append(metric, metric_cells(stats, en), t.ink_muted);
         }
         legend = legend.child(metric);
         let mut bar = row()
@@ -2335,9 +2397,6 @@ fn render_chart(
                     }
                 },
             ));
-        }
-        if line.visible && d.show_stats {
-            bar = bar.child(label(stats.summary()));
         }
         bar = bar.child(div().flex_1()).child(button(
             &format!("{tag}-slice"),
@@ -2374,12 +2433,34 @@ fn render_chart(
         if c.tools && !c.configure {
             body = body.child(bar);
         }
-        if let Some(selection) = c.selection.filter(|_| line.visible) {
-            body = body.child(div().text_color(rgb(t.accent)).child(label(format!(
-                "{} ΔX {}  ·  {}",if en{"Selection"}else{"选区"},
-                axis.display(selection.1 - selection.0).trim_start_matches("UTC "),
-                d.data.window(col, selection, line.delta).stats.summary()
-            ))))
+        if let Some(cells) = tools {
+            body = body.child(
+                details
+                    .append(metric_row(), cells, t.ink_muted)
+                    .id(SharedString::from(format!("{tag}-tools-stats")))
+                    .overflow_x_scroll(),
+            );
+        }
+        if let Some((selection, cells)) = selected {
+            body = body.child(
+                div()
+                    .text_color(rgb(t.accent))
+                    .child(label(format!(
+                        "{} · {} ΔX {}",
+                        name,
+                        if en { "Selection" } else { "选区" },
+                        axis.display(selection.1 - selection.0)
+                            .trim_start_matches("UTC "),
+                    )))
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        details
+                            .append(metric_row(), cells, t.ink_muted)
+                            .id(SharedString::from(format!("{tag}-selected-stats")))
+                            .overflow_x_scroll(),
+                    ),
+            );
         }
         if c.offsets {
             let editing = w
@@ -2943,6 +3024,67 @@ mod csv_tab_tests {
     use super::*;
 
     #[test]
+    fn metric_columns_keep_shared_edges_and_breaks_for_four_traces() {
+        let traces = [
+            Stats {
+                n: 1,
+                min: 0.,
+                max: 0.,
+                mean: 0.,
+            },
+            Stats {
+                n: 123_456_789,
+                min: -99.999,
+                max: 9999.9,
+                mean: 0.123,
+            },
+            Stats {
+                n: 345,
+                min: -1.2e-300,
+                max: 1.9e110,
+                mean: 1.0e101,
+            },
+            Stats::default(),
+        ];
+        let grid = MetricGrid::new(123_456_789);
+        for en in [true, false] {
+            for trace in traces {
+                let cells = metric_cells(trace, en);
+                // Model the fixed nonshrinking flex items after the trace toggle.
+                for available in [320., 880.] {
+                    let mut x = 72.;
+                    let edges = std::array::from_fn::<_, 5, _>(|i| {
+                        let width = grid.width(i);
+                        let (caption, value) = &cells[i];
+                        let label = if i == 0 { 8. } else { 22. };
+                        assert!(!caption.is_empty());
+                        assert!(label + value.chars().count() as f32 * 6.5 <= width);
+                        if x + width > available {
+                            x = 0.;
+                        }
+                        let left = x;
+                        x += width + 8.;
+                        (left, left + width)
+                    });
+                    assert_eq!(edges[0], (72., 142.5));
+                    assert_eq!(edges[1], (150.5, 235.));
+                    if available == 320. {
+                        assert_eq!(edges[2..], [(0., 84.5), (92.5, 177.), (185., 269.5)]);
+                    } else {
+                        assert_eq!(edges[2..], [(243., 327.5), (335.5, 420.), (428., 512.5)]);
+                    }
+                }
+            }
+        }
+        let mut details = grid;
+        let short = details.detail(traces[0], true);
+        let long = details.detail(traces[2], true);
+        assert_eq!(short[3].1, "0.000");
+        assert_eq!(long[2].1, format!("{:.3}", traces[2].max));
+        assert!(details.width(2) > grid.width(2));
+    }
+
+    #[test]
     fn trace_cells_keep_count_and_diff_for_regular_long_and_empty_ranges() {
         let cells = metric_cells(
             Stats {
@@ -2974,7 +3116,7 @@ mod csv_tab_tests {
             true,
         );
         assert_eq!(long[0].1, "123456789");
-        assert_eq!(long[3], ("Mean", "-0.001".to_owned()));
+        assert_eq!(long[3], ("Avg", "-0.001".to_owned()));
         assert_eq!(long[4], ("Diff", "2.5e110".to_owned()));
         let empty = metric_cells(Stats::default(), false);
         assert_eq!(empty[0].1, "0");

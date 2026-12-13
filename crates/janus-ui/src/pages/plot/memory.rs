@@ -206,19 +206,6 @@ impl Stats {
         self.max = self.max.max(v);
         self.mean = self.mean * ((self.n - 1) as f64 / self.n as f64) + v / self.n as f64;
     }
-    pub fn summary(self) -> String {
-        if self.n == 0 {
-            return "n 0   ·   —".into();
-        }
-        format!(
-            "n {}   Min {:.3}   Max {:.3}   Mean {:.3}   Diff {:.3}",
-            self.n,
-            self.min,
-            self.max,
-            self.mean,
-            self.max - self.min
-        )
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
