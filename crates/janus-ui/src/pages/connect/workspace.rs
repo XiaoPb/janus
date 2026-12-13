@@ -1542,7 +1542,39 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
             .child(b(Action::Dismiss, "返回收发", false, cx));
     } else if s.panel == Some(Panel::Subscriptions) {
         content = content
-            .child(text(format!("订阅与确认 · {}", s.name()), t.ink))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        text(
+                            format!(
+                                "{} · {}",
+                                if en {
+                                    "Subscriptions"
+                                } else {
+                                    "订阅与确认"
+                                },
+                                s.name()
+                            ),
+                            t.ink,
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                    )
+                    .child(b(
+                        Action::Dismiss,
+                        if en {
+                            "Back to terminal"
+                        } else {
+                            "返回收发"
+                        },
+                        false,
+                        cx,
+                    )),
+            )
             .child(Input::new(&f.filter).aria_label("订阅过滤器"))
             .child(
                 line()
@@ -1643,8 +1675,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
             .child(text(
                 "代理确认不代表应用已处理。QoS 0 不等待 PUBACK。",
                 t.ink_muted,
-            ))
-            .child(b(Action::Dismiss, "返回收发", false, cx));
+            ));
     } else if s.panel == Some(Panel::Config) {
         let (field, note) = match s.kind {
             "uart" => (
@@ -2706,14 +2737,19 @@ fn terminal(
         ))
     }
     if !s.receipt.is_empty() {
-        page = page.child(text(
+        let notice = text(
             s.receipt,
             if s.receipt.contains("超时") {
                 t.warn
             } else {
                 t.ink_muted
             },
-        ))
+        );
+        page = page.child(if s.kind == "mqtt" {
+            notice.px_3()
+        } else {
+            notice
+        })
     }
     if !s.error.is_empty() {
         page = page.child(text(s.error, t.danger))
