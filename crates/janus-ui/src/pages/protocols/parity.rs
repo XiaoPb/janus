@@ -469,8 +469,20 @@ pub(super) fn route_details(
             ),
         ),
     };
+    let mut header = nav(false, t, w("设备绑定", "Device binding"), lang, cx);
+    if p.from_plot {
+        header = header.child(
+            Button::new("protocol-back-to-plot")
+                .ghost()
+                .label(w("返回绘图", "Back to plot"))
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.goto(crate::Route::Plot);
+                    cx.notify();
+                })),
+        );
+    }
     stack()
-        .child(nav(false, t, w("设备绑定", "Device binding"), lang, cx))
+        .child(header)
         .child(
             row()
                 .flex_wrap()

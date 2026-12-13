@@ -51,7 +51,7 @@ fn trigger(key: String, text: String, hint: &str) -> Button {
         .tooltip(hint.to_owned())
 }
 
-fn single(
+pub(super) fn single(
     mut button: Button,
     options: Vec<(String, bool, bool)>,
     cx: &mut Cx<'_>,

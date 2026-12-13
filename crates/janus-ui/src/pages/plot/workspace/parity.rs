@@ -242,12 +242,9 @@ impl PlotWorkspace {
             }
             "plot-source" | "plot-unbound" => {
                 self.entry = SourcePage::Protocol;
-                self.sources = if id == "plot-source" {
-                    vec![Source::demo()]
-                } else {
-                    vec![]
-                };
-                self.parity_sources = Some(self.sources.clone());
+                // Use the real Mock Scope so edits round-trip via the Protocols page.
+                self.source_target = 0;
+                self.parity_sources = None;
                 true
             }
             "plot-ready" | "plot-failure" => {

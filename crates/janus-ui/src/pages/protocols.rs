@@ -44,6 +44,7 @@ pub struct ProtocolPanel {
     command_bytes: Option<String>,
     feedback: Option<String>,
     view: View,
+    pub(crate) from_plot: bool,
 }
 
 impl ProtocolPanel {
@@ -76,6 +77,7 @@ impl ProtocolPanel {
             command_bytes: None,
             feedback: None,
             view: View::Library,
+            from_plot: false,
         }
     }
 
@@ -101,6 +103,17 @@ impl ProtocolPanel {
         };
         self.select(ix);
         self.view = View::Binding;
+        true
+    }
+    pub(crate) fn inspect_from_plot(&mut self, target: usize) -> bool {
+        if target >= TARGETS.len() {
+            return false;
+        }
+        if self.scope.index() != target {
+            self.select(target);
+        }
+        self.view = View::Binding;
+        self.from_plot = true;
         true
     }
     fn reset_command(&mut self) {

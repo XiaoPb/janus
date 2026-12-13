@@ -26,6 +26,7 @@ mod add_chart;
 mod choices;
 mod first_frame;
 mod parity;
+mod protocol_source;
 type Cx<'a> = Context<'a, JanusApp>;
 use std::path::PathBuf;
 enum Export {
@@ -146,6 +147,7 @@ pub struct PlotWorkspace {
     draft_path: Option<PathBuf>,
     first_frame: Option<first_frame::Pending>,
     sources: Vec<Source>,
+    source_target: usize,
     parity_sources: Option<Vec<Source>>,
     handles: [gpui_kit::FocusHandle; 6],
     clock: u64,
@@ -236,6 +238,7 @@ impl PlotWorkspace {
             draft_path: None,
             first_frame: None,
             sources: vec![],
+            source_target: 0,
             parity_sources: None,
             handles: std::array::from_fn(|_| cx.focus_handle()),
             clock: 0,
@@ -1002,6 +1005,7 @@ fn choose_sources(t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
             w.entry = if i == 0 {
                 SourcePage::Csv
             } else {
+                w.source_target = protocol_source::initial_target(&w.sources);
                 SourcePage::Protocol
             };
         };
@@ -1497,6 +1501,11 @@ fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyEl
             .child(first_frame::panel(wait, t, en, cx))
             .into_any_element();
     }
+    if w.live.is_none() {
+        return entry
+            .child(protocol_source::panel(w, t, en, cx))
+            .into_any_element();
+    }
     let mut live = card(t).child(label(if en {
         "Live sources · Published fields / Mock 10 Hz"
     } else {
@@ -1527,27 +1536,6 @@ fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyEl
                 cx,
                 |w, _, _| w.select_tab(LIVE_TAB),
             ));
-    } else if w.sources.is_empty() {
-        live = live.child(label(if en {
-            "No bound channels. Apply a field binding in Device protocol."
-        } else {
-            "暂无已绑定通道。请先在「设备协议」应用一条字段绑定。"
-        }));
-    } else {
-        for (i, source) in w.sources.iter().cloned().enumerate() {
-            live = live.child(row().child(label(source.caption())).child(button(
-                &format!("live-{i}"),
-                if en {
-                    "Open mock stream"
-                } else {
-                    "打开模拟流"
-                },
-                cx,
-                move |w, _, _| {
-                    w.await_first(source.clone());
-                },
-            )));
-        }
     }
     entry.child(live).into_any_element()
 }

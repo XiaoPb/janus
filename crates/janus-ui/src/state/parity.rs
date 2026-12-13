@@ -96,6 +96,13 @@ pub(crate) fn stage(
             ready
         }
         Fixture::Plot => {
+            if id == "plot-source"
+                && !app
+                    .protocol_panel
+                    .stage_scene("protocols-bound", window, cx)
+            {
+                return false;
+            }
             app.goto(Route::Plot);
             app.plot_workspace.stage_scene(id, window, cx)
         }

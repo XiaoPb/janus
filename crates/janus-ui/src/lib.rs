@@ -625,6 +625,9 @@ impl JanusApp {
     }
 
     pub fn goto(&mut self, route: Route) {
+        if route != Route::Protocols {
+            self.protocol_panel.from_plot = false;
+        }
         self.dismiss_search_for_navigation();
         self.record_picker = false;
         self.route = route;
