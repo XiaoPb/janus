@@ -1,0 +1,476 @@
+{
+  "total": 115,
+  "groups": {
+    "home": 2,
+    "uart": 17,
+    "ble": 10,
+    "tcp": 10,
+    "mqtt": 9,
+    "protocols": 11,
+    "plot": 34,
+    "tools": 13,
+    "settings": 9
+  },
+  "scenes": [
+    {
+      "id": "home",
+      "title": "首页 · 欢迎与最近使用"
+    },
+    {
+      "id": "home-new",
+      "title": "首页 · 首次启动"
+    },
+    {
+      "id": "uart",
+      "title": "串口 · 收发调试"
+    },
+    {
+      "id": "uart-ports",
+      "title": "串口 · 可用端口"
+    },
+    {
+      "id": "uart-empty",
+      "title": "串口 · 未发现端口"
+    },
+    {
+      "id": "uart-error",
+      "title": "串口 · 打开失败"
+    },
+    {
+      "id": "uart-advanced",
+      "title": "串口 · 流控与分帧"
+    },
+    {
+      "id": "uart-hex",
+      "title": "串口 · HEX 输入校验"
+    },
+    {
+      "id": "uart-history",
+      "title": "串口 · 暂停与发送历史"
+    },
+    {
+      "id": "uart-offline",
+      "title": "串口 · 断线恢复"
+    },
+    {
+      "id": "uart-discover",
+      "title": "串口 · 选择端口"
+    },
+    {
+      "id": "uart-second",
+      "title": "串口 · COM7 独立会话"
+    },
+    {
+      "id": "uart-params",
+      "title": "串口 · 收发调试 · 设备参数弹窗"
+    },
+    {
+      "id": "uart-second-params",
+      "title": "串口 · COM7 独立会话 · 设备参数弹窗"
+    },
+    {
+      "id": "uart-hex-params",
+      "title": "串口 · HEX 输入校验 · 设备参数弹窗"
+    },
+    {
+      "id": "uart-history-params",
+      "title": "串口 · 暂停与发送历史 · 设备参数弹窗"
+    },
+    {
+      "id": "uart-empty-params",
+      "title": "串口 · 未发现端口 · 设备参数弹窗"
+    },
+    {
+      "id": "uart-error-params",
+      "title": "串口 · 打开失败 · 设备参数弹窗"
+    },
+    {
+      "id": "uart-offline-params",
+      "title": "串口 · 断线恢复 · 设备参数弹窗"
+    },
+    {
+      "id": "ble",
+      "title": "BLE · 设备与通知"
+    },
+    {
+      "id": "ble-scan",
+      "title": "BLE · 扫描设备"
+    },
+    {
+      "id": "ble-gatt",
+      "title": "BLE · 服务与特征"
+    },
+    {
+      "id": "ble-advanced",
+      "title": "BLE · 写入与连接参数"
+    },
+    {
+      "id": "ble-at",
+      "title": "BLE · AT 模块"
+    },
+    {
+      "id": "ble-discover",
+      "title": "BLE · 发现设备"
+    },
+    {
+      "id": "ble-second",
+      "title": "BLE · 第二设备"
+    },
+    {
+      "id": "ble-params",
+      "title": "BLE · 设备与通知 · 设备参数弹窗"
+    },
+    {
+      "id": "ble-second-params",
+      "title": "BLE · 第二设备 · 设备参数弹窗"
+    },
+    {
+      "id": "ble-at-params",
+      "title": "BLE · AT 模块 · 设备参数弹窗"
+    },
+    {
+      "id": "tcp",
+      "title": "TCP · 客户端"
+    },
+    {
+      "id": "tcp-server",
+      "title": "TCP · 监听与对端"
+    },
+    {
+      "id": "tcp-advanced",
+      "title": "TCP · 超时与分帧"
+    },
+    {
+      "id": "tcp-error",
+      "title": "TCP · 对端关闭"
+    },
+    {
+      "id": "tcp-new",
+      "title": "TCP · 新建连接或监听"
+    },
+    {
+      "id": "tcp-second",
+      "title": "TCP · 本地回环"
+    },
+    {
+      "id": "tcp-params",
+      "title": "TCP · 客户端 · 设备参数弹窗"
+    },
+    {
+      "id": "tcp-second-params",
+      "title": "TCP · 本地回环 · 设备参数弹窗"
+    },
+    {
+      "id": "tcp-server-params",
+      "title": "TCP · 监听与对端 · 设备参数弹窗"
+    },
+    {
+      "id": "tcp-error-params",
+      "title": "TCP · 对端关闭 · 设备参数弹窗"
+    },
+    {
+      "id": "mqtt",
+      "title": "MQTT · 连接与发布"
+    },
+    {
+      "id": "mqtt-advanced",
+      "title": "MQTT · 身份与 TLS"
+    },
+    {
+      "id": "mqtt-subscribe",
+      "title": "MQTT · 订阅与确认"
+    },
+    {
+      "id": "mqtt-error",
+      "title": "MQTT · 证书校验失败"
+    },
+    {
+      "id": "mqtt-new",
+      "title": "MQTT · 选择代理配置"
+    },
+    {
+      "id": "mqtt-second",
+      "title": "MQTT · 第二代理"
+    },
+    {
+      "id": "mqtt-params",
+      "title": "MQTT · 连接与发布 · 设备参数弹窗"
+    },
+    {
+      "id": "mqtt-second-params",
+      "title": "MQTT · 第二代理 · 设备参数弹窗"
+    },
+    {
+      "id": "mqtt-error-params",
+      "title": "MQTT · 证书校验失败 · 设备参数弹窗"
+    },
+    {
+      "id": "protocols",
+      "title": "协议 · 协议库"
+    },
+    {
+      "id": "protocols-uart",
+      "title": "协议 · 设备绑定"
+    },
+    {
+      "id": "protocols-ble",
+      "title": "协议 · BLE 特征路由"
+    },
+    {
+      "id": "protocols-tcp",
+      "title": "协议 · TCP 分帧"
+    },
+    {
+      "id": "protocols-mqtt",
+      "title": "协议 · MQTT 主题路由"
+    },
+    {
+      "id": "protocols-map",
+      "title": "协议 · 字段与命令"
+    },
+    {
+      "id": "protocols-test",
+      "title": "协议 · 解析测试"
+    },
+    {
+      "id": "protocols-invalid",
+      "title": "协议 · 异常帧恢复"
+    },
+    {
+      "id": "protocols-apply",
+      "title": "协议 · 发布与回退"
+    },
+    {
+      "id": "protocols-rollback",
+      "title": "协议 · 回退确认"
+    },
+    {
+      "id": "protocols-raw",
+      "title": "协议 · 原始诊断"
+    },
+    {
+      "id": "plot",
+      "title": "CSV 多图分析"
+    },
+    {
+      "id": "plot-empty",
+      "title": "绘图 · 选择数据源"
+    },
+    {
+      "id": "plot-import",
+      "title": "CSV · 跳行与表头预览"
+    },
+    {
+      "id": "plot-metadata",
+      "title": "CSV · 元信息干扰"
+    },
+    {
+      "id": "plot-index",
+      "title": "CSV · 序号代替时间"
+    },
+    {
+      "id": "plot-indexed",
+      "title": "按样本序号绘图"
+    },
+    {
+      "id": "plot-error",
+      "title": "CSV · 数值异常"
+    },
+    {
+      "id": "plot-config",
+      "title": "图表与通道分配"
+    },
+    {
+      "id": "plot-limit",
+      "title": "单图四通道上限"
+    },
+    {
+      "id": "plot-more",
+      "title": "新增图表 · 选择通道"
+    },
+    {
+      "id": "plot-three",
+      "title": "三图联动"
+    },
+    {
+      "id": "plot-switch",
+      "title": "更换图一通道"
+    },
+    {
+      "id": "plot-switched",
+      "title": "更换后的波形"
+    },
+    {
+      "id": "plot-zoom",
+      "title": "区间放大与原始统计"
+    },
+    {
+      "id": "plot-source",
+      "title": "协议 · 选择端口与配置"
+    },
+    {
+      "id": "plot-unbound",
+      "title": "协议 · 未绑定"
+    },
+    {
+      "id": "plot-ready",
+      "title": "协议 · 等待解析帧"
+    },
+    {
+      "id": "plot-stream",
+      "title": "协议 · 实时绘图"
+    },
+    {
+      "id": "plot-paused",
+      "title": "协议 · 暂停"
+    },
+    {
+      "id": "plot-failure",
+      "title": "协议 · 解析错误"
+    },
+    {
+      "id": "plot-four",
+      "title": "单图四通道"
+    },
+    {
+      "id": "plot-config-acc",
+      "title": "编辑图 2 · 运动通道"
+    },
+    {
+      "id": "plot-offset",
+      "title": "图 1 · 行内 X 偏移"
+    },
+    {
+      "id": "plot-aligned",
+      "title": "行内偏移 · 红光右移 8 点"
+    },
+    {
+      "id": "plot-shared",
+      "title": "共用 Y 轴"
+    },
+    {
+      "id": "plot-independent",
+      "title": "独立 X 窗口"
+    },
+    {
+      "id": "plot-clean",
+      "title": "隐藏统计 · 放大画布"
+    },
+    {
+      "id": "plot-hover",
+      "title": "悬停 · 查看原始点"
+    },
+    {
+      "id": "plot-hide",
+      "title": "隐藏一条曲线"
+    },
+    {
+      "id": "plot-height",
+      "title": "单图加高"
+    },
+    {
+      "id": "plot-nohead",
+      "title": "无表头时的列映射"
+    },
+    {
+      "id": "plot-after-remove",
+      "title": "移除图 2"
+    },
+    {
+      "id": "plot-y-acc",
+      "title": "图 2 · 共用 Y 轴"
+    },
+    {
+      "id": "plot-only-acc",
+      "title": "移除图 1"
+    },
+    {
+      "id": "tools",
+      "title": "工具箱 · 工具目录"
+    },
+    {
+      "id": "tools-hex",
+      "title": "工具箱 · HEX 转换"
+    },
+    {
+      "id": "tools-crc",
+      "title": "工具箱 · CRC 校验"
+    },
+    {
+      "id": "tools-baud",
+      "title": "工具箱 · 波特率计算"
+    },
+    {
+      "id": "tools-timer",
+      "title": "工具箱 · 计时器"
+    },
+    {
+      "id": "tools-codec",
+      "title": "工具箱 · 文本编解码"
+    },
+    {
+      "id": "tools-device",
+      "title": "工具箱 · 设备任务"
+    },
+    {
+      "id": "tools-ota",
+      "title": "设备任务 · 固件升级"
+    },
+    {
+      "id": "tools-factory",
+      "title": "设备任务 · 产测"
+    },
+    {
+      "id": "tools-loopback",
+      "title": "设备任务 · 回环测试"
+    },
+    {
+      "id": "tools-record",
+      "title": "设备任务 · 记录与回放"
+    },
+    {
+      "id": "tools-batch",
+      "title": "设备任务 · 批量命令"
+    },
+    {
+      "id": "tools-queue",
+      "title": "设备任务 · 任务队列"
+    },
+    {
+      "id": "settings",
+      "title": "设置 · 外观"
+    },
+    {
+      "id": "settings-custom",
+      "title": "设置 · 主题与材质"
+    },
+    {
+      "id": "settings-language",
+      "title": "设置 · 语言与时间"
+    },
+    {
+      "id": "settings-terminal",
+      "title": "设置 · 终端"
+    },
+    {
+      "id": "settings-serial",
+      "title": "设置 · 连接默认值"
+    },
+    {
+      "id": "settings-data",
+      "title": "设置 · 数据与存储"
+    },
+    {
+      "id": "settings-about",
+      "title": "设置 · 关于与更新"
+    },
+    {
+      "id": "settings-plot",
+      "title": "设置 · 绘图与 CSV"
+    },
+    {
+      "id": "settings-shortcuts",
+      "title": "设置 · 快捷键"
+    }
+  ]
+}
