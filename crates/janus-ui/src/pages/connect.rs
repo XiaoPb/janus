@@ -7,6 +7,7 @@
 mod device_mock;
 #[cfg(test)]
 mod mock_tests;
+mod profiles;
 mod recording;
 mod workspace;
 pub use workspace::{DeviceWorkspace, render_workspace};

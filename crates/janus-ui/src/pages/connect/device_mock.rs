@@ -1,4 +1,5 @@
 //! Deterministic, in-memory device scenarios consumed only by the v3 workspace.
+use super::profiles::Profile;
 use super::recording::{Phase, Recording};
 use std::collections::{BTreeMap, VecDeque};
 
@@ -68,6 +69,9 @@ pub(super) struct Landing {
     pub selected: usize,
     pub pending: Option<(u64, usize)>,
     pub scan: bool,
+    pub scan_gen: u64,
+    pub results: usize,
+    pub recent: Vec<(usize, Profile)>,
     pub query: String,
     pub empty: bool,
     pub message: &'static str,
@@ -117,6 +121,14 @@ pub(super) struct Session {
     pub discard: bool,
     pub disconnect_after_flush: bool,
     pub expanded: bool,
+    pub profile: Profile,
+    pub staged: Profile,
+    pub scroll: bool,
+    pub wrap: bool,
+    pub font: u8,
+    pub max_lines: usize,
+    pub max_bytes: usize,
+    pub buffered: usize,
 }
 impl Session {
     pub fn new(id: u64, kind: &'static str, target: usize) -> Self {
@@ -166,7 +178,25 @@ impl Session {
             discard: false,
             disconnect_after_flush: false,
             expanded: false,
+            profile: Profile::sample(kind, target),
+            staged: Profile::sample(kind, target),
+            scroll: true,
+            wrap: true,
+            font: 14,
+            max_lines: 2000,
+            max_bytes: 64 * 1024 * 1024,
+            buffered: 0,
         }
+    }
+    pub fn configure(&mut self, profile: Profile) {
+        self.applied = match self.kind {
+            "tcp" => profile.port.clone(),
+            "mqtt" => self.applied.clone(),
+            _ if self.native_ble() => profile.seconds.clone(),
+            _ => profile.baud.clone(),
+        };
+        self.staged = profile.clone();
+        self.profile = profile;
     }
     pub fn name(&self) -> &'static str {
         targets(self.kind)[self.target].name
@@ -248,9 +278,15 @@ impl Session {
             data.len(),
             String::from_utf8_lossy(&data).len() + 24,
         );
-        if self.lines.len() == 2000 {
-            self.lines.pop_front();
-            self.dropped += 1
+        self.buffered += data.len();
+        while self.lines.len() >= self.max_lines || self.buffered > self.max_bytes {
+            let Some(old) = self.lines.pop_front() else {
+                self.buffered = 0;
+                self.dropped += 1;
+                return;
+            };
+            self.buffered -= old.data.len();
+            self.dropped += 1;
         }
 
         self.lines.push_back(Line {
@@ -270,6 +306,7 @@ impl Session {
     }
     pub fn clear(&mut self) {
         self.lines.clear();
+        self.buffered = 0;
         self.dropped = 0;
         if let Some(view) = &mut self.paused {
             view.clear()
@@ -376,30 +413,42 @@ pub(super) struct Mock {
     pub land: BTreeMap<String, Landing>,
     pub sessions: BTreeMap<u64, Session>,
     pub next: u64,
+    pub open_profiles: BTreeMap<u64, Profile>,
     pub released: u64,
     pub time: u64,
 }
 impl Mock {
+    #[cfg(test)]
     pub fn begin(&mut self, k: &'static str) -> Option<u64> {
+        let i = self.land.get(k).map_or(0, |l| l.selected);
+        self.begin_profile(k, &Profile::sample(k, i))
+    }
+    pub fn begin_profile(&mut self, k: &'static str, profile: &Profile) -> Option<u64> {
         let land = self.land.entry(k.into()).or_default();
+        if let Err(e) = profile.verify(k, land.selected) {
+            land.message = e;
+            return None;
+        }
         if land.empty || land.pending.is_some() {
             return None;
         }
         if let Some(s) = self
             .sessions
             .values()
-            .find(|s| s.kind == k && s.target == land.selected)
+            .find(|s| s.kind == k && profile.same_endpoint(&s.profile, k, land.selected, s.target))
         {
             land.active = Some(s.id);
             return None;
         }
         self.next += 1;
         land.pending = Some((self.next, land.selected));
+        self.open_profiles.insert(self.next, profile.clone());
         land.message = "";
         Some(self.next)
     }
     pub fn complete(&mut self, k: &'static str, id: u64) {
         let land = self.land.entry(k.into()).or_default();
+        let config = self.open_profiles.remove(&id);
         let Some((request, target)) = land.pending else {
             self.released += 1;
             return;
@@ -414,6 +463,13 @@ impl Mock {
             return;
         }
         let mut s = Session::new(id, k, target);
+        if let Some(profile) = config {
+            land.recent
+                .retain(|(i, p)| !(*i == target && *p == profile));
+            land.recent.insert(0, (target, profile.clone()));
+            land.recent.truncate(5);
+            s.configure(profile)
+        }
         s.tick(self.time);
         self.sessions.insert(id, s);
         land.active = Some(id)
@@ -450,4 +506,29 @@ pub(super) fn matches_query(t: &Target, query: &str) -> bool {
 }
 pub(super) fn should_send(expanded: bool, secondary: bool, shift: bool, composing: bool) -> bool {
     !composing && !shift && expanded == secondary
+}
+
+impl Landing {
+    pub fn toggle_scan(&mut self) {
+        self.scan_gen += 1;
+        self.scan = !self.scan;
+        if self.scan {
+            self.results = 0;
+            self.empty = false;
+            self.message = "扫描中…"
+        } else {
+            self.message = "扫描已停止，保留发现结果"
+        }
+    }
+    pub fn discovered(&mut self, generation: u64) -> bool {
+        if !self.scan || generation != self.scan_gen || self.results >= BLE.len() {
+            return false;
+        }
+        self.results += 1;
+        if self.results == BLE.len() {
+            self.scan = false;
+            self.message = "扫描完成"
+        }
+        true
+    }
 }

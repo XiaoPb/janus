@@ -1,5 +1,6 @@
 //! Native transport workspace. Every callback captures its own session identity.
 use super::device_mock::{Mock, Panel, Session, matches_query, should_send, targets};
+use super::profiles::{OptionKey, Profile};
 use super::recording::Phase;
 use crate::{JanusApp, ui::Tokens};
 use gpui_kit::{
@@ -20,6 +21,62 @@ use std::{
     time::{Duration, Instant},
 };
 
+struct Editor {
+    opts: Profile,
+    values: Vec<(&'static str, Entity<InputState>)>,
+}
+impl Editor {
+    fn new(k: &str, target: usize, p: Profile, w: &mut Window, cx: &mut Cx<'_>) -> Self {
+        let mut fields = vec![];
+        let mut push = |title: &'static str, v: &String| {
+            fields.push((
+                title,
+                cx.new(|cx| InputState::new(w, cx).default_value(v.clone())),
+            ));
+        };
+        match (k, target) {
+            ("uart", _) | ("ble", 3) => push("波特率", &p.baud),
+            ("ble", _) => push("超时 (s)", &p.seconds),
+            ("tcp", _) => {
+                push(
+                    if target == 1 {
+                        "绑定地址"
+                    } else {
+                        "主机"
+                    },
+                    &p.host,
+                );
+                push("端口", &p.port);
+                push("超时 (s)", &p.seconds)
+            }
+            _ => {
+                push("代理", &p.host);
+                push("端口", &p.port);
+                push("客户端 ID", &p.client);
+                push("心跳 (s)", &p.seconds)
+            }
+        }
+        Self {
+            opts: p,
+            values: fields,
+        }
+    }
+    fn snapshot(&self, cx: &Cx<'_>) -> Profile {
+        let mut p = self.opts.clone();
+        for (label, input) in &self.values {
+            let value = input.read(cx).value().to_string();
+            match *label {
+                "波特率" => p.baud = value,
+                "端口" => p.port = value,
+                "客户端 ID" => p.client = value,
+                "心跳 (s)" | "超时 (s)" => p.seconds = value,
+                _ => p.host = value,
+            }
+        }
+        p
+    }
+}
+
 struct Fields {
     draft: Entity<TextareaState>,
     scroll: UniformListScrollHandle,
@@ -27,6 +84,12 @@ struct Fields {
     folder: Entity<InputState>,
 }
 struct MockDefaults {
+    profile: Option<Profile>,
+    scroll: bool,
+    wrap: bool,
+    font: u8,
+    lines: u32,
+    mib: u32,
     folder: String,
     raw: bool,
     text: bool,
@@ -46,11 +109,20 @@ impl MockDefaults {
         session.stamp = self.stamp;
         session.display_hex = self.hex;
         session.eol = self.eol;
+        session.scroll = self.scroll;
+        session.wrap = self.wrap;
+        session.font = self.font;
+        session.max_lines = self.lines.max(1) as usize;
+        session.max_bytes = (self.mib.max(1) as usize).saturating_mul(1024 * 1024);
+        if let Some(p) = &self.profile {
+            session.configure(p.clone())
+        }
     }
 }
 #[derive(Default)]
 pub struct DeviceWorkspace {
     mock: Mock,
+    editors: BTreeMap<(&'static str, usize), Editor>,
     searches: BTreeMap<&'static str, Entity<InputState>>,
     fields: BTreeMap<u64, Fields>,
     requests: BTreeMap<&'static str, (u64, Instant, MockDefaults)>,
@@ -134,6 +206,12 @@ impl DeviceWorkspace {
             self.begin(
                 kind,
                 MockDefaults {
+                    profile: None,
+                    scroll: true,
+                    wrap: true,
+                    font: 14,
+                    lines: 2000,
+                    mib: 64,
                     folder: r"D:\Janus\Fixture".into(),
                     raw: true,
                     text: false,
@@ -158,10 +236,9 @@ impl DeviceWorkspace {
         if let Some(s) = self
             .active_tab(kind)
             .and_then(|id| self.mock.sessions.get_mut(&id))
+            && s.panel.is_none()
         {
-            if s.panel.is_none() {
-                s.panel = Some(Panel::Recorder)
-            }
+            s.panel = Some(Panel::Recorder)
         }
     }
     pub fn status(&self, kind: &str) -> String {
@@ -207,13 +284,18 @@ impl DeviceWorkspace {
         {
             self.last = Some(now);
             self.mock.time += 750;
+            if let Some(land) = self.mock.land.get_mut("ble") {
+                changed |= land.discovered(land.scan_gen)
+            }
             for s in self.mock.sessions.values_mut() {
                 let before = (s.seq, s.recording.phase);
                 s.tick(self.mock.time);
-                if s.seq != before.0 && s.paused.is_none() {
-                    if let Some(f) = self.fields.get(&s.id) {
-                        follow(f)
-                    }
+                if s.seq != before.0
+                    && s.paused.is_none()
+                    && s.scroll
+                    && let Some(f) = self.fields.get(&s.id)
+                {
+                    follow(f)
                 }
                 changed |= before != (s.seq, s.recording.phase)
             }
@@ -227,7 +309,18 @@ impl DeviceWorkspace {
         w: &mut Window,
         cx: &mut Context<JanusApp>,
     ) {
-        let Some(id) = self.mock.begin(k) else { return };
+        let idx = self.mock.land.get(k).map_or(0, |l| l.selected);
+        let mut defaults = defaults;
+        if let Some(editor) = self.editors.get(&(k, idx)) {
+            defaults.profile = Some(editor.snapshot(cx))
+        }
+        let p = defaults
+            .profile
+            .clone()
+            .unwrap_or_else(|| Profile::sample(k, idx));
+        let Some(id) = self.mock.begin_profile(k, &p) else {
+            return;
+        };
         let mut fixture = Session::new(id, k, self.mock.land[k].selected);
         defaults.apply(&mut fixture);
         let draft = cx.new(|cx| {
@@ -245,8 +338,7 @@ impl DeviceWorkspace {
                 let ui = &mut this.devices_ui;
                 if let InputEvent::PressEnter { secondary, shift } = event
                     && ui.active_tab(k) == Some(id)
-                {
-                    if let Some(s) = ui.mock.sessions.get(&id).filter(|s| {
+                    && let Some(s) = ui.mock.sessions.get(&id).filter(|s| {
                         s.panel.is_none()
                             && should_send(
                                 s.expanded,
@@ -254,10 +346,10 @@ impl DeviceWorkspace {
                                 *shift,
                                 input.read(cx).is_composing(),
                             )
-                    }) {
-                        ui.action(id, s.epoch, Action::Send, window, cx);
-                        cx.notify()
-                    }
+                    })
+                {
+                    ui.action(id, s.epoch, Action::Send, window, cx);
+                    cx.notify()
                 }
             },
         )
@@ -297,6 +389,7 @@ impl DeviceWorkspace {
             && !matches!(
                 act,
                 Action::Dismiss
+                    | Action::Change(_)
                     | Action::Apply
                     | Action::Choose(_)
                     | Action::Record
@@ -318,6 +411,14 @@ impl DeviceWorkspace {
             Action::Extra => s.extras = !s.extras,
             Action::Display => s.display_hex = !s.display_hex,
             Action::Stamp => s.stamp = !s.stamp,
+            Action::Wrap => s.wrap = !s.wrap,
+            Action::Follow => {
+                s.scroll = !s.scroll;
+                if s.scroll {
+                    f.scroll.scroll_to_bottom()
+                }
+            }
+            Action::Change(key) => s.staged.change(key),
             Action::Expand => {
                 s.expanded = !s.expanded;
                 f.draft
@@ -332,7 +433,7 @@ impl DeviceWorkspace {
                     Ok(()) => {
                         f.draft
                             .update(cx, |input, cx| input.set_value(String::new(), w, cx));
-                        if s.paused.is_none() {
+                        if s.paused.is_none() && s.scroll {
                             follow(f)
                         }
                     }
@@ -363,6 +464,7 @@ impl DeviceWorkspace {
             Action::Config => {
                 s.panel = Some(Panel::Config);
                 s.config_epoch = s.epoch;
+                s.staged = s.profile.clone();
                 s.discard = false;
                 s.error = "";
                 set(&f.config, s.applied.clone(), w, cx)
@@ -370,7 +472,7 @@ impl DeviceWorkspace {
             Action::Dismiss => {
                 if s.panel == Some(Panel::Config)
                     && !s.discard
-                    && f.config.read(cx).value().to_string() != s.applied
+                    && (f.config.read(cx).value() != s.applied || s.staged != s.profile)
                 {
                     s.discard = true;
                     s.error = "放弃未应用的参数修改？";
@@ -382,8 +484,19 @@ impl DeviceWorkspace {
                 set(&f.folder, s.recording.folder.clone(), w, cx)
             }
             Action::Apply => {
-                if let Err(e) = s.apply(&f.config.read(cx).value().to_string()) {
+                let v = f.config.read(cx).value().to_string();
+                let mut p = s.staged.clone();
+                match s.kind {
+                    "uart" => p.baud = v.clone(),
+                    "tcp" => p.port = v.clone(),
+                    "ble" if s.native_ble() => p.seconds = v.clone(),
+                    "ble" => p.baud = v.clone(),
+                    _ => {}
+                }
+                if let Err(e) = p.verify(s.kind, s.target).and_then(|()| s.apply(&v)) {
                     s.error = e
+                } else {
+                    s.configure(p)
                 }
             }
             Action::Recorder => {
@@ -432,6 +545,9 @@ enum Action {
     Extra,
     Display,
     Stamp,
+    Wrap,
+    Follow,
+    Change(OptionKey),
     Expand,
     Latest,
     Format,
@@ -472,7 +588,24 @@ fn pick(k: &'static str, n: usize, label: &str, disabled: bool, cx: &mut Cx<'_>)
         .disabled(disabled)
         .on_click(cx.listener(move |app, _, window, cx| {
             let prefs = app.preferences.applied();
+            let selected = app.devices_ui.mock.land.get(k).map_or(0, |l| l.selected);
+            let mut profile = Profile::sample(k, selected);
+            profile.baud = prefs.baud.to_string();
+            profile.parity = prefs.frame.min(2);
+            profile.flow = prefs.flow.min(2);
+            profile.seconds = match k {
+                "ble" => prefs.ble,
+                "tcp" => prefs.tcp,
+                _ => prefs.mqtt,
+            }
+            .to_string();
             let defaults = MockDefaults {
+                profile: Some(profile),
+                scroll: prefs.scroll,
+                wrap: prefs.wrap,
+                font: prefs.terminal_size,
+                lines: prefs.lines,
+                mib: prefs.mib,
                 folder: prefs.path.clone(),
                 raw: prefs.raw,
                 text: prefs.text,
@@ -490,12 +623,17 @@ fn pick(k: &'static str, n: usize, label: &str, disabled: bool, cx: &mut Cx<'_>)
                 101 => {
                     if let Some((id, _)) = land.pending.take() {
                         ui.requests.remove(k);
+                        ui.mock.open_profiles.remove(&id);
                         ui.fields.remove(&id);
                         land.message = "已取消"
                     }
                 }
                 102 => {
-                    land.scan = !land.scan;
+                    if k == "ble" {
+                        land.toggle_scan();
+                        cx.notify();
+                        return;
+                    }
                     land.empty = false;
                     land.message = if k == "uart" { "已刷新" } else { "" };
                 }
@@ -513,17 +651,58 @@ fn pick(k: &'static str, n: usize, label: &str, disabled: bool, cx: &mut Cx<'_>)
                             }
                             let l = app.devices_ui.mock.land.entry(k.into()).or_default();
                             l.query = entity.read(cx).value().to_string();
-                            if !matches_query(&targets(k)[l.selected], &l.query) {
-                                if let Some(i) =
+                            if !matches_query(&targets(k)[l.selected], &l.query)
+                                && let Some(i) =
                                     targets(k).iter().position(|t| matches_query(t, &l.query))
-                                {
-                                    l.selected = i
-                                }
+                            {
+                                l.selected = i
                             }
                             cx.notify()
                         })
                         .detach();
                         ui.searches.insert(k, e);
+                    }
+                }
+                105 => {
+                    let idx = land.selected;
+                    if ui.editors.remove(&(k, idx)).is_none() {
+                        ui.editors.insert(
+                            (k, idx),
+                            Editor::new(
+                                k,
+                                idx,
+                                defaults.profile.expect("preflight defaults"),
+                                window,
+                                cx,
+                            ),
+                        );
+                    }
+                    land.message = "";
+                }
+                106 => {
+                    land.empty = true;
+                    land.message = "扫描失败，请刷新端口并检查访问权限"
+                }
+                107 => {
+                    land.message = "所选设备已消失，请重新枚举";
+                    land.empty = true;
+                }
+                110..=114 => {
+                    if let Some((idx, profile)) = land.recent.get(n - 110).cloned() {
+                        land.selected = idx;
+                        land.empty = false;
+                        land.query.clear();
+                        ui.searches.remove(k);
+                        ui.editors
+                            .insert((k, idx), Editor::new(k, idx, profile, window, cx));
+                        land.message = "已回填，尚未连接"
+                    }
+                }
+                120..=129 => {
+                    if let Some(e) = ui.editors.get_mut(&(k, land.selected))
+                        && let Some(op) = e.opts.options(k, land.selected).get(n - 120)
+                    {
+                        e.opts.change(*op)
                     }
                 }
                 104 => {
@@ -588,7 +767,22 @@ fn landing(ui: &DeviceWorkspace, k: &'static str, t: &Tokens, cx: &mut Cx<'_>) -
             busy,
             cx,
         ));
+    if k == "uart" {
+        bar =
+            bar.child(pick(k, 106, "扫描错误", busy, cx))
+                .child(pick(k, 107, "模拟移除", busy, cx));
+    }
     let mut page = col().child(bar);
+    if k == "ble" && l.scan_gen > 0 {
+        page = page.child(text(
+            format!(
+                "{} · 已发现 {} 项",
+                if l.scan { "扫描中" } else { "已停止" },
+                l.results
+            ),
+            t.ink_muted,
+        ));
+    }
     if let Some(e) = ui.searches.get(k) {
         page = page.child(
             Input::new(e)
@@ -596,18 +790,26 @@ fn landing(ui: &DeviceWorkspace, k: &'static str, t: &Tokens, cx: &mut Cx<'_>) -
                 .cleanable(true),
         )
     }
-    if l.empty || (!busy && !targets(k).iter().any(|t| matches_query(t, &l.query))) {
+    let visible = |i: usize| k != "ble" || l.scan_gen == 0 || i < l.results;
+    if !busy
+        && (l.empty
+            || !targets(k)
+                .iter()
+                .enumerate()
+                .any(|(i, t)| visible(i) && matches_query(t, &l.query)))
+    {
         return page
+            .child(text(l.message, t.danger))
             .child(text("未发现匹配目标，请刷新或重置筛选。", t.ink_muted))
             .into_any_element();
     }
     for (i, target) in targets(k).iter().enumerate() {
-        if !matches_query(target, &l.query) {
+        if !visible(i) || !matches_query(target, &l.query) {
             continue;
         }
         page = page.child(
             line()
-                .p_3()
+                .p_2()
                 .rounded_md()
                 .bg(rgb(if l.selected == i {
                     t.accent_soft
@@ -619,6 +821,52 @@ fn landing(ui: &DeviceWorkspace, k: &'static str, t: &Tokens, cx: &mut Cx<'_>) -
                 .child(div().flex_1())
                 .child(text(if l.selected == i { "已选中" } else { "" }, t.accent)),
         )
+    }
+    let editor = ui.editors.get(&(k, l.selected));
+    if let Some(editor) = editor {
+        let mut fields = line();
+        for (label, e) in &editor.values {
+            fields = fields.child(
+                col()
+                    .w(px(if matches!(*label, "端口" | "超时 (s)" | "心跳 (s)") {
+                        92.
+                    } else {
+                        203.
+                    }))
+                    .child(text(*label, t.ink_muted))
+                    .child(Input::new(e).aria_label(*label).disabled(busy)),
+            );
+        }
+        page = page.child(fields);
+        let mut switches = line();
+        for (i, &opt) in editor.opts.options(k, l.selected).iter().enumerate() {
+            switches = switches.child(pick(
+                k,
+                120 + i,
+                &editor.opts.caption(opt),
+                busy || (opt == OptionKey::Rts && editor.opts.flow == 1),
+                cx,
+            ));
+        }
+        page = page.child(switches);
+    }
+    if !l.recent.is_empty() {
+        let mut recent = line().child(text("最近 · 点击回填", t.ink_muted));
+        for (i, (index, p)) in l.recent.iter().take(3).enumerate() {
+            let brief = match k {
+                "uart" => format!(
+                    "{} · {} / {}{}",
+                    targets(k)[*index].name,
+                    p.baud,
+                    p.bits,
+                    ["N", "E", "O"][p.parity]
+                ),
+                "ble" => targets(k)[*index].name.to_owned(),
+                _ => format!("{}:{}", p.host, p.port),
+            };
+            recent = recent.child(pick(k, 110 + i, &brief, false, cx));
+        }
+        page = page.child(recent)
     }
     let msg = if busy {
         "正在模拟连接…"
@@ -636,13 +884,26 @@ fn landing(ui: &DeviceWorkspace, k: &'static str, t: &Tokens, cx: &mut Cx<'_>) -
                 ("uart", _) => "模拟打开串口",
                 _ => "模拟连接",
             },
-            false,
+            !visible(l.selected),
             cx,
         )
         .with_variant(ButtonVariant::Primary)
     };
     page.child(
         line()
+            .child(pick(
+                k,
+                105,
+                if editor.is_some() {
+                    "重置参数"
+                } else if matches!(k, "tcp" | "mqtt") {
+                    "手动配置"
+                } else {
+                    "连接参数"
+                },
+                busy,
+                cx,
+            ))
             .child(action)
             .child(text(msg, if busy { t.ink_muted } else { t.danger })),
     )
@@ -671,11 +932,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, cx: &mut Cx<'_>) -> AnyElement {
         let (field, note) = match s.kind {
             "uart" => (
                 "波特率 · 1–4000000",
-                if s.target == 1 {
-                    "数据位 8 · 偶校验 · 1 停止位 · 无流控"
-                } else {
-                    "数据位 8 · 无校验 · 1 停止位 · 无流控"
-                },
+                "1.5 停止位仅支持 5 数据位 · 硬件流控接管 RTS",
             ),
             "ble" if s.native_ble() => (
                 "连接超时 · 1–120 秒",
@@ -694,9 +951,42 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, cx: &mut Cx<'_>) -> AnyElement {
                 t.ink,
             ))
             .child(text(targets(s.kind)[s.target].detail, t.ink_muted))
-            .child(text(note, t.ink_muted))
+            .child(text(
+                match s.kind {
+                    "tcp" => format!(
+                        "{}:{} · 超时 {} s · {}",
+                        s.profile.host,
+                        s.profile.port,
+                        s.profile.seconds,
+                        s.profile.caption(OptionKey::Keepalive)
+                    ),
+                    "mqtt" => format!(
+                        "{}:{} · {} · 心跳 {} s · {}",
+                        s.profile.host,
+                        s.profile.port,
+                        s.profile.client,
+                        s.profile.seconds,
+                        s.profile.caption(OptionKey::Tls)
+                    ),
+                    _ => note.to_owned(),
+                },
+                t.ink_muted,
+            ))
             .child(text(format!("{field}    当前：{}", s.applied), t.ink))
             .child(Input::new(&f.config).aria_label(field))
+            .child(
+                s.staged
+                    .options(s.kind, s.target)
+                    .iter()
+                    .fold(line(), |bar, &op| {
+                        bar.child(b(
+                            Action::Change(op),
+                            &s.staged.caption(op),
+                            op == OptionKey::Rts && s.staged.flow == 1,
+                            cx,
+                        ))
+                    }),
+            )
             .child(text(s.error, t.danger))
             .child(
                 line()
@@ -892,6 +1182,26 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, cx: &mut Cx<'_>) -> AnyElement 
                     s.send_hex,
                     cx,
                 ))
+                .child(b(
+                    Action::Wrap,
+                    if s.wrap {
+                        "换行：开"
+                    } else {
+                        "换行：关"
+                    },
+                    false,
+                    cx,
+                ))
+                .child(b(
+                    Action::Follow,
+                    if s.scroll {
+                        "跟随：开"
+                    } else {
+                        "跟随：关"
+                    },
+                    false,
+                    cx,
+                ))
                 .child(b(Action::Lost, "模拟掉线", !s.online, cx)),
         );
     }
@@ -988,10 +1298,10 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, cx: &mut Cx<'_>) -> AnyElement 
                             }?;
                             let s = session;
                             let t = &colors;
-                            let rendered = if s.display_hex {
+                            let rendered: String = if s.display_hex {
                                 row.data
                                     .iter()
-                                    .take(32)
+                                    .take(if s.wrap { 64 } else { 32 })
                                     .map(|n| format!("{n:02X}"))
                                     .collect::<Vec<_>>()
                                     .join(" ")
@@ -1000,7 +1310,7 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, cx: &mut Cx<'_>) -> AnyElement 
                                     .replace('\r', "␍")
                                     .replace('\n', "␊")
                                     .chars()
-                                    .take(76)
+                                    .take(if s.wrap { 152 } else { 76 })
                                     .collect()
                             };
                             let prefix = if s.stamp {
@@ -1020,13 +1330,23 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, cx: &mut Cx<'_>) -> AnyElement 
                                     .items_center()
                                     .px_3()
                                     .gap_2()
-                                    .h(px(31.))
+                                    .h(px(if s.wrap {
+                                        (s.font as f32) * 2.7 + 6.
+                                    } else {
+                                        (s.font as f32) * 1.6 + 6.
+                                    }))
                                     .overflow_hidden()
                                     .child(text(
                                         format!("{prefix}  #{:<4}  {tag}  {}", row.seq, row.route),
                                         if row.tx { t.accent } else { t.ok },
                                     ))
-                                    .child(text(rendered, t.ink)),
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_size(px(s.font as f32))
+                                            .text_color(rgb(t.ink))
+                                            .child(rendered),
+                                    ),
                             )
                         })
                         .collect()
@@ -1106,10 +1426,10 @@ pub fn render_workspace(
         "mqtt" => "mqtt",
         _ => return text("未知介质", t.danger).into_any_element(),
     };
-    if let Some(id) = ui.active_tab(k) {
-        if let (Some(s), Some(fields)) = (ui.mock.sessions.get(&id), ui.fields.get(&id)) {
-            return terminal(s, fields, &t, cx);
-        }
+    if let Some(id) = ui.active_tab(k)
+        && let (Some(s), Some(fields)) = (ui.mock.sessions.get(&id), ui.fields.get(&id))
+    {
+        return terminal(s, fields, &t, cx);
     }
     landing(ui, k, &t, cx)
 }
@@ -1144,6 +1464,12 @@ mod defaults_tests {
         let existing = Session::new(1, "uart", 0);
         let mut next = Session::new(2, "uart", 1);
         MockDefaults {
+            profile: None,
+            scroll: true,
+            wrap: true,
+            font: 14,
+            lines: 2000,
+            mib: 64,
             folder: r"E:\Janus\Fixtures".into(),
             raw: false,
             text: true,

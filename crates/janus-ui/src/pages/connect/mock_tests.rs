@@ -170,3 +170,64 @@ fn frozen_log_is_stable_during_eviction() {
     s.tick(5000);
     assert_eq!(s.lines.len(), 1);
 }
+
+// UI-07 / UART-01, BLE-01, TCP-01 and MQTT-01.
+#[test]
+fn profiles_are_validated_before_open_and_scans_have_leases() {
+    use super::profiles::{OptionKey, Profile};
+    let mut m = Mock::default();
+    let mut p = Profile::sample("uart", 0);
+    p.stop = 2;
+    assert_eq!(m.begin_profile("uart", &p), None);
+    p.bits = 5;
+    p.rts = true;
+    p.change(OptionKey::Flow);
+    assert!(!p.rts);
+    let id = m.begin_profile("uart", &p).unwrap();
+    m.complete("uart", id);
+    assert_eq!(m.sessions[&id].profile, p);
+    assert!(m.close("uart", id));
+    let id = m.begin_profile("uart", &p).unwrap();
+    m.complete("uart", id);
+    assert_eq!(m.land["uart"].recent.len(), 1);
+    let mut ble = Landing::default();
+    ble.toggle_scan();
+    let generation = ble.scan_gen;
+    assert!(ble.discovered(generation));
+    ble.toggle_scan();
+    assert!(!ble.discovered(generation));
+    ble.toggle_scan();
+    assert!(!ble.discovered(generation));
+    assert_eq!(ble.results, 0);
+    let mut tcp = Profile::sample("tcp", 0);
+    tcp.port = "65536".into();
+    assert_eq!(m.begin_profile("tcp", &tcp), None);
+    tcp.port = "65535".into();
+    let first = m.begin_profile("tcp", &tcp).unwrap();
+    m.complete("tcp", first);
+    tcp.host = "192.0.2.91".into();
+    let other = m.begin_profile("tcp", &tcp).unwrap();
+    m.complete("tcp", other);
+    assert_ne!(first, other);
+    let mut mqtt = Profile::sample("mqtt", 1);
+    mqtt.tls = false;
+    assert!(mqtt.verify("mqtt", 1).is_err());
+    mqtt.auth = false;
+    mqtt.host = "user:password@localhost".into();
+    assert!(mqtt.verify("mqtt", 1).is_err());
+}
+// UI-08 / DBG-02 and U5 staged defaults.
+#[test]
+fn each_session_enforces_both_display_budgets_independently() {
+    let mut a = Session::new(1, "uart", 0);
+    let b = Session::new(2, "uart", 1);
+    a.max_bytes = 6;
+    a.max_lines = 2;
+    for n in [3, 4, 1, 2] {
+        a.ingest(1, false, vec![1; n], 0, "stream".into());
+    }
+    assert_eq!((a.rx, a.buffered, a.lines.len(), a.dropped), (10, 3, 2, 2));
+    assert_eq!(b.max_lines, 2000);
+    a.clear();
+    assert_eq!(a.buffered, 0);
+}
