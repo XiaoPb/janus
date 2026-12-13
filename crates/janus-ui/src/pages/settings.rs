@@ -315,7 +315,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
     let section = state.section;
     let t = &v.appearance_tokens(*t);
     let nav = visual::rail(locale, *t, state, cx);
-    let mut body = if matches!(section, Terminal | Connection) {
+    let mut body = if matches!(section, Terminal | Connection | Plot | Storage) {
         visual::group(t)
     } else {
         div().flex().flex_col().gap_2()
@@ -517,6 +517,8 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                 .child(body)
         }),
         Plot => render_section(|| {
+            use crate::components::app_icon::IconId;
+            let w = |zh, en| visual::word(locale == "en", zh, en);
             pair!(
                 header,
                 l("prefs_csv_header"),
@@ -524,6 +526,8 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                 l("prefs_none")
             );
             step!(skip, l("prefs_skip_rows"), 0, 10000, 1);
+            let csv = body;
+            body = visual::group(t);
             toggle!(Switch, stats, l("prefs_show_statistics"));
             pair!(
                 linked,
@@ -532,13 +536,20 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                 l("prefs_independent")
             );
             step!(window, l("prefs_live_window_sec"), 1, 3600, 1);
-            body = body.child(note(
-                    t,
+            div().flex().flex_col().gap_2().pb_4()
+                .child(visual::help(t,
                     l("prefs_for_new_plots_and_import_previews_existing_column_selections_offsets_and_views_are_unchanged"),
-                ));
-            body
+                ))
+                .child(visual::defaults_heading(t,IconId::Csv,w("CSV 导入", "CSV import")))
+                .child(csv)
+                .child(visual::help(t,w("先跳过说明行，再判断下一行是否为表头。","Skip metadata rows before reading the optional header.")))
+                .child(visual::defaults_heading(t,IconId::Plot,w("图表显示","Chart display")))
+                .child(body)
+                .child(visual::help(t,w("联动时，各图表同步缩放和平移 X 轴。","Linked charts zoom and pan together on the X axis.")))
         }),
         Storage => render_section(|| {
+            use crate::components::app_icon::IconId;
+            let w = |zh, en| visual::word(locale == "en", zh, en);
             body = body.child(if let Some(input) = prefs.path.as_ref() {
                 row(
                     t,
@@ -559,13 +570,20 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
             });
             step!(lines, l("prefs_display_budget_lines"), 500, 100000, 500);
             step!(mib, l("prefs_segment_size_mib"), 16, 1024, 16);
+            let storage = body;
+            body = visual::group(t);
             toggle!(Checkbox, raw, l("prefs_raw_binary"));
             toggle!(Checkbox, text, l("prefs_utf_8_text"));
-            body = body.child(note(
-                    t,
+            div().flex().flex_col().gap_2().pb_4()
+                .child(visual::defaults_heading(t,IconId::OpenFolder,w("记录与分段","Recording and segments")))
+                .child(storage)
+                .child(visual::help(t,w("行数限制用于屏幕显示，分段大小用于录制文件。","The line limit applies to the display. Segment size applies to files.")))
+                .child(visual::defaults_heading(t,IconId::Save,w("预选录制格式 · 可多选","Recording formats · select one or both")))
+                .child(body)
+                .child(visual::help(t,
                     l("prefs_the_recording_directory_format_is_checked_without_accessing_it_preselecting_does_not_start_or_move_recordings"),
-                ));
-            body.child(sharing::panel(t, &prefs.sharing, locale == "en", cx))
+                ))
+                .child(visual::group(t).py_2().flex_shrink_0().child(sharing::panel(t,&prefs.sharing,locale=="en",cx)))
         }),
         Shortcuts => render_section(|| shortcuts::reference(t, locale)),
         About => render_section(|| {
@@ -612,7 +630,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
     };
     let contents = match section {
         About => body,
-        Appearance | Language | Terminal | Connection => div().child(body),
+        Appearance | Language | Terminal | Connection | Plot | Storage => div().child(body),
         _ => div().child(card(t, None, body.into_any_element())),
     };
     let mut content = div()

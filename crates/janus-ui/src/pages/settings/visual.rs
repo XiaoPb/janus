@@ -6,7 +6,7 @@ pub(super) const COLORS: [u32; 10] = [
     0x1265d7, 0x00765f, 0x7248c7, 0xb34d06, 0x5354ae, 0xad3977, 0xaf3436, 0x995800, 0x007f8b,
     0x526d80,
 ];
-fn word(en: bool, zh: &'static str, eng: &'static str) -> &'static str {
+pub(super) fn word(en: bool, zh: &'static str, eng: &'static str) -> &'static str {
     if en { eng } else { zh }
 }
 fn glyph(id: IconId, col: u32) -> Icon {

@@ -1,4 +1,5 @@
 //! In-process rehearsal only. The grant has no serialization, transport or file capability.
+use super::visual::word;
 use super::*;
 use std::time::{Duration, Instant};
 #[derive(Default)]
@@ -21,8 +22,8 @@ impl Preview {
         self.expires = None;
         self.shown = false;
     }
-    fn query(&self, now: Instant) -> Option<&'static str> {
-        self.active(now).then_some("演示快照 r1 · [0, 3) · 有效 15 点，均值 12，极差 8。第 2 桶不足 5 点，已隐藏，结果不完整。")
+    fn query(&self, now: Instant, en: bool) -> Option<&'static str> {
+        self.active(now).then_some(word(en,"演示快照 r1 · [0, 3) · 有效 15 点，均值 12，极差 8。第 2 桶不足 5 点，已隐藏，结果不完整。","Demo r1 · [0, 3) · 15 valid points, mean 12, range 8. Bucket 2 has fewer than 5 points and is hidden. Results are incomplete."))
     }
 }
 #[inline(never)]
@@ -32,9 +33,9 @@ pub(super) fn panel(t: &Tokens, ui: &Preview, en: bool, cx: &mut Context<JanusAp
     let mut panel = div().flex().flex_col().gap_2().child(
         Button::new("mcp-preview")
             .label(if active {
-                "MCP · 模拟授权中"
+                word(en, "MCP · 模拟授权中", "MCP · Mock grant active")
             } else {
-                "MCP · 离线只读演示"
+                word(en, "MCP · 离线只读演示", "MCP · Offline read-only demo")
             })
             .outline()
             .on_click(cx.listener(|app, _, _, cx| {
@@ -49,44 +50,53 @@ pub(super) fn panel(t: &Tokens, ui: &Preview, en: bool, cx: &mut Context<JanusAp
     panel = panel
         .child(note(
             t,
-            "仅内置演示数据，不共享真实快照。未安装或启动服务，无外部访问。",
+            word(en,"仅内置演示数据，不共享真实快照。未安装或启动服务，无外部访问。","Built-in data only. No real snapshots, service or external access."),
         ))
-        .child(kv_row(t, "预览范围", "演示快照 r1 · 通道 A · 3 个聚合桶"))
+        .child(kv_row(t, word(en,"预览范围","Scope"), word(en,"演示快照 r1 · 通道 A · 3 个聚合桶","Demo r1 · Channel A · 3 buckets")))
         .child(note(
             t,
-            "真实授权需核对接收方；撤销不能追回已经交付的结果。",
+            word(en,"真实授权需核对接收方；撤销不能追回已经交付的结果。","Verify the recipient before real sharing. Revoking cannot recall delivered results."),
         ));
     if active {
-        panel =
-            panel.child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        Button::new("mcp-test")
-                            .label("模拟只读查询")
-                            .outline()
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                let p = &mut app.preferences.sharing;
-                                p.shown = p.query(Instant::now()).is_some();
-                                cx.notify();
-                            })),
-                    )
-                    .child(Button::new("mcp-revoke").label("撤销").outline().on_click(
-                        cx.listener(|app, _, _, cx| {
+        panel = panel.child(
+            div()
+                .flex()
+                .gap_2()
+                .child(
+                    Button::new("mcp-test")
+                        .label(word(en, "模拟只读查询", "Test read-only query"))
+                        .outline()
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            let p = &mut app.preferences.sharing;
+                            p.shown = p.active(Instant::now());
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("mcp-revoke")
+                        .label(word(en, "撤销", "Revoke"))
+                        .outline()
+                        .on_click(cx.listener(|app, _, _, cx| {
                             app.preferences.sharing.revoke();
                             cx.notify();
-                        }),
-                    )),
-            );
+                        })),
+                ),
+        );
         if ui.shown
-            && let Some(value) = ui.query(Instant::now())
+            && let Some(value) = ui.query(Instant::now(), en)
         {
             panel = panel.child(note(t, value));
         }
     } else {
         if ui.expires.is_some() {
-            panel = panel.child(note(t, "已过期，查询被拒绝，不自动续期。"))
+            panel = panel.child(note(
+                t,
+                word(
+                    en,
+                    "已过期，查询被拒绝，不自动续期。",
+                    "Expired. Queries denied. No automatic renewal.",
+                ),
+            ))
         }
         panel = panel.child(
             div()
@@ -112,7 +122,7 @@ pub(super) fn panel(t: &Tokens, ui: &Preview, en: bool, cx: &mut Context<JanusAp
                 ))
                 .child(
                     Button::new("mcp-grant")
-                        .label("模拟授权此包")
+                        .label(word(en, "模拟授权此包", "Simulate grant"))
                         .outline()
                         .on_click(cx.listener(|app, _, _, cx| {
                             let p = &mut app.preferences.sharing;
@@ -141,12 +151,14 @@ mod tests {
     fn mock_grant_is_off_by_default_expires_and_revokes() {
         let mut p = Preview::default();
         let now = Instant::now();
-        assert!(p.query(now).is_none());
+        assert!(p.query(now, false).is_none());
         p.grant(now);
-        assert!(p.query(now + Duration::from_secs(899)).is_some());
-        assert!(p.query(now + Duration::from_secs(900)).is_none());
+        assert!(p.query(now, true).unwrap().starts_with("Demo r1"));
+        assert!(p.query(now, false).unwrap().starts_with("演示快照 r1"));
+        assert!(p.query(now + Duration::from_secs(899), true).is_some());
+        assert!(p.query(now + Duration::from_secs(900), true).is_none());
         p.revoke();
-        assert!(p.query(now).is_none());
+        assert!(p.query(now, false).is_none());
         assert!(!p.shown);
         assert_eq!(MINUTES.iter().max(), Some(&60));
     }
