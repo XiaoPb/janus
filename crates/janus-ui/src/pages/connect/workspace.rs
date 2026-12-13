@@ -6,7 +6,7 @@ use super::recording::Phase;
 use crate::{JanusApp, ui::Tokens};
 use gpui_kit::{
     AnyElement, AppContext, Context, Div, Entity, FocusHandle, InteractiveElement, IntoElement,
-    ParentElement, Styled, UniformListScrollHandle, Window,
+    KeyDownEvent, ParentElement, Styled, UniformListScrollHandle, Window,
     base::input::{InputEvent, InputState, TextareaState},
     component::{
         Disableable,
@@ -1445,6 +1445,55 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
     let count = s.paused.as_ref().map_or(s.lines.len(), Vec::len);
     let id = s.id;
     let colors = *t;
+    let epoch = s.epoch;
+    let keyboard = cx.listener(move |app, e: &KeyDownEvent, window, cx| {
+        let key = e.keystroke.key.as_str();
+        if e.is_held && key == "enter" {
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
+        if !matches!(key, "up" | "down") || e.keystroke.modifiers != Default::default() || e.is_held
+        {
+            return;
+        }
+        let ui = &mut app.devices_ui;
+        let Some(fields) = ui.fields.get(&id) else {
+            return;
+        };
+        let draft = fields.draft.read(cx);
+        if draft.is_composing()
+            || !draft.selected_range().is_empty()
+            || !draft.has_selection_focus(window, cx)
+        {
+            return;
+        }
+        let line = draft.cursor_position().line as usize;
+        let Some(s) = ui.mock.sessions.get(&id) else {
+            return;
+        };
+        if !history_boundary(key, line, &draft.value())
+            || s.history.is_empty()
+            || (key == "down" && s.history_idx.is_none())
+        {
+            return;
+        }
+        cx.stop_propagation();
+        window.prevent_default();
+        ui.action(
+            id,
+            epoch,
+            if key == "up" {
+                Action::History
+            } else {
+                Action::Forward
+            },
+            window,
+            cx,
+        );
+        cx.notify();
+    });
+
     let log = div()
         .h(px(if s.expanded { 223. } else { 285. }))
         .w_full()
@@ -1565,7 +1614,7 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                 cx,
             ))
             .child(
-                div().flex_1().child(
+                div().flex_1().capture_key_down(keyboard).child(
                     Textarea::new(&f.draft)
                         .h(px(if s.expanded { 96. } else { 34. }))
                         .aria_label("发送草稿"),
@@ -1619,6 +1668,13 @@ pub fn render_workspace(
     landing(ui, k, &t, language == Language::English, cx)
 }
 
+fn history_boundary(key: &str, line: usize, text: &str) -> bool {
+    match key {
+        "up" => line == 0,
+        "down" => line == text.bytes().filter(|&b| b == b'\n').count(),
+        _ => false,
+    }
+}
 fn follow(f: &Fields) {
     let pinned = {
         let state = f.scroll.0.borrow();
@@ -1634,6 +1690,16 @@ fn follow(f: &Fields) {
 mod defaults_tests {
     use super::*;
 
+    #[test]
+    fn only_boundary_arrows_recall_history() {
+        let body = "α\nβ\nγ";
+        assert!(history_boundary("up", 0, body));
+        assert!(!history_boundary("down", 0, body));
+        assert!(!history_boundary("up", 1, body));
+        assert!(!history_boundary("down", 1, body));
+        assert!(history_boundary("down", 2, body));
+        assert!(history_boundary("down", 1, "trailing\n"));
+    }
     #[test]
     fn recent_link_only_prefills_a_valid_target() {
         let mut ui = DeviceWorkspace::default();
