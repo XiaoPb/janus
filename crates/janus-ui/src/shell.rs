@@ -2,8 +2,8 @@
 use super::*;
 use components::app_icon::{Icon, IconId};
 use gpui_kit::component::input::Input;
-use state::layout::{Part, observed};
-use state::navigation::{STATUS_HEIGHT, Tabs};
+use state::layout::{Part, observe_pair};
+use state::navigation::{FRAME_INSET, FRAME_RADIUS, FRAME_STROKE, STATUS_HEIGHT, Tabs};
 
 impl JanusApp {
     pub(crate) fn shell_locked(&self) -> bool {
@@ -290,26 +290,32 @@ impl JanusApp {
             }))
             .child(components::title_bar::render(self, t, window, cx))
             .child(
-                observed(self.layout_probe.as_ref(), div(), 0, Part::Rail)
+                observe_pair(self.layout_probe.as_ref(), Part::Rail, Part::Frame)
                     .flex_1()
                     .min_h_0()
                     .flex()
                     .child(components::sidebar::render(self, t, cx))
                     .child(
-                        observed(self.layout_probe.as_ref(), div(), 1, Part::Status)
+                        // The frame owns all four corners and the bottom stroke.
+                        // Only its body scrolls; the status is a non-scrolling sibling.
+                        observe_pair(self.layout_probe.as_ref(), Part::Body, Part::Status)
                             .flex_1()
                             .min_w_0()
+                            .min_h_0()
+                            .mx(px(FRAME_INSET))
+                            .mb(px(FRAME_INSET))
                             .flex()
                             .flex_col()
+                            .overflow_hidden()
+                            .rounded(px(FRAME_RADIUS))
+                            .border(px(FRAME_STROKE))
+                            .border_color(rgb(t.line))
+                            .bg(rgb(t.status_surface()))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_h_0()
                                     .overflow_hidden()
-                                    .rounded_t_md()
-                                    .border_x_1()
-                                    .border_t_1()
-                                    .border_color(rgb(t.line))
                                     .child(self.workspace(t, window, cx)),
                             )
                             .child(
@@ -317,7 +323,7 @@ impl JanusApp {
                                     .id("session-status")
                                     .role(Role::Status)
                                     .w_full()
-                                    .h(px(STATUS_HEIGHT))
+                                    .h(px(STATUS_HEIGHT - FRAME_STROKE))
                                     .flex_shrink_0()
                                     .px_3()
                                     .flex()
@@ -326,7 +332,6 @@ impl JanusApp {
                                     .text_xs()
                                     .border_t_1()
                                     .border_color(rgb(t.line))
-                                    .bg(rgb(t.status_surface()))
                                     .text_color(rgb(t.ink_muted))
                                     .child(
                                         div()
@@ -346,7 +351,9 @@ impl JanusApp {
                                             .flex_1()
                                             .min_w_0()
                                             .overflow_hidden()
-                                            .child(div().truncate().child(message))
+                                            .child(
+                                                div().flex_1().min_w_0().truncate().child(message),
+                                            )
                                             .children(metrics.into_iter().map(|value| {
                                                 let glyph = if value.starts_with("RX ") {
                                                     IconId::Export

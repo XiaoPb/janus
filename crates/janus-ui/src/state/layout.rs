@@ -9,12 +9,14 @@ pub(crate) enum Part {
     Slot,
     Pinned,
     Rail,
+    Frame,
+    Body,
     Status,
     Shell,
 }
 
 #[derive(Clone)]
-pub(crate) struct LayoutProbe(Rc<RefCell<[Option<Bounds<Pixels>>; 5]>>, pub (f32, f32));
+pub(crate) struct LayoutProbe(Rc<RefCell<[Option<Bounds<Pixels>>; 7]>>, pub (f32, f32));
 
 impl LayoutProbe {
     pub fn new(width: f32, height: f32) -> Self {
@@ -27,7 +29,7 @@ impl LayoutProbe {
         })
     }
     pub fn report(&self, window: &Window, route: Route, compact: bool) {
-        let [slot, pin, rail, status, shell] = self
+        let [slot, pin, rail, frame, body, status, shell] = self
             .0
             .take()
             .map(|b| b.expect("missing native layout bound"));
@@ -44,10 +46,18 @@ impl LayoutProbe {
         let pin_h = px(pin.size.height);
         let slot_y = px(slot.origin.y);
         let slot_h = px(slot.size.height);
-        let status_h = px(status.size.height);
+        let frame_x = px(frame.origin.x);
+        let frame_y = px(frame.origin.y);
+        let frame_w = px(frame.size.width);
+        let frame_h = px(frame.size.height);
+        let body_bottom = px(body.origin.y + body.size.height);
         let status_x = px(status.origin.x);
+        let status_y = px(status.origin.y);
+        let status_w = px(status.size.width);
+        let status_inner_h = px(status.size.height);
+        let status_h = frame_y + frame_h - status_y;
         eprintln!(
-            "JANUS_LAYOUT route={route:?} compact={compact} width={width} height={height} rail={rail_w} pin_y={pin_y} pin_h={pin_h} slot_y={slot_y} slot_h={slot_h} status_h={status_h} status_x={status_x} dpi_scale={scale} split_y={split} viewport_w={viewport_w} viewport_h={viewport_h}"
+            "JANUS_LAYOUT route={route:?} compact={compact} width={width} height={height} rail={rail_w} pin_y={pin_y} pin_h={pin_h} slot_y={slot_y} slot_h={slot_h} frame_x={frame_x} frame_y={frame_y} frame_w={frame_w} frame_h={frame_h} body_bottom={body_bottom} status_h={status_h} status_x={status_x} status_y={status_y} status_w={status_w} status_inner_h={status_inner_h} dpi_scale={scale} split_y={split} viewport_w={viewport_w} viewport_h={viewport_h}"
         );
         for (actual, expected) in [
             (width, self.1.0),
@@ -59,9 +69,18 @@ impl LayoutProbe {
             (pin_y, 55.),
             (status_h, 32.),
             (rail_w, if compact { 56. } else { 220. }),
-            (status_x, rail_w),
-            (px(status.size.width) + status_x, width),
-            (px(status.origin.y) + status_h, height),
+            (frame_x, rail_w + 8.),
+            (frame_y, split),
+            (frame_x + frame_w, width - 8.),
+            (frame_y + frame_h, height - 8.),
+            (px(body.origin.x), frame_x + 1.),
+            (px(body.origin.y), frame_y + 1.),
+            (px(body.size.width), status_w),
+            (body_bottom, status_y),
+            (status_x, frame_x + 1.),
+            (status_x + status_w, frame_x + frame_w - 1.),
+            (status_inner_h, 31.),
+            (status_y + status_inner_h, height - 9.),
         ] {
             assert!(
                 (actual - expected).abs() * scale <= 1.01,
@@ -69,6 +88,19 @@ impl LayoutProbe {
             );
         }
     }
+}
+
+/// Both children must be observed from one prepaint callback. Installing a
+/// second callback on the same div would replace the first one.
+pub(crate) fn observe_pair(probe: Option<&LayoutProbe>, first: Part, second: Part) -> Div {
+    let Some(probe) = probe.cloned() else {
+        return gpui_kit::div();
+    };
+    gpui_kit::div().on_children_prepainted(move |children, _, _| {
+        let mut bounds = probe.0.borrow_mut();
+        bounds[first as usize] = children.first().copied();
+        bounds[second as usize] = children.get(1).copied();
+    })
 }
 
 pub(crate) fn observed(probe: Option<&LayoutProbe>, parent: Div, item: usize, part: Part) -> Div {

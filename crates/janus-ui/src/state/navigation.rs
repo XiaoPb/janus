@@ -4,6 +4,12 @@ pub const HOME_WIDTH: f32 = 220.;
 pub const COMPACT_WIDTH: f32 = 56.;
 pub const TITLE_ROW: f32 = 48.;
 pub const TAB_HEIGHT: f32 = 34.;
+// R5.4 workspace-frame: (228,96)..(1272,792) at 1280x800; the
+// compact reference is translated by -164 in its 1116x800 viewport.
+pub const FRAME_INSET: f32 = 8.;
+pub const FRAME_RADIUS: f32 = 10.;
+pub const FRAME_STROKE: f32 = 1.;
+/// Includes the shared frame's bottom stroke, as in workspace-status.
 pub const STATUS_HEIGHT: f32 = 32.;
 
 #[derive(Debug, Clone, Copy)]

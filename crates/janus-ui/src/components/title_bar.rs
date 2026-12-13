@@ -318,6 +318,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
         ),
         tabs.selected.is_none(),
     )
+    .ml(px(FRAME_INSET))
     .min_w(px(106.))
     .border_b_2()
     .border_color(rgb(if tabs.selected.is_none() {
@@ -402,9 +403,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                 .h(px(TITLE_ROW))
                 .flex()
                 .items_center()
-                .gap_1()
-                .border_b_1()
-                .border_color(rgb(t.line))
+                .gap(px(4.))
                 .relative()
                 .child(
                     observed(app.layout_probe.as_ref(), div(), 0, Part::Slot)
@@ -420,11 +419,11 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                 .child(
                     div()
                         .absolute()
-                        .left(px(4.))
+                        .left(px(10.))
                         .bottom_0()
                         .h(px(1.))
-                        .w(px(app.rail.width() - 8.))
-                        .bg(rgb(t.control_border())),
+                        .w(px(app.rail.width() - 20.))
+                        .bg(rgb(t.line)),
                 ),
         );
     if locked {

@@ -11,7 +11,8 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
     let area = app.layout_probe.as_ref().map_or_else(
         || f32::from(window.viewport_size().width),
         |probe| probe.1.0,
-    ) - app.rail.width();
+    ) - app.rail.width()
+        - 2. * (crate::state::navigation::FRAME_INSET + crate::state::navigation::FRAME_STROKE);
     let wide = area >= 760.;
     let roomy = area >= 910.;
     let word = |zh: &'static str, eg: &'static str| if en { eg } else { zh };

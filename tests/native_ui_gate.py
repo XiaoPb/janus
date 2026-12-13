@@ -20,7 +20,9 @@ VARIANTS = {"zh-light": "zh-CN Light", "zh-dark": "zh-CN Dark",
 TARGET_SCALE = dict(zip(SIZES, (1., 1.25, 1.5)))
 PAIRS = {(r, c) for r in ROUTES for c in ("false", "true")}
 FIELDS = {"rail", "width", "height", "slot_y", "pin_y", "slot_h", "pin_h",
-          "split_y", "status_x", "status_h", "dpi_scale", "viewport_w", "viewport_h"}
+          "split_y", "frame_x", "frame_y", "frame_w", "frame_h", "body_bottom",
+          "status_x", "status_y", "status_w", "status_h", "status_inner_h",
+          "dpi_scale", "viewport_w", "viewport_h"}
 
 
 def require(condition, why):
@@ -40,9 +42,18 @@ def geometry(line, size):
     require(min(data["viewport_w"], data["viewport_h"]) > 0, "invalid viewport")
     w, h = map(int, size.split("x"))
     rail = 56 if key[1] == "true" else 220
-    expected = dict(width=w, height=h, rail=rail, status_x=rail, status_h=32,
+    # R5.4 uses a 10 px radius frame inset 8 px from the rail, right and
+    # bottom. Its 32 px status band includes the shared 1 px bottom border.
+    expected = dict(width=w, height=h, rail=rail,
+                    frame_x=rail+8, frame_y=96, frame_w=w-rail-16, frame_h=h-104,
+                    body_bottom=h-40, status_y=h-40, status_h=32, status_inner_h=31,
+                    status_x=rail+9, status_w=w-rail-18,
                     slot_y=55, pin_y=55, slot_h=34, pin_h=34, split_y=96)
     errors = {k: abs(data[k] - v) * scale for k, v in expected.items()}
+    errors["body overlaps status or leaves a gap"] = abs(data["body_bottom"]-data["status_y"])*scale
+    errors["frame bottom"] = abs(data["frame_y"]+data["frame_h"]-(h-8))*scale
+    errors["status right edge"] = abs(data["status_x"]+data["status_w"]-(w-9))*scale
+    errors["status bottom edge"] = abs(data["status_y"]+data["status_inner_h"]-(h-9))*scale
     for side in ("pin", "slot"):
         errors[side + "_center"] = abs(data[side+"_y"] + data[side+"_h"]/2 - 72)*scale
     for suffix in ("_y", "_h"):
