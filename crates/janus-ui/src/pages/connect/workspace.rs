@@ -6,15 +6,16 @@ use super::recording::Phase;
 use crate::components::app_icon::{Icon, IconId};
 use crate::{JanusApp, ui::Tokens};
 use gpui_kit::{
-    AnyElement, AppContext, Context, Div, Entity, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, StatefulInteractiveElement, Styled, UniformListScrollHandle,
-    Window,
+    Anchor, AnyElement, AppContext, Context, Div, Entity, FocusHandle, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, StatefulInteractiveElement, Styled,
+    UniformListScrollHandle, Window,
     base::input::{InputEvent, InputState, TextareaState},
     component::{
         Disableable, Sizable,
         button::{Button, ButtonVariant, ButtonVariants},
         checkbox::Checkbox,
         input::{Input, Textarea},
+        menu::{DropdownMenu, PopupMenuItem},
     },
     div, px, rgb, uniform_list,
 };
@@ -499,8 +500,17 @@ impl DeviceWorkspace {
                     ))
                 };
             }
-            Action::Format => s.send_hex = !s.send_hex,
-            Action::Eol => s.eol = (s.eol + 1) % 4,
+            Action::Format(hex) => {
+                s.send_hex = hex;
+                if !hex && s.error.starts_with("HEX") {
+                    s.error = "";
+                }
+            }
+            Action::Eol(n) => {
+                if !s.send_hex && n < 4 {
+                    s.eol = n;
+                }
+            }
             Action::Send => {
                 let text = f.draft.read(cx).value().to_string();
                 match s.send(epoch, &text, self.mock.time) {
@@ -692,8 +702,8 @@ enum Action {
     Find,
     Preview,
     ClosePreview,
-    Format,
-    Eol,
+    Format(bool),
+    Eol(usize),
     Send,
     History,
     HistoryList,
@@ -1665,6 +1675,74 @@ fn export_sample(s: &Session, query: &str) -> (usize, String) {
     };
     (count, sample)
 }
+/// Use the same session and epoch guard as toolbar actions.
+fn send_selector(s: &Session, endings: bool, en: bool, cx: &mut Cx<'_>) -> AnyElement {
+    let (id, epoch) = (s.id, s.epoch);
+    let (key, label, values, current) = if endings {
+        (
+            "ending",
+            if en {
+                "Send line ending"
+            } else {
+                "发送行尾"
+            },
+            vec![if en { "None" } else { "无" }, "LF", "CR", "CRLF"],
+            s.eol,
+        )
+    } else {
+        (
+            "format",
+            if en { "Send format" } else { "发送格式" },
+            vec![if en { "Text" } else { "文本" }, "HEX"],
+            usize::from(s.send_hex),
+        )
+    };
+    let button = Button::new(format!("terminal-{id}-{key}")).small();
+    if endings && s.send_hex {
+        let hint = if en {
+            "HEX sends exact bytes without a line ending"
+        } else {
+            "HEX 按字节发送，不追加行尾"
+        };
+        return button
+            .disabled(true)
+            .label(values[0])
+            .accessibility_label(hint)
+            .tooltip(hint)
+            .into_any_element();
+    }
+    let view = cx.entity().downgrade();
+    button
+        .label(values[current])
+        .child(Icon::new(IconId::Expand).size(px(14.)))
+        .accessibility_label(format!("{label}: {}", values[current]))
+        .tooltip(label)
+        .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
+            for (i, &name) in values.iter().enumerate() {
+                let view = view.clone();
+                menu = menu.item(PopupMenuItem::new(name).checked(current == i).on_click(
+                    move |_, w, cx| {
+                        let _ = view.update(cx, |app, cx| {
+                            app.devices_ui.action(
+                                id,
+                                epoch,
+                                if endings {
+                                    Action::Eol(i)
+                                } else {
+                                    Action::Format(i == 1)
+                                },
+                                w,
+                                cx,
+                            );
+                            cx.notify()
+                        });
+                    },
+                ));
+            }
+            menu
+        })
+        .into_any_element()
+}
 fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
     if s.panel.is_some() {
         return div()
@@ -2220,21 +2298,8 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                 .border_1()
                 .border_color(rgb(t.line))
                 .rounded_lg()
-                .child(b(
-                    Action::Format,
-                    if s.send_hex { "HEX" } else { "文本" },
-                    false,
-                    cx,
-                ))
-                .child(
-                    b(
-                        Action::Eol,
-                        ["∅", "LF", "CR", "CRLF"][s.eol],
-                        s.send_hex,
-                        cx,
-                    )
-                    .tooltip(if en { "Line ending" } else { "发送行尾" }),
-                )
+                .child(send_selector(s, false, en, cx))
+                .child(send_selector(s, true, en, cx))
                 .child(
                     div()
                         .flex_1()
@@ -2258,7 +2323,7 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                     s.history.is_empty(),
                     cx,
                 ))
-                .child(b(Action::Forward, "下条", s.history_idx.is_none(), cx))
+                .children(s.history_idx.map(|_| b(Action::Forward, "下条", false, cx)))
                 .child(
                     b(
                         Action::Send,
