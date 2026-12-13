@@ -11,6 +11,7 @@ const SCENES: &[&str] = &[
     "plot-nohead",
     "plot-source",
     "plot-unbound",
+    "plot-ready",
     "plot-stream",
     "plot-paused",
     "plot",
@@ -215,6 +216,18 @@ impl PlotWorkspace {
                 self.parity_sources = Some(self.sources.clone());
                 true
             }
+            "plot-ready" => {
+                self.entry = SourcePage::Protocol;
+                let source = Source {
+                    endpoint: "uart".into(),
+                    route: "serial/rx".into(),
+                    revision: 3,
+                    ..Source::demo()
+                };
+                self.sources = vec![source.clone()];
+                self.parity_sources = Some(self.sources.clone());
+                self.await_first(source)
+            }
             "plot-stream" | "plot-paused" => {
                 self.sources = vec![Source::demo()];
                 self.parity_sources = Some(self.sources.clone());
@@ -258,7 +271,7 @@ mod tests {
     use super::*;
     #[test]
     fn no_fallback_for_missing_scene() {
-        for id in ["plot-failure", "plot-ready", "plot-unknown", ""] {
+        for id in ["plot-failure", "plot-unknown", ""] {
             assert!(!PlotWorkspace::supports_scene(id));
         }
         assert_eq!(
@@ -279,7 +292,7 @@ mod tests {
         );
         assert!(input("plot-metadata").parse().is_err());
         assert_eq!(input("plot-nohead").parse().unwrap().names[0], "C1");
-        for id in &SCENES[10..] {
+        for id in &SCENES[SCENES.iter().position(|id| *id == "plot").unwrap()..] {
             let mut doc = Document::build(input(id).parse().unwrap());
             assert!(stage_chart(&mut doc, id), "{id}");
             match *id {

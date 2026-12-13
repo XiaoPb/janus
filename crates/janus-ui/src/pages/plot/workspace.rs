@@ -23,6 +23,7 @@ use gpui_kit::{
 use std::{cell::Cell, collections::BTreeMap, rc::Rc, time::Duration};
 
 mod add_chart;
+mod first_frame;
 mod parity;
 type Cx<'a> = Context<'a, JanusApp>;
 use std::path::PathBuf;
@@ -141,6 +142,7 @@ pub struct PlotWorkspace {
     origins: BTreeMap<usize, PathBuf>,
     recent: Vec<PathBuf>,
     draft_path: Option<PathBuf>,
+    first_frame: Option<first_frame::Pending>,
     sources: Vec<Source>,
     parity_sources: Option<Vec<Source>>,
     handles: [gpui_kit::FocusHandle; 6],
@@ -229,6 +231,7 @@ impl PlotWorkspace {
             origins: BTreeMap::new(),
             recent: vec![],
             draft_path: None,
+            first_frame: None,
             sources: vec![],
             parity_sources: None,
             handles: std::array::from_fn(|_| cx.focus_handle()),
@@ -630,6 +633,13 @@ impl PlotWorkspace {
                 revision: src.revision,
             })
             .collect();
+        if self
+            .first_frame
+            .as_ref()
+            .is_some_and(|p| !self.sources.contains(&p.source))
+        {
+            self.first_frame = None;
+        }
         if let Some(live) = &mut self.live {
             // The isolated smoke fixture never receives a background subscription.
             if !live.stale
@@ -866,6 +876,7 @@ fn source_header(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> gpu
                     if w.pending {
                         w.invalidate();
                     }
+                    w.first_frame = None;
                     w.entry = SourcePage::Choose;
                 },
             )
@@ -1294,6 +1305,11 @@ fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyEl
         }
         return entry.child(panel).into_any_element();
     }
+    if let Some(wait) = &w.first_frame {
+        return entry
+            .child(first_frame::panel(wait, t, en, cx))
+            .into_any_element();
+    }
     let mut live = card(t).child(label(if en {
         "Live sources · Published fields / Mock 10 Hz"
     } else {
@@ -1340,7 +1356,9 @@ fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyEl
                     "打开模拟流"
                 },
                 cx,
-                move |w, _, cx| w.start_live(source.clone(), cx),
+                move |w, _, _| {
+                    w.await_first(source.clone());
+                },
             )));
         }
     }
