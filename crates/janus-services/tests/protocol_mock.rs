@@ -57,7 +57,7 @@ fn plot_consumes_only_current_route_and_revision() {
     assert!(after.contains(b));
     assert_eq!(after[0].channel, "voltage");
     scope.clear(after[0].revision).unwrap();
-    assert_eq!(scope.plot_sources().as_slice(), std::slice::from_ref(&b));
+    assert_eq!(scope.plot_sources().as_slice(), std::slice::from_ref(b));
 }
 
 #[test]
