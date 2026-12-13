@@ -45,3 +45,11 @@
 
 - 收发窗口须可选择并复制：支持跨行拖选、`Ctrl+A / Ctrl+C`，用只读多行文本而不是将日志变成可误编辑的输入。选择期间固定快照，退出选择后日志和记录继续；维持虚拟表和现有文本/HEX 视图。自动测试使用合成记录和内部复制替身，不读取用户现有剪贴板。
 - Windows 普通 GUI 启动不得弹出控制台。构建后校验 PE Subsystem 为 Windows GUI，并保留独立、有据可查的测试诊断途径；验收不能用 `Start-Process -WindowStyle Hidden` 来掩盖问题。
+
+## 轮次 07–08：专题复验与新需求
+
+- `a9c04ed`：`parity-07\protocols-bound.jpg` 和 `protocols-map.jpg` 的新独立审查确认四卡箭头、每端点真实 Mock 版本、只读说明和 COM3 面包屑可见；不把 JSON 示例当实际可编辑绑定。独立主题审查确认 `settings-custom.jpg` 的标题、高对比独立预设、不透明度输入已补；混合仅针对应用窗口底色，不切换系统透明。原型 40–100% 与当前 0–100% 为记录中的规格差异。
+- 新串口/设备取景覆盖 46 个 transport 标准场景，未制造失败或空列表下已连接会话。独立 `ble-gatt.jpg` / `mqtt-subscribe.jpg` 审查仍缺分组、完整能力状态与原型配置信息密度，不能关闭；下一轮按已实现真实能力补结构。
+- `f9ce6ed`：实编 EXE 的 Windows PE Subsystem=2（GUI）；不借助隐藏窗口启动普通 Janus，实见主页，继续保留重定向 `--smoke-mock` 诊断，78 次真实隐藏绘制。测试专用窗口已关闭，最新普通 GUI 仍开着。
+- 同一候选 `parity-08\uart-multiline-selection.jpg` 实拍跨行拖选，`Ctrl+A` 在实际 Windows 窗口证实同时选到 TX/RX；文本为当前已显示日志的只读快照，退出回虚拟表。测试未覆盖用户系统剪贴板，保留既有剪贴板；独立 reviewer 复核剪贴板事件路径。打开 `target\debug\janus-ui.exe`，在收发工具栏点「文本选择」，可用 `Ctrl+C` 复制选区。
+- `plot-more`、`plot-ready`、`plot-failure` 的确切取景与 `plot-aligned` 同时送新审；115 个原型 ID 现均可定向构造，不等于已全部截图、验收或具备真实设备后端。
