@@ -34,9 +34,9 @@ fn example(tool: Tool, en: bool, t: Tokens) -> (&'static str, &'static str, u32)
         ),
         Rate => (
             if en {
-                "8 MHz / 69 · 115,200"
+                "8 MHz / 69 · 115,200 baud"
             } else {
-                "8 MHz / 总分频 69 · 115,200"
+                "8 MHz / 总分频 69 · 115,200 baud"
             },
             "+0.64%",
             t.ok,

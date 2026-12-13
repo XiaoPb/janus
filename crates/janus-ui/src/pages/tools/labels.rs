@@ -13,7 +13,7 @@ pub(super) fn label(en: bool, key: &'static str) -> &'static str {
         "计时器" => "Stopwatch",
         "单调时钟 · 暂停不计时" => "Monotonic clock · Excludes paused time",
         "文本编解码" => "Text encoding",
-        "UTF-8 与 Base64 互转" => "Convert UTF-8 to and from Base64",
+        "UTF-8 ↔ Base64 · HEX 与二进制预览" => "UTF-8 ↔ Base64 · HEX and binary preview",
         "记录与回放" => "Recording and replay",
         "会话记录入口 · 只读虚拟源" => "Session recording and read-only replay",
         "任务队列" => "Job queue",
