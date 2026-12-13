@@ -7,7 +7,7 @@ use gpui_kit::{
     AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, KeyDownEvent,
     ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement, Styled, Window,
     base::input::{InputEvent, InputState},
-    component::{button::Button, input::Input, label::Label},
+    component::{button::Button, input::Input},
     div, px, rgb,
 };
 use std::{cell::Cell, collections::BTreeMap, rc::Rc, time::Duration};
@@ -634,8 +634,8 @@ impl PlotWorkspace {
         }
     }
 }
-fn label(text: impl Into<SharedString>) -> Label {
-    Label::new(text.into())
+fn label(text: impl Into<SharedString>) -> SharedString {
+    text.into()
 }
 fn row() -> gpui_kit::Div {
     div().flex().flex_row().items_center().flex_wrap().gap_2()
