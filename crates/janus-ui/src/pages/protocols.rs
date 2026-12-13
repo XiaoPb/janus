@@ -5,14 +5,18 @@
 use gpui_kit::{
     AppContext as _, Context, Div, Entity, IntoElement, ParentElement, Styled, Window,
     base::{Disableable, input::InputState},
-    component::{button::Button, input::Input, label::Label},
-    div, rgb,
+    component::{
+        button::{Button, ButtonVariants},
+        input::Input,
+    },
+    div, px, rgb,
 };
 use janus_services::{AppFacade, DecodeEvent, Language, MockFacade, ThemeMode, decode_hex};
 
 use crate::{
     JanusApp,
-    ui::{Tokens, card, page_header, section_label},
+    components::app_icon::{Icon, IconId},
+    ui::{Tokens, card, page_header},
 };
 
 const MAX_PREVIEW_TEXT: usize = 4096;
@@ -36,6 +40,7 @@ pub struct ProtocolPanel {
     staged: Option<Preview>,
     command_bytes: Option<String>,
     feedback: Option<String>,
+    editing: bool,
 }
 
 impl ProtocolPanel {
@@ -67,6 +72,7 @@ impl ProtocolPanel {
             events: Vec::new(),
             command_bytes: None,
             feedback: None,
+            editing: false,
         }
     }
 
@@ -91,6 +97,7 @@ impl ProtocolPanel {
             return false;
         };
         self.select(ix);
+        self.editing = true;
         true
     }
     fn reset_command(&mut self) {
@@ -312,6 +319,150 @@ fn action_message(result: Result<u64, ActionError>, lang: Language) -> String {
     }
 }
 
+fn plain(value: impl Into<gpui_kit::SharedString>) -> Div {
+    let value: gpui_kit::SharedString = value.into();
+    div().text_sm().child(value)
+}
+
+/// Five planned templates are visible, but only the actual offline decoder can
+/// open a binding. Product/UI state does not imply a driver is installed.
+fn library(panel: &ProtocolPanel, t: Tokens, lang: Language, cx: &mut Context<JanusApp>) -> Div {
+    let w = |zh, en| wf(lang, zh, en);
+    let templates = [
+        (
+            w("JSON 遥测", "JSON telemetry"),
+            w("行 / 消息", "Row / message"),
+            w("字段与时基", "Fields and timebase"),
+            false,
+        ),
+        (
+            w("单键数值", "Single numeric key"),
+            "LF / CRLF",
+            w("键值采样", "Key/value samples"),
+            true,
+        ),
+        (
+            "GH3036",
+            w("设备二进制帧", "Device binary frame"),
+            w("设备指令", "Device commands"),
+            false,
+        ),
+        (
+            "GH3220",
+            w("设备二进制帧", "Device binary frame"),
+            w("独立通道", "Independent channels"),
+            false,
+        ),
+        (
+            w("Lua 扩展", "Lua extension"),
+            w("脚本定义", "Script-defined"),
+            w("可选扩展", "Optional extension"),
+            false,
+        ),
+    ];
+    let columns = |name: &'static str, frame: &'static str, feature: &'static str| {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .flex_1()
+            .min_w_0()
+            .child(plain(name).flex_1().truncate())
+            .child(plain(frame).flex_1().truncate())
+            .child(plain(feature).flex_1().truncate())
+    };
+    let mut rows = div().flex().flex_col().child(
+        div()
+            .flex()
+            .gap_2()
+            .items_center()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(rgb(t.surface_hover))
+            .child(columns(
+                w("协议模板", "Template"),
+                w("输入边界", "Framing"),
+                w("能力", "Capabilities"),
+            ))
+            .child(plain(w("运行状态", "Availability")).w(px(122.))),
+    );
+    for (i, (name, frame, feature, available)) in templates.into_iter().enumerate() {
+        let status = if available {
+            Button::new(("proto-catalog-enable", i))
+                .label(w("离线试解", "Offline preview"))
+                .outline()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.protocol_panel.editing = true;
+                    cx.notify();
+                }))
+                .into_any_element()
+        } else {
+            plain(w("暂未接入", "Not available"))
+                .text_color(rgb(t.ink_muted))
+                .into_any_element()
+        };
+        rows = rows.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_color(rgb(t.line))
+                .child(columns(name, frame, feature))
+                .child(div().w(px(122.)).child(status)),
+        );
+    }
+    let mut devices = div().flex().flex_wrap().gap_3();
+    for (i, target) in TARGETS.iter().enumerate() {
+        let dropdown = Button::new(("proto-catalog-target", i))
+            .label(target.label)
+            .outline()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.protocol_panel.select(i);
+                this.protocol_panel.editing = true;
+                cx.notify();
+            }));
+        let active = panel
+            .scope
+            .plot_sources()
+            .into_iter()
+            .find(|source| source.endpoint == target.id && source.route == target.rx);
+        devices = devices.child(
+            div()
+                .w(px(194.))
+                .p_3()
+                .rounded_md()
+                .bg(rgb(t.surface))
+                .border_1()
+                .border_color(rgb(t.line))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(dropdown)
+                .child(plain(target.rx).truncate().text_color(rgb(t.ink_muted)))
+                .child(plain(active.map_or_else(
+                    || w("未绑定", "Unbound").into(),
+                    |active| format!("{} · r{}", active.channel, active.revision),
+                ))),
+        );
+    }
+    div().flex().flex_col().gap_4().w_full()
+        .child(div().flex().gap_3().items_start().justify_between()
+            .child(page_header(w("协议库", "Protocol library"),
+                Some(w("为指定设备端点配置协议，更新模板不会覆盖已绑定版本。", "Bind a protocol to a specific endpoint without overwriting active revisions.").into()), &t))
+            .child(Button::new("proto-catalog-manage").label(w("配置设备绑定", "Configure bindings")).primary()
+                .on_click(cx.listener(|this, _, _, cx| { this.protocol_panel.editing = true; cx.notify(); }))))
+        .child(card(&t, None, rows.into_any_element()))
+        .child(div().flex().flex_col().gap_2()
+            .child(div().flex().gap_2().items_center()
+                .child(Icon::new(IconId::Protocols).text_color(rgb(t.accent)))
+                .child(div().text_base().font_weight(gpui_kit::FontWeight::SEMIBOLD).child(w("设备配置", "Endpoint profiles"))))
+            .child(devices))
+}
+
 pub fn render(
     panel: &ProtocolPanel,
     theme: ThemeMode,
@@ -320,27 +471,9 @@ pub fn render(
 ) -> Div {
     let tokens = Tokens::for_theme(theme);
     let w = |zh, en| wf(language, zh, en);
-    let facade = MockFacade::default();
-    let mut catalog = div().flex().flex_col().gap_2();
-    for info in facade.protocols() {
-        catalog = catalog.child(section_label(
-            &tokens,
-            format!(
-                "{} · {} / v{} · max {} B",
-                info.name, info.id, info.version, info.max_frame_bytes
-            ),
-        ));
+    if !panel.editing {
+        return library(panel, tokens, language, cx);
     }
-
-    catalog = catalog
-        .child(Label::new(w(
-            "UTF-8 · LF / CRLF · 每行一个 key=value · 仅有限数 · 无校验和",
-            "UTF-8 · LF / CRLF · one key=value per line · finite numbers · no checksum",
-        )))
-        .child(Label::new(w(
-            "未接入：JSON、GH3036、GH3220、Lua",
-            "Unavailable: JSON, GH3036, GH3220, Lua",
-        )));
     let selected = panel.scope.index();
     let target = TARGETS[selected];
     let mut target_buttons = div().flex().flex_wrap().gap_2();
@@ -394,17 +527,17 @@ pub fn render(
         .flex_col()
         .gap_2()
         .child(target_buttons)
-        .child(Label::new(format!(
+        .child(plain(format!(
             "RX  {}   ·   TX  {}",
             target.rx,
             target.tx.unwrap_or(w("只读", "Read-only"))
         )))
-        .child(Label::new(format!(
+        .child(plain(format!(
             "{}  {active}     {}  {old}",
             w("生效", "Active"),
             w("上一版", "Previous")
         )))
-        .child(Label::new(w(
+        .child(plain(w(
             "选择绘图字段 · 未发布的修改不影响现有图源",
             "Select a field for plotting · drafts do not affect active sources",
         )))
@@ -458,14 +591,14 @@ pub fn render(
     }
     binding = binding.child(actions);
     if let Some(summary) = &panel.feedback {
-        binding = binding.child(Label::new(summary.clone()));
+        binding = binding.child(plain(summary.clone()));
     }
 
     let mut decode = div()
         .flex()
         .flex_col()
         .gap_2()
-        .child(Label::new(w(
+        .child(plain(w(
             "输入文本（使用 \\n 表示换行）或 HEX；试解不修改绑定或连接。",
             "Enter text (use \\n for line break) or HEX. Preview changes no binding or connection.",
         )))
@@ -498,7 +631,7 @@ pub fn render(
             div()
                 .text_sm()
                 .text_color(rgb(tokens.ink_muted))
-                .child(Label::new(msg.clone())),
+                .child(plain(msg.clone())),
         );
     }
     let state = panel.scope.state();
@@ -506,7 +639,7 @@ pub fn render(
         .flex()
         .flex_col()
         .gap_2()
-        .child(Label::new(w(
+        .child(plain(w(
             "STATUS? → status=OK   ·   RATE=1…1000（整数 Hz）→ rate=OK",
             "STATUS? → status=OK   ·   RATE=1…1000 (integer Hz) → rate=OK",
         )))
@@ -529,11 +662,11 @@ pub fn render(
                 })),
         );
     if let Some(bytes) = &panel.command_bytes {
-        command = command.child(Label::new(bytes.clone()));
+        command = command.child(plain(bytes.clone()));
     }
     if let Some(preview) = &panel.staged {
         command = command
-            .child(Label::new(format!(
+            .child(plain(format!(
                 "{}  /  {}   ·   r{}   →   {}",
                 preview.target.label,
                 preview.target.tx.unwrap_or("—"),
@@ -584,7 +717,7 @@ pub fn render(
             )
         ),
     };
-    command = command.child(Label::new(state_label));
+    command = command.child(plain(state_label));
     if let CommandState::Waiting { ticket, revision } = state {
         let mut controls = div().flex().flex_wrap().gap_2();
         for (id, label, elapsed, reply) in [
@@ -623,11 +756,15 @@ pub fn render(
             ),
             &tokens,
         ))
-        .child(card(
-            &tokens,
-            Some(w("协议库", "Catalog").into()),
-            catalog.into_any_element(),
-        ))
+        .child(
+            Button::new("proto-back-library")
+                .label(w("返回协议库", "Back to protocol library"))
+                .outline()
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.protocol_panel.editing = false;
+                    cx.notify();
+                })),
+        )
         .child(card(
             &tokens,
             Some(w("端点与路由", "Endpoints and routes").into()),
