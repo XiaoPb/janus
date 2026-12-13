@@ -882,6 +882,9 @@ impl Document {
         }
         let mut chart = self.draft.take().expect("draft verified");
         chart.error = None;
+        if self.linked {
+            chart.history.clone_from(&self.charts[0].history);
+        }
         chart.range = if self.linked || self.source.is_some() {
             self.charts[0].range
         } else {
@@ -912,6 +915,23 @@ impl Document {
         self.tick(0.);
         self.running &= playing;
         self.repeat = repeat;
+    }
+    pub fn set_linked(&mut self, linked: bool) {
+        if self.linked == linked {
+            return;
+        }
+        self.linked = linked;
+        if linked && let Some((lead, rest)) = self.charts.split_first_mut() {
+            // Undo must share one target after independent zooms.
+            // Y scales and trace edits stay local.
+            lead.selection = None;
+            for chart in rest {
+                chart.range = lead.range;
+                chart.history.clone_from(&lead.history);
+                chart.selection = None;
+            }
+            self.output = None;
+        }
     }
     pub fn undo(&mut self, id: usize) {
         let Some(previous) = self.charts[id].history.pop() else {
@@ -1475,6 +1495,39 @@ mod tests {
             input.columns = bad.into();
             assert!(input.parse().is_err())
         }
+    }
+    #[test]
+    fn linking_adopts_lead_x_history_but_preserves_local_y_and_unlinks_cleanly() {
+        let mut doc = Document::build(Import::sample().parse().unwrap());
+        doc.navigate(0, 100, 500);
+        doc.navigate(0, 150, 350);
+        doc.navigate(1, 200, 400);
+        doc.navigate(1, 250, 300);
+        doc.charts[1].scale = 2.;
+        doc.charts[1].selection = Some((260, 280));
+        doc.set_linked(true);
+        assert!(
+            doc.charts
+                .iter()
+                .all(|c| c.range == (150, 350) && c.selection.is_none())
+        );
+        doc.undo(1);
+        assert!(doc.charts.iter().all(|c| c.range == (100, 500)));
+        assert_eq!(doc.charts[1].scale, 2.);
+        assert!(doc.begin_chart());
+        doc.draft.as_mut().unwrap().assign(0);
+        assert!(doc.commit_chart());
+        doc.undo(2);
+        assert!(
+            doc.charts
+                .iter()
+                .all(|c| c.range == (0, 600) && c.history.is_empty())
+        );
+        doc.set_linked(false);
+        doc.navigate(1, 200, 300);
+        doc.undo(0);
+        assert_eq!(doc.charts[1].range, (200, 300));
+        assert_eq!(doc.charts[0].range, (0, 600));
     }
     #[test]
     fn viewport_anchors_and_seek_do_not_rewrite_raw_samples() {

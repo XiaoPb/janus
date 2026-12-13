@@ -3200,14 +3200,7 @@ pub fn render(
         .accessibility_label(link_name)
         .on_change(cx.listener(|app, v: &bool, _, cx| {
             if let Some(doc) = app.plot_workspace.current_mut() {
-                doc.linked = *v;
-                if *v {
-                    let range = doc.charts[0].range;
-                    for chart in &mut doc.charts {
-                        chart.range = range;
-                        chart.selection = None;
-                    }
-                }
+                doc.set_linked(*v);
                 cx.notify();
             }
         }));
