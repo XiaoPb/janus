@@ -17,6 +17,7 @@ const SCENES: &[&str] = &[
     "plot-config",
     "plot-config-acc",
     "plot-limit",
+    "plot-more",
     "plot-three",
     "plot-switch",
     "plot-switched",
@@ -127,6 +128,16 @@ fn stage_chart(doc: &mut Document, id: &str) -> bool {
         "plot-independent" => {
             doc.linked = false;
             doc.navigate(1, 100, 300);
+        }
+        "plot-more" => {
+            if !doc.begin_chart() {
+                return false;
+            }
+            let Some(draft) = doc.draft.as_mut() else {
+                return false;
+            };
+            draft.assign(2);
+            draft.assign(4);
         }
         "plot-three" => {
             doc.show_stats = false;
@@ -247,13 +258,7 @@ mod tests {
     use super::*;
     #[test]
     fn no_fallback_for_missing_scene() {
-        for id in [
-            "plot-failure",
-            "plot-ready",
-            "plot-more",
-            "plot-unknown",
-            "",
-        ] {
+        for id in ["plot-failure", "plot-ready", "plot-unknown", ""] {
             assert!(!PlotWorkspace::supports_scene(id));
         }
         assert_eq!(
@@ -290,6 +295,13 @@ mod tests {
                 "plot-zoom" => assert!(doc.charts.iter().all(|c| c.range == (100, 300))),
                 "plot-independent" => assert_ne!(doc.charts[0].range, doc.charts[1].range),
                 "plot-limit" => assert_eq!(doc.charts[0].lines.len(), 4),
+                "plot-more" => {
+                    assert_eq!(doc.charts.len(), 2);
+                    let draft = doc.draft.as_ref().unwrap();
+                    assert_eq!(draft.lines.len(), 2);
+                    assert_eq!(draft.lines[0].col, 2);
+                    assert_eq!(draft.lines[1].col, 4);
+                }
                 "plot-three" => assert_eq!(doc.charts.len(), 3),
                 "plot-indexed" => assert_eq!(doc.data.axis, Axis::Index),
                 _ => {}

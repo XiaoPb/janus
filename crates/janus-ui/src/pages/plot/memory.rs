@@ -706,6 +706,7 @@ impl Chart {
 pub(super) struct Document {
     pub data: Dataset,
     pub charts: Vec<Chart>,
+    pub draft: Option<Chart>,
     pub linked: bool,
     pub source: Option<Source>,
     pub paused: bool,
@@ -738,6 +739,7 @@ impl Document {
         Self {
             data,
             charts,
+            draft: None,
             linked: false,
             source: None,
             paused: false,
@@ -760,6 +762,43 @@ impl Document {
             repeat: false,
             follow: false,
         }
+    }
+    pub fn begin_chart(&mut self) -> bool {
+        if self.charts.len() >= 6 {
+            self.notice = Some("最多六张分图".into());
+            return false;
+        }
+        if self.draft.is_none() {
+            let mut draft = Chart::new(&self.data, std::iter::empty());
+            draft.height = 183.;
+            self.draft = Some(draft);
+        }
+        self.notice = None;
+        true
+    }
+    pub fn commit_chart(&mut self) -> bool {
+        let Some(draft) = self.draft.as_mut() else {
+            return false;
+        };
+        if draft.lines.is_empty() {
+            draft.error = Some("至少选择一个通道".into());
+            return false;
+        }
+        if self.charts.len() >= 6
+            || draft.lines.len() > MAX_TRACES
+            || draft.lines.iter().any(|l| l.col >= self.data.names.len())
+        {
+            return false;
+        }
+        let mut chart = self.draft.take().expect("draft verified");
+        chart.error = None;
+        chart.range = if self.linked || self.source.is_some() {
+            self.charts[0].range
+        } else {
+            self.data.extent()
+        };
+        self.charts.push(chart);
+        true
     }
     pub fn time_base(&self) -> Option<f64> {
         if self.source.is_some() {
@@ -1048,6 +1087,34 @@ mod tests {
         f.raw = "1,".repeat(64) + "1";
         f.header = false;
         assert!(f.parse().unwrap_err().contains("64"));
+    }
+    #[test]
+    fn add_chart_is_a_draft_until_commit() {
+        let mut d = Document::build(Import::sample().parse().unwrap());
+        d.charts[0].range = (10, 100);
+        d.linked = true;
+        assert!(d.begin_chart());
+        assert!(!d.commit_chart());
+        assert_eq!(d.charts.len(), 2);
+        let draft = d.draft.as_mut().unwrap();
+        for col in 0..5 {
+            draft.assign(col);
+        }
+        assert!(draft.error.is_some());
+        assert_eq!(draft.lines.len(), 4);
+        d.draft = None;
+        assert!(!d.commit_chart());
+        assert_eq!(d.charts.len(), 2);
+        d.begin_chart();
+        let draft = d.draft.as_mut().unwrap();
+        draft.assign(2);
+        draft.assign(4);
+        assert!(d.commit_chart());
+        assert!(!d.commit_chart());
+        assert_eq!(d.charts.len(), 3);
+        assert_eq!(d.charts[2].range, (10, 100));
+        assert_eq!(d.charts[2].lines[1].col, 4);
+        assert_eq!(d.charts[1].lines[0].col, 4);
     }
     #[test]
     fn replacing_a_line_is_a_local_transaction() {

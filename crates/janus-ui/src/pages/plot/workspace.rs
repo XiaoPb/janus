@@ -22,6 +22,7 @@ use gpui_kit::{
 };
 use std::{cell::Cell, collections::BTreeMap, rc::Rc, time::Duration};
 
+mod add_chart;
 mod parity;
 type Cx<'a> = Context<'a, JanusApp>;
 use std::path::PathBuf;
@@ -2876,15 +2877,10 @@ pub fn render(
         if en { "Add chart" } else { "添加图表" },
         cx,
         |w, _, _| {
-            let d = w.current_mut().unwrap();
-            if d.charts.len() < 6 {
-                let mut chart = Chart::new(&d.data, 0..1);
-                if d.linked {
-                    chart.range = d.charts[0].range;
-                }
-                d.charts.push(chart)
-            } else {
-                d.notice = Some("最多六张分图".into());
+            w.editor = None;
+            w.error = None;
+            if let Some(doc) = w.current_mut() {
+                doc.begin_chart();
             }
         },
     ));
@@ -2920,6 +2916,11 @@ pub fn render(
                 .text_color(rgb(t.danger))
                 .child(label(status(error, en))),
         );
+    }
+    if let Some(draft) = &d.draft {
+        return root
+            .child(add_chart::panel(d, draft, t, en, cx))
+            .into_any_element();
     }
     for id in 0..d.charts.len() {
         root = root.child(render_chart(id, d, w, y, t, en, cx));
