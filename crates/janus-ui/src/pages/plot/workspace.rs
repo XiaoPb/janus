@@ -37,6 +37,7 @@ pub struct PlotWorkspace {
     error: Option<String>,
     // The demo clock never calls a device or legacy parse_key_value path.
     clock: u64,
+    playback: u64,
 }
 impl PlotWorkspace {
     fn options_fields(file: &Import, window: &mut Window, cx: &mut Cx<'_>) -> [Field; 3] {
@@ -101,6 +102,7 @@ impl PlotWorkspace {
             editor: None,
             error: None,
             clock: 0,
+            playback: 0,
         }
     }
     pub fn active_tab(&self) -> usize {
@@ -241,6 +243,51 @@ impl PlotWorkspace {
                 }
                 cx.notify();
             });
+        })
+        .detach();
+    }
+    fn play(&mut self, cx: &mut Cx<'_>) {
+        let Some(doc) = &mut self.csv else { return };
+        self.playback += 1;
+        let generation = self.playback;
+        if doc.running {
+            doc.running = false;
+            return;
+        }
+        let Some(rate) = doc.time_base() else { return };
+        let (a, b) = doc.data.extent();
+        if doc.elapsed >= (b - a) as f64 / rate {
+            doc.elapsed = 0.;
+        }
+        doc.running = true;
+        doc.tick(0.);
+        cx.spawn(async move |this, cx| {
+            let mut last = std::time::Instant::now();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                let now = std::time::Instant::now();
+                let keep = this.update(cx, |app, cx| {
+                    let w = &mut app.plot_workspace;
+                    if w.playback != generation {
+                        return false;
+                    }
+                    let Some(doc) = &mut w.csv else { return false };
+                    if !doc.running {
+                        return false;
+                    }
+                    doc.tick((now - last).as_secs_f64());
+                    if w.active == 1 {
+                        cx.notify();
+                    }
+                    doc.running
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+                last = now;
+            }
         })
         .detach();
     }
@@ -662,6 +709,7 @@ fn render_chart(
             cx,
             move |w, _, _| {
                 let doc = w.current_mut().unwrap();
+                doc.running = false;
                 let (left, right) = doc.data.extent();
                 let step = (span / 4).max(1);
                 let range = match slug {
@@ -899,6 +947,44 @@ pub fn render(
                 d.paused = false;
                 d.latest()
             }));
+    }
+    if w.active == 1 {
+        if d.time_base().is_some() {
+            header = header
+                .child(label(format!("{:.2} s", d.elapsed)))
+                .child(button(
+                    "play",
+                    if d.running { "暂停" } else { "回放" },
+                    cx,
+                    |w, _, cx| w.play(cx),
+                ))
+                .child(button("stop", "停止", cx, |w, _, _| {
+                    if let Some(doc) = &mut w.csv {
+                        doc.stop()
+                    }
+                }))
+                .child(button("speed", format!("{}×", d.speed), cx, |w, _, _| {
+                    if let Some(doc) = &mut w.csv {
+                        doc.speed = if doc.speed >= 2. { 0.5 } else { doc.speed * 2. }
+                    }
+                }))
+                .child(button(
+                    "loop",
+                    if d.repeat {
+                        "循环 · 开"
+                    } else {
+                        "循环 · 关"
+                    },
+                    cx,
+                    |w, _, _| {
+                        if let Some(doc) = &mut w.csv {
+                            doc.repeat = !doc.repeat
+                        }
+                    },
+                ));
+        } else {
+            header = header.child(label("行号轴 · 设置采样率后可回放"))
+        }
     }
     header = header
         .child(button(

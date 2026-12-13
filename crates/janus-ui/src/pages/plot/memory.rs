@@ -576,6 +576,7 @@ pub(super) struct Document {
     pub generation: u64,
     pub output: Option<String>,
     pub running: bool,
+    pub elapsed: f64,
     pub speed: f64,
     pub repeat: bool,
     pub follow: bool,
@@ -596,10 +597,64 @@ impl Document {
             generation: 0,
             output: None,
             running: false,
+            elapsed: 0.,
             speed: 1.,
             repeat: false,
             follow: false,
         }
+    }
+    pub fn time_base(&self) -> Option<f64> {
+        if self.source.is_some() {
+            return None;
+        }
+        match self.data.axis {
+            Axis::Index => None,
+            Axis::Time { .. } => Some(NS as f64),
+            Axis::Regular { hz } => Some(hz),
+        }
+    }
+    pub fn stop(&mut self) {
+        self.running = false;
+        self.elapsed = 0.;
+        self.output = None;
+        for chart in &mut self.charts {
+            chart.range = self.data.extent();
+            chart.selection = None;
+        }
+    }
+    // All panels share one playhead. Time is relative to the first original
+    // coordinate, never a floating-point Unix timestamp.
+    pub fn tick(&mut self, seconds: f64) {
+        let Some(rate) = self.time_base() else {
+            self.running = false;
+            return;
+        };
+        if !self.running {
+            return;
+        }
+        let (start, end) = self.data.extent();
+        let duration = (end - start) as f64 / rate;
+        self.elapsed += seconds * self.speed;
+        if self.elapsed >= duration {
+            if self.repeat {
+                self.elapsed %= duration;
+            } else {
+                self.elapsed = duration;
+                self.running = false;
+            }
+        }
+        let hi = start
+            .saturating_add((self.elapsed * rate).floor() as i64)
+            .saturating_add(1)
+            .min(end);
+        let lo = hi
+            .saturating_sub(((rate * 10.).ceil() as i64).max(1))
+            .max(start);
+        for chart in &mut self.charts {
+            chart.range = (lo, hi);
+            chart.selection = None;
+        }
+        self.output = None;
     }
     pub fn live() -> Self {
         let mut d = Self::build(Dataset {
@@ -750,6 +805,33 @@ mod tests {
         a.assign(0);
         a.assign(4);
         assert_eq!(a.lines.last().unwrap().col, 4);
+    }
+    #[test]
+    fn playback_requires_real_time_and_respects_pause_loop_and_stop() {
+        let mut doc = Document::build(fixture().parse().unwrap());
+        doc.running = true;
+        doc.speed = 2.;
+        doc.tick(0.01);
+        assert_eq!(doc.charts[0].range, (0, 3));
+        doc.running = false;
+        doc.tick(1.);
+        assert_eq!(doc.charts[0].range, (0, 3));
+        doc.running = true;
+        doc.tick(0.05);
+        assert!(!doc.running);
+        doc.stop();
+        assert_eq!(doc.charts[0].range, (0, 5));
+        doc.running = true;
+        doc.repeat = true;
+        doc.tick(0.026);
+        assert!(doc.running);
+        assert_eq!(doc.charts[0].range, (0, 1));
+        let mut input = fixture();
+        input.rate.clear();
+        let mut unknown = Document::build(input.parse().unwrap());
+        unknown.running = true;
+        unknown.tick(0.05);
+        assert!(!unknown.running);
     }
     #[test]
     fn live_revision_race() {
