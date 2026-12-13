@@ -25,6 +25,7 @@ use std::{cell::Cell, collections::BTreeMap, rc::Rc, time::Duration};
 mod add_chart;
 mod choices;
 mod first_frame;
+mod fixed;
 mod parity;
 mod protocol_source;
 type Cx<'a> = Context<'a, JanusApp>;
@@ -139,6 +140,7 @@ pub struct PlotWorkspace {
     time: Field,
     offset: Field,
     editor: Option<Editor>,
+    fixed_editor: Option<fixed::Draft>,
     drag: Option<ChartDrag>,
     error: Option<String>,
     // The demo clock never calls a device or legacy parse_key_value path.
@@ -231,6 +233,7 @@ impl PlotWorkspace {
             time,
             offset,
             editor: None,
+            fixed_editor: None,
             drag: None,
             error: None,
             origins: BTreeMap::new(),
@@ -305,6 +308,7 @@ impl PlotWorkspace {
                     chart.channel_draft = None;
                 }
             }
+            self.fixed_editor = None;
             self.active = index;
             self.drag = None;
             self.editor = None;
@@ -2183,7 +2187,6 @@ fn render_chart(
     id: usize,
     d: &Document,
     w: &PlotWorkspace,
-    y: &YRangeInputs<'_>,
     t: Tokens,
     en: bool,
     cx: &mut Cx<'_>,
@@ -2266,6 +2269,7 @@ fn render_chart(
             },
             cx,
             move |w, _, _| {
+                w.fixed_editor = None;
                 let doc = w.current_mut().unwrap();
                 let opening = !doc.charts[id].configure;
                 for c in &mut doc.charts {
@@ -2286,6 +2290,7 @@ fn render_chart(
             },
             cx,
             move |w, _, _| {
+                w.fixed_editor = None;
                 let c = &mut w.current_mut().unwrap().charts[id];
                 c.offsets = !c.offsets;
                 c.configure = false;
@@ -2322,6 +2327,7 @@ fn render_chart(
                         w.editor = None;
                         w.error = None;
                         w.drag = None;
+                        w.fixed_editor = None;
                         if let Some(doc) = w.current_mut()
                             && doc.charts.len() > 1
                             && id < doc.charts.len()
@@ -2336,6 +2342,9 @@ fn render_chart(
     let mut body = card(t).px(px(12.)).py_2();
     if !c.offsets {
         body = body.child(header);
+    }
+    if let Some(draft) = w.fixed_editor.as_ref().filter(|d| d.owns(w.active, id)) {
+        body = body.child(draft.panel(t, en, cx));
     }
     if c.configure {
         if let Some((old, new)) = c.replacement {
@@ -2386,43 +2395,6 @@ fn render_chart(
                 }))
                 .child(add_chart::assignments(d, c, Some(id), t, en, cx));
         }
-        let mut axis = row();
-        if let (Some(min), Some(max)) = (y.min, y.max) {
-            let (lo, hi) = (min.clone(), max.clone());
-            axis = axis
-                .child(field(if en { "Y min" } else { "Y 下限" }, min, 76.))
-                .child(field(if en { "Y max" } else { "Y 上限" }, max, 76.))
-                .child(button(
-                    &format!("{prefix}-fixed"),
-                    if en { "Set" } else { "固定" },
-                    cx,
-                    move |w, _, cx| {
-                        let c = &mut w.current_mut().unwrap().charts[id];
-                        if let Some(range) =
-                            super::YRange::parse(&lo.read(cx).value(), &hi.read(cx).value())
-                                .and_then(|v| v.domain())
-                        {
-                            c.fixed = Some(range);
-                            c.scale = 1.;
-                            c.error = None;
-                        } else {
-                            c.error = Some("请输入有限数字，且 Y 下限小于上限".into());
-                        }
-                    },
-                ))
-                .child(button(
-                    &format!("{prefix}-auto"),
-                    if en { "Auto" } else { "自动" },
-                    cx,
-                    move |w, _, _| {
-                        let c = &mut w.current_mut().unwrap().charts[id];
-                        c.fixed = None;
-                        c.scale = 1.;
-                        c.error = None;
-                    },
-                ));
-        }
-        body = body.child(axis);
         if let Some(e) = &c.error {
             body = body.child(div().text_color(rgb(t.danger)).child(label(status(e, en))))
         }
@@ -2883,7 +2855,7 @@ fn render_chart(
 }
 pub fn render(
     context: &PageContext<'_>,
-    y: &YRangeInputs<'_>,
+    _y: &YRangeInputs<'_>,
     w: &PlotWorkspace,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
@@ -3158,6 +3130,7 @@ pub fn render(
                 if en { "Reset" } else { "复位" },
                 cx,
                 |w, _, _| {
+                    w.fixed_editor = None;
                     if let Some(doc) = w.current_mut() {
                         doc.reset_viewports();
                     }
@@ -3208,6 +3181,7 @@ pub fn render(
         cx,
         |w, _, _| {
             w.editor = None;
+            w.fixed_editor = None;
             w.error = None;
             if let Some(doc) = w.current_mut() {
                 doc.begin_chart();
@@ -3244,7 +3218,7 @@ pub fn render(
         d.chart_scroll.scroll_to_item(prior + index);
     }
     for id in 0..d.charts.len() {
-        root = root.child(render_chart(id, d, w, y, t, en, cx));
+        root = root.child(render_chart(id, d, w, t, en, cx));
     }
     if let Some(output) = &d.output {
         root = root.child(

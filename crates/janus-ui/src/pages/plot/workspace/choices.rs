@@ -52,10 +52,21 @@ fn trigger(key: String, text: String, hint: &str) -> Button {
 }
 
 pub(super) fn single(
-    mut button: Button,
+    button: Button,
     options: Vec<(String, bool, bool)>,
     cx: &mut Cx<'_>,
     set: impl Fn(&mut PlotWorkspace, usize) + 'static,
+) -> AnyElement {
+    single_in(button, options, cx, move |app, i, _, _| {
+        set(&mut app.plot_workspace, i)
+    })
+}
+
+fn single_in(
+    mut button: Button,
+    options: Vec<(String, bool, bool)>,
+    cx: &mut Cx<'_>,
+    set: impl Fn(&mut JanusApp, usize, &mut Window, &mut Cx<'_>) + 'static,
 ) -> AnyElement {
     let view = cx.entity().downgrade();
     let set = Rc::new(set);
@@ -73,9 +84,9 @@ pub(super) fn single(
                             PopupMenuItem::new(text.clone())
                                 .checked(*checked)
                                 .disabled(*disabled)
-                                .on_click(move |_, _, cx| {
+                                .on_click(move |_, window, cx| {
                                     let _ = view.update(cx, |app, cx| {
-                                        set(&mut app.plot_workspace, i);
+                                        set(app, i, window, cx);
                                         cx.notify();
                                     });
                                 }),
@@ -162,7 +173,7 @@ pub(super) fn axis(
     if id.is_some() {
         options.push((format!("{}…", labels[2]), index == 2, false));
     }
-    single(
+    single_in(
         trigger(
             format!("chart-{id:?}-axis"),
             labels[index].into(),
@@ -170,13 +181,12 @@ pub(super) fn axis(
         ),
         options,
         cx,
-        move |w, i| {
+        move |app, i, window, cx| {
+            let w = &mut app.plot_workspace;
+            w.fixed_editor = None;
             if i == 2 {
-                // Fixed bounds require validated numeric input, never guess a range.
-                if let (Some(d), Some(id)) = (w.current_mut(), id) {
-                    for (n, chart) in d.charts.iter_mut().enumerate() {
-                        chart.configure = n == id;
-                    }
+                if let Some(id) = id {
+                    fixed::begin(w, id, window, cx);
                 }
             } else if let Some(c) = target(w, id) {
                 c.fixed = None;
