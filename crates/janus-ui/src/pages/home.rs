@@ -15,8 +15,17 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
     let wide = area >= 760.;
     let roomy = area >= 910.;
     let word = |zh: &'static str, eg: &'static str| if en { eg } else { zh };
+    let paths = app.plot_workspace.recent_paths();
+    let no_recents = paths.is_empty() && app.input.recent.is_empty();
     let heading = if app.record_picker {
         word("选择记录会话", "Choose a recording session")
+    } else if no_recents
+        && !Route::ALL
+            .into_iter()
+            .filter(|r| r.is_device())
+            .any(|r| !app.devices_ui.tabs(r.key()).is_empty())
+    {
+        word("欢迎使用 Janus", "Welcome to Janus")
     } else {
         word("欢迎回来", "Welcome back")
     };
@@ -284,12 +293,25 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
             )
     };
     let mut recent = section(word("最近使用", "Recent in this session")).flex_1();
-    let paths = app.plot_workspace.recent_paths();
-    if paths.is_empty() && app.input.recent.is_empty() {
-        recent = recent.child(div().text_sm().text_color(rgb(t.ink_muted)).child(word(
-            "打开文件或连接成功后，最近项目会显示在这里。",
-            "Recent items appear after importing or connecting.",
-        )));
+    if no_recents {
+        recent = recent.child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(word("暂无最近记录", "No recent items")),
+                )
+                .child(div().text_sm().text_color(rgb(t.ink_muted)).child(word(
+                    "打开文件或创建连接后，可从这里继续。",
+                    "Open a file or connect a device to continue here later.",
+                ))),
+        );
     }
     for (i, path) in paths.into_iter().take(4).enumerate() {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
