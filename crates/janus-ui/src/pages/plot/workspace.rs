@@ -1631,7 +1631,7 @@ fn chart_canvas(
             let name = data.names[l.col].chars().take(16).collect::<String>();
             tip = tip.child(
                 div()
-                    .text_color(rgb(channel_color(&t, l.col)))
+                    .text_color(rgb(channel_color(&t, l.color)))
                     .child(format!("{name}   {raw}   ·   {stamp}")),
             );
         }
@@ -1745,7 +1745,7 @@ fn plot_frame(
     let mut scales = vec![];
     for line in c.lines.iter().filter(|l| l.visible) {
         let stats = data.window(line.col, c.range, line.delta).stats;
-        let color = channel_color(&t, line.col);
+        let color = channel_color(&t, line.color);
         scales.push((stats, color));
     }
     if c.fixed.is_some() || c.shared {
@@ -2128,48 +2128,7 @@ fn render_chart(
                     ),
             );
         } else {
-            let mut choices = row();
-            for (col, name) in d.data.names.iter().enumerate() {
-                let active = c.lines.iter().any(|l| l.col == col);
-                choices = choices.child(button(
-                    &format!("{prefix}-assign-{col}"),
-                    format!("{} {name}", if active { "−" } else { "+" }),
-                    cx,
-                    move |w, _, _| {
-                        w.editor = None;
-                        w.error = None;
-                        let doc = w.current_mut().unwrap();
-                        doc.charts[id].assign(col);
-                        doc.output = None;
-                    },
-                ));
-            }
-            body = body.child(choices);
-            if let Some(&candidate) = candidates.first() {
-                let mut replacements = row().gap_1();
-                for line in &c.lines {
-                    let old = line.col;
-                    replacements = replacements.child(button(
-                        &format!("{prefix}-swap-{old}"),
-                        format!(
-                            "{} {}",
-                            if en { "Replace" } else { "替换" },
-                            d.data.names[old]
-                        ),
-                        cx,
-                        move |w, _, _| {
-                            if let Some(doc) = w.current_mut() {
-                                doc.charts[id].draft_replacement(
-                                    old,
-                                    candidate,
-                                    doc.data.names.len(),
-                                );
-                            }
-                        },
-                    ));
-                }
-                body = body.child(replacements);
-            }
+            body = body.child(add_chart::assignments(d, c, Some(id), t, en, cx));
         }
         let mut axis = row().child(button(
             &format!("{prefix}-share"),
@@ -2363,7 +2322,7 @@ fn render_chart(
         let tag = format!("{prefix}-{col}");
         let name = &d.data.names[col];
         let stats = d.data.window(col, c.range, line.delta).stats;
-        let color = channel_color(&t, col);
+        let color = channel_color(&t, line.color);
         let mut metric = div()
             .flex()
             .items_center()
@@ -2424,7 +2383,7 @@ fn render_chart(
         let mut bar = row()
             .child(
                 div()
-                    .text_color(rgb(channel_color(&t, col)))
+                    .text_color(rgb(channel_color(&t, line.color)))
                     .child(label("●")),
             )
             .child(button(
@@ -2449,18 +2408,6 @@ fn render_chart(
                     }
                 },
             ));
-            if c.configure && c.lines[0].col != col {
-                bar = bar.child(button(
-                    &format!("{tag}-first"),
-                    if en { "Move first" } else { "置顶" },
-                    cx,
-                    move |w, _, _| {
-                        if let Some(doc) = w.current_mut() {
-                            doc.charts[id].promote(col);
-                        }
-                    },
-                ));
-            }
         }
         if line.visible && d.show_stats {
             bar = bar.child(label(stats.summary()));
@@ -2497,7 +2444,7 @@ fn render_chart(
                 doc.output = Some(text);
             },
         ));
-        if c.tools || c.configure && c.replacement.is_none() {
+        if c.tools && !c.configure {
             body = body.child(bar);
         }
         if let Some(selection) = c.selection.filter(|_| line.visible) {

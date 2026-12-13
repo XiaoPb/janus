@@ -551,6 +551,7 @@ impl Source {
 }
 #[derive(Debug, Clone)]
 pub(super) struct Line {
+    pub color: usize,
     pub col: usize,
     pub visible: bool,
     pub delta: i64,
@@ -559,6 +560,7 @@ impl Line {
     fn new(col: usize) -> Self {
         Self {
             col,
+            color: col,
             visible: true,
             delta: 0,
         }

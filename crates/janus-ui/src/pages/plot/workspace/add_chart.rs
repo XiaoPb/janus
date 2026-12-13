@@ -75,89 +75,8 @@ pub(super) fn panel(
                 "可见窗口 · 原始样本"
             })),
     );
-    let mut columns = div()
-        .id("draft-columns")
-        .max_h(px(234.))
-        .overflow_y_scroll()
-        .flex()
-        .flex_col();
-    for (col, name) in doc.data.names.iter().enumerate() {
-        let slot = draft.lines.iter().position(|l| l.col == col);
-        let axis = match (slot, en, draft.shared) {
-            (None, _, _) => "—".to_owned(),
-            (Some(_), true, true) => "Shared".into(),
-            (Some(_), false, true) => "共轴".into(),
-            (Some(i), _, false) => format!(
-                "{} {}",
-                match (en, i % 2) {
-                    (true, 0) => "Left",
-                    (true, _) => "Right",
-                    (false, 0) => "左轴",
-                    (false, _) => "右轴",
-                },
-                i / 2 + 1
-            ),
-        };
-        let units = if doc.is_example && matches!(name.as_str(), "Green" | "IR" | "Red" | "Blue") {
-            "ADC"
-        } else if doc.is_example && matches!(name.as_str(), "AccX" | "AccY" | "AccZ") {
-            "g"
-        } else {
-            name.strip_suffix(']')
-                .and_then(|s| s.rsplit_once('['))
-                .map_or("—", |(_, u)| u)
-        };
-        let control = button(
-            &format!("draft-select-{col}"),
-            format!(
-                "{} {}",
-                if slot.is_some() { "✓" } else { "+" },
-                name.chars().take(24).collect::<String>()
-            ),
-            cx,
-            move |w, _, _| {
-                if let Some(c) = w.current_mut().and_then(|d| d.draft.as_mut()) {
-                    c.assign(col);
-                }
-            },
-        )
-        .tooltip(name.clone());
-        let mut item = row()
-            .flex_none()
-            .border_b_1()
-            .border_color(rgb(t.line))
-            .child(div().w(px(210.)).child(if slot.is_some() {
-                control.primary()
-            } else {
-                control
-            }))
-            .child(div().w(px(65.)).child(units.to_owned()))
-            .child(div().w(px(88.)).child(axis))
-            .child(div().text_color(rgb(channel_color(&t, col))).child("●"));
-        if let Some(i) = slot {
-            item = item.child(div().flex_1()).child(button(
-                &format!("draft-visible-{col}"),
-                match (en, draft.lines[i].visible) {
-                    (true, true) => "Shown",
-                    (true, false) => "Hidden",
-                    (false, true) => "显示",
-                    (false, false) => "隐藏",
-                },
-                cx,
-                move |w, _, _| {
-                    if let Some(line) = w
-                        .current_mut()
-                        .and_then(|d| d.draft.as_mut())
-                        .and_then(|c| c.lines.iter_mut().find(|l| l.col == col))
-                    {
-                        line.visible = !line.visible;
-                    }
-                },
-            ));
-        }
-        columns = columns.child(item);
-    }
-    body = body.child(columns);
+    body = body.child(assignments(doc, draft, None, t, en, cx));
+
     if let Some(error) = &draft.error {
         body = body.child(div().text_color(rgb(t.danger)).child(
             if en && error == "至少选择一个通道" {
@@ -199,4 +118,170 @@ pub(super) fn panel(
             ),
     )
     .into_any_element()
+}
+
+fn target(w: &mut PlotWorkspace, id: Option<usize>) -> Option<&mut Chart> {
+    let doc = w.current_mut()?;
+    match id {
+        Some(i) => doc.charts.get_mut(i),
+        None => doc.draft.as_mut(),
+    }
+}
+
+pub(super) fn assignments(
+    doc: &Document,
+    draft: &Chart,
+    id: Option<usize>,
+    t: Tokens,
+    en: bool,
+    cx: &mut Cx<'_>,
+) -> AnyElement {
+    let total = doc.data.names.len();
+    let candidate = (0..total).find(|&col| !draft.lines.iter().any(|l| l.col == col));
+    let heading = row()
+        .text_sm()
+        .text_color(rgb(t.ink_muted))
+        .child(
+            div()
+                .w(px(165.))
+                .child(if en { "Channel" } else { "通道分配" }),
+        )
+        .child(div().w(px(65.)).child(if en { "Unit" } else { "单位" }))
+        .child(div().w(px(68.)).child(if en { "Axis" } else { "坐标轴" }))
+        .child(div().w(px(68.)).child(if en { "Color" } else { "线色" }))
+        .child(if en { "Visible" } else { "显示" });
+    let mut columns = div()
+        .id(SharedString::from(format!("assign-{id:?}")))
+        .max_h(px(234.))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col();
+    for (col, name) in doc.data.names.iter().enumerate() {
+        let slot = draft.lines.iter().position(|l| l.col == col);
+        let visible = slot
+            .filter(|&i| draft.lines[i].visible)
+            .map(|i| draft.lines[..i].iter().filter(|l| l.visible).count());
+        let axis = match (visible, en, draft.shared) {
+            (None, _, _) => "—".to_owned(),
+            (Some(_), true, true) => "Shared".into(),
+            (Some(_), false, true) => "共轴".into(),
+            (Some(i), _, false) => format!(
+                "{} {}",
+                match (en, i % 2) {
+                    (true, 0) => "Left",
+                    (true, _) => "Right",
+                    (false, 0) => "左轴",
+                    (false, _) => "右轴",
+                },
+                i / 2 + 1
+            ),
+        };
+        let units = if doc.is_example && matches!(name.as_str(), "Green" | "IR" | "Red" | "Blue") {
+            "ADC"
+        } else if doc.is_example && matches!(name.as_str(), "AccX" | "AccY" | "AccZ") {
+            "g"
+        } else {
+            name.strip_suffix(']')
+                .and_then(|s| s.rsplit_once('['))
+                .map_or("—", |(_, u)| u)
+        };
+        let control = button(
+            &format!("select-{id:?}-{col}"),
+            format!(
+                "{} {}",
+                if slot.is_some() { "✓" } else { "+" },
+                name.chars().take(16).collect::<String>()
+            ),
+            cx,
+            move |w, _, _| {
+                if let Some(c) = target(w, id) {
+                    c.assign(col);
+                }
+            },
+        )
+        .tooltip(name.clone());
+        let mut item = row()
+            .flex_none()
+            .border_b_1()
+            .border_color(rgb(t.line))
+            .child(div().w(px(165.)).child(if slot.is_some() {
+                control.primary()
+            } else {
+                control
+            }))
+            .child(div().w(px(65.)).child(units.to_owned()))
+            .child(div().w(px(68.)).child(axis));
+        if let Some(i) = slot {
+            let line = &draft.lines[i];
+            let key = format!("plot-assign-{id:?}-{col}");
+            let count = t.channel_palette().len();
+            item = item
+                .child(
+                    div().w(px(68.)).child(
+                        button(&format!("{key}-color"), "●  ›", cx, move |w, _, _| {
+                            if let Some(l) = target(w, id)
+                                .and_then(|c| c.lines.iter_mut().find(|l| l.col == col))
+                            {
+                                l.color = (l.color + 1) % count;
+                            }
+                        })
+                        .text_color(rgb(channel_color(&t, line.color)))
+                        .tooltip(if en {
+                            "Cycle line color"
+                        } else {
+                            "切换线色"
+                        }),
+                    ),
+                )
+                .child(
+                    Switch::new(SharedString::from(format!("{key}-visible")))
+                        .with_size(Size::Small)
+                        .checked(line.visible)
+                        .accessibility_label(format!("{} {name}", if en { "Show" } else { "显示" }))
+                        .on_change(cx.listener(move |app, b: &bool, _, cx| {
+                            if let Some(l) = target(&mut app.plot_workspace, id)
+                                .and_then(|c| c.lines.iter_mut().find(|l| l.col == col))
+                            {
+                                l.visible = *b;
+                                cx.notify()
+                            }
+                        })),
+                )
+                .child(div().flex_1());
+            if i != 0 {
+                item = item.child(button(
+                    &format!("{key}-first"),
+                    if en { "First" } else { "置首" },
+                    cx,
+                    move |w, _, _| {
+                        if let Some(c) = target(w, id) {
+                            c.promote(col);
+                        }
+                    },
+                ));
+            }
+            if id.is_some()
+                && let Some(new) = candidate
+            {
+                item = item.child(button(
+                    &format!("{key}-replace"),
+                    if en { "Replace" } else { "替换" },
+                    cx,
+                    move |w, _, _| {
+                        if let Some(c) = target(w, id) {
+                            c.draft_replacement(col, new, total);
+                        }
+                    },
+                ));
+            }
+        }
+        columns = columns.child(item);
+    }
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .child(heading)
+        .child(columns)
+        .into_any_element()
 }

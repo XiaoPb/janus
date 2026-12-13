@@ -13,7 +13,7 @@ pub(super) fn project(data: &Dataset, c: &Chart, t: Tokens, overview: bool) -> V
         .filter(|l| l.visible)
         .map(|l| {
             (
-                channel_color(&t, l.col),
+                channel_color(&t, l.color),
                 data.window(l.col, (a, b), l.delta),
             )
         })
@@ -150,6 +150,27 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn chart_style_follows_channel_not_slot_and_is_local_to_one_chart() {
+        let data = Import::picked("V,T,A\n1,2,3\n4,5,6".into())
+            .parse()
+            .unwrap();
+        let mut c = Chart::new(&data, 0..2);
+        let other = Chart::new(&data, 0..2);
+        c.lines[1].color = 3;
+        c.lines[0].visible = false;
+        c.promote(1);
+        for overview in [false, true] {
+            let traces = project(&data, &c, Tokens::LIGHT, overview);
+            assert_eq!(traces.len(), 1);
+            assert_eq!(traces[0].color, channel_color(&Tokens::LIGHT, 3));
+        }
+        assert!(other.lines[0].visible);
+        assert_eq!(other.lines[1].color, 1);
+        assert!(c.draft_replacement(1, 2, 3));
+        assert!(c.apply_replacement(3));
+        assert_eq!(c.lines[0].color, 2);
+    }
     #[test]
     fn png_pixel_matches_shift_and_never_connects_missing_samples() {
         let data = Import::picked("V,T\n1,0\n,0\n1,0\n1,0".into())
