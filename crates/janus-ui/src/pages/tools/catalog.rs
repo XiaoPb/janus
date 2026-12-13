@@ -32,7 +32,15 @@ fn example(tool: Tool, en: bool, t: Tokens) -> (&'static str, &'static str, u32)
                 0x7450ce
             },
         ),
-        Rate => ("115,200 baud", "+0.64%", t.ok),
+        Rate => (
+            if en {
+                "8 MHz / 69 · 115,200"
+            } else {
+                "8 MHz / 总分频 69 · 115,200"
+            },
+            "+0.64%",
+            t.ok,
+        ),
         Timer => (if en { "Paused" } else { "已暂停" }, "00:12:34.560", t.warn),
         Codec => (
             "Hi  /  UTF-8",
@@ -214,18 +222,43 @@ fn gateway(en: bool, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
                 .gap_2()
                 .min_h(px(46.))
                 .child(
-                    go(
-                        "device-tools",
-                        0,
-                        DeviceCatalog,
-                        if en {
+                    div()
+                        .id("device-tools")
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .h(px(32.))
+                        .rounded_md()
+                        .bg(rgb(Tokens::LIGHT.accent))
+                        .text_color(rgb(0xffffff))
+                        .role(Role::Button)
+                        .tab_index(0)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(0x005da6)))
+                        .focus(move |s| s.border_2().border_color(rgb(t.ink)))
+                        .on_click(
+                            cx.listener(|app, _, w, cx| app.toolbox.open(DeviceCatalog, 0, w, cx)),
+                        )
+                        .on_key_down(cx.listener(|app, e: &KeyDownEvent, w, cx| {
+                            if matches!(e.keystroke.key.as_str(), "enter" | "space")
+                                && !e.is_held
+                                && e.keystroke.modifiers == Modifiers::default()
+                            {
+                                app.toolbox.open(DeviceCatalog, 0, w, cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .child(if en {
                             "View jobs"
                         } else {
                             "查看设备任务"
-                        },
-                        cx,
-                    )
-                    .primary(),
+                        })
+                        .child(
+                            icon("Right", IconId::Expand)
+                                .size(px(16.))
+                                .text_color(rgb(0xffffff)),
+                        ),
                 )
                 .child(go(
                     "tool-logs",
