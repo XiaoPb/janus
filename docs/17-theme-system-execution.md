@@ -30,7 +30,7 @@
   "schemaVersion": 1,
   "id": "azure",
   "label": { "zh-CN": "海蓝", "en": "Azure" },
-  "material": "acrylic",
+  "material": "mica_alt",
   "variants": {
     "light": { "base": "snow", "accent": "#1265D7", "background": "#DFEEFF" },
     "dark":  { "base": "ink",  "accent": "#85BDFF", "background": "#152434" }
@@ -38,7 +38,7 @@
 }
 ~~~
 
-- 每个主题包必须同时提供 light、dark。发行目录至少保留六个主题族：`janus`（Snow/Ink）、`slate`、`azure`、`jade`、`violet`、`amber`。分别建议默认 Solid、Mica Alt、Acrylic、Glass、Mica、Mica；历史预设导入时保留原有材质覆盖，不以新默认覆盖旧选择。自定义是复制后可编辑的主题，不能改写内置资源；高对比是跨主题策略，可直接从原高对比卡启用，不重复造一份互斥主题。
+- 每个主题包必须同时提供 light、dark。发行目录至少保留六个主题族：`janus`（Snow/Ink）、`slate`、`azure`、`jade`、`violet`、`amber`。分别建议默认 Solid、Mica Alt、Mica Alt、Glass、Mica、Mica；历史预设导入时保留原有材质覆盖，不以新默认覆盖旧选择。自定义是复制后可编辑的主题，不能改写内置资源；高对比是跨主题策略，可直接从原高对比卡启用，不重复造一份互斥主题。
 - `base` 只允许指向内嵌 Snow/Ink 对应模式，禁止路径、URL、递归继承、脚本和远程资源。变体可选 `colors`（预定义键白名单：背景、表面、正文、次级、边界、重点色前景/悬停/按下、选区、焦点、成功、提醒、错误等语义，实际清单在 Schema 固定），`chart`（8 个通道色）。缺省项从基色推导，禁止同一语义既有专用键又在 colors 重复。颜色仅 `#RRGGBB`；不得通过 alpha 绕过对比判定。
 - 主题 id 按 `^[a-z][a-z0-9-]{0,47}$`，碰撞拒绝或另存新 ID，不以本地化名称定位。UTF-8、单文件至多 64 KiB、限定字段和层级；未知版本、重复键、未知色名、缺变体、越界、重复 id、无法满足对比均拒绝并定位 JSON 字段。导入只在本地校验和预览，明确确认后再写；导出只含可移植主题，不含用户目录、设备/历史、凭据、MCP、窗口内容或本机能力。自定义包作不可变版本保存，本机引用 id + 内容摘要；先写包成功再提交偏好引用，失败不产生悬空引用，原快照可恢复。
 
@@ -85,7 +85,17 @@
 
 ## 4. 窗口材质边界（TH-03）
 
-将 `requestedMaterial`、`effectiveMaterial`、`provider`、`fallbackReason` 分开。设置显示五项：纯色 Solid、云母 Mica、云母变体 Mica Alt、亚克力 Acrylic、玻璃 Glass。Glass 是产品命名，具体呈现取决于原生适配评估；若为应用绘制效果应标明「应用内玻璃」，不能称 Windows 原生玻璃，也不能复用同一透明色冒充五种效果。不得以调用成功或标题栏换色认定系统材质已生效。
+将 `requestedMaterial`、`effectiveMaterial`、`provider`、`fallbackReason` 分开。技术基线为 gpui-kit → gpui-pre / gpui-pre-windows 0.3.16。先验证窗口交换链与根表面的透明合成能力，再接入目标 HWND；`appears_transparent` 仅涉及装饰，不证明内容层透明。若后端不具备透明合成条件，必须明确回退，不能以调用成功、标题栏换色或半透明色块认定系统材质生效。
+
+| 设置项 | 实施策略与边界 |
+|---|---|
+| 纯色 Solid | 支持系统背景属性时显式 `DWMSBT_NONE`，不能用 AUTO；其余平台使用不透明应用表面，清理上一种效果 |
+| 云母 Mica | Windows 11 build 22621+，`DWMWA_SYSTEMBACKDROP_TYPE` → `DWMSBT_MAINWINDOW` |
+| 云母变体 Mica Alt | 同一公开属性 → `DWMSBT_TABBEDWINDOW`，验证双行标题栏与 Tab 下的真实层次 |
+| 亚克力 Acrylic | 同一公开属性 → `DWMSBT_TRANSIENTWINDOW`，系统将其用于临时窗口；Janus 主窗口仅明确选择后启用，不作默认。导入或迁移保留请求，不静默升级为原生透视效果。不得采用私有 CompositionAttribute，也不得将 GPUI 的 Blurred 标为原生亚克力 |
+| 玻璃 Glass | 明确标记「应用内玻璃」，以应用内渐变、高光边缘与不透明阅读层构成独立效果；不得截取桌面，不承诺背景模糊。Windows 8 起旧版模糊 API 不再产生相应模糊效果 |
+
+平台依据：[Microsoft 系统背景类型与最低版本](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwm_systembackdrop_type)、[窗口属性](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute)、[旧版模糊接口限制](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/nf-dwmapi-dwmenableblurbehindwindow)。对于原生请求，在日志中区分不支持、未获显式启用、透明合成不可用、系统策略限制、调用失败和属性已设置但视觉未证实；至少记录生效提供者、属性返回值及必要的属性回读。属性回读与视觉证据不可互相替代。
 
 优先保证文字和操作区域可读。材质仅放在受控背景层；终端、表格、图表和弹层可用不透明阅读表面，标题栏、侧栏、工作区保持层次。系统不支持、禁透明、高对比、远程限制或渲染失败时回退可读的 Solid，记录原因。原生与模拟的支持范围、允许的 API、版本和失焦表现按技术评估逐项验收；恢复可用时按原请求重新渲染。禁止修改用户系统透明度、壁纸或对比度开关来制造测试结果。
 
