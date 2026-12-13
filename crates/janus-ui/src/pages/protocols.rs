@@ -341,33 +341,37 @@ pub fn render(
     }
     let selected = panel.scope.index();
     let target = TARGETS[selected];
-    let mut target_buttons = div().flex().flex_wrap().gap_2();
-    for (i, t) in TARGETS.iter().enumerate() {
-        let prefix = if i == selected { "●  " } else { "" };
-        target_buttons = target_buttons.child(
-            Button::new(format!("protocol-target-{i}"))
-                .label(format!("{prefix}{}", t.label))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.protocol_panel.select(i);
-                    cx.notify();
-                })),
-        );
-    }
     let expect = panel.scope.version();
-    let mut fields = div().flex().flex_wrap().gap_2();
-    for field in Field::ALL {
-        let prefix = if field == panel.field { "● " } else { "" };
-        fields = fields.child(
-            Button::new(format!("protocol-field-{}", field.key()))
-                .label(format!("{prefix}{} · {}", field.key(), field.unit()))
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.protocol_panel.field = field;
-                    app.protocol_panel.reset_command();
-                    app.protocol_panel.feedback = None;
-                    cx.notify();
-                })),
-        );
-    }
+    let target_choice = super::choice::choice(
+        "protocol-target",
+        w("目标设备", "Target"),
+        Some(selected),
+        TARGETS
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (i, t.label.to_owned()))
+            .collect(),
+        |app, i| app.protocol_panel.select(i),
+        cx,
+    );
+    let fields = super::choice::choice(
+        "protocol-field",
+        w("绘图字段", "Plot field"),
+        Some(panel.field),
+        Field::ALL
+            .into_iter()
+            .map(|f| (f, format!("{} · {}", f.key(), f.unit())))
+            .collect(),
+        move |app, field| {
+            let p = &mut app.protocol_panel;
+            if p.scope.index() == selected && p.scope.version() == expect {
+                p.field = field;
+                p.reset_command();
+                p.feedback = None;
+            }
+        },
+        cx,
+    );
     let active = panel
         .scope
         .current()
@@ -391,7 +395,7 @@ pub fn render(
         .flex()
         .flex_col()
         .gap_2()
-        .child(target_buttons)
+        .child(target_choice)
         .child(plain(format!(
             "RX  {}   ·   TX  {}",
             target.rx,

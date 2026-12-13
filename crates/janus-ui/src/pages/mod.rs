@@ -4,6 +4,7 @@
 //! state, so switching routes is free and the service stays the single source of
 //! truth.
 
+mod choice;
 pub mod connect;
 pub mod plot;
 pub mod settings;

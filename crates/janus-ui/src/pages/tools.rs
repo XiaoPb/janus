@@ -17,7 +17,9 @@ use gpui_kit::{
     },
     component::{
         button::{Button, ButtonVariants},
+        checkbox::Checkbox,
         input::Input,
+        menu::{DropdownMenu, PopupMenuItem},
     },
     *,
 };
@@ -85,11 +87,17 @@ pub struct Toolbox {
     tick: Option<Task<()>>,
     jobs: MockJobs,
     sim: simulation::Sim,
-    record_targets: Vec<(crate::Route, u64, String)>,
     segment: Option<Segment>,
     frame: Option<usize>,
 }
 impl Toolbox {
+    fn select_sample(&mut self, segment: Segment) {
+        if self.segment != Some(segment) {
+            self.segment = Some(segment);
+            self.frame = None;
+        }
+    }
+
     /// Navigate to a real tool; do not enqueue or simulate a successful job.
     pub fn stage_scene(
         &mut self,
@@ -183,52 +191,62 @@ fn go(
         .on_click(cx.listener(move |this, _, window, cx| this.toolbox.open(tool, 0, window, cx)))
 }
 #[inline(never)]
-fn record_picker(en: bool, tb: &Toolbox, cx: &mut Context<JanusApp>) -> Div {
-    let tr = |s| labels::label(en, s);
-    let mut row = div().flex().gap_2().flex_wrap().child(
+fn record_picker(en: bool, cx: &mut Context<JanusApp>) -> Div {
+    use crate::components::app_icon::{Icon, IconId};
+    let view = cx.entity().downgrade();
+    div().flex().child(
         Button::new("record-target")
-            .primary()
-            .label(tr("前往会话记录"))
-            .on_click(cx.listener(|app, _, _, cx| {
-                app.toolbox.record_targets = crate::Route::ALL
-                    .into_iter()
-                    .filter(|r| r.is_device())
-                    .flat_map(|route| {
-                        app.devices_ui
-                            .tabs(route.key())
-                            .into_iter()
-                            .map(move |(id, label)| (route, id, label))
-                    })
-                    .collect();
-                if app.toolbox.record_targets.is_empty() {
-                    app.open_record_panel(cx);
-                }
-                cx.notify();
-            })),
-    );
-    for (i, (route, id, label)) in tb.record_targets.iter().enumerate() {
-        let route = *route;
-        let id = *id;
-        row = row.child(
-            Button::new(("record-session", i))
-                .label(format!("{} · {label} · #{id}", route.key()))
-                .outline()
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    let kind = route.key();
-                    let valid = app.devices_ui.tabs(kind).iter().any(|t| t.0 == id);
-                    app.toolbox.record_targets.clear();
-                    if valid {
-                        app.goto(route);
-                        app.devices_ui.select_tab(kind, Some(id));
-                        app.devices_ui.open_record_panel(kind);
-                    } else {
-                        app.open_record_panel(cx);
+            .outline()
+            .label(labels::label(en, "前往会话记录"))
+            .child(Icon::new(IconId::Expand).size(px(14.)))
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, cx| {
+                let Some(app) = view.upgrade() else {
+                    return menu;
+                };
+                let app = app.read(cx);
+                menu = menu.max_h(px(216.)).max_w(px(320.)).scrollable(true);
+                let mut empty = true;
+                for route in crate::Route::ALL.into_iter().filter(|r| r.is_device()) {
+                    for (id, label) in app.devices_ui.tabs(route.key()) {
+                        empty = false;
+                        let view = view.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(format!(
+                                "{} · #{id} · {label}",
+                                route.title(app.language)
+                            ))
+                            .on_click(move |_, _, cx| {
+                                let _ = view.update(cx, |app, cx| {
+                                    let kind = route.key();
+                                    if app.devices_ui.tabs(kind).iter().any(|t| t.0 == id) {
+                                        app.goto(route);
+                                        app.devices_ui.select_tab(kind, Some(id));
+                                        app.devices_ui.open_record_panel(kind);
+                                        cx.notify();
+                                    } else {
+                                        app.open_record_panel(cx);
+                                    }
+                                });
+                            }),
+                        );
                     }
-                    cx.notify();
-                })),
-        );
-    }
-    row
+                }
+                if empty {
+                    let view = view.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(if en {
+                            "No sessions · Open picker"
+                        } else {
+                            "暂无会话 · 打开选择器"
+                        })
+                        .on_click(move |_, _, cx| {
+                            let _ = view.update(cx, |app, cx| app.open_record_panel(cx));
+                        }),
+                    );
+                }
+                menu
+            }),
+    )
 }
 #[inline(never)]
 fn simulation_controls(en: bool, tb: &Toolbox, t: &Tokens, cx: &mut Context<JanusApp>) -> Div {
@@ -251,39 +269,35 @@ fn simulation_controls(en: bool, tb: &Toolbox, t: &Tokens, cx: &mut Context<Janu
         .into_iter()
         .enumerate()
         {
-            let b = Button::new(("preflight", i))
-                .label(format!(
-                    "{} {title}",
-                    if tb.sim.checks[i] { "✓" } else { "○" }
-                ))
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    let sim = &mut app.toolbox.sim;
-                    sim.checks[i] = !sim.checks[i];
-                    sim.status = None;
-                    cx.notify();
-                }));
-            checks = checks.child(if tb.sim.checks[i] {
-                b.primary()
-            } else {
-                b.outline()
-            });
+            checks = checks.child(
+                Checkbox::new(("preflight", i))
+                    .label(title)
+                    .checked(tb.sim.checks[i])
+                    .on_change(cx.listener(move |app, checked: &bool, _, cx| {
+                        app.toolbox.sim.checks[i] = *checked;
+                        app.toolbox.sim.status = None;
+                        cx.notify();
+                    })),
+            );
         }
         panel = panel.child(checks);
     }
     if tool == Batch {
-        panel = panel.child(
-            Button::new("rounds")
-                .label(if en {
-                    format!("Simulated rounds: {} ›", tb.sim.rounds + 1)
-                } else {
-                    format!("模拟循环 {} 轮 ›", tb.sim.rounds + 1)
-                })
-                .outline()
-                .on_click(cx.listener(|app, _, _, cx| {
-                    app.toolbox.sim.rounds = (app.toolbox.sim.rounds + 1) % 3;
-                    cx.notify()
-                })),
-        );
+        panel = panel.child(super::choice::choice(
+            "rounds",
+            if en {
+                "Simulated rounds"
+            } else {
+                "模拟轮数"
+            },
+            Some(tb.sim.rounds),
+            (0..3).map(|i| (i, (i + 1).to_string())).collect(),
+            |app, i| {
+                app.toolbox.sim.rounds = i;
+                app.toolbox.sim.status = None;
+            },
+            cx,
+        ));
     }
     if let Some(msg) = tb.sim.status {
         panel = panel.child(note(t, tr(msg)));
@@ -495,7 +509,7 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
         }
         Record => {
             body = body
-                .child(record_picker(en, tb, cx))
+                .child(record_picker(en, cx))
                 .child(note(
                     t,
                     tr("只打开目标记录面板或选择目标，不自动启动录制。"),
@@ -505,8 +519,7 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
                     t,
                     tr("虚拟源只读，不发送历史 TX；数值样本仍须经协议解码。真实文件校验未接入。"),
                 ));
-            let mut options = div().flex().flex_wrap().gap_2();
-            for (i, (segment, label)) in [
+            let samples = [
                 (Segment::VerifiedFixture, tr("原始 · 校验通过")),
                 (Segment::TextOnly, tr("文本")),
                 (Segment::Incomplete, tr("缺索引")),
@@ -514,22 +527,16 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
                 (Segment::UnknownVersion, tr("未知版本")),
             ]
             .into_iter()
-            .enumerate()
-            {
-                let b = Button::new(("fixture", i))
-                    .label(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toolbox.segment = Some(segment);
-                        this.toolbox.frame = None;
-                        cx.notify()
-                    }));
-                options = options.child(if tb.segment == Some(segment) {
-                    b.primary()
-                } else {
-                    b.outline()
-                });
-            }
-            body = body.child(options);
+            .map(|(seg, label)| (seg, label.to_owned()))
+            .collect();
+            body = body.child(super::choice::choice(
+                "fixture",
+                if en { "Replay sample" } else { "回放样本" },
+                tb.segment,
+                samples,
+                |app, seg| app.toolbox.select_sample(seg),
+                cx,
+            ));
             if let Some(seg) = tb.segment {
                 match seg.replay() {
                     Err(err) => body = body.child(note(t, tr(err))),
@@ -624,5 +631,32 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
             .into_any_element()
     } else {
         content.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::{Segment, Toolbox};
+    #[test]
+    fn changing_sample_discards_frame_but_reselection_does_not() {
+        let mut tb = Toolbox {
+            segment: Some(Segment::VerifiedFixture),
+            frame: Some(1),
+            ..Default::default()
+        };
+        tb.select_sample(Segment::VerifiedFixture);
+        assert_eq!(tb.frame, Some(1));
+        for sample in [
+            Segment::TextOnly,
+            Segment::Incomplete,
+            Segment::Corrupt,
+            Segment::UnknownVersion,
+            Segment::VerifiedFixture,
+        ] {
+            tb.frame = Some(1);
+            tb.select_sample(sample);
+            assert_eq!(tb.segment, Some(sample));
+            assert_eq!(tb.frame, None);
+        }
     }
 }
