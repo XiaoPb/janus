@@ -9,7 +9,7 @@ enum Fixture {
     Home(bool),
     Entry(Route),
     Session(Route),
-    Tool(usize),
+    Tool,
     Setting(usize),
 }
 
@@ -31,17 +31,9 @@ fn fixture(id: &str) -> Option<Fixture> {
         "ble" => Session(Ble),
         "tcp" => Session(Tcp),
         "mqtt" => Session(Mqtt),
-        "tools-hex" => Tool(0),
-        "tools-crc" => Tool(1),
-        "tools-baud" => Tool(2),
-        "tools-timer" => Tool(3),
-        "tools-codec" => Tool(4),
-        "tools-record" => Tool(5),
-        "tools-queue" => Tool(6),
-        "tools-ota" => Tool(7),
-        "tools-factory" => Tool(8),
-        "tools-loopback" => Tool(9),
-        "tools-batch" => Tool(10),
+        "tools-hex" | "tools-crc" | "tools-baud" | "tools-timer" | "tools-codec"
+        | "tools-record" | "tools-queue" | "tools-ota" | "tools-factory" | "tools-loopback"
+        | "tools-batch" | "tools-device" => Tool,
         "settings-language" => Setting(1),
         "settings-terminal" => Setting(2),
         "settings-serial" => Setting(3),
@@ -80,13 +72,13 @@ pub(crate) fn stage(
             app.goto(route);
             app.devices_ui.smoke_open_session(route.key(), window, cx)
         }
-        Fixture::Tool(index) => {
+        Fixture::Tool => {
             app.goto(Route::Tools);
-            app.toolbox.smoke_select_tool(index, window, cx)
+            app.toolbox.stage_scene(id, window, cx)
         }
-        Fixture::Setting(index) => {
+        Fixture::Setting(_) => {
             app.goto(Route::Settings);
-            app.preferences.smoke_select_category(index)
+            app.preferences.stage_scene(id)
         }
     };
     cx.notify();

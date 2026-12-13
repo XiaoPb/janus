@@ -774,6 +774,7 @@ impl JanusApp {
 }
 impl Render for JanusApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.devices_ui.ensure_searches(window, cx);
         if self.route.is_device() {
             let tabs = self.tabs();
             if let Some((_, name)) = tabs.items.iter().find(|(id, _)| Some(*id) == tabs.selected) {
