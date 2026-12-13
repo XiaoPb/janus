@@ -1710,9 +1710,11 @@ impl MetricGrid {
         cells
     }
     fn width(self, i: usize) -> f32 {
-        // Consolas at 11 logical px plus rounding room; separate space
-        // for the count caption or a two-character CJK label / English Diff.
-        (if i == 0 { 12. } else { 26. }) + self.0[i] as f32 * 6.5
+        // Consolas at 12 logical px (~6.6 px per digit); the caption
+        // reservation also covers the fractional advance of nine digits.
+        (if i == 0 { 12. } else { 26. })
+            + self.0[i].min(9) as f32 * 6.5
+            + self.0[i].saturating_sub(9) as f32 * 6.6
     }
     fn append(self, mut row: gpui_kit::Div, cells: MetricCells, muted: u32) -> gpui_kit::Div {
         for (i, (caption, value)) in cells.into_iter().enumerate() {
@@ -1721,6 +1723,8 @@ impl MetricGrid {
                     .flex()
                     .flex_none()
                     .w(px(self.width(i)))
+                    .min_h(px(18.))
+                    .line_height(px(18.))
                     .justify_between()
                     .items_center()
                     .text_size(px(11.))
@@ -1729,6 +1733,8 @@ impl MetricGrid {
                         div()
                             .flex_none()
                             .font_family("Consolas")
+                            .text_size(px(12.))
+                            .line_height(px(18.))
                             .whitespace_nowrap()
                             .child(value),
                     ),
@@ -1739,6 +1745,7 @@ impl MetricGrid {
 }
 fn metric_row() -> gpui_kit::Div {
     div()
+        .min_h(px(18.))
         .flex()
         .items_center()
         .flex_wrap()
@@ -3058,7 +3065,7 @@ mod csv_tab_tests {
                         let (caption, value) = &cells[i];
                         let label = if i == 0 { 8. } else { 22. };
                         assert!(!caption.is_empty());
-                        assert!(label + value.chars().count() as f32 * 6.5 <= width);
+                        assert!(label + value.chars().count() as f32 * 6.6 <= width);
                         if x + width > available {
                             x = 0.;
                         }
