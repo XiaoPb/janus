@@ -70,6 +70,7 @@ pub struct JanusApp {
     route: Route,
     language: Language,
     theme: ThemeMode,
+    system_theme: ThemeMode,
     views: HashMap<DeviceId, DeviceView>,
     plot_paused: bool,
     last_error: Option<String>,
@@ -90,7 +91,7 @@ pub struct JanusApp {
     plot_y_max_input: Entity<InputState>,
     plot_y_error: Option<String>,
     /// Sidebar collapsed state
-    layout_probe:Option<state::layout::LayoutProbe>,
+    layout_probe: Option<state::layout::LayoutProbe>,
     rail: state::navigation::Rail,
     preferences: pages::settings::Preferences,
     toolbox: pages::tools::Toolbox,
@@ -126,10 +127,17 @@ impl JanusApp {
             pages::settings::Preferences::load_local()
         };
         let startup = preferences.applied();
-        let theme = startup.theme_mode();
+        let requested_theme = startup.theme_mode();
+        let system_theme = theme_for_appearance(window.appearance());
+        let theme = resolve_theme(requested_theme, system_theme);
+        cx.observe_window_appearance(window, |this, window, cx| {
+            this.system_theme = theme_for_appearance(window.appearance());
+            this.refresh_effective_theme(cx);
+        })
+        .detach();
         let language = startup.language();
         let settings = service.settings_mut();
-        settings.set_theme_mode(theme);
+        settings.set_theme_mode(requested_theme);
         settings.set_language(language);
         settings.set_font_size(startup.size);
         settings.set_data_path(startup.path.clone());
@@ -199,6 +207,7 @@ impl JanusApp {
             route: Route::Home,
             language,
             theme,
+            system_theme,
             views: HashMap::new(),
             plot_paused: false,
             last_error: None,
@@ -218,7 +227,7 @@ impl JanusApp {
             plot_y_min_input: cx.new(|cx| InputState::new(window, cx).placeholder("min")),
             plot_y_max_input: cx.new(|cx| InputState::new(window, cx).placeholder("max")),
             plot_y_error: None,
-            layout_probe:None,
+            layout_probe: None,
             rail: Default::default(),
             preferences,
             toolbox: Default::default(),
@@ -573,12 +582,18 @@ impl JanusApp {
     }
 
     pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
-        self.theme = mode;
-        let settings = self.service.settings_mut();
-        settings.set_theme_mode(mode);
-        settings.save();
-        theme::apply(cx, mode);
+        self.service.settings_mut().set_theme_mode(mode);
+        self.refresh_effective_theme(cx);
         cx.notify();
+    }
+
+    fn refresh_effective_theme(&mut self, cx: &mut Context<Self>) {
+        let resolved = resolve_theme(self.service.settings().theme_mode(), self.system_theme);
+        if self.theme != resolved {
+            self.theme = resolved;
+            theme::apply(cx, resolved);
+            cx.notify();
+        }
     }
 
     pub fn set_language_choice(&mut self, language: Language, cx: &mut Context<Self>) {
@@ -750,17 +765,48 @@ impl JanusApp {
 }
 impl Render for JanusApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(probe)=&self.layout_probe {
+        let applied = self.preferences.applied();
+        self.plot_workspace.set_new_document_defaults(
+            applied.skip,
+            applied.header,
+            applied.stats,
+            applied.linked,
+            u32::from(applied.window),
+        );
+        self.plot_workspace
+            .sync_sources(self.protocol_panel.plot_sources());
+        if let Some(probe) = &self.layout_probe {
             // Hidden native windows may report the monitor size, not the requested client size.
             // Exercise the actual GPUI subtree within an explicit test viewport.
-            let (width,height)=probe.1;
-            probe.observe(div(),0,state::layout::Part::Shell).w(px(width)).h(px(height)).flex_shrink_0().child(self.render_shell(window,cx)).into_any_element()
+            let (width, height) = probe.1;
+            probe
+                .observe(div(), 0, state::layout::Part::Shell)
+                .w(px(width))
+                .h(px(height))
+                .flex_shrink_0()
+                .child(self.render_shell(window, cx))
+                .into_any_element()
         } else {
-           self.render_shell(window,cx).into_any_element()
+            self.render_shell(window, cx).into_any_element()
         }
     }
 }
 mod shell;
+
+fn theme_for_appearance(appearance: WindowAppearance) -> ThemeMode {
+    match appearance {
+        WindowAppearance::Light | WindowAppearance::VibrantLight => ThemeMode::Light,
+        WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeMode::Dark,
+    }
+}
+
+fn resolve_theme(requested: ThemeMode, system: ThemeMode) -> ThemeMode {
+    if requested == ThemeMode::System {
+        system
+    } else {
+        requested
+    }
+}
 
 pub fn locale_id(language: Language) -> &'static str {
     match language {
@@ -886,6 +932,18 @@ pub fn run() {
                                     eprintln!("JANUS_SMOKE_ROUTE {route:?} compact={compact} session");
                                     eprintln!("JANUS_SMOKE_ROUTE {route:?} compact={compact} recorder");
                                 }
+                                if route == Route::Protocols {
+                                    app.update(cx, |model, cx| {
+                                        assert!(model.protocol_panel.smoke_protocol());
+                                        cx.notify();
+                                    });
+                                    handle.update(cx, |_, window, cx| {
+                                        window.refresh();
+                                        window.draw(cx).clear(cx);
+                                    }).expect("draw decoded and rolled-back mock protocol route");
+                                    draws += 1;
+                                    eprintln!("JANUS_SMOKE_ROUTE Protocols compact={compact} binding");
+                                }
                                 if route == Route::Plot {
                                     let ids = app.update(cx, |model, _| model.plot_workspace.smoke_documents());
                                     for id in ids {
@@ -921,7 +979,7 @@ pub fn run() {
                                 }
                             }
                         }
-                        assert_eq!(draws, 54);
+                        assert_eq!(draws, 56);
                         eprintln!("JANUS_SMOKE_OK {draws} native Mock views (hidden)");
                         cx.quit();
                     });
@@ -937,6 +995,17 @@ pub fn run() {
 #[cfg(test)]
 pub mod tests {
     use super::{ServiceMode, accepts_plot_sample, startup_mode};
+    #[test]
+    fn system_theme_resolves_without_changing_explicit_choices() {
+        use super::{ThemeMode, WindowAppearance, resolve_theme, theme_for_appearance};
+        let dark = theme_for_appearance(WindowAppearance::VibrantDark);
+        assert_eq!(resolve_theme(ThemeMode::System, dark), ThemeMode::Dark);
+        assert_eq!(resolve_theme(ThemeMode::Light, dark), ThemeMode::Light);
+        let light = theme_for_appearance(WindowAppearance::Light);
+        assert_eq!(resolve_theme(ThemeMode::System, light), ThemeMode::Light);
+        assert_eq!(resolve_theme(ThemeMode::Dark, light), ThemeMode::Dark);
+    }
+
     #[test]
     fn smoke_requires_explicit_mock() {
         assert_eq!(startup_mode(Some("mock"), true), Ok(ServiceMode::Mock));
