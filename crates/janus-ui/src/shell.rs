@@ -132,7 +132,7 @@ impl JanusApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let t = ui::Tokens::for_theme(self.theme);
+        let t = self.ui_tokens();
         let status = if self.route.is_device() {
             self.devices_ui.status(self.route.key())
         } else {

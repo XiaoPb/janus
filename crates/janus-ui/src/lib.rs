@@ -113,13 +113,32 @@ fn startup_mode(setting: Option<&str>, smoke: bool) -> Result<ServiceMode, &'sta
 }
 
 impl JanusApp {
-    fn new(window: &mut Window, cx: &mut Context<Self>, service: AppService) -> Self {
+    fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        mut service: AppService,
+        smoke: bool,
+    ) -> Self {
+        let preferences = if smoke {
+            pages::settings::Preferences::default()
+        } else {
+            pages::settings::Preferences::load_local()
+        };
+        let startup = preferences.applied();
+        let theme = startup.theme_mode();
+        let language = startup.language();
+        let settings = service.settings_mut();
+        settings.set_theme_mode(theme);
+        settings.set_language(language);
+        settings.set_font_size(startup.size);
+        settings.set_data_path(startup.path.clone());
+        theme::apply(cx, theme);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search / 搜索"));
         cx.subscribe_in(&search, window, |this, input, event: &InputEvent, _, cx| {
-            if is_submit_enter(event) {
-                if let Some(route) = this.matches(input.read(cx).value().as_ref()).first() {
-                    this.goto(*route);
-                }
+            if is_submit_enter(event)
+                && let Some(route) = this.matches(input.read(cx).value().as_ref()).first()
+            {
+                this.goto(*route);
             }
             cx.notify();
         })
@@ -149,11 +168,8 @@ impl JanusApp {
             .map(|port| port.port_name.clone())
             .unwrap_or_else(|| "COM1".to_owned());
 
-        let placeholder = t!(
-            "terminal_input_placeholder",
-            locale = locale_id(Language::SimplifiedChinese)
-        )
-        .to_string();
+        let placeholder =
+            t!("terminal_input_placeholder", locale = locale_id(language)).to_string();
         let terminal_input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         cx.subscribe_in(
             &terminal_input,
@@ -180,8 +196,8 @@ impl JanusApp {
             available_ports,
             scan_error: None,
             route: Route::Home,
-            language: Language::SimplifiedChinese,
-            theme: ThemeMode::Light,
+            language,
+            theme,
             views: HashMap::new(),
             plot_paused: false,
             last_error: None,
@@ -202,7 +218,7 @@ impl JanusApp {
             plot_y_max_input: cx.new(|cx| InputState::new(window, cx).placeholder("max")),
             plot_y_error: None,
             rail: Default::default(),
-            preferences: Default::default(),
+            preferences,
             toolbox: Default::default(),
             devices_ui: Default::default(),
             protocol_panel: pages::protocols::ProtocolPanel::new(window, cx),
@@ -700,6 +716,12 @@ impl JanusApp {
         changed
     }
 
+    pub(crate) fn ui_tokens(&self) -> ui::Tokens {
+        let appearance = self.preferences.applied();
+        ui::Tokens::for_theme(self.theme)
+            .with_appearance(appearance.accent_rgb(), appearance.contrast)
+    }
+
     /// Runs `f` with a page context that borrows `connected_ports`.
     ///
     /// `PageContext` only borrows for the duration of the call, so this keeps
@@ -805,7 +827,7 @@ pub fn run() {
                 ..Default::default()
             };
             let opening = gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| JanusApp::new(window, cx, AppService::with_mode(mode)))
+                cx.new(|cx| JanusApp::new(window, cx, AppService::with_mode(mode), smoke))
             });
             cx.spawn(async move |cx| {
                 let (handle, app) = opening.await.expect("failed to open the Janus window");
