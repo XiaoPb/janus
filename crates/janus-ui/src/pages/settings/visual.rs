@@ -94,7 +94,7 @@ pub(super) fn rail(locale: &'static str, t: Tokens, state: &Drafts, cx: &mut Cx<
     }
     nav
 }
-fn group(t: &Tokens) -> Div {
+pub(super) fn group(t: &Tokens) -> Div {
     div()
         .flex()
         .flex_col()
@@ -104,13 +104,13 @@ fn group(t: &Tokens) -> Div {
         .rounded_lg()
         .px_3()
 }
-fn caption(text: &'static str) -> Div {
+pub(super) fn caption(text: &'static str) -> Div {
     div()
         .text_size(px(13.))
         .font_weight(FontWeight::SEMIBOLD)
         .child(text)
 }
-fn help(t: &Tokens, text: &'static str) -> Div {
+pub(super) fn help(t: &Tokens, text: &'static str) -> Div {
     div()
         .text_size(px(12.))
         .text_color(rgb(t.ink_muted))

@@ -124,7 +124,15 @@ impl Default for Values {
         }
     }
 }
+// Persisted v1 preferences use LF / CRLF / None in this order. Append CR
+// without reinterpreting existing preferences. The session selector uses
+// None / LF / CR / CRLF instead.
+pub(super) const TERMINAL_ENDINGS: [usize; 4] = [1, 3, 0, 2];
+
 impl Values {
+    pub(crate) fn session_ending(&self) -> usize {
+        TERMINAL_ENDINGS.get(self.ending).copied().unwrap_or(1)
+    }
     fn copy_section(&mut self, other: &Self, section: Section) {
         macro_rules! copy {($($f:ident),+) => {{$(self.$f=other.$f.clone();)+}}}
         match section {
@@ -175,7 +183,7 @@ impl Values {
             Terminal
                 if !(10..=24).contains(&self.terminal_size)
                     || self.font >= 3
-                    || self.ending >= 3 =>
+                    || self.ending >= TERMINAL_ENDINGS.len() =>
             {
                 Err("请检查终端字号、字体与行尾。")
             }
@@ -321,6 +329,26 @@ mod tests {
             values,
             serde_json::from_str(&serde_json::to_string(&values).unwrap()).unwrap()
         );
+    }
+    #[test]
+    fn terminal_cr_is_opt_in_and_preserves_legacy_session_endings() {
+        let mut p = Drafts {
+            section: Terminal,
+            ..Default::default()
+        };
+        for (stored, session) in [(0, 1), (1, 3), (2, 0), (3, 2)] {
+            p.draft.ending = stored;
+            assert_eq!(p.draft.session_ending(), session);
+            assert!(p.draft.validate(Terminal).is_ok());
+        }
+        assert_eq!(p.applied.session_ending(), 1);
+        p.apply(&mut MemoryOnly).unwrap();
+        assert_eq!(p.applied.session_ending(), 2);
+        p.draft.ending = 4;
+        assert!(p.apply(&mut MemoryOnly).is_err());
+        assert_eq!(p.applied.session_ending(), 2);
+        p.discard();
+        assert_eq!(p.draft.ending, 3);
     }
     #[test]
     fn settings_draft_isolation() {

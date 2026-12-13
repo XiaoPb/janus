@@ -172,7 +172,7 @@ fn choice(
 }
 
 fn baud_options(current: u32) -> Vec<u32> {
-    let mut rates = vec![9600, 115200, 230400];
+    let mut rates = super::connect::BAUD_RATES.to_vec();
     if let Err(i) = rates.binary_search(&current) {
         rates.insert(i, current);
     }
@@ -314,7 +314,11 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
     let section = state.section;
     let t = &v.appearance_tokens(*t);
     let nav = visual::rail(locale, *t, state, cx);
-    let mut body = div().flex().flex_col().gap_2();
+    let mut body = if matches!(section, Terminal | Connection) {
+        visual::group(t)
+    } else {
+        div().flex().flex_col().gap_2()
+    };
     let mut head = div().flex().items_center().justify_between().child(
         div()
             .text_size(px(22.))
@@ -439,7 +443,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
             options!(
                 ending,
                 l("prefs_text_send_line_ending"),
-                ["LF", "CRLF", l("prefs_none")]
+                ["LF", "CRLF", l("prefs_none"), "CR"]
             );
             toggle!(Switch, timestamp, l("prefs_timestamps"));
             pair!(
@@ -450,11 +454,14 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
             );
             toggle!(Switch, wrap, l("prefs_wrap_lines"));
             toggle!(Switch, scroll, l("prefs_auto_scroll"));
-            body = body.child(note(
-                    t,
-                    l("prefs_defaults_for_new_sessions_only_font_falls_back_to_system_monospace_wrapping_never_changes_sent_bytes"),
-                ));
-            body
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(visual::help(t, l("prefs_new_terminal_help")))
+                .child(visual::caption(l("prefs_log_and_input")))
+                .child(body)
+                .child(visual::help(t, l("prefs_terminal_bytes_help")))
         }),
         Connection => render_section(|| {
             let rates = baud_options(v.baud);
@@ -478,14 +485,23 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                 l("prefs_flow_control"),
                 [l("prefs_none"), "RTS/CTS", "XON/XOFF"]
             );
+            let serial = body;
+            body = visual::group(t);
             step!(ble, l("prefs_ble_scan_sec"), 1, 60, 1);
             step!(tcp, l("prefs_tcp_timeout_sec"), 1, 120, 1);
             step!(mqtt, l("prefs_mqtt_keep_alive_sec"), 5, 600, 5);
-            body = body.child(note(
-                t,
-                l("prefs_existing_connections_are_unchanged_credentials_are_not_saved"),
-            ));
-            body
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(visual::help(
+                    t,
+                    l("prefs_existing_connections_are_unchanged_credentials_are_not_saved"),
+                ))
+                .child(visual::caption(l("prefs_new_serial")))
+                .child(serial)
+                .child(visual::caption(l("prefs_new_other_connections")))
+                .child(body)
         }),
         Plot => render_section(|| {
             pair!(
@@ -598,7 +614,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
     };
     let contents = match section {
         About => body,
-        Appearance | Language => div().child(body),
+        Appearance | Language | Terminal | Connection => div().child(body),
         _ => div().child(card(t, None, body.into_any_element())),
     };
     let mut content = div()
@@ -779,10 +795,13 @@ mod localization_tests {
 
     #[test]
     fn baud_presets_include_the_existing_custom_rate_once() {
-        assert_eq!(super::baud_options(115200), vec![9600, 115200, 230400]);
-        assert_eq!(
-            super::baud_options(57600),
-            vec![9600, 57600, 115200, 230400]
-        );
+        let expected = crate::pages::connect::BAUD_RATES;
+        for rate in expected {
+            assert_eq!(super::baud_options(rate), expected);
+        }
+        let with_custom = super::baud_options(76_800);
+        assert_eq!(with_custom.len(), expected.len() + 1);
+        assert!(with_custom.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(with_custom.contains(&76_800));
     }
 }

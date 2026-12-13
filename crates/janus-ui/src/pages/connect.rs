@@ -14,6 +14,7 @@ mod workspace;
 pub use workspace::{DeviceWorkspace, render_workspace, render_workspace_with_tokens};
 mod form;
 mod models;
+pub(super) use models::BAUD_RATES;
 
 use gpui_kit::{
     AnyElement, IntoElement, ParentElement, Styled, component::button::Button,

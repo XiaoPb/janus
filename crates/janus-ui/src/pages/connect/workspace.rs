@@ -957,7 +957,7 @@ fn pick(k: &'static str, n: usize, label: &str, disabled: bool, cx: &mut Cx<'_>)
                 stamp: prefs.timestamp,
                 rx_only: prefs.rx_only,
                 hex: prefs.hex,
-                eol: [1, 3, 0].get(prefs.ending).copied().unwrap_or(1),
+                eol: prefs.session_ending(),
             };
             let ui = &mut app.devices_ui;
             let land = ui.mock.land.entry(k.into()).or_default();
