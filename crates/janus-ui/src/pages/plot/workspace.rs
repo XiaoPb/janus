@@ -39,15 +39,14 @@ pub struct PlotWorkspace {
     clock: u64,
 }
 impl PlotWorkspace {
-    pub fn new(window: &mut Window, cx: &mut Cx<'_>) -> Self {
-        let file = Import::sample();
+    fn options_fields(file: &Import, window: &mut Window, cx: &mut Cx<'_>) -> [Field; 3] {
         let field = |value: String, w: &mut Window, c: &mut Cx<'_>| {
             c.new(|cx| InputState::new(w, cx).default_value(value))
         };
         let skip = field(file.skip.clone(), window, cx);
         let rate = field(file.rate.clone(), window, cx);
         let time = field("".into(), window, cx);
-        let offset = field("0".into(), window, cx);
+
         for input in [&skip, &rate, &time] {
             cx.subscribe_in(input, window, |app, _, evt: &InputEvent, _, cx| {
                 if matches!(evt, InputEvent::Change) {
@@ -58,6 +57,15 @@ impl PlotWorkspace {
             })
             .detach();
         }
+        [skip, rate, time]
+    }
+    pub fn new(window: &mut Window, cx: &mut Cx<'_>) -> Self {
+        let file = Import::sample();
+        let field = |value: String, w: &mut Window, c: &mut Cx<'_>| {
+            c.new(|cx| InputState::new(w, cx).default_value(value))
+        };
+        let [skip, rate, time] = Self::options_fields(&file, window, cx);
+        let offset = field("0".into(), window, cx);
         cx.subscribe_in(&offset, window, |app, field, evt: &InputEvent, _, cx| {
             let w = &mut app.plot_workspace;
             if let Some(edit) = w.editor {
@@ -163,10 +171,14 @@ impl PlotWorkspace {
         };
         Ok(file)
     }
-    fn preview(&mut self, pick: bool, cx: &mut Cx<'_>) {
+    fn preview(&mut self, pick: bool, window: &Window, cx: &mut Cx<'_>) {
         self.invalidate();
         let token = self.preview.revision;
-        let mut request = match self.options(cx) {
+        let mut request = match if pick {
+            Ok(Import::picked(String::new()))
+        } else {
+            self.options(cx)
+        } {
             Ok(value) => value,
             Err(e) => {
                 self.preview.error = Some(e);
@@ -182,7 +194,7 @@ impl PlotWorkspace {
             })
         });
         self.pending = true;
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let selection = if let Some(receiver) = picker {
                 match receiver.await {
                     Ok(Ok(Some(paths))) => paths.into_iter().next().ok_or("未选择 CSV"),
@@ -208,7 +220,7 @@ impl PlotWorkspace {
                 Ok::<_, String>((request, loaded, result))
             });
             let result = task.await;
-            let _ = this.update(cx, move |app, cx| {
+            let _ = this.update_in(cx, move |app, window, cx| {
                 let w = &mut app.plot_workspace;
                 if w.preview.revision != token {
                     return;
@@ -218,6 +230,9 @@ impl PlotWorkspace {
                     Ok((file, title, parsed)) => {
                         w.file = file;
                         if let Some(title) = title {
+                            // Replace the draft fields together without emitting Change events that
+                            // would invalidate the newly calculated preview.
+                            [w.skip, w.rate, w.time] = Self::options_fields(&w.file, window, cx);
                             w.title = title;
                         }
                         w.preview.resolve(token, parsed);
@@ -351,8 +366,8 @@ fn source_page(w: &PlotWorkspace, t: Tokens, cx: &mut Cx<'_>) -> AnyElement {
                         field.update(cx, |input, cx| input.set_value(value, win, cx));
                     }
                 }))
-                .child(button("picker", "选择 CSV…", cx, |w, _, cx| {
-                    w.preview(true, cx)
+                .child(button("picker", "选择 CSV…", cx, |w, win, cx| {
+                    w.preview(true, win, cx)
                 })),
         )
         .child(div().text_color(rgb(t.ink_muted)).child(label(format!(
@@ -377,8 +392,8 @@ fn source_page(w: &PlotWorkspace, t: Tokens, cx: &mut Cx<'_>) -> AnyElement {
                         w.invalidate();
                     },
                 ))
-                .child(button("preview", "预览", cx, |w, _, cx| {
-                    w.preview(false, cx)
+                .child(button("preview", "预览", cx, |w, win, cx| {
+                    w.preview(false, win, cx)
                 })),
         );
     if w.pending {

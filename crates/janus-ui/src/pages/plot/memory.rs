@@ -212,6 +212,15 @@ pub(super) struct Import {
     pub time_column: Option<usize>,
 }
 impl Import {
+    pub fn picked(raw: String) -> Self {
+        Self {
+            raw,
+            skip: "0".into(),
+            rate: String::new(),
+            header: true,
+            time_column: None,
+        }
+    }
     pub fn sample() -> Self {
         let mut raw = String::from("Janus · Demo\n100 Hz\nRed,IR,Green,Blue,AccX,AccY,AccZ\n");
         for i in 0..600 {
@@ -650,6 +659,19 @@ mod tests {
             header: true,
             time_column: None,
         }
+    }
+    #[test]
+    fn picked_csv_has_no_demo_assumptions() {
+        let data = Import::picked("time,value\n0,11\n1,12\n2,13".into())
+            .parse()
+            .unwrap();
+        assert_eq!(data.x, [0, NS, 2 * NS]);
+        assert_eq!(data.names, ["value"]);
+        assert_eq!(data.values[0], [Some(11.), Some(12.), Some(13.)]);
+        assert_eq!(
+            Import::picked("A,B\n0,1\n2,3".into()).parse().unwrap().axis,
+            Axis::Index
+        );
     }
     #[test]
     fn csv_preview_transaction() {
