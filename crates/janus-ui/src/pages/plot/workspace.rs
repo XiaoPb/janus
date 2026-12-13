@@ -1327,7 +1327,37 @@ fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyEl
                     })),
             );
         }
+        if !w.pending && (w.file.allow_na || w.preview.error.is_some()) {
+            panel = panel.child(
+                gpui_kit::component::checkbox::Checkbox::new("csv-allow-na")
+                    .label(if en {
+                        "Treat N/A in data columns as missing (keep sample positions)"
+                    } else {
+                        "将数据列中的 N/A 视为缺失值（保留采样位置）"
+                    })
+                    .checked(w.file.allow_na)
+                    .on_change(cx.listener(|app, _, window, cx| {
+                        let w = &mut app.plot_workspace;
+                        w.file.allow_na = !w.file.allow_na;
+                        w.preview(false, window, cx);
+                        cx.notify();
+                    })),
+            );
+        }
         if let Some((_, data)) = &w.preview.ready {
+            if data.blank_cells + data.na_cells > 0 {
+                panel = panel.child(label(if en {
+                    format!(
+                        "Missing cells · Blank: {} · N/A: {}",
+                        data.blank_cells, data.na_cells
+                    )
+                } else {
+                    format!(
+                        "缺失单元格 · 空白：{} · N/A：{}",
+                        data.blank_cells, data.na_cells
+                    )
+                }));
+            }
             panel = panel.child(
                 row()
                     .child(label(format!(

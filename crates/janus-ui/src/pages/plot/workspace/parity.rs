@@ -8,6 +8,7 @@ const SCENES: &[&str] = &[
     "plot-time-seconds",
     "plot-metadata",
     "plot-error",
+    "plot-na-recovery",
     "plot-index",
     "plot-nohead",
     "plot-source",
@@ -64,6 +65,9 @@ fn input(id: &str) -> Import {
         .collect::<Vec<_>>()
         .join("\n");
     match id {
+        "plot-na-recovery" => {
+            file = Import::picked("Time (s),IR,Red\n0,101,210\n0.01,N/A,211\n0.02,103,212".into());
+        }
         "plot-error" => {
             file.raw = file
                 .raw
@@ -214,11 +218,13 @@ impl PlotWorkspace {
                 true
             }
             "plot-import" | "plot-time-seconds" | "plot-index" | "plot-error" | "plot-metadata"
-            | "plot-nohead" => {
+            | "plot-nohead" | "plot-na-recovery" => {
                 let file = input(id);
                 let (parsed, suggestion) = parse_preview(&file);
                 self.suggested_skip = suggestion;
-                if parsed.is_err() != matches!(id, "plot-metadata" | "plot-error") {
+                if parsed.is_err()
+                    != matches!(id, "plot-metadata" | "plot-error" | "plot-na-recovery")
+                {
                     return false;
                 }
                 self.entry = SourcePage::Csv;
@@ -317,6 +323,19 @@ mod tests {
                 .collect::<std::collections::HashSet<_>>()
                 .len()
         );
+    }
+    #[test]
+    fn recovery_scene_requires_opt_in_and_hard_error_stays_invalid() {
+        let mut file = input("plot-na-recovery");
+        assert!(file.parse().unwrap_err().contains("第 3 行第 2 列"));
+        file.allow_na = true;
+        let data = file.parse().unwrap();
+        assert_eq!(data.x, [0, 10_000_000, 20_000_000]);
+        assert_eq!(data.values[0][1], None);
+        assert_eq!(data.values[1][1], Some(211.));
+        let mut bad = input("plot-error");
+        bad.allow_na = true;
+        assert!(bad.parse().is_err());
     }
     #[test]
     fn fixture_uses_real_validation_and_chart_actions() {

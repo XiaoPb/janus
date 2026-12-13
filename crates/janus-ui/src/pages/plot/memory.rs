@@ -110,6 +110,8 @@ fn decimal(s: &str, precision: u32) -> Option<i64> {
 #[derive(Clone, Debug)]
 pub(super) struct Dataset {
     pub axis: Axis,
+    pub blank_cells: usize,
+    pub na_cells: usize,
     pub x: Vec<i64>,
     pub names: Vec<String>,
     pub values: Vec<Vec<Option<f64>>>,
@@ -223,6 +225,7 @@ pub(super) struct Import {
     pub skip: String,
     pub rate: String,
     pub header: bool,
+    pub allow_na: bool,
     pub time_column: Option<usize>,
     pub columns: String,
 }
@@ -233,6 +236,7 @@ impl Import {
             skip: "0".into(),
             rate: String::new(),
             header: true,
+            allow_na: false,
             time_column: None,
             columns: String::new(),
         }
@@ -265,6 +269,7 @@ impl Import {
             skip: "2".into(),
             rate: "100".into(),
             header: true,
+            allow_na: false,
             time_column: None,
             columns: String::new(),
         }
@@ -354,6 +359,7 @@ impl Import {
         }
         let mut x = Vec::new();
         let mut values = vec![Vec::new(); names.len()];
+        let (mut blank_cells, mut na_cells) = (0, 0);
         for (line, row) in rows.into_iter().skip(usize::from(self.header)) {
             if row.len() != width {
                 return Err(format!(
@@ -380,6 +386,10 @@ impl Import {
                     }
                 } else if use_col[i] {
                     let value = if s.is_empty() {
+                        blank_cells += 1;
+                        None
+                    } else if self.allow_na && s == "N/A" {
+                        na_cells += 1;
                         None
                     } else {
                         Some(
@@ -400,6 +410,8 @@ impl Import {
         }
         let data = Dataset {
             axis,
+            blank_cells,
+            na_cells,
             x,
             names,
             values,
@@ -962,6 +974,8 @@ impl Document {
     }
     pub fn live() -> Self {
         let mut d = Self::build(Dataset {
+            blank_cells: 0,
+            na_cells: 0,
             axis: Axis::Regular { hz: 10. },
             x: vec![0],
             names: vec!["temp".into()],
@@ -1029,8 +1043,52 @@ mod tests {
             skip: "2".into(),
             rate: "100".into(),
             header: true,
+            allow_na: false,
             time_column: None,
             columns: String::new(),
+        }
+    }
+    #[test]
+    fn na_is_a_reversible_gap_only_in_selected_channels() {
+        for (heading, rate) in [("id", ""), ("id", "100"), ("time", "")] {
+            let mut file = Import::picked(format!(
+                "{heading},IR,Red,unused\n0,1,4,N/A\n1,\" N/A \",5,bad\n3,3,,4"
+            ));
+            file.columns = "2,3".into();
+            file.rate = rate.into();
+            let strict = file.parse().unwrap_err();
+            assert_eq!(strict, "第 3 行第 2 列：无效数值");
+            file.allow_na = true;
+            let data = file.parse().unwrap();
+            assert_eq!(
+                data.x,
+                if heading == "time" {
+                    [0, NS, 3 * NS]
+                } else {
+                    [0, 1, 2]
+                }
+            );
+            assert_eq!(data.values[0], [Some(1.), None, Some(3.)]);
+            assert_eq!(data.values[1], [Some(4.), Some(5.), None]);
+            assert_eq!((data.na_cells, data.blank_cells), (1, 1));
+            let window = data.window(0, data.extent(), 0);
+            assert_eq!((window.stats.n, window.stats.mean), (2, 2.));
+            assert!(window.points[1].2);
+            file.allow_na = false;
+            assert_eq!(file.parse().unwrap_err(), strict);
+        }
+    }
+    #[test]
+    fn na_never_relaxes_time_structure_or_other_invalid_values() {
+        for row in [
+            "2,bad", "2,NaN", "2,Inf", "2,-inf", "2,n/a", "2,NA", "2,N/A!", "2,N/A,3", "2",
+            "2,\"N/A", ",1", "N/A,1", "0,1", "bad,1",
+        ] {
+            let mut file = Import::picked(format!("time,IR\n1,2\n{row}"));
+            for allow in [false, true] {
+                file.allow_na = allow;
+                assert!(file.parse().is_err(), "{row}, {allow}");
+            }
         }
     }
     #[test]
