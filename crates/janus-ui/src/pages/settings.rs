@@ -194,7 +194,47 @@ fn render_section(f: impl FnOnce() -> Div) -> Div {
     f()
 }
 
+fn labels(locale: &str, key: &'static str) -> &'static str {
+    match rust_i18n::t!(key, locale = locale) {
+        std::borrow::Cow::Borrowed(label) => label,
+        std::borrow::Cow::Owned(_) => "—",
+    }
+}
+
+#[cfg(test)]
+mod localization_tests {
+    use super::labels;
+    #[test]
+    fn settings_has_both_locales_for_all_static_control_labels() {
+        let source = include_str!("../../../../locales/zh-CN.yml");
+        let english = include_str!("../../../../locales/en.yml");
+        let keys = |source: &'static str| {
+            source
+                .lines()
+                .filter_map(|line| {
+                    let (key, _) = line.split_once(": ")?;
+                    key.starts_with("prefs_").then_some(key)
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let expected = keys(source);
+        assert!(expected.len() >= 100);
+        assert_eq!(expected, keys(english));
+        for key in expected {
+            for locale in ["zh-CN", "en"] {
+                let label = labels(locale, key);
+                assert!(
+                    !label.is_empty() && label != "—" && label != key,
+                    "{locale} {key}"
+                );
+            }
+        }
+    }
+}
+
 pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyElement {
+    let locale = context.locale();
+    let l = move |key: &'static str| labels(locale, key);
     let t = &Tokens::for_theme(context.theme);
     let prefs = context.preferences;
     let state = &prefs.state;
@@ -202,7 +242,11 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
     let section = state.section;
     let mut nav = div().flex().flex_col().gap_1().w(px(154.)).flex_shrink_0();
     for (i, s) in SECTIONS.into_iter().enumerate() {
-        let label = format!("{}{}", s.title(), if state.dirty(s) { " •" } else { "" });
+        let label = format!(
+            "{}{}",
+            l(s.label_key()),
+            if state.dirty(s) { " •" } else { "" }
+        );
         let b = Button::new(("preference", i))
             .label(label)
             .on_click(cx.listener(move |this, _, _, cx| select(this, s, cx)));
@@ -213,12 +257,12 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
         .flex()
         .items_center()
         .justify_between()
-        .child(div().text_xl().child(section.title()));
+        .child(div().text_xl().child(l(section.label_key())));
     let editable = !matches!(section, About | Shortcuts);
     if editable {
         head = head.child(
             Button::new("reset-section")
-                .label("重置此页")
+                .label(l("prefs_reset_this_section"))
                 .outline()
                 .on_click(cx.listener(|this, _, _, cx| {
                     let p = &mut this.preferences;
@@ -230,12 +274,12 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                 })),
         );
     }
-    macro_rules! cycle{($field:ident,$title:literal,[$($val:expr),+])=>{{
+    macro_rules! cycle{($field:ident,$title:expr,[$($val:expr),+])=>{{
  let items=[$($val),+];let n=items.len();
  body=body.child(row(t,$title,change(stringify!($field),format!("{}  ›",items[v.$field]),cx,move|d|d.$field=(d.$field+1)%n)));
  }}}
     macro_rules! pair {
-        ($field:ident,$title:literal,$on:literal,$off:literal) => {{
+        ($field:ident,$title:expr,$on:expr,$off:expr) => {{
             body = body.child(row(
                 t,
                 $title,
@@ -249,7 +293,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
         }};
     }
     macro_rules! step {
-        ($field:ident,$title:literal,$min:expr,$max:expr,$step:expr) => {{
+        ($field:ident,$title:expr,$min:expr,$max:expr,$step:expr) => {{
             let a = change(concat!(stringify!($field), "-"), "−", cx, |d| {
                 d.$field = d.$field.saturating_sub($step).max($min)
             })
@@ -271,228 +315,342 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
             ));
         }};
     }
-    let body =
-        match section {
-            Appearance => {
-                render_section(|| {
-                    let mut preview = div().flex().gap_2();
-                    for (i, title) in ["跟随系统", "浅色", "深色"].into_iter().enumerate() {
-                        let dark = i == 2 || (i == 0 && context.theme == ThemeMode::Dark);
-                        let b = Button::new(("scheme", i))
-                            .label(title)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.preferences.state.draft.theme = i;
-                                this.preferences.state.note = None;
-                                cx.notify()
-                            }));
-                        preview =
-                            preview.child(
-                                div()
-                                    .flex_1()
-                                    .p_2()
-                                    .rounded_md()
-                                    .bg(rgb(if dark { 0x202935 } else { 0xeff3f9 }))
-                                    .child(div().h(px(5.)).rounded_md().mb_2().bg(rgb([
-                                        0x1265d7, 0x00765f, 0x7248c7, 0xb34d06,
-                                    ][v.accent])))
-                                    .child(if i == v.theme {
-                                        b.primary()
-                                    } else {
-                                        b.outline()
-                                    }),
-                            );
-                    }
-                    body = body.child(preview);
-                    cycle!(accent, "强调色", ["蓝色", "青绿", "紫色", "琥珀"]);
-                    step!(size, "界面字号 · px", 10, 24, 1);
-                    pair!(compact, "密度", "紧凑", "舒适");
-                    body = body
+    let body = match section {
+        Appearance => render_section(|| {
+            let mut preview = div().flex().gap_2();
+            for (i, title) in [l("prefs_system"), l("prefs_light"), l("prefs_dark")]
+                .into_iter()
+                .enumerate()
+            {
+                let dark = i == 2 || (i == 0 && context.theme == ThemeMode::Dark);
+                let b = Button::new(("scheme", i))
+                    .label(title)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.preferences.state.draft.theme = i;
+                        this.preferences.state.note = None;
+                        cx.notify()
+                    }));
+                preview = preview.child(
+                    div()
+                        .flex_1()
+                        .p_2()
+                        .rounded_md()
+                        .bg(rgb(if dark { 0x202935 } else { 0xeff3f9 }))
                         .child(
                             div()
-                                .text_size(px(v.size as f32))
-                                .child("Janus   012345   字号预览"),
+                                .h(px(5.))
+                                .rounded_md()
+                                .mb_2()
+                                .bg(rgb([0x1265d7, 0x00765f, 0x7248c7, 0xb34d06][v.accent])),
                         )
-                        .child(
-                            Button::new("advanced-theme")
-                                .label(if prefs.advanced {
-                                    "收起主题与材质"
-                                } else {
-                                    "主题与材质…"
-                                })
-                                .outline()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.preferences.advanced = !this.preferences.advanced;
-                                    cx.notify()
-                                })),
-                        );
-                    if prefs.advanced {
-                        cycle!(material, "材质", ["纯色", "Mica", "Acrylic"]);
-                        pair!(reduce, "减弱动画", "开启", "关闭");
-                        pair!(contrast, "高对比", "开启", "关闭");
-                        body = body.child(note(
-                            t,
-                            "当前使用纯色回退。强调色、密度和辅助选项仅保留预览偏好。",
-                        ));
-                    }
-                    body
-                })
-            }
-            Language => render_section(|| {
-                pair!(english, "显示语言", "English", "简体中文");
-                pair!(utc, "时区", "UTC", "本地");
-                pair!(slash, "日期", "YYYY/MM/DD", "YYYY-MM-DD");
-                pair!(twelve, "小时制", "12 小时", "24 小时");
-                pair!(millis, "精度", "毫秒", "秒");
-                body = body
-                    .child(kv_row(
-                        t,
-                        if v.english { "Preview" } else { "格式预览" },
-                        v.example(),
-                    ))
-                    .child(note(t, "仅改变显示，不改采集时间或原始文件。"));
-                body
-            }),
-            Terminal => render_section(|| {
-                cycle!(font, "等宽字体", ["Cascadia Mono", "Consolas", "系统等宽"]);
-                step!(terminal_size, "终端字号 · px", 10, 24, 1);
-                pair!(hex, "显示方式", "HEX", "文本");
-                cycle!(ending, "文本发送行尾", ["LF", "CRLF", "无"]);
-                pair!(timestamp, "时间戳", "显示", "隐藏");
-                pair!(wrap, "显示换行", "开启", "关闭");
-                pair!(scroll, "自动滚动", "开启", "关闭");
-                body = body.child(note(
-                    t,
-                    "仅作新会话默认值。字体不可用时回退系统等宽；换行不改发送内容。",
-                ));
-                body
-            }),
-            Connection => render_section(|| {
-                body = body.child(row(
-                    t,
-                    "UART 波特率",
-                    change("baud", v.baud.to_string(), cx, |d| {
-                        d.baud = match d.baud {
-                            115200 => 230400,
-                            230400 => 9600,
-                            _ => 115200,
-                        }
-                    }),
-                ));
-                cycle!(frame, "数据 / 校验 / 停止", ["8N1", "8E1", "8O1"]);
-                cycle!(flow, "流控", ["无", "RTS/CTS", "XON/XOFF"]);
-                step!(ble, "BLE 扫描 · 秒", 1, 60, 1);
-                step!(tcp, "TCP 超时 · 秒", 1, 120, 1);
-                step!(mqtt, "MQTT Keep Alive · 秒", 5, 600, 5);
-                body = body.child(note(t, "不改现有连接，不保存凭据。新会话需由适配器复核。"));
-                body
-            }),
-            Plot => render_section(|| {
-                pair!(header, "CSV 表头", "有", "无");
-                step!(skip, "跳过行数", 0, 10000, 1);
-                pair!(stats, "显示统计", "开启", "关闭");
-                pair!(linked, "X 窗口", "联动", "独立");
-                step!(window, "实时窗口 · 秒", 1, 3600, 1);
-                body = body.child(note(
-                    t,
-                    "供新图和导入预览使用，不覆盖已有列映射、偏移或当前视窗。",
-                ));
-                body
-            }),
-            Storage => render_section(|| {
-                body = body.child(if let Some(input) = prefs.path.as_ref() {
-                    row(
-                        t,
-                        "记录目录",
-                        div()
-                            .w(px(330.))
-                            .child(Input::new(input).aria_label("记录目录")),
-                    )
-                } else {
-                    row(
-                        t,
-                        "记录目录",
-                        Button::new("path")
-                            .label(v.path.clone())
-                            .outline()
-                            .on_click(cx.listener(|this, _, window, cx| editor(this, window, cx))),
-                    )
-                });
-                step!(lines, "显示预算 · 行", 500, 100000, 500);
-                step!(mib, "分段大小 · MiB", 16, 1024, 16);
-                pair!(raw, "原始记录", "☑ 预选", "☐ 未预选");
-                pair!(text, "UTF-8 文本", "☑ 预选", "☐ 未预选");
-                body = body.child(note(
-                    t,
-                    "只校验路径格式，不访问磁盘。预选不会启动录制或移动已有记录。",
-                ));
-                body.child(sharing::panel(t, &prefs.sharing, cx))
-            }),
-            Shortcuts => render_section(|| {
-                for (key, action) in [
-                    ("Enter", "终端输入 · 提交单行"),
-                    ("Shift + Enter", "终端输入 · 插入换行"),
-                    ("Shift + 拖动", "绘图 · 区间测量"),
-                    ("Ctrl + Z", "绘图 · 撤销视窗"),
-                    ("Esc", "对话框 · 取消"),
-                ] {
-                    body = body.child(kv_row(t, key, action));
-                }
-                body = body.child(note(
-                    t,
-                    "只读设计映射，部分尚未接入。输入法和弹窗优先，不在本页注册快捷键。",
-                ));
-                body
-            }),
-            About => render_section(|| {
-                let summary = diagnostic(
-                    env!("CARGO_PKG_VERSION"),
-                    std::env::consts::OS,
-                    context.mock(),
+                        .child(if i == v.theme {
+                            b.primary()
+                        } else {
+                            b.outline()
+                        }),
                 );
-                body =
-                    body.child(kv_row(t, "Janus", summary.clone()))
-                        .child(kv_row(t, "更新服务", "未接入，无法判断是否最新"))
-                        .child(kv_row(
-                            t,
-                            "设置文件",
-                            if prefs.revision == 0 {
-                                "尚未载入或保存".to_owned()
-                            } else {
-                                format!("本地偏好 · 修订 {}", prefs.revision)
-                            },
-                        ))
-                        .child(
-                            Button::new("about-data")
-                                .label("查看记录目录")
-                                .outline()
-                                .on_click(cx.listener(|this, _, _, cx| select(this, Storage, cx))),
+            }
+            body = body.child(preview);
+            cycle!(
+                accent,
+                l("prefs_accent_color"),
+                [
+                    l("prefs_blue"),
+                    l("prefs_teal"),
+                    l("prefs_violet"),
+                    l("prefs_amber")
+                ]
+            );
+            step!(size, l("prefs_interface_font_size_px"), 10, 24, 1);
+            pair!(
+                compact,
+                l("prefs_density"),
+                l("prefs_compact"),
+                l("prefs_comfortable")
+            );
+            body = body
+                .child(
+                    div()
+                        .text_size(px(v.size as f32))
+                        .child(l("prefs_janus_012345_font_preview")),
+                )
+                .child(
+                    Button::new("advanced-theme")
+                        .label(if prefs.advanced {
+                            l("prefs_hide_theme_and_material")
+                        } else {
+                            l("prefs_theme_and_material")
+                        })
+                        .outline()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.preferences.advanced = !this.preferences.advanced;
+                            cx.notify()
+                        })),
+                );
+            if prefs.advanced {
+                cycle!(
+                    material,
+                    l("prefs_material"),
+                    [l("prefs_solid"), "Mica", "Acrylic"]
+                );
+                pair!(
+                    reduce,
+                    l("prefs_reduce_motion"),
+                    l("prefs_on"),
+                    l("prefs_off")
+                );
+                pair!(
+                    contrast,
+                    l("prefs_high_contrast"),
+                    l("prefs_on"),
+                    l("prefs_off")
+                );
+                body = body.child(note(
+                    t,
+                    "当前使用纯色回退。强调色、密度和辅助选项仅保留预览偏好。",
+                ));
+            }
+            body
+        }),
+        Language => render_section(|| {
+            pair!(
+                english,
+                l("prefs_display_language"),
+                "English",
+                l("prefs_simplified_chinese")
+            );
+            pair!(utc, l("prefs_time_zone"), "UTC", l("prefs_local"));
+            pair!(slash, l("prefs_date_format"), "YYYY/MM/DD", "YYYY-MM-DD");
+            pair!(
+                twelve,
+                l("prefs_clock"),
+                l("prefs_12_hour"),
+                l("prefs_24_hour")
+            );
+            pair!(
+                millis,
+                l("prefs_precision"),
+                l("prefs_milliseconds"),
+                l("prefs_seconds")
+            );
+            body = body
+                .child(kv_row(
+                    t,
+                    if v.english {
+                        "Format preview"
+                    } else {
+                        l("prefs_format_preview")
+                    },
+                    v.example(),
+                ))
+                .child(note(
+                    t,
+                    l("prefs_display_only_capture_timestamps_and_source_files_stay_unchanged"),
+                ));
+            body
+        }),
+        Terminal => render_section(|| {
+            cycle!(
+                font,
+                l("prefs_monospace_font"),
+                ["Cascadia Mono", "Consolas", l("prefs_system_monospace")]
+            );
+            step!(terminal_size, l("prefs_terminal_font_size_px"), 10, 24, 1);
+            pair!(hex, l("prefs_display_format"), "HEX", l("prefs_text"));
+            cycle!(
+                ending,
+                l("prefs_text_send_line_ending"),
+                ["LF", "CRLF", l("prefs_none")]
+            );
+            pair!(
+                timestamp,
+                l("prefs_timestamps"),
+                l("prefs_show"),
+                l("prefs_hide")
+            );
+            pair!(wrap, l("prefs_wrap_lines"), l("prefs_on"), l("prefs_off"));
+            pair!(
+                scroll,
+                l("prefs_auto_scroll"),
+                l("prefs_on"),
+                l("prefs_off")
+            );
+            body = body.child(note(
+                    t,
+                    l("prefs_defaults_for_new_sessions_only_font_falls_back_to_system_monospace_wrapping_never_changes_sent_bytes"),
+                ));
+            body
+        }),
+        Connection => render_section(|| {
+            body = body.child(row(
+                t,
+                l("prefs_uart_baud_rate"),
+                change("baud", v.baud.to_string(), cx, |d| {
+                    d.baud = match d.baud {
+                        115200 => 230400,
+                        230400 => 9600,
+                        _ => 115200,
+                    }
+                }),
+            ));
+            cycle!(frame, l("prefs_data_parity_stop"), ["8N1", "8E1", "8O1"]);
+            cycle!(
+                flow,
+                l("prefs_flow_control"),
+                [l("prefs_none"), "RTS/CTS", "XON/XOFF"]
+            );
+            step!(ble, l("prefs_ble_scan_sec"), 1, 60, 1);
+            step!(tcp, l("prefs_tcp_timeout_sec"), 1, 120, 1);
+            step!(mqtt, l("prefs_mqtt_keep_alive_sec"), 5, 600, 5);
+            body = body.child(note(
+                t,
+                l("prefs_existing_connections_are_unchanged_credentials_are_not_saved"),
+            ));
+            body
+        }),
+        Plot => render_section(|| {
+            pair!(
+                header,
+                l("prefs_csv_header"),
+                l("prefs_present"),
+                l("prefs_none")
+            );
+            step!(skip, l("prefs_skip_rows"), 0, 10000, 1);
+            pair!(
+                stats,
+                l("prefs_show_statistics"),
+                l("prefs_on"),
+                l("prefs_off")
+            );
+            pair!(
+                linked,
+                l("prefs_x_viewports"),
+                l("prefs_linked"),
+                l("prefs_independent")
+            );
+            step!(window, l("prefs_live_window_sec"), 1, 3600, 1);
+            body = body.child(note(
+                    t,
+                    l("prefs_for_new_plots_and_import_previews_existing_column_selections_offsets_and_views_are_unchanged"),
+                ));
+            body
+        }),
+        Storage => render_section(|| {
+            body = body.child(if let Some(input) = prefs.path.as_ref() {
+                row(
+                    t,
+                    l("prefs_recording_folder"),
+                    div()
+                        .w(px(330.))
+                        .child(Input::new(input).aria_label(l("prefs_recording_folder"))),
+                )
+            } else {
+                row(
+                    t,
+                    l("prefs_recording_folder"),
+                    Button::new("path")
+                        .label(v.path.clone())
+                        .outline()
+                        .on_click(cx.listener(|this, _, window, cx| editor(this, window, cx))),
+                )
+            });
+            step!(lines, l("prefs_display_budget_lines"), 500, 100000, 500);
+            step!(mib, l("prefs_segment_size_mib"), 16, 1024, 16);
+            pair!(
+                raw,
+                l("prefs_raw_binary"),
+                l("prefs_preselected"),
+                l("prefs_not_preselected")
+            );
+            pair!(
+                text,
+                l("prefs_utf_8_text"),
+                l("prefs_preselected"),
+                l("prefs_not_preselected")
+            );
+            body = body.child(note(
+                    t,
+                    l("prefs_the_recording_directory_format_is_checked_without_accessing_it_preselecting_does_not_start_or_move_recordings"),
+                ));
+            body.child(sharing::panel(t, &prefs.sharing, cx))
+        }),
+        Shortcuts => render_section(|| {
+            for (key, action) in [
+                ("Enter", l("prefs_terminal_submit_single_line")),
+                ("Shift + Enter", l("prefs_terminal_insert_a_newline")),
+                (l("prefs_shift_drag"), l("prefs_plot_measure_a_range")),
+                ("Ctrl + Z", l("prefs_plot_undo_viewport")),
+                ("Esc", l("prefs_dialog_cancel")),
+            ] {
+                body = body.child(kv_row(t, key, action));
+            }
+            body = body.child(note(
+                    t,
+                    l("prefs_read_only_shortcut_reference_input_composition_and_dialogs_take_precedence"),
+                ));
+            body
+        }),
+        About => render_section(|| {
+            let summary = diagnostic(
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS,
+                context.mock(),
+            );
+            body = body
+                .child(kv_row(t, "Janus", summary.clone()))
+                .child(kv_row(
+                    t,
+                    l("prefs_update_service"),
+                    l("prefs_unavailable_latest_version_not_checked"),
+                ))
+                .child(kv_row(
+                    t,
+                    l("prefs_settings_file"),
+                    if prefs.revision == 0 {
+                        l("prefs_not_yet_loaded_or_saved").to_owned()
+                    } else {
+                        format!(
+                            "{} {}",
+                            l("prefs_local_preferences_revision"),
+                            prefs.revision
                         )
-                        .child(Button::new("home").label("打开欢迎页").outline().on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.goto(Route::Home);
-                                cx.notify()
-                            }),
-                        ))
-                        .child(
-                            Button::new("diagnostics")
-                                .label("诊断摘要")
-                                .outline()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.preferences.summary = !this.preferences.summary;
-                                    this.preferences.transfer = None;
-                                    cx.notify()
-                                })),
-                        );
-                if prefs.summary {
-                    body = body
+                    },
+                ))
+                .child(
+                    Button::new("about-data")
+                        .label(l("prefs_view_recording_folder"))
+                        .outline()
+                        .on_click(cx.listener(|this, _, _, cx| select(this, Storage, cx))),
+                )
+                .child(
+                    Button::new("home")
+                        .label(l("prefs_open_welcome_page"))
+                        .outline()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.goto(Route::Home);
+                            cx.notify()
+                        })),
+                )
+                .child(
+                    Button::new("diagnostics")
+                        .label(l("prefs_diagnostics_summary"))
+                        .outline()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.preferences.summary = !this.preferences.summary;
+                            this.preferences.transfer = None;
+                            cx.notify()
+                        })),
+                );
+            if prefs.summary {
+                body = body
                         .child(note(t, summary.clone()))
                         .child(note(
                             t,
-                            "只在你点击后将上方摘要交给系统剪贴板，不发送消息。",
+                            l("prefs_the_summary_is_handed_to_the_system_clipboard_only_when_you_click_nothing_is_sent"),
                         ))
                         .child(
                             Button::new("copy-diagnostics")
-                                .label("复制诊断摘要")
+                                .label(l("prefs_copy_diagnostics_summary"))
                                 .outline()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     // This is a user-initiated write, not part of startup,
@@ -500,29 +658,29 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         summary.clone(),
                                     ));
-                                    this.preferences.transfer = Some("已请求系统复制。");
+                                    this.preferences.transfer = Some(l("prefs_copy_requested"));
                                     cx.notify();
                                 })),
                         );
-                    if let Some(status) = prefs.transfer {
-                        body = body.child(note(t, status));
-                    }
+                if let Some(status) = prefs.transfer {
+                    body = body.child(note(t, status));
                 }
-                body = body.child(
-                    Button::new("license")
-                        .label("Apache-2.0 · 查看许可")
-                        .outline()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.preferences.license = !this.preferences.license;
-                            cx.notify()
-                        })),
-                );
-                if prefs.license {
-                    body = body.child(note(t, include_str!("../../../../LICENSE")));
-                }
-                body
-            }),
-        };
+            }
+            body = body.child(
+                Button::new("license")
+                    .label(l("prefs_apache_2_0_view_license"))
+                    .outline()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.preferences.license = !this.preferences.license;
+                        cx.notify()
+                    })),
+            );
+            if prefs.license {
+                body = body.child(note(t, include_str!("../../../../LICENSE")));
+            }
+            body
+        }),
+    };
     let mut content = div()
         .flex_1()
         .min_w_0()
@@ -535,9 +693,9 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
         let dirty = state.dirty(section);
         let result = state.draft.validate(section);
         let message = result.err().or(state.note).unwrap_or(if dirty {
-            "本页有未应用的更改。"
+            l("prefs_this_section_has_unapplied_changes")
         } else {
-            "应用仅本次有效。保存会提交本页并持久化所有生效值。"
+            l("prefs_apply_for_this_run_only_saving_commits_this_section_and_stores_all_applied_values")
         });
         content = content.child(note(t, message)).child(
             div()
@@ -546,7 +704,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                 .gap_2()
                 .child(
                     Button::new("discard")
-                        .label("放弃更改")
+                        .label(l("prefs_discard_changes"))
                         .outline()
                         .disabled(!dirty)
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -560,14 +718,14 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                 )
                 .child(
                     Button::new("save-prefs")
-                        .label("保存到本机")
+                        .label(l("prefs_save_locally"))
                         .outline()
                         .disabled(result.is_err())
                         .on_click(cx.listener(|this, _, _, cx| apply(this, cx, true))),
                 )
                 .child(
                     Button::new("apply")
-                        .label("应用")
+                        .label(l("prefs_apply"))
                         .primary()
                         .disabled(!dirty || result.is_err())
                         .on_click(cx.listener(|this, _, _, cx| apply(this, cx, false))),

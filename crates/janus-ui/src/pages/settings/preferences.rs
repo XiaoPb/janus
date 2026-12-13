@@ -16,16 +16,16 @@ pub const SECTIONS: [Section; 8] = [
     Appearance, Language, Terminal, Connection, Plot, Storage, Shortcuts, About,
 ];
 impl Section {
-    pub fn title(self) -> &'static str {
+    pub fn label_key(self) -> &'static str {
         match self {
-            Appearance => "外观",
-            Language => "语言与时间",
-            Terminal => "终端",
-            Connection => "连接默认值",
-            Plot => "绘图与 CSV",
-            Storage => "数据与存储",
-            Shortcuts => "快捷键",
-            About => "关于与更新",
+            Appearance => "prefs_appearance",
+            Language => "prefs_language_and_time",
+            Terminal => "prefs_terminal",
+            Connection => "prefs_connection_defaults",
+            Plot => "prefs_plot_and_csv",
+            Storage => "prefs_data_and_storage",
+            Shortcuts => "prefs_shortcuts",
+            About => "prefs_about_and_diagnostics",
         }
     }
 }
