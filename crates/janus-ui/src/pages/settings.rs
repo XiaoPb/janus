@@ -821,7 +821,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
 
 #[cfg(test)]
 mod localization_tests {
-    use super::labels;
+    use super::{labels, localized_feedback};
     #[test]
     fn apply_feedback_follows_the_visible_settings_locale() {
         let status = "已应用于当前进程，未写入磁盘。";
