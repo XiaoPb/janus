@@ -16,7 +16,10 @@ use gpui_kit::{
     },
     component::{
         button::{Button, ButtonVariants},
+        checkbox::Checkbox,
         input::Input,
+        menu::{DropdownMenu, PopupMenuItem},
+        switch::Switch,
     },
     *,
 };
@@ -103,6 +106,57 @@ impl Preferences {
         self.sharing.open = *section == Storage;
         true
     }
+}
+
+fn choice(
+    id: &'static str,
+    title: &'static str,
+    names: &[impl AsRef<str>],
+    current: usize,
+    cx: &mut Context<JanusApp>,
+    set: impl Fn(&mut Preferences, usize) + Clone + 'static,
+) -> AnyElement {
+    use crate::components::app_icon::{Icon, IconId};
+    let view = cx.entity().downgrade();
+    let names: Vec<SharedString> = names
+        .iter()
+        .map(|s| SharedString::from(s.as_ref().to_owned()))
+        .collect();
+    Button::new(id)
+        .outline()
+        .label(names[current].clone())
+        .child(Icon::new(IconId::Expand).size(px(14.)))
+        .accessibility_label(format!("{title}: {}", names[current]))
+        .tooltip(title)
+        .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
+            for (i, name) in names.iter().enumerate() {
+                let view = view.clone();
+                let set = set.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(name.clone())
+                        .checked(i == current)
+                        .on_click(move |_, _, cx| {
+                            if i != current {
+                                let _ = view.update(cx, |app, cx| {
+                                    set(&mut app.preferences, i);
+                                    app.preferences.state.note = None;
+                                    cx.notify();
+                                });
+                            }
+                        }),
+                );
+            }
+            menu
+        })
+        .into_any_element()
+}
+
+fn baud_options(current: u32) -> Vec<u32> {
+    let mut rates = vec![9600, 115200, 230400];
+    if let Err(i) = rates.binary_search(&current) {
+        rates.insert(i, current);
+    }
+    rates
 }
 
 fn change(
@@ -291,21 +345,40 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                 ),
         );
     }
-    macro_rules! cycle{($field:ident,$title:expr,[$($val:expr),+])=>{{
- let items=[$($val),+];let n=items.len();
- body=body.child(row(t,$title,change(stringify!($field),format!("{}  ›",items[v.$field]),cx,move|d|d.$field=(d.$field+1)%n)));
- }}}
+    macro_rules! options {
+        ($field:ident,$title:expr,[$($val:expr),+]) => {{
+            body=body.child(row(t,$title,choice(stringify!($field),$title,&[$($val),+],v.$field,cx,|p,i|p.state.draft.$field=i)));
+        }};
+    }
     macro_rules! pair {
         ($field:ident,$title:expr,$on:expr,$off:expr) => {{
             body = body.child(row(
                 t,
                 $title,
-                change(
+                choice(
                     stringify!($field),
-                    if v.$field { $on } else { $off },
+                    $title,
+                    &[$off, $on],
+                    usize::from(v.$field),
                     cx,
-                    |d| d.$field = !d.$field,
+                    |p, i| p.state.draft.$field = i == 1,
                 ),
+            ));
+        }};
+    }
+    macro_rules! toggle {
+        ($kind:ident,$field:ident,$title:expr) => {{
+            body = body.child(row(
+                t,
+                $title,
+                $kind::new(stringify!($field))
+                    .accessibility_label($title)
+                    .checked(v.$field)
+                    .on_change(cx.listener(|app, value: &bool, _, cx| {
+                        app.preferences.state.draft.$field = *value;
+                        app.preferences.state.note = None;
+                        cx.notify();
+                    })),
             ));
         }};
     }
@@ -336,37 +409,27 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
         Appearance => visual::appearance(prefs, *t, locale, cx),
         Language => visual::language(v, *t, locale, cx),
         Terminal => render_section(|| {
-            cycle!(
+            options!(
                 font,
                 l("prefs_monospace_font"),
                 ["Cascadia Mono", "Consolas", l("prefs_system_monospace")]
             );
             step!(terminal_size, l("prefs_terminal_font_size_px"), 10, 24, 1);
             pair!(hex, l("prefs_display_format"), "HEX", l("prefs_text"));
-            cycle!(
+            options!(
                 ending,
                 l("prefs_text_send_line_ending"),
                 ["LF", "CRLF", l("prefs_none")]
             );
-            pair!(
-                timestamp,
-                l("prefs_timestamps"),
-                l("prefs_show"),
-                l("prefs_hide")
-            );
+            toggle!(Switch, timestamp, l("prefs_timestamps"));
             pair!(
                 rx_only,
                 l("prefs_log_scope"),
                 l("prefs_receive_only"),
                 l("prefs_receive_and_send")
             );
-            pair!(wrap, l("prefs_wrap_lines"), l("prefs_on"), l("prefs_off"));
-            pair!(
-                scroll,
-                l("prefs_auto_scroll"),
-                l("prefs_on"),
-                l("prefs_off")
-            );
+            toggle!(Switch, wrap, l("prefs_wrap_lines"));
+            toggle!(Switch, scroll, l("prefs_auto_scroll"));
             body = body.child(note(
                     t,
                     l("prefs_defaults_for_new_sessions_only_font_falls_back_to_system_monospace_wrapping_never_changes_sent_bytes"),
@@ -374,19 +437,23 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
             body
         }),
         Connection => render_section(|| {
+            let rates = baud_options(v.baud);
+            let names = rates.iter().map(u32::to_string).collect::<Vec<_>>();
+            let title = l("prefs_uart_baud_rate");
             body = body.child(row(
                 t,
-                l("prefs_uart_baud_rate"),
-                change("baud", v.baud.to_string(), cx, |d| {
-                    d.baud = match d.baud {
-                        115200 => 230400,
-                        230400 => 9600,
-                        _ => 115200,
-                    }
-                }),
+                title,
+                choice(
+                    "baud",
+                    title,
+                    &names,
+                    rates.binary_search(&v.baud).unwrap(),
+                    cx,
+                    move |p, i| p.state.draft.baud = rates[i],
+                ),
             ));
-            cycle!(frame, l("prefs_data_parity_stop"), ["8N1", "8E1", "8O1"]);
-            cycle!(
+            options!(frame, l("prefs_data_parity_stop"), ["8N1", "8E1", "8O1"]);
+            options!(
                 flow,
                 l("prefs_flow_control"),
                 [l("prefs_none"), "RTS/CTS", "XON/XOFF"]
@@ -408,12 +475,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                 l("prefs_none")
             );
             step!(skip, l("prefs_skip_rows"), 0, 10000, 1);
-            pair!(
-                stats,
-                l("prefs_show_statistics"),
-                l("prefs_on"),
-                l("prefs_off")
-            );
+            toggle!(Switch, stats, l("prefs_show_statistics"));
             pair!(
                 linked,
                 l("prefs_x_viewports"),
@@ -448,23 +510,13 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
             });
             step!(lines, l("prefs_display_budget_lines"), 500, 100000, 500);
             step!(mib, l("prefs_segment_size_mib"), 16, 1024, 16);
-            pair!(
-                raw,
-                l("prefs_raw_binary"),
-                l("prefs_preselected"),
-                l("prefs_not_preselected")
-            );
-            pair!(
-                text,
-                l("prefs_utf_8_text"),
-                l("prefs_preselected"),
-                l("prefs_not_preselected")
-            );
+            toggle!(Checkbox, raw, l("prefs_raw_binary"));
+            toggle!(Checkbox, text, l("prefs_utf_8_text"));
             body = body.child(note(
                     t,
                     l("prefs_the_recording_directory_format_is_checked_without_accessing_it_preselecting_does_not_start_or_move_recordings"),
                 ));
-            body.child(sharing::panel(t, &prefs.sharing, cx))
+            body.child(sharing::panel(t, &prefs.sharing, locale == "en", cx))
         }),
         Shortcuts => render_section(|| {
             for (key, action) in [
@@ -679,5 +731,14 @@ mod localization_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn baud_presets_include_the_existing_custom_rate_once() {
+        assert_eq!(super::baud_options(115200), vec![9600, 115200, 230400]);
+        assert_eq!(
+            super::baud_options(57600),
+            vec![9600, 57600, 115200, 230400]
+        );
     }
 }

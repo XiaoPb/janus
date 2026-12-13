@@ -26,7 +26,7 @@ impl Preview {
     }
 }
 #[inline(never)]
-pub(super) fn panel(t: &Tokens, ui: &Preview, cx: &mut Context<JanusApp>) -> Div {
+pub(super) fn panel(t: &Tokens, ui: &Preview, en: bool, cx: &mut Context<JanusApp>) -> Div {
     let now = Instant::now();
     let active = ui.active(now);
     let mut panel = div().flex().flex_col().gap_2().child(
@@ -92,16 +92,24 @@ pub(super) fn panel(t: &Tokens, ui: &Preview, cx: &mut Context<JanusApp>) -> Div
             div()
                 .flex()
                 .gap_2()
-                .child(
-                    Button::new("ttl")
-                        .label(format!("{} 分钟 ›", MINUTES[ui.ttl]))
-                        .outline()
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            let p = &mut app.preferences.sharing;
-                            p.ttl = (p.ttl + 1) % MINUTES.len();
-                            cx.notify();
-                        })),
-                )
+                .child(choice(
+                    "ttl",
+                    if en {
+                        "Preview duration"
+                    } else {
+                        "预览时长"
+                    },
+                    &MINUTES.map(|n| {
+                        if en {
+                            format!("{n} min")
+                        } else {
+                            format!("{n} 分钟")
+                        }
+                    }),
+                    ui.ttl,
+                    cx,
+                    |p, i| p.sharing.ttl = i,
+                ))
                 .child(
                     Button::new("mcp-grant")
                         .label("模拟授权此包")

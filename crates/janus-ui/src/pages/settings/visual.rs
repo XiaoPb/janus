@@ -427,7 +427,7 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
                 .ghost()
                 .on_click(cx.listener(|app, _, _, cx| {
                     app.preferences.advanced = true;
-                    app.preferences.edits.close();
+
                     cx.notify()
                 })),
         ))
@@ -441,7 +441,7 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
                 "材质不可用时回退纯色。",
                 "Falls back to a solid background.",
             ),
-            appearance::picker(true, p, en, t, cx),
+            appearance::picker(true, p, en, cx),
         ));
     let size = div()
         .flex()
@@ -469,7 +469,7 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
                 "紧凑布局可同时查看更多内容。",
                 "Compact spacing fits more content.",
             ),
-            appearance::picker(false, p, en, t, cx),
+            appearance::picker(false, p, en, cx),
         ))
         .child(field(
             &t,
@@ -506,14 +506,15 @@ pub(super) fn language(v: &Values, t: Tokens, locale: &'static str, cx: &mut Cx<
     let w = |z, e| word(en, z, e);
     let l = |k| labels(locale, k);
     macro_rules! picker {
-        ($id:ident,$on:expr,$off:expr) => {
-            change(
+        ($id:ident,$title:expr,$on:expr,$off:expr) => {
+            choice(
                 stringify!($id),
-                format!("{}   ›", if v.$id { $on } else { $off }),
+                $title,
+                &[$off, $on],
+                usize::from(v.$id),
                 cx,
-                |d| d.$id = !d.$id,
+                |p, i| p.state.draft.$id = i == 1,
             )
-            .w(px(147.))
         };
     }
     let lang = group(&t).child(field(
@@ -521,7 +522,12 @@ pub(super) fn language(v: &Values, t: Tokens, locale: &'static str, cx: &mut Cx<
         IconId::Language,
         l("prefs_display_language"),
         w("应用后更新界面。", "Changes after you apply."),
-        picker!(english, "English", l("prefs_simplified_chinese")),
+        picker!(
+            english,
+            l("prefs_display_language"),
+            "English",
+            l("prefs_simplified_chinese")
+        ),
     ));
     let date = group(&t)
         .child(field(
@@ -532,14 +538,24 @@ pub(super) fn language(v: &Values, t: Tokens, locale: &'static str, cx: &mut Cx<
                 "不改 CSV 的源列或原始索引。",
                 "CSV columns and indices stay unchanged.",
             ),
-            picker!(slash, "YYYY/MM/DD", "YYYY-MM-DD"),
+            picker!(
+                slash,
+                w("日期格式", "Date format"),
+                "YYYY/MM/DD",
+                "YYYY-MM-DD"
+            ),
         ))
         .child(field(
             &t,
             IconId::Time,
             w("时间制", "Clock"),
             w("只改变显示格式。", "Affects display only."),
-            picker!(twelve, l("prefs_12_hour"), l("prefs_24_hour")),
+            picker!(
+                twelve,
+                w("时间制", "Clock"),
+                l("prefs_12_hour"),
+                l("prefs_24_hour")
+            ),
         ))
         .child(field(
             &t,
@@ -549,7 +565,12 @@ pub(super) fn language(v: &Values, t: Tokens, locale: &'static str, cx: &mut Cx<
                 "原始 UTC 和单调时间不变。",
                 "Keeps UTC and monotonic timestamps.",
             ),
-            picker!(utc, "UTC", l("prefs_local")),
+            picker!(
+                utc,
+                w("日志显示时区", "Log time zone"),
+                "UTC",
+                l("prefs_local")
+            ),
         ))
         .child(field(
             &t,
@@ -559,7 +580,12 @@ pub(super) fn language(v: &Values, t: Tokens, locale: &'static str, cx: &mut Cx<
                 "原始时间精度不会被截断。",
                 "Original precision is preserved.",
             ),
-            picker!(millis, l("prefs_milliseconds"), l("prefs_seconds")),
+            picker!(
+                millis,
+                w("显示精度", "Precision"),
+                l("prefs_milliseconds"),
+                l("prefs_seconds")
+            ),
         ));
     let sample = v.example();
     let sample = if en {
@@ -937,10 +963,10 @@ fn custom(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
             ),
     );
     div().flex().flex_col().gap_2().child(div().flex().items_center().justify_between().child(caption(w("主题预设","Theme presets")))
-        .child(Button::new("back-appearance").outline().label(w("返回外观","Back to appearance")).disabled(p.edits.bad_custom()).on_click(cx.listener(|app,_,_,cx|{app.preferences.advanced=false;app.preferences.edits.close();cx.notify()}))))
+        .child(Button::new("back-appearance").outline().label(w("返回外观","Back to appearance")).disabled(p.edits.bad_custom()).on_click(cx.listener(|app,_,_,cx|{app.preferences.advanced=false;cx.notify()}))))
         .child(group(&t).child(presets))
         .child(caption(w("自定义 · 颜色与背景","Custom colors and background")))
         .child(group(&t).child(colors).child(help(&t,w("不透明度仅混合应用内底色，不影响系统窗口。高对比时使用默认底色。","Opacity blends the app background only. High contrast uses the default background.")))
-        .child(field(&t,IconId::WindowMaximize,w("窗口材质","Material"),w("不可用时回退纯色。","Solid fallback."),appearance::picker(true,p,en,t,cx)))
+        .child(field(&t,IconId::WindowMaximize,w("窗口材质","Material"),w("不可用时回退纯色。","Solid fallback."),appearance::picker(true,p,en,cx)))
         .child(field(&t,IconId::Contrast,w("高对比度","High contrast"),w("增强文字与边框对比度。","Increase text and border contrast."),switch(w("高对比度","High contrast"),v.contrast,t,|d|d.contrast = !d.contrast,cx))))
 }

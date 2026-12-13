@@ -1,18 +1,15 @@
 use super::*;
-use crate::components::app_icon::{Icon, IconId};
+
 #[derive(Default)]
 pub(super) struct Edits {
     input: [Option<Entity<InputState>>; 4],
     bad: [bool; 4],
-    menu: Option<bool>,
 }
 impl Edits {
     pub(super) fn bad_custom(&self) -> bool {
         self.bad[1..].contains(&true)
     }
-    pub(super) fn close(&mut self) {
-        self.menu = None;
-    }
+
     pub(super) fn invalid(&self) -> bool {
         self.bad.contains(&true)
     }
@@ -132,9 +129,8 @@ pub(super) fn picker(
     material: bool,
     p: &Preferences,
     en: bool,
-    t: Tokens,
     cx: &mut Context<JanusApp>,
-) -> Div {
+) -> AnyElement {
     let names: &[&'static str] = match (material, en) {
         (true, true) => &["Solid", "Mica", "Acrylic", "Mica Alt"],
         (true, false) => &["纯色", "Mica", "Acrylic", "Mica Alt"],
@@ -147,50 +143,21 @@ pub(super) fn picker(
     } else {
         usize::from(v.compact)
     };
-    let open = p.edits.menu == Some(material);
-    let mut menu = div().flex().flex_col().gap_1().child(
-        div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(
-                Button::new(("appearance-options", material as usize))
-                    .outline()
-                    .w(px(116.))
-                    .label(names[idx])
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.preferences.edits.menu = (!open).then_some(material);
-                        cx.notify()
-                    })),
-            )
-            .child(
-                Icon::new(IconId::Expand)
-                    .size(px(16.))
-                    .text_color(rgb(t.ink)),
-            ),
-    );
-    if open {
-        for (i, &name) in names.iter().enumerate() {
-            menu = menu.child(
-                Button::new(("appearance-choice", i))
-                    .outline()
-                    .label(name)
-                    .disabled(idx == i)
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        let p = &mut app.preferences;
-                        if material {
-                            p.state.draft.material = i
-                        } else {
-                            p.state.draft.compact = i == 1
-                        }
-                        p.edits.menu = None;
-                        p.state.note = None;
-                        cx.notify()
-                    })),
-            );
+    let (id, title) = if material {
+        (
+            "settings-material",
+            if en { "Material" } else { "窗口材质" },
+        )
+    } else {
+        ("settings-density", if en { "Density" } else { "界面密度" })
+    };
+    choice(id, title, names, idx, cx, move |p, i| {
+        if material {
+            p.state.draft.material = i;
+        } else {
+            p.state.draft.compact = i == 1;
         }
-    }
-    menu
+    })
 }
 #[cfg(test)]
 mod tests {
