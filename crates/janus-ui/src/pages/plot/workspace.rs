@@ -12,6 +12,7 @@ use gpui_kit::{
 use std::{cell::Cell, collections::BTreeMap, rc::Rc, time::Duration};
 
 type Cx<'a> = Context<'a, JanusApp>;
+use std::path::PathBuf;
 type Field = Entity<InputState>;
 #[derive(Clone, Copy)]
 struct Editor {
@@ -94,6 +95,9 @@ pub struct PlotWorkspace {
     drag: Option<ChartDrag>,
     error: Option<String>,
     // The demo clock never calls a device or legacy parse_key_value path.
+    recent: Vec<PathBuf>,
+    draft_path: Option<PathBuf>,
+    sources: Vec<Source>,
     clock: u64,
     playback: u64,
 }
@@ -159,6 +163,9 @@ impl PlotWorkspace {
             editor: None,
             drag: None,
             error: None,
+            recent: vec![],
+            draft_path: None,
+            sources: vec![],
             clock: 0,
             playback: 0,
         }
@@ -260,10 +267,20 @@ impl PlotWorkspace {
         };
         Ok(file)
     }
+    pub fn recent_paths(&self) -> Vec<PathBuf> {
+        self.recent.clone()
+    }
+    pub fn reopen(&mut self, path: PathBuf, window: &Window, cx: &mut Cx<'_>) {
+        self.select_tab(0);
+        self.load(false, Some(path), window, cx)
+    }
     fn preview(&mut self, pick: bool, window: &Window, cx: &mut Cx<'_>) {
+        self.load(pick, None, window, cx)
+    }
+    fn load(&mut self, pick: bool, recent: Option<PathBuf>, window: &Window, cx: &mut Cx<'_>) {
         self.invalidate();
         let token = self.preview.revision;
-        let mut request = match if pick {
+        let mut request = match if pick || recent.is_some() {
             Ok(Import::picked(String::new()))
         } else {
             self.options(cx)
@@ -292,18 +309,13 @@ impl PlotWorkspace {
                 }
                 .map(Some)
             } else {
-                Ok(None)
+                Ok(recent)
             };
             let task = cx.background_spawn(async move {
                 let mut loaded = None;
                 if let Some(path) = selection.map_err(String::from)? {
                     request.raw = janus_services::read_csv_preview(&path)?;
-                    loaded = Some(
-                        path.file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned(),
-                    );
+                    loaded = Some(path);
                 }
                 let result = request.parse();
                 Ok::<_, String>((request, loaded, result))
@@ -322,7 +334,12 @@ impl PlotWorkspace {
                             // Replace the draft fields together without emitting Change events that
                             // would invalidate the newly calculated preview.
                             [w.skip, w.rate, w.time] = Self::options_fields(&w.file, window, cx);
-                            w.title = title;
+                            w.title = title
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned();
+                            w.draft_path = Some(title);
                         }
                         w.preview.resolve(token, parsed);
                     }
@@ -389,9 +406,36 @@ impl PlotWorkspace {
         })
         .detach();
     }
-    fn start_live(&mut self, cx: &mut Cx<'_>) {
+    pub fn sync_sources(&mut self, sources: Vec<janus_services::LiveSource>) {
+        self.sources = sources
+            .into_iter()
+            .map(|src| Source {
+                endpoint: src.endpoint,
+                route: src.route,
+                channel: src.channel,
+                session: src.session.session_id,
+                epoch: src.session.epoch,
+                binding: src.binding_id,
+                revision: src.revision,
+            })
+            .collect();
+        if let Some(live) = &mut self.live {
+            if !live.stale && !self.sources.iter().any(|s| Some(s) == live.source.as_ref()) {
+                live.stale = true;
+                live.generation += 1;
+                self.clock += 1;
+            }
+        }
+    }
+    fn start_live(&mut self, source: Source, cx: &mut Cx<'_>) {
+        if !self.sources.contains(&source) {
+            return;
+        }
         if self.live.is_none() {
-            self.live = Some(Document::live());
+            let mut live = Document::live();
+            live.data.names[0] = source.channel.clone();
+            live.source = Some(source.clone());
+            self.live = Some(live);
             self.clock += 1;
             let session = self.clock;
             cx.spawn(async move |this, cx| {
@@ -409,8 +453,13 @@ impl PlotWorkspace {
                             return false;
                         };
                         tick += 1;
-                        let v = 25. + (tick as f64 * 0.17).sin() * 2.5;
-                        live.receive(&Source::demo(), live.generation, v);
+                        let (base, spread) = match source.channel.as_str() {
+                            "hr" => (74., 8.),
+                            "voltage" => (3.3, 0.05),
+                            _ => (25., 2.5),
+                        };
+                        let v = base + (tick as f64 * 0.17).sin() * spread;
+                        live.receive(&source, 0, v);
                         if w.active == 2 && !live.paused {
                             cx.notify();
                         }
@@ -506,6 +555,7 @@ fn source_page(w: &PlotWorkspace, t: Tokens, cx: &mut Cx<'_>) -> AnyElement {
                 .child(button("sample", "载入样例", cx, |w, win, cx| {
                     w.invalidate();
                     w.file = Import::sample();
+                    w.draft_path = None;
                     w.title = "Demo · Optical.csv".into();
                     for (field, value) in [(&w.skip, "2"), (&w.rate, "100"), (&w.time, "")] {
                         field.update(cx, |input, cx| input.set_value(value, win, cx));
@@ -573,7 +623,14 @@ fn source_page(w: &PlotWorkspace, t: Tokens, cx: &mut Cx<'_>) -> AnyElement {
                         }
                         if let Some(data) = w.preview.take() {
                             match w.csv.insert(w.title.clone(), data) {
-                                Ok(id) => w.select_tab(id),
+                                Ok(id) => {
+                                    if let Some(path) = w.draft_path.clone() {
+                                        w.recent.retain(|p| p != &path);
+                                        w.recent.insert(0, path);
+                                        w.recent.truncate(8);
+                                    }
+                                    w.select_tab(id)
+                                }
                                 Err(e) => w.preview.error = Some(e.into()),
                             }
                         }
@@ -597,30 +654,38 @@ fn source_page(w: &PlotWorkspace, t: Tokens, cx: &mut Cx<'_>) -> AnyElement {
             );
         }
     }
+    let mut live = card(t).child(label("实时窗口  ·  已发布协议字段 / Mock 10 Hz"));
+    if let Some(doc) = &w.live {
+        live = live
+            .child(label(if doc.stale {
+                "原绑定已失效，关闭保留的实时图后可选择新来源"
+            } else {
+                "关闭当前实时图后可切换来源"
+            }))
+            .child(button("active-live", "查看当前图", cx, |w, _, _| {
+                w.select_tab(LIVE_TAB)
+            }));
+    } else if w.sources.is_empty() {
+        live = live.child(label(
+            "暂无已绑定通道。请先在「设备协议」应用一条字段绑定。",
+        ));
+    } else {
+        for (i, source) in w.sources.iter().cloned().enumerate() {
+            live = live.child(row().child(label(source.caption())).child(button(
+                &format!("live-{i}"),
+                "打开模拟流",
+                cx,
+                move |w, _, cx| w.start_live(source.clone(), cx),
+            )));
+        }
+    }
     div()
         .flex()
         .flex_col()
         .gap_3()
         .w_full()
         .child(panel)
-        .child(
-            card(t)
-                .child(label("实时窗口  ·  已解码示例"))
-                .child(
-                    row()
-                        .child(label(
-                            "Mock / gateway   ·   lab/a/data   ·   Telemetry v1   ·   temp",
-                        ))
-                        .child(button("live", "打开模拟流", cx, |w, _, cx| {
-                            w.start_live(cx)
-                        })),
-                )
-                .child(
-                    div()
-                        .text_color(rgb(t.ink_muted))
-                        .child(label("仅演示已绑定通道，不读取设备原始字节。")),
-                ),
-        )
+        .child(live)
         .into_any_element()
 }
 
@@ -1102,11 +1167,17 @@ pub fn render(
             if let Some((title, _)) = w.csv.documents.get(&w.active) {
                 title.clone()
             } else {
-                "Mock / gateway   ·   lab/a/data   ·   Telemetry v1   ·   temp".into()
+                d.source.as_ref().map(Source::caption).unwrap_or_default()
             },
         ))
         .child(div().flex_1());
-    if w.active == 2 {
+    if d.stale {
+        header = header.child(
+            div()
+                .text_color(rgb(t.danger))
+                .child(label("来源已失效 · 已保留末帧")),
+        );
+    } else if w.active == LIVE_TAB {
         header = header
             .child(button(
                 "pause",

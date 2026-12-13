@@ -475,9 +475,17 @@ pub(super) struct Source {
     pub binding: u64,
     pub revision: u64,
     pub epoch: u64,
+    pub session: u64,
     pub channel: String,
 }
 impl Source {
+    pub fn caption(&self) -> String {
+        format!(
+            "Mock · {} / {} · {} · v{} · {}",
+            self.endpoint, self.route, self.binding, self.revision, self.channel
+        )
+    }
+
     pub fn demo() -> Self {
         Self {
             endpoint: "Mock / gateway".into(),
@@ -485,6 +493,7 @@ impl Source {
             binding: 1,
             revision: 1,
             epoch: 1,
+            session: 1,
             channel: "temp".into(),
         }
     }
@@ -574,6 +583,7 @@ pub(super) struct Document {
     pub source: Option<Source>,
     pub paused: bool,
     pub generation: u64,
+    pub stale: bool,
     pub output: Option<String>,
     pub running: bool,
     pub elapsed: f64,
@@ -595,6 +605,7 @@ impl Document {
             source: None,
             paused: false,
             generation: 0,
+            stale: false,
             output: None,
             running: false,
             elapsed: 0.,
@@ -669,7 +680,11 @@ impl Document {
     }
     // Only previously decoded, scope-checked mock samples are accepted here.
     pub fn receive(&mut self, src: &Source, epoch: u64, value: f64) {
-        if self.source.as_ref() != Some(src) || epoch != self.generation || !value.is_finite() {
+        if self.stale
+            || self.source.as_ref() != Some(src)
+            || epoch != self.generation
+            || !value.is_finite()
+        {
             return;
         }
         let x = self.data.x.last().copied().unwrap_or(-1) + 1;
@@ -842,6 +857,12 @@ mod tests {
         src = Source::demo();
         src.revision += 1;
         d.receive(&src, 0, 2.);
+        src = Source::demo();
+        src.session += 1;
+        d.receive(&src, 0, 4.);
+        src = Source::demo();
+        src.epoch += 1;
+        d.receive(&src, 0, 5.);
         d.receive(&Source::demo(), 1, 3.);
         assert_eq!(d.data.x.len(), 1);
         d.receive(&Source::demo(), 0, 4.);
