@@ -22,3 +22,6 @@ pub use janus_core::{
 pub use janus_protocols::{CodecError, DecodeEvent, ProtocolDescriptor};
 pub use plot_pipeline::{PlotChannel, PlotPipeline, PlotSample};
 pub use settings::{Language, SettingsStore, ThemeMode, WindowBounds};
+
+mod csv_preview;
+pub use csv_preview::{MAX_CSV_PREVIEW_BYTES, read_csv_preview};
