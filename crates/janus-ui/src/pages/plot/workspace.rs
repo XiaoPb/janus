@@ -223,9 +223,14 @@ impl PlotWorkspace {
         if self.csv.documents.is_empty() {
             for name in ["optical-demo.csv", "repeat-demo.csv"] {
                 let dataset = Import::sample().parse().expect("valid built-in smoke CSV");
-                self.csv
+                let key = self
+                    .csv
                     .insert(name.into(), dataset)
                     .expect("room for two smoke tabs");
+                if let Some((_, doc)) = self.csv.documents.get_mut(&key) {
+                    doc.import = Some((2, true));
+                    self.defaults.apply(doc);
+                }
             }
         }
         if self.live.is_none() {
@@ -913,6 +918,7 @@ fn choose_sources(t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
                             if let Some((_, doc)) = w.csv.documents.get_mut(&id) {
                                 w.defaults.apply(doc);
                                 doc.is_example = true;
+                                doc.import = Some((2, true));
                             }
                             w.select_tab(id);
                         }
@@ -1154,6 +1160,10 @@ fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyEl
                                     Ok(id) => {
                                         if let Some((_, doc)) = w.csv.documents.get_mut(&id) {
                                             w.defaults.apply(doc);
+                                            doc.import = Some((
+                                                w.file.skip.trim().parse().unwrap_or(0),
+                                                w.file.header,
+                                            ));
                                         }
                                         if let Some(path) = w.draft_path.clone() {
                                             w.recent.retain(|p| p != &path);
@@ -1464,7 +1474,7 @@ fn concise(v: f64) -> String {
 }
 fn tick_label(axis: &Axis, x: i64) -> String {
     match axis {
-        Axis::Time { unix: true, .. } => format!("{}s", x.div_euclid(1_000_000_000)),
+        Axis::Time { unix: true, .. } => axis.display(x).trim_start_matches("UTC ").to_owned(),
         Axis::Time { .. } => format!("{}s", concise(x as f64 / 1e9)),
         Axis::Index => x.to_string(),
         Axis::Regular { hz } => format!("{}s", concise(x as f64 / hz)),
@@ -2192,6 +2202,9 @@ pub fn render(
         return root.child(source_page(w, t, en, cx)).into_any_element();
     };
     let mut header = row()
+        .pb_1()
+        .border_b_1()
+        .border_color(rgb(t.line))
         .gap_1()
         .child(button(
             "switch-source",
@@ -2206,11 +2219,7 @@ pub fn render(
             "open-file",
             if en { "Open file" } else { "打开文件" },
             cx,
-            |w, window, cx| {
-                w.entry = SourcePage::Csv;
-                w.select_tab(0);
-                w.preview(true, window, cx);
-            },
+            |w, window, cx| w.choose_csv(window, cx),
         ))
         .child(div().text_size(px(11.)).text_color(rgb(t.ink_muted)).child(
             if let Some((title, _)) = w.csv.documents.get(&w.active) {
@@ -2255,9 +2264,49 @@ pub fn render(
                 },
             ));
     }
+    let mut details = row()
+        .gap_1()
+        .text_size(px(11.))
+        .text_color(rgb(t.ink_muted));
+    if let Some((skip, header_enabled)) = d.import {
+        let axis_caption = match d.data.axis {
+            Axis::Regular { hz } => format!("{} Hz", concise(hz)),
+            Axis::Time { unix: true, .. } => "Timestamp · UTC".into(),
+            Axis::Time { .. } => "Time · s".into(),
+            Axis::Index => {
+                if en {
+                    "Row index".to_owned()
+                } else {
+                    "行号".to_owned()
+                }
+            }
+        };
+        let header_caption = match (en, header_enabled) {
+            (true, true) => "Header",
+            (true, false) => "No header",
+            (false, true) => "含表头",
+            (false, false) => "无表头",
+        };
+        details = details.child(if en {
+            format!("{axis_caption}    ·    Skip {skip}    ·    {header_caption}")
+        } else {
+            format!("采样  {axis_caption}    ·    跳过 {skip} 行    ·    {header_caption}")
+        });
+    }
+    let mut playback = row().gap_1();
     if w.csv.documents.contains_key(&w.active) {
         if d.time_base().is_some() {
-            header = header
+            header = header.child(button(
+                "playback-toggle",
+                if en { "Playback" } else { "回放" },
+                cx,
+                |w, _, _| {
+                    if let Some(doc) = w.current_mut() {
+                        doc.playback_tools = !doc.playback_tools;
+                    }
+                },
+            ));
+            playback = playback
                 .child(button("seek-back", "−1 s", cx, |w, _, _| {
                     if let Some(d) = w.current_mut() {
                         d.seek(d.elapsed - 1.)
@@ -2309,66 +2358,65 @@ pub fn render(
                     },
                 ));
         } else {
-            header = header.child(label(if en {
+            details = details.child(label(if en {
                 "Row index · Set a sample rate to play"
             } else {
                 "行号轴 · 设置采样率后可回放"
             }))
         }
     }
-    header = header
-        .child(button(
-            "link",
-            if d.linked {
-                if en { "Link X: on" } else { "X 联动" }
-            } else {
-                if en { "Link X: off" } else { "X 独立" }
-            },
-            cx,
-            |w, _, _| {
-                let d = w.current_mut().unwrap();
-                d.linked = !d.linked;
-                if d.linked {
-                    let range = d.charts[0].range;
-                    for c in &mut d.charts {
-                        c.range = range;
-                        c.selection = None;
-                    }
-                }
-            },
-        ))
-        .child(button(
-            "stats",
-            if d.show_stats {
-                if en { "Stats on" } else { "统计 · 开" }
-            } else {
-                if en { "Stats off" } else { "统计 · 关" }
-            },
-            cx,
-            |w, _, _| {
-                if let Some(d) = w.current_mut() {
-                    d.show_stats = !d.show_stats;
-                }
-            },
-        ))
-        .child(button(
-            "add-chart",
-            if en { "+ Chart" } else { "+ 分图" },
-            cx,
-            |w, _, _| {
-                let d = w.current_mut().unwrap();
-                if d.charts.len() < 6 {
-                    let mut chart = Chart::new(&d.data, 0..1);
-                    if d.linked {
-                        chart.range = d.charts[0].range;
-                    }
-                    d.charts.push(chart)
-                } else {
-                    d.notice = Some("最多六张分图".into());
-                }
-            },
-        ));
     header = header.child(button(
+        "link",
+        if d.linked {
+            if en { "Link X: on" } else { "X 联动" }
+        } else {
+            if en { "Link X: off" } else { "X 独立" }
+        },
+        cx,
+        |w, _, _| {
+            let d = w.current_mut().unwrap();
+            d.linked = !d.linked;
+            if d.linked {
+                let range = d.charts[0].range;
+                for c in &mut d.charts {
+                    c.range = range;
+                    c.selection = None;
+                }
+            }
+        },
+    ));
+    details = details.child(button(
+        "stats",
+        if d.show_stats {
+            if en { "Stats on" } else { "统计 · 开" }
+        } else {
+            if en { "Stats off" } else { "统计 · 关" }
+        },
+        cx,
+        |w, _, _| {
+            if let Some(d) = w.current_mut() {
+                d.show_stats = !d.show_stats;
+            }
+        },
+    ));
+    header = header.child(button(
+        "add-chart",
+        if en { "+ Chart" } else { "+ 分图" },
+        cx,
+        |w, _, _| {
+            let d = w.current_mut().unwrap();
+            if d.charts.len() < 6 {
+                let mut chart = Chart::new(&d.data, 0..1);
+                if d.linked {
+                    chart.range = d.charts[0].range;
+                }
+                d.charts.push(chart)
+            } else {
+                d.notice = Some("最多六张分图".into());
+            }
+        },
+    ));
+    details = details.child(div().flex_1()).child(button(
         "csv-stats",
         if d.include_stats {
             if en {
@@ -2387,7 +2435,10 @@ pub fn render(
             }
         },
     ));
-    root = root.child(header);
+    root = root.child(header.flex_none()).child(details.flex_none());
+    if d.playback_tools || d.running {
+        root = root.child(playback.flex_none());
+    }
     if let Some(msg) = &d.notice {
         root = root.child(label(status(msg, en)));
     }
