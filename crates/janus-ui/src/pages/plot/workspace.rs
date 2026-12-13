@@ -362,6 +362,11 @@ impl PlotWorkspace {
         self.entry = SourcePage::Csv;
         self.load(false, Some(path), window, cx)
     }
+    pub(crate) fn choose_csv(&mut self, window: &Window, cx: &mut Cx<'_>) {
+        self.select_tab(0);
+        self.entry = SourcePage::Csv;
+        self.preview(true, window, cx);
+    }
     fn preview(&mut self, pick: bool, window: &Window, cx: &mut Cx<'_>) {
         self.load(pick, None, window, cx)
     }
@@ -1042,7 +1047,7 @@ fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyEl
                         "picker",
                         if en { "Choose CSV…" } else { "选择 CSV…" },
                         cx,
-                        |w, win, cx| w.preview(true, win, cx),
+                        |w, win, cx| w.choose_csv(win, cx),
                     )),
             )
             .child(div().text_color(rgb(t.ink_muted)).child(label(format!(
@@ -2442,6 +2447,15 @@ pub fn render(
 mod csv_tab_tests {
     use super::*;
 
+    #[test]
+    fn ticks_preserve_units_and_demo_charts_are_distinct() {
+        let doc = Document::build(Import::sample().parse().unwrap());
+        assert_eq!(title_for_chart(&doc, 0, false), "图 1  光学信号");
+        assert_eq!(title_for_chart(&doc, 1, false), "图 2  三轴加速度");
+        assert_eq!(tick_label(&Axis::Index, 10), "10");
+        assert_eq!(tick_label(&Axis::Regular { hz: 100. }, 10), "0.1s");
+        assert_eq!(concise(0.), "0");
+    }
     #[test]
     fn original_row_numbers_survive_long_metadata() {
         let mut file = Import::sample();
