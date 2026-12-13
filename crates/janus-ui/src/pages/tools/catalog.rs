@@ -335,3 +335,73 @@ pub(super) fn directory(
     }
     page.into_any_element()
 }
+
+#[inline(never)]
+pub(super) fn local_navigation(
+    active: Tool,
+    en: bool,
+    t: Tokens,
+    cx: &mut Context<JanusApp>,
+) -> Div {
+    let mut rail = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_2()
+        .bg(rgb(t.background))
+        .rounded_md()
+        .w(px(158.))
+        .flex_shrink_0()
+        .child(note(&t, if en { "Local tools" } else { "本地计算" }));
+    for (index, &(tool, label, _)) in CATALOG[..5].iter().enumerate() {
+        let title = labels::label(en, label);
+        let mut item = div()
+            .id(("local-tool", index))
+            .flex()
+            .items_center()
+            .gap_2()
+            .rounded_md()
+            .px_2()
+            .h(px(34.))
+            .text_size(px(13.))
+            .cursor_pointer()
+            .tab_index(0)
+            .role(Role::Button)
+            .aria_label(title)
+            .hover(move |s| s.bg(rgb(t.surface_hover)))
+            .focus(move |s| s.border_1().border_color(rgb(t.accent)))
+            .on_click(cx.listener(move |app, _, window, cx| app.toolbox.open(tool, 0, window, cx)))
+            .on_key_down(cx.listener(move |app, e: &KeyDownEvent, window, cx| {
+                if matches!(e.keystroke.key.as_str(), "enter" | "space")
+                    && !e.is_held
+                    && e.keystroke.modifiers == Modifiers::default()
+                {
+                    app.toolbox.open(tool, 0, window, cx);
+                    cx.stop_propagation()
+                }
+            }))
+            .child(glyph(tool).size(px(16.)))
+            .child(title);
+        if active == tool {
+            item = item
+                .bg(rgb(t.accent_soft))
+                .text_color(rgb(t.accent))
+                .font_weight(FontWeight::SEMIBOLD)
+        }
+        rail = rail.child(item);
+    }
+    rail.child(
+        go(
+            "switch-device",
+            0,
+            DeviceCatalog,
+            if en {
+                "Device jobs ›"
+            } else {
+                "浏览设备任务 ›"
+            },
+            cx,
+        )
+        .ghost(),
+    )
+}

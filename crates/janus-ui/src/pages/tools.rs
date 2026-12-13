@@ -3,6 +3,7 @@ mod catalog;
 mod jobs;
 mod labels;
 mod local;
+mod results;
 mod simulation;
 use super::PageContext;
 use crate::{
@@ -58,8 +59,8 @@ impl Tool {
     fn modes(self) -> &'static [(Operation, &'static str, &'static str)] {
         match self {
             Hex => &[
-                (TextToHex, "文本 → HEX", "Hi"),
                 (HexToText, "HEX → 文本", "48 69"),
+                (TextToHex, "文本 → HEX", "Hi"),
             ],
             Crc => &[
                 (CrcAscii, "ASCII", "123456789"),
@@ -317,7 +318,9 @@ fn note(t: &Tokens, msg: &'static str) -> Div {
 pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyElement {
     let en = context.language == janus_services::Language::English;
     let tr = |s| labels::label(en, s);
-    let t = &Tokens::for_theme(context.theme);
+    let appearance = context.preferences.applied();
+    let t = &Tokens::for_theme(context.theme)
+        .with_appearance(appearance.accent_rgb(), appearance.contrast);
     let tb = context.toolbox;
     let mut page = div().flex().flex_col().gap_3();
     if matches!(tb.active, Catalog | DeviceCatalog) {
@@ -375,24 +378,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
             if let Some(input) = tb.inputs.get(&(tool as usize, tb.mode)) {
                 body = body.child(Input::new(input).aria_label(tr("本地工具输入")));
                 let value = input.read(cx).value().to_string();
-                let result = calculate(modes[tb.mode].0, &value);
-                body = body
-                    .child(note(
-                        t,
-                        if result.is_ok() {
-                            tr("结果")
-                        } else {
-                            tr("无法转换")
-                        },
-                    ))
-                    .child(div().text_lg().child(match result {
-                        Err(err) => tr(err).to_owned(),
-                        Ok(value) if en && matches!(modes[tb.mode].0, CrcAscii | CrcHex) => {
-                            value.replace("发送序", "Wire order")
-                        }
-                        Ok(value) if en && tool == Rate => value.replace("误差", "Error"),
-                        Ok(value) => value,
-                    }));
+                body = body.child(results::view(modes[tb.mode].0, &value, *t, en));
             }
             if tool == Crc {
                 body = body.child(note(
@@ -590,6 +576,18 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
         }
         Catalog | DeviceCatalog => {}
     }
-    page.child(card(t, None, body.into_any_element()))
-        .into_any_element()
+    let content = page
+        .min_w_0()
+        .flex_1()
+        .child(card(t, None, body.into_any_element()));
+    if matches!(tb.active, Timer | Crc | Hex | Rate | Codec) {
+        div()
+            .flex()
+            .gap_3()
+            .child(catalog::local_navigation(tb.active, en, *t, cx))
+            .child(content)
+            .into_any_element()
+    } else {
+        content.into_any_element()
+    }
 }

@@ -86,6 +86,19 @@ fn crc(bytes: &[u8]) -> u16 {
     }
     crc
 }
+pub(super) fn checksum(op: Operation, s: &str) -> Result<u16, &'static str> {
+    if s.is_empty() || s.len() > 4096 {
+        return Err("请输入 1–4096 字节。");
+    }
+    let bytes = if op == CrcHex {
+        hex(s)?
+    } else if s.is_ascii() {
+        s.as_bytes().to_vec()
+    } else {
+        return Err("ASCII 模式只接受 ASCII 字符。");
+    };
+    Ok(crc(&bytes))
+}
 pub fn calculate(op: Operation, s: &str) -> Result<String, &'static str> {
     if s.is_empty() || s.len() > 4096 {
         return Err("请输入 1–4096 字节。");
@@ -103,14 +116,7 @@ pub fn calculate(op: Operation, s: &str) -> Result<String, &'static str> {
         }
         Base64 => Ok(encode(s.as_bytes())),
         CrcAscii | CrcHex => {
-            let bytes = if op == CrcHex {
-                hex(s)?
-            } else if s.is_ascii() {
-                s.as_bytes().to_vec()
-            } else {
-                return Err("ASCII 模式只接受 ASCII 字符。");
-            };
-            let value = crc(&bytes);
+            let value = checksum(op, s)?;
             let [lo, hi] = value.to_le_bytes();
             Ok(format!("0x{value:04X}   ·   发送序 {lo:02X} {hi:02X}"))
         }

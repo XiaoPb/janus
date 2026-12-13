@@ -436,7 +436,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                 std::env::consts::OS,
                 context.mock(),
             );
-            body = visual::about(prefs, *t, locale, summary.clone(), cx);
+            let mut body = visual::about(prefs, *t, locale, summary.clone(), cx);
             if prefs.summary {
                 body = body
                         .child(note(t, summary.clone()))
