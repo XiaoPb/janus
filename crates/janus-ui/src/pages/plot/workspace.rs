@@ -2188,6 +2188,24 @@ fn axis_unit<'a>(d: &'a Document, c: &Chart) -> Option<&'a str> {
     }
     None
 }
+fn offset_description(number: usize, name: &str, axis: &Axis, delta: i64, en: bool) -> String {
+    let amount = axis.amount(delta);
+    let unit = unit(axis, en);
+    let mut description = if en {
+        format!("Fig. {number} · {name} · X offset: {amount} {unit}")
+    } else {
+        format!("图 {number} · {name} · X 偏移：{amount} {unit}")
+    };
+    if let Axis::Regular { hz } = axis {
+        description.push_str(&format!(" ({} ms)", concise(delta as f64 * 1000. / hz)));
+    }
+    description
+}
+
+fn described(button: Button, hint: String) -> Button {
+    button.accessibility_label(hint.clone()).tooltip(hint)
+}
+
 fn render_chart(
     id: usize,
     d: &Document,
@@ -2526,7 +2544,11 @@ fn render_chart(
             "没有可见曲线，请选择通道或恢复显示。"
         }));
     }
-    let mut adjustments = row()
+    // Only whole channel cells wrap; the action rail never moves with a value.
+    let mut adjustments = row().flex_1().min_w(px(210.)).gap(px(4.));
+    let mut adjustment_error = None;
+    let offset_panel = row()
+        .flex_none()
         .gap(px(8.))
         .min_h(px(28.))
         .border_1()
@@ -2536,18 +2558,18 @@ fn render_chart(
         .rounded_md()
         .text_size(px(11.))
         .w_full()
-        .bg(rgb(t.accent_soft))
-        .child(
-            div()
-                .text_color(rgb(t.accent))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(format!(
-                    "{} {} · X / {}",
-                    if en { "Fig." } else { "图" },
-                    c.number,
-                    unit(axis, en)
-                )),
-        );
+        .bg(rgb(t.accent_soft));
+    let offset_rail = div().flex_none().flex().flex_col().gap(px(4.)).child(
+        div()
+            .text_color(rgb(t.accent))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(format!(
+                "{} {} · X / {}",
+                if en { "Fig." } else { "图" },
+                c.number,
+                unit(axis, en)
+            )),
+    );
     let grid = MetricGrid::new(d.data.x.len());
     let mut details = grid;
     let traces = c
@@ -2581,6 +2603,12 @@ fn render_chart(
                 .max_w_full()
                 .flex_grow(1.)
         };
+        let visibility = match (en, line.visible) {
+            (true, true) => "Hide",
+            (true, false) => "Show",
+            (false, true) => "隐藏",
+            (false, false) => "显示",
+        };
         metric = metric.child(
             div().w(px(64.)).flex_none().truncate().child(
                 button(
@@ -2595,6 +2623,7 @@ fn render_chart(
                         }
                     },
                 )
+                .tooltip(format!("{visibility} {name}"))
                 .with_size(Size::XSmall)
                 .text_color(rgb(if line.visible { color } else { t.ink_muted })),
             ),
@@ -2700,27 +2729,39 @@ fn render_chart(
             let editing = w
                 .editor
                 .is_some_and(|edit| edit.chart == id && edit.col == col);
-            let mut editrow = row()
-                .gap(px(4.))
-                .pl(px(6.))
+            let description = offset_description(c.number, name, axis, line.delta, en);
+            let hint = |zh, english| format!("{description} · {}", if en { english } else { zh });
+            let mut editrow = action_group()
+                .w(px(210.))
+                .h(px(28.))
+                .gap(px(2.))
+                .pl(px(4.))
                 .border_l_1()
                 .border_color(rgb(t.line))
                 .child(
                     div()
+                        .w(px(42.))
+                        .flex_none()
+                        .truncate()
                         .text_size(px(11.))
                         .text_color(rgb(color))
-                        .child(name.chars().take(8).collect::<String>()),
+                        .child(name.clone()),
                 )
-                .child(button(
-                    &format!("{tag}-minus"),
-                    "−",
-                    cx,
-                    move |w, win, cx| w.bump(id, col, -1, win, cx),
-                ));
+                .child(
+                    described(
+                        button(&format!("{tag}-minus"), "−", cx, move |w, win, cx| {
+                            w.bump(id, col, -1, win, cx)
+                        }),
+                        hint("减小偏移", "Decrease offset"),
+                    )
+                    .w(px(26.))
+                    .flex_none(),
+                );
             if editing {
                 editrow = editrow.child(
                     div()
-                        .w(px(65.))
+                        .w(px(58.))
+                        .flex_none()
                         .capture_key_down(cx.listener(move |app, e: &KeyDownEvent, win, cx| {
                             let w = &mut app.plot_workspace;
                             let Some(edit) = w.editor else { return };
@@ -2754,11 +2795,11 @@ fn render_chart(
                             cx.stop_propagation();
                             cx.notify();
                         }))
-                        .child(Input::new(&w.offset).aria_label(if en {
-                            "X offset"
-                        } else {
-                            "X 偏移"
-                        })),
+                        .child(
+                            Input::new(&w.offset)
+                                .aria_label(description.clone())
+                                .with_size(Size::Small),
+                        ),
                 );
             } else {
                 editrow = editrow.child(
@@ -2767,48 +2808,50 @@ fn render_chart(
                         .border_1()
                         .border_color(rgb(t.line))
                         .bg(rgb(t.surface))
-                        .min_w(px(35.))
+                        .w(px(58.))
+                        .flex_none()
+                        .overflow_hidden()
                         .text_center()
                         .child(
-                            button(
-                                &format!("{tag}-edit"),
-                                axis.amount(line.delta),
-                                cx,
-                                move |w, win, cx| w.begin_edit(id, col, win, cx),
+                            described(
+                                button(
+                                    &format!("{tag}-edit"),
+                                    axis.amount(line.delta),
+                                    cx,
+                                    move |w, win, cx| w.begin_edit(id, col, win, cx),
+                                ),
+                                hint("编辑偏移，正值右移", "Edit offset; positive shifts right"),
                             )
-                            .tooltip(if en {
-                                "Edit offset · positive shifts right"
-                            } else {
-                                "编辑 X 偏移 · 正右负左"
-                            })
-                            .with_size(Size::Small),
+                            .w_full()
+                            .px(px(2.))
+                            .truncate(),
                         ),
                 );
             }
-            editrow = editrow.child(button(
-                &format!("{tag}-plus"),
-                "+",
-                cx,
-                move |w, win, cx| w.bump(id, col, 1, win, cx),
-            ));
-            if let Axis::Regular { hz } = axis
-                && (editing || line.delta != 0)
-            {
+            editrow = editrow.child(
+                described(
+                    button(&format!("{tag}-plus"), "+", cx, move |w, win, cx| {
+                        w.bump(id, col, 1, win, cx)
+                    }),
+                    hint("增大偏移", "Increase offset"),
+                )
+                .w(px(26.))
+                .flex_none(),
+            );
+            if let Axis::Regular { hz } = axis {
                 let ms = concise(line.delta as f64 * 1000. / hz);
                 editrow = editrow.child(
                     div()
-                        .px(px(5.))
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .text_color(rgb(t.accent))
                         .font_weight(FontWeight::MEDIUM)
                         .child(format!("{ms} ms")),
                 );
             }
             if editing && let Some(error) = &w.error {
-                editrow = editrow.child(
-                    div()
-                        .text_color(rgb(t.danger))
-                        .child(label(status(error, en))),
-                );
+                adjustment_error = Some(format!("{name}: {}", status(error, en)));
             }
             adjustments = adjustments.child(editrow);
         }
@@ -2833,25 +2876,32 @@ fn render_chart(
             .with_size(Size::Small),
         );
         body = body.child(
-            adjustments.child(div().flex_1()).child(
-                offset_actions.child(
-                    button(
-                        &format!("{prefix}-collapse-offset"),
-                        if en { "Collapse" } else { "收起" },
-                        cx,
-                        move |w, _, _| {
-                            w.editor = None;
-                            w.error = None;
-                            if let Some(doc) = w.current_mut() {
-                                doc.charts[id].offsets = false;
-                            }
-                        },
-                    )
-                    .with_size(Size::Small)
-                    .primary(),
-                ),
-            ),
+            offset_panel
+                .child(
+                    offset_rail.child(
+                        offset_actions.child(
+                            button(
+                                &format!("{prefix}-collapse-offset"),
+                                if en { "Collapse" } else { "收起" },
+                                cx,
+                                move |w, _, _| {
+                                    w.editor = None;
+                                    w.error = None;
+                                    if let Some(doc) = w.current_mut() {
+                                        doc.charts[id].offsets = false;
+                                    }
+                                },
+                            )
+                            .with_size(Size::Small)
+                            .primary(),
+                        ),
+                    ),
+                )
+                .child(adjustments),
         );
+        if let Some(error) = adjustment_error {
+            body = body.child(div().text_color(rgb(t.danger)).child(error));
+        }
     }
     body.child(legend)
         .child(plot_frame(d, id, w, t, en, cx))
@@ -3265,6 +3315,23 @@ pub fn render(
 #[cfg(test)]
 mod csv_tab_tests {
     use super::*;
+
+    #[test]
+    fn offset_names_track_the_chart_channel_and_live_value() {
+        let axis = Axis::Regular { hz: 100. };
+        assert_eq!(
+            offset_description(1, "Green", &axis, 8, false),
+            "图 1 · Green · X 偏移：8 点 (80 ms)"
+        );
+        assert_eq!(
+            offset_description(2, "Blue", &axis, -8, true),
+            "Fig. 2 · Blue · X offset: -8 samples (-80 ms)"
+        );
+        assert_eq!(
+            offset_description(3, "Blue", &Axis::Index, 0, true),
+            "Fig. 3 · Blue · X offset: 0 rows"
+        );
+    }
 
     #[test]
     fn metric_columns_keep_shared_edges_and_breaks_for_four_traces() {
