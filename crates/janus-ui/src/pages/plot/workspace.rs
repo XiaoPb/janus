@@ -744,6 +744,19 @@ fn label(text: impl Into<SharedString>) -> SharedString {
 fn row() -> gpui_kit::Div {
     div().flex().flex_row().items_center().flex_wrap().gap_2()
 }
+// Let the actual content box (after sidebar, card and scrollbar) break rows
+// between action groups. A group never shrinks or splits its controls.
+fn toolbar() -> gpui_kit::Div {
+    row().w_full().flex_none().gap(px(12.))
+}
+fn action_group() -> gpui_kit::Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_none()
+        .gap(px(8.))
+}
 fn card(t: Tokens) -> gpui_kit::Div {
     div()
         .flex()
@@ -1866,13 +1879,15 @@ fn render_chart(
     let axis = &d.data.axis;
     let (a, b) = c.range;
     let span = b - a;
-    let mut header = row()
-        .gap_1()
-        .pb_1()
+    let mut header = toolbar()
+        .pb_2()
         .border_b_1()
         .border_color(rgb(t.line))
         .child(
             div()
+                .min_w_0()
+                .max_w_full()
+                .truncate()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_sm()
                 .child(title_for_chart(d, id, en)),
@@ -1915,7 +1930,7 @@ fn render_chart(
         }
         doc.charts[id].configure = opening;
     };
-    header = header
+    let axes = action_group()
         .child(
             button(
                 &format!("{prefix}-count"),
@@ -1939,7 +1954,9 @@ fn render_chart(
             } else {
                 "编辑本图 Y 轴"
             }),
-        )
+        );
+    header = header
+        .child(axes)
         .child(
             div()
                 .text_size(px(11.))
@@ -1948,7 +1965,8 @@ fn render_chart(
                     "{visible_samples} {} · {unit_name}",
                     if en { "samples" } else { "点" }
                 )),
-        )
+        );
+    let chart_edit = action_group()
         .child(button(
             &format!("{prefix}-zoom"),
             if en { "Zoom" } else { "放大" },
@@ -1976,7 +1994,8 @@ fn render_chart(
                 }
                 doc.charts[id].configure = opening;
             },
-        ))
+        ));
+    let dimensions = action_group()
         .child(button(
             &format!("{prefix}-offset"),
             if c.offsets {
@@ -2014,25 +2033,7 @@ fn render_chart(
                 "选择本图绘图区高度"
             }),
         );
-    if d.charts.len() > 1 {
-        header = header.child(button(
-            &format!("{prefix}-remove"),
-            if en { "Remove" } else { "移除" },
-            cx,
-            move |w, _, _| {
-                w.editor = None;
-                w.error = None;
-                w.drag = None;
-                if let Some(doc) = w.current_mut()
-                    && doc.charts.len() > 1
-                    && id < doc.charts.len()
-                {
-                    doc.charts.remove(id);
-                    doc.output = None;
-                }
-            },
-        ));
-    }
+    header = header.child(chart_edit).child(dimensions);
     header = header.child(button(
         &format!("{prefix}-more"),
         if en { "Tools" } else { "分析导出" },
@@ -2043,7 +2044,32 @@ fn render_chart(
             }
         },
     ));
-    let mut body = card(t).p_2().gap_1();
+    if d.charts.len() > 1 {
+        header = header.child(
+            action_group()
+                .pl(px(4.))
+                .border_l_1()
+                .border_color(rgb(t.line))
+                .child(button(
+                    &format!("{prefix}-remove"),
+                    if en { "Remove" } else { "移除" },
+                    cx,
+                    move |w, _, _| {
+                        w.editor = None;
+                        w.error = None;
+                        w.drag = None;
+                        if let Some(doc) = w.current_mut()
+                            && doc.charts.len() > 1
+                            && id < doc.charts.len()
+                        {
+                            doc.charts.remove(id);
+                            doc.output = None;
+                        }
+                    },
+                )),
+        );
+    }
+    let mut body = card(t).px(px(12.)).py_2();
     if !c.offsets {
         body = body.child(header);
     }
@@ -2299,12 +2325,12 @@ fn render_chart(
         }));
     }
     let mut adjustments = row()
-        .gap(px(5.))
+        .gap(px(8.))
         .min_h(px(28.))
         .border_1()
         .border_color(rgb(t.accent))
-        .py(px(2.))
-        .px_1()
+        .py(px(4.))
+        .px_2()
         .rounded_md()
         .text_size(px(11.))
         .w_full()
@@ -2462,7 +2488,7 @@ fn render_chart(
                 .editor
                 .is_some_and(|edit| edit.chart == id && edit.col == col);
             let mut editrow = row()
-                .gap(px(2.))
+                .gap(px(4.))
                 .pl(px(6.))
                 .border_l_1()
                 .border_color(rgb(t.line))
@@ -2542,7 +2568,7 @@ fn render_chart(
                             } else {
                                 "编辑 X 偏移 · 正右负左"
                             })
-                            .with_size(Size::XSmall),
+                            .with_size(Size::Small),
                         ),
                 );
             }
@@ -2575,7 +2601,7 @@ fn render_chart(
         }
     }
     if c.offsets {
-        adjustments = adjustments.child(div().flex_1()).child(
+        let offset_actions = action_group().child(
             button(
                 &format!("{prefix}-reset"),
                 if en { "Zero" } else { "归零" },
@@ -2591,24 +2617,26 @@ fn render_chart(
                     }
                 },
             )
-            .with_size(Size::XSmall),
+            .with_size(Size::Small),
         );
         body = body.child(
-            adjustments.child(
-                button(
-                    &format!("{prefix}-collapse-offset"),
-                    if en { "Collapse" } else { "收起" },
-                    cx,
-                    move |w, _, _| {
-                        w.editor = None;
-                        w.error = None;
-                        if let Some(doc) = w.current_mut() {
-                            doc.charts[id].offsets = false;
-                        }
-                    },
-                )
-                .with_size(Size::XSmall)
-                .primary(),
+            adjustments.child(div().flex_1()).child(
+                offset_actions.child(
+                    button(
+                        &format!("{prefix}-collapse-offset"),
+                        if en { "Collapse" } else { "收起" },
+                        cx,
+                        move |w, _, _| {
+                            w.editor = None;
+                            w.error = None;
+                            if let Some(doc) = w.current_mut() {
+                                doc.charts[id].offsets = false;
+                            }
+                        },
+                    )
+                    .with_size(Size::Small)
+                    .primary(),
+                ),
             ),
         );
     }
@@ -2637,16 +2665,13 @@ pub fn render(
         .flex()
         .flex_col()
         .gap_2()
-        .p_2()
+        .px(px(12.))
+        .py_2()
         .text_color(rgb(t.ink));
     let Some(d) = w.current() else {
         return root.child(source_page(w, t, en, cx)).into_any_element();
     };
-    let mut header = row()
-        .pb_1()
-        .border_b_1()
-        .border_color(rgb(t.line))
-        .gap_1()
+    let source_actions = action_group()
         .child(button(
             "switch-source",
             if en { "Sources" } else { "切换数据源" },
@@ -2661,15 +2686,25 @@ pub fn render(
             if en { "Open file" } else { "打开文件" },
             cx,
             |w, window, cx| w.choose_csv(window, cx),
-        ))
-        .child(div().text_size(px(11.)).text_color(rgb(t.ink_muted)).child(
-            if let Some((title, _)) = w.csv.documents.get(&w.active) {
-                title.chars().take(28).collect::<String>()
-            } else {
-                d.source.as_ref().map(Source::caption).unwrap_or_default()
-            },
-        ))
-        .child(div().flex_1());
+        ));
+    let mut header = toolbar()
+        .pb_2()
+        .border_b_1()
+        .border_color(rgb(t.line))
+        .child(source_actions)
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(80.))
+                .truncate()
+                .text_size(px(11.))
+                .text_color(rgb(t.ink_muted))
+                .child(if let Some((title, _)) = w.csv.documents.get(&w.active) {
+                    title.chars().take(28).collect::<String>()
+                } else {
+                    d.source.as_ref().map(Source::caption).unwrap_or_default()
+                }),
+        );
     if d.stale {
         header = header.child(div().text_color(rgb(t.danger)).child(label(if en {
             "Stale source · last frame retained"
@@ -2677,38 +2712,37 @@ pub fn render(
             "来源已失效 · 已保留末帧"
         })));
     } else if w.active == LIVE_TAB {
-        header = header
-            .child(button(
-                "pause",
-                if d.paused {
-                    if en { "Resume" } else { "恢复" }
-                } else {
-                    if en { "Pause" } else { "暂停" }
-                },
-                cx,
-                |w, _, _| {
-                    let d = w.current_mut().unwrap();
-                    d.paused = !d.paused;
-                    if !d.paused {
+        header = header.child(
+            action_group()
+                .child(button(
+                    "pause",
+                    if d.paused {
+                        if en { "Resume" } else { "恢复" }
+                    } else {
+                        if en { "Pause" } else { "暂停" }
+                    },
+                    cx,
+                    |w, _, _| {
+                        let d = w.current_mut().unwrap();
+                        d.paused = !d.paused;
+                        if !d.paused {
+                            d.latest()
+                        }
+                    },
+                ))
+                .child(button(
+                    "follow",
+                    if en { "Follow latest" } else { "跟随最新" },
+                    cx,
+                    |w, _, _| {
+                        let d = w.current_mut().unwrap();
+                        d.paused = false;
                         d.latest()
-                    }
-                },
-            ))
-            .child(button(
-                "follow",
-                if en { "Follow latest" } else { "跟随最新" },
-                cx,
-                |w, _, _| {
-                    let d = w.current_mut().unwrap();
-                    d.paused = false;
-                    d.latest()
-                },
-            ));
+                    },
+                )),
+        );
     }
-    let mut details = row()
-        .gap_1()
-        .text_size(px(11.))
-        .text_color(rgb(t.ink_muted));
+    let mut details = toolbar().text_size(px(11.)).text_color(rgb(t.ink_muted));
     if let Some((skip, header_enabled)) = d.import {
         let axis_caption = match d.data.axis {
             Axis::Regular { hz } => format!("{} Hz", concise(hz)),
@@ -2728,6 +2762,7 @@ pub fn render(
             (false, true) => "含表头",
             (false, false) => "无表头",
         };
+        let mut import = action_group();
         for (i, title) in [
             if en {
                 format!("Rate  {axis_caption}")
@@ -2744,7 +2779,7 @@ pub fn render(
         .into_iter()
         .enumerate()
         {
-            details = details.child(
+            import = import.child(
                 button(&format!("edit-csv-{i}"), title, cx, move |w, win, cx| {
                     w.edit_draft(i, win, cx)
                 })
@@ -2755,8 +2790,9 @@ pub fn render(
                 }),
             );
         }
+        details = details.child(import);
     }
-    let mut playback = row().gap_1();
+    let mut playback = toolbar();
     if w.csv.documents.contains_key(&w.active) {
         if d.time_base().is_some() {
             header = header.child(button(
@@ -2770,56 +2806,65 @@ pub fn render(
                 },
             ));
             playback = playback
-                .child(button("seek-back", "−1 s", cx, |w, _, _| {
-                    if let Some(d) = w.current_mut() {
-                        d.seek(d.elapsed - 1.)
-                    }
-                }))
-                .child(label(format!("{:.2} s", d.elapsed)))
-                .child(button("seek-forward", "+1 s", cx, |w, _, _| {
-                    if let Some(d) = w.current_mut() {
-                        d.seek(d.elapsed + 1.)
-                    }
-                }))
-                .child(button(
-                    "play",
-                    if d.running {
-                        if en { "Pause" } else { "暂停" }
-                    } else {
-                        if en { "Play" } else { "回放" }
-                    },
-                    cx,
-                    |w, _, cx| w.play(cx),
-                ))
-                .child(button(
-                    "stop",
-                    if en { "Stop" } else { "停止" },
-                    cx,
-                    |w, _, _| {
-                        if let Some(doc) = w.current_mut() {
-                            doc.stop()
-                        }
-                    },
-                ))
-                .child(button("speed", format!("{}×", d.speed), cx, |w, _, _| {
-                    if let Some(doc) = w.current_mut() {
-                        doc.speed = if doc.speed >= 2. { 0.5 } else { doc.speed * 2. }
-                    }
-                }))
-                .child(button(
-                    "loop",
-                    if d.repeat {
-                        if en { "Loop on" } else { "循环 · 开" }
-                    } else {
-                        if en { "Loop off" } else { "循环 · 关" }
-                    },
-                    cx,
-                    |w, _, _| {
-                        if let Some(doc) = w.current_mut() {
-                            doc.repeat = !doc.repeat
-                        }
-                    },
-                ));
+                .child(
+                    action_group()
+                        .child(button("seek-back", "−1 s", cx, |w, _, _| {
+                            if let Some(d) = w.current_mut() {
+                                d.seek(d.elapsed - 1.)
+                            }
+                        }))
+                        .child(label(format!("{:.2} s", d.elapsed)))
+                        .child(button("seek-forward", "+1 s", cx, |w, _, _| {
+                            if let Some(d) = w.current_mut() {
+                                d.seek(d.elapsed + 1.)
+                            }
+                        })),
+                )
+                .child(
+                    action_group()
+                        .child(button(
+                            "play",
+                            if d.running {
+                                if en { "Pause" } else { "暂停" }
+                            } else {
+                                if en { "Play" } else { "回放" }
+                            },
+                            cx,
+                            |w, _, cx| w.play(cx),
+                        ))
+                        .child(button(
+                            "stop",
+                            if en { "Stop" } else { "停止" },
+                            cx,
+                            |w, _, _| {
+                                if let Some(doc) = w.current_mut() {
+                                    doc.stop()
+                                }
+                            },
+                        )),
+                )
+                .child(
+                    action_group()
+                        .child(button("speed", format!("{}×", d.speed), cx, |w, _, _| {
+                            if let Some(doc) = w.current_mut() {
+                                doc.speed = if doc.speed >= 2. { 0.5 } else { doc.speed * 2. }
+                            }
+                        }))
+                        .child(button(
+                            "loop",
+                            if d.repeat {
+                                if en { "Loop on" } else { "循环 · 开" }
+                            } else {
+                                if en { "Loop off" } else { "循环 · 关" }
+                            },
+                            cx,
+                            |w, _, _| {
+                                if let Some(doc) = w.current_mut() {
+                                    doc.repeat = !doc.repeat
+                                }
+                            },
+                        )),
+                );
         } else {
             details = details.child(label(if en {
                 "Row index · Set a sample rate to play"
@@ -2829,34 +2874,36 @@ pub fn render(
         }
     }
     let zooming = d.charts.iter().all(|chart| chart.box_zoom);
-    header = header
-        .child(button(
-            "workspace-zoom",
-            match (zooming, en) {
-                (true, true) => "Pan",
-                (true, false) => "平移模式",
-                (false, true) => "Box zoom",
-                (false, false) => "区间放大",
-            },
-            cx,
-            move |w, _, _| {
-                if let Some(doc) = w.current_mut() {
-                    for chart in &mut doc.charts {
-                        chart.box_zoom = !zooming;
+    header = header.child(
+        action_group()
+            .child(button(
+                "workspace-zoom",
+                match (zooming, en) {
+                    (true, true) => "Pan",
+                    (true, false) => "平移模式",
+                    (false, true) => "Box zoom",
+                    (false, false) => "区间放大",
+                },
+                cx,
+                move |w, _, _| {
+                    if let Some(doc) = w.current_mut() {
+                        for chart in &mut doc.charts {
+                            chart.box_zoom = !zooming;
+                        }
                     }
-                }
-            },
-        ))
-        .child(button(
-            "workspace-reset",
-            if en { "Reset" } else { "复位" },
-            cx,
-            |w, _, _| {
-                if let Some(doc) = w.current_mut() {
-                    doc.reset_viewports();
-                }
-            },
-        ));
+                },
+            ))
+            .child(button(
+                "workspace-reset",
+                if en { "Reset" } else { "复位" },
+                cx,
+                |w, _, _| {
+                    if let Some(doc) = w.current_mut() {
+                        doc.reset_viewports();
+                    }
+                },
+            )),
+    );
     let link_name = if en { "Link X" } else { "联动 X 轴" };
     let stats_name = if en { "Statistics" } else { "显示统计" };
     header = header.child(
