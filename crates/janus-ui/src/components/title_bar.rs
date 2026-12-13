@@ -75,6 +75,8 @@ fn control(
 
 pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>) -> AnyElement {
     let compact = app.rail.compact;
+    let rail_width = app.rail.width();
+    const RAIL_GUTTER: f32 = 10.;
     let en = app.language == Language::English;
     let word = move |cn: &'static str, eng: &'static str| if en { eng } else { cn };
     let locked = app.shell_locked();
@@ -83,7 +85,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             .layout_probe
             .as_ref()
             .map_or_else(|| f32::from(window.viewport_size().width), |p| p.1.0)
-            - app.rail.width()
+            - rail_width
             > 670.;
     let toggle = || {
         control(
@@ -103,6 +105,13 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
         .track_focus(&app.input.toggle)
         .tab_stop(!locked)
         .aria_expanded(!compact)
+        .w(px(TAB_HEIGHT))
+        .when(!compact, |button| {
+            button
+                .absolute()
+                .right(px(RAIL_GUTTER))
+                .top(px((TITLE_ROW - TAB_HEIGHT) / 2.))
+        })
         .into_any_element()
     };
     let controls = |id: &'static str, name: &'static str, glyph, area| {
@@ -125,14 +134,20 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             .child(Icon::new(glyph).size(px(16.)))
     };
     let maximized = window.is_maximized();
+    // The caption and Home slot must share the same live, non-shrinking
+    // column. Reserve the hit area even when caption text is truncated.
     let mut brand = div()
-        .w(px(app.rail.width()))
+        .relative()
+        .flex_shrink_0()
+        .w(px(rail_width))
         .h_full()
         .flex()
         .items_center()
         .justify_center()
         .gap_2()
-        .px_3()
+        .when(!compact, |column| {
+            column.pl(px(12.)).pr(px(RAIL_GUTTER + TAB_HEIGHT + 8.))
+        })
         .child({
             static LOGO: std::sync::LazyLock<std::sync::Arc<Image>> =
                 std::sync::LazyLock::new(|| {
@@ -144,10 +159,12 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             img(LOGO.clone()).size(px(24.)).flex_shrink_0()
         });
     if !compact {
-        brand = brand
+        brand = observed(app.layout_probe.as_ref(), brand, 2, Part::Toggle)
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
+                    .truncate()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_lg()
                     .child("Janus"),
@@ -220,7 +237,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
         }
         menu
     });
-    let row = div()
+    let row = observed(app.layout_probe.as_ref(), div(), 2, Part::Search)
         .w_full()
         .h(px(TITLE_ROW))
         .flex()
@@ -422,8 +439,8 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                 .child(
                     observed(app.layout_probe.as_ref(), div(), 0, Part::Slot)
                         .flex_shrink_0()
-                        .w(px(app.rail.width()))
-                        .px(px(if compact { 4. } else { 10. }))
+                        .w(px(rail_width))
+                        .px(px(if compact { 4. } else { RAIL_GUTTER }))
                         .flex()
                         .justify_center()
                         .child(home),
@@ -433,10 +450,10 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                 .child(
                     div()
                         .absolute()
-                        .left(px(10.))
+                        .left(px(RAIL_GUTTER))
                         .bottom_0()
                         .h(px(1.))
-                        .w(px(app.rail.width() - 20.))
+                        .w(px(rail_width - 2. * RAIL_GUTTER))
                         .bg(rgb(t.line)),
                 ),
         );

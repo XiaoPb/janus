@@ -15,6 +15,34 @@ fn press(window: &mut Window, cx: &mut App, key: &'static str) {
 
 pub(crate) fn exercise(app: &Entity<JanusApp>, window: &mut Window, cx: &mut App) {
     assert!(app.read(cx).is_mock());
+    // Exercise a single live window across the header's responsive breakpoint,
+    // including collapse and restore after resizing to a non-default width.
+    for (width, expected) in [
+        (Some(180.), 180.),
+        (Some(220.), 220.),
+        (Some(320.), 320.),
+        (Some(267.), 267.),
+        (None, 56.),
+        (None, 267.),
+        (Some(220.), 220.),
+    ] {
+        app.update(cx, |m, cx| {
+            if let Some(width) = width {
+                m.rail.compact = false;
+                m.rail.resize(width);
+            } else {
+                m.toggle_sidebar(cx);
+            }
+            m.goto(Route::Home);
+            cx.notify();
+        });
+        draw(window, cx);
+        let m = app.read(cx);
+        m.layout_probe
+            .as_ref()
+            .unwrap()
+            .check_toggle(window, expected, m.rail.compact);
+    }
     for compact in [false, true] {
         app.update(cx, |m, cx| {
             m.rail.compact = compact;

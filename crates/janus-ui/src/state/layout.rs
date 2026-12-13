@@ -13,10 +13,12 @@ pub(crate) enum Part {
     Body,
     Status,
     Shell,
+    Toggle,
+    Search,
 }
 
 #[derive(Clone)]
-pub(crate) struct LayoutProbe(Rc<RefCell<[Option<Bounds<Pixels>>; 7]>>, pub (f32, f32));
+pub(crate) struct LayoutProbe(Rc<RefCell<[Option<Bounds<Pixels>>; 9]>>, pub (f32, f32));
 
 impl LayoutProbe {
     pub fn new(width: f32, height: f32) -> Self {
@@ -28,11 +30,48 @@ impl LayoutProbe {
             probe.0.borrow_mut()[part as usize] = children.get(item).copied()
         })
     }
+    pub fn check_toggle(&self, window: &Window, expected: f32, compact: bool) {
+        let boxes = self.0.borrow();
+        let get = |part: Part| boxes[part as usize].expect("missing header bounds");
+        let rail = get(Part::Rail);
+        let toggle = get(if compact { Part::Slot } else { Part::Toggle });
+        let search = get(Part::Search);
+        let right = f32::from(toggle.right());
+        let gutter = f32::from(rail.right()) - right;
+        let close = |a: f32, b: f32| (a - b).abs() * window.scale_factor() <= 1.01;
+        assert!(close(f32::from(rail.size.width), expected));
+        assert!(close(f32::from(toggle.size.width), 34.));
+        assert!(close(
+            f32::from(toggle.top()),
+            if compact { 55. } else { 7. }
+        ));
+        assert!(close(
+            f32::from(get(Part::Pinned).left() - rail.right()),
+            12.
+        ));
+        assert!(search.left() >= rail.right(), "search intrudes on rail");
+        eprintln!(
+            "JANUS_RAIL width={expected} toggle_right={right} gutter={gutter} search_x={}",
+            f32::from(search.left())
+        );
+        if compact {
+            assert!(close(
+                f32::from(toggle.center().x),
+                f32::from(rail.center().x)
+            ));
+        } else {
+            assert!(
+                close(gutter, 10.),
+                "width {expected}, toggle right {right}, gutter {gutter}"
+            );
+        }
+    }
     pub fn report(&self, window: &Window, route: Route, compact: bool) {
-        let [slot, pin, rail, frame, body, status, shell] = self
-            .0
-            .take()
-            .map(|b| b.expect("missing native layout bound"));
+        self.check_toggle(window, if compact { 56. } else { 220. }, compact);
+        let [slot, pin, rail, frame, body, status, shell, ..] = self.0.take();
+        let [slot, pin, rail, frame, body, status, shell] =
+            [slot, pin, rail, frame, body, status, shell]
+                .map(|b| b.expect("missing native layout bound"));
         let size = window.viewport_size();
         let scale = window.scale_factor();
         let px = |p: Pixels| f32::from(p);
