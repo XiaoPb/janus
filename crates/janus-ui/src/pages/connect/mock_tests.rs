@@ -502,3 +502,34 @@ fn config_diagnostics_are_not_terminal_notices() {
     assert_eq!(tcp.config_notice(), None);
     assert!(tcp.apply("9001").is_err());
 }
+
+#[test]
+fn at_scan_replies_are_distinct_and_events_stop_after_end_or_disconnect() {
+    let mut s = Session::new(1, "ble", 3);
+    s.tick(1);
+    assert!(s.lines.is_empty());
+    s.send(1, "AT+SCAN", 2).unwrap();
+    assert!(s.lines[0].tx);
+    assert_eq!(s.lines[0].route, "AT");
+    assert_eq!(s.lines[1].route, "RSP");
+    s.send(1, "AT+STATE?", 3).unwrap();
+    assert_eq!(s.lines[3].data, b"+STATE: SCANNING");
+    for time in 4..20 {
+        s.tick(time);
+    }
+    assert_eq!(s.lines.len(), 8);
+    assert!(s.lines.iter().skip(5).all(|r| !r.tx && r.route == "EVENT"));
+    assert_eq!(s.lines.back().unwrap().data, b"+SCAN: END");
+    s.send(1, "AT+STATE?", 20).unwrap();
+    assert_eq!(s.lines[9].data, b"+STATE: IDLE");
+    s.send(1, "AT+SCAN", 21).unwrap();
+    s.lost();
+    s.reconnect();
+    let n = s.lines.len();
+    s.tick(22);
+    assert_eq!(s.lines.len(), n);
+    s.simulate_timeout = true;
+    s.send(s.epoch, "AT+SCAN", 23).unwrap();
+    s.tick(24);
+    assert_eq!(s.lines.len(), n + 1);
+}

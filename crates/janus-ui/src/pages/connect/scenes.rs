@@ -402,29 +402,11 @@ fn seed(s: &mut Session, state: State) -> Option<String> {
         }
         "ble" => {
             draft = "AT+STATE?".into();
-            for (tx, val) in [
-                (true, "AT+SCAN"),
-                (false, "OK"),
-                (false, "+SCAN: Sensor A, -45"),
-                (false, "+SCAN: Sensor B, -62"),
-                (false, "+SCAN: END"),
-                (true, "AT+STATE?"),
-                (false, "+STATE: IDLE"),
-                (false, "OK"),
-            ] {
-                add(
-                    s,
-                    tx,
-                    val,
-                    if tx {
-                        "AT"
-                    } else if val.starts_with("+SCAN") {
-                        "EVENT"
-                    } else {
-                        "RSP"
-                    },
-                );
+            s.send(s.epoch, "AT+SCAN", 0).ok()?;
+            for time in [171, 342, 513] {
+                s.tick(time);
             }
+            s.send(s.epoch, &draft, 684).ok()?;
         }
         "tcp" => {
             if s.listener() {

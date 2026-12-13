@@ -126,6 +126,7 @@ pub(super) struct Session {
     pub command: bool,
     pub indicate: bool,
     pub subscriptions: Vec<Subscription>,
+    at_scan_event: Option<usize>,
     pub simulate_timeout: bool,
     pub receipt: &'static str,
     pub history_idx: Option<usize>,
@@ -214,6 +215,7 @@ impl Session {
             command: false,
             indicate: false,
             subscriptions: Vec::new(),
+            at_scan_event: None,
             simulate_timeout: false,
             receipt: "",
             history_idx: None,
@@ -304,6 +306,9 @@ impl Session {
                 self.publish_qos,
                 if self.retain { " · retain" } else { "" }
             );
+        }
+        if self.kind == "ble" {
+            return "AT".into();
         }
         "stream".into()
     }
@@ -501,7 +506,22 @@ impl Session {
         } else if self.native_ble() && !self.command {
             "ATT 写响应 · 非业务应答"
         } else if self.kind == "ble" && self.target == 3 {
-            self.ingest(epoch, false, b"OK".to_vec(), now, "AT response".to_string());
+            // Offline fixture only: distinguish immediate replies from subsequent scan events.
+            if !self.send_hex {
+                match text.trim() {
+                    "AT+SCAN" => self.at_scan_event = Some(0),
+                    "AT+STATE?" => {
+                        let state = if self.at_scan_event.is_some() {
+                            "+STATE: SCANNING"
+                        } else {
+                            "+STATE: IDLE"
+                        };
+                        self.ingest(epoch, false, state.as_bytes().to_vec(), now, "RSP".into());
+                    }
+                    _ => {}
+                }
+            }
+            self.ingest(epoch, false, b"OK".to_vec(), now, "RSP".into());
             "AT 应答 · OK"
         } else {
             "已写入 · 业务结果未知"
@@ -518,6 +538,7 @@ impl Session {
         Ok(())
     }
     pub fn lost(&mut self) {
+        self.at_scan_event = None;
         self.rx_tail.clear();
         self.online = false;
         self.notify = false;
@@ -613,7 +634,13 @@ impl Session {
                     self.seq
                 ),
             ),
-            "ble" => ("event".into(), "EVENT +STATE:READY".into()),
+            "ble" => {
+                const EVENTS: [&str; 3] =
+                    ["+SCAN: Sensor A, -45", "+SCAN: BLE UART, -62", "+SCAN: END"];
+                let Some(i) = self.at_scan_event else { return };
+                self.at_scan_event = (i + 1 < EVENTS.len()).then_some(i + 1);
+                ("EVENT".into(), EVENTS[i].into())
+            }
             _ => (self.route_label(), format!("TEMP=25.{:02}", self.seq % 100)),
         };
         self.ingest(self.epoch, false, value.into_bytes(), time, route)

@@ -2734,15 +2734,19 @@ fn terminal(
                 )
                 .child(
                     text(
-                        tr(
-                            en,
-                            if s.paused.is_some() && s.online {
-                                "显示暂停 · 仍在接收"
-                            } else {
-                                "收发记录"
-                            },
-                        )
-                        .to_owned(),
+                        if s.paused.is_some() && s.online {
+                            tr(en, "显示暂停 · 仍在接收").to_owned()
+                        } else if s.kind == "ble" && !s.native_ble() {
+                            let state = match (s.online, en) {
+                                (true, true) => "Open",
+                                (false, true) => "Closed",
+                                (true, false) => "已打开",
+                                (false, false) => "已关闭",
+                            };
+                            format!("AT · {state} · {} 8N1", s.applied)
+                        } else {
+                            tr(en, "收发记录").to_owned()
+                        },
                         t.ink,
                     )
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD),
