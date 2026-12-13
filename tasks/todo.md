@@ -67,7 +67,11 @@
 - [ ] 双语齐全、交互完整、mock 模式可走通全部流程
 - [ ] `cargo fmt --check` / `cargo clippy --workspace --all-targets` / `cargo test --workspace` 全绿
 
-## Phase 5: 打磨与发布（UI 完成后）
+## Phase 6T: 主题系统（全部适用 UI 原型验收后）
+- [ ] G0：独立实窗验收通过后再开始。
+- [ ] TH-01～06：执行 [主题系统计划](../docs/17-theme-system-execution.md)，交付全部主题的亮暗、五材质实窗证据与对比度报告。
+
+## Phase 5: 打磨与发布（UI 和主题验收后）
 - [ ] Task 5.1：字体资源
 - [ ] Task 5.2：窗口状态持久化
 - [ ] Task 5.3：Windows 打包

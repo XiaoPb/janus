@@ -21,7 +21,9 @@
 | 10 | [10-tools.md](10-tools.md) | 工具箱：OTA/产测/回环测速/数据缓冲/脚本批处理 | 实现工具箱时 |
 | 11 | [11-migration.md](11-migration.md) | 旧代码迁移策略：哪些搬走、哪些重写、迁移顺序、checklist | 迁移阶段 |
 | 12 | [12-build-packaging.md](12-build-packaging.md) | 构建、打包、签名、自动更新、与旧 Tauri app 的发布策略 | 发布前 |
-| 13 | [13-themes.md](13-themes.md) | 主题设计：Windows 风格、玻璃/云母/亚克力质感、多主题命名与颜色 | 设计主题时 |
+| 13 | [13-themes.md](13-themes.md) | 主题视觉设想（历史参考） | 设计主题时 |
+| 16 | [16-ui-parity-queue.md](16-ui-parity-queue.md) | 原型对齐、实窗证据和独立审查 | 当前优先 |
+| 17 | [17-theme-system-execution.md](17-theme-system-execution.md) | JSON 主题、五种材质、可访问性和逐主题实窗矩阵 | 全部适用原型验收后 |
 
 ---
 

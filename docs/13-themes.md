@@ -1,5 +1,7 @@
 # 13 - Janus GPUI 重构：主题设计与命名
 
+> 历史视觉参考。实现与验收以 [17 · 主题系统执行计划](17-theme-system-execution.md) 为准，特别是 JSON、五种材质、系统回退和阶段顺序。
+
 > 本档为 Janus 设计多组 Windows 风格的主题，包括浅色、深色、玻璃/云母/亚克力质感，以及对应的命名规范和颜色参考。
 > 主题实现基于 gpui-kit `ThemeConfig` JSON，参考 Arke 两层模型但避免引入 AGPL 代码。
 
