@@ -812,33 +812,63 @@ pub fn run() {
                 if smoke {
                     cx.update(|cx| {
                         assert!(app.read(cx).is_mock());
+                        let mut draws = 0;
                         for compact in [false, true] {
-                            for route in [
-                                Route::Home,
-                                Route::Uart,
-                                Route::Ble,
-                                Route::Tcp,
-                                Route::Mqtt,
-                                Route::Protocols,
-                                Route::Plot,
-                                Route::Tools,
-                                Route::Settings,
-                            ] {
+                            for route in Route::ALL {
                                 app.update(cx, |model, cx| {
                                     model.rail.compact = compact;
                                     model.goto(route);
+                                    if route.is_device() {
+                                        model.devices_ui.select_tab(route.key(), None);
+                                    }
+                                    if route == Route::Settings {
+                                        model.preferences.smoke_select_category(0);
+                                    }
                                     cx.notify();
                                 });
-                                handle
-                                    .update(cx, |_, window, cx| {
+                                handle.update(cx, |_, window, cx| {
+                                    window.refresh();
+                                    window.draw(cx).clear(cx);
+                                }).expect("draw hidden Mock route");
+                                draws += 1;
+                                eprintln!("JANUS_SMOKE_ROUTE {route:?} compact={compact} entry");
+                                if route.is_device() {
+                                    handle.update(cx, |_, window, cx| {
+                                        app.update(cx, |model, cx| {
+                                            assert!(model.devices_ui.smoke_open_session(route.key(), window, cx));
+                                            cx.notify();
+                                        });
                                         window.refresh();
                                         window.draw(cx).clear(cx);
-                                    })
-                                    .expect("draw hidden Mock route");
-                                eprintln!("JANUS_SMOKE_ROUTE {route:?} compact={compact}");
+                                        app.update(cx, |model, cx| {
+                                            model.devices_ui.open_record_panel(route.key());
+                                            cx.notify();
+                                        });
+                                        window.refresh();
+                                        window.draw(cx).clear(cx);
+                                    }).expect("draw hidden Mock device session and record panel");
+                                    draws += 2;
+                                    eprintln!("JANUS_SMOKE_ROUTE {route:?} compact={compact} session");
+                                    eprintln!("JANUS_SMOKE_ROUTE {route:?} compact={compact} recorder");
+                                }
+                                if route == Route::Settings {
+                                    for index in 1..8 {
+                                        app.update(cx, |model, cx| {
+                                            assert!(model.preferences.smoke_select_category(index));
+                                            cx.notify();
+                                        });
+                                        handle.update(cx, |_, window, cx| {
+                                            window.refresh();
+                                            window.draw(cx).clear(cx);
+                                        }).expect("draw hidden Mock settings category");
+                                        draws += 1;
+                                        eprintln!("JANUS_SMOKE_ROUTE Settings compact={compact} category={index}");
+                                    }
+                                }
                             }
                         }
-                        eprintln!("JANUS_SMOKE_OK 18 native Mock route draws (hidden)");
+                        assert_eq!(draws, 48);
+                        eprintln!("JANUS_SMOKE_OK {draws} native Mock views (hidden)");
                         cx.quit();
                     });
                 }

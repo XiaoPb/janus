@@ -32,6 +32,13 @@ impl Preferences {
     pub fn applied(&self) -> &Values {
         &self.state.applied
     }
+    pub(crate) fn smoke_select_category(&mut self, index: usize) -> bool {
+        let Some(section) = SECTIONS.get(index) else {
+            return false;
+        };
+        self.state.section = *section;
+        true
+    }
 }
 
 fn change(

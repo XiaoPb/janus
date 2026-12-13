@@ -78,6 +78,41 @@ impl DeviceWorkspace {
             self.fields.remove(&id);
         }
     }
+    pub(crate) fn smoke_open_session(
+        &mut self,
+        kind: &'static str,
+        window: &mut Window,
+        cx: &mut Context<JanusApp>,
+    ) -> bool {
+        if let Some((id, _)) = self.tabs(kind).first() {
+            self.select_tab(kind, Some(*id));
+            if let Some(s) = self.mock.sessions.get_mut(id) {
+                s.panel = None;
+            }
+        } else {
+            self.begin(
+                kind,
+                MockDefaults {
+                    folder: r"D:\Janus\Fixture".into(),
+                    raw: true,
+                    text: false,
+                    stamp: true,
+                    hex: false,
+                    eol: 1,
+                },
+                window,
+                cx,
+            );
+            let Some((id, _, defaults)) = self.requests.remove(kind) else {
+                return false;
+            };
+            self.mock.complete(kind, id);
+            if let Some(session) = self.mock.sessions.get_mut(&id) {
+                defaults.apply(session);
+            }
+        }
+        self.active_tab(kind).is_some()
+    }
     pub fn open_record_panel(&mut self, kind: &str) {
         if let Some(s) = self
             .active_tab(kind)
