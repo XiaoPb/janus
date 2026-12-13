@@ -96,6 +96,7 @@ struct LogTools {
     snapshot: Option<(usize, String)>,
 }
 struct Fields {
+    selection: Option<Entity<TextareaState>>,
     tools: LogTools,
     query: Entity<InputState>,
     modal_focus: FocusHandle,
@@ -419,6 +420,7 @@ impl DeviceWorkspace {
             Fields {
                 query,
                 tools: LogTools::default(),
+                selection: None,
                 modal_focus: cx.focus_handle(),
                 draft,
                 filter,
@@ -2045,6 +2047,88 @@ fn send_selector(s: &Session, endings: bool, en: bool, cx: &mut Cx<'_>) -> AnyEl
         })
         .into_any_element()
 }
+fn log_text(s: &Session, query: &str, clock: impl Fn(u64) -> String) -> String {
+    use std::fmt::Write;
+    let matches = log_filter(s, query);
+    let n = matches.as_ref().map_or_else(
+        || s.paused.as_ref().map_or(s.lines.len(), Vec::len),
+        Vec::len,
+    );
+    let mut out = String::new();
+    for i in 0..n {
+        let idx = matches.as_ref().map_or(i, |m| m[i]);
+        let Some(row) = current_row(s, idx) else {
+            continue;
+        };
+        if i != 0 {
+            out.push('\n');
+        }
+        if s.stamp {
+            out.push_str(&clock(row.time));
+            out.push('\t');
+        }
+        out.push_str(if row.tx { "TX\t" } else { "RX\t" });
+        if s.extras {
+            let _ = write!(out, "#{}\t", row.seq);
+        }
+        if s.extras || matches!(s.kind, "ble" | "mqtt") {
+            out.push_str(&row.route);
+            out.push('\t');
+        }
+        if s.display_hex {
+            for (j, b) in row.data.iter().enumerate() {
+                if j != 0 {
+                    out.push(' ');
+                }
+                let _ = write!(out, "{b:02X}");
+            }
+        } else {
+            out.push_str(String::from_utf8_lossy(&row.data).trim_end_matches(['\r', '\n']));
+        }
+    }
+    out
+}
+fn selection_button(s: &Session, selected: bool, en: bool, cx: &mut Cx<'_>) -> Button {
+    let id = s.id;
+    let label = match (selected, en) {
+        (true, true) => "Exit selection",
+        (true, false) => "退出选择",
+        (false, true) => "Select text",
+        _ => "文本选择",
+    };
+    Button::new(format!("select-log-{id}"))
+        .small()
+        .ghost()
+        .label(label)
+        .tooltip(if en {
+            "Select across rows · Ctrl+A / Ctrl+C"
+        } else {
+            "跨行选择 · Ctrl+A 全选 · Ctrl+C 复制"
+        })
+        .on_click(cx.listener(move |app, _, window, cx| {
+            let Some(s) = app.devices_ui.mock.sessions.get(&id) else {
+                return;
+            };
+            let Some(f) = app.devices_ui.fields.get_mut(&id) else {
+                return;
+            };
+            if f.selection.take().is_none() {
+                let p = app.preferences.applied();
+                let q = f.query.read(cx).value();
+                let snapshot = log_text(s, if f.tools.finding { q.as_ref() } else { "" }, |time| {
+                    stamp(time, p.utc, p.slash, p.twelve, p.millis)
+                });
+                let editor = cx.new(|cx| {
+                    TextareaState::new(window, cx)
+                        .rows(8)
+                        .default_value(snapshot)
+                });
+                editor.update(cx, |state, cx| state.focus(window, cx));
+                f.selection = Some(editor);
+            }
+            cx.notify();
+        }))
+}
 fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
     if s.panel.is_some() {
         return div()
@@ -2070,6 +2154,7 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
             text(tr(en, "收发记录").to_owned(), t.ink).font_weight(gpui_kit::FontWeight::SEMIBOLD),
         )
         .child(div().flex_1())
+        .child(selection_button(s, f.selection.is_some(), en, cx))
         .child(b(Action::Recorder, "记录", false, cx))
         .child(
             b(
@@ -2079,12 +2164,12 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                 } else {
                     "暂停显示"
                 },
-                false,
+                f.selection.is_some(),
                 cx,
             )
             .ghost(),
         )
-        .child(b(Action::Clear, "清屏", false, cx).ghost())
+        .child(b(Action::Clear, "清屏", f.selection.is_some(), cx).ghost())
         .child(
             b(
                 Action::Find,
@@ -2094,7 +2179,7 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                     (false, true) => "收起查找",
                     _ => "查找",
                 },
-                false,
+                f.selection.is_some(),
                 cx,
             )
             .ghost(),
@@ -2103,7 +2188,7 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
             b(
                 Action::Preview,
                 if en { "Export" } else { "导出" },
-                false,
+                f.selection.is_some(),
                 cx,
             )
             .ghost(),
@@ -2116,7 +2201,7 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                 } else {
                     "显示选项"
                 },
-                false,
+                f.selection.is_some(),
                 cx,
             )
             .ghost(),
@@ -2138,7 +2223,7 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
     };
     let mut page = card().flex_1().min_h(px(180.)).overflow_hidden().child(bar);
     let query = f.query.read(cx).value();
-    let matches = if f.tools.finding {
+    let matches = if f.tools.finding && f.selection.is_none() {
         log_filter(s, query.as_ref())
     } else {
         None
@@ -2147,7 +2232,7 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
         || s.paused.as_ref().map_or(s.lines.len(), Vec::len),
         Vec::len,
     );
-    if f.tools.finding {
+    if f.tools.finding && f.selection.is_none() {
         page = page.child(
             line()
                 .px_3()
@@ -2196,7 +2281,7 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                 ),
         );
     }
-    if s.extras {
+    if s.extras && f.selection.is_none() {
         page = page.child(
             line()
                 .child(b(Action::Latest, "最新", false, cx).ghost())
@@ -2398,142 +2483,167 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
         cx.notify();
     });
 
-    let time_width = px(132.);
-    let dir_width = px(68.);
-    let mut header = line()
-        .h(px(30.))
-        .flex_shrink_0()
-        .px_3()
-        .bg(rgb(t.background));
-    if s.stamp {
-        header = header.child(text(if en { "Time" } else { "时间" }, t.ink_muted).w(time_width));
-    }
-    page = page.child(
-        header
-            .child(text(if en { "Direction" } else { "方向" }, t.ink_muted).w(dir_width))
-            .child(text(if en { "Data" } else { "数据" }, t.ink_muted)),
-    );
-    let log = div()
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .bg(rgb(t.surface))
-        .rounded_md();
-    let log = if count == 0 {
-        log.p_3().child(text(
-            if matches.is_some() {
-                if en { "No matches" } else { "无匹配记录" }
-            } else {
-                tr(en, "等待模拟数据")
-            }
-            .to_owned(),
-            t.ink_muted,
-        ))
-    } else {
-        log.child(
-            uniform_list(
-                format!("session-lines-{id}"),
-                count,
-                cx.processor(move |app, range: std::ops::Range<usize>, _, _| {
-                    let Some(session) = app.devices_ui.mock.sessions.get(&id) else {
-                        return Vec::new();
-                    };
-                    range
-                        .filter_map(|i| {
-                            let index = match &matches {
-                                Some(rows) => *rows.get(i)?,
-                                None => i,
-                            };
-                            let row = current_row(session, index)?;
-                            let s = session;
-                            let t = &colors;
-                            let rendered: String = if s.display_hex {
-                                row.data
-                                    .iter()
-                                    .take(if s.wrap { 64 } else { 32 })
-                                    .map(|n| format!("{n:02X}"))
-                                    .collect::<Vec<_>>()
-                                    .join(" ")
-                            } else {
-                                String::from_utf8_lossy(&row.data)
-                                    .replace('\r', "␍")
-                                    .replace('\n', "␊")
-                                    .chars()
-                                    .take(if s.wrap { 152 } else { 76 })
-                                    .collect()
-                            };
-                            let rendered = if !s.extras && matches!(s.kind, "ble" | "mqtt") {
-                                format!("{}   {rendered}", row.route)
-                            } else {
-                                rendered
-                            };
-                            let prefix = if s.stamp {
-                                {
-                                    let p = app.preferences.applied();
-                                    let full = stamp(row.time, p.utc, p.slash, p.twelve, p.millis);
-                                    full.split_once(' ')
-                                        .and_then(|(_, time)| time.rsplit_once(' '))
-                                        .map(|(clock, _)| clock.to_string())
-                                        .unwrap_or(full)
-                                }
-                            } else {
-                                String::new()
-                            };
-                            let tag = if row.tx { "↑ TX" } else { "↓ RX" };
-                            let color = if row.tx { t.accent } else { t.ok };
-                            Some(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .items_center()
-                                    .px_3()
-                                    .gap_2()
-                                    .h(px(if s.wrap {
-                                        (s.font as f32) * 2.7 + 6.
-                                    } else {
-                                        (s.font as f32) * 1.6 + 6.
-                                    }))
-                                    .overflow_hidden()
-                                    .bg(rgb(if i % 2 == 0 {
-                                        t.surface_hover
-                                    } else {
-                                        t.surface
-                                    }))
-                                    .children(s.stamp.then(|| {
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(t.ink_muted))
-                                            .w(time_width)
-                                            .flex_shrink_0()
-                                            .child(prefix)
-                                    }))
-                                    .child(text(tag, color).w(dir_width).flex_shrink_0())
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_size(px(s.font as f32))
-                                            .text_color(rgb(color))
-                                            .child(rendered),
-                                    )
-                                    .children(s.extras.then(|| {
-                                        div()
-                                            .max_w(px(170.))
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(rgb(t.ink_muted))
-                                            .child(format!("#{}  {}", row.seq, row.route))
-                                    })),
-                            )
-                        })
-                        .collect()
-                }),
+    if let Some(editor) = &f.selection {
+        page = page
+            .child(
+                text(
+                    if en {
+                        "Frozen selection · Ctrl+A / Ctrl+C · I/O and recording continue"
+                    } else {
+                        "当前选区快照已锁定 · Ctrl+A 全选 / Ctrl+C 复制 · 不影响收发和记录"
+                    },
+                    t.ink_muted,
+                )
+                .px_3(),
             )
-            .track_scroll(&f.scroll)
-            .size_full(),
-        )
-    };
-    page = page.child(log);
+            .child(
+                div().flex_1().min_h_0().w_full().child(
+                    Textarea::new(editor)
+                        .readonly(true)
+                        .aria_label("收发日志只读快照")
+                        .h(gpui_kit::relative(1.0)),
+                ),
+            );
+    } else {
+        let time_width = px(132.);
+        let dir_width = px(68.);
+        let mut header = line()
+            .h(px(30.))
+            .flex_shrink_0()
+            .px_3()
+            .bg(rgb(t.background));
+        if s.stamp {
+            header =
+                header.child(text(if en { "Time" } else { "时间" }, t.ink_muted).w(time_width));
+        }
+        page = page.child(
+            header
+                .child(text(if en { "Direction" } else { "方向" }, t.ink_muted).w(dir_width))
+                .child(text(if en { "Data" } else { "数据" }, t.ink_muted)),
+        );
+        let log = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .bg(rgb(t.surface))
+            .rounded_md();
+        let log = if count == 0 {
+            log.p_3().child(text(
+                if matches.is_some() {
+                    if en { "No matches" } else { "无匹配记录" }
+                } else {
+                    tr(en, "等待模拟数据")
+                }
+                .to_owned(),
+                t.ink_muted,
+            ))
+        } else {
+            log.child(
+                uniform_list(
+                    format!("session-lines-{id}"),
+                    count,
+                    cx.processor(move |app, range: std::ops::Range<usize>, _, _| {
+                        let Some(session) = app.devices_ui.mock.sessions.get(&id) else {
+                            return Vec::new();
+                        };
+                        range
+                            .filter_map(|i| {
+                                let index = match &matches {
+                                    Some(rows) => *rows.get(i)?,
+                                    None => i,
+                                };
+                                let row = current_row(session, index)?;
+                                let s = session;
+                                let t = &colors;
+                                let rendered: String = if s.display_hex {
+                                    row.data
+                                        .iter()
+                                        .take(if s.wrap { 64 } else { 32 })
+                                        .map(|n| format!("{n:02X}"))
+                                        .collect::<Vec<_>>()
+                                        .join(" ")
+                                } else {
+                                    String::from_utf8_lossy(&row.data)
+                                        .replace('\r', "␍")
+                                        .replace('\n', "␊")
+                                        .chars()
+                                        .take(if s.wrap { 152 } else { 76 })
+                                        .collect()
+                                };
+                                let rendered = if !s.extras && matches!(s.kind, "ble" | "mqtt") {
+                                    format!("{}   {rendered}", row.route)
+                                } else {
+                                    rendered
+                                };
+                                let prefix = if s.stamp {
+                                    {
+                                        let p = app.preferences.applied();
+                                        let full =
+                                            stamp(row.time, p.utc, p.slash, p.twelve, p.millis);
+                                        full.split_once(' ')
+                                            .and_then(|(_, time)| time.rsplit_once(' '))
+                                            .map(|(clock, _)| clock.to_string())
+                                            .unwrap_or(full)
+                                    }
+                                } else {
+                                    String::new()
+                                };
+                                let tag = if row.tx { "↑ TX" } else { "↓ RX" };
+                                let color = if row.tx { t.accent } else { t.ok };
+                                Some(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .px_3()
+                                        .gap_2()
+                                        .h(px(if s.wrap {
+                                            (s.font as f32) * 2.7 + 6.
+                                        } else {
+                                            (s.font as f32) * 1.6 + 6.
+                                        }))
+                                        .overflow_hidden()
+                                        .bg(rgb(if i % 2 == 0 {
+                                            t.surface_hover
+                                        } else {
+                                            t.surface
+                                        }))
+                                        .children(s.stamp.then(|| {
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(t.ink_muted))
+                                                .w(time_width)
+                                                .flex_shrink_0()
+                                                .child(prefix)
+                                        }))
+                                        .child(text(tag, color).w(dir_width).flex_shrink_0())
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_size(px(s.font as f32))
+                                                .text_color(rgb(color))
+                                                .child(rendered),
+                                        )
+                                        .children(s.extras.then(|| {
+                                            div()
+                                                .max_w(px(170.))
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(rgb(t.ink_muted))
+                                                .child(format!("#{}  {}", row.seq, row.route))
+                                        })),
+                                )
+                            })
+                            .collect()
+                    }),
+                )
+                .track_scroll(&f.scroll)
+                .size_full(),
+            )
+        };
+        page = page.child(log);
+    }
     if s.dropped > 0 {
         page = page.child(text(format!("较早记录已淘汰 {} 行", s.dropped), t.warn))
     }
@@ -2724,6 +2834,25 @@ mod defaults_tests {
         assert_eq!(export_sample(&s, "none"), (0, String::new()));
         s.paused = None;
         assert_eq!(export_sample(&s, "rx").0, 0);
+    }
+    #[test]
+    fn snapshot_selection_spans_rows_and_keeps_full_payload() {
+        let mut s = Session::new(1, "uart", 0);
+        s.stamp = false;
+        s.ingest(1, false, b"first\r\n".to_vec(), 0, "stream".into());
+        s.ingest(1, true, b"second".to_vec(), 1, "stream".into());
+        let frozen = log_text(&s, "", |_| String::new());
+        let mut copy_sink = String::new();
+        copy_sink.push_str(&frozen[4..14]);
+        assert_eq!(copy_sink, "irst\nTX\tse");
+        s.clear();
+        assert_eq!(frozen, "RX\tfirst\nTX\tsecond");
+        s.display_hex = true;
+        s.ingest(1, false, vec![0xab; 256], 2, "stream".into());
+        assert_eq!(
+            log_text(&s, "rx", |_| String::new()).matches("AB").count(),
+            256
+        );
     }
     #[test]
     fn only_boundary_arrows_recall_history() {
