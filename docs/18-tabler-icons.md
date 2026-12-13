@@ -22,3 +22,5 @@
 1. 工作区根目录执行 `python -B tests/check_tabler_icons.py` 和 `cargo test --locked --offline -p janus-ui`。前者固定清单摘要、版本与源、许可证、单一目录及 SVG 结构；后者核对 Rust ID、文件字节、继承色与 GPUI 遮罩。每图 14–20 逻辑像素逐级 × 100/125/150/200% 共 1,540 组，检查有效笔画和留白，不替代现场验收。
 2. 实窗按浅深色、100%/150% 截图。展开/紧凑切换核对箭头、边距和悬停文字；比对主页与侧栏 TCP/MQTT；核对终端暂停/继续与录制、绘图缩放和通道、工具箱、设置及关于。检查活动/禁用色、焦点、无裁切；关于中可读完整 MIT 文本。
 3. 升级时先核实官方 tag 对应 commit，按清单用 git show 从固定提交提取 icons/ 下原始 SVG 和 LICENSE，不经换行转换。重新核对版权、路径、SHA-256 和清单摘要，并同步 Rust 映射、NOTICE、测试及本页。禁止整库引入或跨库回退。发行物保留 [版权及许可全文](../assets/icons/tabler/LICENSE) 与 [来源](../assets/icons/tabler/NOTICE.md)，不以项目 Apache-2.0 替代。
+
+已验证候选 `583f9d8`：独立审查了 880×560 / 150% 的主页、MQTT 普通及弹层、工具箱、关于和深色紧凑真窗，版本记于 `parity-22-tabler/`。55 项静态校验通过，TCP、MQTT、CSV、录制、侧栏方向可辨；其它 DPI 仅有上述自动遮罩测试，不作原生实拍宣称。
