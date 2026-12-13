@@ -133,8 +133,14 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
                 } else {
                     t.background
                 }))
-                .px(px(if roomy { 14. } else { 8. }))
-                .gap_2()
+                .px(px(if roomy {
+                    14.
+                } else if wide {
+                    8.
+                } else {
+                    5.
+                }))
+                .gap(px(if wide { 8. } else { 3. }))
                 .flex()
                 .items_center()
                 .text_sm()
@@ -153,27 +159,44 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
                 }))
                 .child(
                     Icon::new(glyph)
-                        .size(px(19.))
+                        .size(px(if wide { 19. } else { 16. }))
                         .flex_shrink_0()
                         .text_color(rgb(t.accent)),
                 )
                 .child(div().flex_1().truncate().child(label))
-                .children(roomy.then(|| {
+                .child(
                     Icon::new(IconId::Right)
-                        .size(px(14.))
-                        .text_color(rgb(t.ink_muted))
-                })),
+                        .size(px(if wide { 14. } else { 12. }))
+                        .flex_shrink_0()
+                        .text_color(rgb(t.ink_muted)),
+                ),
         );
     }
     pane = pane.child(welcome.child(shortcuts));
-    let mut sessions = section(word("当前会话", "Open sessions")).flex_shrink_0();
+    let mut sessions = if app.record_picker {
+        section(word("当前会话", "Open sessions"))
+    } else {
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .pt_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(t.ink_muted))
+                    .child(word("继续会话", "Resume")),
+            )
+    }
+    .flex_shrink_0();
     let mut count = 0;
     for route in Route::ALL.into_iter().filter(|r| r.is_device()) {
         for (id, label) in app.devices_ui.tabs(route.key()) {
             let record = app.record_picker;
             sessions = sessions.child(crate::components::title_bar::action(
                 format!("resume-{}-{id}", route.key()),
-                format!("{}   /   {label}", route.title(app.language)),
+                format!("{} · {label}", route.title(app.language)),
                 route.icon(),
                 true,
                 false,
@@ -190,7 +213,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
             count += 1;
         }
     }
-    if count == 0 {
+    if count == 0 && app.record_picker {
         sessions = sessions.child(div().text_sm().text_color(rgb(t.ink_muted)).child(word(
             "暂无会话，请先选择连接方式。",
             "No sessions yet. Choose a connection above.",
@@ -213,6 +236,53 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
             ))
             .into_any_element();
     }
+    // Reuse one keyboard-accessible list row for MRU and common actions.
+    let row = |id: String, glyph: IconId, name: String, detail: String| {
+        div()
+            .id(id)
+            .role(Role::Button)
+            .tab_index(0)
+            .aria_label(format!("{name} · {detail}"))
+            .cursor_pointer()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_1()
+            .h(px(if roomy { 62. } else { 53. }))
+            .border_b_1()
+            .border_color(rgb(t.line))
+            .hover(move |s| s.bg(rgb(t.surface_hover)))
+            .focus(move |s| s.bg(rgb(t.accent_soft)))
+            .child(Icon::new(glyph).size(px(19.)).text_color(rgb(t.accent)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(t.ink_muted))
+                            .child(detail),
+                    ),
+            )
+            .child(
+                Icon::new(IconId::Right)
+                    .size(px(14.))
+                    .text_color(rgb(t.ink_muted)),
+            )
+    };
     let mut recent = section(word("最近使用", "Recent in this session")).flex_1();
     let paths = app.plot_workspace.recent_paths();
     if paths.is_empty() && app.input.recent.is_empty() {
@@ -228,36 +298,59 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
             .and_then(|p| p.file_name())
             .unwrap_or_default()
             .to_string_lossy();
-        let title = format!("{name}   /   {dir}");
-        recent = recent.child(crate::components::title_bar::action(
-            format!("recent-csv-{i}"),
-            title,
-            Route::Plot.icon(),
-            true,
-            false,
-            t,
-            cx.listener(move |this, _, window, cx| {
-                this.goto(Route::Plot);
-                this.plot_workspace.reopen(path.clone(), window, cx);
-                cx.notify();
-            }),
-        ));
+        let detail = if dir.is_empty() {
+            word("CSV 分析", "CSV analysis").to_owned()
+        } else {
+            format!("{} · {dir}", word("CSV 分析", "CSV analysis"))
+        };
+        let name = name.into_owned();
+        let open = move |this: &mut JanusApp, window: &mut Window, cx: &mut Context<JanusApp>| {
+            this.goto(Route::Plot);
+            this.plot_workspace.reopen(path.clone(), window, cx);
+            cx.notify();
+        };
+        let key_open = open.clone();
+        recent = recent.child(
+            row(format!("recent-csv-{i}"), IconId::Pulse, name, detail)
+                .on_click(cx.listener(move |this, _, window, cx| open(this, window, cx)))
+                .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
+                    if matches!(e.keystroke.key.as_str(), "space" | "enter") && !e.is_held {
+                        key_open(this, window, cx);
+                        cx.stop_propagation()
+                    }
+                })),
+        );
     }
     for (i, (route, target)) in app.input.recent.iter().cloned().enumerate() {
-        let title = format!("{}   /   {target}", route.title(app.language));
-        recent = recent.child(crate::components::title_bar::action(
+        let detail = format!(
+            "{} · {}",
+            route.title(app.language),
+            word("回填连接目标，不自动连接", "Prefill only, no connection")
+        );
+        let item = row(
             format!("recent-session-{i}"),
-            title,
             route.icon(),
-            true,
-            false,
-            t,
-            cx.listener(move |this, _, _, cx| {
-                this.goto(route);
-                this.devices_ui.prefill(route.key(), &target);
-                cx.notify();
-            }),
-        ));
+            target.clone(),
+            detail,
+        );
+        let prefill = move |this: &mut JanusApp, cx: &mut Context<JanusApp>| {
+            this.goto(route);
+            this.devices_ui.prefill(route.key(), &target);
+            cx.notify();
+        };
+        let key_prefill = prefill.clone();
+        recent = recent.child(
+            item.on_click(cx.listener(move |this, _, _, cx| prefill(this, cx)))
+                .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
+                    if matches!(e.keystroke.key.as_str(), "space" | "enter") && !e.is_held {
+                        key_prefill(this, cx);
+                        cx.stop_propagation()
+                    }
+                })),
+        );
+    }
+    if count > 0 {
+        recent = recent.child(div().flex_1()).child(sessions);
     }
     let mut shortcuts = section(word("常用功能", "Quick access"))
         .w(px((area * 0.40).max(244.)))
@@ -289,59 +382,23 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
         ),
     ] {
         shortcuts = shortcuts.child(
-            div()
-                .id(format!("quick-{}", route.key()))
-                .role(Role::Button)
-                .tab_index(0)
-                .aria_label(format!("{name} · {detail}"))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap_3()
-                .px_1()
-                .h(px(if roomy { 62. } else { 53. }))
-                .border_b_1()
-                .border_color(rgb(t.line))
-                .hover(move |s| s.bg(rgb(t.surface_hover)))
-                .focus(move |s| s.bg(rgb(t.accent_soft)))
-                .on_click(cx.listener(move |this, _, _, cx| {
+            row(
+                format!("quick-{}", route.key()),
+                glyph,
+                name.to_owned(),
+                detail.to_owned(),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.goto(route);
+                cx.notify()
+            }))
+            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
+                if matches!(e.keystroke.key.as_str(), "space" | "enter") && !e.is_held {
                     this.goto(route);
-                    cx.notify()
-                }))
-                .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
-                    if matches!(e.keystroke.key.as_str(), "space" | "enter") && !e.is_held {
-                        this.goto(route);
-                        cx.notify();
-                        cx.stop_propagation()
-                    }
-                }))
-                .child(Icon::new(glyph).size(px(19.)).text_color(rgb(t.accent)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(name),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_xs()
-                                .text_color(rgb(t.ink_muted))
-                                .child(detail),
-                        ),
-                )
-                .child(
-                    Icon::new(IconId::Right)
-                        .size(px(14.))
-                        .text_color(rgb(t.ink_muted)),
-                ),
+                    cx.notify();
+                    cx.stop_propagation()
+                }
+            })),
         );
     }
     pane = pane.child(
@@ -352,8 +409,5 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
             .child(recent)
             .child(shortcuts),
     );
-    if count > 0 {
-        pane = pane.child(sessions);
-    }
     pane.into_any_element()
 }
