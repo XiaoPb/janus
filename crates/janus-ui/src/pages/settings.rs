@@ -460,7 +460,11 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                 .flex_col()
                 .gap_2()
                 .child(visual::help(t, l("prefs_new_terminal_help")))
-                .child(visual::caption(l("prefs_log_and_input")))
+                .child(visual::defaults_heading(
+                    t,
+                    crate::components::app_icon::IconId::Terminal,
+                    l("prefs_log_and_input"),
+                ))
                 .child(body)
                 .child(visual::help(t, l("prefs_terminal_bytes_help")))
         }),
@@ -499,9 +503,17 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                     t,
                     l("prefs_existing_connections_are_unchanged_credentials_are_not_saved"),
                 ))
-                .child(visual::caption(l("prefs_new_serial")))
+                .child(visual::defaults_heading(
+                    t,
+                    crate::components::app_icon::IconId::Uart,
+                    l("prefs_new_serial"),
+                ))
                 .child(serial)
-                .child(visual::caption(l("prefs_new_other_connections")))
+                .child(visual::defaults_heading(
+                    t,
+                    crate::components::app_icon::IconId::Connection,
+                    l("prefs_new_other_connections"),
+                ))
                 .child(body)
         }),
         Plot => render_section(|| {

@@ -104,6 +104,14 @@ pub(super) fn group(t: &Tokens) -> Div {
         .rounded_lg()
         .px_3()
 }
+pub(super) fn defaults_heading(t: &Tokens, icon: IconId, text: &'static str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(glyph(icon, t.ink_muted))
+        .child(caption(text))
+}
 pub(super) fn caption(text: &'static str) -> Div {
     div()
         .text_size(px(13.))
