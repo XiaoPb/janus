@@ -71,6 +71,29 @@ fn recording_partial_and_reconnect() {
     assert_eq!(b.recording.phase, Phase::Failed);
 }
 #[test]
+fn live_hex_validation_recovers_without_changing_text_or_appending_eol() {
+    for kind in ["uart", "mqtt", "tcp"] {
+        let mut s = Session::new(1, kind, 0);
+        s.send_hex = true;
+        s.eol = 3;
+        for draft in ["", " ", "41 54 0", "GG", &"A".repeat(4098)] {
+            let reason = s.hex_error(draft).unwrap();
+            assert_eq!(s.send(s.epoch, draft, 1), Err(reason));
+            assert_eq!(s.tx, 0);
+            assert!(s.history.is_empty() && s.lines.is_empty());
+        }
+        assert_eq!(s.hex_error("41 42"), None);
+        s.send(s.epoch, "41 42", 2).unwrap();
+        assert_eq!(s.lines.back().unwrap().data, b"AB");
+        assert_eq!(s.tx, 2);
+        s.send_hex = false;
+        assert_eq!(s.hex_error("GG"), None);
+        s.send(s.epoch, "GG", 3).unwrap();
+        assert_eq!(s.lines.back().unwrap().data, b"GG\r\n");
+    }
+}
+
+#[test]
 fn send_format_epoch_and_isolation() {
     let mut a = Session::new(1, "uart", 0);
     let b = Session::new(2, "uart", 1);

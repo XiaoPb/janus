@@ -418,15 +418,16 @@ impl Session {
             view.clear()
         }
     }
-    pub fn send(&mut self, epoch: u64, text: &str, now: u64) -> Result<(), &'static str> {
-        if epoch != self.epoch || !self.can_send() {
-            return Err("会话或发送目标未就绪");
+    // The editor and the dispatch boundary use exactly the same HEX rules.
+    pub fn hex_error(&self, text: &str) -> Option<&'static str> {
+        if self.send_hex {
+            self.payload(text).err()
+        } else {
+            None
         }
-        if self.kind == "mqtt"
-            && (self.applied.is_empty() || self.applied.contains(['+', '#', '\0']))
-        {
-            return Err("发布主题不能为空或包含通配符");
-        }
+    }
+
+    fn payload(&self, text: &str) -> Result<Vec<u8>, &'static str> {
         if text.len() > 4096 {
             return Err("单次模拟发送最多 4096 字节");
         }
@@ -434,7 +435,9 @@ impl Session {
             let mut v = Vec::new();
             let mut hi = None;
             for c in text.chars().filter(|x| !x.is_ascii_whitespace()) {
-                let n = c.to_digit(16).ok_or("HEX 包含非法字符")? as u8;
+                let n = c
+                    .to_digit(16)
+                    .ok_or("HEX 仅允许 0–9、A–F、a–f 和空白字符")? as u8;
                 if let Some(a) = hi.take() {
                     v.push(a * 16 + n)
                 } else {
@@ -442,7 +445,7 @@ impl Session {
                 }
             }
             if hi.is_some() {
-                return Err("HEX 需要完整字节");
+                return Err("HEX 需要完整字节（每字节两位，如 41 42）");
             }
             v
         } else if text.is_empty() {
@@ -456,6 +459,19 @@ impl Session {
         if self.native_ble() && bytes.len() > self.mtu() - 3 {
             return Err("超出当前 MTU 的单次写入上限，未发送");
         }
+        Ok(bytes)
+    }
+
+    pub fn send(&mut self, epoch: u64, text: &str, now: u64) -> Result<(), &'static str> {
+        if epoch != self.epoch || !self.can_send() {
+            return Err("会话或发送目标未就绪");
+        }
+        if self.kind == "mqtt"
+            && (self.applied.is_empty() || self.applied.contains(['+', '#', '\0']))
+        {
+            return Err("发布主题不能为空或包含通配符");
+        }
+        let bytes = self.payload(text)?;
         let mut route = self.route_label();
         if self.native_ble() {
             route.push_str(if self.command {

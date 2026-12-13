@@ -383,7 +383,6 @@ fn seed(s: &mut Session, state: State) -> Option<String> {
                 s.send_hex = true;
                 s.eol = 0;
                 draft = "41 54 0".into();
-                s.error = s.send(s.epoch, &draft, 1800).err()?;
             }
         }
         "ble" if s.native_ble() => {
@@ -550,7 +549,11 @@ mod tests {
             assert_eq!(s.send_hex, s.native_ble() || sc.state == Hex);
             assert_eq!(s.recording.phase, Phase::Idle);
             if sc.state == Hex {
-                assert_eq!(s.error, "HEX 需要完整字节");
+                assert!(s.error.is_empty());
+                assert_eq!(
+                    s.hex_error(&draft),
+                    Some("HEX 需要完整字节（每字节两位，如 41 42）")
+                );
             }
             if s.native_ble() {
                 assert!(s.notify && s.route == 1);

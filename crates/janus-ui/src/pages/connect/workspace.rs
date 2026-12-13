@@ -456,12 +456,18 @@ impl DeviceWorkspace {
             w,
             move |this, input, event: &InputEvent, window, cx| {
                 let ui = &mut this.devices_ui;
+                if matches!(event, InputEvent::Change) && ui.active_tab(k) == Some(id) {
+                    cx.notify();
+                }
                 if let InputEvent::PressEnter { shift, .. } = event
                     && ui.active_tab(k) == Some(id)
                     && let Some(s) = ui.mock.sessions.get(&id).filter(|s| {
                         s.panel.is_none() && should_send(*shift, input.read(cx).is_composing())
                     })
                 {
+                    if s.send_hex && s.hex_error(input.read(cx).value().as_ref()).is_some() {
+                        return;
+                    }
                     ui.action(id, s.epoch, Action::Send, window, cx);
                     cx.notify()
                 }
@@ -601,9 +607,6 @@ impl DeviceWorkspace {
             }
             Action::Format(hex) => {
                 s.send_hex = hex;
-                if !hex && s.error.starts_with("HEX") {
-                    s.error = "";
-                }
             }
             Action::Eol(n) => {
                 if !s.send_hex && n < 4 {
@@ -612,6 +615,9 @@ impl DeviceWorkspace {
             }
             Action::Send => {
                 let text = f.draft.read(cx).value().to_string();
+                if s.hex_error(&text).is_some() {
+                    return;
+                }
                 match s.send(epoch, &text, self.mock.time) {
                     Ok(()) => {
                         f.draft
@@ -2680,8 +2686,19 @@ fn terminal(
                         .text_color(rgb(t.accent)),
                 )
                 .child(
-                    text(tr(en, "收发记录").to_owned(), t.ink)
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD),
+                    text(
+                        tr(
+                            en,
+                            if s.paused.is_some() && s.online {
+                                "显示暂停 · 仍在接收"
+                            } else {
+                                "收发记录"
+                            },
+                        )
+                        .to_owned(),
+                        t.ink,
+                    )
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD),
                 ),
         )
         .child(div().flex_1())
@@ -3094,6 +3111,18 @@ fn terminal(
             notice
         })
     }
+    let hex_error = if s.send_hex {
+        let value = f.draft.read(cx).value();
+        let error = s.hex_error(value.as_ref());
+        if !value.is_empty()
+            && let Some(reason) = error
+        {
+            page = page.child(text(tr(en, reason), t.danger).px_3());
+        }
+        error
+    } else {
+        None
+    };
     if !s.error.is_empty()
         && s.uart_open_failure() != Some(s.error)
         && s.mqtt_tls_failure() != Some(s.error)
@@ -3217,7 +3246,7 @@ fn terminal(
                         } else {
                             "模拟发送"
                         },
-                        !s.can_send(),
+                        !s.can_send() || hex_error.is_some(),
                         cx,
                     )
                     .with_variant(ButtonVariant::Primary),

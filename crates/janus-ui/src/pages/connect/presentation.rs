@@ -131,7 +131,13 @@ pub(super) fn tr(english: bool, v: &str) -> &str {
         "显示选项" => "Display",
         "输入发送内容" => "Enter a message",
         "查找 · TX / RX / 文本 / HEX" => "Find · TX / RX / Text / HEX",
-        "HEX 需要完整字节" => "Enter complete HEX bytes (two digits per byte).",
+        "显示暂停 · 仍在接收" => "Display paused · RX active",
+        "HEX 仅允许 0–9、A–F、a–f 和空白字符" => {
+            "Use only HEX digits (0–9, A–F, a–f) and whitespace."
+        }
+        "HEX 需要完整字节（每字节两位，如 41 42）" => {
+            "Enter complete HEX bytes (two digits per byte)."
+        }
         "内容为空" => "Enter a message first.",
         "会话或发送目标未就绪" => "Session or target not ready.",
         "发布主题不能为空或包含通配符" => "Enter a publish topic without wildcards.",
