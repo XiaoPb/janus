@@ -183,16 +183,17 @@ impl JanusApp {
         let content = match self.route {
             Route::Home => return pages::home::render(self, window, cx),
             Route::Uart | Route::Ble | Route::Tcp | Route::Mqtt => {
-                return pages::connect::render_workspace(
+                return pages::connect::render_workspace_with_tokens(
                     &self.devices_ui,
                     self.route.key(),
-                    self.theme,
+                    t,
                     self.language,
+                    &self.preferences,
                     cx,
                 );
             }
             Route::Protocols => {
-                pages::protocols::render(&self.protocol_panel, self.theme, self.language, cx)
+                pages::protocols::render(&self.protocol_panel, t, self.language, cx)
                     .into_any_element()
             }
             Route::Plot => {
@@ -288,6 +289,10 @@ impl JanusApp {
                                     .flex_1()
                                     .min_h_0()
                                     .overflow_hidden()
+                                    .rounded_t_md()
+                                    .border_x_1()
+                                    .border_t_1()
+                                    .border_color(rgb(t.line))
                                     .child(self.workspace(t, window, cx)),
                             )
                             .child(
@@ -304,7 +309,7 @@ impl JanusApp {
                                     .text_xs()
                                     .border_t_1()
                                     .border_color(rgb(t.line))
-                                    .bg(rgb(t.surface))
+                                    .bg(rgb(t.status_surface()))
                                     .text_color(rgb(t.ink_muted))
                                     .child(div().text_color(rgb(t.accent)).child(mode))
                                     .child(div().flex_1().truncate().child(status))

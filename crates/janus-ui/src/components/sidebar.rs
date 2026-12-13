@@ -29,6 +29,7 @@ pub fn item(
     let mut el = div()
         .id(route.key())
         .w_full()
+        .relative()
         .h(px(if route == Route::Home && !compact {
             TAB_HEIGHT
         } else {
@@ -40,7 +41,7 @@ pub fn item(
         .gap_3()
         .rounded_md()
         .text_sm()
-        .bg(rgb(if active { t.accent_soft } else { t.surface }))
+        .bg(rgb(if active { t.accent_soft } else { t.chrome() }))
         .text_color(rgb(if active { t.accent } else { t.ink }))
         .role(Role::Tab)
         .aria_selected(active)
@@ -88,6 +89,18 @@ pub fn item(
                 .size(px(18.))
                 .text_color(rgb(if active { t.accent } else { tint })),
         );
+    if active {
+        el = el.font_weight(FontWeight::SEMIBOLD).child(
+            div()
+                .absolute()
+                .left_0()
+                .top(px(9.))
+                .bottom(px(9.))
+                .w(px(2.))
+                .rounded_md()
+                .bg(rgb(t.accent)),
+        );
+    }
     if compact {
         el = el.justify_center();
     } else {
@@ -107,7 +120,7 @@ pub fn render(app: &JanusApp, t: Tokens, cx: &Context<JanusApp>) -> AnyElement {
         .h_full()
         .flex_shrink_0()
         .flex()
-        .bg(rgb(t.surface))
+        .bg(rgb(t.chrome()))
         .child(
             div()
                 .flex_1()

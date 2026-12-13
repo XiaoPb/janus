@@ -319,7 +319,8 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
     let en = context.language == janus_services::Language::English;
     let tr = |s| labels::label(en, s);
     let appearance = context.preferences.applied();
-    let t = &Tokens::for_theme(context.theme)
+    let t = &context
+        .tokens
         .with_appearance(appearance.accent_rgb(), appearance.contrast);
     let tb = context.toolbox;
     let mut page = div().flex().flex_col().gap_3();

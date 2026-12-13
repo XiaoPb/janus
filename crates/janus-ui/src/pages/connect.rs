@@ -42,7 +42,7 @@ struct PortRow<'a> {
 
 /// Renders the connect page.
 pub fn render(context: &PageContext<'_>, cx: &mut gpui_kit::Context<JanusApp>) -> AnyElement {
-    let tokens = Tokens::for_theme(context.theme);
+    let tokens = context.tokens;
     let locale = context.locale();
     let mock = context.mock();
 

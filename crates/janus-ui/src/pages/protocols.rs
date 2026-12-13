@@ -11,7 +11,7 @@ use gpui_kit::{
     },
     div, px, rgb,
 };
-use janus_services::{AppFacade, DecodeEvent, Language, MockFacade, ThemeMode, decode_hex};
+use janus_services::{AppFacade, DecodeEvent, Language, MockFacade, decode_hex};
 
 use crate::{
     JanusApp,
@@ -465,11 +465,10 @@ fn library(panel: &ProtocolPanel, t: Tokens, lang: Language, cx: &mut Context<Ja
 
 pub fn render(
     panel: &ProtocolPanel,
-    theme: ThemeMode,
+    tokens: Tokens,
     language: Language,
     cx: &mut Context<JanusApp>,
 ) -> Div {
-    let tokens = Tokens::for_theme(theme);
     let w = |zh, en| wf(language, zh, en);
     if !panel.editing {
         return library(panel, tokens, language, cx);

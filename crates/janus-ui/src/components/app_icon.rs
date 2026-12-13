@@ -185,7 +185,12 @@ mod tests {
                         .unwrap();
                     assert_eq!(frame.size(0), size(side, side));
                     let rgba = frame.as_bytes(0).unwrap();
-                    let ink: usize = rgba.chunks_exact(4).map(|p| usize::from(p[3])).sum();
+                    let ink: usize = rgba
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|p| usize::from(p[3]))
+                        .sum();
                     let coverage = ink as f32 / (255. * (side.0 * side.0) as f32);
                     assert!(
                         (0.01..0.92).contains(&coverage),

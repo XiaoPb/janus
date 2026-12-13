@@ -454,7 +454,7 @@ pub fn render(
     cx: &mut gpui_kit::Context<crate::JanusApp>,
 ) -> AnyElement {
     let locale = context.locale();
-    let tokens = Tokens::for_theme(context.theme);
+    let tokens = context.tokens;
     let device_id = context.active.device_id;
 
     if !context.active.connected {

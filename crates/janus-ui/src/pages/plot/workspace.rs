@@ -12,7 +12,11 @@ use gpui_kit::{
     KeyDownEvent, ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement,
     Styled, Window,
     base::input::{InputEvent, InputState},
-    component::{Sizable, Size, button::{Button, ButtonVariants}, input::Input},
+    component::{
+        Sizable, Size,
+        button::{Button, ButtonVariants},
+        input::Input,
+    },
     div, px, rgb,
 };
 use std::{cell::Cell, collections::BTreeMap, rc::Rc, time::Duration};
@@ -2277,7 +2281,7 @@ pub fn render(
     w: &PlotWorkspace,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
-    let t = Tokens::for_theme(context.theme);
+    let t = context.tokens;
     let en = context.language == janus_services::Language::English;
     let mut root = div()
         .id("plot-scroll")

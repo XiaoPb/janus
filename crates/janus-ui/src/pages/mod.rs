@@ -29,6 +29,7 @@ pub struct PageContext<'a> {
     pub last_error: Option<&'a str>,
     pub language: Language,
     pub theme: ThemeMode,
+    pub tokens: crate::ui::Tokens,
     pub plot_paused: bool,
     /// Serial frame settings the connect page edits.
     pub serial_params: &'a ConnectParams,

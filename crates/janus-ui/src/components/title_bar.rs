@@ -49,7 +49,7 @@ fn control(
         .aria_label(name.clone())
         .cursor_pointer()
         .text_color(rgb(if selected { t.accent } else { t.ink }))
-        .bg(rgb(if selected { t.accent_soft } else { t.surface }))
+        .bg(rgb(if selected { t.accent_soft } else { t.chrome() }))
         .hover(move |s| s.bg(rgb(t.surface_hover)))
         .focus(move |s| s.border_2().border_color(rgb(t.accent)))
         .on_click(click)
@@ -108,7 +108,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             .justify_center()
             .hover(move |s| {
                 if id == "window-close" {
-                    s.bg(rgb(t.danger)).text_color(rgb(0xffffff))
+                    s.bg(rgb(t.danger)).text_color(rgb(t.on_danger()))
                 } else {
                     s.bg(rgb(t.surface_hover))
                 }
@@ -275,7 +275,11 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
         control(
             "pinned",
             route.pinned(app.language),
-            route.icon(),
+            if route == Route::Plot {
+                IconId::OpenFolder
+            } else {
+                route.icon()
+            },
             true,
             tabs.selected.is_none(),
             t,
@@ -307,6 +311,12 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                 .flex()
                 .flex_shrink_0()
                 .items_center()
+                .border_b_2()
+                .border_color(rgb(if tabs.selected == Some(id) {
+                    t.accent
+                } else {
+                    t.chrome()
+                }))
                 .child(tab(
                     control(
                         format!("tab-{id}"),
@@ -345,7 +355,15 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
         .flex_shrink_0()
         .flex()
         .flex_col()
-        .bg(rgb(t.surface))
+        .bg(if app.theme == ThemeMode::Dark {
+            rgb(t.chrome()).into()
+        } else {
+            linear_gradient(
+                108.,
+                linear_color_stop(rgb(t.chrome()), 0.),
+                linear_color_stop(rgb(t.surface_hover), 1.),
+            )
+        })
         .child(row)
         .child(
             observed(app.layout_probe.as_ref(), div(), 1, Part::Pinned)

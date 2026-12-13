@@ -207,7 +207,7 @@ fn labels(locale: &str, key: &'static str) -> &'static str {
 pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyElement {
     let locale = context.locale();
     let l = move |key: &'static str| labels(locale, key);
-    let t = &Tokens::for_theme(context.theme);
+    let t = &context.tokens;
     let prefs = context.preferences;
     let state = &prefs.state;
     let v = &state.draft;
