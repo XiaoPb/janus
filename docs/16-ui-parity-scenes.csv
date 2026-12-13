@@ -1,6 +1,6 @@
 ﻿id,title,candidate,evidence_file,visual_disposition,note
-home,首页 · 欢迎与最近使用,6a295bc,parity-10/home-contrast/home.jpg,visual-scoped-pass,原型返回页骨架通过；仅 Mock COM3，CSV、协议、BLE 条目及恢复操作未覆盖
-home-new,首页 · 首次启动,553c2d4,parity-33/home-new/01-03,partial,中文浅色 880×560/150%：五入口 3+2、工作区滚动、空态及协议快捷入口通过；缺示例记录入口，其他路由与宽窗待验。
+home,首页 · 欢迎与最近使用,4c8a0f5,parity-46-final/en/home.png,visual-scoped-pass,已有 COM3 的 Mock 主页保持原布局和预填、不连接的历史状态，无重复示例。仅取景。
+home-new,首页 · 首次启动,4c8a0f5,parity-46-final/en/home-new.png;home-example-focused.png;home-example-enter.png;zh/home-new.png;wide/home-new.png;parity-46-preview/en/home-return-no-recent.png (5b3d1e0),visual-scoped-pass,双语窄窗首屏唯一示例入口、完整空态；从启动第4个Tab到示例按 Enter 打开 Optical · Demo.csv，宽窗空态内保留单入口。示例不是真实历史或文件，并未测试所有密度。
 uart,串口 · 收发调试,f9ce6ed,parity-08/uart-multiline-selection.jpg,visual-scoped-pass,跨行拖选与全选实测；未覆盖现有剪贴板
 uart-ports,串口 · 可用端口,9492cc2,parity-44-final/connect/uart-ports.png;connect-zh/uart-ports.png;connect-zh/uart-com7-connected.png,visual-scoped-pass,两语言窄窗四行、一处摘要和打开、参数入口。中文实点 COM7 建立 Mock 页、首次 RX 与 TX 0。宽窗双栏未验证。
 uart-empty,串口 · 未发现端口,9492cc2,parity-44-final/connect/uart-empty.png;parity-44-candidate/zh/uart-empty-rescan.png,visual-scoped-pass,英文最新首屏只一条空态；中文前一提交已实测重新扫描恢复四端口；无虚假设备会话。
@@ -57,12 +57,12 @@ protocols-test,协议 · 解析测试,9492cc2,parity-44-final/protocols/protocol
 protocols-invalid,协议 · 异常帧恢复,9492cc2,parity-44-final/protocols/protocols-invalid.png;test-to-invalid.png;raw-to-invalid.png,visual-scoped-pass,固定异常首帧错误路径 $.ppg.g，无值并保留原始字节；次帧恢复，导航可往返。仅样本。
 protocols-apply,协议 · 发布与回退,9492cc2,parity-44-final/protocols/protocols-apply.png;rollback-to-apply.png,partial,首屏显示 r3/r4 差异与禁用应用，实际可查看回退和取消回来。说明边界下缘紧，未真实写入。
 protocols-rollback,协议 · 回退确认,9492cc2,parity-44-final/protocols/protocols-rollback.png;apply-to-rollback.png,partial,首屏回退预览、取消及禁用确认，显示 r3/r2 差异和历史保留；实际只进入/取消，未生产回退。
-protocols-raw,协议 · 原始诊断,9492cc2,parity-44-final/protocols/protocols-raw.png;invalid-to-raw.png,partial,首帧完整 HEX 至 0A、显式无绘图样本，实际进入查看后可返回异常解析。返回串口/查看绑定样本尚缺。
+protocols-raw,协议 · 原始诊断,5b3d1e0,parity-46-preview/en/protocols-raw.png;raw-to-uart.png;raw-return-preserved.png;raw-existing-uart.png;raw-bound.png;raw-bound-source-chooser.png;zh/protocols-raw.png,visual-scoped-pass,未绑定源置灰，实际返回串口不新建；已有模拟COM3则保留，返回协议仍在原始诊断。绑定时仅跳 r1 temp 源选择，需显式开始，不发送。R5.4表头仍差异，r3诊断与r1当前源文案需区分。
 plot,CSV 多图分析,d32706a,parity-46-candidate/en/plot.png;all-wide/plot.png,partial,1280×800英语浅色两图首屏、四列统计无挤压，880英文深色最新窗口；宽度与逻辑轴并非所有硬件DPI都验过。
 plot-empty,绘图 · 选择数据源,36ee2ce,parity-01/Plot-source-light.jpg,visual-scoped-pass,数据源双入口通过；候选旧，需最新基线复验
 plot-import,CSV · 跳行与表头预览,d32706a,parity-46-candidate/en/plot-import.png,partial,两行元信息跳过，物理第 3 行表头，显示最多8行/前7列，以及校验并预览。窄窗下面需滚动；未按原型做尺寸大于当前上限或列选表单。
 plot-metadata,CSV · 元信息干扰,1880571,parity-38-csv/plot-metadata/01-03,visual-scoped-pass,880×560/150%：建议仅预览，保留原始行号及 600×7，确认后才开标签。
-plot-index,CSV · 序号代替时间,d32706a,parity-46-candidate/en/plot-index.png,partial,无采样率逻辑行号，预览上限与列数可见；预览静态不证明生成图或序号偏移。
+plot-index,CSV · 序号代替时间,5b3d1e0,parity-46-preview/csv-actions/plot-index.png;plot-index-opened.png,visual-scoped-pass,实际从无时间列/无采样率预览开 motion.csv，行索引0–600，不标秒并提示补采样率才能回放；默认入口 Tab 保留。未验真实CSV或长数据。
 plot-indexed,按样本序号绘图,35e0877,parity-46-baseline/plot-indexed.png,partial,英文窄窗序号轴与偏移单位行数可见；未实测时间轴转换，非实时模式。
 plot-error,CSV · 数值异常,d32706a,parity-46-candidate/en/plot-error.png;plot-error-after-na.png,visual-scoped-pass,行5列2 Red 与原单元格红色 invalid，实际点击 N/A+校验未绕过非法数字，未测试文件读取或真实数据。
 plot-config,图表与通道分配,cd139d8,parity-09/plot-config.jpg,partial,7行分配轴/单位/线色/显隐；需名额提示，操作未验
@@ -88,7 +88,7 @@ plot-clean,隐藏统计 · 放大画布,ace6d5e,parity-45-candidate/zh/plot-clea
 plot-hover,悬停 · 查看原始点,ace6d5e,parity-45-candidate/zh/plot-hover.png;plot-offset-hover-source.png,visual-scoped-pass,保留高精度采样值与各路源时间；窄窗可见 4 项，未验傍边缘全部位置或真实数据。
 plot-hide,隐藏一条曲线,ace6d5e,parity-45-candidate/zh/plot-hide.png,visual-scoped-pass,Blue 缺席主图、概览、悬浮，空心占 1 个仍 4/4。未实点隐藏和恢复，仅取影像范围。
 plot-height,单图加高,d344889,parity-44-candidate/en/plot-height.png;plot-height-menu.png;plot-height-applied.png,visual-scoped-pass,高度与 X 偏移分离，五档锚定，实际从 285 到 183 px；统计列整齐，窄窗 Add chart 同行。R5.4 565 px 与此预设不同，不算整页通过。
-plot-nohead,无表头时的列映射,d32706a,parity-46-candidate/en/plot-nohead.png;wide/plot-nohead.png,visual-scoped-pass,宽/窄实际 C1–C7 独立生成列名，不占物理行号；第3行仍为第一数据，宽窗第8行完整，未实测自定义映射或实际文件。
+plot-nohead,无表头时的列映射,5b3d1e0,parity-46-preview/csv-actions/plot-nohead.png;plot-nohead-opened.png;parity-46-candidate/wide/plot-nohead.png (d32706a),visual-scoped-pass,原始第3行是数据，预览生成C1–C7；实际新Tab pulse_run.csv显示C1–C4和100Hz / 0–6s。第二图有3路但名称未入镜，未验证真实文件。
 plot-after-remove,移除图 2,d344889,parity-44-candidate/en/plot-after-remove.png,partial,预置移除图 2，独立实拍仅首屏；移除仍可用，需核实额外图、补手动删除及滚动。
 plot-y-acc,图 2 · 共用 Y 轴,ace6d5e,parity-45-candidate/zh/plot-y-acc.png;plot-y-acc-tail.png,visual-scoped-pass,实滚图 2 三轴共享单组 Y 刻度、概览完整，原型示例共享图不同，未检验菜单切换或所有比例。
 plot-only-acc,移除图 1,d344889,parity-44-candidate/en/plot-only-acc-manual.png;plot-add-after-remove.png;plot-chart3-added.png,partial,实点移除图 1 保留图 2 三轴与编号、新建并实际绘制图 3 Green；与原型高度/横轴数据不完全相同。
