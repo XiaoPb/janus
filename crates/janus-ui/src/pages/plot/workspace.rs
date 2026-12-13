@@ -1668,6 +1668,22 @@ fn concise(v: f64) -> String {
         .trim_end_matches('.')
         .to_owned()
 }
+fn metric_cells(stats: Stats, en: bool) -> [(&'static str, String); 5] {
+    let number = |v| {
+        if stats.n == 0 {
+            "—".to_owned()
+        } else {
+            concise(v)
+        }
+    };
+    [
+        ("n", stats.n.to_string()),
+        (if en { "Min" } else { "最小" }, number(stats.min)),
+        (if en { "Max" } else { "最大" }, number(stats.max)),
+        (if en { "Mean" } else { "均值" }, number(stats.mean)),
+        ("Diff", number(stats.max - stats.min)),
+    ]
+}
 fn tick_label(axis: &Axis, x: i64) -> String {
     match axis {
         Axis::Time { unix: true, .. } => axis.display(x).trim_start_matches("UTC ").to_owned(),
@@ -2352,16 +2368,20 @@ fn render_chart(
         let name = &d.data.names[col];
         let stats = d.data.window(col, c.range, line.delta).stats;
         let color = channel_color(&t, line.color);
+        // Prefer one complete trace per 384 logical px, growing into spare space.
+        // On smaller cards (or unusually long values), wrap only between cells.
         let mut metric = div()
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap_1()
+            .gap(px(6.))
             .pr_2()
-            .w(gpui_kit::relative(0.5))
-            .flex_none()
+            .w(px(if d.show_stats { 384. } else { 80. }))
+            .max_w_full()
+            .flex_grow(1.)
             .text_size(px(11.));
         metric = metric.child(
-            div().w(px(64.)).min_w_0().truncate().child(
+            div().w(px(64.)).flex_none().truncate().child(
                 button(
                     &format!("{tag}-toggle"),
                     format!("{} {}", if line.visible { "●" } else { "○" }, name),
@@ -2379,33 +2399,22 @@ fn render_chart(
             ),
         );
         if line.visible && d.show_stats {
-            for (caption, value) in [
-                ("n", stats.n as f64),
-                (if en { "Min" } else { "最小" }, stats.min),
-                (if en { "Max" } else { "最大" }, stats.max),
-                (if en { "Mean" } else { "均值" }, stats.mean),
-                ("Diff", stats.max - stats.min),
-            ] {
-                let v = if caption == "n" {
-                    stats.n.to_string()
-                } else if stats.n == 0 {
-                    "—".into()
-                } else {
-                    concise(value)
-                };
-                let cell = div()
-                    .flex()
-                    .gap(px(3.))
-                    .items_center()
-                    .text_size(px(10.))
-                    .min_w_0()
-                    .child(div().text_color(rgb(t.ink_muted)).child(caption))
-                    .child(div().min_w_0().truncate().child(v));
-                metric = metric.child(if caption == "n" {
-                    cell.w(px(38.))
-                } else {
-                    cell.flex_1()
-                });
+            for (caption, value) in metric_cells(stats, en) {
+                metric = metric.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .gap(px(3.))
+                        .items_center()
+                        .text_size(px(10.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(rgb(t.ink_muted))
+                                .child(caption),
+                        )
+                        .child(div().flex_none().child(value)),
+                );
             }
         }
         legend = legend.child(metric);
@@ -3047,6 +3056,45 @@ pub fn render(
 #[cfg(test)]
 mod csv_tab_tests {
     use super::*;
+
+    #[test]
+    fn trace_cells_keep_count_and_diff_for_regular_long_and_empty_ranges() {
+        let cells = metric_cells(
+            Stats {
+                n: 960,
+                min: -1.25,
+                max: 66.125,
+                mean: 32.5,
+            },
+            false,
+        );
+        assert_eq!(
+            cells,
+            [
+                ("n", "960"),
+                ("最小", "-1.25"),
+                ("最大", "66.125"),
+                ("均值", "32.5"),
+                ("Diff", "67.375")
+            ]
+            .map(|(k, v)| (k, v.to_owned()))
+        );
+        let long = metric_cells(
+            Stats {
+                n: 123_456_789,
+                min: -1.25e110,
+                max: 1.25e110,
+                mean: -0.001,
+            },
+            true,
+        );
+        assert_eq!(long[0].1, "123456789");
+        assert_eq!(long[3], ("Mean", "-0.001".to_owned()));
+        assert_eq!(long[4], ("Diff", "2.5e110".to_owned()));
+        let empty = metric_cells(Stats::default(), false);
+        assert_eq!(empty[0].1, "0");
+        assert!(empty[1..].iter().all(|(_, v)| v == "—"));
+    }
 
     #[test]
     fn scope_units_and_reset_are_local_to_the_active_dataset() {
