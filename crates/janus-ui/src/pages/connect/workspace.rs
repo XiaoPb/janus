@@ -1057,6 +1057,22 @@ fn pick(k: &'static str, n: usize, label: &str, disabled: bool, cx: &mut Cx<'_>)
             cx.notify()
         }))
 }
+fn result_count(count: usize) -> String {
+    if count == 1 {
+        "1 result".into()
+    } else {
+        format!("{count} results")
+    }
+}
+
+fn target_identity(detail: &str) -> &str {
+    // A port's sample settings are not the user's next-open profile.
+    detail
+        .rsplit_once(" · ")
+        .filter(|(_, v)| v.contains(" / "))
+        .map_or(detail, |(id, _)| id)
+}
+
 fn landing(
     ui: &DeviceWorkspace,
     preferences: &crate::pages::settings::Preferences,
@@ -1116,6 +1132,7 @@ fn landing(
             .p_3()
             .min_w_0()
     };
+    let compact = !ui.wide_ports && matches!(k, "uart" | "ble");
     let root = div()
         .id(format!("device-discovery-{k}"))
         .flex()
@@ -1123,7 +1140,10 @@ fn landing(
         .size_full()
         .overflow_y_scroll()
         .p_3()
-        .child(heading(tr(en, title), icon).mb_3().flex_shrink_0());
+        .children(
+            (!matches!(k, "uart" | "ble"))
+                .then(|| heading(tr(en, title), icon).mb_3().flex_shrink_0()),
+        );
     let mut bar = heading(list[en as usize], icon).child(div().flex_1());
     let wide_ports = k == "uart" && ui.wide_ports;
     if k == "uart" && !l.empty {
@@ -1168,11 +1188,13 @@ fn landing(
             .child(pick(k, 107, "模拟移除", busy, cx));
     }
     let mut page = card().flex_1().min_w(px(332.)).child(bar);
+    if compact {
+        page = page.gap_2();
+    }
     if k == "ble" && l.scan_gen > 0 {
         page = page.child(text(l.scan_label(en), t.ink_muted));
     }
-    // Narrow windows stack the options card below the list. Keep a
-    // failed open and its recovery action together above the fold.
+    // Keep the denial and its recovery action together above the fold.
     let port_failure = k == "uart"
         && !busy
         && matches_query(&targets(k)[l.selected], &l.query)
@@ -1228,7 +1250,7 @@ fn landing(
         .border_color(rgb(t.line))
         .child(text(
             if en {
-                format!("{count} results")
+                result_count(count)
             } else {
                 format!("{count} 项")
             },
@@ -1276,13 +1298,30 @@ fn landing(
                     .child(footer)
                     .children((k != "uart").then(|| text(l.message, t.danger)))
                     .child(text(
-                        tr(en, "未发现匹配目标，请刷新或重置筛选。"),
+                        if k == "ble" && l.scan {
+                            [
+                                "正在查找附近的匹配设备…",
+                                "Looking for matching devices nearby…",
+                            ][en as usize]
+                        } else if k == "ble" && l.scan_paused() && l.results == 0 {
+                            [
+                                "继续扫描以查找附近设备。",
+                                "Resume scanning to find nearby devices.",
+                            ][en as usize]
+                        } else {
+                            tr(en, "未发现匹配目标，请刷新或重置筛选。")
+                        },
                         t.ink_muted,
                     )),
             )
             .into_any_element();
     }
-    page = page.child(
+    let spacing = if compact {
+        col().gap_1()
+    } else {
+        col().gap_3()
+    };
+    let mut rows = spacing.flex_shrink_0().child(
         line()
             .bg(rgb(t.background))
             .rounded_md()
@@ -1307,51 +1346,55 @@ fn landing(
         let mut parts = target.detail.split(" · ");
         let device = parts.next().unwrap_or(target.detail);
         let vid_pid = parts.next().filter(|v| v.contains(':')).unwrap_or("—");
-        let identity = if k == "uart" {
+        let identity = if k == "uart" || compact {
             div().flex().items_center().gap_2()
         } else {
             col().gap_1().items_start()
         };
-        page = page.child(
-            line()
-                .px_2()
-                .py(px(if k == "uart" { 2. } else { 8. }))
-                .rounded_md()
-                .bg(rgb(if l.selected == i {
-                    t.accent_soft
-                } else {
-                    t.surface
-                }))
-                .child(Icon::new(icon).size(px(16.)).text_color(rgb(t.accent)))
-                .child(
-                    identity
-                        .min_w_0()
-                        .flex_1()
-                        .child(pick(k, i, target.name, busy, cx).ghost().flex_shrink_0())
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(t.ink_muted))
-                                .child(if wide_ports { device } else { target.detail }),
-                        ),
-                )
-                .children(wide_ports.then(|| text(vid_pid, t.ink).w(px(110.))))
-                .child(
-                    text(
-                        if target.failure.is_some() {
-                            ["状态未知", "Unknown"][en as usize]
-                        } else {
-                            ["可用", "Available"][en as usize]
-                        },
-                        if target.failure.is_some() {
-                            t.warn
-                        } else {
-                            t.ok
-                        },
+        rows =
+            rows.child(
+                line()
+                    .px_2()
+                    .py(px(if k == "uart" || compact { 2. } else { 8. }))
+                    .rounded_md()
+                    .bg(rgb(if l.selected == i {
+                        t.accent_soft
+                    } else {
+                        t.surface
+                    }))
+                    .child(Icon::new(icon).size(px(16.)).text_color(rgb(t.accent)))
+                    .child(
+                        identity
+                            .min_w_0()
+                            .flex_1()
+                            .child(pick(k, i, target.name, busy, cx).ghost().flex_shrink_0())
+                            .child(div().text_xs().text_color(rgb(t.ink_muted)).child(
+                                if wide_ports {
+                                    device
+                                } else if k == "uart" {
+                                    target_identity(target.detail)
+                                } else {
+                                    target.detail
+                                },
+                            )),
                     )
-                    .w(px(70.)),
-                ),
-        )
+                    .children(wide_ports.then(|| text(vid_pid, t.ink).w(px(110.))))
+                    .child(
+                        text(
+                            if target.failure.is_some() {
+                                ["状态未知", "Unknown"][en as usize]
+                            } else {
+                                ["可用", "Available"][en as usize]
+                            },
+                            if target.failure.is_some() {
+                                t.warn
+                            } else {
+                                t.ok
+                            },
+                        )
+                        .w(px(70.)),
+                    ),
+            )
     }
     let target = &targets(k)[l.selected];
     let mut details = card()
@@ -1372,17 +1415,14 @@ fn landing(
         )
         .child(text(
             if k == "uart" {
-                target
-                    .detail
-                    .rsplit_once(" · ")
-                    .filter(|(_, v)| v.contains(" / "))
-                    .map_or(target.detail, |(v, _)| v)
+                target_identity(target.detail)
             } else {
                 target.detail
             },
             t.ink_muted,
         ));
     let editor = ui.editors.get(&(k, l.selected));
+    let mut brief = None;
     if let Some(editor) = editor {
         let mut fields = line();
         for (label, e) in &editor.values {
@@ -1464,6 +1504,15 @@ fn landing(
                 (["超时", "Timeout"], format!("{} s", p.seconds)),
             ],
         };
+        if compact {
+            brief = Some(
+                summary
+                    .iter()
+                    .map(|(_, value)| value.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+            );
+        }
         for (label, value) in summary {
             details = details.child(
                 line()
@@ -1490,7 +1539,7 @@ fn landing(
             };
             recent = recent.child(pick(k, 110 + i, &brief, false, cx));
         }
-        page = page.child(recent)
+        rows = rows.child(recent)
     }
     let msg = if busy {
         "正在模拟连接…"
@@ -1513,32 +1562,67 @@ fn landing(
         )
         .with_variant(ButtonVariant::Primary)
     };
-    details = details
-        .child(line().child(pick(
-            k,
-            105,
-            if editor.is_some() {
-                "重置参数"
-            } else if matches!(k, "tcp" | "mqtt") {
-                "手动配置"
+    let configure = pick(
+        k,
+        105,
+        if editor.is_some() {
+            "重置参数"
+        } else if matches!(k, "tcp" | "mqtt") {
+            "手动配置"
+        } else {
+            "连接参数"
+        },
+        busy,
+        cx,
+    );
+    let notice = (!port_failure && !msg.is_empty()).then(|| {
+        text(
+            tr(en, msg),
+            if busy || matches!(msg, "已刷新" | "已取消" | "已回填，尚未连接") {
+                t.ink_muted
             } else {
-                "连接参数"
+                t.danger
             },
-            busy,
-            cx,
-        )))
-        .child(div().flex_1())
-        .children((!port_failure && !msg.is_empty()).then(|| {
-            text(
-                tr(en, msg),
-                if busy || matches!(msg, "已刷新" | "已取消" | "已回填，尚未连接") {
-                    t.ink_muted
-                } else {
-                    t.danger
-                },
+        )
+    });
+    if let Some(brief) = brief {
+        let strip = line()
+            .flex_shrink_0()
+            .bg(rgb(t.background))
+            .rounded_md()
+            .p_2()
+            .child(text(target.name, t.ink).font_weight(gpui_kit::FontWeight::SEMIBOLD))
+            .child(text(brief, t.ink_muted).flex_1().min_w_0())
+            .child(configure)
+            .child(action);
+        return root
+            .child(
+                page.flex_none()
+                    .w_full()
+                    .child(strip)
+                    .children(notice)
+                    .child(rows)
+                    .child(footer),
             )
-        }))
+            .into_any_element();
+    }
+    details = details
+        .child(line().child(configure))
+        .child(div().flex_1())
+        .children(notice)
         .child(action.w_full());
+    if compact {
+        // Opening options must not make the user hunt below the results.
+        return root
+            .child(
+                page.flex_none()
+                    .w_full()
+                    .child(details.w_full())
+                    .child(rows)
+                    .child(footer),
+            )
+            .into_any_element();
+    }
     root.child(
         div()
             .flex_grow(1.)
@@ -1547,7 +1631,7 @@ fn landing(
             .flex_wrap()
             .gap_3()
             .w_full()
-            .child(page.child(div().flex_1()).child(footer))
+            .child(page.child(rows).child(div().flex_1()).child(footer))
             .child(details),
     )
     .into_any_element()
@@ -2632,7 +2716,7 @@ fn terminal(
                 )
                 .child(text(
                     if en {
-                        format!("{count} results")
+                        result_count(count)
                     } else {
                         format!("{count} 条匹配")
                     },
@@ -3157,6 +3241,21 @@ fn history_boundary(key: &str, line: usize, rows: usize) -> bool {
 #[cfg(test)]
 mod defaults_tests {
     use super::*;
+
+    #[test]
+    fn discovery_counts_and_device_identity_do_not_imply_sample_settings() {
+        assert_eq!(result_count(0), "0 results");
+        assert_eq!(result_count(1), "1 result");
+        assert_eq!(result_count(4), "4 results");
+        assert_eq!(
+            target_identity(targets("uart")[1].detail),
+            "CP210x · 10C4:EA60"
+        );
+        assert_eq!(
+            target_identity(targets("uart")[2].detail),
+            "CH340 · 1A86:7523"
+        );
+    }
 
     #[test]
     fn record_target_checks_route_and_id_and_never_starts_capture() {
