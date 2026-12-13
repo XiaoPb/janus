@@ -35,7 +35,7 @@ cargo run --locked --offline -p janus-ui --bin janus-ui
 cargo run --locked --offline -p janus-ui --bin janus-ui -- --smoke-mock
 cargo check --workspace --all-targets --locked --offline
 cargo test --workspace --locked --offline
-python tests/check_remix_icons.py
+python -B tests/check_tabler_icons.py
 ~~~
 
 首条启动命令显示可操作窗口；第二条只用于隐藏验证。不要对本 UI 分支设置 hardware；预览版本明确拒绝该模式。
