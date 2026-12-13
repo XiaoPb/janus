@@ -117,8 +117,8 @@ pub(crate) fn stage(
             app.goto(Route::Tools);
             app.devices_ui.stage_scene("uart-second", window, cx)
                 && app.devices_ui.smoke_open_session("ble", window, cx)
-                && app.devices_ui.tabs("uart").len() == 2
-                && app.devices_ui.tabs("ble").len() == 1
+                && app.devices_ui.tabs("uart", app.language).len() == 2
+                && app.devices_ui.tabs("ble", app.language).len() == 1
                 && app.toolbox.stage_scene("tools-record", window, cx)
         }
         Fixture::Tool => {
