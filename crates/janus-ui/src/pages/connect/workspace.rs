@@ -128,12 +128,37 @@ impl MockDefaults {
 pub struct DeviceWorkspace {
     mock: Mock,
     editors: BTreeMap<(&'static str, usize), Editor>,
+    expanded_examples: BTreeMap<&'static str, bool>,
     searches: BTreeMap<&'static str, Entity<InputState>>,
     fields: BTreeMap<u64, Fields>,
     requests: BTreeMap<&'static str, (u64, Instant, MockDefaults)>,
     last: Option<Instant>,
 }
 impl DeviceWorkspace {
+    pub fn ensure_searches(&mut self, window: &mut Window, cx: &mut Context<JanusApp>) {
+        for k in ["uart", "ble", "tcp", "mqtt"] {
+            if self.searches.contains_key(k) {
+                continue;
+            }
+            let e = cx.new(|cx| InputState::new(window, cx).placeholder("搜索名称、端口或地址"));
+            cx.subscribe(&e, move |app, entity, event: &InputEvent, cx| {
+                if !matches!(event, InputEvent::Change) {
+                    return;
+                }
+                let l = app.devices_ui.mock.land.entry(k.into()).or_default();
+                l.query = entity.read(cx).value().to_string();
+                if !matches_query(&targets(k)[l.selected], &l.query)
+                    && let Some(i) = targets(k).iter().position(|t| matches_query(t, &l.query))
+                {
+                    l.selected = i
+                }
+                cx.notify()
+            })
+            .detach();
+
+            self.searches.insert(k, e);
+        }
+    }
     pub fn is_modal(&self, kind: &str) -> bool {
         self.active_tab(kind)
             .and_then(|id| self.mock.sessions.get(&id))
@@ -254,7 +279,8 @@ impl DeviceWorkspace {
             return "离线演示 · 未访问设备或网络".into();
         };
         format!(
-            "{}    RX {} B    TX {} B    {}",
+            "{} · {}    RX {} B    TX {} B    {}",
+            s.name(),
             if !s.online {
                 "已断开"
             } else if s.listener() {
@@ -722,30 +748,8 @@ fn pick(k: &'static str, n: usize, label: &str, disabled: bool, cx: &mut Cx<'_>)
                     land.message = if k == "uart" { "已刷新" } else { "" };
                 }
                 103 => {
-                    if let Some(e) = ui.searches.remove(k) {
-                        land.query.clear();
-                        drop(e)
-                    } else {
-                        let e = cx.new(|cx| {
-                            InputState::new(window, cx).placeholder("搜索名称、端口或地址")
-                        });
-                        cx.subscribe(&e, move |app, entity, event: &InputEvent, cx| {
-                            if !matches!(event, InputEvent::Change) {
-                                return;
-                            }
-                            let l = app.devices_ui.mock.land.entry(k.into()).or_default();
-                            l.query = entity.read(cx).value().to_string();
-                            if !matches_query(&targets(k)[l.selected], &l.query)
-                                && let Some(i) =
-                                    targets(k).iter().position(|t| matches_query(t, &l.query))
-                            {
-                                l.selected = i
-                            }
-                            cx.notify()
-                        })
-                        .detach();
-                        ui.searches.insert(k, e);
-                    }
+                    ui.expanded_examples
+                        .insert(k, !ui.expanded_examples.get(k).copied().unwrap_or(false));
                 }
                 105 => {
                     let idx = land.selected;
@@ -862,10 +866,12 @@ fn landing(
     };
     let root = div()
         .id(format!("device-discovery-{k}"))
+        .flex()
+        .flex_col()
         .size_full()
         .overflow_y_scroll()
         .p_3()
-        .child(heading(tr(en, title), icon).mb_3());
+        .child(heading(tr(en, title), icon).mb_3().flex_shrink_0());
     let mut bar = heading(list[en as usize], icon).child(div().flex_1());
     if matches!(k, "uart" | "ble") {
         bar = bar.child(pick(
@@ -882,17 +888,7 @@ fn landing(
             cx,
         ));
     }
-    bar = bar.child(pick(
-        k,
-        103,
-        if ui.searches.contains_key(k) {
-            "关闭搜索"
-        } else {
-            "搜索"
-        },
-        busy,
-        cx,
-    ));
+    let more = ui.expanded_examples.get(k).copied().unwrap_or(false);
     let mut examples = line().child(pick(
         k,
         104,
@@ -928,17 +924,52 @@ fn landing(
         )
     }
     let visible = |i: usize| k != "ble" || l.scan_gen == 0 || i < l.results;
-    if !busy
-        && (l.empty
-            || !targets(k)
-                .iter()
-                .enumerate()
-                .any(|(i, t)| visible(i) && matches_query(t, &l.query)))
-    {
+    let count = if l.empty {
+        0
+    } else {
+        targets(k)
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| visible(*i) && matches_query(t, &l.query))
+            .count()
+    };
+    let toggle = pick(
+        k,
+        103,
+        match (more, en) {
+            (true, true) => "Hide scenarios",
+            (true, false) => "收起示例",
+            (false, true) => "Scenarios",
+            (false, false) => "模拟示例",
+        },
+        busy,
+        cx,
+    )
+    .ghost()
+    .small();
+    let mut footer = line()
+        .flex_shrink_0()
+        .pt_2()
+        .border_t_1()
+        .border_color(rgb(t.line))
+        .child(text(
+            if en {
+                format!("{count} results")
+            } else {
+                format!("{count} 项")
+            },
+            t.ink_muted,
+        ))
+        .child(div().flex_1())
+        .child(toggle);
+    if more || l.empty {
+        footer = footer.child(examples);
+    }
+    if !busy && count == 0 {
         return root
             .child(
                 page.w_full()
-                    .child(examples)
+                    .child(footer)
                     .child(text(l.message, t.danger))
                     .child(text("未发现匹配目标，请刷新或重置筛选。", t.ink_muted)),
             )
@@ -1177,11 +1208,13 @@ fn landing(
         .child(action.w_full());
     root.child(
         div()
+            .flex_grow(1.)
+            .flex_shrink_0()
             .flex()
             .flex_wrap()
             .gap_3()
             .w_full()
-            .child(page.child(div().flex_1()).child(examples))
+            .child(page.child(div().flex_1()).child(footer))
             .child(details),
     )
     .into_any_element()
@@ -1748,7 +1781,7 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
         cx.notify();
     });
 
-    let time_width = px(224.);
+    let time_width = px(132.);
     let dir_width = px(68.);
     let mut header = line()
         .h(px(30.))
@@ -1807,7 +1840,11 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                             let prefix = if s.stamp {
                                 {
                                     let p = app.preferences.applied();
-                                    stamp(row.time, p.utc, p.slash, p.twelve, p.millis)
+                                    let full = stamp(row.time, p.utc, p.slash, p.twelve, p.millis);
+                                    full.split_once(' ')
+                                        .and_then(|(_, time)| time.rsplit_once(' '))
+                                        .map(|(clock, _)| clock.to_string())
+                                        .unwrap_or(full)
                                 }
                             } else {
                                 String::new()
@@ -1816,6 +1853,7 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                             let color = if row.tx { t.accent } else { t.ok };
                             Some(
                                 div()
+                                    .w_full()
                                     .flex()
                                     .items_center()
                                     .px_3()
