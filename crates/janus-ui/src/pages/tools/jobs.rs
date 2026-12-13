@@ -5,26 +5,100 @@ pub enum Segment {
     TextOnly,
     Incomplete,
     Corrupt,
+    UnknownVersion,
 }
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct ReadOnlyReplay(&'static [&'static str]);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Index {
+    tx: bool,
+    offset: usize,
+    length: usize,
+    ms: u64,
+}
+const RAW: [u8; 6] = [0xe4, 0xb8, 0x41, 0xad, 0xff, 0];
+const INDEX: [Index; 3] = [
+    Index {
+        tx: false,
+        offset: 0,
+        length: 2,
+        ms: 0,
+    },
+    Index {
+        tx: true,
+        offset: 2,
+        length: 1,
+        ms: 10,
+    },
+    Index {
+        tx: false,
+        offset: 3,
+        length: 3,
+        ms: 20,
+    },
+];
+/// Read-only view of a validated prefix. Neither the buffer nor an adapter is mutable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadOnlyReplay {
+    count: usize,
+}
+fn verified_prefix(version: u8, bytes: &[u8], index: &[Index]) -> usize {
+    if version != 1 {
+        return 0;
+    }
+    let mut offset = 0;
+    let mut ms = 0;
+    for (i, record) in index.iter().enumerate() {
+        let Some(end) = record.offset.checked_add(record.length) else {
+            return i;
+        };
+        if record.length == 0 || record.offset != offset || end > bytes.len() || record.ms < ms {
+            return i;
+        }
+        ms = record.ms;
+        offset = end;
+    }
+    index.len()
+}
 impl Segment {
     pub fn replay(self) -> Result<ReadOnlyReplay, &'static str> {
-        match self {
-            Self::VerifiedFixture => Ok(ReadOnlyReplay(&[
-                "0 ms   RX   48 69",
-                "40 ms   TX   4F 4B",
-                "80 ms   RX   0A",
-            ])),
-            Self::TextOnly => Err("文本仅供阅读：RX Hi · TX OK，不含可验证的字节边界。"),
-            Self::Incomplete => Err("清单或索引不完整，不能回放。"),
-            Self::Corrupt => Err("示例校验不符，已拒绝回放。"),
+        if self == Self::TextOnly {
+            return Err("文本仅供阅读：RX 中 · TX A，不含可验证的字节边界。");
         }
+        let mut records = INDEX;
+        if self == Self::Corrupt {
+            records[2].length = 4;
+        }
+        let count = verified_prefix(
+            if self == Self::UnknownVersion { 2 } else { 1 },
+            &RAW,
+            if self == Self::Incomplete {
+                &[]
+            } else {
+                &records
+            },
+        );
+        if count == 0 {
+            return Err("索引缺失或版本不兼容，不能回放。");
+        }
+        Ok(ReadOnlyReplay { count })
     }
 }
 impl ReadOnlyReplay {
-    pub fn frame(self, n: usize) -> Option<&'static str> {
-        self.0.get(n).copied()
+    pub fn partial(self) -> bool {
+        self.count != INDEX.len()
+    }
+    pub fn frame(self, n: usize) -> Option<String> {
+        let row = INDEX[..self.count].get(n)?;
+        let hex = RAW[row.offset..row.offset + row.length]
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        Some(format!(
+            "#{}   {} ms   {}   {hex}",
+            n + 1,
+            row.ms,
+            if row.tx { "TX" } else { "RX" }
+        ))
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,7 +110,20 @@ pub enum Phase {
     Interrupted,
     Cancelled,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Step {
+    #[default]
+    Idle,
+    Checked,
+    Writing,
+    Verify,
+    Batch {
+        current: u8,
+        total: u8,
+    },
+}
 pub struct Job {
+    pub step: Step,
     pub target: &'static str,
     pub name: &'static str,
     pub state: Phase,
@@ -63,11 +150,32 @@ pub trait JobApi {
     fn cancel(&mut self, i: usize) -> Result<(), &'static str>;
 }
 pub struct MockJobs(Vec<Job>);
+impl MockJobs {
+    pub(super) fn enqueue(&mut self, job: Job) -> Result<usize, &'static str> {
+        if self.0.len() >= 64 {
+            return Err("模拟队列已满，未创建任务。");
+        }
+        if self
+            .0
+            .iter()
+            .any(|j| j.target == job.target && matches!(j.state, Phase::Running | Phase::Queued))
+        {
+            return Err("目标已被占用，请先完成或取消原任务。");
+        }
+        let i = self.0.len();
+        self.0.push(job);
+        Ok(i)
+    }
+    pub(super) fn get_mut(&mut self, index: usize) -> Result<&mut Job, &'static str> {
+        self.0.get_mut(index).ok_or("任务不存在。")
+    }
+}
 impl Default for MockJobs {
     fn default() -> Self {
         use Phase::*;
         Self(vec![
             Job {
+                step: Step::Idle,
                 target: "BLE A",
                 name: "固件升级",
                 state: Running,
@@ -75,6 +183,7 @@ impl Default for MockJobs {
                 safe: false,
             },
             Job {
+                step: Step::Idle,
                 target: "BLE A",
                 name: "产测",
                 state: Queued,
@@ -82,6 +191,7 @@ impl Default for MockJobs {
                 safe: true,
             },
             Job {
+                step: Step::Idle,
                 target: "TCP B",
                 name: "回环",
                 state: Completed,
@@ -89,6 +199,7 @@ impl Default for MockJobs {
                 safe: false,
             },
             Job {
+                step: Step::Idle,
                 target: "UART C",
                 name: "产测",
                 state: Failed,
@@ -96,6 +207,7 @@ impl Default for MockJobs {
                 safe: false,
             },
             Job {
+                step: Step::Idle,
                 target: "MQTT D",
                 name: "批量命令",
                 state: Interrupted,
@@ -103,6 +215,7 @@ impl Default for MockJobs {
                 safe: false,
             },
             Job {
+                step: Step::Idle,
                 target: "UART E",
                 name: "回环",
                 state: Cancelled,
@@ -131,11 +244,24 @@ mod tests {
     use super::*;
     #[test]
     fn tool_vectors_and_replay_gate() {
-        for x in [Segment::TextOnly, Segment::Incomplete, Segment::Corrupt] {
+        for x in [
+            Segment::TextOnly,
+            Segment::Incomplete,
+            Segment::UnknownVersion,
+        ] {
             assert!(x.replay().is_err());
         }
+        let prefix = Segment::Corrupt.replay().unwrap();
+        assert!(prefix.partial());
+        assert!(prefix.frame(1).is_some());
+        assert_eq!(prefix.frame(2), None);
+        let mut malformed = INDEX;
+        malformed[1].length = usize::MAX;
+        assert_eq!(verified_prefix(1, &RAW, &malformed), 1);
         let source = Segment::VerifiedFixture.replay().unwrap();
-        assert!(source.frame(1).unwrap().contains("TX"));
+        assert!(source.frame(0).unwrap().contains("RX   E4 B8"));
+        assert!(source.frame(1).unwrap().contains("TX   41"));
+        assert!(source.frame(2).unwrap().contains("RX   AD FF 00"));
         assert_eq!(source.frame(3), None);
     }
     #[test]

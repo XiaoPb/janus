@@ -36,7 +36,7 @@ fn decode(input: &str) -> Result<Vec<u8>, &'static str> {
         return Err(err);
     }
     let mut bytes = Vec::new();
-    for block in input.as_bytes().chunks_exact(4) {
+    for block in input.as_bytes().as_chunks::<4>().0 {
         let mut buf = 0u32;
         for c in block {
             let value = if *c == b'=' {

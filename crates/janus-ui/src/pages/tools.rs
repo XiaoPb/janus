@@ -1,6 +1,7 @@
 //! Single-tab tools directory; mock jobs and replay never own transport handles.
 mod jobs;
 mod local;
+mod simulation;
 use super::PageContext;
 use crate::{
     JanusApp,
@@ -79,10 +80,25 @@ pub struct Toolbox {
     clock: Stopwatch,
     tick: Option<Task<()>>,
     jobs: MockJobs,
+    sim: simulation::Sim,
+    record_targets: Vec<(crate::Route, u64, String)>,
     segment: Option<Segment>,
     frame: Option<usize>,
 }
 impl Toolbox {
+    pub(crate) fn smoke_select_tool(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<JanusApp>,
+    ) -> bool {
+        let Some(&(tool, _, _)) = CATALOG.get(index) else {
+            return false;
+        };
+        self.open(tool, 0, window, cx);
+        true
+    }
+
     fn open(&mut self, tool: Tool, mode: usize, window: &mut Window, cx: &mut Context<JanusApp>) {
         self.active = tool;
         self.mode = mode;
@@ -135,6 +151,153 @@ fn go(
         .label(label)
         .outline()
         .on_click(cx.listener(move |this, _, window, cx| this.toolbox.open(tool, 0, window, cx)))
+}
+#[inline(never)]
+fn record_picker(tb: &Toolbox, cx: &mut Context<JanusApp>) -> Div {
+    let mut row = div().flex().gap_2().flex_wrap().child(
+        Button::new("record-target")
+            .primary()
+            .label("前往会话记录")
+            .on_click(cx.listener(|app, _, _, cx| {
+                app.toolbox.record_targets = crate::Route::ALL
+                    .into_iter()
+                    .filter(|r| r.is_device())
+                    .flat_map(|route| {
+                        app.devices_ui
+                            .tabs(route.key())
+                            .into_iter()
+                            .map(move |(id, label)| (route, id, label))
+                    })
+                    .collect();
+                if app.toolbox.record_targets.is_empty() {
+                    app.open_record_panel(cx);
+                }
+                cx.notify();
+            })),
+    );
+    for (i, (route, id, label)) in tb.record_targets.iter().enumerate() {
+        let route = *route;
+        let id = *id;
+        row = row.child(
+            Button::new(("record-session", i))
+                .label(format!("{} · {label} · #{id}", route.key()))
+                .outline()
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    let kind = route.key();
+                    let valid = app.devices_ui.tabs(kind).iter().any(|t| t.0 == id);
+                    app.toolbox.record_targets.clear();
+                    if valid {
+                        app.goto(route);
+                        app.devices_ui.select_tab(kind, Some(id));
+                        app.devices_ui.open_record_panel(kind);
+                    } else {
+                        app.open_record_panel(cx);
+                    }
+                    cx.notify();
+                })),
+        );
+    }
+    row
+}
+#[inline(never)]
+fn simulation_controls(tb: &Toolbox, t: &Tokens, cx: &mut Context<JanusApp>) -> Div {
+    let tool = tb.active;
+    let mut panel = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(note(t, "独立模拟 · 仅在此窗口推演，不发送命令或生成文件。"));
+    if tool == Ota {
+        let mut checks = div().flex().flex_wrap().gap_2();
+        for (i, title) in [
+            "文件有效",
+            "型号匹配",
+            "协议支持",
+            "供电正常",
+            "MTU 达标",
+            "可恢复",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let b = Button::new(("preflight", i))
+                .label(format!(
+                    "{} {title}",
+                    if tb.sim.checks[i] { "✓" } else { "○" }
+                ))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    let sim = &mut app.toolbox.sim;
+                    sim.checks[i] = !sim.checks[i];
+                    sim.status = None;
+                    cx.notify();
+                }));
+            checks = checks.child(if tb.sim.checks[i] {
+                b.primary()
+            } else {
+                b.outline()
+            });
+        }
+        panel = panel.child(checks);
+    }
+    if tool == Batch {
+        panel = panel.child(
+            Button::new("rounds")
+                .label(format!("模拟循环 {} 轮 ›", tb.sim.rounds + 1))
+                .outline()
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.toolbox.sim.rounds = (app.toolbox.sim.rounds + 1) % 3;
+                    cx.notify()
+                })),
+        );
+    }
+    if let Some(msg) = tb.sim.status {
+        panel = panel.child(note(t, msg));
+    }
+    panel.child(
+        div()
+            .flex()
+            .gap_2()
+            .child(
+                Button::new("run-demo")
+                    .label("创建模拟任务")
+                    .primary()
+                    .disabled(!tb.sim.eligible(tool))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        let tb = &mut app.toolbox;
+                        match tb.sim.stage(tool, &mut tb.jobs) {
+                            Ok(()) => {
+                                tb.active = Queue;
+                                tb.sim.status = None
+                            }
+                            Err(e) => tb.sim.status = Some(e),
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(go("job-list", 0, Queue, "查看模拟队列", cx)),
+    )
+}
+#[inline(never)]
+fn progress(i: usize, cx: &mut Context<JanusApp>) -> Div {
+    let mut row = div().flex().gap_1();
+    for (action, label) in ["下一步", "模拟故障", "模拟断线"].into_iter().enumerate() {
+        row = row.child(
+            Button::new(("job-action", i * 3 + action))
+                .label(label)
+                .outline()
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    let tb = &mut app.toolbox;
+                    let result = if action == 0 {
+                        tb.jobs.advance(i)
+                    } else {
+                        tb.jobs.interrupt(i, action == 1)
+                    };
+                    tb.sim.status = result.err();
+                    cx.notify()
+                })),
+        );
+    }
+    row
 }
 fn note(t: &Tokens, msg: &'static str) -> Div {
     div().text_sm().text_color(rgb(t.ink_muted)).child(msg)
@@ -259,7 +422,10 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                 t,
                 "模拟队列 · 写任务独占目标。仅安全点可取消，中断后不自动重发。",
             ));
-            for (i, j) in tb.jobs.jobs().iter().enumerate() {
+            if let Some(msg) = tb.sim.status {
+                body = body.child(note(t, msg));
+            }
+            for (i, j) in tb.jobs.jobs().iter().enumerate().rev() {
                 body = body
                     .child(
                         div()
@@ -273,22 +439,20 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                                     .outline()
                                     .disabled(!j.cancellable())
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let _ = this.toolbox.jobs.cancel(i);
+                                        this.toolbox.sim.status = this.toolbox.jobs.cancel(i).err();
                                         cx.notify()
                                     })),
                             ),
                     )
                     .child(note(t, j.log));
+                if j.state == jobs::Phase::Running && j.step != jobs::Step::Idle {
+                    body = body.child(progress(i, cx))
+                }
             }
         }
         Record => {
             body = body
-                .child(
-                    Button::new("record-target")
-                        .label("前往会话记录")
-                        .primary()
-                        .on_click(cx.listener(|this, _, _, cx| this.open_record_panel(cx))),
-                )
+                .child(record_picker(tb, cx))
                 .child(note(t, "只打开目标记录面板或选择目标，不自动启动录制。"))
                 .child(div().text_lg().child("离线回放 · 固定测试段"))
                 .child(note(
@@ -300,7 +464,8 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                 (Segment::VerifiedFixture, "原始 · 校验通过"),
                 (Segment::TextOnly, "文本"),
                 (Segment::Incomplete, "缺索引"),
-                (Segment::Corrupt, "损坏"),
+                (Segment::Corrupt, "尾部损坏"),
+                (Segment::UnknownVersion, "未知版本"),
             ]
             .into_iter()
             .enumerate()
@@ -323,10 +488,16 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                 match seg.replay() {
                     Err(err) => body = body.child(note(t, err)),
                     Ok(source) => {
-                        if let Some(n) = tb.frame {
-                            if let Some(bytes) = source.frame(n) {
-                                body = body.child(kv_row(t, "帧", bytes));
-                            }
+                        if source.partial() {
+                            body = body.child(note(
+                                t,
+                                "第 3 条索引越界，仅保留前 2 条可信记录。原段未改动。",
+                            ));
+                        }
+                        if let Some(n) = tb.frame
+                            && let Some(bytes) = source.frame(n)
+                        {
+                            body = body.child(kv_row(t, "帧", bytes));
                         }
                         let next = tb.frame.map_or(0, |i| i + 1);
                         let done = source.frame(next).is_none();
@@ -352,28 +523,35 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
         Ota | Factory | Loopback | Batch => {
             let entries: &[(&str, &str)] = match tb.active {
                 Ota => &[
-                    ("目标", "BLE A · 示例"),
-                    ("固件 / 型号", "demo.bin · 待校验"),
-                    ("协议 / MTU", "未确认 · 247"),
-                    ("供电 / 恢复", "未检查 · 无法确认恢复能力"),
-                    ("预检", "不通过，不允许写入"),
+                    ("目标", "模拟板 01"),
+                    ("样本固件", "demo.bin · 测试板 A"),
+                    ("模拟协议 / MTU", "示例通道 · 247"),
+                    ("模拟供电 / 恢复", "USB · 支持回退"),
+                    (
+                        "预检",
+                        if tb.sim.eligible(Ota) {
+                            "通过 · 仅允许模拟"
+                        } else {
+                            "请逐项确认下方条件"
+                        },
+                    ),
                 ],
                 Factory => &[
-                    ("目标", "UART C · 示例"),
+                    ("目标", "模拟板 01"),
                     ("计划", "bench.ini · 目录未选择"),
                     ("噪声 ≤ 10", "7 · 通过"),
                     ("偏差 ≤ 5", "8 · 失败"),
                     ("复测 / CSV", "未测 · 未导出"),
                 ],
                 Loopback => &[
-                    ("目标", "TCP B · 示例"),
+                    ("目标", "回环端 02"),
                     ("序号 / 包长", "1–100 · 64 B"),
                     ("吞吐 / 超时", "6.4 kB/s · 0 次"),
                     ("丢包", "0 / 100"),
                     ("RTT", "8 ms · 单程 4 ms 为估算"),
                 ],
                 _ => &[
-                    ("目标", "MQTT D · 示例"),
+                    ("目标", "消息端 03"),
                     ("脚本", "test.yaml · 3 轮上限"),
                     ("参数", "timeout = 1000 ms"),
                     ("步骤 1", "查询状态"),
@@ -383,13 +561,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
             for &(k, v) in entries {
                 body = body.child(kv_row(t, k, v));
             }
-            body = body
-                .child(
-                    Button::new("no-device")
-                        .label("执行不可用 · 未接入硬件")
-                        .disabled(true),
-                )
-                .child(go("job-list", 0, Queue, "查看模拟任务队列", cx));
+            body = body.child(simulation_controls(tb, t, cx));
         }
         Catalog => {}
     }
