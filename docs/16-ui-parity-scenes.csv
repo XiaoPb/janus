@@ -83,7 +83,7 @@ plot-config-acc,编辑图 2 · 运动通道,cd139d8,parity-09/plot-config-acc.jp
 plot-offset,图 1 · 行内 X 偏移,,,pending,模版可定位；尚无独立验收证据
 plot-aligned,行内偏移 · 红光右移 8 点,f9ce6ed,parity-08/plot-aligned.jpg,visual-scoped-pass,Red +8点/80ms、偏移替换标题；6 秒合成，不等同于原窗口
 plot-shared,共用 Y 轴,fe95166,parity-42-y-range/plot-shared.png;plot-shared-menu.png;plot-shared-switched-separate.png,partial,锚定菜单切换共享/独立 Y 实拍，统计和 X 范围不变；未验固定范围或第二图隔离。
-plot-independent,独立 X 窗口,fe95166,parity-42-y-range/plot-independent.png,partial,Link X 已关，首图 600 样本；未拖拽复查两图是否保持不同窗。
+plot-independent,独立 X 窗口,7d15cc4,parity-43-independent/01-initial.png;02-first-zoom.png;03-second-unchanged.png,partial;parity-43-axis/fixed/01–06 (83a97a5),Link X 关闭后第一图 1.10–3.68 s / 258，滚动同屏第二图 1–3 s / 200；符合第二图预设，但缺操作前第二图实拍。
 plot-clean,隐藏统计 · 放大画布,,,pending,模版可定位；尚无独立验收证据
 plot-hover,悬停 · 查看原始点,,,pending,模版可定位；尚无独立验收证据
 plot-hide,隐藏一条曲线,,,pending,模版可定位；尚无独立验收证据
@@ -91,7 +91,7 @@ plot-height,单图加高,,,pending,模版可定位；尚无独立验收证据
 plot-nohead,无表头时的列映射,95ecd69,parity-36/plot-nohead/01-02,partial,表头关闭保留原始第 3 行数据，自动 C1-C7，成功进入图表；缺单独生成列名行，预览轴文案待修。
 plot-after-remove,移除图 2,,,pending,模版可定位；尚无独立验收证据
 plot-y-acc,图 2 · 共用 Y 轴,,,pending,模版可定位；尚无独立验收证据
-plot-only-acc,移除图 1,fe95166,parity-42-y-range/plot-only-acc.png,partial,独立加速度三轴、单位 g、统计可见；重编号 Chart 1，原型保留图 2；285 px 图需滚动，下半部分未拍，未验手动删除。
+plot-only-acc,移除图 1,7d15cc4,parity-43-independent/04-tall-top.png;05-tall-bottom.png,partial,285 px 高图可正常滚动看到完整纵轴、X 轴和概览，状态栏固定；原型保留图 2，仍未实操删除。
 tools,工具箱 · 工具目录,e0abcb5,parity-04/Tools-light.jpg,partial,六卡、设备主按钮与示例，详情待逐一取景
 tools-hex,工具箱 · HEX 转换,,,pending,模版可定位；尚无独立验收证据
 tools-crc,工具箱 · CRC 校验,,,pending,模版可定位；尚无独立验收证据
@@ -107,10 +107,10 @@ tools-batch,设备任务 · 批量命令,,,pending,模版可定位；尚无独�
 tools-queue,设备任务 · 任务队列,,,pending,模版可定位；尚无独立验收证据
 settings,设置 · 外观,e0abcb5,parity-04/Settings-light.jpg,partial,布局退出需首屏后滚动等行为验证
 settings-custom,设置 · 主题与材质,a9c04ed,parity-07/settings-custom.jpg,visual-scoped-pass,不透明度规格差异，保存及应用待验
-settings-language,设置 · 语言与时间,,,pending,模版可定位；尚无独立验收证据
-settings-terminal,设置 · 终端,,,pending,模版可定位；尚无独立验收证据
-settings-serial,设置 · 连接默认值,,,pending,模版可定位；尚无独立验收证据
-settings-data,设置 · 数据与存储,,,pending,模版可定位；尚无独立验收证据
+settings-language,设置 · 语言与时间,7d15cc4,parity-43-settings-baseline/settings-language.png,visual-scoped-pass,中文浅色 880×560，首屏分组、图标、日期/小时显示选择完整，时区精度及保存未实操。
+settings-terminal,设置 · 终端,9da328a,parity-43-settings-native/zh/terminal-01.png;terminal-02-eol.png;terminal-03-draft.png;terminal-04-discard.png,partial,中英分组基线改善；中文实拍 LF→CR 草稿→放弃复位，未应用或保存。
+settings-serial,设置 · 连接默认值,9da328a,parity-43-settings-native/zh/serial-01.png;serial-02-menu.png;serial-03-scroll.png,partial,UART 与 BLE/TCP/MQTT 分组，11 个波特率完整，TCP/MQTT 滚动可达；仍为合并帧格式。
+settings-data,设置 · 数据与存储,03dcba4,parity-43-candidate/zh/storage-01.png;storage-02-bottom.png;storage-03-both.png;storage-04-discard.png;en/storage-03-offline.png;storage-04-mock-query.png;storage-05-revoked.png,partial,滚到底 MCP 卡完整；原始和 UTF-8 独立复选并可放弃。只做内置脱机查询/撤销，不录制、不在线、不保存。
 settings-about,设置 · 关于与更新,7d15cc4,parity-42-integrated/about/01-collapsed.png;04-expanded.png;05-focus-copy.png;06-focus-hide.png;07-keyboard-collapsed.png;08-collapse-focus-confirmed.png,visual-scoped-pass,英文深色窄窗展开按需滚动，摘要/隐私/复制同屏，Tab 到复制、Shift+Tab 回隐藏、回车收起焦点留原按钮。未写剪贴板，Hide 缺上箭头。
-settings-plot,设置 · 绘图与 CSV,,,pending,模版可定位；尚无独立验收证据
-settings-shortcuts,设置 · 快捷键,,,pending,模版可定位；尚无独立验收证据
+settings-plot,设置 · 绘图与 CSV,03dcba4,parity-43-candidate/zh/plot-01.png;plot-02-bottom.png;en/plot-01.png;plot-02-bottom.png,visual-scoped-pass,CSV 导入/图表显示分组，两语言滚到底完整；未实操保存/影响新图，例外边界提示待补。
+settings-shortcuts,设置 · 快捷键,9da328a,parity-43-settings-native/zh/shortcuts-01.png;shortcuts-02-scroll.png;en/shortcuts-01.png;shortcuts-02-scroll.png;parity-43-candidate/en/plot-03-search-focus-check.png;plot-04-search-closed.png (03dcba4),partial,中英 12 项长行可读。窗口未聚焦子控件时 Ctrl+K 两次未弹，点击设置项后 Ctrl+K 搜索、Esc 恢复已证；其余动作非逐条实测。
