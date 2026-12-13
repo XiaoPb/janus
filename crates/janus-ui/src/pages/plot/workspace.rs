@@ -752,14 +752,35 @@ fn button(
     cx: &mut Cx<'_>,
     f: impl Fn(&mut PlotWorkspace, &mut Window, &mut Cx<'_>) + 'static,
 ) -> Button {
-    Button::new(SharedString::from(format!("analysis-{id}")))
+    let button = Button::new(SharedString::from(format!("analysis-{id}")))
         .with_size(Size::Small)
         .ghost()
         .label(title.into())
         .on_click(cx.listener(move |app, _, w, cx| {
             f(&mut app.plot_workspace, w, cx);
             cx.notify();
-        }))
+        }));
+    let glyph = match id {
+        "open-file" | "picker" => IconId::OpenFolder,
+        "add-chart" => IconId::Add,
+        "workspace-reset" => IconId::Retry,
+        "workspace-zoom" => IconId::Search,
+        "save-csv" => IconId::Save,
+        "switch-source" => IconId::Expand,
+        _ if id.ends_with("-remove") => IconId::Clear,
+        _ if id.ends_with("-channels") => IconId::Settings,
+        _ if id.ends_with("-png") => IconId::Export,
+        _ if id.ends_with("-zoom") => IconId::Search,
+        _ if id.ends_with("-h")
+            || id.ends_with("-count")
+            || id.ends_with("-axis")
+            || id.starts_with("edit-csv-") =>
+        {
+            IconId::Expand
+        }
+        _ => return button,
+    };
+    button.child(Icon::new(glyph).size(px(13.)))
 }
 fn field(name: &'static str, input: &Field, width: f32) -> gpui_kit::Div {
     row()
@@ -1849,15 +1870,47 @@ fn render_chart(
     let unit_name = axis_unit(d, c).unwrap_or("—");
     let visible_samples =
         d.data.x.partition_point(|&v| v < b) - d.data.x.partition_point(|&v| v < a);
+    let toggle = move |w: &mut PlotWorkspace, _: &mut Window, _: &mut Cx<'_>| {
+        let Some(doc) = w.current_mut() else { return };
+        let opening = !doc.charts[id].configure;
+        for chart in &mut doc.charts {
+            chart.configure = false;
+            chart.height_picker = false;
+        }
+        doc.charts[id].configure = opening;
+    };
     header = header
+        .child(
+            button(
+                &format!("{prefix}-count"),
+                format!(
+                    "{}/4 {}",
+                    c.lines.len(),
+                    if en { "channels" } else { "通道" }
+                ),
+                cx,
+                toggle,
+            )
+            .tooltip(if en {
+                "Edit channels"
+            } else {
+                "编辑本图通道"
+            }),
+        )
+        .child(
+            button(&format!("{prefix}-axis"), axis_mode, cx, toggle).tooltip(if en {
+                "Edit Y axis"
+            } else {
+                "编辑本图 Y 轴"
+            }),
+        )
         .child(
             div()
                 .text_size(px(11.))
                 .text_color(rgb(t.ink_muted))
                 .child(format!(
-                    "{}/4  ·  {axis_mode}  ·  {visible_samples} {}  ·  {unit_name}",
-                    c.lines.len(),
-                    unit(axis, en)
+                    "{visible_samples} {} · {unit_name}",
+                    if en { "samples" } else { "点" }
                 )),
         )
         .child(button(
@@ -1890,7 +1943,13 @@ fn render_chart(
         ))
         .child(button(
             &format!("{prefix}-offset"),
-            if en { "X offset" } else { "X 偏移" },
+            if c.offsets {
+                if en { "Collapse" } else { "收起偏移" }
+            } else if en {
+                "X offset"
+            } else {
+                "X 偏移"
+            },
             cx,
             move |w, _, _| {
                 let c = &mut w.current_mut().unwrap().charts[id];
@@ -1899,21 +1958,22 @@ fn render_chart(
                 w.error = None;
             },
         ))
-        .child(button(
-            &format!("{prefix}-h"),
-            format!("{:.0} px", c.height),
-            cx,
-            move |w, _, _| {
-                let c = &mut w.current_mut().unwrap().charts[id];
-                c.height = if c.height < 170. {
-                    210.
-                } else if c.height < 250. {
-                    285.
-                } else {
-                    132.
-                };
-            },
-        ));
+        .child(
+            button(
+                &format!("{prefix}-h"),
+                format!("{:.0} px", c.height),
+                cx,
+                move |w, _, _| {
+                    let c = &mut w.current_mut().unwrap().charts[id];
+                    c.height_picker = !c.height_picker;
+                },
+            )
+            .tooltip(if en {
+                "Choose chart height"
+            } else {
+                "选择本图绘图区高度"
+            }),
+        );
     if d.charts.len() > 1 {
         header = header.child(button(
             &format!("{prefix}-remove"),
@@ -1944,6 +2004,24 @@ fn render_chart(
         },
     ));
     let mut body = card(t).p_2().gap_1().child(header);
+    if c.height_picker {
+        let mut sizes = row().child(if en { "Plot height" } else { "绘图区高度" });
+        for h in [116, 132, 210, 285] {
+            sizes = sizes.child(button(
+                &format!("{prefix}-size-{h}"),
+                format!("{h} px"),
+                cx,
+                move |w, _, _| {
+                    if let Some(doc) = w.current_mut() {
+                        let chart = &mut doc.charts[id];
+                        chart.height = h as f32;
+                        chart.height_picker = false;
+                    }
+                },
+            ));
+        }
+        body = body.child(sizes);
+    }
     if c.configure {
         let mut choices = row();
         for (col, name) in d.data.names.iter().enumerate() {
@@ -2127,36 +2205,14 @@ fn render_chart(
             "没有可见曲线，请选择通道或恢复显示。"
         }));
     }
-    if c.offsets {
-        body = body.child(
-            row()
-                .child(label(format!(
-                    "{} / {}   ·   {}",
-                    if en { "X offset" } else { "X 偏移" },
-                    unit(axis, en),
-                    if en {
-                        "+ right / − left"
-                    } else {
-                        "正右负左"
-                    }
-                )))
-                .child(button(
-                    &format!("{prefix}-reset"),
-                    if en { "Reset offsets" } else { "本图归零" },
-                    cx,
-                    move |w, _, _| {
-                        w.editor = None;
-                        w.error = None;
-                        let doc = w.current_mut().unwrap();
-                        for l in &mut doc.charts[id].lines {
-                            l.delta = 0;
-                        }
-                        doc.output = None;
-                    },
-                )),
-        );
-    }
-    let mut adjustments = row().gap_1().w_full().bg(rgb(t.accent_soft));
+    let mut adjustments = row()
+        .gap_1()
+        .px_1()
+        .rounded_md()
+        .text_size(px(11.))
+        .w_full()
+        .bg(rgb(t.accent_soft))
+        .child(format!("X / {}", unit(axis, en)));
     for line in &c.lines {
         let col = line.col;
         let tag = format!("{prefix}-{col}");
@@ -2168,11 +2224,11 @@ fn render_chart(
             .items_center()
             .gap_1()
             .pr_2()
-            .min_w(px(306.))
-            .flex_1()
+            .w(gpui_kit::relative(0.5))
+            .flex_none()
             .text_size(px(11.));
         metric = metric.child(
-            div().w(px(74.)).min_w_0().truncate().child(
+            div().w(px(64.)).min_w_0().truncate().child(
                 button(
                     &format!("{tag}-toggle"),
                     format!("{} {}", if line.visible { "●" } else { "○" }, name),
@@ -2316,7 +2372,7 @@ fn render_chart(
                     div()
                         .text_size(px(11.))
                         .text_color(rgb(color))
-                        .child(name.chars().take(14).collect::<String>()),
+                        .child(name.chars().take(8).collect::<String>()),
                 )
                 .child(button(
                     &format!("{tag}-minus"),
@@ -2327,7 +2383,7 @@ fn render_chart(
             if editing {
                 editrow = editrow.child(
                     div()
-                        .w(px(112.))
+                        .w(px(65.))
                         .capture_key_down(cx.listener(move |app, e: &KeyDownEvent, win, cx| {
                             let w = &mut app.plot_workspace;
                             let Some(edit) = w.editor else { return };
@@ -2368,12 +2424,28 @@ fn render_chart(
                         })),
                 );
             } else {
-                editrow = editrow.child(button(
-                    &format!("{tag}-edit"),
-                    format!("{} {}", axis.amount(line.delta), unit(axis, en)),
-                    cx,
-                    move |w, win, cx| w.begin_edit(id, col, win, cx),
-                ));
+                editrow = editrow.child(
+                    div()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(t.line))
+                        .bg(rgb(t.surface))
+                        .min_w(px(39.))
+                        .child(
+                            button(
+                                &format!("{tag}-edit"),
+                                axis.amount(line.delta),
+                                cx,
+                                move |w, win, cx| w.begin_edit(id, col, win, cx),
+                            )
+                            .tooltip(if en {
+                                "Edit offset · positive shifts right"
+                            } else {
+                                "编辑 X 偏移 · 正右负左"
+                            })
+                            .with_size(Size::XSmall),
+                        ),
+                );
             }
             editrow = editrow.child(button(
                 &format!("{tag}-plus"),
@@ -2384,8 +2456,10 @@ fn render_chart(
             if let Axis::Regular { hz } = axis
                 && (editing || line.delta != 0)
             {
-                editrow =
-                    editrow.child(label(format!("{:+.3} ms", line.delta as f64 * 1000. / hz)));
+                editrow = editrow.child(label(format!(
+                    "{} ms",
+                    concise(line.delta as f64 * 1000. / hz)
+                )));
             }
             if editing && let Some(error) = &w.error {
                 editrow = editrow.child(
@@ -2398,6 +2472,24 @@ fn render_chart(
         }
     }
     if c.offsets {
+        adjustments = adjustments.child(div().flex_1()).child(
+            button(
+                &format!("{prefix}-reset"),
+                if en { "Zero" } else { "归零" },
+                cx,
+                move |w, _, _| {
+                    w.editor = None;
+                    w.error = None;
+                    if let Some(doc) = w.current_mut() {
+                        for l in &mut doc.charts[id].lines {
+                            l.delta = 0;
+                        }
+                        doc.output = None;
+                    }
+                },
+            )
+            .with_size(Size::XSmall),
+        );
         body = body.child(adjustments);
     }
     body.child(legend)
@@ -2527,12 +2619,9 @@ pub fn render(
         .enumerate()
         {
             details = details.child(
-                button(
-                    &format!("edit-csv-{i}"),
-                    format!("{title}  ▾"),
-                    cx,
-                    move |w, win, cx| w.edit_draft(i, win, cx),
-                )
+                button(&format!("edit-csv-{i}"), title, cx, move |w, win, cx| {
+                    w.edit_draft(i, win, cx)
+                })
                 .tooltip(if en {
                     "Edit an import draft, preserving this chart"
                 } else {
@@ -2679,7 +2768,7 @@ pub fn render(
     );
     header = header.child(button(
         "add-chart",
-        if en { "+ Chart" } else { "+ 分图" },
+        if en { "Add chart" } else { "添加图表" },
         cx,
         |w, _, _| {
             let d = w.current_mut().unwrap();
@@ -2799,6 +2888,19 @@ mod csv_tab_tests {
         assert_eq!(tick_label(&Axis::Index, 10), "10");
         assert_eq!(tick_label(&Axis::Regular { hz: 100. }, 10), "0.1s");
         assert_eq!(concise(0.), "0");
+    }
+    #[test]
+    fn aligned_fixture_uses_shifted_sample_for_hover_and_visible_stats() {
+        let data = Import::sample().parse().unwrap();
+        let mut doc = Document::build(data);
+        doc.charts[0].edit(&doc.data.axis, 0, "8").unwrap();
+        let delta = doc.charts[0].lines[0].delta;
+        assert_eq!(doc.data.nearest(100, delta), Some(92));
+        assert_eq!(
+            doc.data.window(0, (100, 101), delta).stats.mean,
+            doc.data.values[0][92].unwrap()
+        );
+        assert_eq!(doc.charts[1].lines[0].delta, 0);
     }
     #[test]
     fn reimport_preview_never_mutates_the_committed_chart() {
