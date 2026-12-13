@@ -1,6 +1,6 @@
 ﻿id,title,candidate,evidence_file,visual_disposition,note
 home,首页 · 欢迎与最近使用,6a295bc,parity-10/home-contrast/home.jpg,visual-scoped-pass,原型返回页骨架通过；仅 Mock COM3，CSV、协议、BLE 条目及恢复操作未覆盖
-home-new,首页 · 首次启动,6a295bc,parity-10/home-new-recapture/home-new.jpg,partial,实拍为首次空态；需更新欢迎文案与居中空态，非复拍前 UART 错图
+home-new,首页 · 首次启动,553c2d4,parity-33/home-new/01-03,partial,中文浅色 880흖0/150%：五入口 3+2、工作区滚动、空态及协议快捷入口通过；缺示例记录入口，其他路由与宽窗待验。
 uart,串口 · 收发调试,f9ce6ed,parity-08/uart-multiline-selection.jpg,visual-scoped-pass,跨行拖选与全选实测；未覆盖现有剪贴板
 uart-ports,串口 · 可用端口,,,pending,模版可定位；尚无独立验收证据
 uart-empty,串口 · 未发现端口,,,pending,模版可定位；尚无独立验收证据
@@ -29,7 +29,7 @@ ble-params,BLE · 设备与通知 · 设备参数弹窗,,,pending,模版可定�
 ble-second-params,BLE · 第二设备 · 设备参数弹窗,,,pending,模版可定位；尚无独立验收证据
 ble-at-params,BLE · AT 模块 · 设备参数弹窗,,,pending,模版可定位；尚无独立验收证据
 tcp,TCP · 客户端,,,pending,模版可定位；尚无独立验收证据
-tcp-server,TCP · 监听与对端,553c2d4,parity-32-integrated/tcp-server/01-07,partial,停止、重启、2→1→0→2 对端、不隐式切换或发送通过；英文 Tab 和未选对端文案待改。
+tcp-server,TCP · 监听与对端,0291a15,parity-34-connection/tcp-server/01-03,partial,英文 Tab、未选/无对端提示已复验；旧版重启逻辑通过，当前候选的重启文案未复验，其他场景未宣告通过。
 tcp-advanced,TCP · 超时与分帧,6a295bc,parity-10/device-advanced/tcp-advanced.jpg,partial,流边界和手动重连可见；缺读空闲超时/Nagle，限长和保活需对齐真实能力
 tcp-error,TCP · 对端关闭,,,pending,模版可定位；尚无独立验收证据
 tcp-new,TCP · 新建连接或监听,,,pending,模版可定位；尚无独立验收证据
@@ -46,7 +46,7 @@ mqtt-new,MQTT · 选择代理配置,,,pending,模版可定位；尚无独立验�
 mqtt-second,MQTT · 第二代理,,,pending,模版可定位；尚无独立验收证据
 mqtt-params,MQTT · 连接与发布 · 设备参数弹窗,,,pending,模版可定位；尚无独立验收证据
 mqtt-second-params,MQTT · 第二代理 · 设备参数弹窗,,,pending,模版可定位；尚无独立验收证据
-mqtt-error-params,MQTT · 证书校验失败 · 设备参数弹窗,f128040,parity-30/mqtt-error-params/01-02,partial,TLS 主机名失配场景正确，取消后 RX/TX 仍 0；取消丢失失败原因、缺检查证书入口，待修。
+mqtt-error-params,MQTT · 证书校验失败 · 设备参数弹窗,0291a15,parity-34-connection/mqtt-error-params/01-04,partial,取消后保留 TLS 主机名失败；只读检查无跳过校验，返回零收发；高级配置待验。
 protocols,协议 · 协议库,a9c04ed,parity-07/protocols-bound.jpg,visual-scoped-pass,扩展已绑定示例同一页面；不伪造只读 JSON 能力
 protocols-uart,协议 · 设备绑定,,,pending,模版可定位；尚无独立验收证据
 protocols-ble,协议 · BLE 特征路由,,,pending,模版可定位；尚无独立验收证据
@@ -102,7 +102,7 @@ tools-device,工具箱 · 设备任务,,,pending,模版可定位；尚无独立�
 tools-ota,设备任务 · 固件升级,,,pending,模版可定位；尚无独立验收证据
 tools-factory,设备任务 · 产测,,,pending,模版可定位；尚无独立验收证据
 tools-loopback,设备任务 · 回环测试,,,pending,模版可定位；尚无独立验收证据
-tools-record,设备任务 · 记录与回放,553c2d4,parity-32-integrated/tools-record/01-06,partial,中英文起始选择明确，五选项锚定，两个失败恢复提示与手动只读启动通过；会话绑定和其余回放操作待验。
+tools-record,设备任务 · 记录与回放,95ecd69,parity-35-integrated/tools-record-sessions/01-04,partial,三个合成会话可选，COM3/Sensor A 实拍进入正确记录器且未启动；COM7 路由、焦点和回放控制仍待。
 tools-batch,设备任务 · 批量命令,,,pending,模版可定位；尚无独立验收证据
 tools-queue,设备任务 · 任务队列,,,pending,模版可定位；尚无独立验收证据
 settings,设置 · 外观,e0abcb5,parity-04/Settings-light.jpg,partial,布局退出需首屏后滚动等行为验证
@@ -111,6 +111,6 @@ settings-language,设置 · 语言与时间,,,pending,模版可定位；尚无�
 settings-terminal,设置 · 终端,,,pending,模版可定位；尚无独立验收证据
 settings-serial,设置 · 连接默认值,,,pending,模版可定位；尚无独立验收证据
 settings-data,设置 · 数据与存储,,,pending,模版可定位；尚无独立验收证据
-settings-about,设置 · 关于与更新,e0abcb5,parity-04/About-light.jpg,partial,复制版本和折叠入口可见，未触发剪贴板
+settings-about,设置 · 关于与更新,95ecd69,parity-35-integrated/settings-about/01-03,partial,英文深色 880흖0/150%：简介完整换行，诊断单一折叠提示，动作可见；展开仍需手动滚动，实际复制未测。
 settings-plot,设置 · 绘图与 CSV,,,pending,模版可定位；尚无独立验收证据
 settings-shortcuts,设置 · 快捷键,,,pending,模版可定位；尚无独立验收证据
