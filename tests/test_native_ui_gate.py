@@ -50,6 +50,14 @@ class Gate(unittest.TestCase):
             with self.subTest(old=old), self.assertRaises(ValueError):
                 check_trace(trace().replace(old, new, 1), "1024x720")
 
+    def test_requested_variants_must_be_confirmed_by_the_application(self):
+        header = "JANUS_SMOKE_VARIANT zh-CN Dark\n"
+        row = check_trace(header + trace(), "1024x720", variant="zh-dark")
+        self.assertEqual(row["variant"], "zh-CN Dark")
+        for prefix in ["", header * 2, "JANUS_SMOKE_VARIANT en Light\n"]:
+            with self.assertRaises(ValueError):
+                check_trace(prefix + trace(), "1024x720", variant="zh-dark")
+
     def test_empty_or_incomplete_runs_fail(self):
         for log in ["", "JANUS_SMOKE_OK 0 native Mock views (hidden)", trace().split("JANUS_SMOKE_OK")[0]]:
             with self.assertRaises(ValueError):
