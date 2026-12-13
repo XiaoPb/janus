@@ -29,6 +29,10 @@ pub struct Tokens {
     pub danger: u32,
     pub warn: u32,
     pub ok: u32,
+    chrome: u32,
+    control: u32,
+    overlay: u32,
+    channels: [u32; 8],
 }
 
 impl Tokens {
@@ -40,65 +44,116 @@ impl Tokens {
     }
 
     pub const LIGHT: Self = Self {
-        background: 0xf3f3f3,
-        surface: 0xfbfbfb,
-        surface_hover: 0xf0f0f0,
-        ink: 0x1b1b1b,
-        ink_muted: 0x626262,
-        line: 0xdedede,
-        accent: 0x0078d4,
+        background: 0xeff3f8,
+        surface: 0xffffff,
+        surface_hover: 0xe8eef6,
+        ink: 0x16273c,
+        ink_muted: 0x4c6077,
+        line: 0xd4dfeb,
+        accent: 0x1356b0,
         accent_ink: 0xffffff,
-        accent_soft: 0xe5f1fb,
-        danger: 0xc4314b,
-        warn: 0xb8860b,
-        ok: 0x10893e,
+        accent_soft: 0xe0ecff,
+        danger: 0xb32643,
+        warn: 0x8b4a05,
+        ok: 0x006946,
+        chrome: 0xf7faff,
+        control: 0x738298,
+        overlay: 0xffffff,
+        channels: [
+            0x1356b0, 0x006946, 0x9c4503, 0x7541aa, 0xb32655, 0x006876, 0x815b06, 0x4d4caf,
+        ],
     };
 
     pub const DARK: Self = Self {
-        background: 0x202020,
-        surface: 0x1a1a1a,
-        surface_hover: 0x262626,
-        ink: 0xececec,
-        ink_muted: 0xb4b4b4,
-        line: 0x383838,
-        accent: 0x4cc2ff,
-        accent_ink: 0x101010,
-        accent_soft: 0x173247,
-        danger: 0xf07a8c,
-        warn: 0xe0b24a,
-        ok: 0x54c06a,
+        background: 0x101621,
+        surface: 0x192230,
+        surface_hover: 0x253348,
+        ink: 0xe6edf7,
+        ink_muted: 0xadbed3,
+        line: 0x334258,
+        accent: 0x8abfff,
+        accent_ink: 0x0b1a2c,
+        accent_soft: 0x223e5e,
+        danger: 0xff99ac,
+        warn: 0xf6c36b,
+        ok: 0x72d7ad,
+        chrome: 0x151e2b,
+        control: 0x8398b2,
+        overlay: 0x202d3f,
+        channels: [
+            0x8abfff, 0x72d7ad, 0xffb37c, 0xd0a6ff, 0xff93b4, 0x59d8e3, 0xf8d470, 0xb2b0ff,
+        ],
     };
 
-    /// Resolve draft appearance on the app surface without mutating the base palette.
+    /// Shared frame, navigation and status strip; cards sit one tonal step above it.
+    pub fn chrome(&self) -> u32 {
+        self.chrome
+    }
+    pub fn status_surface(&self) -> u32 {
+        self.chrome
+    }
+    pub fn control_border(&self) -> u32 {
+        self.control
+    }
+    pub fn overlay(&self) -> u32 {
+        self.overlay
+    }
+    pub fn focus_ring(&self) -> u32 {
+        self.accent
+    }
+    pub fn on_danger(&self) -> u32 {
+        contrasting_ink(self.danger)
+    }
+
+    /// Preferences use the same swatch identifier in light and dark mode.
+    /// Resolve it against every surface where selected-navigation text appears.
     pub fn with_appearance(mut self, accent: u32, high_contrast: bool) -> Self {
+        const DEFAULT_BLUE: u32 = 0x1265d7;
+        let default = accent == DEFAULT_BLUE || accent == self.accent;
         if high_contrast {
             self.ink_muted = self.ink;
-            self.line = legible_against(self.ink_muted, self.surface, self.background, 3.0);
+            self.line = self.ink;
+            self.control = self.ink;
         }
-        self.accent = legible_against(
-            accent,
-            self.surface,
-            self.background,
-            if high_contrast { 7.0 } else { 4.5 },
-        );
-        self.accent_ink = contrasting_ink(self.accent);
-        self.accent_soft = mix_rgb(self.surface, self.accent, 10);
+        if default && !high_contrast {
+            return self;
+        }
+        let input = if default { self.accent } else { accent };
+        let threshold = if high_contrast { 7.0 } else { 4.5 };
+        let anchor = contrasting_ink(self.surface);
+        for step in 0..=20 {
+            let candidate = mix_rgb(input, anchor, step * 5);
+            let selected = mix_rgb(self.surface, candidate, if high_contrast { 6 } else { 10 });
+            let surfaces = [
+                self.surface,
+                self.background,
+                self.chrome,
+                self.surface_hover,
+                self.overlay,
+                selected,
+            ];
+            if surfaces
+                .iter()
+                .all(|&bg| contrast(candidate, bg) >= threshold)
+            {
+                self.accent = candidate;
+                self.accent_ink = contrasting_ink(candidate);
+                self.accent_soft = selected;
+                break;
+            }
+        }
         self
     }
 
-    /// Palette for plot channels: readable on both themes.
+    /// Plot colors remain stable when the user picks a different button accent.
     pub fn channel_palette(&self) -> [(u32, &'static str); 6] {
-        [
-            (self.accent, "accent"),
-            (self.ok, "ok"),
-            (0xd98b00, "amber"),
-            (0xb45cd6, "violet"),
-            (0xff6b6b, "coral"),
-            (0x2bb3a3, "teal"),
-        ]
+        let names = ["blue", "green", "amber", "violet", "rose", "teal"];
+        std::array::from_fn(|i| (self.channels[i], names[i]))
+    }
+    pub(crate) fn chart_colors(&self) -> [u32; 8] {
+        self.channels
     }
 }
-
 // WCAG relative luminance for opaque sRGB token pairs. This does not claim
 // that every composited native control or antialiased glyph passes an audit.
 fn luminance(rgb: u32) -> f64 {
@@ -134,22 +189,6 @@ fn mix_rgb(a: u32, b: u32, weight: u32) -> u32 {
     channel(16) | channel(8) | channel(0)
 }
 
-fn legible_against(value: u32, surface: u32, background: u32, ratio: f64) -> u32 {
-    let score = |ink| contrast(ink, surface).min(contrast(ink, background));
-    let anchor = if score(0) >= score(0xffffff) {
-        0
-    } else {
-        0xffffff
-    };
-    for step in 0..=20 {
-        let candidate = mix_rgb(value, anchor, step * 5);
-        if score(candidate) >= ratio {
-            return candidate;
-        }
-    }
-    anchor
-}
-
 /// Tone of a status badge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BadgeTone {
@@ -166,7 +205,7 @@ impl BadgeTone {
             Self::Ok => tokens.ok,
             Self::Warn => tokens.warn,
             Self::Danger => tokens.danger,
-            Self::Neutral => tokens.line,
+            Self::Neutral => tokens.surface_hover,
         }
     }
 
@@ -192,7 +231,7 @@ pub fn tint_block(letter: &str, color: u32) -> impl IntoElement {
         .child(
             gpui_kit::component::label::Label::new(letter.to_uppercase())
                 .text_sm()
-                .text_color(rgb(0xffffff)),
+                .text_color(rgb(contrasting_ink(color))),
         )
 }
 
@@ -201,34 +240,109 @@ mod tests {
     use super::*;
 
     #[test]
-    fn light_tokens_match_bundled_theme() {
-        let json = include_str!("../../../../assets/themes/janus-light.json");
-        let config: serde_json::Value = serde_json::from_str(json).expect("valid theme json");
-        let colors = &config["colors"];
-
-        assert_eq!(
-            hex_of(colors["background"].as_str(), 0xf3f3f3),
-            Tokens::LIGHT.background
-        );
-        assert_eq!(hex_of(colors["surface"].as_str(), 0), Tokens::LIGHT.surface);
-        assert_eq!(hex_of(colors["foreground"].as_str(), 0), Tokens::LIGHT.ink);
-        assert_eq!(hex_of(colors["primary"].as_str(), 0), Tokens::LIGHT.accent);
-        assert_eq!(hex_of(colors["border"].as_str(), 0), Tokens::LIGHT.line);
+    fn semantic_colors_match_the_gpui_component_schema() {
+        for (t, json) in [
+            (
+                Tokens::LIGHT,
+                include_str!("../../../../assets/themes/janus-light.json"),
+            ),
+            (
+                Tokens::DARK,
+                include_str!("../../../../assets/themes/janus-dark.json"),
+            ),
+        ] {
+            // Deserialize through GPUI first: unknown keys such as "primary" are ignored
+            // by the component library and must not pass a raw JSON comparison.
+            let config: gpui_kit::component::theme::ThemeConfig =
+                serde_json::from_str(json).unwrap();
+            let config = serde_json::to_value(config).unwrap();
+            let colors = &config["colors"];
+            for (name, expected) in [
+                ("background", t.background),
+                ("foreground", t.ink),
+                ("button.background", t.surface),
+                ("muted.foreground", t.ink_muted),
+                ("border", t.line),
+                ("primary.background", t.accent),
+                ("primary.foreground", t.accent_ink),
+                ("accent.background", t.accent_soft),
+                ("input.border", t.control_border()),
+                ("ring", t.focus_ring()),
+                ("popover.background", t.overlay()),
+                ("title_bar.background", t.chrome()),
+                ("status_bar.background", t.status_surface()),
+                ("sidebar.background", t.chrome()),
+                ("danger.background", t.danger),
+                ("warning.background", t.warn),
+                ("success.background", t.ok),
+            ] {
+                assert_eq!(
+                    colors[name].as_str().unwrap_or("missing"),
+                    format!("#{expected:06x}"),
+                    "{name}"
+                );
+            }
+            for (index, color) in t.channels.iter().take(5).enumerate() {
+                assert_eq!(
+                    colors[format!("chart.{}", index + 1)],
+                    format!("#{color:06x}")
+                );
+            }
+        }
     }
 
     #[test]
-    fn dark_tokens_match_bundled_theme() {
-        let json = include_str!("../../../../assets/themes/janus-dark.json");
-        let config: serde_json::Value = serde_json::from_str(json).expect("valid theme json");
-        let colors = &config["colors"];
-
-        assert_eq!(
-            hex_of(colors["background"].as_str(), 0),
-            Tokens::DARK.background
-        );
-        assert_eq!(hex_of(colors["surface"].as_str(), 0), Tokens::DARK.surface);
-        assert_eq!(hex_of(colors["foreground"].as_str(), 0), Tokens::DARK.ink);
-        assert_eq!(hex_of(colors["primary"].as_str(), 0), Tokens::DARK.accent);
+    fn readable_titles_navigation_status_and_plot_on_each_surface() {
+        for base in [Tokens::LIGHT, Tokens::DARK] {
+            assert_eq!(base.with_appearance(0x1265d7, false), base);
+            for accent in [
+                0x1265d7,
+                0x00765f,
+                0x7248c7,
+                0xb34d06,
+                0,
+                0xffffff,
+                base.surface,
+            ] {
+                for high in [false, true] {
+                    let t = base.with_appearance(accent, high);
+                    assert_eq!(t.channel_palette(), base.channel_palette());
+                    for bg in [
+                        t.background,
+                        t.chrome(),
+                        t.surface,
+                        t.surface_hover,
+                        t.overlay(),
+                        t.accent_soft,
+                    ] {
+                        for fg in [t.ink, t.ink_muted, t.accent] {
+                            assert!(
+                                contrast(fg, bg) >= if high { 7.0 } else { 4.5 },
+                                "{fg:06x} on {bg:06x}"
+                            );
+                        }
+                    }
+                    for bg in [t.background, t.surface, t.status_surface()] {
+                        for fg in [t.ok, t.danger, t.warn] {
+                            assert!(contrast(fg, bg) >= 4.5, "status {fg:06x}");
+                        }
+                        for fg in t.channels {
+                            assert!(contrast(fg, bg) >= 4.5, "plot {fg:06x}");
+                        }
+                        assert!(contrast(t.control_border(), bg) >= 3.0);
+                    }
+                    assert!(contrast(t.on_danger(), t.danger) >= 4.5);
+                    for tone in [
+                        BadgeTone::Neutral,
+                        BadgeTone::Danger,
+                        BadgeTone::Warn,
+                        BadgeTone::Ok,
+                    ] {
+                        assert!(contrast(tone.foreground(&t), tone.background(&t)) >= 4.5);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -244,7 +358,7 @@ mod tests {
 
         assert_eq!(BadgeTone::Ok.background(&tokens), tokens.ok);
         assert_eq!(BadgeTone::Danger.background(&tokens), tokens.danger);
-        assert_eq!(BadgeTone::Neutral.background(&tokens), tokens.line);
+        assert_eq!(BadgeTone::Neutral.background(&tokens), tokens.surface_hover);
         assert_eq!(BadgeTone::Neutral.foreground(&tokens), tokens.ink);
         assert_ne!(
             BadgeTone::Ok.foreground(&tokens),
@@ -253,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn channel_palette_has_seven_distinct_colors() {
+    fn channel_palette_has_six_distinct_colors() {
         let palette = Tokens::LIGHT.channel_palette();
 
         assert_eq!(palette.len(), 6);
@@ -287,10 +401,5 @@ mod tests {
                 assert!(contrast(tone.foreground(&base), tone.background(&base)) >= 4.5);
             }
         }
-    }
-
-    fn hex_of(value: Option<&str>, fallback: u32) -> u32 {
-        let Some(hex) = value else { return fallback };
-        u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap_or(fallback)
     }
 }
