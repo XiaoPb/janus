@@ -23,7 +23,7 @@ use gpui_kit::component::{Icon, IconName};
 use crate::{ui::Tokens, Route};
 
 /// Sidebar page definition
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct SidebarPage {
     pub id: &'static str,
     pub route: Route,
@@ -116,7 +116,7 @@ fn render_page_item(
             .hover(|style| style.bg(rgb(tokens.surface_hover)))
             .on_click(on_click)
             .child(Icon::new((page.icon)()))
-            .child(label)
+            .child(label.to_owned())
             .into_any_element()
     }
 }
@@ -146,8 +146,8 @@ pub fn render(
     collapsed: bool,
     active_route: Route,
     page_labels: &[(&str, String)],
-    on_hamburger_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static + Clone,
-    on_page_click: impl Fn(Route) -> Box<dyn Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App)> + 'static,
+    on_hamburger_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
+    on_page_click: impl Fn(Route) -> Box<dyn Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App)>,
 ) -> AnyElement {
     let regular_pages = SidebarPage::PAGES
         .iter()

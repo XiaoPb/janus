@@ -13,7 +13,7 @@
 
 use gpui_kit::{
     AnyElement, InteractiveElement as _, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement as _, Styled, Window, WindowControlArea, div, px, rgb, rgba,
+    StatefulInteractiveElement as _, Styled, Window, WindowControlArea, div, px, rgb,
 };
 use janus_services::Language;
 

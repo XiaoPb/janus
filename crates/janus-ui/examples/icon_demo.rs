@@ -71,7 +71,7 @@ fn icon_row(label: &str, icon: IconName) -> Div {
                 .justify_center()
                 .child(Icon::new(icon))
         )
-        .child(div().child(label))
+        .child(div().child(label.to_owned()))
 }
 
 fn main() {

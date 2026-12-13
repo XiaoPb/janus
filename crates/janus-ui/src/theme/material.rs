@@ -215,6 +215,7 @@ mod tests {
     #[test]
     fn test_material_config_clamp() {
         let mut config = MaterialConfig {
+            opacity: 1.0,
             title_bar_opacity: 1.5,
             sidebar_opacity: -0.5,
             status_bar_opacity: 0.5,
@@ -230,6 +231,7 @@ mod tests {
     #[test]
     fn test_material_area_opacity() {
         let config = MaterialConfig {
+            opacity: 1.0,
             title_bar_opacity: 0.8,
             sidebar_opacity: 0.85,
             status_bar_opacity: 0.9,
