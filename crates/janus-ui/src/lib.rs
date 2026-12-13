@@ -78,6 +78,7 @@ pub struct JanusApp {
     serial_params: ConnectParams,
     /// Time origin for terminal line timestamps.
     terminal_clock: Instant,
+    status_second: u64,
     /// Bounded per-device terminal logs.
     terminal_log: HashMap<DeviceId, TerminalLineBuffer>,
     terminal_input: Entity<InputState>,
@@ -162,7 +163,10 @@ impl JanusApp {
         cx.spawn(async move |this, cx| {
             loop {
                 match this.update(cx, |view, cx| {
-                    if view.drain_events() | view.devices_ui.tick() {
+                    let second = view.terminal_clock.elapsed().as_secs();
+                    let show_clock = view.route.is_device() && second != view.status_second;
+                    view.status_second = second;
+                    if view.drain_events() | view.devices_ui.tick() | show_clock {
                         cx.notify();
                     }
                 }) {
@@ -222,6 +226,7 @@ impl JanusApp {
                 ..ConnectParams::default()
             },
             terminal_clock: Instant::now(),
+            status_second: 0,
             terminal_log: HashMap::new(),
             terminal_input,
             terminal_format: TerminalSendFormat::Text,
@@ -743,8 +748,7 @@ impl JanusApp {
 
     pub(crate) fn ui_tokens(&self) -> ui::Tokens {
         let appearance = self.preferences.applied();
-        ui::Tokens::for_theme(self.theme)
-            .with_appearance(appearance.accent_rgb(), appearance.contrast)
+        appearance.appearance_tokens(ui::Tokens::for_theme(self.theme))
     }
 
     /// Runs `f` with a page context that borrows `connected_ports`.

@@ -1,5 +1,6 @@
 //! Native module shell: one title strip, one pinned entry per module.
 use super::*;
+use components::app_icon::{Icon, IconId};
 use gpui_kit::component::input::Input;
 use state::layout::{Part, observed};
 use state::navigation::{STATUS_HEIGHT, Tabs};
@@ -232,6 +233,22 @@ impl JanusApp {
         } else {
             self.route.title(self.language)
         };
+        let device_clock = self.route.is_device().then(|| {
+            let second = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                % 86400;
+            format!(
+                "{:02}:{:02}:{:02} UTC",
+                second / 3600,
+                second / 60 % 60,
+                second % 60
+            )
+        });
+        let mut parts = status.split("    ");
+        let message = parts.next().unwrap_or_default().to_owned();
+        let metrics: Vec<_> = parts.map(str::to_owned).collect();
         let mode = if self.is_mock() {
             "Mock"
         } else {
@@ -311,8 +328,57 @@ impl JanusApp {
                                     .border_color(rgb(t.line))
                                     .bg(rgb(t.status_surface()))
                                     .text_color(rgb(t.ink_muted))
-                                    .child(div().text_color(rgb(t.accent)).child(mode))
-                                    .child(div().flex_1().truncate().child(status))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .flex_shrink_0()
+                                            .text_color(rgb(t.accent))
+                                            .child(Icon::new(IconId::Info).size(px(13.)))
+                                            .child(mode),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .child(div().truncate().child(message))
+                                            .children(metrics.into_iter().map(|value| {
+                                                let glyph = if value.starts_with("RX ") {
+                                                    IconId::Export
+                                                } else if value.starts_with("TX ") {
+                                                    IconId::Send
+                                                } else {
+                                                    IconId::Record
+                                                };
+                                                div()
+                                                    .border_l_1()
+                                                    .border_color(rgb(t.line))
+                                                    .pl_2()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .flex_shrink_0()
+                                                    .child(Icon::new(glyph).size(px(13.)))
+                                                    .child(value)
+                                            })),
+                                    )
+                                    .children(device_clock.map(|clock| {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .flex_shrink_0()
+                                            .border_l_1()
+                                            .border_color(rgb(t.line))
+                                            .pl_2()
+                                            .child(Icon::new(IconId::Time).size(px(13.)))
+                                            .child(clock)
+                                    }))
                                     .children(
                                         self.input
                                             .hint

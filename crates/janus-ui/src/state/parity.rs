@@ -10,18 +10,19 @@ enum Fixture {
     Entry(Route),
     Device(Route),
     Plot,
+    Protocol,
     Tool,
     Setting(usize),
 }
 
 fn fixture(id: &str) -> Option<Fixture> {
     use Fixture::*;
-    use Route::{Ble, Mqtt, Protocols, Settings, Tcp, Tools, Uart};
+    use Route::{Ble, Mqtt, Settings, Tcp, Tools, Uart};
     Some(match id {
         "home" | "home-new" => Home(false),
         "home-compact" => Home(true),
         id if crate::pages::plot::PlotWorkspace::supports_scene(id) => Fixture::Plot,
-        "protocols" => Entry(Protocols),
+        id if crate::pages::protocols::ProtocolPanel::supports_scene(id) => Fixture::Protocol,
         "tools" => Entry(Tools),
         "settings" => Entry(Settings),
         id if crate::pages::connect::DeviceWorkspace::supports_scene(id) => {
@@ -43,6 +44,7 @@ fn fixture(id: &str) -> Option<Fixture> {
         "settings-data" => Setting(5),
         "settings-shortcuts" => Setting(6),
         "settings-about" => Setting(7),
+        "settings-custom" => Setting(0),
         _ => return None,
     })
 }
@@ -69,6 +71,10 @@ pub(crate) fn stage(
         Fixture::Plot => {
             app.goto(Route::Plot);
             app.plot_workspace.stage_scene(id, window, cx)
+        }
+        Fixture::Protocol => {
+            app.goto(Route::Protocols);
+            app.protocol_panel.stage_scene(id, window, cx)
         }
         Fixture::Entry(route) => {
             app.goto(route);
@@ -99,6 +105,8 @@ mod tests {
         assert_eq!(fixture("home-compact"), Some(Fixture::Home(true)));
         assert_eq!(fixture("settings-about"), Some(Fixture::Setting(7)));
         assert_eq!(fixture("uart"), Some(Fixture::Device(Route::Uart)));
+        assert_eq!(fixture("protocols-map"), Some(Fixture::Protocol));
+        assert_eq!(fixture("settings-custom"), Some(Fixture::Setting(0)));
         assert!(!supported("plot-failure"));
         assert!(!supported(""));
     }
