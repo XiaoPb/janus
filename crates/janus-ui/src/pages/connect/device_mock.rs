@@ -692,6 +692,25 @@ pub(super) fn should_send(shift: bool, composing: bool) -> bool {
 }
 
 impl Landing {
+    pub fn filter_targets(&mut self, kind: &str, query: String) {
+        self.query = query;
+        // Empty ports may still have an offline draft. Filtering must not
+        // silently retarget it or change a connection that is in flight.
+        if self.empty || self.pending.is_some() {
+            return;
+        }
+        if !matches_query(&targets(kind)[self.selected], &self.query)
+            && let Some(i) = targets(kind)
+                .iter()
+                .position(|t| matches_query(t, &self.query))
+        {
+            self.selected = i;
+            if kind == "uart" {
+                self.message = "";
+            }
+        }
+    }
+
     pub fn toggle_scan(&mut self) {
         self.scan_gen += 1;
         self.scan = !self.scan;

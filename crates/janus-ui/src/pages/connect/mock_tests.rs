@@ -413,3 +413,23 @@ fn recorder_summary_localizes_state_and_errors_without_changing_counters() {
     assert!(s.recording.summary(true).contains("Disk full"));
     assert!(s.recording.summary(false).contains("磁盘满"));
 }
+
+#[test]
+fn uart_filter_preserves_offline_draft_and_clears_previous_port_failure() {
+    let mut mock = Mock::default();
+    let land = mock.land.entry("uart".into()).or_default();
+    land.selected = 2;
+    land.message = targets("uart")[2].failure.unwrap();
+    land.empty = true;
+    land.filter_targets("uart", "COM7".into());
+    assert_eq!(land.selected, 2);
+    land.empty = false;
+    land.pending = Some((42, 2));
+    land.filter_targets("uart", "COM7".into());
+    assert_eq!(land.selected, 2);
+    land.pending = None;
+    land.filter_targets("uart", "COM7".into());
+    assert_eq!(land.selected, 1);
+    assert_eq!(land.message, "");
+    assert!(mock.sessions.is_empty());
+}

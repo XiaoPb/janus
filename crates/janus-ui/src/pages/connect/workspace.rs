@@ -152,6 +152,7 @@ pub struct DeviceWorkspace {
     mock: Mock,
     editors: BTreeMap<(&'static str, usize), Editor>,
     wide_ports: bool,
+    search_language: Option<Language>,
     expanded_examples: BTreeMap<&'static str, bool>,
     searches: BTreeMap<&'static str, Entity<InputState>>,
     fields: BTreeMap<u64, Fields>,
@@ -160,24 +161,31 @@ pub struct DeviceWorkspace {
     composer_probe: Option<ComposerProbe>,
 }
 impl DeviceWorkspace {
-    pub fn ensure_searches(&mut self, window: &mut Window, cx: &mut Context<JanusApp>) {
+    pub fn ensure_searches(
+        &mut self,
+        language: Language,
+        window: &mut Window,
+        cx: &mut Context<JanusApp>,
+    ) {
+        let language_changed = self.search_language.replace(language) != Some(language);
+        let placeholder = tr(language == Language::English, "搜索名称、端口或地址");
         self.wide_ports = window.viewport_size().width >= px(1160.);
         for k in ["uart", "ble", "tcp", "mqtt"] {
-            if self.searches.contains_key(k) {
+            if let Some(input) = self.searches.get(k) {
+                if language_changed {
+                    input.update(cx, |state, cx| {
+                        state.set_placeholder(placeholder, window, cx)
+                    });
+                }
                 continue;
             }
-            let e = cx.new(|cx| InputState::new(window, cx).placeholder("搜索名称、端口或地址"));
+            let e = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
             cx.subscribe(&e, move |app, entity, event: &InputEvent, cx| {
                 if !matches!(event, InputEvent::Change) {
                     return;
                 }
                 let l = app.devices_ui.mock.land.entry(k.into()).or_default();
-                l.query = entity.read(cx).value().to_string();
-                if !matches_query(&targets(k)[l.selected], &l.query)
-                    && let Some(i) = targets(k).iter().position(|t| matches_query(t, &l.query))
-                {
-                    l.selected = i
-                }
+                l.filter_targets(k, entity.read(cx).value().to_string());
                 cx.notify()
             })
             .detach();
@@ -980,6 +988,10 @@ fn pick(k: &'static str, n: usize, label: &str, disabled: bool, cx: &mut Cx<'_>)
                         cx.notify();
                         return;
                     }
+                    if k == "uart" && land.empty {
+                        land.query.clear();
+                        ui.searches.remove(k);
+                    }
                     land.empty = false;
                     land.message = if k == "uart" { "已刷新" } else { "" };
                 }
@@ -1027,6 +1039,15 @@ fn pick(k: &'static str, n: usize, label: &str, disabled: bool, cx: &mut Cx<'_>)
                 104 => {
                     land.empty = !land.empty;
                     land.selected = 0;
+                    if k == "uart" {
+                        land.message = if land.empty {
+                            "未发现可用串口，请检查数据线和驱动后重新扫描。"
+                        } else {
+                            ""
+                        };
+                        land.query.clear();
+                        ui.searches.remove(k);
+                    }
                 }
                 _ => {
                     land.selected = n;
@@ -1113,7 +1134,11 @@ fn landing(
             k,
             102,
             if k == "uart" {
-                "刷新端口"
+                if l.empty {
+                    "重新扫描"
+                } else {
+                    "刷新端口"
+                }
             } else if l.scan {
                 "停止扫描"
             } else {
@@ -1151,10 +1176,29 @@ fn landing(
             t.ink_muted,
         ));
     }
-    if let Some(e) = ui.searches.get(k) {
+    // Narrow windows stack the options card below the list. Keep a
+    // failed open and its recovery action together above the fold.
+    let port_failure = k == "uart"
+        && !busy
+        && matches_query(&targets(k)[l.selected], &l.query)
+        && targets(k)[l.selected].failure == Some(l.message);
+    if k == "uart" && (l.empty || port_failure) {
+        page = page.child(
+            line()
+                .flex_shrink_0()
+                .px_2()
+                .py_1()
+                .child(Icon::new(icon).size(px(16.)).text_color(rgb(t.danger)))
+                .child(text(tr(en, l.message), t.danger).flex_1().min_w_0()),
+        );
+    }
+    if let Some(e) = ui.searches.get(k)
+        && !(k == "uart" && l.empty)
+    {
         page = page.child(
             Input::new(e)
-                .aria_label("搜索名称、端口或地址")
+                .aria_label(tr(en, "搜索名称、端口或地址"))
+                .disabled(busy)
                 .cleanable(true),
         )
     }
@@ -1197,12 +1241,12 @@ fn landing(
         ))
         .child(div().flex_1())
         .child(toggle);
-    if more || l.empty {
+    if more || (l.empty && k != "uart") {
         footer = footer.child(examples);
     }
     if !busy && count == 0 {
         if k == "uart" && l.empty {
-            page = page.child(pick(
+            page = page.child(line().child(pick(
                 k,
                 105,
                 if ui.editors.contains_key(&(k, l.selected)) {
@@ -1212,25 +1256,34 @@ fn landing(
                 },
                 false,
                 cx,
-            ));
+            )));
             if let Some(editor) = ui.editors.get(&(k, l.selected)) {
-                page = page.child(text("未选择串口 · 离线参数草稿 · 不建立连接", t.ink));
+                page = page.child(text(
+                    tr(en, "未选择串口 · 离线参数草稿 · 不建立连接"),
+                    t.ink,
+                ));
                 for (caption, e) in &editor.values {
                     page = page
-                        .child(text(*caption, t.ink_muted))
-                        .child(Input::new(e).aria_label(*caption));
+                        .child(text(tr(en, caption), t.ink_muted))
+                        .child(Input::new(e).aria_label(tr(en, caption)));
                 }
                 page = page.child(profile_form::editor_controls(
                     editor, k, l.selected, busy, en, cx,
                 ));
             }
+            return root
+                .child(page.flex_none().w_full().child(footer))
+                .into_any_element();
         }
         return root
             .child(
                 page.w_full()
                     .child(footer)
-                    .child(text(l.message, t.danger))
-                    .child(text("未发现匹配目标，请刷新或重置筛选。", t.ink_muted)),
+                    .children((k != "uart").then(|| text(l.message, t.danger)))
+                    .child(text(
+                        tr(en, "未发现匹配目标，请刷新或重置筛选。"),
+                        t.ink_muted,
+                    )),
             )
             .into_any_element();
     }
@@ -1259,9 +1312,15 @@ fn landing(
         let mut parts = target.detail.split(" · ");
         let device = parts.next().unwrap_or(target.detail);
         let vid_pid = parts.next().filter(|v| v.contains(':')).unwrap_or("—");
+        let identity = if k == "uart" {
+            div().flex().items_center().gap_2()
+        } else {
+            col().gap_1().items_start()
+        };
         page = page.child(
             line()
-                .p_2()
+                .px_2()
+                .py(px(if k == "uart" { 2. } else { 8. }))
                 .rounded_md()
                 .bg(rgb(if l.selected == i {
                     t.accent_soft
@@ -1270,11 +1329,10 @@ fn landing(
                 }))
                 .child(Icon::new(icon).size(px(16.)).text_color(rgb(t.accent)))
                 .child(
-                    col()
-                        .gap_1()
+                    identity
+                        .min_w_0()
                         .flex_1()
-                        .items_start()
-                        .child(pick(k, i, target.name, busy, cx).ghost())
+                        .child(pick(k, i, target.name, busy, cx).ghost().flex_shrink_0())
                         .child(
                             div()
                                 .text_xs()
@@ -1475,7 +1533,16 @@ fn landing(
             cx,
         )))
         .child(div().flex_1())
-        .child(text(msg, if busy { t.ink_muted } else { t.danger }))
+        .children((!port_failure && !msg.is_empty()).then(|| {
+            text(
+                tr(en, msg),
+                if busy || matches!(msg, "已刷新" | "已取消" | "已回填，尚未连接") {
+                    t.ink_muted
+                } else {
+                    t.danger
+                },
+            )
+        }))
         .child(action.w_full());
     root.child(
         div()

@@ -784,7 +784,7 @@ impl JanusApp {
 }
 impl Render for JanusApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.devices_ui.ensure_searches(window, cx);
+        self.devices_ui.ensure_searches(self.language, window, cx);
         if self.route.is_device() {
             self.devices_ui
                 .sync_log(self.route.key(), &self.preferences, window, cx);

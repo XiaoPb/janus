@@ -45,7 +45,29 @@ pub(super) fn tr(english: bool, v: &str) -> &str {
         "扫描与连接" => "Scan & connect",
         "新建连接" => "New connection",
         "连接代理" => "Connect broker",
+        "搜索名称、端口或地址" => "Search by name, port or address",
         "刷新端口" => "Refresh",
+        "重新扫描" => "Rescan",
+        "默认参数" => "Default settings",
+        "未发现可用串口，请检查数据线和驱动后重新扫描。" => {
+            "No ports found. Check the cable and driver, then rescan."
+        }
+        "扫描失败，请刷新端口并检查访问权限" => {
+            "Scan failed. Check access permissions, then rescan."
+        }
+        "所选设备已消失，请重新枚举" => {
+            "The selected device was removed. Rescan for ports."
+        }
+        "已刷新" => "Refreshed",
+        "已取消" => "Cancelled",
+        "已回填，尚未连接" => "Profile loaded, not connected",
+        "未选择串口 · 离线参数草稿 · 不建立连接" => {
+            "No port selected · Offline draft only"
+        }
+        "波特率" => "Baud rate",
+        "未发现匹配目标，请刷新或重置筛选。" => {
+            "No matching targets. Refresh or clear the filter."
+        }
         "停止扫描" => "Stop scan",
         "扫描设备" => "Scan",
         "关闭搜索" => "Close search",
