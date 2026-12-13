@@ -1,7 +1,7 @@
 //! Native module shell: one title strip, one pinned entry per module.
 use super::*;
 use components::app_icon::{Icon, IconId};
-use gpui_kit::component::input::Input;
+mod search;
 use state::layout::{Part, observe_pair};
 use state::navigation::{FRAME_INSET, FRAME_RADIUS, FRAME_STROKE, STATUS_HEIGHT, Tabs};
 
@@ -18,6 +18,8 @@ impl JanusApp {
         if self.shell_locked() {
             return;
         }
+        // Activating the *current* tab is also an explicit exit from search.
+        self.dismiss_search_for_navigation();
         if id != self.tabs().selected {
             self.select_tab(id);
         }
@@ -45,16 +47,21 @@ impl JanusApp {
             } else if !ctrl || !matches!(key, "k" | "tab" | "f4") {
                 return;
             }
-        } else if plain && key == "escape" && self.searching {
+        } else if self.searching && plain && key == "escape" {
+            if self.search.read(cx).is_composing() {
+                return;
+            }
             self.toggle_search(window, cx);
         } else if plain && key == "escape" && self.input.hint.is_some() {
             self.input.hint = None;
         } else if ctrl && key == "k" && !event.is_held {
             self.toggle_search(window, cx);
-        } else if self.searching {
-            return;
         } else if ctrl && key == "tab" {
             self.focus_tab(self.tabs().step(k.modifiers.shift), window, cx);
+        } else if self.searching {
+            if !self.search_key(k, window, cx) {
+                return;
+            }
         } else if ctrl && key == "f4" && !k.modifiers.shift {
             if !event.is_held
                 && let Some(id) = self.tabs().selected
@@ -98,9 +105,13 @@ impl JanusApp {
             .collect()
     }
     pub(crate) fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shell_locked() {
+            return;
+        }
         self.searching = !self.searching;
         if self.searching {
             self.input.previous_focus = window.focused(cx);
+            self.reset_search_cursor();
             self.search.update(cx, |input, cx| {
                 input.set_value("", window, cx);
                 input.focus(window, cx);
@@ -126,7 +137,7 @@ impl JanusApp {
         Tabs::default()
     }
     pub(crate) fn select_tab(&mut self, id: Option<u64>) {
-        self.searching = false;
+        self.dismiss_search_for_navigation();
         if self.route == Route::Plot {
             self.plot_workspace
                 .select_tab(id.unwrap_or_default() as usize);
@@ -136,6 +147,7 @@ impl JanusApp {
         }
     }
     pub(crate) fn close_tab(&mut self, id: u64) {
+        self.dismiss_search_for_navigation();
         if self.route == Route::Plot {
             self.plot_workspace.close_tab(id as usize);
         }
@@ -144,43 +156,6 @@ impl JanusApp {
         }
     }
     fn workspace(&self, t: ui::Tokens, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.searching {
-            let routes = self.matches(self.search.read(cx).value().as_ref());
-            let empty = if self.language == Language::English {
-                "No matches. Press Esc to return."
-            } else {
-                "没有匹配的模块，按 Esc 返回。"
-            };
-            return div()
-                .id("search-results")
-                .size_full()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .p_4()
-                .child(Input::new(&self.search))
-                .children(
-                    routes
-                        .is_empty()
-                        .then(|| div().text_color(rgb(t.ink_muted)).child(empty)),
-                )
-                .children(routes.into_iter().map(|r| {
-                    components::title_bar::action(
-                        format!("find-{}", r.key()),
-                        r.title(self.language),
-                        r.icon(),
-                        true,
-                        false,
-                        t,
-                        cx.listener(move |this, _, _, cx| {
-                            this.goto(r);
-                            cx.notify()
-                        }),
-                    )
-                }))
-                .into_any_element();
-        }
         let content = match self.route {
             Route::Home => return pages::home::render(self, window, cx),
             Route::Uart | Route::Ble | Route::Tcp | Route::Mqtt => {
@@ -277,8 +252,9 @@ impl JanusApp {
                 cx.listener(|this, _, _, _| this.rail.resizing = false),
             )
             .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
-                if e.keystroke.modifiers.control
-                    && matches!(e.keystroke.key.as_str(), "k" | "tab" | "f4")
+                if this.searching
+                    || (e.keystroke.modifiers.control
+                        && matches!(e.keystroke.key.as_str(), "k" | "tab" | "f4"))
                 {
                     this.shell_key(e, window, cx);
                 }
@@ -299,6 +275,7 @@ impl JanusApp {
                         // The frame owns all four corners and the bottom stroke.
                         // Only its body scrolls; the status is a non-scrolling sibling.
                         observe_pair(self.layout_probe.as_ref(), Part::Body, Part::Status)
+                            .relative()
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
@@ -399,7 +376,8 @@ impl JanusApp {
                                                     .child(r.title(self.language))
                                             }),
                                     ),
-                            ),
+                            )
+                            .children(self.searching.then(|| self.search_overlay(t, cx))),
                     ),
             )
     }

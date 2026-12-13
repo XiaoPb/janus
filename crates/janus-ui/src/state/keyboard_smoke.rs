@@ -57,6 +57,52 @@ pub(crate) fn exercise(app: &Entity<JanusApp>, window: &mut Window, cx: &mut App
             app.read(cx).input.module(Route::Home).is_focused(window),
             "restore focus after search"
         );
+        press(window, cx, "ctrl-k");
+        press(window, cx, "down");
+        assert_eq!(app.read(cx).input.search_cursor, 1);
+        press(window, cx, "tab");
+        assert!(
+            app.read(cx)
+                .input
+                .search_dialog
+                .contains_focused(window, cx)
+        );
+        press(window, cx, "shift-tab");
+        assert!(
+            app.read(cx)
+                .input
+                .search_dialog
+                .contains_focused(window, cx)
+        );
+        press(window, cx, "up");
+        assert_eq!(app.read(cx).input.search_cursor, 0);
+        press(window, cx, "down");
+        assert_eq!(app.read(cx).input.search_cursor, 1);
+        press(window, cx, "enter");
+        assert_eq!(app.read(cx).route, Route::Uart);
+        assert!(!app.read(cx).searching);
+        // A prior hidden route render can have an open device recorder.
+        app.update(cx, |m, cx| {
+            m.goto(Route::Home);
+            cx.notify();
+        });
+        draw(window, cx);
+        press(window, cx, "ctrl-k");
+        assert!(app.read(cx).searching);
+        let query = app.read(cx).search.clone();
+        query.update(cx, |editor, cx| {
+            editor.set_value("not-a-module", window, cx)
+        });
+        draw(window, cx);
+        press(window, cx, "enter");
+        assert!(app.read(cx).searching, "empty results must not navigate");
+        assert_eq!(app.read(cx).route, Route::Home);
+        query.update(cx, |editor, cx| editor.set_value("mqtt", window, cx));
+        draw(window, cx);
+        press(window, cx, "enter");
+        assert_eq!(app.read(cx).route, Route::Mqtt);
+        assert!(!app.read(cx).searching);
+        eprintln!("JANUS_SEARCH modal_keys=ok no_match=ok submit=ok compact={compact}");
         eprintln!("JANUS_KEYBOARD rail=ok search=ok return_focus=ok compact={compact}");
         for route in Route::ALL {
             app.update(cx, |m, cx| {
@@ -72,6 +118,35 @@ pub(crate) fn exercise(app: &Entity<JanusApp>, window: &mut Window, cx: &mut App
             draw(window, cx);
             let tabs = app.read(cx).tabs();
             assert!(tabs.selected.is_none());
+            // The fixed entry is already selected. A click on it must
+            // still dismiss search, without changing this route or its tabs.
+            press(window, cx, "ctrl-k");
+            assert!(app.read(cx).searching);
+            app.update(cx, |m, cx| {
+                m.focus_tab(None, window, cx);
+                cx.notify();
+            });
+            draw(window, cx);
+            assert!(!app.read(cx).searching && app.read(cx).input.previous_focus.is_none());
+            assert_eq!(app.read(cx).route, route);
+            assert_eq!(app.read(cx).tabs().items, tabs.items);
+            if let Some(id) = tabs.step(false) {
+                press(window, cx, "ctrl-k");
+                press(window, cx, "ctrl-tab");
+                assert!(!app.read(cx).searching);
+                assert_eq!(app.read(cx).tabs().selected, Some(id));
+                press(window, cx, "ctrl-k");
+                press(window, cx, "ctrl-f4");
+                assert!(app.read(cx).searching, "prevent close under modal");
+                app.update(cx, |m, cx| {
+                    m.focus_tab(Some(id), window, cx);
+                    cx.notify();
+                });
+                draw(window, cx);
+                assert!(!app.read(cx).searching);
+                assert_eq!(app.read(cx).tabs().selected, Some(id));
+                press(window, cx, "ctrl-shift-tab");
+            }
             press(window, cx, "ctrl-f4");
             assert_eq!(
                 app.read(cx).tabs().items,

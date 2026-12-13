@@ -10,6 +10,9 @@ pub(crate) struct ShellInput {
     pub rail_list: ScrollHandle,
     pub instance_list: ScrollHandle,
     pub hint: Option<Route>,
+    pub search_dialog: FocusHandle,
+    pub search_cursor: usize,
+    pub search_list: ScrollHandle,
     pub previous_focus: Option<FocusHandle>,
     pub recent: VecDeque<(Route, String)>,
 }
@@ -39,6 +42,9 @@ impl ShellInput {
             rail_list: ScrollHandle::new(),
             instance_list: ScrollHandle::new(),
             hint: None,
+            search_dialog: cx.focus_handle(),
+            search_cursor: 0,
+            search_list: ScrollHandle::new(),
             previous_focus: None,
             recent: VecDeque::new(),
         }

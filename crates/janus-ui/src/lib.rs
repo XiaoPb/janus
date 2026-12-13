@@ -149,11 +149,15 @@ impl JanusApp {
             &search,
             window,
             |this, input, event: &InputEvent, window, cx| {
-                if is_submit_enter(event)
-                    && let Some(route) = this.matches(input.read(cx).value().as_ref()).first()
-                {
-                    this.goto(*route);
-                    this.input.tab.focus(window, cx);
+                if !this.searching {
+                    return;
+                }
+                if matches!(event, InputEvent::Change) {
+                    this.reset_search_cursor();
+                } else if is_submit_enter(event) && !input.read(cx).is_composing() {
+                    // Alternate/native submit paths can emit PressEnter
+                    // without dispatching the keyboard Enter action.
+                    this.confirm_search(window, cx);
                 }
                 cx.notify();
             },
@@ -621,8 +625,7 @@ impl JanusApp {
     }
 
     pub fn goto(&mut self, route: Route) {
-        self.searching = false;
-        self.input.previous_focus = None;
+        self.dismiss_search_for_navigation();
         self.record_picker = false;
         self.route = route;
     }
