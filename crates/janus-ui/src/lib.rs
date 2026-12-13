@@ -7,6 +7,7 @@
 
 pub mod components;
 pub mod pages;
+pub mod state;
 pub mod theme;
 pub mod title_bar;
 pub mod ui;
@@ -93,22 +94,17 @@ pub struct JanusApp {
     sidebar_collapsed: bool,
 }
 
-/// Mock devices are reachable through `JANUS_BACKEND=mock`; the shipped app
-/// talks to real serial ports.
-fn initial_mode() -> ServiceMode {
-    match std::env::var("JANUS_BACKEND").as_deref() {
-        Ok("mock") => ServiceMode::Mock,
-        Ok("hardware") | Err(_) => ServiceMode::Hardware,
-        Ok(other) => {
-            eprintln!("unknown JANUS_BACKEND={other:?}, using real serial ports");
-            ServiceMode::Hardware
-        }
+/// A smoke launch must never fall back to the system serial adapter.
+fn startup_mode(setting: Option<&str>, smoke: bool) -> Result<ServiceMode, &'static str> {
+    match (setting, smoke) {
+        (Some("mock"), _) | (None, false) => Ok(ServiceMode::Mock),
+        (Some("hardware"), false) => Ok(ServiceMode::Hardware),
+        _ => Err("Unsupported JANUS_BACKEND; --smoke-mock requires JANUS_BACKEND=mock"),
     }
 }
 
 impl JanusApp {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let service = AppService::with_mode(initial_mode());
+    fn new(window: &mut Window, cx: &mut Context<Self>, service: AppService) -> Self {
         let events = service.subscribe(EventFilter::all());
         cx.spawn(async move |this, cx| {
             loop {
@@ -926,48 +922,75 @@ pub fn accepts_plot_sample(paused: bool, event_generation: u64, current_generati
 }
 
 pub fn run() {
-    gpui_kit::application().run(|cx| {
-        gpui_kit::init(cx);
-        theme::init(cx);
-        cx.on_window_closed(|cx, _window_id| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-
-        // The app draws its own title bar: the window keeps a transparent
-        // client-side decoration so dragging, resizing and the window controls
-        // stay native, while the look is fully ours.
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(1024.), px(720.)),
-                cx,
-            ))),
-            window_min_size: Some(size(px(880.), px(560.))),
-            titlebar: Some(TitlebarOptions {
-                title: None,
-                appears_transparent: true,
-                traffic_light_position: None,
-            }),
-            app_owns_titlebar_drag: false,
-            ..Default::default()
-        };
-        let opening = gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| JanusApp::new(window, cx))
+    let smoke = std::env::args().any(|arg| arg == "--smoke-mock");
+    let mode =
+        startup_mode(std::env::var("JANUS_BACKEND").ok().as_deref(), smoke).unwrap_or_else(|err| {
+            eprintln!("{err}");
+            std::process::exit(2)
         });
-        cx.spawn(async move |_| {
-            opening.await.expect("failed to open the Janus window");
-        })
-        .detach();
-        cx.activate(true);
-    });
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            theme::init(cx);
+            cx.on_window_closed(|cx, _window_id| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+
+            // The app draws its own title bar: the window keeps a transparent
+            // client-side decoration so dragging, resizing and the window controls
+            // stay native, while the look is fully ours.
+            let options = WindowOptions {
+                show: !smoke,
+                focus: !smoke,
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1024.), px(720.)),
+                    cx,
+                ))),
+                window_min_size: Some(size(px(880.), px(560.))),
+                titlebar: Some(TitlebarOptions {
+                    title: None,
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                app_owns_titlebar_drag: false,
+                ..Default::default()
+            };
+            let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| JanusApp::new(window, cx, AppService::with_mode(mode)))
+            });
+            cx.spawn(async move |cx| {
+                let (_, app) = opening.await.expect("failed to open the Janus window");
+                if smoke {
+                    cx.update(|cx| {
+                        assert!(app.read(cx).is_mock());
+                        eprintln!("JANUS_SMOKE_OK mock window initialized (hidden)");
+                        cx.quit();
+                    });
+                }
+            })
+            .detach();
+            if !smoke {
+                cx.activate(true);
+            }
+        });
 }
 
 #[cfg(test)]
 pub mod tests {
-    use super::accepts_plot_sample;
+    use super::{ServiceMode, accepts_plot_sample, startup_mode};
+    #[test]
+    fn smoke_requires_explicit_mock() {
+        assert_eq!(startup_mode(Some("mock"), true), Ok(ServiceMode::Mock));
+        assert!(startup_mode(Some("hardware"), true).is_err());
+        assert!(startup_mode(None, true).is_err());
+        assert!(startup_mode(Some("unknown"), false).is_err());
+        assert_eq!(startup_mode(None, false), Ok(ServiceMode::Mock));
+    }
 
     #[test]
     fn cleared_plot_generation_rejects_queued_old_samples() {
