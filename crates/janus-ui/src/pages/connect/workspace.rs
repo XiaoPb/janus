@@ -811,7 +811,51 @@ fn landing(
         "mqtt" => "连接代理",
         _ => "设备",
     };
-    let mut bar = line().child(text(tr(en, title).to_owned(), t.ink));
+    let (icon, list, summary) = match k {
+        "uart" => (
+            IconId::Uart,
+            ["本机端口", "Local ports"],
+            ["端口参数", "Port settings"],
+        ),
+        "ble" => (
+            IconId::Ble,
+            ["附近设备", "Nearby devices"],
+            ["设备详情", "Device details"],
+        ),
+        "tcp" => (
+            IconId::Tcp,
+            ["连接配置", "Profiles"],
+            ["端点设置", "Endpoint"],
+        ),
+        _ => (
+            IconId::Mqtt,
+            ["代理配置", "Broker profiles"],
+            ["代理详情", "Broker details"],
+        ),
+    };
+    let heading = |label: &str, icon| {
+        line()
+            .flex_shrink_0()
+            .child(Icon::new(icon).size(px(17.)).text_color(rgb(t.accent)))
+            .child(text(label, t.ink).font_weight(gpui_kit::FontWeight::SEMIBOLD))
+    };
+    let card = || {
+        col()
+            .border_1()
+            .border_color(rgb(t.line))
+            .bg(rgb(t.surface))
+            .rounded_lg()
+            .gap_3()
+            .p_3()
+            .min_w_0()
+    };
+    let root = div()
+        .id(format!("device-discovery-{k}"))
+        .size_full()
+        .overflow_y_scroll()
+        .p_3()
+        .child(heading(tr(en, title), icon).mb_3());
+    let mut bar = heading(list[en as usize], icon).child(div().flex_1());
     if matches!(k, "uart" | "ble") {
         bar = bar.child(pick(
             k,
@@ -827,35 +871,34 @@ fn landing(
             cx,
         ));
     }
-    bar = bar
-        .child(pick(
-            k,
-            103,
-            if ui.searches.contains_key(k) {
-                "关闭搜索"
-            } else {
-                "搜索"
-            },
-            busy,
-            cx,
-        ))
-        .child(pick(
-            k,
-            104,
-            if l.empty {
-                "恢复列表"
-            } else {
-                "模拟空列表"
-            },
-            busy,
-            cx,
-        ));
+    bar = bar.child(pick(
+        k,
+        103,
+        if ui.searches.contains_key(k) {
+            "关闭搜索"
+        } else {
+            "搜索"
+        },
+        busy,
+        cx,
+    ));
+    let mut examples = line().child(pick(
+        k,
+        104,
+        if l.empty {
+            "恢复列表"
+        } else {
+            "模拟空列表"
+        },
+        busy,
+        cx,
+    ));
     if k == "uart" {
-        bar =
-            bar.child(pick(k, 106, "扫描错误", busy, cx))
-                .child(pick(k, 107, "模拟移除", busy, cx));
+        examples = examples
+            .child(pick(k, 106, "扫描错误", busy, cx))
+            .child(pick(k, 107, "模拟移除", busy, cx));
     }
-    let mut page = col().child(bar);
+    let mut page = card().flex_1().min_w(px(332.)).child(bar);
     if k == "ble" && l.scan_gen > 0 {
         page = page.child(text(
             format!(
@@ -881,11 +924,32 @@ fn landing(
                 .enumerate()
                 .any(|(i, t)| visible(i) && matches_query(t, &l.query)))
     {
-        return page
-            .child(text(l.message, t.danger))
-            .child(text("未发现匹配目标，请刷新或重置筛选。", t.ink_muted))
+        return root
+            .child(
+                page.w_full()
+                    .child(examples)
+                    .child(text(l.message, t.danger))
+                    .child(text("未发现匹配目标，请刷新或重置筛选。", t.ink_muted)),
+            )
             .into_any_element();
     }
+    page = page.child(
+        line()
+            .bg(rgb(t.background))
+            .rounded_md()
+            .px_2()
+            .py_1()
+            .child(text(
+                if en {
+                    "Target / Device"
+                } else {
+                    "目标 / 设备"
+                },
+                t.ink_muted,
+            ))
+            .child(div().flex_1())
+            .child(text(if en { "Status" } else { "状态" }, t.ink_muted)),
+    );
     for (i, target) in targets(k).iter().enumerate() {
         if !visible(i) || !matches_query(target, &l.query) {
             continue;
@@ -899,12 +963,52 @@ fn landing(
                 } else {
                     t.surface
                 }))
-                .child(pick(k, i, target.name, busy, cx))
-                .child(text(target.detail, t.ink))
-                .child(div().flex_1())
-                .child(text(if l.selected == i { "已选中" } else { "" }, t.accent)),
+                .child(Icon::new(icon).size(px(16.)).text_color(rgb(t.accent)))
+                .child(
+                    col()
+                        .gap_1()
+                        .flex_1()
+                        .items_start()
+                        .child(pick(k, i, target.name, busy, cx).ghost())
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(t.ink_muted))
+                                .child(target.detail),
+                        ),
+                )
+                .child(text(
+                    if target.failure.is_some() {
+                        ["状态未知", "Unknown"][en as usize]
+                    } else {
+                        ["可用", "Available"][en as usize]
+                    },
+                    if target.failure.is_some() {
+                        t.warn
+                    } else {
+                        t.ok
+                    },
+                )),
         )
     }
+    let target = &targets(k)[l.selected];
+    let mut details = card()
+        .w(px(340.))
+        .flex_shrink_0()
+        .child(
+            heading(summary[en as usize], IconId::Settings)
+                .pb_2()
+                .border_b_1()
+                .border_color(rgb(t.line)),
+        )
+        .child(
+            div()
+                .text_lg()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(rgb(t.ink))
+                .child(target.name),
+        )
+        .child(text(target.detail, t.ink_muted));
     let editor = ui.editors.get(&(k, l.selected));
     if let Some(editor) = editor {
         let mut fields = line();
@@ -920,7 +1024,7 @@ fn landing(
                     .child(Input::new(e).aria_label(*label).disabled(busy)),
             );
         }
-        page = page.child(fields);
+        details = details.child(fields);
         let mut switches = line();
         for (i, &opt) in editor.opts.options(k, l.selected).iter().enumerate() {
             switches = switches.child(pick(
@@ -931,7 +1035,7 @@ fn landing(
                 cx,
             ));
         }
-        page = page.child(switches);
+        details = details.child(switches);
     }
     if !l.recent.is_empty() {
         let mut recent = line().child(text("最近 · 点击回填", t.ink_muted));
@@ -967,28 +1071,36 @@ fn landing(
                 ("uart", _) => "模拟打开串口",
                 _ => "模拟连接",
             },
-            !visible(l.selected),
+            !visible(l.selected) || !matches_query(target, &l.query),
             cx,
         )
         .with_variant(ButtonVariant::Primary)
     };
-    page.child(
-        line()
-            .child(pick(
-                k,
-                105,
-                if editor.is_some() {
-                    "重置参数"
-                } else if matches!(k, "tcp" | "mqtt") {
-                    "手动配置"
-                } else {
-                    "连接参数"
-                },
-                busy,
-                cx,
-            ))
-            .child(action)
-            .child(text(msg, if busy { t.ink_muted } else { t.danger })),
+    details = details
+        .child(line().child(pick(
+            k,
+            105,
+            if editor.is_some() {
+                "重置参数"
+            } else if matches!(k, "tcp" | "mqtt") {
+                "手动配置"
+            } else {
+                "连接参数"
+            },
+            busy,
+            cx,
+        )))
+        .child(div().flex_1())
+        .child(text(msg, if busy { t.ink_muted } else { t.danger }))
+        .child(action.w_full());
+    root.child(
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_3()
+            .w_full()
+            .child(page.child(div().flex_1()).child(examples))
+            .child(details),
     )
     .into_any_element()
 }
