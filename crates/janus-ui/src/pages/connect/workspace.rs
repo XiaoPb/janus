@@ -24,6 +24,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "scenes.rs"]
+mod scenes;
 struct Editor {
     opts: Profile,
     values: Vec<(&'static str, Entity<InputState>)>,
@@ -82,6 +84,7 @@ impl Editor {
 
 #[derive(Default)]
 struct LogTools {
+    history: bool,
     finding: bool,
     snapshot: Option<(usize, String)>,
 }
@@ -509,6 +512,18 @@ impl DeviceWorkspace {
                     Err(e) => s.error = e,
                 }
             }
+            Action::HistoryList => f.tools.history = !f.tools.history,
+            Action::Recall(i) => {
+                if let Some(entry) = s.history.get(i).cloned() {
+                    if s.history_idx.is_none() {
+                        s.saved_draft = f.draft.read(cx).value().to_string();
+                    }
+                    s.history_idx = Some(i);
+                    f.draft
+                        .update(cx, |input, cx| input.set_value(entry, w, cx));
+                    f.tools.history = false;
+                }
+            }
             Action::History | Action::Forward => {
                 if let Some(entry) = s.recall(
                     matches!(act, Action::History),
@@ -679,6 +694,8 @@ enum Action {
     Eol,
     Send,
     History,
+    HistoryList,
+    Recall(usize),
     Forward,
     Indicate,
     WriteMode,
@@ -1269,7 +1286,7 @@ fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) 
         Action::Config => Some(IconId::Settings),
         Action::Recorder => Some(IconId::Record),
         Action::Send => Some(IconId::Send),
-        Action::History => Some(IconId::History),
+        Action::HistoryList => Some(IconId::History),
         Action::Expand => Some(if s.expanded {
             IconId::WindowRestore
         } else {
@@ -1285,7 +1302,7 @@ fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) 
                 .accessibility_label(label.to_owned())
                 .tooltip(label.to_owned())
                 .child(Icon::new(i).size(px(15.)));
-            if matches!(a, Action::History | Action::Expand) {
+            if matches!(a, Action::HistoryList | Action::Expand) {
                 b.ghost().w(px(30.))
             } else {
                 b.child(label.to_owned())
@@ -2126,7 +2143,7 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
     if !s.error.is_empty() {
         page = page.child(text(s.error, t.danger))
     }
-    div()
+    let mut container = div()
         .id("session-workspace")
         .size_full()
         .p_2()
@@ -2134,7 +2151,36 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
         .flex_col()
         .gap_2()
         .overflow_y_scroll()
-        .child(page)
+        .child(page);
+    if f.tools.history {
+        let mut menu = card().p_2().flex_shrink_0().gap_1().child(text(
+            if en { "Send history" } else { "发送历史" },
+            t.ink_muted,
+        ));
+        for (i, value) in s.history.iter().enumerate().rev().take(5) {
+            menu = menu.child(
+                line()
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_sm()
+                            .child(value.chars().take(100).collect::<String>()),
+                    )
+                    .child(
+                        b(
+                            Action::Recall(i),
+                            if en { "Recall" } else { "回填" },
+                            false,
+                            cx,
+                        )
+                        .ghost(),
+                    ),
+            );
+        }
+        container = container.child(menu);
+    }
+    container
         .child(
             line()
                 .flex_shrink_0()
@@ -2175,7 +2221,12 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                     false,
                     cx,
                 ))
-                .child(b(Action::History, "上条", s.history.is_empty(), cx))
+                .child(b(
+                    Action::HistoryList,
+                    if en { "Send history" } else { "发送历史" },
+                    s.history.is_empty(),
+                    cx,
+                ))
                 .child(b(Action::Forward, "下条", s.history_idx.is_none(), cx))
                 .child(
                     b(
