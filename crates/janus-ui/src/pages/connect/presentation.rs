@@ -1,0 +1,151 @@
+//! Fixture time origin mirrors the Settings preview: 2026-12-13 13:25:18.427 UTC.
+//! Local means the example's UTC+8, not a lookup of machine settings.
+pub(super) fn stamp(elapsed: u64, utc: bool, slash: bool, twelve: bool, millis: bool) -> String {
+    let time = elapsed
+        .saturating_add(48_318_427)
+        .saturating_add(if utc { 0 } else { 28_800_000 });
+    // Gregorian conversion by civil day, so long-running sessions cross midnight correctly.
+    let z = 20_800 + time / 86_400_000 + 719468;
+    let era = z / 146097;
+    let d = z % 146097;
+    let y = (d - d / 1460 + d / 36524 - d / 146096) / 365;
+    let day_index = d - (365 * y + y / 4 - y / 100);
+    let mp = (5 * day_index + 2) / 153;
+    let day = day_index - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + era * 400 + u64::from(month <= 2);
+    let sep = if slash { '/' } else { '-' };
+    let h = time / 3_600_000 % 24;
+    let hour = if twelve { (h + 11) % 12 + 1 } else { h };
+    let period = if !twelve {
+        ""
+    } else if h < 12 {
+        " AM"
+    } else {
+        " PM"
+    };
+    let precision = if millis {
+        format!(".{:03}", time % 1000)
+    } else {
+        String::new()
+    };
+    format!(
+        "{year}{sep}{month:02}{sep}{day:02} {hour:02}:{:02}:{:02}{precision}{period} {}",
+        time / 60_000 % 60,
+        time / 1000 % 60,
+        if utc { "UTC" } else { "+08" }
+    )
+}
+pub(super) fn tr(english: bool, v: &str) -> &str {
+    if !english {
+        return v;
+    }
+    match v {
+        "连接串口" => "Open serial",
+        "扫描与连接" => "Scan & connect",
+        "新建连接" => "New connection",
+        "连接代理" => "Connect broker",
+        "刷新端口" => "Refresh",
+        "停止扫描" => "Stop scan",
+        "扫描设备" => "Scan",
+        "关闭搜索" => "Close search",
+        "搜索" => "Search",
+        "恢复列表" => "Restore",
+        "模拟空列表" => "No results",
+        "扫描错误" => "Scan error",
+        "模拟移除" => "Unplug",
+        "取消连接" => "Cancel",
+        "模拟开始监听" => "Listen (mock)",
+        "模拟打开串口" => "Open (mock)",
+        "模拟连接" => "Connect (mock)",
+        "重置参数" => "Reset",
+        "手动配置" => "Custom",
+        "连接参数" => "Options",
+        "已选中" => "Selected",
+        "正在模拟连接…" => "Connecting…",
+        "收发记录" => "Log",
+        "暂停显示" => "Pause",
+        "继续显示" => "Resume",
+        "清屏" => "Clear",
+        "最新" => "Latest",
+        "记录" => "Record",
+        "收起选项" => "Hide",
+        "显示选项" => "Display",
+        "参数" => "Settings",
+        "重连" => "Reconnect",
+        "断开" => "Disconnect",
+        "显示 HEX" => "View: HEX",
+        "显示文本" => "View: Text",
+        "隐藏时间" => "Hide time",
+        "显示时间" => "Show time",
+        "行尾：无" => "EOL: None",
+        "行尾：LF" => "EOL: LF",
+        "行尾：CR" => "EOL: CR",
+        "行尾：CRLF" => "EOL: CRLF",
+        "换行：开" => "Wrap on",
+        "换行：关" => "Wrap off",
+        "跟随：开" => "Follow on",
+        "跟随：关" => "Follow off",
+        "模拟掉线" => "Lose link",
+        "模拟发送超时" => "Simulate timeout",
+        "取消模拟超时" => "Reset timeout",
+        "接入 / 切换对端" => "Change peer",
+        "对端关闭" => "Peer closed",
+        "发现 GATT 服务" => "Discover GATT",
+        "切换写入特征" => "Write target",
+        "读 2A19" => "Read 2A19",
+        "订阅通知" => "Subscribe",
+        "取消订阅" => "Unsubscribe",
+        "订阅" => "Subscribe",
+        "拒绝示例" => "Deny example",
+        "保留：开" => "Retain on",
+        "保留：关" => "Retain off",
+        "等待模拟数据" => "Waiting for simulated data",
+        "文本" => "Text",
+        "收起" => "Collapse",
+        "多行" => "Expand",
+        "上条" => "Older",
+        "下条" => "Newer",
+        "模拟发送" => "Send (mock)",
+        "模拟发布" => "Publish (mock)",
+        "确认放弃" => "Discard",
+        "取消" => "Cancel",
+        "应用模拟参数" => "Apply (mock)",
+        "取消关闭" => "Cancel close",
+        "返回会话" => "Back",
+        "重试同步" => "Retry sync",
+        "停止记录" => "Stop recording",
+        "开始记录" => "Start recording",
+        "BIN 故障" => "BIN failure",
+        "TXT 过载" => "TXT overload",
+        "磁盘满" => "Disk full",
+        "同步失败" => "Sync failure",
+        "原始（二进制） .bin + .idx" => "Raw binary .bin + .idx",
+        "字符串（UTF-8） .txt" => "UTF-8 text .txt",
+        "TX · 模拟写入" => "TX · mock",
+        "目标目录 · 运行时锁定" => "Folder · locked during recording",
+        "仅模拟，不写磁盘。原始数据和文本可能包含敏感内容。" => {
+            "Simulation only, no disk writes. Payloads may contain private data."
+        }
+        "已断开 · 保留日志与发送草稿，重连不自动补发。" => {
+            "Disconnected. Draft preserved; no automatic resend."
+        }
+        _ => v,
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn settings_clock_uses_one_instant() {
+        assert_eq!(
+            stamp(0, true, false, false, true),
+            "2026-12-13 13:25:18.427 UTC"
+        );
+        assert_eq!(
+            stamp(0, false, true, true, false),
+            "2026/12/13 09:25:18 PM +08"
+        );
+        assert!(stamp(10_000_000, false, false, false, true).starts_with("2026-12-14"));
+    }
+}

@@ -1,15 +1,17 @@
 //! Native transport workspace. Every callback captures its own session identity.
 use super::device_mock::{Mock, Panel, Session, matches_query, should_send, targets};
+use super::presentation::{stamp, tr};
 use super::profiles::{OptionKey, Profile};
 use super::recording::Phase;
 use crate::{JanusApp, ui::Tokens};
 use gpui_kit::{
-    AnyElement, AppContext, Context, Div, Entity, IntoElement, ParentElement, Styled,
-    UniformListScrollHandle, Window,
+    AnyElement, AppContext, Context, Div, Entity, FocusHandle, InteractiveElement, IntoElement,
+    ParentElement, Styled, UniformListScrollHandle, Window,
     base::input::{InputEvent, InputState, TextareaState},
     component::{
         Disableable,
         button::{Button, ButtonVariant, ButtonVariants},
+        checkbox::Checkbox,
         input::{Input, Textarea},
         label::Label,
     },
@@ -78,6 +80,7 @@ impl Editor {
 }
 
 struct Fields {
+    modal_focus: FocusHandle,
     draft: Entity<TextareaState>,
     filter: Entity<InputState>,
     scroll: UniformListScrollHandle,
@@ -361,6 +364,7 @@ impl DeviceWorkspace {
         self.fields.insert(
             id,
             Fields {
+                modal_focus: cx.focus_handle(),
                 draft,
                 filter,
                 config,
@@ -399,6 +403,7 @@ impl DeviceWorkspace {
                     | Action::Choose(_)
                     | Action::Record
                     | Action::Fault(_)
+                    | Action::Preflight
                     | Action::SaveFail
             )
         {
@@ -510,6 +515,8 @@ impl DeviceWorkspace {
                 }
             }
             Action::Config => {
+                let handle = f.modal_focus.clone();
+                w.on_next_frame(move |window, cx| window.focus(&handle, cx));
                 s.panel = Some(Panel::Config);
                 s.config_epoch = s.epoch;
                 s.staged = s.profile.clone();
@@ -548,6 +555,8 @@ impl DeviceWorkspace {
                 }
             }
             Action::Recorder => {
+                let handle = f.modal_focus.clone();
+                w.on_next_frame(move |window, cx| window.focus(&handle, cx));
                 s.panel = Some(Panel::Recorder);
                 s.error = ""
             }
@@ -579,6 +588,12 @@ impl DeviceWorkspace {
                     None => "磁盘满",
                 },
             ),
+            Action::Preflight => {
+                if !s.recording.locked() {
+                    s.recording.preflight = (s.recording.preflight + 1) % 4;
+                    s.error = ""
+                }
+            }
             Action::SaveFail => {
                 s.recording.stop();
                 s.recording.flush(false)
@@ -624,6 +639,7 @@ enum Action {
     Choose(usize),
     Record,
     Fault(Option<usize>),
+    Preflight,
     SaveFail,
 }
 type Cx<'a> = Context<'a, JanusApp>;
@@ -774,7 +790,16 @@ fn pick(k: &'static str, n: usize, label: &str, disabled: bool, cx: &mut Cx<'_>)
             cx.notify()
         }))
 }
-fn landing(ui: &DeviceWorkspace, k: &'static str, t: &Tokens, cx: &mut Cx<'_>) -> AnyElement {
+fn landing(
+    ui: &DeviceWorkspace,
+    k: &'static str,
+    t: &Tokens,
+    en: bool,
+    cx: &mut Cx<'_>,
+) -> AnyElement {
+    let pick = |k: &'static str, n: usize, label: &str, disabled: bool, cx: &mut Cx<'_>| {
+        pick(k, n, tr(en, label), disabled, cx)
+    };
     let default = Default::default();
     let l = ui.mock.land.get(k).unwrap_or(&default);
     let busy = l.pending.is_some();
@@ -785,7 +810,7 @@ fn landing(ui: &DeviceWorkspace, k: &'static str, t: &Tokens, cx: &mut Cx<'_>) -
         "mqtt" => "连接代理",
         _ => "设备",
     };
-    let mut bar = line().child(text(title, t.ink));
+    let mut bar = line().child(text(tr(en, title).to_owned(), t.ink));
     if matches!(k, "uart" | "ble") {
         bar = bar.child(pick(
             k,
@@ -976,7 +1001,7 @@ fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) 
             cx.notify()
         }))
 }
-fn panel(s: &Session, f: &Fields, t: &Tokens, cx: &mut Cx<'_>) -> AnyElement {
+fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
     let mut content = col()
         .p_4()
         .bg(rgb(t.surface))
@@ -984,7 +1009,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, cx: &mut Cx<'_>) -> AnyElement {
         .border_color(rgb(t.line))
         .rounded_lg()
         .max_w(px(610.));
-    let b = |act, n: &str, off, cx: &mut Cx<'_>| action(s, act, n, off, cx);
+    let b = |act, n: &str, off, cx: &mut Cx<'_>| action(s, act, tr(en, n), off, cx);
     if s.panel == Some(Panel::Config) {
         let (field, note) = match s.kind {
             "uart" => (
@@ -993,7 +1018,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, cx: &mut Cx<'_>) -> AnyElement {
             ),
             "ble" if s.native_ble() => (
                 "连接超时 · 1–120 秒",
-                "GATT · 读取 2A19 · 通知 FFF1 · 写入 FFF2 / FFF3",
+                "GATT · 按服务与特征实例选择读写，重连后重新发现",
             ),
             "ble" => ("控制串口波特率", "AT 命令 · CRLF · 异步事件独立显示"),
             "tcp" => ("端口 · 1–65535", "连接超时 5 s · 按行分帧 · 不自动补发"),
@@ -1004,7 +1029,12 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, cx: &mut Cx<'_>) -> AnyElement {
         };
         content = content
             .child(text(
-                format!("参数  /  {}  ·  {}", s.kind.to_uppercase(), s.name()),
+                format!(
+                    "{}  /  {}  ·  {}",
+                    tr(en, "参数"),
+                    s.kind.to_uppercase(),
+                    s.name()
+                ),
                 t.ink,
             ))
             .child(text(targets(s.kind)[s.target].detail, t.ink_muted))
@@ -1061,9 +1091,16 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, cx: &mut Cx<'_>) -> AnyElement {
     } else {
         let r = &s.recording;
         content = content
-            .child(text(format!("实时记录  /  {} · RX + TX", s.name()), t.ink))
             .child(text(
-                "仅模拟，不写磁盘。原始数据和文本可能包含敏感内容。",
+                format!(
+                    "{}  /  {} · RX + TX",
+                    if en { "Live recording" } else { "实时记录" },
+                    s.name()
+                ),
+                t.ink,
+            ))
+            .child(text(
+                tr(en, "仅模拟，不写磁盘。原始数据和文本可能包含敏感内容。").to_owned(),
                 t.warn,
             ));
         for (i, sink) in r.sinks.iter().enumerate() {
@@ -1074,12 +1111,18 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, cx: &mut Cx<'_>) -> AnyElement {
             };
             content = content.child(
                 line()
-                    .child(b(
-                        Action::Choose(i),
-                        &format!("{}  {format}", if sink.selected { "[x]" } else { "[ ]" }),
-                        r.locked(),
-                        cx,
-                    ))
+                    .child({
+                        let id = s.id;
+                        let epoch = s.epoch;
+                        Checkbox::new(format!("rec-{id}-{i}"))
+                            .label(tr(en, format))
+                            .checked(sink.selected)
+                            .disabled(r.locked())
+                            .on_change(cx.listener(move |app, _, w, cx| {
+                                app.devices_ui.action(id, epoch, Action::Choose(i), w, cx);
+                                cx.notify();
+                            }))
+                    })
                     .child(text(
                         format!(
                             "{:.2} KiB · 段 {} · 确认 #{}",
@@ -1094,11 +1137,28 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, cx: &mut Cx<'_>) -> AnyElement {
                 content = content.child(text(format!("{format}：{err}，存在缺口"), t.danger))
             }
         }
-        content = content.child(text("目标目录 · 运行时锁定", t.ink_muted));
+        content = content.child(text(
+            tr(en, "目标目录 · 运行时锁定").to_owned(),
+            t.ink_muted,
+        ));
         if r.locked() {
             content = content.child(text(r.folder.clone(), t.ink))
         } else {
             content = content.child(Input::new(&f.folder).aria_label("目标目录"))
+        }
+        if !r.locked() {
+            content = content.child(
+                line()
+                    .child(b(Action::Preflight, r.preflight_label(), false, cx))
+                    .child(text(
+                        if r.preflight > 0 {
+                            "未创建任何输出"
+                        } else {
+                            "仅模拟预检"
+                        },
+                        t.ink_muted,
+                    )),
+            );
         }
         if r.phase == Phase::Live {
             content = content.child(
@@ -1162,7 +1222,26 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, cx: &mut Cx<'_>) -> AnyElement {
                     ),
             );
     }
+    let modal = f.modal_focus.clone();
     div()
+        .track_focus(&f.modal_focus)
+        .tab_group()
+        .capture_key_down(move |e, window, cx| {
+            if e.keystroke.key == "tab" {
+                cx.stop_propagation();
+                for _ in 0..96 {
+                    if e.keystroke.modifiers.shift {
+                        window.focus_prev(cx)
+                    } else {
+                        window.focus_next(cx)
+                    }
+                    if modal.contains_focused(window, cx) {
+                        return;
+                    }
+                }
+                window.focus(&modal, cx)
+            }
+        })
         .w_full()
         .flex()
         .justify_center()
@@ -1171,13 +1250,13 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, cx: &mut Cx<'_>) -> AnyElement {
         .into_any_element()
 }
 
-fn terminal(s: &Session, f: &Fields, t: &Tokens, cx: &mut Cx<'_>) -> AnyElement {
+fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
     if s.panel.is_some() {
-        return panel(s, f, t, cx);
+        return panel(s, f, t, en, cx);
     }
-    let b = |act, n: &str, off, cx: &mut Cx<'_>| action(s, act, n, off, cx);
+    let b = |act, n: &str, off, cx: &mut Cx<'_>| action(s, act, tr(en, n), off, cx);
     let mut bar = line()
-        .child(text("收发记录", t.ink))
+        .child(text(tr(en, "收发记录").to_owned(), t.ink))
         .child(b(
             Action::Pause,
             if s.paused.is_some() {
@@ -1372,7 +1451,8 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, cx: &mut Cx<'_>) -> AnyElement 
         .bg(rgb(t.surface))
         .rounded_md();
     let log = if count == 0 {
-        log.p_3().child(text("等待模拟数据", t.ink_muted))
+        log.p_3()
+            .child(text(tr(en, "等待模拟数据").to_owned(), t.ink_muted))
     } else {
         log.child(
             uniform_list(
@@ -1406,16 +1486,18 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, cx: &mut Cx<'_>) -> AnyElement 
                                     .collect()
                             };
                             let prefix = if s.stamp {
-                                format!(
-                                    "{:02}:{:02}.{:03}",
-                                    row.time / 60000,
-                                    (row.time / 1000) % 60,
-                                    row.time % 1000
-                                )
+                                {
+                                    let p = app.preferences.applied();
+                                    stamp(row.time, p.utc, p.slash, p.twelve, p.millis)
+                                }
                             } else {
                                 String::new()
                             };
-                            let tag = if row.tx { "TX · 模拟写入" } else { "RX" };
+                            let tag = if row.tx {
+                                tr(en, "TX · 模拟写入")
+                            } else {
+                                "RX"
+                            };
                             Some(
                                 div()
                                     .flex()
@@ -1454,7 +1536,7 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, cx: &mut Cx<'_>) -> AnyElement 
     }
     if !s.online {
         page = page.child(text(
-            "已断开 · 保留日志与发送草稿，重连不自动补发。",
+            tr(en, "已断开 · 保留日志与发送草稿，重连不自动补发。").to_owned(),
             t.danger,
         ))
     }
@@ -1518,7 +1600,7 @@ pub fn render_workspace(
     ui: &DeviceWorkspace,
     kind: &str,
     theme: ThemeMode,
-    _language: Language,
+    language: Language,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
     let t = Tokens::for_theme(theme);
@@ -1532,9 +1614,9 @@ pub fn render_workspace(
     if let Some(id) = ui.active_tab(k)
         && let (Some(s), Some(fields)) = (ui.mock.sessions.get(&id), ui.fields.get(&id))
     {
-        return terminal(s, fields, &t, cx);
+        return terminal(s, fields, &t, language == Language::English, cx);
     }
-    landing(ui, k, &t, cx)
+    landing(ui, k, &t, language == Language::English, cx)
 }
 
 fn follow(f: &Fields) {

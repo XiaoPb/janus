@@ -287,3 +287,30 @@ fn history_restores_unsent_draft_without_resending() {
     assert_eq!(a.recall(false, "second".into()).unwrap(), "draft");
     assert_eq!(a.seq, 2);
 }
+
+// UI-09 · REC-01–06, E2E-01
+#[test]
+fn preflight_failures_do_not_create_partial_recordings() {
+    let mut s = Session::new(1, "tcp", 0);
+    s.recording.sinks[1].selected = true;
+    for failure in 1..=3 {
+        s.recording.preflight = failure;
+        assert!(s.recording.start(true).is_err());
+        assert_eq!(s.recording.serial, 0);
+        assert!(!s.recording.locked())
+    }
+    s.recording.preflight = 0;
+    s.recording.start(true).unwrap();
+    s.tick(100);
+    s.disconnect();
+    assert!(!s.can_send());
+    assert_eq!(s.recording.phase, Phase::Draining);
+    s.tick(200);
+    assert!(!s.online);
+    s.reconnect();
+    s.tick(300);
+    assert_eq!(s.recording.phase, Phase::Stopped);
+    s.recording.start(true).unwrap();
+    assert_eq!(s.recording.serial, 2);
+    assert_eq!(s.recording.sinks[0].bytes, 0)
+}

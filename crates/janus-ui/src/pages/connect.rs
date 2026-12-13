@@ -7,6 +7,7 @@
 mod device_mock;
 #[cfg(test)]
 mod mock_tests;
+mod presentation;
 mod profiles;
 mod recording;
 mod workspace;

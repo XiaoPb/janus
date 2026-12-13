@@ -23,6 +23,7 @@ pub(super) struct Recording {
     pub sinks: [Sink; 2],
     pub folder: String,
     pub serial: u64,
+    pub preflight: usize,
     pub close_requested: bool,
     pub sync_fault: bool,
 }
@@ -39,6 +40,7 @@ impl Default for Recording {
             ],
             folder: r"D:\Janus\Records".into(),
             serial: 0,
+            preflight: 0,
             close_requested: false,
             sync_fault: false,
         }
@@ -47,6 +49,14 @@ impl Default for Recording {
 impl Recording {
     pub fn locked(&self) -> bool {
         matches!(self.phase, Phase::Live | Phase::Waiting | Phase::Draining) || self.sync_fault
+    }
+    pub fn preflight_label(&self) -> &'static str {
+        [
+            "预检：就绪",
+            "预检：不可写",
+            "预检：容量不足",
+            "预检：文件冲突",
+        ][self.preflight]
     }
     pub fn start(&mut self, connected: bool) -> Result<(), &'static str> {
         if !connected || self.locked() {
@@ -60,6 +70,16 @@ impl Recording {
             || raw[2..].iter().any(|b| b"<>:|?*\"".contains(b))
         {
             return Err("请填写完整的 Windows 模拟目录");
+        }
+        if self.preflight > 0 {
+            return Err(self.preflight_label());
+        }
+        if self
+            .folder
+            .split(['/', '\\'])
+            .any(|part| part == ".." || part.chars().any(char::is_control))
+        {
+            return Err("目录不能含上级跳转或控制字符");
         }
         self.serial += 1;
         for s in &mut self.sinks {
