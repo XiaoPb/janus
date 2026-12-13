@@ -1213,13 +1213,12 @@ fn raw_table(
         .rounded_md()
         .overflow_hidden();
     let mut rows = raw_preview(file);
-    if let Some((bad, _)) = location {
-        if rows.last().is_some_and(|(last, _)| bad > *last) {
-            if let Some(line) = file.raw.lines().nth(bad - 1) {
-                rows.pop();
-                rows.push((bad, line));
-            }
-        }
+    if let Some((bad, _)) = location
+        && rows.last().is_some_and(|(last, _)| bad > *last)
+        && let Some(line) = file.raw.lines().nth(bad - 1)
+    {
+        rows.pop();
+        rows.push((bad, line));
     }
     for (i, line) in rows {
         if !file.header && i == skip.saturating_add(1) && width > 0 {
@@ -1424,16 +1423,15 @@ fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyEl
         let location = w.preview.error.as_ref().and_then(csv_location);
         if let Some(error) = &w.preview.error {
             let mut status = csv_status(error, en);
-            if w.file.header {
-                if let Some(name) = location
+            if w.file.header
+                && let Some(name) = location
                     .and_then(|(_, c)| fields.get(c - 1))
                     .filter(|name| !name.trim().is_empty())
-                {
-                    status.push_str(&format!(
-                        " · {}",
-                        name.trim().chars().take(32).collect::<String>()
-                    ));
-                }
+            {
+                status.push_str(&format!(
+                    " · {}",
+                    name.trim().chars().take(32).collect::<String>()
+                ));
             }
             panel = panel.child(
                 row()
