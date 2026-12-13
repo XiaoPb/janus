@@ -1274,6 +1274,7 @@ fn chart_canvas(
     let traces = project(data, c, t, overview);
     let range = c.range;
     let selected = c.selection;
+    let cursor = c.cursor.filter(|&x| !overview && (a..b).contains(&x));
     let bounds_ref = Rc::new(Cell::new(None::<Bounds<Pixels>>));
     let prepaint_bounds = Rc::clone(&bounds_ref);
     let down_bounds = Rc::clone(&bounds_ref);
@@ -1316,6 +1317,14 @@ fn chart_canvas(
                     win.paint_path(p, rgb(color));
                 }
             }
+            if let Some(x) = cursor {
+                let mut guide = PathBuilder::stroke(px(1.));
+                guide.move_to(pos(project(x), 0.));
+                guide.line_to(pos(project(x), 1.));
+                if let Ok(p) = guide.build() {
+                    win.paint_path(p, rgb(t.accent));
+                }
+            }
             if let Some((l, r)) = if overview { Some(range) } else { selected } {
                 let mut boxline = PathBuilder::stroke(px(2.));
                 for x in [l, r] {
@@ -1329,6 +1338,7 @@ fn chart_canvas(
         },
     )
     .size_full();
+    let move_bounds = Rc::clone(&bounds_ref);
     let wheel_bounds = Rc::clone(&bounds_ref);
     let handle = handle.clone();
     let pane = div().id(format!("plot-drag-{id}-{overview}"));
@@ -1336,6 +1346,33 @@ fn chart_canvas(
         pane
     } else {
         pane.track_focus(&handle)
+            .on_mouse_move(
+                cx.listener(move |app, event: &gpui_kit::MouseMoveEvent, _, cx| {
+                    let Some(x) = move_bounds
+                        .get()
+                        .and_then(|bounds| chart_x(bounds, event.position.x, (a, b)))
+                    else {
+                        return;
+                    };
+                    let x = x.min(b - 1);
+                    if let Some(doc) = app.plot_workspace.current_mut()
+                        && let Some(c) = doc.charts.get_mut(id)
+                        && c.cursor != Some(x)
+                    {
+                        c.cursor = Some(x);
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_hover(cx.listener(move |app, hovered: &bool, _, cx| {
+                if !*hovered
+                    && let Some(doc) = app.plot_workspace.current_mut()
+                    && let Some(c) = doc.charts.get_mut(id)
+                    && c.cursor.take().is_some()
+                {
+                    cx.notify();
+                }
+            }))
             .focus(move |s| s.border_1().border_color(rgb(t.accent)))
             .on_key_down(cx.listener(move |app, e: &KeyDownEvent, _, cx| {
                 if e.keystroke.modifiers.control
@@ -1368,7 +1405,9 @@ fn chart_canvas(
                 }),
             )
     };
-    pane.w_full()
+    let pane = pane
+        .relative()
+        .w_full()
         .h(px(if overview { 16. } else { c.height }))
         .bg(rgb(if overview { t.accent_soft } else { t.surface }))
         .on_mouse_down(
@@ -1453,8 +1492,45 @@ fn chart_canvas(
                 cx.notify();
             }),
         )
-        .child(draw)
-        .into_any_element()
+        .child(draw);
+    if let Some(x) = cursor {
+        let mut tip = div()
+            .absolute()
+            .top_1()
+            .rounded_md()
+            .px_2()
+            .py_1()
+            .text_size(px(11.))
+            .bg(rgb(t.surface))
+            .border_1()
+            .border_color(rgb(t.line))
+            .flex()
+            .flex_col()
+            .child(data.axis.display(x));
+        tip = if x - a < (b - a) / 2 {
+            tip.right_1()
+        } else {
+            tip.left_1()
+        };
+        for l in c.lines.iter().filter(|l| l.visible) {
+            let index = data.nearest(x, l.delta);
+            let raw = index
+                .and_then(|i| data.values[l.col][i])
+                .map(concise)
+                .unwrap_or_else(|| "—".into());
+            let stamp = index
+                .map(|i| data.axis.display(data.x[i]))
+                .unwrap_or_default();
+            let name = data.names[l.col].chars().take(16).collect::<String>();
+            tip = tip.child(
+                div()
+                    .text_color(rgb(channel_color(&t, l.col)))
+                    .child(format!("{name}   {raw}   ·   {stamp}")),
+            );
+        }
+        return pane.child(tip).into_any_element();
+    }
+    pane.into_any_element()
 }
 fn concise(v: f64) -> String {
     if !v.is_finite() {
@@ -1951,6 +2027,7 @@ fn render_chart(
                 )),
         );
     }
+    let mut adjustments = row().gap_1().w_full().bg(rgb(t.accent_soft));
     for line in &c.lines {
         let col = line.col;
         let tag = format!("{prefix}-{col}");
@@ -2086,7 +2163,7 @@ fn render_chart(
                 doc.output = Some(text);
             },
         ));
-        if c.tools || c.configure || c.offsets {
+        if c.tools || c.configure {
             body = body.child(bar);
         }
         if let Some(selection) = c.selection.filter(|_| line.visible) {
@@ -2100,12 +2177,20 @@ fn render_chart(
             let editing = w
                 .editor
                 .is_some_and(|edit| edit.chart == id && edit.col == col);
-            let mut editrow = row().child(button(
-                &format!("{tag}-minus"),
-                "−",
-                cx,
-                move |w, win, cx| w.bump(id, col, -1, win, cx),
-            ));
+            let mut editrow = row()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(color))
+                        .child(name.chars().take(14).collect::<String>()),
+                )
+                .child(button(
+                    &format!("{tag}-minus"),
+                    "−",
+                    cx,
+                    move |w, win, cx| w.bump(id, col, -1, win, cx),
+                ));
             if editing {
                 editrow = editrow.child(
                     div()
@@ -2163,7 +2248,9 @@ fn render_chart(
                 cx,
                 move |w, win, cx| w.bump(id, col, 1, win, cx),
             ));
-            if let Axis::Regular { hz } = axis {
+            if let Axis::Regular { hz } = axis
+                && (editing || line.delta != 0)
+            {
                 editrow =
                     editrow.child(label(format!("{:+.3} ms", line.delta as f64 * 1000. / hz)));
             }
@@ -2174,8 +2261,11 @@ fn render_chart(
                         .child(label(status(error, en))),
                 );
             }
-            body = body.child(editrow);
+            adjustments = adjustments.child(editrow);
         }
+    }
+    if c.offsets {
+        body = body.child(adjustments);
     }
     body.child(legend)
         .child(plot_frame(d, id, w, t, en, cx))

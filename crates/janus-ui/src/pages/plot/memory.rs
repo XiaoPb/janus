@@ -132,6 +132,23 @@ impl Dataset {
         }
         output
     }
+    // Return the original row, never an interpolated or display-decimated value.
+    pub fn nearest(&self, x: i64, delta: i64) -> Option<usize> {
+        let key = x as i128 - delta as i128;
+        let (lo, hi) = self.extent();
+        if !(lo as i128..hi as i128).contains(&key) {
+            return None;
+        }
+        let i = self.x.partition_point(|&value| (value as i128) < key);
+        if i == 0 {
+            return Some(0);
+        }
+        if i == self.x.len() || key - self.x[i - 1] as i128 <= self.x[i] as i128 - key {
+            Some(i - 1)
+        } else {
+            Some(i)
+        }
+    }
     pub fn slice_csv(&self, column: usize, (lo, hi): (i64, i64), delta: i64) -> String {
         let axis = match self.axis {
             Axis::Time { unix: true, .. } => "Timestamp",
@@ -562,6 +579,7 @@ pub(super) struct Chart {
     pub history: Vec<(i64, i64)>,
     pub error: Option<String>,
     pub selection: Option<(i64, i64)>,
+    pub cursor: Option<i64>,
     pub scale: f64,
 }
 impl Chart {
@@ -579,6 +597,7 @@ impl Chart {
             history: vec![],
             error: None,
             selection: None,
+            cursor: None,
             scale: 1.0,
         }
     }
@@ -917,6 +936,15 @@ mod tests {
             records("\"a,b\",\"quoted\nfield\"\r\n1,2", 1).unwrap()[1].0,
             3
         );
+    }
+    #[test]
+    fn shifted_hover_keeps_missing_points_and_original_coordinate() {
+        let data = fixture().parse().unwrap();
+        assert_eq!(data.nearest(0, 1), None);
+        assert_eq!(data.nearest(1, 1), Some(0));
+        assert_eq!(data.values[0][data.nearest(3, 1).unwrap()], None);
+        assert_eq!(data.nearest(3, -1), Some(4));
+        assert_eq!(data.nearest(3, i64::MIN), None);
     }
     #[test]
     fn raw_window_not_decimated() {
