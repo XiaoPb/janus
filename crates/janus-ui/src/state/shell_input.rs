@@ -4,6 +4,7 @@ use gpui_kit::*;
 use std::collections::VecDeque;
 
 pub(crate) struct ShellInput {
+    pub shell: FocusHandle,
     pub tab: FocusHandle,
     pub toggle: FocusHandle,
     pub modules: [FocusHandle; 9],
@@ -36,6 +37,7 @@ impl ShellInput {
             handle
         });
         Self {
+            shell: cx.focus_handle().tab_stop(false),
             tab: cx.focus_handle(),
             toggle: cx.focus_handle(),
             modules,

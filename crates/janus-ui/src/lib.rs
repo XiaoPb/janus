@@ -144,7 +144,7 @@ impl JanusApp {
         settings.set_font_size(startup.size);
         settings.set_data_path(startup.path.clone());
         theme::apply(cx, theme);
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search / 搜索"));
+        let search = cx.new(|cx| InputState::new(window, cx));
         cx.subscribe_in(
             &search,
             window,
@@ -991,6 +991,7 @@ pub fn run() {
                         }
                         let probe=state::layout::LayoutProbe::new(width,height);
                         app.update(cx,|m,_|m.layout_probe=Some(probe.clone()));
+                        handle.update(cx,|_,window,cx|state::keyboard_smoke::initial_search(&app,window,cx)).expect("initial search");
                         let mut draws = 0;
                         for compact in [false, true] {
                             for route in Route::ALL {

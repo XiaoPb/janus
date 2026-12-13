@@ -112,7 +112,9 @@ impl JanusApp {
         if self.searching {
             self.input.previous_focus = window.focused(cx);
             self.reset_search_cursor();
+            let label = self.search_label();
             self.search.update(cx, |input, cx| {
+                input.set_placeholder(label, window, cx);
                 input.set_value("", window, cx);
                 input.focus(window, cx);
             });
@@ -207,6 +209,11 @@ impl JanusApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        // Without a focused child GPUI dispatches only to the kit window root,
+        // outside our capture path. Keep the fallback out of the tab order.
+        if window.focused(cx).is_none() && !self.searching && !self.shell_locked() {
+            self.input.shell.focus(window, cx);
+        }
         let t = self.ui_tokens();
         let status = if self.route.is_device() {
             self.devices_ui.status(self.route.key(), self.language)
@@ -236,6 +243,7 @@ impl JanusApp {
         };
         div()
             .id("janus-shell")
+            .track_focus(&self.input.shell)
             .size_full()
             .flex()
             .flex_col()

@@ -13,6 +13,28 @@ fn press(window: &mut Window, cx: &mut App, key: &'static str) {
     draw(window, cx);
 }
 
+pub(crate) fn initial_search(app: &Entity<JanusApp>, window: &mut Window, cx: &mut App) {
+    draw(window, cx);
+    press(window, cx, "ctrl-k");
+    assert!(app.read(cx).searching, "Ctrl+K before any child gets focus");
+    press(window, cx, "escape");
+    assert!(!app.read(cx).searching);
+    assert!(app.read(cx).input.shell.is_focused(window));
+    window.blur(cx);
+    draw(window, cx);
+    press(window, cx, "ctrl-k");
+    assert!(app.read(cx).searching, "Ctrl+K after losing child focus");
+    assert!(
+        app.read(cx)
+            .input
+            .search_dialog
+            .contains_focused(window, cx)
+    );
+    press(window, cx, "escape");
+    assert!(app.read(cx).input.shell.is_focused(window));
+    eprintln!("JANUS_KEYBOARD startup_search=ok unfocused_search=ok");
+}
+
 pub(crate) fn exercise(app: &Entity<JanusApp>, window: &mut Window, cx: &mut App) {
     assert!(app.read(cx).is_mock());
 
@@ -209,6 +231,8 @@ pub(crate) fn exercise(app: &Entity<JanusApp>, window: &mut Window, cx: &mut App
                 });
                 draw(window, cx);
                 assert!(app.read(cx).shell_locked());
+                press(window, cx, "ctrl-k");
+                assert!(!app.read(cx).searching, "search blocked by device modal");
                 press(window, cx, "ctrl-tab");
                 press(window, cx, "ctrl-f4");
                 assert_eq!(app.read(cx).tabs().selected, Some(active));

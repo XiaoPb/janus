@@ -66,10 +66,18 @@ impl JanusApp {
         true
     }
 
+    pub(super) fn search_label(&self) -> &'static str {
+        if self.language == Language::English {
+            "Find module"
+        } else {
+            "搜索页面"
+        }
+    }
+
     pub(super) fn search_overlay(&self, t: ui::Tokens, cx: &Context<Self>) -> Div {
         let routes = self.matches(self.search.read(cx).value().as_ref());
         let en = self.language == Language::English;
-        let label = if en { "Find module" } else { "搜索页面" };
+        let label = self.search_label();
         let empty = if en {
             "No matching pages"
         } else {
