@@ -2,7 +2,7 @@ use crate::{
     JanusApp, Route,
     components::app_icon::{Icon, IconId},
 };
-use gpui_kit::*;
+use gpui_kit::{prelude::FluentBuilder, *};
 use janus_services::Language;
 
 fn shortcut_columns(inner: f32, en: bool, font: u8, count: usize) -> usize {
@@ -69,6 +69,51 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
         .flex_col()
         .p_3()
         .gap_4();
+    // Keep the example above wrapped shortcut rows on short or narrow windows.
+    let compact_example = !wide || window.viewport_size().height < px(650.);
+    let mut example_link = (no_recents && !app.record_picker).then(|| {
+        let open_example = |this: &mut JanusApp, cx: &mut Context<JanusApp>| {
+            this.goto(Route::Plot);
+            this.plot_workspace.open_example();
+            cx.notify();
+        };
+        let example = word("示例记录", "Example waveform");
+        div()
+            .id("welcome-example")
+            .role(Role::Button)
+            .tab_index(0)
+            .aria_label(example)
+            .cursor_pointer()
+            .rounded_md()
+            .px_2()
+            .py_1()
+            .text_sm()
+            .text_color(rgb(t.accent))
+            .hover(move |s| s.bg(rgb(t.surface_hover)))
+            .focus(move |s| s.bg(rgb(t.accent_soft)))
+            .child(example)
+            .on_click(cx.listener(move |this, _, _, cx| open_example(this, cx)))
+            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
+                if matches!(e.keystroke.key.as_str(), "space" | "enter") && !e.is_held {
+                    open_example(this, cx);
+                    cx.stop_propagation();
+                }
+            }))
+    });
+    let mut title = div()
+        .text_2xl()
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(heading);
+    if compact_example && let Some(link) = example_link.take() {
+        title = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .items_center()
+            .justify_between()
+            .child(title)
+            .child(link);
+    }
     let welcome = div()
         .flex()
         .flex_col()
@@ -79,12 +124,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
         .border_color(rgb(t.line))
         .bg(rgb(t.surface))
         .p(px(welcome_pad))
-        .child(
-            div()
-                .text_2xl()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(heading),
-        )
+        .child(title)
         .child(
             div()
                 .text_color(rgb(t.ink_muted))
@@ -314,19 +354,13 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
     };
     let mut recent = section(word("最近使用", "Recent in this session")).flex_1();
     if no_recents {
-        let open_example = |this: &mut JanusApp, cx: &mut Context<JanusApp>| {
-            this.goto(Route::Plot);
-            this.plot_workspace.open_example();
-            cx.notify();
-        };
-        let example = word("示例记录", "Example waveform");
         recent = recent.child(
             div()
                 .flex_1()
                 .flex()
                 .flex_col()
                 .items_center()
-                .justify_center()
+                .when(!compact_example, |body| body.justify_center())
                 .gap_2()
                 .child(
                     div()
@@ -337,29 +371,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
                     "打开文件或创建连接后，可从这里继续。",
                     "Open a file or connect a device to continue here later.",
                 )))
-                .child(
-                    div()
-                        .id("welcome-example")
-                        .role(Role::Button)
-                        .tab_index(0)
-                        .aria_label(example)
-                        .cursor_pointer()
-                        .rounded_md()
-                        .px_2()
-                        .py_1()
-                        .text_sm()
-                        .text_color(rgb(t.accent))
-                        .hover(move |s| s.bg(rgb(t.surface_hover)))
-                        .focus(move |s| s.bg(rgb(t.accent_soft)))
-                        .child(example)
-                        .on_click(cx.listener(move |this, _, _, cx| open_example(this, cx)))
-                        .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
-                            if matches!(e.keystroke.key.as_str(), "space" | "enter") && !e.is_held {
-                                open_example(this, cx);
-                                cx.stop_propagation();
-                            }
-                        })),
-                ),
+                .children(example_link),
         );
     }
     for (i, path) in paths.into_iter().take(4).enumerate() {
