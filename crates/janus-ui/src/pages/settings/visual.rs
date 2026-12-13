@@ -622,7 +622,7 @@ pub(super) fn about(
     locale: &'static str,
     summary: String,
     cx: &mut Cx<'_>,
-) -> Div {
+) -> (Div, Div) {
     let w = |z, e| word(locale == "en", z, e);
     let l = |k| labels(locale, k);
     static LOGO: std::sync::OnceLock<std::sync::Arc<Image>> = std::sync::OnceLock::new();
@@ -632,6 +632,7 @@ pub(super) fn about(
             include_bytes!("../../../../../assets/icons/app_icon_128.png").to_vec(),
         ))
     });
+    let focus = p.diagnostic_focus.get_or_init(|| cx.focus_handle()).clone();
     let license = Button::new("license")
         .label(l("prefs_apache_2_0_view_license"))
         .outline()
@@ -760,22 +761,27 @@ pub(super) fn about(
                 .children((!p.summary).then(|| glyph(IconId::Expand, t.ink)))
                 .child(
                     Button::new("diagnostics")
+                        .track_focus(&focus)
+                        .aria_expanded(p.summary)
                         .label(if p.summary {
                             w("收起", "Hide")
                         } else {
                             w("诊断摘要", "Diagnostics")
                         })
                         .ghost()
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.preferences.summary = !app.preferences.summary;
-                            app.preferences.transfer = None;
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.preferences.toggle_diagnostics();
+                            // Preserve the same disclosure target across Hide/Show;
+                            // Tab reaches Copy next, without activating it.
+                            window.focus(&focus, cx);
                             cx.notify()
                         })),
                 ),
         ));
-    result
-        .child(caption(w("更新与帮助", "Updates and help")))
-        .child(info)
+    (
+        result.child(caption(w("更新与帮助", "Updates and help"))),
+        info,
+    )
 }
 #[inline(never)]
 pub(super) fn locations(p: &Preferences, t: Tokens, locale: &'static str, cx: &mut Cx<'_>) -> Div {

@@ -9,6 +9,7 @@ use crate::{
     JanusApp, Route,
     ui::{Tokens, card, kv_row},
 };
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     base::{
         Disableable,
@@ -35,6 +36,8 @@ pub struct Preferences {
     edits: appearance::Edits,
     version_copied: bool,
     summary: bool,
+    about_scroll: ScrollHandle,
+    diagnostic_focus: std::cell::OnceCell<FocusHandle>,
     transfer: Option<&'static str>,
     license: bool,
     update_info: bool,
@@ -60,7 +63,21 @@ impl Values {
         self.custom_accent.unwrap_or(visual::COLORS[self.accent])
     }
 }
+// The About scroll container has three direct children: product header,
+// updates/feedback (including its optional preview), and file locations.
+const ABOUT_FEEDBACK: usize = 1;
+
 impl Preferences {
+    fn toggle_diagnostics(&mut self) {
+        self.summary = !self.summary;
+        self.transfer = None;
+        if self.summary {
+            // GPUI consumes this on the next layout, only moving as far as
+            // required. Never request it from render or after ordinary scrolling.
+            self.about_scroll.scroll_to_item(ABOUT_FEEDBACK);
+        }
+    }
+
     pub fn stage_scene(&mut self, scene: &str) -> bool {
         self.state.section = match scene {
             "settings" | "settings-custom" => Appearance,
@@ -543,7 +560,8 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                 std::env::consts::OS,
                 context.mock(),
             );
-            let mut body = visual::about(prefs, *t, locale, summary.clone(), cx);
+            let (header, updates) = visual::about(prefs, *t, locale, summary.clone(), cx);
+            let mut body = div().flex().flex_col().gap_2().flex_none().child(updates);
             if prefs.summary {
                 body = body
                         .child(note(t, summary.clone()))
@@ -569,8 +587,19 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                     body = body.child(note(t, status));
                 }
             }
-            body.child(visual::locations(prefs, *t, locale, cx))
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(header.flex_none())
+                .child(body)
+                .child(visual::locations(prefs, *t, locale, cx).flex_none())
         }),
+    };
+    let contents = match section {
+        About => body,
+        Appearance | Language => div().child(body),
+        _ => div().child(card(t, None, body.into_any_element())),
     };
     let mut content = div()
         .flex_1()
@@ -584,7 +613,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
         .min_h_0()
         .child(head.flex_shrink_0())
         .child(
-            div()
+            contents
                 .id((
                     "settings-body",
                     section as usize * 2 + usize::from(prefs.advanced),
@@ -592,11 +621,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .child(if matches!(section, Appearance | Language | About) {
-                    body
-                } else {
-                    card(t, None, body.into_any_element())
-                }),
+                .when(section == About, |el| el.track_scroll(&prefs.about_scroll)),
         );
     if editable {
         let invalid = section == Appearance && prefs.edits.invalid();
@@ -685,6 +710,22 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
 #[cfg(test)]
 mod localization_tests {
     use super::labels;
+    #[test]
+    fn diagnostics_clear_old_copy_status_and_do_not_change_settings() {
+        let mut prefs = super::Preferences::default();
+        assert!(prefs.stage_scene("settings-about"));
+        let before = prefs.state.draft.clone();
+        prefs.transfer = Some("old");
+        prefs.toggle_diagnostics();
+        assert!(prefs.summary);
+        assert!(prefs.transfer.is_none());
+        prefs.transfer = Some("copied");
+        prefs.toggle_diagnostics();
+        assert!(!prefs.summary);
+        assert!(prefs.transfer.is_none());
+        assert_eq!(prefs.state.section, super::About);
+        assert_eq!(prefs.state.draft, before);
+    }
     #[test]
     fn capture_routes_include_preset_editor() {
         let mut prefs = super::Preferences::default();
