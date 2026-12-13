@@ -129,6 +129,76 @@ pub(super) fn tr(english: bool, v: &str) -> &str {
         "记录" => "Record",
         "收起选项" => "Hide",
         "显示选项" => "Display",
+        "输入发送内容" => "Enter a message",
+        "查找 · TX / RX / 文本 / HEX" => "Find · TX / RX / Text / HEX",
+        "HEX 需要完整字节" => "Enter complete HEX bytes (two digits per byte).",
+        "内容为空" => "Enter a message first.",
+        "会话或发送目标未就绪" => "Session or target not ready.",
+        "发布主题不能为空或包含通配符" => "Enter a publish topic without wildcards.",
+        "单次模拟发送最多 4096 字节" => "Send up to 4096 bytes per mock message.",
+        "超出当前 MTU 的单次写入上限，未发送" => {
+            "Write exceeds the current MTU limit. Nothing sent."
+        }
+        "确认超时 · 结果未知，不自动重发" => {
+            "Acknowledgement timed out. Result unknown; no automatic retry."
+        }
+        "已提交 · QoS 0 无确认" => "Submitted · QoS 0 has no acknowledgement",
+        "已收到 PUBACK · 非业务应答" => "PUBACK received · Not an application reply",
+        "已收到 PUBCOMP · 非业务应答" => "PUBCOMP received · Not an application reply",
+        "代理已确认 · 非业务应答" => "Broker acknowledged · Not an application reply",
+        "ATT 写响应 · 非业务应答" => "ATT write response · Not an application reply",
+        "AT 应答 · OK" => "AT response · OK",
+        "已写入 · 业务结果未知" => "Written · Application result unknown",
+        "已降级" => "downgraded",
+        "已确认" => "confirmed",
+        "未授权" => "denied",
+        "等待 SUBACK" => "pending",
+        "返回基础参数" => "Basic settings",
+        "高级参数" => "Advanced settings",
+        "波特率 · 1–4000000" => "Baud rate · 1–4000000",
+        "1.5 停止位仅支持 5 数据位 · 硬件流控接管 RTS" => {
+            "1.5 stop bits require 5 data bits · Hardware flow controls RTS"
+        }
+        "连接超时 · 1–120 秒" => "Connection timeout · 1–120 s",
+        "GATT · 按服务与特征实例选择读写，重连后重新发现" => {
+            "GATT · Select a service and characteristic. Rediscover after reconnecting."
+        }
+        "控制串口波特率" => "Control port baud rate",
+        "AT 命令 · CRLF · 异步事件独立显示" => {
+            "AT commands · CRLF · Separate asynchronous events"
+        }
+        "端口 · 1–65535" => "Port · 1–65535",
+        "发布主题 · 不允许通配符" => "Publish topic · No wildcards",
+        "身份与 TLS · 系统凭据引用 · 不记录密码或私钥" => {
+            "Identity & TLS · System credentials · No password or private key logging"
+        }
+        "证书链与主机名校验 · 系统信任库" => {
+            "Verify certificate chain and hostname · System trust store"
+        }
+        "明文模式不可携带身份凭据" => "Plaintext connections cannot use credentials.",
+        "超时与分帧 · LF 最大 4096 B · 原始块保留读取边界" => {
+            "Timeout & framing · LF limit 4096 B · Raw mode preserves read boundaries"
+        }
+        "TCP 读取边界不是消息边界，断线不补发。" => {
+            "TCP reads are not messages. No automatic resend after disconnect."
+        }
+        "流控与分帧 · LF 最大 4096 B · 切换分帧清除半帧" => {
+            "Flow & framing · LF limit 4096 B · Changing framing discards partial frames"
+        }
+        "配置草稿 · 未建立连接" => "Draft settings · Not connected",
+        "当前：" => "Current: ",
+        "超时" => "Timeout",
+        "心跳" => "Keep alive",
+        "保活 开" => "Keepalive on",
+        "保活 关" => "Keepalive off",
+        "TLS 开" => "TLS on",
+        "TLS 关" => "TLS off",
+        "写入与通知" => "Writes & notifications",
+        "单次上限" => "Write limit",
+        "PHY 由系统管理" => "System-managed PHY",
+        "放弃未应用的参数修改？" => "Discard unapplied changes?",
+        "数值超出允许范围，请检查参数" => "Value out of range. Check the settings.",
+        "会话已变化，请重新打开参数" => "Session changed. Reopen settings.",
         "参数" => "Settings",
         "重连" => "Reconnect",
         "断开" => "Disconnect",

@@ -1967,6 +1967,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                 "TLS 证书与主机名校验 · 身份凭据 ••••••",
             ),
         };
+        let field = tr(en, field);
         content = content.child(b(
             Action::Advanced,
             if f.tools.advanced {
@@ -1982,9 +1983,12 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                 "ble" if s.native_ble() => content
                     .child(text(
                         format!(
-                            "写入与通知 · MTU {} · 单次上限 {} B · PHY 由系统管理",
+                            "{} · MTU {} · {} {} B · {}",
+                            tr(en, "写入与通知"),
                             s.mtu(),
-                            s.mtu() - 3
+                            tr(en, "单次上限"),
+                            s.mtu() - 3,
+                            tr(en, "PHY 由系统管理")
                         ),
                         t.accent,
                     ))
@@ -1995,25 +1999,28 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                     ),
                 "mqtt" => content
                     .child(text(
-                        "身份与 TLS · 系统凭据引用 · 不记录密码或私钥",
+                        tr(en, "身份与 TLS · 系统凭据引用 · 不记录密码或私钥"),
                         t.accent,
                     ))
                     .child(text(
                         if s.staged.tls {
-                            "证书链与主机名校验 · 系统信任库"
+                            tr(en, "证书链与主机名校验 · 系统信任库")
                         } else {
-                            "明文模式不可携带身份凭据"
+                            tr(en, "明文模式不可携带身份凭据")
                         },
                         t.warn,
                     )),
                 "tcp" => content
                     .child(text(
-                        "超时与分帧 · LF 最大 4096 B · 原始块保留读取边界",
+                        tr(en, "超时与分帧 · LF 最大 4096 B · 原始块保留读取边界"),
                         t.accent,
                     ))
-                    .child(text("TCP 读取边界不是消息边界，断线不补发。", t.ink_muted)),
+                    .child(text(
+                        tr(en, "TCP 读取边界不是消息边界，断线不补发。"),
+                        t.ink_muted,
+                    )),
                 _ => content.child(text(
-                    "流控与分帧 · LF 最大 4096 B · 切换分帧清除半帧",
+                    tr(en, "流控与分帧 · LF 最大 4096 B · 切换分帧清除半帧"),
                     t.accent,
                 )),
             };
@@ -2024,40 +2031,45 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                     "{}  /  {}  ·  {}",
                     tr(en, "参数"),
                     s.kind.to_uppercase(),
-                    s.name()
+                    tr(en, s.name())
                 ),
                 t.ink,
             ))
             .child(text(
                 if targets(s.kind)[s.target].failure.is_some() {
-                    "配置草稿 · 未建立连接"
+                    tr(en, "配置草稿 · 未建立连接")
                 } else {
-                    targets(s.kind)[s.target].detail
+                    tr(en, targets(s.kind)[s.target].detail)
                 },
                 t.ink_muted,
             ))
             .child(text(
                 match s.kind {
                     "tcp" => format!(
-                        "{}:{} · 超时 {} s · {}",
+                        "{}:{} · {} {} s · {}",
                         s.profile.host,
                         s.profile.port,
+                        tr(en, "超时"),
                         s.profile.seconds,
-                        s.profile.caption(OptionKey::Keepalive)
+                        tr(en, &s.profile.caption(OptionKey::Keepalive))
                     ),
                     "mqtt" => format!(
-                        "{}:{} · {} · 心跳 {} s · {}",
+                        "{}:{} · {} · {} {} s · {}",
                         s.profile.host,
                         s.profile.port,
                         s.profile.client,
+                        tr(en, "心跳"),
                         s.profile.seconds,
-                        s.profile.caption(OptionKey::Tls)
+                        tr(en, &s.profile.caption(OptionKey::Tls))
                     ),
-                    _ => note.to_owned(),
+                    _ => tr(en, note).to_owned(),
                 },
                 t.ink_muted,
             ))
-            .child(text(format!("{field}    当前：{}", s.applied), t.ink))
+            .child(text(
+                format!("{field}    {}{}", tr(en, "当前："), s.applied),
+                t.ink,
+            ))
             .child(Input::new(&f.config).aria_label(field))
             .child(profile_form::session_controls(s, f, en, cx))
             .child(text(
@@ -2956,7 +2968,7 @@ fn terminal(
         let mut results = terminal_row();
         for (i, r) in s.subscriptions.iter().enumerate() {
             let filter = &r.filter;
-            let state = r.status();
+            let state = tr(en, r.status());
             results = results.child(tool(
                 Action::Remove(i),
                 &format!(
@@ -3069,7 +3081,7 @@ fn terminal(
     }
     if !s.receipt.is_empty() {
         let notice = text(
-            s.receipt,
+            tr(en, s.receipt),
             if s.receipt.contains("超时") {
                 t.warn
             } else {
@@ -3468,7 +3480,7 @@ mod defaults_tests {
             s.stamp = false;
             s.ingest(1, true, b"outgoing".to_vec(), 0, "a".into());
             s.rx_only = true;
-            assert_eq!(log_text(&s, "", |_| unreachable!()).text, "");
+            assert_eq!(log_text(&s, "", false, |_| unreachable!()).text, "");
             s.ingest(
                 1,
                 false,
@@ -3477,21 +3489,21 @@ mod defaults_tests {
                 "b".into(),
             );
             let before = (s.rx, s.tx, s.seq, s.lines.len());
-            let rx = log_text(&s, "", |_| unreachable!()).text;
+            let rx = log_text(&s, "", false, |_| unreachable!()).text;
             assert!(rx.ends_with("中🙂\n世界"));
             assert!(!rx.contains("TX") && !rx.contains("RX") && !rx.contains("outgoing"));
             assert_eq!(export_sample(&s, "tx").0, 0);
             assert_eq!(export_sample(&s, "").0, 1);
             s.rx_only = false;
             s.stamp = true;
-            let mixed = log_text(&s, "", |t| format!("clock{t}")).text;
+            let mixed = log_text(&s, "", false, |t| format!("clock{t}")).text;
             assert!(mixed.starts_with("clock0  TX  "));
             assert!(mixed.contains("outgoing\nclock1  RX  "));
             assert_eq!(before, (s.rx, s.tx, s.seq, s.lines.len()));
             s.display_hex = true;
             s.ingest(1, false, vec![0xab; 256], 2, "stream".into());
             assert_eq!(
-                log_text(&s, "rx", |_| String::new())
+                log_text(&s, "rx", false, |_| String::new())
                     .text
                     .matches("AB")
                     .count(),

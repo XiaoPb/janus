@@ -10,6 +10,7 @@ const VIEW_BYTES: usize = 1024 * 1024;
 
 #[derive(PartialEq, Eq)]
 struct Format {
+    english: bool,
     query: String,
     rx_only: bool,
     hex: bool,
@@ -21,7 +22,6 @@ struct Key {
     format: Format,
     first: Option<u64>,
     last: Option<u64>,
-    english: bool,
     wrap: bool,
 }
 
@@ -33,7 +33,12 @@ pub(super) struct Projection {
     limited: bool,
 }
 
-pub(super) fn log_text(s: &Session, query: &str, clock: impl Fn(u64) -> String) -> Projection {
+pub(super) fn log_text(
+    s: &Session,
+    query: &str,
+    english: bool,
+    clock: impl Fn(u64) -> String,
+) -> Projection {
     let rows = log_filter(s, query);
     let matches = rows.as_ref().map_or_else(
         || s.paused.as_ref().map_or(s.lines.len(), Vec::len),
@@ -59,7 +64,21 @@ pub(super) fn log_text(s: &Session, query: &str, clock: impl Fn(u64) -> String) 
             line.push_str(if row.tx { "TX  " } else { "RX  " });
         }
         if matches!(s.kind, "ble" | "mqtt") {
-            let _ = write!(line, "{}  ", row.route);
+            // Translate only the synthetic RX suffix, never topic names, TX or payload bytes.
+            let suffix = (english && s.kind == "mqtt" && !row.tx)
+                .then(|| row.route.rsplit_once(" · "))
+                .flatten();
+            match suffix {
+                Some((topic, "新消息")) => {
+                    let _ = write!(line, "{topic} · New message  ");
+                }
+                Some((topic, "保留消息")) => {
+                    let _ = write!(line, "{topic} · Retained  ");
+                }
+                _ => {
+                    let _ = write!(line, "{}  ", row.route);
+                }
+            }
         }
         if s.display_hex {
             for (j, b) in row.data.iter().take(VIEW_BYTES / 3 + 1).enumerate() {
@@ -246,7 +265,20 @@ impl DeviceWorkspace {
             return;
         };
         let p = prefs.applied();
-        let english = p.english;
+        // Match the shell locale, including screenshot overrides and live changes.
+        let english = self.search_language == Some(Language::English);
+        if f.log
+            .key
+            .as_ref()
+            .is_none_or(|k| k.format.english != english)
+        {
+            f.draft.update(cx, |state, cx| {
+                state.set_placeholder(tr(english, "输入发送内容"), window, cx)
+            });
+            f.query.update(cx, |state, cx| {
+                state.set_placeholder(tr(english, "查找 · TX / RX / 文本 / HEX"), window, cx)
+            });
+        }
         let query = if f.tools.finding {
             f.query.read(cx).value().trim().to_owned()
         } else {
@@ -255,6 +287,7 @@ impl DeviceWorkspace {
         let n = s.paused.as_ref().map_or(s.lines.len(), Vec::len);
         let key = Key {
             format: Format {
+                english,
                 query,
                 rx_only: s.rx_only,
                 hex: s.display_hex,
@@ -263,7 +296,6 @@ impl DeviceWorkspace {
             first: current_row(s, 0).map(|r| r.seq),
             last: current_row(s, n.saturating_sub(1)).map(|r| r.seq),
             wrap: s.wrap,
-            english,
         };
         let log = &mut f.log;
         let latest = std::mem::take(&mut log.latest);
@@ -294,7 +326,7 @@ impl DeviceWorkspace {
         if selected && log.holding {
             return;
         }
-        let projection = log_text(s, &key.format.query, |time| {
+        let projection = log_text(s, &key.format.query, english, |time| {
             let full = stamp(time, p.utc, p.slash, p.twelve, p.millis);
             full.split_once(' ')
                 .and_then(|(_, time)| time.rsplit_once(' '))
@@ -328,8 +360,7 @@ impl DeviceWorkspace {
         log.matches = projection.matches;
         log.first = projection.first;
         log.limited = projection.limited;
-        let placeholder_changed =
-            !same_format || log.key.as_ref().is_none_or(|k| k.english != english);
+        let placeholder_changed = !same_format;
         log.key = Some(key);
         if !changed && !wrap_changed && !latest && !resume && !placeholder_changed {
             return;
@@ -635,16 +666,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mqtt_locale_changes_only_the_mock_rx_annotation() {
+        let mut s = Session::new(1, "mqtt", 0);
+        s.stamp = false;
+        for tx in [false, true] {
+            s.ingest(
+                s.epoch,
+                tx,
+                "新消息".as_bytes().to_vec(),
+                0,
+                "设备 · 新消息".into(),
+            );
+        }
+        let en = log_text(&s, "", true, |_| unreachable!()).text;
+        assert!(en.contains("RX  设备 · New message  新消息"));
+        assert!(en.contains("TX  设备 · 新消息  新消息"));
+        assert!(
+            !log_text(&s, "", false, |_| unreachable!())
+                .text
+                .contains("New message")
+        );
+    }
+
+    #[test]
     fn bounded_tail_keeps_newest_complete_records_and_marks_truncation() {
         let mut s = Session::new(1, "uart", 0);
         s.stamp = false;
         s.rx_only = true;
         let huge = "🙂".repeat(VIEW_BYTES / 4 + 3);
         s.ingest(s.epoch, false, huge.into_bytes(), 0, "".into());
-        let giant = log_text(&s, "", |_| unreachable!());
+        let giant = log_text(&s, "", false, |_| unreachable!());
         assert!(giant.limited && giant.text.len() <= VIEW_BYTES && giant.text.ends_with('…'));
         s.ingest(s.epoch, false, b"recent".to_vec(), 0, "".into());
-        let tail = log_text(&s, "", |_| unreachable!());
+        let tail = log_text(&s, "", false, |_| unreachable!());
         assert_eq!(tail.text, "recent");
         assert!(tail.limited);
         assert_eq!(tail.matches, 2);
