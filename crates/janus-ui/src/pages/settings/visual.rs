@@ -640,6 +640,7 @@ pub(super) fn about(
             cx.notify()
         }));
     let header = div()
+        .w_full()
         .flex()
         .items_center()
         .gap_4()
@@ -647,6 +648,8 @@ pub(super) fn about(
         .child(img(image.clone()).size(px(64.)).flex_shrink_0())
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -656,28 +659,34 @@ pub(super) fn about(
                         .font_weight(FontWeight::BOLD)
                         .child("Janus"),
                 )
-                .child(div().text_sm().child(w(
+                .child(div().w_full().whitespace_normal().text_sm().child(w(
                     "用于设备调试、协议解析与波形分析的 Windows 工作台",
                     "A Windows workspace for device debugging, protocols and waveform analysis.",
                 )))
                 .child(note(&t, summary))
                 .child(
-                    div().flex().flex_wrap().gap_2().child(license).child(
-                        Button::new("copy-version")
-                            .outline()
-                            .label(if p.version_copied {
-                                w("已请求复制版本", "Copy requested")
-                            } else {
-                                w("复制版本", "Copy version")
-                            })
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    concat!("Janus ", env!("CARGO_PKG_VERSION")).to_owned(),
-                                ));
-                                app.preferences.version_copied = true;
-                                cx.notify();
-                            })),
-                    ),
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(license)
+                        .child(
+                            Button::new("copy-version")
+                                .outline()
+                                .label(if p.version_copied {
+                                    w("已请求复制版本", "Copy requested")
+                                } else {
+                                    w("复制版本", "Copy version")
+                                })
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        concat!("Janus ", env!("CARGO_PKG_VERSION")).to_owned(),
+                                    ));
+                                    app.preferences.version_copied = true;
+                                    cx.notify();
+                                })),
+                        ),
                 ),
         );
     let mut result = div().flex().flex_col().gap_2().child(header);
@@ -700,12 +709,12 @@ pub(super) fn about(
         div()
             .flex()
             .items_center()
-            .child(glyph(IconId::Expand, t.ink))
+            .children((!p.update_info).then(|| glyph(IconId::Expand, t.ink)))
             .child(
                 Button::new("update-details")
                     .ghost()
                     .label(if p.update_info {
-                        w("收起  ∧", "Hide  ∧")
+                        w("收起", "Hide")
                     } else {
                         w("未接入", "Unavailable")
                     })
@@ -748,11 +757,11 @@ pub(super) fn about(
             div()
                 .flex()
                 .items_center()
-                .child(glyph(IconId::Expand, t.ink))
+                .children((!p.summary).then(|| glyph(IconId::Expand, t.ink)))
                 .child(
                     Button::new("diagnostics")
                         .label(if p.summary {
-                            w("收起  ∧", "Hide  ∧")
+                            w("收起", "Hide")
                         } else {
                             w("诊断摘要", "Diagnostics")
                         })
