@@ -56,6 +56,28 @@ impl Values {
     }
 }
 impl Preferences {
+    /// Select only pages that have an actual implementation. The custom preset
+    /// editor is not equivalent to expanding the high-contrast preference.
+    pub fn stage_scene(&mut self, scene: &str) -> bool {
+        self.state.section = match scene {
+            "settings" => Appearance,
+            "settings-language" => Language,
+            "settings-terminal" => Terminal,
+            "settings-serial" => Connection,
+            "settings-plot" => Plot,
+            "settings-data" => Storage,
+            "settings-shortcuts" => Shortcuts,
+            "settings-about" => About,
+            _ => return false,
+        };
+        self.sharing.open = false;
+        self.advanced = false;
+        self.summary = false;
+        self.license = false;
+        self.update_info = false;
+        self.version_copied = false;
+        true
+    }
     pub fn load_local() -> Self {
         let mut prefs = Self::default();
         match storage::location().and_then(|path| storage::read(&path)) {
@@ -564,6 +586,28 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
 #[cfg(test)]
 mod localization_tests {
     use super::labels;
+    #[test]
+    fn capture_routes_exclude_unimplemented_preset_editor() {
+        let mut prefs = super::Preferences::default();
+        for (slug, section) in [
+            "settings",
+            "settings-language",
+            "settings-terminal",
+            "settings-serial",
+            "settings-plot",
+            "settings-data",
+            "settings-shortcuts",
+            "settings-about",
+        ]
+        .into_iter()
+        .zip(super::SECTIONS)
+        {
+            assert!(prefs.stage_scene(slug));
+            assert_eq!(prefs.state.section, section);
+        }
+        assert!(!prefs.stage_scene("settings-custom"));
+        assert_eq!(prefs.state.section, super::About);
+    }
     #[test]
     fn settings_has_both_locales_for_all_static_control_labels() {
         let source = include_str!("../../../../locales/zh-CN.yml");

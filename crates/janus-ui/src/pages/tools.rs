@@ -90,6 +90,32 @@ pub struct Toolbox {
     frame: Option<usize>,
 }
 impl Toolbox {
+    /// Navigate to a real tool; do not enqueue or simulate a successful job.
+    pub fn stage_scene(
+        &mut self,
+        scene: &str,
+        window: &mut Window,
+        cx: &mut Context<JanusApp>,
+    ) -> bool {
+        let tool = match scene {
+            "tools" => Catalog,
+            "tools-device" => DeviceCatalog,
+            "tools-hex" => Hex,
+            "tools-crc" => Crc,
+            "tools-baud" => Rate,
+            "tools-timer" => Timer,
+            "tools-codec" => Codec,
+            "tools-record" => Record,
+            "tools-queue" => Queue,
+            "tools-ota" => Ota,
+            "tools-factory" => Factory,
+            "tools-loopback" => Loopback,
+            "tools-batch" => Batch,
+            _ => return false,
+        };
+        self.open(tool, 0, window, cx);
+        true
+    }
     pub(crate) fn smoke_select_tool(
         &mut self,
         index: usize,
