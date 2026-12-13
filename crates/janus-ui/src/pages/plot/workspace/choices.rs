@@ -376,3 +376,56 @@ pub(super) fn channels(
     }
     .into_any_element()
 }
+
+// Read-only disclosure: clicking never subscribes or opens a file.
+pub(super) fn binding_details(source: &Source, en: bool) -> AnyElement {
+    let caption = if en {
+        "Binding details"
+    } else {
+        "绑定详情"
+    };
+    let fields = [
+        (
+            if en { "Endpoint" } else { "端口" },
+            source.endpoint.clone(),
+        ),
+        (if en { "Route" } else { "路由" }, source.route.clone()),
+        (
+            if en { "Binding" } else { "绑定" },
+            format!("#{} · r{}", source.binding, source.revision),
+        ),
+        (if en { "Field" } else { "字段" }, source.channel.clone()),
+    ];
+    let mut body = div().flex().flex_col().gap_2().w(px(288.)).text_sm();
+    for (key, value) in fields {
+        body = body.child(
+            div()
+                .flex()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(72.))
+                        .flex_none()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(key),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .id(format!("binding-{key}"))
+                        .overflow_x_scroll()
+                        .child(div().flex_none().whitespace_nowrap().child(value)),
+                ),
+        );
+    }
+    Popover::new("plot-live-binding-details")
+        .anchor(Anchor::TopLeft)
+        .trigger(trigger(
+            "plot-live-binding-trigger".into(),
+            caption.into(),
+            &source.caption(),
+        ))
+        .child(body)
+        .into_any_element()
+}

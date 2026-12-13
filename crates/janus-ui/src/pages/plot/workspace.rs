@@ -2237,7 +2237,12 @@ fn render_chart(
                 .text_color(rgb(t.ink_muted))
                 .child(format!(
                     "{visible_samples} {} · {unit_name}",
-                    if en { "samples" } else { "点" }
+                    match (d.source.is_some(), en) {
+                        (true, true) => "time slots",
+                        (true, false) => "个时间槽",
+                        (false, true) => "samples",
+                        (false, false) => "点",
+                    }
                 )),
         );
     let chart_edit = action_group()
@@ -2512,7 +2517,25 @@ fn render_chart(
         },
     ));
     if c.tools {
-        body = body.child(actions);
+        let include = if en {
+            "Include statistics in CSV"
+        } else {
+            "CSV 导出包含统计"
+        };
+        body = body.child(
+            actions.child(
+                gpui_kit::component::checkbox::Checkbox::new(format!("{prefix}-csv-stats"))
+                    .label(include)
+                    .checked(d.include_stats)
+                    .on_change(cx.listener(|app, _, _, cx| {
+                        if let Some(doc) = app.plot_workspace.current_mut() {
+                            doc.include_stats = !doc.include_stats;
+                            doc.output = None;
+                        }
+                        cx.notify();
+                    })),
+            ),
+        );
     }
     let mut legend = div()
         .flex()
@@ -2905,20 +2928,28 @@ pub fn render(
         .pb_2()
         .border_b_1()
         .border_color(rgb(t.line))
-        .child(source_actions)
-        .child(
+        .child(source_actions);
+    let mut details = toolbar().text_size(px(11.)).text_color(rgb(t.ink_muted));
+    if let Some((title, _)) = w.csv.documents.get(&w.active) {
+        header = header.child(
             div()
                 .flex_1()
                 .min_w(px(80.))
                 .truncate()
                 .text_size(px(11.))
                 .text_color(rgb(t.ink_muted))
-                .child(if let Some((title, _)) = w.csv.documents.get(&w.active) {
-                    title.chars().take(28).collect::<String>()
-                } else {
-                    d.source.as_ref().map(Source::caption).unwrap_or_default()
-                }),
+                .child(title.chars().take(28).collect::<String>()),
         );
+    }
+    if let Some(source) = &d.source {
+        let identity = format!(
+            "{} · {} · r{}",
+            source.endpoint, source.channel, source.revision
+        );
+        details = details
+            .child(choices::binding_details(source, en))
+            .child(div().flex_1().min_w(px(96.)).truncate().child(identity));
+    }
     if d.stale {
         header = header.child(div().text_color(rgb(t.danger)).child(label(if en {
             "Stale source · last frame retained"
@@ -2926,37 +2957,56 @@ pub fn render(
             "来源已失效 · 已保留末帧"
         })));
     } else if w.active == LIVE_TAB {
-        header = header.child(
-            action_group()
-                .child(button(
-                    "pause",
-                    if d.paused {
-                        if en { "Resume" } else { "恢复" }
-                    } else {
-                        if en { "Pause" } else { "暂停" }
-                    },
-                    cx,
-                    |w, _, _| {
-                        let d = w.current_mut().unwrap();
-                        d.paused = !d.paused;
-                        if !d.paused {
-                            d.latest()
-                        }
-                    },
-                ))
-                .child(button(
-                    "follow",
-                    if en { "Follow latest" } else { "跟随最新" },
-                    cx,
-                    |w, _, _| {
-                        let d = w.current_mut().unwrap();
-                        d.paused = false;
-                        d.latest()
-                    },
-                )),
-        );
+        let (tone, state, action, hint) = match (d.paused, en) {
+            (true, true) => (
+                crate::ui::BadgeTone::Warn,
+                "Paused",
+                "Resume",
+                "Resume at the newest buffered sample",
+            ),
+            (true, false) => (
+                crate::ui::BadgeTone::Warn,
+                "已暂停",
+                "继续",
+                "恢复到最新缓存样本",
+            ),
+            (false, true) => (
+                crate::ui::BadgeTone::Ok,
+                "Live",
+                "Pause",
+                "Freeze the view while buffering incoming samples",
+            ),
+            (false, false) => (
+                crate::ui::BadgeTone::Ok,
+                "实时",
+                "暂停",
+                "冻结当前视图，继续缓存新样本",
+            ),
+        };
+        let mut transport = action_group()
+            .child(crate::ui::badge(&t, tone, state))
+            .child(
+                button("pause", action, cx, |w, _, _| {
+                    if let Some(doc) = w.current_mut() {
+                        doc.toggle_live_pause();
+                    }
+                })
+                .tooltip(hint),
+            );
+        if !d.follow && !d.paused {
+            transport = transport.child(button(
+                "follow",
+                if en { "Follow latest" } else { "跟随最新" },
+                cx,
+                |w, _, _| {
+                    if let Some(doc) = w.current_mut() {
+                        doc.latest();
+                    }
+                },
+            ));
+        }
+        header = header.child(transport);
     }
-    let mut details = toolbar().text_size(px(11.)).text_color(rgb(t.ink_muted));
     if let Some((skip, header_enabled)) = d.import {
         let axis_caption = match d.data.axis {
             Axis::Regular { hz } => format!("{} Hz", concise(hz)),
@@ -3116,26 +3166,29 @@ pub fn render(
     );
     let link_name = if en { "Link X" } else { "联动 X 轴" };
     let stats_name = if en { "Statistics" } else { "显示统计" };
-    header = header.child(
-        Switch::new("plot-link")
-            .with_size(Size::Small)
-            .checked(d.linked)
-            .label(link_name)
-            .accessibility_label(link_name)
-            .on_change(cx.listener(|app, v: &bool, _, cx| {
-                if let Some(doc) = app.plot_workspace.current_mut() {
-                    doc.linked = *v;
-                    if *v {
-                        let range = doc.charts[0].range;
-                        for chart in &mut doc.charts {
-                            chart.range = range;
-                            chart.selection = None;
-                        }
+    let link = Switch::new("plot-link")
+        .with_size(Size::Small)
+        .checked(d.linked)
+        .label(link_name)
+        .accessibility_label(link_name)
+        .on_change(cx.listener(|app, v: &bool, _, cx| {
+            if let Some(doc) = app.plot_workspace.current_mut() {
+                doc.linked = *v;
+                if *v {
+                    let range = doc.charts[0].range;
+                    for chart in &mut doc.charts {
+                        chart.range = range;
+                        chart.selection = None;
                     }
-                    cx.notify();
                 }
-            })),
-    );
+                cx.notify();
+            }
+        }));
+    if w.active == LIVE_TAB {
+        details = details.child(link);
+    } else {
+        header = header.child(link);
+    }
     details = details.child(
         Switch::new("plot-stats")
             .with_size(Size::Small)
@@ -3158,25 +3211,6 @@ pub fn render(
             w.error = None;
             if let Some(doc) = w.current_mut() {
                 doc.begin_chart();
-            }
-        },
-    ));
-    details = details.child(div().flex_1()).child(button(
-        "csv-stats",
-        if d.include_stats {
-            if en {
-                "CSV + stats"
-            } else {
-                "CSV · 含统计"
-            }
-        } else {
-            if en { "Raw CSV" } else { "CSV · 原始点" }
-        },
-        cx,
-        |w, _, _| {
-            if let Some(d) = w.current_mut() {
-                d.include_stats = !d.include_stats;
-                d.output = None;
             }
         },
     ));

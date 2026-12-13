@@ -1035,6 +1035,16 @@ impl Document {
             self.latest()
         }
     }
+    pub fn toggle_live_pause(&mut self) {
+        if self.source.is_none() || self.stale {
+            return;
+        }
+        if self.paused {
+            self.latest();
+        } else {
+            self.paused = true;
+        }
+    }
     pub fn latest(&mut self) {
         self.paused = false;
         if let Some(data) = self.queued.take() {
@@ -1402,6 +1412,47 @@ mod tests {
         d.latest();
         assert_eq!(d.charts[0].range, (2071, 2101));
         assert_eq!(d.data.x.len(), 2000);
+    }
+    #[test]
+    fn pause_keeps_visible_range_and_samples_stable_until_explicit_resume() {
+        let mut d = Document::live();
+        let src = Source::demo();
+        for i in 0..140 {
+            d.receive(&src, 0, i as f64);
+        }
+        d.navigate(0, 10, 45);
+        let snapshot = (d.data.x.clone(), d.data.values.clone(), d.charts[0].range);
+        d.toggle_live_pause();
+        for i in 140..2300 {
+            d.receive(&src, 0, i as f64);
+        }
+        assert!(d.paused);
+        assert_eq!(
+            snapshot,
+            (d.data.x.clone(), d.data.values.clone(), d.charts[0].range)
+        );
+        assert_eq!(d.queued.as_ref().unwrap().x.len(), 2000);
+        assert_eq!(d.queued.as_ref().unwrap().values[0].len(), 2000);
+        d.toggle_live_pause();
+        assert!(d.queued.is_none() && !d.paused && d.follow);
+        assert_eq!(d.charts[0].range, (2201, 2301));
+        assert_eq!(d.data.values[0].last(), Some(&Some(2299.)));
+        d.receive(&src, 0, 2300.);
+        assert_eq!(d.charts[0].range, (2202, 2302));
+        d.stale = true;
+        d.toggle_live_pause();
+        assert!(!d.paused);
+    }
+    #[test]
+    fn initial_time_slot_is_not_a_valid_sample() {
+        let mut d = Document::live();
+        for i in 0..4 {
+            d.receive(&Source::demo(), 0, i as f64);
+        }
+        let range = d.charts[0].range;
+        assert_eq!(range, (0, 5));
+        assert_eq!(d.data.x.len(), 5);
+        assert_eq!(d.data.window(0, range, 0).stats.n, 4);
     }
     #[test]
     fn select_numeric_columns_by_original_index() {
