@@ -24,7 +24,7 @@
 | UI-04–06 / UI-11 / UI-14 | Windows 选择文件经后台有限读取；可预览、取消，打开多个独立 CSV 标签，选列、分图、逐线偏移与原始点窗口统计；Native 拖拽平移、Shift 区间测量、CSV 回放及可见解码 Mock 曲线。 | 预览限 UTF-8／1 MiB；真实信号与大文件预算尚未接入；导出示例不写文件。 |
 | UI-07–09 | 四介质的 Mock 发现、过滤、固定入口与独立实例；虚拟滚动、单行/多行、配置和双格式故障流程。设置中部分录制、显示偏好只预填新会话。 | 不连接设备、不写录制文件。IME 与按键规则有逻辑测试，未做真实窗口端到端输入；其余偏好不是所有都跨模块接入。 |
 | UI-10 / CT-01 / PR-01–03 | 原生协议目录、带范围的 Mock 绑定、UTF-8/HEX 解码与命令字节预览；纯内存协议测试。 | 仅 plain-text v1 实现；不是真实例绑定或发送服务。 |
-| UI-12–13 | 八类设置与进程内草稿，工具及队列、受限模拟回放。 | 无原生设置落盘、在线更新或设备任务。诊断复制是模拟，不访问系统剪贴板。 |
+| UI-12–13 | 八类设置与进程内草稿，工具及队列、受限模拟回放。 | 无原生设置落盘、在线更新或设备任务。诊断摘要仅在用户点击后交给系统剪贴板；自动验证不访问剪贴板。 |
 | UI-15–16 | 全工作区编译/测试、隐藏 Mock 鼠标前置绘制、活动状态与失败的模型测试、Remix 源与哈希。 | 逐项 115 场景、真实键鼠端到端、屏幕阅读器、真实 DPI/窗口下逐像素走查没有完成；U7 不在此记录中标为全部关闭。 |
 
 ### 启动与复测
@@ -74,4 +74,5 @@ ef6d8e8 feat(ui): snapshot recording and terminal preferences for new Mock sessi
 0c0829a feat(plot): keep multiple independently owned native CSV tabs
 dda412a test(ui): draw multiple CSV tabs and a live Mock chart in both rail modes
 37c8045 feat(plot): add native chart panning and shift-drag window measurement
+f2aad1f feat(settings): let users copy the redacted diagnostic summary
 ~~~
