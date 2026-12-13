@@ -6,7 +6,7 @@ use gpui_kit::{Context, Window};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fixture {
-    Home(bool),
+    Home { compact: bool, recent: bool },
     Entry(Route),
     Device(Route),
     Plot,
@@ -19,8 +19,18 @@ fn fixture(id: &str) -> Option<Fixture> {
     use Fixture::*;
     use Route::{Ble, Mqtt, Settings, Tcp, Tools, Uart};
     Some(match id {
-        "home" | "home-new" => Home(false),
-        "home-compact" => Home(true),
+        "home" => Home {
+            compact: false,
+            recent: true,
+        },
+        "home-new" => Home {
+            compact: false,
+            recent: false,
+        },
+        "home-compact" => Home {
+            compact: true,
+            recent: true,
+        },
         id if crate::pages::plot::PlotWorkspace::supports_scene(id) => Fixture::Plot,
         id if crate::pages::protocols::ProtocolPanel::supports_scene(id) => Fixture::Protocol,
         "tools" => Entry(Tools),
@@ -63,10 +73,25 @@ pub(crate) fn stage(
         return false;
     }
     let ready = match fixture(id).expect("known scenario") {
-        Fixture::Home(compact) => {
+        Fixture::Home { compact, recent } => {
+            // The returning-home fixture actually opens a synthetic UART
+            // session, then navigates home. "home-new" stays untouched.
+            let ready = if recent {
+                app.goto(Route::Uart);
+                let staged = app.devices_ui.stage_scene("uart", window, cx);
+                let tabs = app.tabs();
+                if let Some((_, name)) =
+                    tabs.items.iter().find(|(id, _)| Some(*id) == tabs.selected)
+                {
+                    app.input.remember(Route::Uart, name);
+                }
+                staged && !app.input.recent.is_empty()
+            } else {
+                true
+            };
             app.goto(Route::Home);
             app.rail.compact = compact;
-            true
+            ready
         }
         Fixture::Plot => {
             app.goto(Route::Plot);
@@ -102,7 +127,20 @@ mod tests {
     use super::*;
     #[test]
     fn supports_only_exact_fixture_ids() {
-        assert_eq!(fixture("home-compact"), Some(Fixture::Home(true)));
+        assert_eq!(
+            fixture("home-compact"),
+            Some(Fixture::Home {
+                compact: true,
+                recent: true
+            }),
+        );
+        assert_eq!(
+            fixture("home-new"),
+            Some(Fixture::Home {
+                compact: false,
+                recent: false
+            }),
+        );
         assert_eq!(fixture("settings-about"), Some(Fixture::Setting(7)));
         assert_eq!(fixture("uart"), Some(Fixture::Device(Route::Uart)));
         assert_eq!(fixture("protocols-map"), Some(Fixture::Protocol));
@@ -110,5 +148,19 @@ mod tests {
         assert!(supported("plot-failure"));
         assert!(!supported("plot-unknown"));
         assert!(!supported(""));
+    }
+    #[test]
+    fn every_catalog_fixture_is_addressable_and_unique() {
+        use std::collections::BTreeSet;
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/r54-scenes.json")).unwrap();
+        let entries = manifest["scenes"].as_array().unwrap();
+        assert_eq!(entries.len(), 115);
+        let mut unique = BTreeSet::new();
+        for entry in entries {
+            let id = entry["id"].as_str().unwrap();
+            assert!(unique.insert(id), "duplicate audit scenario: {id}");
+            assert!(supported(id), "missing exact audit scenario: {id}");
+        }
     }
 }
