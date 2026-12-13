@@ -1837,40 +1837,42 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
             ))
             .child(b(Action::Dismiss, "返回收发", false, cx));
     } else if s.panel == Some(Panel::Subscriptions) {
-        content = content
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        text(
-                            format!(
-                                "{} · {}",
-                                if en {
-                                    "Subscriptions"
-                                } else {
-                                    "订阅与确认"
-                                },
-                                s.name()
-                            ),
-                            t.ink,
-                        )
-                        .flex_1()
-                        .min_w_0()
-                        .truncate(),
+        let frame = content.max_h_full().min_h_0().child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    text(
+                        format!(
+                            "{} · {}",
+                            if en {
+                                "Subscriptions"
+                            } else {
+                                "订阅与确认"
+                            },
+                            s.name()
+                        ),
+                        t.ink,
                     )
-                    .child(b(
-                        Action::Dismiss,
-                        if en {
-                            "Back to terminal"
-                        } else {
-                            "返回收发"
-                        },
-                        false,
-                        cx,
-                    )),
-            )
+                    .flex_1()
+                    .min_w_0()
+                    .truncate(),
+                )
+                .child(b(
+                    Action::Dismiss,
+                    if en {
+                        "Back to terminal"
+                    } else {
+                        "返回收发"
+                    },
+                    false,
+                    cx,
+                )),
+        );
+        let mut content_body = col()
+            .flex_shrink_0()
             .child(Input::new(&f.filter).aria_label(tr(en, "订阅过滤器")))
             .child(
                 line()
@@ -1892,7 +1894,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                     )
                     .child(b(Action::Denied, "模拟未授权", !s.online, cx)),
             );
-        content = content.child(text(
+        content_body = content_body.child(text(
             tr(en, "+ 独占一层，# 仅可独占末层；发布主题不能含 + 或 #。"),
             t.ink_muted,
         ));
@@ -1909,7 +1911,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                 .child(text(granted, t.ink_muted).w(px(62.)))
                 .child(text(state, color).w(px(98.)))
         };
-        content = content.child(
+        content_body = content_body.child(
             columns(
                 tr(en, "过滤器").into(),
                 tr(en, "请求").into(),
@@ -1933,7 +1935,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                     t.danger
                 },
             );
-            content = content.child(if r.pending {
+            content_body = content_body.child(if r.pending {
                 row.child(b(Action::ConfirmSub(i), "模拟 SUBACK", !s.online, cx))
             } else {
                 row.child(b(Action::EditFilter(i), "修改", !s.online, cx))
@@ -1949,17 +1951,21 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                     ))
             });
         }
-        content = content.child(text(tr(en, s.error), t.danger)).child(text(
-            format!("{} · {} · QoS 1", tr(en, "在途消息"), s.applied),
-            t.ink,
-        ));
+        content_body = content_body
+            .child(text(tr(en, s.error), t.danger))
+            .child(text(
+                format!("{} · {} · QoS 1", tr(en, "在途消息"), s.applied),
+                t.ink,
+            ));
         if let Some(id) = f.tools.ack_done {
-            content = content.child(text(format!("#{id} {}", tr(en, "已收到 PUBACK")), t.ok));
+            content_body =
+                content_body.child(text(format!("#{id} {}", tr(en, "已收到 PUBACK")), t.ok));
         }
         if let Some(id) = f.tools.ack_pending {
-            content = content.child(text(format!("#{id} {}", tr(en, "等待 PUBACK")), t.warn));
+            content_body =
+                content_body.child(text(format!("#{id} {}", tr(en, "等待 PUBACK")), t.warn));
         }
-        content = content
+        content_body = content_body
             .child(
                 line()
                     .child(b(
@@ -1979,6 +1985,16 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                 tr(en, "代理确认不代表应用已处理。QoS 0 不等待 PUBACK。"),
                 t.ink_muted,
             ));
+        // Scroll one intrinsic-height column, not the header or the individual rows.
+        content = frame.child(
+            div()
+                .id(("mqtt-subscription-body", s.id))
+                .w_full()
+                .min_h_0()
+                .overflow_y_scroll()
+                .py_1()
+                .child(content_body),
+        );
     } else if s.panel == Some(Panel::Config) {
         let (field, note) = match s.kind {
             "uart" => (
@@ -2262,7 +2278,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
             );
     }
     let modal = f.modal_focus.clone();
-    div()
+    let dialog = div()
         .track_focus(&f.modal_focus)
         .tab_group()
         .capture_key_down(move |e, window, cx| {
@@ -2285,8 +2301,13 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
         .flex()
         .justify_center()
         .pt_3()
-        .child(content)
-        .into_any_element()
+        .child(content);
+    if s.panel == Some(Panel::Subscriptions) {
+        dialog.h_full().items_start()
+    } else {
+        dialog
+    }
+    .into_any_element()
 }
 
 fn current_row(s: &Session, i: usize) -> Option<&super::device_mock::Line> {
@@ -3277,20 +3298,22 @@ fn terminal(
         .into_any_element();
     let mut root = div().relative().size_full().child(terminal);
     if s.panel.is_some() {
+        let viewport = div().id("device-panel").size_full().p_3();
+        let dialog = panel(s, f, t, en, cx);
+        let viewport = if s.panel == Some(Panel::Subscriptions) {
+            viewport.child(dialog)
+        } else {
+            viewport
+                .overflow_y_scroll()
+                .child(div().flex().justify_center().child(dialog))
+        };
         root = root.child(
             div()
                 .absolute()
                 .inset_0()
                 .occlude()
                 .bg(gpui_kit::rgba(0x13243b66))
-                .child(
-                    div()
-                        .id("device-panel")
-                        .size_full()
-                        .overflow_y_scroll()
-                        .p_3()
-                        .child(div().flex().justify_center().child(panel(s, f, t, en, cx))),
-                ),
+                .child(viewport),
         );
     }
     root.into_any_element()
