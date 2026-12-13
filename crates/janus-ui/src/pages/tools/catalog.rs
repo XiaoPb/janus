@@ -138,47 +138,9 @@ fn tile(index: usize, en: bool, t: Tokens, cx: &mut Context<JanusApp>) -> AnyEle
                 ),
         );
     } else {
-        let text = match tool {
-            Record => {
-                if en {
-                    "Raw segments / Index / Replay"
-                } else {
-                    "原始段 / 索引 / 只读回放"
-                }
-            }
-            Queue => {
-                if en {
-                    "Progress / Logs / Cancel"
-                } else {
-                    "任务状态 / 日志 / 取消"
-                }
-            }
-            Ota => {
-                if en {
-                    "Firmware / Target / Recovery"
-                } else {
-                    "固件 / 目标 / 恢复"
-                }
-            }
-            Factory => {
-                if en {
-                    "Plan / Limits / Results"
-                } else {
-                    "测试计划 / 阈值 / 判定"
-                }
-            }
-            Loopback => "RTT / 100 × 64 B",
-            _ => "YAML / 1–3",
-        };
-        el = el.child(
-            div()
-                .border_t_1()
-                .border_color(rgb(t.line))
-                .pt_2()
-                .text_sm()
-                .text_color(rgb(t.ink_muted))
-                .child(text),
-        );
+        // Job cards already describe the operation. Leave the safety boundary
+        // in the shared heading rather than repeat a third line per card.
+        el = el.p_2().gap_1();
     }
     el.into_any_element()
 }
@@ -273,6 +235,15 @@ fn gateway(en: bool, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
 }
 const DIRECTORY_INSET: f32 = 24.;
 const TILE_GAP: f32 = 18.;
+const JOB_GAP: f32 = 10.;
+fn job_columns(area: f32, font: u8) -> usize {
+    let min = 280. + f32::from(font.saturating_sub(14)) * 8.;
+    if area >= 2. * (DIRECTORY_INSET + min) + JOB_GAP {
+        2
+    } else {
+        1
+    }
+}
 fn catalog_columns(area: f32, en: bool, font: u8) -> usize {
     let min_tile = (if en { 348. } else { 304. }) + f32::from(font.saturating_sub(14)) * 6.;
     let inner = area - 2. * DIRECTORY_INSET;
@@ -324,52 +295,73 @@ pub(super) fn directory(
     } else {
         top = top.child(if en { "All tools" } else { "工具目录" });
     }
+    let (columns, gap) = if device {
+        (job_columns(area, font), JOB_GAP)
+    } else {
+        (catalog_columns(area, en, font), TILE_GAP)
+    };
     let mut page = div()
         .flex()
         .flex_col()
-        .gap(px(TILE_GAP))
-        .px(px(DIRECTORY_INSET - 12.)) // shell supplies p_3
-        .child(top.child(div().flex_1()).child(note(
+        .gap(px(gap))
+        .px(px(DIRECTORY_INSET - 12.)); // shell supplies p_3
+    if device {
+        page = page.child(
+            top.child(div().flex_1()).child(
+                go(
+                    "device-queue",
+                    0,
+                    Queue,
+                    labels::label(en, CATALOG[6].1),
+                    cx,
+                )
+                .outline(),
+            ),
+        );
+    } else {
+        page = page.child(top.child(div().flex_1()).child(note(
             &t,
             if en {
                 "Local tools and simulated jobs"
             } else {
                 "离线计算与设备任务 / 模拟数据"
             },
-        )))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .py_1()
-                .child(
-                    div()
-                        .text_size(px(22.))
-                        .font_weight(FontWeight::BOLD)
-                        .child(if device {
-                            if en { "Device jobs" } else { "设备任务" }
-                        } else {
-                            title
-                        }),
-                )
-                .child(note(
-                    &t,
-                    match (device, en) {
-                        (false, false) => "5 个本地工具 · 5 个设备任务",
-                        (false, true) => "5 local tools · 5 device jobs",
-                        (true, true) => "Simulated · No hardware access",
-                        _ => "仅模拟 · 不访问硬件",
-                    },
-                )),
-        );
+        )));
+    }
+    page = page.child(
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .py_1()
+            .child(
+                div()
+                    .text_size(px(22.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(if device {
+                        if en { "Device jobs" } else { "设备任务" }
+                    } else {
+                        title
+                    }),
+            )
+            .child(note(
+                &t,
+                match (device, en) {
+                    (false, false) => "5 个本地工具 · 5 个设备任务",
+                    (false, true) => "5 local tools · 5 device jobs",
+                    (true, true) => "Simulated · No hardware access",
+                    _ => "仅模拟 · 不访问硬件",
+                },
+            )),
+    );
     let order = if device {
         [7, 8, 9, 5, 10, 6]
     } else {
         [0, 1, 2, 3, 4, 11]
     };
-    for line in order.chunks(catalog_columns(area, en, font)) {
-        let mut row = div().flex().flex_shrink_0().gap(px(TILE_GAP));
+    for line in order.chunks(columns) {
+        let mut row = div().flex().flex_shrink_0().gap(px(gap));
         for &index in line {
             row = if index == 11 {
                 row.child(gateway(en, t, cx))
@@ -454,7 +446,13 @@ pub(super) fn local_navigation(
 
 #[cfg(test)]
 mod layout_tests {
-    use super::catalog_columns;
+    use super::{catalog_columns, job_columns};
+    #[test]
+    fn jobs_fit_in_pairs_at_compact_width_but_allow_larger_type() {
+        assert_eq!(job_columns(642., 14), 2);
+        assert_eq!(job_columns(617., 14), 1);
+        assert_eq!(job_columns(642., 20), 1);
+    }
     #[test]
     fn catalog_reserves_both_insets_and_card_gap() {
         assert_eq!(catalog_columns(642., false, 14), 1);

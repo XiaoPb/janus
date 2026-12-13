@@ -17,6 +17,7 @@ use gpui_kit::{
         input::{InputEvent, InputState},
     },
     component::{
+        Sizable,
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
         input::Input,
@@ -331,7 +332,7 @@ fn simulation_controls(en: bool, tb: &Toolbox, t: &Tokens, cx: &mut Context<Janu
 #[inline(never)]
 fn progress(en: bool, i: usize, cx: &mut Context<JanusApp>) -> Div {
     let tr = |s| labels::label(en, s);
-    let mut row = div().flex().gap_1();
+    let mut row = div().flex().flex_wrap().gap_1();
     for (action, label) in [tr("下一步"), tr("模拟故障"), tr("模拟断线")]
         .into_iter()
         .enumerate()
@@ -339,6 +340,7 @@ fn progress(en: bool, i: usize, cx: &mut Context<JanusApp>) -> Div {
         row = row.child(
             Button::new(("job-action", i * 3 + action))
                 .label(label)
+                .small()
                 .outline()
                 .on_click(cx.listener(move |app, _, _, cx| {
                     let tb = &mut app.toolbox;
@@ -379,33 +381,34 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
     let Some(&(_, title, desc)) = CATALOG.iter().find(|entry| entry.0 == tb.active) else {
         return page.into_any_element();
     };
-    page = page
-        .child(
-            div()
-                .flex()
-                .gap_3()
-                .flex_wrap()
-                .items_center()
-                .child(
-                    if matches!(tb.active, Ota | Factory | Loopback | Record | Queue | Batch) {
-                        go(
-                            "back-tools",
-                            0,
-                            DeviceCatalog,
-                            if en {
-                                "‹ Device jobs"
-                            } else {
-                                "‹ 设备任务"
-                            },
-                            cx,
-                        )
-                    } else {
-                        go("back-tools", 0, Catalog, tr("‹ 工具目录"), cx)
-                    },
-                )
-                .child(div().text_xl().child(tr(title))),
-        )
-        .child(note(t, tr(desc)));
+    page = page.child(
+        div()
+            .flex()
+            .gap_3()
+            .flex_wrap()
+            .items_center()
+            .child(
+                if matches!(tb.active, Ota | Factory | Loopback | Record | Queue | Batch) {
+                    go(
+                        "back-tools",
+                        0,
+                        DeviceCatalog,
+                        if en {
+                            "‹ Device jobs"
+                        } else {
+                            "‹ 设备任务"
+                        },
+                        cx,
+                    )
+                } else {
+                    go("back-tools", 0, Catalog, tr("‹ 工具目录"), cx)
+                },
+            )
+            .child(div().text_xl().child(tr(title))),
+    );
+    if tb.active != Queue {
+        page = page.child(note(t, tr(desc)));
+    }
     let mut body = div().flex().flex_col().gap_3();
     match tb.active {
         Rate => {
@@ -484,35 +487,63 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
             if let Some(msg) = tb.sim.status {
                 body = body.child(note(t, tr(msg)));
             }
+            body = body.gap_1();
             for (i, j) in tb.jobs.jobs().iter().enumerate().rev() {
-                body = body
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(format!(
-                                "{}   {}   ·   {}",
-                                tr(j.target),
-                                tr(j.name),
-                                tr(j.status())
-                            ))
-                            .child(
-                                Button::new(("cancel-job", i))
-                                    .label(tr("模拟取消"))
-                                    .outline()
-                                    .disabled(!j.cancellable())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toolbox.sim.status = this.toolbox.jobs.cancel(i).err();
-                                        cx.notify()
-                                    })),
-                            ),
-                    )
-                    .child(note(t, tr(j.log)));
-                if j.state == jobs::Phase::Running && j.step != jobs::Step::Idle {
-                    body = body.child(progress(en, i, cx))
+                use jobs::Phase::*;
+                let color = match j.state {
+                    Running => t.accent,
+                    Completed => t.ok,
+                    Failed => t.danger,
+                    Interrupted => t.warn,
+                    Queued | Cancelled => t.ink_muted,
+                };
+                let mut heading = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(tr(j.target)))
+                    .child(tr(j.name))
+                    .child(div().flex_1())
+                    .child(div().text_sm().text_color(rgb(color)).child(tr(j.status())));
+                if matches!(j.state, Queued | Running) {
+                    heading = heading.child(
+                        Button::new(("cancel-job", i))
+                            .label(tr("模拟取消"))
+                            .small()
+                            .outline()
+                            .disabled(!j.cancellable())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toolbox.sim.status = this.toolbox.jobs.cancel(i).err();
+                                cx.notify()
+                            })),
+                    );
                 }
+                // Show the latest real mock result, never a fabricated event history.
+                let mut entry = div()
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .border_t_1()
+                    .border_color(rgb(t.line))
+                    .pt_1()
+                    .child(heading)
+                    .child(note(t, tr(j.log)));
+                if j.state == Running && j.step != jobs::Step::Idle {
+                    entry = entry.child(progress(en, i, cx))
+                }
+                body = body.child(entry);
             }
+            // Let the workspace own scrolling, including the final result at capacity.
+            return page
+                .flex_shrink_0()
+                .pb_3()
+                .child(
+                    card(t, None, body.flex_shrink_0().into_any_element())
+                        .p_2()
+                        .flex_shrink_0(),
+                )
+                .into_any_element();
         }
         Record => {
             body = body
