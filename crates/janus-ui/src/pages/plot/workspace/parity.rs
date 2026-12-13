@@ -216,7 +216,8 @@ impl PlotWorkspace {
             "plot-import" | "plot-time-seconds" | "plot-index" | "plot-error" | "plot-metadata"
             | "plot-nohead" => {
                 let file = input(id);
-                let parsed = file.parse();
+                let (parsed, suggestion) = parse_preview(&file);
+                self.suggested_skip = suggestion;
                 if parsed.is_err() != matches!(id, "plot-metadata" | "plot-error") {
                     return false;
                 }

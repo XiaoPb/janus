@@ -129,6 +129,7 @@ pub struct PlotWorkspace {
     file: Import,
     title: String,
     preview: Preview,
+    suggested_skip: Option<usize>,
     pending: bool,
     skip: Field,
     rate: Field,
@@ -213,6 +214,7 @@ impl PlotWorkspace {
             file,
             title: "Demo · Optical.csv".into(),
             preview: Preview::default(),
+            suggested_skip: None,
             pending: false,
             skip,
             rate,
@@ -351,6 +353,7 @@ impl PlotWorkspace {
     }
     fn invalidate(&mut self) {
         self.preview.invalidate();
+        self.suggested_skip = None;
         self.pending = false;
     }
     fn options(&self, cx: &Cx<'_>) -> Result<Import, String> {
@@ -481,7 +484,7 @@ impl PlotWorkspace {
                     request.raw = janus_services::read_csv_preview(&path)?;
                     loaded = Some(path);
                 }
-                let result = request.parse();
+                let result = parse_preview(&request);
                 Ok::<_, String>((request, loaded, result))
             });
             let result = task.await;
@@ -492,7 +495,8 @@ impl PlotWorkspace {
                 }
                 w.pending = false;
                 match result {
-                    Ok((file, title, parsed)) => {
+                    Ok((file, title, (parsed, suggested_skip))) => {
+                        w.suggested_skip = suggested_skip;
                         w.file = file;
                         if let Some(title) = title {
                             // Replace the draft fields together without emitting Change events that
@@ -1040,6 +1044,69 @@ fn choose_sources(t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
         )
         .into_any_element()
 }
+
+fn preview_axis(axis: &Axis, en: bool) -> &'static str {
+    match (axis, en) {
+        (Axis::Index, true) => "Row index",
+        (Axis::Index, false) => "行号",
+        (Axis::Regular { .. }, true) => "Seconds (sample rate)",
+        (Axis::Regular { .. }, false) => "秒（采样率）",
+        (Axis::Time { unix: true, .. }, _) => "UTC",
+        (Axis::Time { .. }, true) => "Seconds (time column)",
+        (Axis::Time { .. }, false) => "秒（时间列）",
+    }
+}
+
+fn parse_preview(file: &Import) -> (Result<Dataset, String>, Option<usize>) {
+    let result = file.parse();
+    let suggestion =
+        if result.is_err() && file.header && file.skip.trim() == "0" && file.raw.len() <= 1_048_576
+        {
+            metadata_skip(file)
+        } else {
+            None
+        };
+    (result, suggestion)
+}
+
+// Only the first comma-separated line can qualify. Never hunt past a malformed
+// record for a later header, or cross a quoted multiline record.
+fn metadata_skip(file: &Import) -> Option<usize> {
+    let rows = raw_preview(file);
+    let skip = rows.iter().position(|(_, line)| line.contains(','))?;
+    if skip == 0
+        || rows[..skip].iter().any(|(_, line)| {
+            line.contains(['"', ';', '\t'])
+                || !line.chars().any(char::is_alphabetic)
+                || line.trim().parse::<f64>().is_ok()
+        })
+    {
+        return None;
+    }
+    let mut names = std::collections::HashSet::new();
+    for name in rows[skip].1.split(',').map(str::trim) {
+        if name.contains('"')
+            || !name.starts_with(char::is_alphabetic)
+            || name.parse::<f64>().is_ok()
+            || !names.insert(name.to_lowercase())
+        {
+            return None;
+        }
+    }
+    for (_, line) in rows.get(skip + 1..skip + 3)? {
+        if line.split(',').count() != names.len()
+            || !line
+                .split(',')
+                .all(|v| v.trim().parse::<f64>().is_ok_and(f64::is_finite))
+        {
+            return None;
+        }
+    }
+    let mut candidate = file.clone();
+    candidate.skip = skip.to_string();
+    candidate.parse().ok().map(|_| skip)
+}
+
 // Keep physical line numbers even when the metadata exceeds the preview height.
 fn raw_preview(file: &Import) -> Vec<(usize, &str)> {
     let skip = file.skip.parse::<usize>().unwrap_or_default();
@@ -1232,9 +1299,32 @@ fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyEl
         }
         if let Some(error) = &w.preview.error {
             panel = panel.child(
-                div()
-                    .text_color(rgb(t.danger))
-                    .child(label(status(error, en))),
+                row()
+                    .child(
+                        div()
+                            .text_color(rgb(t.danger))
+                            .child(label(status(error, en))),
+                    )
+                    .children(w.suggested_skip.map(|skip| {
+                        button(
+                            "skip-metadata",
+                            if en {
+                                format!("Skip {skip} rows and preview")
+                            } else {
+                                format!("跳过前 {skip} 行并预览")
+                            },
+                            cx,
+                            move |w, win, cx| {
+                                if w.suggested_skip != Some(skip) {
+                                    return;
+                                }
+                                w.file.skip = skip.to_string();
+                                [w.skip, w.rate, w.time, w.columns] =
+                                    PlotWorkspace::options_fields(&w.file, win, cx);
+                                w.preview(false, win, cx);
+                            },
+                        )
+                    })),
             );
         }
         if let Some((_, data)) = &w.preview.ready {
@@ -1246,7 +1336,7 @@ fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyEl
                         if en { "rows" } else { "行" },
                         data.names.len(),
                         if en { "channels" } else { "通道" },
-                        unit(&data.axis, en)
+                        preview_axis(&data.axis, en)
                     )))
                     .child(button(
                         "commit",
@@ -3193,6 +3283,48 @@ mod csv_tab_tests {
         assert_eq!(doc.charts[0].range, (4, 50));
         assert_eq!(doc.charts[0].lines[0].delta, 8);
         assert_eq!(doc.original_file, Some(file));
+    }
+    #[test]
+    fn metadata_recovery_is_opt_in_and_validates_the_entire_file() {
+        let mut file = Import::sample();
+        file.skip = "0".into();
+        let (result, suggestion) = parse_preview(&file);
+        assert!(result.unwrap_err().contains("第 2 行"));
+        assert_eq!(suggestion, Some(2));
+        assert_eq!(file.skip, "0");
+        file.skip = suggestion.unwrap().to_string();
+        let (data, suggestion) = parse_preview(&file);
+        assert_eq!(suggestion, None);
+        let data = data.unwrap();
+        assert_eq!(data.x.len(), 600);
+        assert_eq!(preview_axis(&data.axis, true), "Seconds (sample rate)");
+        assert_eq!(preview_axis(&Axis::Index, true), "Row index");
+        assert_eq!(
+            preview_axis(
+                &Axis::Time {
+                    unix: true,
+                    quantum: 1
+                },
+                true
+            ),
+            "UTC"
+        );
+        file.skip = "0".into();
+        file.header = false;
+        assert_eq!(parse_preview(&file).1, None);
+        file.header = true;
+        file.raw.push_str("bad,1,2,3,4,5,6");
+        assert_eq!(parse_preview(&file).1, None);
+        for prefix in [
+            "a,b\n1,2\nbad,row",
+            "42",
+            "title\nold,header",
+            "title\na,a",
+            "title\n1,2",
+        ] {
+            let file = Import::picked(format!("{prefix}\nx,y\n1,2\n3,4"));
+            assert_eq!(parse_preview(&file).1, None);
+        }
     }
     #[test]
     fn original_row_numbers_survive_long_metadata() {
