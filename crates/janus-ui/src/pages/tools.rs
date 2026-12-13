@@ -621,30 +621,24 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
             }
             .child(simulation_controls(en, tb, t, cx));
         }
-        Ota | Batch => {
-            let entries: &[(&str, &str)] = match tb.active {
-                Ota => &[
-                    (tr("目标"), tr("模拟板 01")),
-                    (tr("样本固件"), tr("demo.bin · 测试板 A")),
-                    (tr("模拟协议 / MTU"), tr("示例通道 · 247")),
-                    (tr("模拟供电 / 恢复"), tr("USB · 支持回退")),
-                    (
-                        tr("预检"),
-                        if tb.sim.eligible(Ota) {
-                            tr("通过 · 仅允许模拟")
-                        } else {
-                            tr("请逐项确认下方条件")
-                        },
-                    ),
-                ],
-                _ => &[
-                    (tr("目标"), tr("消息端 03")),
-                    (tr("脚本"), tr("test.yaml · 3 轮上限")),
-                    (tr("参数"), "timeout = 1000 ms"),
-                    (tr("步骤 1"), tr("查询状态")),
-                    (tr("步骤 2"), tr("断言响应 · 失败即停止")),
-                ],
-            };
+        Batch => {
+            body = measurements::batch(t, en).child(simulation_controls(en, tb, t, cx));
+        }
+        Ota => {
+            let entries: &[(&str, &str)] = &[
+                (tr("目标"), tr("模拟板 01")),
+                (tr("样本固件"), tr("demo.bin · 测试板 A")),
+                (tr("模拟协议 / MTU"), tr("示例通道 · 247")),
+                (tr("模拟供电 / 恢复"), tr("USB · 支持回退")),
+                (
+                    tr("预检"),
+                    if tb.sim.eligible(Ota) {
+                        tr("通过 · 仅允许模拟")
+                    } else {
+                        tr("请逐项确认下方条件")
+                    },
+                ),
+            ];
             for &(k, v) in entries {
                 body = body.child(kv_row(t, k, v));
             }

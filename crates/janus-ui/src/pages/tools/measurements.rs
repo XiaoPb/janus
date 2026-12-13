@@ -44,6 +44,55 @@ fn columns(cells: [SharedString; 4], color: Option<u32>) -> Div {
     row
 }
 
+// This is a fixed mock fixture, not a YAML loader or a command executor.
+pub(super) fn batch(t: &Tokens, en: bool) -> Div {
+    let tr = |s| label(en, s);
+    let [header, query, check] = if en {
+        [
+            ["Step", "Action", "Parameter", "Expected"],
+            ["01", "Query status", "Timeout: 1000 ms", "Response"],
+            ["02", "Check response", "Step 1 result", "Assertion passes"],
+        ]
+    } else {
+        [
+            ["步骤", "操作", "参数", "预期结果"],
+            ["01", "查询状态", "超时：1000 ms", "收到响应"],
+            ["02", "断言响应", "步骤 1 的结果", "断言通过"],
+        ]
+    };
+    let table = div()
+        .flex()
+        .flex_col()
+        .child(
+            columns(header.map(Into::into), None)
+                .text_color(rgb(t.ink_muted))
+                .border_b_1()
+                .border_color(rgb(t.line)),
+        )
+        .child(columns(query.map(Into::into), None))
+        .child(columns(check.map(Into::into), None));
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(kv_row(t, tr("目标"), tr("消息端 03")))
+        .child(kv_row(
+            t,
+            if en { "Mock script" } else { "模拟脚本" },
+            tr("test.yaml · 3 轮上限"),
+        ))
+        .child(table)
+        .child(kv_row(
+            t,
+            if en { "On failure" } else { "失败策略" },
+            if en {
+                "Stop remaining rounds"
+            } else {
+                "停止后续轮次"
+            },
+        ))
+}
+
 pub(super) fn factory(t: &Tokens, en: bool) -> Div {
     let tr = |s| label(en, s);
     let headers = if en {

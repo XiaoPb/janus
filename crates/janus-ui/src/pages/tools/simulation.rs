@@ -116,6 +116,34 @@ mod tests {
     use super::super::jobs::JobApi;
     use super::*;
     #[test]
+    fn batch_snapshots_rounds_and_stops_on_failed_assertion() {
+        let mut jobs = MockJobs::default();
+        let mut sim = Sim {
+            rounds: 2,
+            ..Default::default()
+        };
+        sim.stage(Batch, &mut jobs).unwrap();
+        let i = jobs.jobs().len() - 1;
+        sim.rounds = 0;
+        jobs.advance(i).unwrap();
+        assert!(matches!(
+            jobs.jobs()[i].step,
+            Step::Batch {
+                current: 2,
+                total: 3
+            }
+        ));
+        jobs.interrupt(i, true).unwrap();
+        assert_eq!(jobs.jobs()[i].state, Phase::Failed);
+        assert!(jobs.jobs()[i].log.contains("步骤 2"));
+        assert!(jobs.advance(i).is_err());
+        sim.stage(Batch, &mut jobs).unwrap();
+        let j = jobs.jobs().len() - 1;
+        jobs.advance(j).unwrap();
+        assert_eq!(jobs.jobs()[j].state, Phase::Completed);
+    }
+
+    #[test]
     fn simulated_upgrade_reserves_target_only_until_terminal_state() {
         let mut jobs = MockJobs::default();
         let mut sim = Sim::default();
