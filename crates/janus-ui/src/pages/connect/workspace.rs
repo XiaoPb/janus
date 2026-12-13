@@ -26,12 +26,34 @@ struct Fields {
     config: Entity<InputState>,
     folder: Entity<InputState>,
 }
+struct MockDefaults {
+    folder: String,
+    raw: bool,
+    text: bool,
+    stamp: bool,
+    hex: bool,
+    eol: usize,
+}
+impl MockDefaults {
+    fn apply(&self, session: &mut Session) {
+        // The settings default "Documents/Janus" is an alias. This simulated
+        // Windows recorder uses its example drive until a concrete path is chosen.
+        if self.folder.as_bytes().get(1) == Some(&b':') {
+            session.recording.folder.clone_from(&self.folder);
+        }
+        session.recording.sinks[0].selected = self.raw;
+        session.recording.sinks[1].selected = self.text;
+        session.stamp = self.stamp;
+        session.display_hex = self.hex;
+        session.eol = self.eol;
+    }
+}
 #[derive(Default)]
 pub struct DeviceWorkspace {
     mock: Mock,
     searches: BTreeMap<&'static str, Entity<InputState>>,
     fields: BTreeMap<u64, Fields>,
-    requests: BTreeMap<&'static str, (u64, Instant)>,
+    requests: BTreeMap<&'static str, (u64, Instant, MockDefaults)>,
     last: Option<Instant>,
 }
 impl DeviceWorkspace {
@@ -90,12 +112,14 @@ impl DeviceWorkspace {
     pub fn tick(&mut self) -> bool {
         let now = Instant::now();
         let mut changed = false;
-        self.requests.retain(|&kind, (id, due)| {
+        self.requests.retain(|&kind, (id, due, defaults)| {
             if now < *due {
                 return true;
             }
             self.mock.complete(kind, *id);
-            if !self.mock.sessions.contains_key(id) {
+            if let Some(session) = self.mock.sessions.get_mut(id) {
+                defaults.apply(session);
+            } else {
                 self.fields.remove(id);
             }
             changed = true;
@@ -120,9 +144,16 @@ impl DeviceWorkspace {
         }
         changed
     }
-    fn begin(&mut self, k: &'static str, w: &mut Window, cx: &mut Context<JanusApp>) {
+    fn begin(
+        &mut self,
+        k: &'static str,
+        defaults: MockDefaults,
+        w: &mut Window,
+        cx: &mut Context<JanusApp>,
+    ) {
         let Some(id) = self.mock.begin(k) else { return };
-        let fixture = Session::new(id, k, self.mock.land[k].selected);
+        let mut fixture = Session::new(id, k, self.mock.land[k].selected);
+        defaults.apply(&mut fixture);
         let draft = cx.new(|cx| {
             TextareaState::new(w, cx)
                 .rows(1)
@@ -164,8 +195,10 @@ impl DeviceWorkspace {
                 scroll: UniformListScrollHandle::new(),
             },
         );
-        self.requests
-            .insert(k, (id, Instant::now() + Duration::from_millis(550)));
+        self.requests.insert(
+            k,
+            (id, Instant::now() + Duration::from_millis(550), defaults),
+        );
     }
     fn action(
         &mut self,
@@ -362,13 +395,22 @@ fn pick(k: &'static str, n: usize, label: &str, disabled: bool, cx: &mut Cx<'_>)
         .label(label.to_owned())
         .disabled(disabled)
         .on_click(cx.listener(move |app, _, window, cx| {
+            let prefs = app.preferences.applied();
+            let defaults = MockDefaults {
+                folder: prefs.path.clone(),
+                raw: prefs.raw,
+                text: prefs.text,
+                stamp: prefs.timestamp,
+                hex: prefs.hex,
+                eol: [1, 3, 0].get(prefs.ending).copied().unwrap_or(1),
+            };
             let ui = &mut app.devices_ui;
             let land = ui.mock.land.entry(k.into()).or_default();
             if land.pending.is_some() && n != 101 {
                 return;
             }
             match n {
-                100 => ui.begin(k, window, cx),
+                100 => ui.begin(k, defaults, window, cx),
                 101 => {
                     if let Some((id, _)) = land.pending.take() {
                         ui.requests.remove(k);
@@ -1004,5 +1046,32 @@ fn follow(f: &Fields) {
     };
     if pinned {
         f.scroll.scroll_to_bottom()
+    }
+}
+
+#[cfg(test)]
+mod defaults_tests {
+    use super::*;
+
+    #[test]
+    fn new_mock_session_copies_recording_and_display_defaults_without_touching_other_sessions() {
+        let existing = Session::new(1, "uart", 0);
+        let mut next = Session::new(2, "uart", 1);
+        MockDefaults {
+            folder: r"E:\Janus\Fixtures".into(),
+            raw: false,
+            text: true,
+            stamp: false,
+            hex: true,
+            eol: 3,
+        }
+        .apply(&mut next);
+        assert!(existing.recording.sinks[0].selected);
+        assert!(!existing.recording.sinks[1].selected);
+        assert!(existing.stamp && !existing.display_hex);
+        assert_eq!(next.recording.folder, r"E:\Janus\Fixtures");
+        assert!(!next.recording.sinks[0].selected && next.recording.sinks[1].selected);
+        assert!(!next.stamp && next.display_hex);
+        assert_eq!(next.eol, 3);
     }
 }
