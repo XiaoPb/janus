@@ -1,0 +1,116 @@
+﻿id,title,candidate,evidence_file,visual_disposition,note
+home,首页 · 欢迎与最近使用,676bc54,parity-05-home/Home-wide-recent.jpg,visual-scoped-pass,收起与展开真窗分别验；回填/继续会话未实测
+home-new,首页 · 首次启动,f9ce6ed,parity-08/normal.jpg,evidence-only,正常启动截图；等待本场景独立对照
+uart,串口 · 收发调试,f9ce6ed,parity-08/uart-multiline-selection.jpg,visual-scoped-pass,跨行拖选与全选实测；未覆盖现有剪贴板
+uart-ports,串口 · 可用端口,,,pending,模版可定位；尚无独立验收证据
+uart-empty,串口 · 未发现端口,,,pending,模版可定位；尚无独立验收证据
+uart-error,串口 · 打开失败,,,pending,模版可定位；尚无独立验收证据
+uart-advanced,串口 · 流控与分帧,,,pending,模版可定位；尚无独立验收证据
+uart-hex,串口 · HEX 输入校验,,,pending,模版可定位；尚无独立验收证据
+uart-history,串口 · 暂停与发送历史,,,pending,模版可定位；尚无独立验收证据
+uart-offline,串口 · 断线恢复,,,pending,模版可定位；尚无独立验收证据
+uart-discover,串口 · 选择端口,97f1f69,parity-06/uart-discover.jpg,visual-scoped-pass,指定项通过；宽窗独立 VID:PID 列未拍
+uart-second,串口 · COM7 独立会话,,,pending,模版可定位；尚无独立验收证据
+uart-params,串口 · 收发调试 · 设备参数弹窗,,,pending,模版可定位；尚无独立验收证据
+uart-second-params,串口 · COM7 独立会话 · 设备参数弹窗,,,pending,模版可定位；尚无独立验收证据
+uart-hex-params,串口 · HEX 输入校验 · 设备参数弹窗,,,pending,模版可定位；尚无独立验收证据
+uart-history-params,串口 · 暂停与发送历史 · 设备参数弹窗,,,pending,模版可定位；尚无独立验收证据
+uart-empty-params,串口 · 未发现端口 · 设备参数弹窗,,,pending,模版可定位；尚无独立验收证据
+uart-error-params,串口 · 打开失败 · 设备参数弹窗,,,pending,模版可定位；尚无独立验收证据
+uart-offline-params,串口 · 断线恢复 · 设备参数弹窗,,,pending,模版可定位；尚无独立验收证据
+ble,BLE · 设备与通知,,,pending,模版可定位；尚无独立验收证据
+ble-scan,BLE · 扫描设备,,,pending,模版可定位；尚无独立验收证据
+ble-gatt,BLE · 服务与特征,cd139d8,parity-09/ble-gatt.jpg,visual-scoped-pass,当前示例只读 2A19；未实测真机和逐项操作
+ble-advanced,BLE · 写入与连接参数,,,pending,模版可定位；尚无独立验收证据
+ble-at,BLE · AT 模块,,,pending,模版可定位；尚无独立验收证据
+ble-discover,BLE · 发现设备,,,pending,模版可定位；尚无独立验收证据
+ble-second,BLE · 第二设备,,,pending,模版可定位；尚无独立验收证据
+ble-params,BLE · 设备与通知 · 设备参数弹窗,,,pending,模版可定位；尚无独立验收证据
+ble-second-params,BLE · 第二设备 · 设备参数弹窗,,,pending,模版可定位；尚无独立验收证据
+ble-at-params,BLE · AT 模块 · 设备参数弹窗,,,pending,模版可定位；尚无独立验收证据
+tcp,TCP · 客户端,,,pending,模版可定位；尚无独立验收证据
+tcp-server,TCP · 监听与对端,,,pending,模版可定位；尚无独立验收证据
+tcp-advanced,TCP · 超时与分帧,,,pending,模版可定位；尚无独立验收证据
+tcp-error,TCP · 对端关闭,,,pending,模版可定位；尚无独立验收证据
+tcp-new,TCP · 新建连接或监听,,,pending,模版可定位；尚无独立验收证据
+tcp-second,TCP · 本地回环,,,pending,模版可定位；尚无独立验收证据
+tcp-params,TCP · 客户端 · 设备参数弹窗,,,pending,模版可定位；尚无独立验收证据
+tcp-second-params,TCP · 本地回环 · 设备参数弹窗,,,pending,模版可定位；尚无独立验收证据
+tcp-server-params,TCP · 监听与对端 · 设备参数弹窗,,,pending,模版可定位；尚无独立验收证据
+tcp-error-params,TCP · 对端关闭 · 设备参数弹窗,,,pending,模版可定位；尚无独立验收证据
+mqtt,MQTT · 连接与发布,,,pending,模版可定位；尚无独立验收证据
+mqtt-advanced,MQTT · 身份与 TLS,,,pending,模版可定位；尚无独立验收证据
+mqtt-subscribe,MQTT · 订阅与确认,cd139d8,parity-09/mqtt-subscribe.jpg,visual-scoped-pass,静态通过；操作列标题与降级颜色建议
+mqtt-error,MQTT · 证书校验失败,,,pending,模版可定位；尚无独立验收证据
+mqtt-new,MQTT · 选择代理配置,,,pending,模版可定位；尚无独立验收证据
+mqtt-second,MQTT · 第二代理,,,pending,模版可定位；尚无独立验收证据
+mqtt-params,MQTT · 连接与发布 · 设备参数弹窗,,,pending,模版可定位；尚无独立验收证据
+mqtt-second-params,MQTT · 第二代理 · 设备参数弹窗,,,pending,模版可定位；尚无独立验收证据
+mqtt-error-params,MQTT · 证书校验失败 · 设备参数弹窗,,,pending,模版可定位；尚无独立验收证据
+protocols,协议 · 协议库,a9c04ed,parity-07/protocols-bound.jpg,visual-scoped-pass,扩展已绑定示例同一页面；不伪造只读 JSON 能力
+protocols-uart,协议 · 设备绑定,,,pending,模版可定位；尚无独立验收证据
+protocols-ble,协议 · BLE 特征路由,,,pending,模版可定位；尚无独立验收证据
+protocols-tcp,协议 · TCP 分帧,,,pending,模版可定位；尚无独立验收证据
+protocols-mqtt,协议 · MQTT 主题路由,,,pending,模版可定位；尚无独立验收证据
+protocols-map,协议 · 字段与命令,a9c04ed,parity-07/protocols-map.jpg,visual-scoped-pass,核心视觉通过；映射为清楚标记的只读示例
+protocols-test,协议 · 解析测试,,,pending,模版可定位；尚无独立验收证据
+protocols-invalid,协议 · 异常帧恢复,,,pending,模版可定位；尚无独立验收证据
+protocols-apply,协议 · 发布与回退,,,pending,模版可定位；尚无独立验收证据
+protocols-rollback,协议 · 回退确认,,,pending,模版可定位；尚无独立验收证据
+protocols-raw,协议 · 原始诊断,,,pending,模版可定位；尚无独立验收证据
+plot,CSV 多图分析,,,pending,模版可定位；尚无独立验收证据
+plot-empty,绘图 · 选择数据源,36ee2ce,parity-01/Plot-source-light.jpg,visual-scoped-pass,数据源双入口通过；候选旧，需最新基线复验
+plot-import,CSV · 跳行与表头预览,,,pending,模版可定位；尚无独立验收证据
+plot-metadata,CSV · 元信息干扰,,,pending,模版可定位；尚无独立验收证据
+plot-index,CSV · 序号代替时间,,,pending,模版可定位；尚无独立验收证据
+plot-indexed,按样本序号绘图,,,pending,模版可定位；尚无独立验收证据
+plot-error,CSV · 数值异常,,,pending,模版可定位；尚无独立验收证据
+plot-config,图表与通道分配,cd139d8,parity-09/plot-config.jpg,partial,7行分配轴/单位/线色/显隐；需名额提示，操作未验
+plot-limit,单图四通道上限,cd139d8,parity-09/plot-limit.jpg,partial,4条上限警告正确；取消与交互未核验
+plot-more,新增图表 · 选择通道,cd139d8,parity-09/plot-more.jpg,partial,实际点击后出现图3；需滚动至波形，保留已有图表背景待对齐
+plot-three,三图联动,,,pending,模版可定位；尚无独立验收证据
+plot-switch,更换图一通道,cd139d8,parity-09/plot-switch.jpg,partial,待确认可见；继承目标轴和单位预览待补
+plot-switched,更换后的波形,,,pending,模版可定位；尚无独立验收证据
+plot-zoom,区间放大与原始统计,,,pending,模版可定位；尚无独立验收证据
+plot-source,协议 · 选择端口与配置,,,pending,模版可定位；尚无独立验收证据
+plot-unbound,协议 · 未绑定,,,pending,模版可定位；尚无独立验收证据
+plot-ready,协议 · 等待解析帧,f9ce6ed,parity-08/plot-ready.jpg,visual-scoped-pass,首帧等待可见；仅 temp 真 Mock，不造多字段
+plot-stream,协议 · 实时绘图,,,pending,模版可定位；尚无独立验收证据
+plot-paused,协议 · 暂停,,,pending,模版可定位；尚无独立验收证据
+plot-failure,协议 · 解析错误,f9ce6ed,parity-08/plot-failure.jpg,visual-scoped-pass,失败不建图提示；实际重试后成功待拍
+plot-four,单图四通道,,,pending,模版可定位；尚无独立验收证据
+plot-config-acc,编辑图 2 · 运动通道,cd139d8,parity-09/plot-config-acc.jpg,partial,7行分配轴/单位/线色/显隐；需名额提示，操作未验
+plot-offset,图 1 · 行内 X 偏移,,,pending,模版可定位；尚无独立验收证据
+plot-aligned,行内偏移 · 红光右移 8 点,f9ce6ed,parity-08/plot-aligned.jpg,visual-scoped-pass,Red +8点/80ms、偏移替换标题；6 秒合成，不等同于原窗口
+plot-shared,共用 Y 轴,,,pending,模版可定位；尚无独立验收证据
+plot-independent,独立 X 窗口,,,pending,模版可定位；尚无独立验收证据
+plot-clean,隐藏统计 · 放大画布,,,pending,模版可定位；尚无独立验收证据
+plot-hover,悬停 · 查看原始点,,,pending,模版可定位；尚无独立验收证据
+plot-hide,隐藏一条曲线,,,pending,模版可定位；尚无独立验收证据
+plot-height,单图加高,,,pending,模版可定位；尚无独立验收证据
+plot-nohead,无表头时的列映射,,,pending,模版可定位；尚无独立验收证据
+plot-after-remove,移除图 2,,,pending,模版可定位；尚无独立验收证据
+plot-y-acc,图 2 · 共用 Y 轴,,,pending,模版可定位；尚无独立验收证据
+plot-only-acc,移除图 1,,,pending,模版可定位；尚无独立验收证据
+tools,工具箱 · 工具目录,e0abcb5,parity-04/Tools-light.jpg,partial,六卡、设备主按钮与示例，详情待逐一取景
+tools-hex,工具箱 · HEX 转换,,,pending,模版可定位；尚无独立验收证据
+tools-crc,工具箱 · CRC 校验,,,pending,模版可定位；尚无独立验收证据
+tools-baud,工具箱 · 波特率计算,,,pending,模版可定位；尚无独立验收证据
+tools-timer,工具箱 · 计时器,,,pending,模版可定位；尚无独立验收证据
+tools-codec,工具箱 · 文本编解码,,,pending,模版可定位；尚无独立验收证据
+tools-device,工具箱 · 设备任务,,,pending,模版可定位；尚无独立验收证据
+tools-ota,设备任务 · 固件升级,,,pending,模版可定位；尚无独立验收证据
+tools-factory,设备任务 · 产测,,,pending,模版可定位；尚无独立验收证据
+tools-loopback,设备任务 · 回环测试,,,pending,模版可定位；尚无独立验收证据
+tools-record,设备任务 · 记录与回放,,,pending,模版可定位；尚无独立验收证据
+tools-batch,设备任务 · 批量命令,,,pending,模版可定位；尚无独立验收证据
+tools-queue,设备任务 · 任务队列,,,pending,模版可定位；尚无独立验收证据
+settings,设置 · 外观,e0abcb5,parity-04/Settings-light.jpg,partial,布局退出需首屏后滚动等行为验证
+settings-custom,设置 · 主题与材质,a9c04ed,parity-07/settings-custom.jpg,visual-scoped-pass,不透明度规格差异，保存及应用待验
+settings-language,设置 · 语言与时间,,,pending,模版可定位；尚无独立验收证据
+settings-terminal,设置 · 终端,,,pending,模版可定位；尚无独立验收证据
+settings-serial,设置 · 连接默认值,,,pending,模版可定位；尚无独立验收证据
+settings-data,设置 · 数据与存储,,,pending,模版可定位；尚无独立验收证据
+settings-about,设置 · 关于与更新,e0abcb5,parity-04/About-light.jpg,partial,复制版本和折叠入口可见，未触发剪贴板
+settings-plot,设置 · 绘图与 CSV,,,pending,模版可定位；尚无独立验收证据
+settings-shortcuts,设置 · 快捷键,,,pending,模版可定位；尚无独立验收证据
