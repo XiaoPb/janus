@@ -1,5 +1,6 @@
 //! One persistent settings tab. Changes are staged until explicitly applied.
 mod preferences;
+mod storage;
 use super::PageContext;
 use crate::{
     JanusApp, Route,
@@ -22,13 +23,47 @@ use preferences::{Drafts, MemoryOnly, SECTIONS, Section, Section::*, Values, dia
 #[derive(Default)]
 pub struct Preferences {
     state: Drafts,
+    revision: u64,
     path: Option<Entity<InputState>>,
     advanced: bool,
     summary: bool,
     transfer: Option<&'static str>,
     license: bool,
 }
+impl Values {
+    pub fn theme_mode(&self) -> ThemeMode {
+        match self.theme {
+            1 => ThemeMode::Light,
+            2 => ThemeMode::Dark,
+            _ => ThemeMode::System,
+        }
+    }
+    pub fn language(&self) -> AppLanguage {
+        if self.english {
+            AppLanguage::English
+        } else {
+            AppLanguage::SimplifiedChinese
+        }
+    }
+    pub fn accent_rgb(&self) -> u32 {
+        [0x1265d7, 0x00765f, 0x7248c7, 0xb34d06][self.accent]
+    }
+}
 impl Preferences {
+    pub fn load_local() -> Self {
+        let mut prefs = Self::default();
+        match storage::location().and_then(|path| storage::read(&path)) {
+            Ok(Some(snap)) => {
+                prefs.revision = snap.revision;
+                prefs.state.draft = snap.values.clone();
+                prefs.state.applied = snap.values;
+            }
+            Ok(None) => {}
+            Err(msg) => prefs.state.note = Some(msg),
+        }
+        prefs
+    }
+
     pub fn applied(&self) -> &Values {
         &self.state.applied
     }
@@ -62,14 +97,41 @@ fn select(this: &mut JanusApp, section: Section, cx: &mut Context<JanusApp>) {
     this.preferences.state.note = None;
     cx.notify();
 }
-fn apply(this: &mut JanusApp, cx: &mut Context<JanusApp>) {
-    let s = &mut this.preferences.state;
-    if let Err(e) = s.apply(&mut MemoryOnly) {
+fn apply(this: &mut JanusApp, cx: &mut Context<JanusApp>, persist: bool) {
+    let p = &mut this.preferences;
+    let s = &mut p.state;
+    let dirty = s.dirty(s.section);
+    let result = if persist {
+        storage::location().and_then(|path| {
+            let mut store = storage::LocalStore {
+                path,
+                revision: p.revision,
+            };
+            if dirty {
+                s.apply(&mut store)?
+            } else {
+                store.save(&s.applied)?
+            }
+            p.revision = store.revision;
+            Ok(())
+        })
+    } else {
+        s.apply(&mut MemoryOnly)
+    };
+    if let Err(e) = result {
         s.note = Some(e);
         cx.notify();
         return;
     }
-    s.note = Some("已应用于当前进程，未写入磁盘。");
+    s.note = Some(if persist {
+        "已保存生效设置。其他分类的草稿未提交。"
+    } else {
+        "已应用于当前进程，未写入磁盘。"
+    });
+    if !dirty {
+        cx.notify();
+        return;
+    }
     let v = s.applied.clone();
     match s.section {
         Appearance => {
@@ -387,7 +449,15 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                 body =
                     body.child(kv_row(t, "Janus", summary.clone()))
                         .child(kv_row(t, "更新服务", "未接入，无法判断是否最新"))
-                        .child(kv_row(t, "设置文件", "仅进程内存，未写盘"))
+                        .child(kv_row(
+                            t,
+                            "设置文件",
+                            if prefs.revision == 0 {
+                                "尚未载入或保存".to_owned()
+                            } else {
+                                format!("本地偏好 · 修订 {}", prefs.revision)
+                            },
+                        ))
                         .child(
                             Button::new("about-data")
                                 .label("查看记录目录")
@@ -464,7 +534,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
         let message = result.err().or(state.note).unwrap_or(if dirty {
             "本页有未应用的更改。"
         } else {
-            "仅当前进程有效，重启后恢复默认。"
+            "应用仅本次有效。保存会提交本页并持久化所有生效值。"
         });
         content = content.child(note(t, message)).child(
             div()
@@ -486,11 +556,18 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                         })),
                 )
                 .child(
+                    Button::new("save-prefs")
+                        .label("保存到本机")
+                        .outline()
+                        .disabled(result.is_err())
+                        .on_click(cx.listener(|this, _, _, cx| apply(this, cx, true))),
+                )
+                .child(
                     Button::new("apply")
                         .label("应用")
                         .primary()
                         .disabled(!dirty || result.is_err())
-                        .on_click(cx.listener(|this, _, _, cx| apply(this, cx))),
+                        .on_click(cx.listener(|this, _, _, cx| apply(this, cx, false))),
                 ),
         );
     }
