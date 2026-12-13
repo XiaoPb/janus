@@ -107,7 +107,8 @@ mod tests {
         assert_eq!(fixture("uart"), Some(Fixture::Device(Route::Uart)));
         assert_eq!(fixture("protocols-map"), Some(Fixture::Protocol));
         assert_eq!(fixture("settings-custom"), Some(Fixture::Setting(0)));
-        assert!(!supported("plot-failure"));
+        assert!(supported("plot-failure"));
+        assert!(!supported("plot-unknown"));
         assert!(!supported(""));
     }
 }
