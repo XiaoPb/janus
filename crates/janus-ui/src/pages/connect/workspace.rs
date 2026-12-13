@@ -240,12 +240,16 @@ impl DeviceWorkspace {
         // Only open the pinned port list; do not connect or resend.
         self.prefill("uart", session.name())
     }
-    pub fn tabs(&self, kind: &str) -> Vec<(u64, String)> {
+    pub fn tabs(&self, kind: &str, language: Language) -> Vec<(u64, String)> {
         self.mock
             .sessions
             .values()
             .filter(|s| s.kind == kind)
-            .map(|s| (s.id, s.name().to_owned()))
+            .map(|s| {
+                // Only the built-in TCP listener is a UI label, not an endpoint identifier.
+                let label = tr(s.listener() && language == Language::English, s.name());
+                (s.id, label.to_owned())
+            })
             .collect()
     }
     pub fn active_tab(&self, kind: &str) -> Option<u64> {
@@ -267,9 +271,15 @@ impl DeviceWorkspace {
         window: &mut Window,
         cx: &mut Context<JanusApp>,
     ) -> bool {
-        if let Some((id, _)) = self.tabs(kind).first() {
-            self.select_tab(kind, Some(*id));
-            if let Some(s) = self.mock.sessions.get_mut(id) {
+        if let Some(id) = self
+            .mock
+            .sessions
+            .values()
+            .find(|s| s.kind == kind)
+            .map(|s| s.id)
+        {
+            self.select_tab(kind, Some(id));
+            if let Some(s) = self.mock.sessions.get_mut(&id) {
                 s.panel = None;
             }
         } else {
@@ -2346,12 +2356,20 @@ fn control_group() -> Div {
 }
 
 fn route_caption(s: &Session, en: bool) -> String {
+    if s.listener() && !s.peer_connected(s.route) {
+        return match (s.peer_count() > 0, en) {
+            (true, true) => "Select peer",
+            (true, false) => "选择对端",
+            (false, true) => "No peer",
+            (false, false) => "无对端",
+        }
+        .into();
+    }
     let label = s.route_label();
     if !en {
         return label;
     }
     match label.as_str() {
-        "无对端" => "No peer".into(),
         "等待 GATT" => "Waiting for GATT".into(),
         "180F / 2A19 · 只读" => "180F / 2A19 · Read only".into(),
         _ => label,
@@ -3035,6 +3053,19 @@ mod defaults_tests {
     }
 
     #[test]
+    fn listener_tab_is_localized_without_renaming_other_session_identifiers() {
+        let mut ui = DeviceWorkspace::default();
+        ui.mock.sessions.insert(1, Session::new(1, "tcp", 0));
+        ui.mock.sessions.insert(2, Session::new(2, "tcp", 1));
+        let zh = ui.tabs("tcp", Language::SimplifiedChinese);
+        let en = ui.tabs("tcp", Language::English);
+        assert_eq!(zh[0], en[0]);
+        assert_eq!(zh[1].1, "本地监听");
+        assert_eq!(en[1].1, "Local listener");
+        assert_eq!(ui.mock.sessions[&2].name(), zh[1].1);
+    }
+
+    #[test]
     fn localized_route_captions_preserve_device_identifiers() {
         let mut ble = Session::new(1, "ble", 0);
         ble.route = 0;
@@ -3044,7 +3075,7 @@ mod defaults_tests {
         assert_eq!(route_caption(&ble, true), "180F / 2A19 · Read only");
         let mut tcp = Session::new(2, "tcp", 1);
         tcp.route = 0;
-        assert_eq!(route_caption(&tcp, true), "No peer");
+        assert_eq!(route_caption(&tcp, true), "Select peer");
         tcp.route = 1;
         assert_eq!(route_caption(&tcp, true), tcp.route_label());
     }
@@ -3060,6 +3091,8 @@ mod defaults_tests {
         assert!(s.online && !s.can_send() && s.route == 0);
         assert!(s.peer_connected(1) && !s.peer_connected(2));
         assert_eq!(peer_summary(&s, true), " · 1 peer");
+        assert_eq!(route_caption(&s, true), "Select peer");
+        assert_eq!(route_caption(&s, false), "选择对端");
         s.select_peer(2);
         assert_eq!(s.route, 0);
         assert!(s.send(s.epoch, "GET TEMP", 1).is_err());
@@ -3067,14 +3100,18 @@ mod defaults_tests {
         assert!(s.can_send());
         s.close_selected_peer();
         assert_eq!(peer_summary(&s, true), " · 0 peers");
+        assert_eq!(route_caption(&s, true), "No peer");
+        assert_eq!(route_caption(&s, false), "无对端");
         assert!(!s.can_send());
         assert_eq!(s.tx, 0);
         s.disconnect();
         assert_eq!(tr(true, connection_action(&s)), "Restart listening");
+        assert_eq!(route_caption(&s, true), "No peer");
         assert!(peer_summary(&s, true).is_empty());
         assert_ne!(s.error, Session::PEER_CLOSED);
         s.reconnect();
         assert_eq!(s.peer_count(), 2);
+        assert_eq!(route_caption(&s, true), "Select peer");
         assert!(!s.can_send());
         assert_eq!(s.tx, 0);
         let client = Session::new(2, "tcp", 0);
@@ -3225,7 +3262,7 @@ mod defaults_tests {
         assert!(ui.prefill("uart", "com7"));
         assert_eq!(ui.mock.land["uart"].selected, 1);
         assert!(!ui.prefill("uart", "missing"));
-        assert!(ui.tabs("uart").is_empty());
+        assert!(ui.tabs("uart", Language::English).is_empty());
         assert!(!ui.is_modal("uart"));
         assert!(ui.requests.is_empty());
     }

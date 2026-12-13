@@ -207,7 +207,7 @@ fn record_picker(en: bool, cx: &mut Context<JanusApp>) -> Div {
                 menu = menu.max_h(px(216.)).max_w(px(320.)).scrollable(true);
                 let mut empty = true;
                 for route in crate::Route::ALL.into_iter().filter(|r| r.is_device()) {
-                    for (id, label) in app.devices_ui.tabs(route.key()) {
+                    for (id, label) in app.devices_ui.tabs(route.key(), app.language) {
                         empty = false;
                         let view = view.clone();
                         menu = menu.item(
@@ -218,7 +218,12 @@ fn record_picker(en: bool, cx: &mut Context<JanusApp>) -> Div {
                             .on_click(move |_, _, cx| {
                                 let _ = view.update(cx, |app, cx| {
                                     let kind = route.key();
-                                    if app.devices_ui.tabs(kind).iter().any(|t| t.0 == id) {
+                                    if app
+                                        .devices_ui
+                                        .tabs(kind, app.language)
+                                        .iter()
+                                        .any(|t| t.0 == id)
+                                    {
                                         app.goto(route);
                                         app.devices_ui.select_tab(kind, Some(id));
                                         app.devices_ui.open_record_panel(kind);

@@ -35,7 +35,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
         && !Route::ALL
             .into_iter()
             .filter(|r| r.is_device())
-            .any(|r| !app.devices_ui.tabs(r.key()).is_empty())
+            .any(|r| !app.devices_ui.tabs(r.key(), app.language).is_empty())
     {
         word("欢迎使用 Janus", "Welcome to Janus")
     } else {
@@ -221,7 +221,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
     .flex_shrink_0();
     let mut count = 0;
     for route in Route::ALL.into_iter().filter(|r| r.is_device()) {
-        for (id, label) in app.devices_ui.tabs(route.key()) {
+        for (id, label) in app.devices_ui.tabs(route.key(), app.language) {
             let record = app.record_picker;
             sessions = sessions.child(crate::components::title_bar::action(
                 format!("resume-{}-{id}", route.key()),

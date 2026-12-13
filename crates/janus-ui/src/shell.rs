@@ -128,7 +128,10 @@ impl JanusApp {
     pub(crate) fn tabs(&self) -> Tabs {
         let kind = self.route.key();
         if self.route.is_device() {
-            return Tabs::from_items(self.devices_ui.tabs(kind), self.devices_ui.active_tab(kind));
+            return Tabs::from_items(
+                self.devices_ui.tabs(kind, self.language),
+                self.devices_ui.active_tab(kind),
+            );
         }
         if self.route == Route::Plot {
             let w = &self.plot_workspace;
