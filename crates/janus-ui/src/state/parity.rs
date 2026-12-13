@@ -8,7 +8,7 @@ use gpui_kit::{Context, Window};
 enum Fixture {
     Home(bool),
     Entry(Route),
-    Session(Route),
+    Device(Route),
     Plot,
     Tool,
     Setting(usize),
@@ -20,18 +20,19 @@ fn fixture(id: &str) -> Option<Fixture> {
     Some(match id {
         "home" | "home-new" => Home(false),
         "home-compact" => Home(true),
-        "uart-discover" => Entry(Uart),
-        "ble-discover" => Entry(Ble),
-        "tcp-new" => Entry(Tcp),
-        "mqtt-new" => Entry(Mqtt),
         id if crate::pages::plot::PlotWorkspace::supports_scene(id) => Fixture::Plot,
         "protocols" => Entry(Protocols),
         "tools" => Entry(Tools),
         "settings" => Entry(Settings),
-        "uart" => Session(Uart),
-        "ble" => Session(Ble),
-        "tcp" => Session(Tcp),
-        "mqtt" => Session(Mqtt),
+        id if crate::pages::connect::DeviceWorkspace::supports_scene(id) => {
+            Device(match id.split('-').next()? {
+                "uart" => Uart,
+                "ble" => Ble,
+                "tcp" => Tcp,
+                "mqtt" => Mqtt,
+                _ => return None,
+            })
+        }
         "tools-hex" | "tools-crc" | "tools-baud" | "tools-timer" | "tools-codec"
         | "tools-record" | "tools-queue" | "tools-ota" | "tools-factory" | "tools-loopback"
         | "tools-batch" | "tools-device" => Tool,
@@ -73,9 +74,9 @@ pub(crate) fn stage(
             app.goto(route);
             true
         }
-        Fixture::Session(route) => {
+        Fixture::Device(route) => {
             app.goto(route);
-            app.devices_ui.smoke_open_session(route.key(), window, cx)
+            app.devices_ui.stage_scene(id, window, cx)
         }
         Fixture::Tool => {
             app.goto(Route::Tools);
@@ -97,7 +98,7 @@ mod tests {
     fn supports_only_exact_fixture_ids() {
         assert_eq!(fixture("home-compact"), Some(Fixture::Home(true)));
         assert_eq!(fixture("settings-about"), Some(Fixture::Setting(7)));
-        assert_eq!(fixture("uart"), Some(Fixture::Session(Route::Uart)));
+        assert_eq!(fixture("uart"), Some(Fixture::Device(Route::Uart)));
         assert!(!supported("plot-failure"));
         assert!(!supported(""));
     }
