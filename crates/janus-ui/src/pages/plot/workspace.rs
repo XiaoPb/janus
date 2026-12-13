@@ -1710,7 +1710,7 @@ impl MetricGrid {
         cells
     }
     fn width(self, i: usize) -> f32 {
-        // Consolas at 12 logical px (~6.6 px per digit); the caption
+        // Inherit the 11 px UI font for both captions and values. The caption
         // reservation also covers the fractional advance of nine digits.
         (if i == 0 { 12. } else { 26. })
             + self.0[i].min(9) as f32 * 6.5
@@ -1732,8 +1732,6 @@ impl MetricGrid {
                     .child(
                         div()
                             .flex_none()
-                            .font_family("Consolas")
-                            .text_size(px(12.))
                             .line_height(px(18.))
                             .whitespace_nowrap()
                             .child(value),
@@ -3113,6 +3111,16 @@ mod csv_tab_tests {
             ]
             .map(|(k, v)| (k, v.to_owned()))
         );
+        let signed = metric_cells(
+            Stats {
+                n: 600,
+                min: -1.,
+                max: 1.,
+                mean: 0.,
+            },
+            true,
+        );
+        assert_eq!(signed.map(|(_, value)| value), ["600", "-1", "1", "0", "2"]);
         let long = metric_cells(
             Stats {
                 n: 123_456_789,
