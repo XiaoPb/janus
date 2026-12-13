@@ -1822,24 +1822,29 @@ fn chart_canvas(
             tip.left_1()
         };
         for l in c.lines.iter().filter(|l| l.visible) {
-            let index = data.nearest(x, l.delta);
-            let raw = index
-                .and_then(|i| data.values[l.col][i])
-                .map(concise)
-                .unwrap_or_else(|| "—".into());
-            let stamp = index
-                .map(|i| data.axis.display(data.x[i]))
-                .unwrap_or_default();
+            let sample = hover_sample(data, l, x);
             let name = data.names[l.col].chars().take(16).collect::<String>();
             tip = tip.child(
                 div()
                     .text_color(rgb(channel_color(&t, l.color)))
-                    .child(format!("{name}   {raw}   ·   {stamp}")),
+                    .child(format!("{name}   {sample}")),
             );
         }
         return pane.child(tip).into_any_element();
     }
     pane.into_any_element()
+}
+// Unlike axis labels, a hovered value must round-trip to the original sample.
+// Debug uses shortest decimal notation and switches to exponents for extreme values.
+fn hover_sample(data: &Dataset, line: &Line, x: i64) -> String {
+    let Some(i) = data.nearest(x, line.delta) else {
+        return "\u{2014}".into();
+    };
+    let value = data.values[line.col][i]
+        .filter(|v| v.is_finite())
+        .map(|v| format!("{v:?}"))
+        .unwrap_or_else(|| "\u{2014}".into());
+    format!("{value}   \u{00b7}   {}", data.axis.display(data.x[i]))
 }
 fn concise(v: f64) -> String {
     if !v.is_finite() {
@@ -3441,6 +3446,28 @@ mod csv_tab_tests {
         assert_eq!(doc.charts[1].lines[0].delta, 0);
         assert_eq!(doc.charts[1].number, 3);
         assert_eq!(doc.reveal_chart.get(), Some(1));
+    }
+    #[test]
+    fn hover_keeps_raw_precision_and_source_position_after_live_offset() {
+        let mut doc = Document::build(Import::sample().parse().unwrap());
+        doc.charts[0].edit(&doc.data.axis, 0, "8").unwrap();
+        let line = &doc.charts[0].lines[0];
+        let stamp = doc.data.axis.display(doc.data.x[92]);
+        for v in [12345.6789012345, -1.234567890123e-25, f64::MAX] {
+            doc.data.values[line.col][92] = Some(v);
+            let text = hover_sample(&doc.data, line, 100);
+            assert_eq!(
+                text.split_whitespace().next().unwrap().parse::<f64>(),
+                Ok(v)
+            );
+            assert!(text.ends_with(&stamp));
+        }
+        doc.data.values[line.col][92] = None;
+        assert_eq!(
+            hover_sample(&doc.data, line, 100),
+            format!("\u{2014}   \u{00b7}   {stamp}")
+        );
+        assert_eq!(hover_sample(&doc.data, line, 0), "\u{2014}");
     }
     #[test]
     fn aligned_fixture_uses_shifted_sample_for_hover_and_visible_stats() {
