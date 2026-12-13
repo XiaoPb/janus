@@ -71,6 +71,44 @@ pub fn read_csv_preview(path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "CSV preview requires UTF-8.".into())
 }
 
+/// Write only an explicit local destination. Do not truncate an existing file,
+/// even when a second process wins the race after the save dialog closed.
+pub fn write_plot_export(path: &Path, bytes: &[u8], extension: &str) -> Result<(), String> {
+    use std::io::Write;
+    if !matches!(extension, "csv" | "png") || bytes.is_empty() || bytes.len() > 16 * 1024 * 1024 {
+        return Err("导出内容为空、格式错误或超出 16 MiB 上限".into());
+    }
+    if !local_absolute_path(path)
+        || path
+            .extension()
+            .and_then(|n| n.to_str())
+            .is_none_or(|e| !e.eq_ignore_ascii_case(extension))
+    {
+        return Err(format!("请选择本地 .{extension} 文件"));
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.contains(':'))
+        .ok_or("无效文件名")?;
+    let folder =
+        fs::canonicalize(path.parent().ok_or("目录无效")?).map_err(|_| "无法访问目标目录")?;
+    if !local_absolute_path(&folder) {
+        return Err("不支持网络路径".into());
+    }
+    let target = folder.join(name);
+    let mut file = File::create_new(target).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            "文件已存在，请另选新名称"
+        } else {
+            "无法新建文件，检查目录权限"
+        }
+    })?;
+    file.write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|_| "写入未完成，目标文件可能不完整".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,6 +139,21 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.0);
         }
+    }
+    #[test]
+    fn export_round_trip_never_overwrites_existing_data() {
+        let path = std::env::temp_dir().join(format!(
+            "janus-{}-{}.csv",
+            std::process::id(),
+            ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        assert!(write_plot_export(&path, b"", "csv").is_err());
+        assert!(write_plot_export(&path, b"abc", "png").is_err());
+        let raw = "Time,V\n0,1\n";
+        write_plot_export(&path, raw.as_bytes(), "csv").unwrap();
+        let saved = Fixture(path);
+        assert!(write_plot_export(&saved.0, b"changed", "csv").is_err());
+        assert_eq!(read_csv_preview(&saved.0).unwrap(), raw);
     }
     #[test]
     fn strips_only_the_utf8_bom() {
