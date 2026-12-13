@@ -1,0 +1,378 @@
+//! Plot choices are anchored overlays. A channel transaction belongs to one chart only.
+use super::add_chart::target;
+use super::*;
+use gpui_kit::{
+    Anchor, App, RenderOnce,
+    component::{
+        Disableable,
+        checkbox::Checkbox,
+        menu::{DropdownMenu, PopupMenuItem},
+        popover::Popover,
+    },
+};
+
+// The toolkit clamps a legacy corner anchor rather than flipping it. Remember
+// the last painted trigger position without invalidating a frame on scroll.
+#[derive(IntoElement)]
+struct Anchored {
+    key: String,
+    height: f32,
+    build: Box<dyn FnOnce(Anchor) -> AnyElement>,
+}
+
+impl RenderOnce for Anchored {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let flip = window.use_keyed_state(self.key, cx, |_, _| Cell::new(false));
+        let anchor = if flip.read(cx).get() {
+            Anchor::BottomLeft
+        } else {
+            Anchor::TopLeft
+        };
+        div()
+            .flex_none()
+            .child((self.build)(anchor))
+            .on_children_prepainted(move |items, window, cx| {
+                if let Some(bounds) = items.first() {
+                    let below = window.viewport_size().height - bounds.bottom();
+                    flip.read(cx)
+                        .set(below < px(self.height + 12.) && bounds.top() > below);
+                }
+            })
+    }
+}
+
+fn trigger(key: String, text: String, hint: &str) -> Button {
+    Button::new(key)
+        .small()
+        .ghost()
+        .label(text.clone())
+        .child(Icon::new(IconId::Expand).size(px(13.)))
+        .accessibility_label(format!("{hint}: {text}"))
+        .tooltip(hint.to_owned())
+}
+
+fn single(
+    mut button: Button,
+    options: Vec<(String, bool, bool)>,
+    cx: &mut Cx<'_>,
+    set: impl Fn(&mut PlotWorkspace, usize) + 'static,
+) -> AnyElement {
+    let view = cx.entity().downgrade();
+    let set = Rc::new(set);
+    Anchored {
+        key: format!("placement-{:?}", button.interactivity().element_id),
+        height: (options.len() as f32 * 34. + 12.).min(240.),
+        build: Box::new(move |anchor| {
+            button
+                .dropdown_menu_with_anchor(anchor, move |mut menu, _, _| {
+                    menu = menu.scrollable(true).max_h(px(240.)).max_w(px(320.));
+                    for (i, (text, checked, disabled)) in options.iter().enumerate() {
+                        let view = view.clone();
+                        let set = set.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(text.clone())
+                                .checked(*checked)
+                                .disabled(*disabled)
+                                .on_click(move |_, _, cx| {
+                                    let _ = view.update(cx, |app, cx| {
+                                        set(&mut app.plot_workspace, i);
+                                        cx.notify();
+                                    });
+                                }),
+                        );
+                    }
+                    menu
+                })
+                .into_any_element()
+        }),
+    }
+    .into_any_element()
+}
+
+pub(super) fn height(c: &Chart, id: Option<usize>, en: bool, cx: &mut Cx<'_>) -> AnyElement {
+    const SIZES: [f32; 5] = [116., 132., 183., 210., 285.];
+    single(
+        trigger(
+            format!("chart-{id:?}-height"),
+            format!("{} px", c.height),
+            if en { "Chart height" } else { "图表高度" },
+        ),
+        SIZES
+            .iter()
+            .map(|&v| (format!("{v} px"), v == c.height, false))
+            .collect(),
+        cx,
+        move |w, i| {
+            if let Some(c) = target(w, id) {
+                c.height = SIZES[i];
+            }
+        },
+    )
+}
+pub(super) fn speed(value: f64, en: bool, cx: &mut Cx<'_>) -> AnyElement {
+    const RATES: [f64; 3] = [0.5, 1., 2.];
+    single(
+        trigger(
+            "playback-rate".into(),
+            format!("{value}×"),
+            if en { "Playback speed" } else { "回放倍率" },
+        ),
+        RATES
+            .iter()
+            .map(|&v| (format!("{v}×"), v == value, false))
+            .collect(),
+        cx,
+        move |w, i| {
+            if let Some(d) = w.current_mut() {
+                d.speed = RATES[i];
+            }
+        },
+    )
+}
+pub(super) fn axis(
+    d: &Document,
+    c: &Chart,
+    id: Option<usize>,
+    en: bool,
+    cx: &mut Cx<'_>,
+) -> AnyElement {
+    let compatible = axis_unit(d, c).is_some();
+    let labels = if en {
+        ["Separate Y", "Shared Y", "Fixed Y"]
+    } else {
+        ["独立 Y 轴", "共享 Y 轴", "固定 Y 轴"]
+    };
+    let index = if c.fixed.is_some() {
+        2
+    } else {
+        usize::from(c.shared)
+    };
+    let mut options = vec![
+        (labels[0].into(), index == 0, false),
+        (
+            match (compatible, en) {
+                (true, _) => labels[1].to_owned(),
+                (false, true) => "Shared Y · matching units required".into(),
+                (false, false) => "共享 Y 轴 · 需相同单位".into(),
+            },
+            index == 1,
+            !compatible,
+        ),
+    ];
+    if id.is_some() {
+        options.push((format!("{}…", labels[2]), index == 2, false));
+    }
+    single(
+        trigger(
+            format!("chart-{id:?}-axis"),
+            labels[index].into(),
+            if en { "Y axis" } else { "Y 轴模式" },
+        ),
+        options,
+        cx,
+        move |w, i| {
+            if i == 2 {
+                // Fixed bounds require validated numeric input, never guess a range.
+                if let (Some(d), Some(id)) = (w.current_mut(), id) {
+                    for (n, chart) in d.charts.iter_mut().enumerate() {
+                        chart.configure = n == id;
+                    }
+                }
+            } else if let Some(c) = target(w, id) {
+                c.fixed = None;
+                c.scale = 1.;
+                c.shared = i == 1;
+                c.error = None;
+            }
+        },
+    )
+}
+pub(super) fn replacement(
+    d: &Document,
+    c: &Chart,
+    id: usize,
+    old: usize,
+    new: usize,
+    en: bool,
+    cx: &mut Cx<'_>,
+) -> AnyElement {
+    let total = d.data.names.len();
+    let cols: Vec<_> = (0..total)
+        .filter(|&col| !c.lines.iter().any(|l| l.col == col))
+        .collect();
+    single(
+        trigger(
+            format!("chart-{id}-replace"),
+            d.data.names[new].chars().take(16).collect(),
+            if en { "Replace with" } else { "替换为" },
+        ),
+        cols.iter()
+            .map(|&col| (d.data.names[col].clone(), col == new, false))
+            .collect(),
+        cx,
+        move |w, i| {
+            if let Some(c) = target(w, Some(id)) {
+                c.draft_replacement(old, cols[i], total);
+            }
+        },
+    )
+}
+pub(super) fn color(
+    line: &Line,
+    id: Option<usize>,
+    t: Tokens,
+    en: bool,
+    cx: &mut Cx<'_>,
+) -> AnyElement {
+    let col = line.col;
+    let palette = t.channel_palette();
+    let names = ["蓝色", "绿色", "琥珀色", "紫色", "玫红", "青色"];
+    single(
+        trigger(
+            format!("chart-{id:?}-{col}-color"),
+            "━━".into(),
+            if en { "Line color" } else { "折线颜色" },
+        )
+        .text_color(rgb(channel_color(&t, line.color))),
+        palette
+            .iter()
+            .enumerate()
+            .map(|(i, (_, name))| {
+                (
+                    (if en { *name } else { names[i] }).to_owned(),
+                    line.color % palette.len() == i,
+                    false,
+                )
+            })
+            .collect(),
+        cx,
+        move |w, i| {
+            if let Some(l) = target(w, id).and_then(|c| c.lines.iter_mut().find(|l| l.col == col)) {
+                l.color = i;
+            }
+        },
+    )
+}
+
+pub(super) fn channels(
+    d: &Document,
+    c: &Chart,
+    id: Option<usize>,
+    en: bool,
+    cx: &mut Cx<'_>,
+) -> AnyElement {
+    let key = format!("chart-{id:?}-channels");
+    let title = if en { "Channels" } else { "通道" };
+    let summary = c
+        .lines
+        .iter()
+        .map(|l| d.data.names[l.col].as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut popup = Popover::new(format!("choose-{key}"))
+        .anchor(Anchor::TopLeft)
+        .trigger(trigger(
+            key.clone(),
+            format!("{}/4 {title}", c.lines.len()),
+            &format!("{title}: {summary}"),
+        ))
+        .open(c.channel_draft.is_some())
+        .on_open_change(cx.listener(move |app, open: &bool, _, cx| {
+            if let Some(c) = target(&mut app.plot_workspace, id) {
+                c.channel_draft = open.then(|| c.lines.iter().map(|l| l.col).collect());
+                cx.notify();
+            }
+        }));
+    if let Some(cols) = &c.channel_draft {
+        let full = cols.len() >= MAX_TRACES;
+        let total = d.data.names.len();
+        let mut list = div()
+            .id(format!("{key}-list"))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .max_h(px(196.))
+            .overflow_y_scroll();
+        for (col, name) in d.data.names.iter().enumerate() {
+            let checked = cols.contains(&col);
+            list = list.child(
+                div().flex_none().child(
+                    Checkbox::new(format!("{key}-{col}"))
+                        .label(format!(
+                            "{} · {}",
+                            col + 1,
+                            name.chars().take(21).collect::<String>()
+                        ))
+                        .tooltip(name.clone())
+                        .accessibility_label(format!("{} · {name}", col + 1))
+                        .checked(checked)
+                        .disabled(full && !checked)
+                        .on_change(cx.listener(move |app, _, _, cx| {
+                            if let Some(c) = target(&mut app.plot_workspace, id) {
+                                c.toggle_channel(col, total);
+                                cx.notify();
+                            }
+                        })),
+                ),
+            );
+        }
+        let hint = match (full, en) {
+            (true, true) => "4/4 · Uncheck a channel to swap",
+            (true, false) => "已满 4 路 · 请先取消一个勾选",
+            (_, true) => "Select 1–4 · Hidden lines count",
+            (_, false) => "选择 1–4 路 · 隐藏通道也占名额",
+        };
+        popup = popup.child(
+            div()
+                .flex()
+                .flex_col()
+                .w(px(252.))
+                .gap_2()
+                .text_sm()
+                .child(hint)
+                .child(list)
+                .child(
+                    row()
+                        .child(format!("{}/4", cols.len()))
+                        .child(div().flex_1())
+                        .child(button(
+                            &format!("{key}-cancel"),
+                            if en { "Cancel" } else { "取消" },
+                            cx,
+                            move |w, _, _| {
+                                if let Some(c) = target(w, id) {
+                                    c.channel_draft = None;
+                                }
+                            },
+                        ))
+                        .child(
+                            button(
+                                &format!("{key}-apply"),
+                                if en { "Apply" } else { "应用" },
+                                cx,
+                                move |w, _, _| {
+                                    if let Some(c) = target(w, id)
+                                        && c.commit_channels(total)
+                                        && id.is_some()
+                                    {
+                                        w.editor = None;
+                                        w.error = None;
+                                        if let Some(doc) = w.current_mut() {
+                                            doc.output = None;
+                                        }
+                                    }
+                                },
+                            )
+                            .primary()
+                            .disabled(cols.is_empty()),
+                        ),
+                ),
+        );
+    }
+    Anchored {
+        key: format!("placement-{key}"),
+        height: 300.,
+        build: Box::new(move |anchor| popup.anchor(anchor).into_any_element()),
+    }
+    .into_any_element()
+}

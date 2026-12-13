@@ -16,6 +16,7 @@ const SCENES: &[&str] = &[
     "plot-stream",
     "plot-paused",
     "plot",
+    "plot-channel-dropdown",
     "plot-config",
     "plot-config-acc",
     "plot-limit",
@@ -110,6 +111,9 @@ fn stage_chart(doc: &mut Document, id: &str) -> bool {
             if first.lines.len() != 4 {
                 return false;
             }
+        }
+        "plot-channel-dropdown" => {
+            first.channel_draft = Some(first.lines.iter().map(|l| l.col).collect());
         }
         "plot-config" => first.configure = true,
         "plot-config-acc" => second.configure = true,
@@ -320,6 +324,14 @@ mod tests {
             let mut doc = Document::build(input(id).parse().unwrap());
             assert!(stage_chart(&mut doc, id), "{id}");
             match *id {
+                "plot-channel-dropdown" => {
+                    assert_eq!(
+                        doc.charts[0].channel_draft.as_deref(),
+                        Some([0, 1, 2, 3].as_slice())
+                    );
+                    assert!(doc.charts[1].channel_draft.is_none());
+                    assert!(!doc.charts[0].configure);
+                }
                 "plot-switch" => {
                     assert_eq!(doc.charts[0].replacement, Some((3, 4)));
                     assert_eq!(&doc.data.names[..4], ["Green", "Red", "IR", "Blue"]);

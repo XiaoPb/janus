@@ -23,6 +23,7 @@ use gpui_kit::{
 use std::{cell::Cell, collections::BTreeMap, rc::Rc, time::Duration};
 
 mod add_chart;
+mod choices;
 mod first_frame;
 mod parity;
 type Cx<'a> = Context<'a, JanusApp>;
@@ -293,6 +294,11 @@ impl PlotWorkspace {
         {
             if index != 0 {
                 self.last_document = Some(index);
+            }
+            if let Some(doc) = self.current_mut() {
+                for chart in doc.charts.iter_mut().chain(doc.draft.iter_mut()) {
+                    chart.channel_draft = None;
+                }
             }
             self.active = index;
             self.drag = None;
@@ -790,18 +796,12 @@ fn button(
         "workspace-reset" => IconId::Retry,
         "workspace-zoom" => IconId::Zoom,
         "save-csv" => IconId::Save,
-        "switch-source" => IconId::Expand,
+        "switch-source" => IconId::Right,
         _ if id.ends_with("-remove") => IconId::Clear,
         _ if id.ends_with("-channels") => IconId::Channels,
         _ if id.ends_with("-png") => IconId::Export,
         _ if id.ends_with("-zoom") => IconId::Zoom,
-        _ if id.ends_with("-h")
-            || id.ends_with("-count")
-            || id.ends_with("-axis")
-            || id.starts_with("edit-csv-") =>
-        {
-            IconId::Expand
-        }
+        _ if id.starts_with("edit-csv-") => IconId::Settings,
         _ => return button,
     };
     button.child(Icon::new(glyph).size(px(13.)))
@@ -1909,14 +1909,6 @@ fn render_chart(
                 .child(title_for_chart(d, id, en)),
         )
         .child(div().flex_1());
-    let axis_mode = match (c.fixed.is_some(), c.shared, en) {
-        (true, _, true) => "Fixed Y",
-        (true, _, false) => "固定 Y 轴",
-        (_, true, true) => "Shared Y",
-        (_, true, false) => "共用 Y 轴",
-        (_, _, true) => "Separate Y",
-        (_, _, false) => "独立 Y 轴",
-    };
     let unit_name = axis_unit(d, c).unwrap_or_else(|| {
         if d.is_example
             && c.lines
@@ -1936,41 +1928,9 @@ fn render_chart(
     });
     let visible_samples =
         d.data.x.partition_point(|&v| v < b) - d.data.x.partition_point(|&v| v < a);
-    let toggle = move |w: &mut PlotWorkspace, _: &mut Window, _: &mut Cx<'_>| {
-        let Some(doc) = w.current_mut() else { return };
-        let opening = !doc.charts[id].configure;
-        for chart in &mut doc.charts {
-            chart.configure = false;
-            chart.replacement = None;
-            chart.height_picker = false;
-        }
-        doc.charts[id].configure = opening;
-    };
     let axes = action_group()
-        .child(
-            button(
-                &format!("{prefix}-count"),
-                format!(
-                    "{}/4 {}",
-                    c.lines.len(),
-                    if en { "channels" } else { "通道" }
-                ),
-                cx,
-                toggle,
-            )
-            .tooltip(if en {
-                "Edit channels"
-            } else {
-                "编辑本图通道"
-            }),
-        )
-        .child(
-            button(&format!("{prefix}-axis"), axis_mode, cx, toggle).tooltip(if en {
-                "Edit Y axis"
-            } else {
-                "编辑本图 Y 轴"
-            }),
-        );
+        .child(choices::channels(d, c, Some(id), en, cx))
+        .child(choices::axis(d, c, Some(id), en, cx));
     header = header
         .child(axes)
         .child(
@@ -2026,29 +1986,14 @@ fn render_chart(
                 let c = &mut w.current_mut().unwrap().charts[id];
                 c.offsets = !c.offsets;
                 c.configure = false;
-                c.height_picker = false;
+                c.channel_draft = None;
                 c.tools = false;
                 c.replacement = None;
                 w.editor = None;
                 w.error = None;
             },
         ))
-        .child(
-            button(
-                &format!("{prefix}-h"),
-                format!("{:.0} px", c.height),
-                cx,
-                move |w, _, _| {
-                    let c = &mut w.current_mut().unwrap().charts[id];
-                    c.height_picker = !c.height_picker;
-                },
-            )
-            .tooltip(if en {
-                "Choose chart height"
-            } else {
-                "选择本图绘图区高度"
-            }),
-        );
+        .child(choices::height(c, Some(id), en, cx));
     header = header.child(chart_edit).child(dimensions);
     header = header.child(button(
         &format!("{prefix}-more"),
@@ -2089,51 +2034,14 @@ fn render_chart(
     if !c.offsets {
         body = body.child(header);
     }
-    if c.height_picker {
-        let mut sizes = row().child(if en { "Plot height" } else { "绘图区高度" });
-        for h in [116, 132, 210, 285] {
-            sizes = sizes.child(button(
-                &format!("{prefix}-size-{h}"),
-                format!("{h} px"),
-                cx,
-                move |w, _, _| {
-                    if let Some(doc) = w.current_mut() {
-                        let chart = &mut doc.charts[id];
-                        chart.height = h as f32;
-                        chart.height_picker = false;
-                    }
-                },
-            ));
-        }
-        body = body.child(sizes);
-    }
     if c.configure {
-        let candidates: Vec<_> = (0..d.data.names.len())
-            .filter(|&col| !c.lines.iter().any(|l| l.col == col))
-            .collect();
         if let Some((old, new)) = c.replacement {
             let mut choose = row().gap_1().child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(add_chart::preview(d, c, old, new, en)),
             );
-            for col in candidates {
-                let control = button(
-                    &format!("{prefix}-pick-{col}"),
-                    d.data.names[col].clone(),
-                    cx,
-                    move |w, _, _| {
-                        if let Some(doc) = w.current_mut() {
-                            doc.charts[id].draft_replacement(old, col, doc.data.names.len());
-                        }
-                    },
-                );
-                choose = choose.child(if new == col {
-                    control.primary()
-                } else {
-                    control
-                });
-            }
+            choose = choose.child(choices::replacement(d, c, id, old, new, en, cx));
             body = body.child(
                 choose
                     .child(div().flex_1())
@@ -2175,26 +2083,7 @@ fn render_chart(
                 }))
                 .child(add_chart::assignments(d, c, Some(id), t, en, cx));
         }
-        let mut axis = row().child(button(
-            &format!("{prefix}-share"),
-            if c.shared {
-                if en { "Shared Y" } else { "同单位共轴" }
-            } else {
-                if en { "Separate Y" } else { "独立 Y" }
-            },
-            cx,
-            move |w, _, _| {
-                let doc = w.current_mut().unwrap();
-                let compatible = axis_unit(doc, &doc.charts[id]).is_some();
-                let c = &mut doc.charts[id];
-                c.error = None;
-                if !c.shared && !compatible {
-                    c.error = Some("共轴要求所有列名以相同 [单位] 结尾".into());
-                } else {
-                    c.shared = !c.shared;
-                }
-            },
-        ));
+        let mut axis = row();
         if let (Some(min), Some(max)) = (y.min, y.max) {
             let (lo, hi) = (min.clone(), max.clone());
             axis = axis
@@ -2854,11 +2743,7 @@ pub fn render(
                 )
                 .child(
                     action_group()
-                        .child(button("speed", format!("{}×", d.speed), cx, |w, _, _| {
-                            if let Some(doc) = w.current_mut() {
-                                doc.speed = if doc.speed >= 2. { 0.5 } else { doc.speed * 2. }
-                            }
-                        }))
+                        .child(choices::speed(d.speed, en, cx))
                         .child(button(
                             "loop",
                             if d.repeat {

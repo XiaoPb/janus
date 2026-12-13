@@ -578,7 +578,7 @@ pub(super) struct Chart {
     pub fixed: Option<(f64, f64)>,
     pub box_zoom: bool,
     pub height: f32,
-    pub height_picker: bool,
+    pub channel_draft: Option<Vec<usize>>,
     pub replacement: Option<(usize, usize)>,
     pub history: Vec<(i64, i64)>,
     pub error: Option<String>,
@@ -598,7 +598,7 @@ impl Chart {
             fixed: None,
             box_zoom: false,
             height: 116.,
-            height_picker: false,
+            channel_draft: None,
             replacement: None,
             history: vec![],
             error: None,
@@ -668,6 +668,49 @@ impl Chart {
         self.cursor = None;
         self.error = None;
         true
+    }
+    pub fn toggle_channel(&mut self, col: usize, total: usize) {
+        if col >= total {
+            return;
+        }
+        let Some(cols) = self.channel_draft.as_mut() else {
+            return;
+        };
+        if let Some(i) = cols.iter().position(|&n| n == col) {
+            cols.remove(i);
+        } else if cols.len() < MAX_TRACES {
+            cols.push(col);
+        }
+    }
+    pub fn commit_channels(&mut self, total: usize) -> bool {
+        let Some(cols) = self.channel_draft.take() else {
+            return false;
+        };
+        if cols.is_empty()
+            || cols.len() > MAX_TRACES
+            || cols
+                .iter()
+                .enumerate()
+                .any(|(i, &col)| col >= total || cols[..i].contains(&col))
+        {
+            return false;
+        }
+        // Preserve existing order, color, visibility and offset of retained traces.
+        let prior: Vec<_> = self.lines.iter().map(|l| l.col).collect();
+        let mut changed = false;
+        for &col in prior
+            .iter()
+            .filter(|n| !cols.contains(n))
+            .chain(cols.iter().filter(|n| !prior.contains(n)))
+        {
+            self.assign(col);
+            changed = true;
+        }
+        if changed {
+            self.selection = None;
+            self.cursor = None;
+        }
+        changed
     }
     pub fn assign(&mut self, col: usize) {
         self.replacement = None;
@@ -1060,6 +1103,31 @@ mod tests {
         assert!(w.points[1].2);
         assert_eq!(data.window(0, (2, 3), 0).stats.n, 0);
         assert_eq!(data.window(0, (3, 4), 0).stats.min, 4.);
+    }
+    #[test]
+    fn dropdown_is_scoped_bounded_and_transactional() {
+        let data = fixture().parse().unwrap();
+        let mut chart = Chart::new(&data, 0..4);
+        chart.lines[0].visible = false;
+        chart.lines[0].delta = 17;
+        chart.channel_draft = Some(vec![0, 1, 2, 3]);
+        chart.toggle_channel(4, 5);
+        assert_eq!(chart.channel_draft.as_ref().unwrap().len(), 4);
+        chart.toggle_channel(1, 5);
+        chart.toggle_channel(4, 5);
+        assert_eq!(chart.lines[1].col, 1);
+        assert!(chart.commit_channels(5));
+        assert_eq!(
+            chart.lines.iter().map(|l| l.col).collect::<Vec<_>>(),
+            [0, 2, 3, 4]
+        );
+        assert!(!chart.lines[0].visible);
+        assert_eq!(chart.lines[0].delta, 17);
+        for invalid in [vec![], vec![0, 0], vec![5], vec![0, 1, 2, 3, 4]] {
+            chart.channel_draft = Some(invalid);
+            assert!(!chart.commit_channels(5));
+            assert_eq!(chart.lines.len(), 4);
+        }
     }
     #[test]
     fn offset_atomic_and_scoped() {
