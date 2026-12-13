@@ -1771,7 +1771,12 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
         };
         content = content
             .child(text(
-                format!("GATT · {} · MTU {} · 仅当前设备", s.name(), s.mtu()),
+                format!(
+                    "GATT · {} · MTU {} · {}",
+                    s.name(),
+                    s.mtu(),
+                    tr(en, "仅当前设备")
+                ),
                 t.ink,
             ))
             .child(section("180F   Battery Service".into()))
@@ -1783,7 +1788,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                         if f.tools.read_battery {
                             "0x57 · 87%"
                         } else {
-                            "未读取"
+                            tr(en, "未读取")
                         },
                         t.ok,
                     ))
@@ -1812,11 +1817,16 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                     .child(selector(s, Field::Write, en, cx)),
             )
             .child(text(
-                format!("{} · 单次最多 {} B", s.route_label(), s.mtu() - 3),
+                format!(
+                    "{} · {} {} B",
+                    route_caption(s, en),
+                    tr(en, "单次最多"),
+                    s.mtu() - 3
+                ),
                 t.accent,
             ))
             .child(text(
-                "Indicate 确认不代表业务应答。切换实例不发送数据。",
+                tr(en, "Indicate 确认不代表业务应答。切换实例不发送数据。"),
                 t.ink_muted,
             ))
             .child(b(Action::Dismiss, "返回收发", false, cx));
@@ -1855,7 +1865,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                         cx,
                     )),
             )
-            .child(Input::new(&f.filter).aria_label("订阅过滤器"))
+            .child(Input::new(&f.filter).aria_label(tr(en, "订阅过滤器")))
             .child(
                 line()
                     .child(selector(s, Field::Request, en, cx))
@@ -1877,21 +1887,27 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                     .child(b(Action::Denied, "模拟未授权", !s.online, cx)),
             );
         content = content.child(text(
-            "+ 独占一层，# 仅可独占末层；发布主题不能含 + 或 #。",
+            tr(en, "+ 独占一层，# 仅可独占末层；发布主题不能含 + 或 #。"),
             t.ink_muted,
         ));
         let columns = |name: String, requested: String, granted: String, state: &str, color| {
             line()
-                .child(div().w(px(152.)).truncate().text_sm().child(name))
+                .child(
+                    div()
+                        .w(px(if en { 116. } else { 152. }))
+                        .truncate()
+                        .text_sm()
+                        .child(name),
+                )
                 .child(text(requested, t.ink_muted).w(px(62.)))
                 .child(text(granted, t.ink_muted).w(px(62.)))
                 .child(text(state, color).w(px(98.)))
         };
         content = content.child(
             columns(
-                "过滤器".into(),
-                "请求".into(),
-                "授予".into(),
+                tr(en, "过滤器").into(),
+                tr(en, "请求").into(),
+                tr(en, "授予").into(),
                 "SUBACK",
                 t.ink_muted,
             )
@@ -1902,7 +1918,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                 r.filter.clone(),
                 format!("QoS {}", r.requested),
                 r.granted.map_or("—".into(), |n| format!("QoS {n}")),
-                r.status(),
+                tr(en, r.status()),
                 if r.pending {
                     t.warn
                 } else if r.granted.is_some() {
@@ -1927,14 +1943,15 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                     ))
             });
         }
-        content = content
-            .child(text(s.error, t.danger))
-            .child(text(format!("在途消息 · {} · QoS 1", s.applied), t.ink));
+        content = content.child(text(tr(en, s.error), t.danger)).child(text(
+            format!("{} · {} · QoS 1", tr(en, "在途消息"), s.applied),
+            t.ink,
+        ));
         if let Some(id) = f.tools.ack_done {
-            content = content.child(text(format!("#{id} 已收到 PUBACK"), t.ok));
+            content = content.child(text(format!("#{id} {}", tr(en, "已收到 PUBACK")), t.ok));
         }
         if let Some(id) = f.tools.ack_pending {
-            content = content.child(text(format!("#{id} 等待 PUBACK"), t.warn));
+            content = content.child(text(format!("#{id} {}", tr(en, "等待 PUBACK")), t.warn));
         }
         content = content
             .child(
@@ -1953,7 +1970,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                     )),
             )
             .child(text(
-                "代理确认不代表应用已处理。QoS 0 不等待 PUBACK。",
+                tr(en, "代理确认不代表应用已处理。QoS 0 不等待 PUBACK。"),
                 t.ink_muted,
             ));
     } else if s.panel == Some(Panel::Config) {
@@ -2930,58 +2947,57 @@ fn terminal(
         }
         page = page.child(routes);
     } else if s.kind == "mqtt" {
-        page = page.child(
-            terminal_row()
-                .child(
-                    control_group()
-                        .child(text(if en { "Filter" } else { "过滤器" }, t.ink_muted))
-                        .child(
-                            div().w(px(190.)).children(
-                                s.panel
-                                    .is_none()
-                                    .then(|| Input::new(&f.filter).aria_label("订阅过滤器")),
-                            ),
-                        ),
-                )
-                .child(
-                    control_group()
-                        .child(tool(
-                            Action::Subscriptions,
-                            if en {
-                                "Subscriptions"
-                            } else {
-                                "订阅与确认"
-                            },
-                            !s.online,
-                            cx,
-                        ))
-                        .child(selector(s, Field::Request, en, cx))
-                        .child(tool(Action::Subscribe, "订阅", !s.online, cx))
-                        .child(tool(Action::Denied, "拒绝示例", !s.online, cx)),
-                )
-                .child(
-                    control_group()
-                        .child(selector(s, Field::Publish, en, cx))
-                        .child(tool(
-                            Action::Retain,
-                            if s.retain {
-                                "保留：开"
-                            } else {
-                                "保留：关"
-                            },
-                            false,
-                            cx,
-                        )),
-                )
-                .child(
-                    text(
-                        format!("{}{}", if en { "Publish: " } else { "发布：" }, s.applied),
-                        t.ink,
+        page =
+            page.child(
+                terminal_row()
+                    .child(
+                        control_group()
+                            .child(text(if en { "Filter" } else { "过滤器" }, t.ink_muted))
+                            .child(div().w(px(190.)).children(
+                                s.panel.is_none().then(|| {
+                                    Input::new(&f.filter).aria_label(tr(en, "订阅过滤器"))
+                                }),
+                            )),
                     )
-                    .min_w_0()
-                    .truncate(),
-                ),
-        );
+                    .child(
+                        control_group()
+                            .child(tool(
+                                Action::Subscriptions,
+                                if en {
+                                    "Subscriptions"
+                                } else {
+                                    "订阅与确认"
+                                },
+                                !s.online,
+                                cx,
+                            ))
+                            .child(selector(s, Field::Request, en, cx))
+                            .child(tool(Action::Subscribe, "订阅", !s.online, cx))
+                            .child(tool(Action::Denied, "拒绝示例", !s.online, cx)),
+                    )
+                    .child(
+                        control_group()
+                            .child(selector(s, Field::Publish, en, cx))
+                            .child(tool(
+                                Action::Retain,
+                                if s.retain {
+                                    "保留：开"
+                                } else {
+                                    "保留：关"
+                                },
+                                false,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        text(
+                            format!("{}{}", if en { "Publish: " } else { "发布：" }, s.applied),
+                            t.ink,
+                        )
+                        .min_w_0()
+                        .truncate(),
+                    ),
+            );
         let mut results = terminal_row();
         for (i, r) in s.subscriptions.iter().enumerate() {
             let filter = &r.filter;

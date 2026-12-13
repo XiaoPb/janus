@@ -158,6 +158,50 @@ pub(super) fn tr(english: bool, v: &str) -> &str {
         "已降级" => "downgraded",
         "已确认" => "confirmed",
         "未授权" => "denied",
+        "仅当前设备" => "This device only",
+        "未读取" => "Not read",
+        "读取" => "Read",
+        "单次最多" => "Max per write:",
+        "Indicate 确认不代表业务应答。切换实例不发送数据。" => {
+            "An indication confirms delivery only. Switching instances sends no data."
+        }
+        "订阅过滤器" => "Subscription filter",
+        "提交修改" => "Save changes",
+        "取消修改" => "Cancel",
+        "模拟未授权" => "Simulate denial",
+        "+ 独占一层，# 仅可独占末层；发布主题不能含 + 或 #。" => {
+            "Use + for one level and # as the last level only. No wildcards in publish topics."
+        }
+        "过滤器" => "Filter",
+        "请求" => "Req.",
+        "授予" => "Granted",
+        "模拟 SUBACK" => "Mock SUBACK",
+        "修改" => "Edit",
+        "退订" => "Unsubscribe",
+        "移除" => "Remove",
+        "在途消息" => "In flight",
+        "已收到 PUBACK" => "PUBACK received",
+        "等待 PUBACK" => "Awaiting PUBACK",
+        "模拟发布 status" => "Mock publish status",
+        "模拟 PUBACK" => "Mock PUBACK",
+        "代理确认不代表应用已处理。QoS 0 不等待 PUBACK。" => {
+            "Broker ACK does not confirm app processing. QoS 0 does not wait for PUBACK."
+        }
+        "请先连接代理" => "Connect to the broker first.",
+        "过滤器长度应为 1–128 字节" => {
+            "Use a filter of 1–128 bytes without null characters."
+        }
+        "通配符需独占一层，# 只能在最后一层" => {
+            "Wildcards must occupy an entire level. Use # only at the end."
+        }
+        "目标已存在或已移除" => "This filter already exists or was removed.",
+        "模拟订阅上限 4 条，请先移除一条" => {
+            "Four mock subscriptions allowed. Remove one first."
+        }
+        "请求失效" => "Request expired.",
+        "SUBACK 拒绝 · 该连接仍可发布" => {
+            "SUBACK denied · Publishing is still available."
+        }
         "等待 SUBACK" => "pending",
         "返回基础参数" => "Basic settings",
         "高级参数" => "Advanced settings",
@@ -304,6 +348,36 @@ pub(super) fn tr(english: bool, v: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deep_device_panel_labels_follow_locale() {
+        for label in [
+            "仅当前设备",
+            "未读取",
+            "读取",
+            "单次最多",
+            "订阅过滤器",
+            "请求",
+            "授予",
+            "修改",
+            "退订",
+            "移除",
+            "等待 SUBACK",
+            "已确认",
+            "已降级",
+            "未授权",
+            "模拟 SUBACK",
+            "已收到 PUBACK",
+            "等待 PUBACK",
+            "通配符需独占一层，# 只能在最后一层",
+            "SUBACK 拒绝 · 该连接仍可发布",
+        ] {
+            assert_eq!(tr(false, label), label);
+            assert!(
+                !tr(true, label).chars().any(|c| ('一'..='鿿').contains(&c)),
+                "{label}"
+            );
+        }
+    }
     #[test]
     fn settings_clock_uses_one_instant() {
         assert_eq!(
