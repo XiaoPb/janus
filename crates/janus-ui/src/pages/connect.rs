@@ -11,7 +11,7 @@ mod presentation;
 mod profiles;
 mod recording;
 mod workspace;
-pub use workspace::{DeviceWorkspace, render_workspace};
+pub use workspace::{DeviceWorkspace, render_workspace, render_workspace_with_tokens};
 mod form;
 mod models;
 

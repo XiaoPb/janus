@@ -251,10 +251,10 @@ impl DeviceWorkspace {
             .active_tab(kind)
             .and_then(|id| self.mock.sessions.get(&id))
         else {
-            return "Mock · 离线演示 · 未访问设备或网络".into();
+            return "离线演示 · 未访问设备或网络".into();
         };
         format!(
-            "Mock  ·  {}    RX {} B    TX {} B    {}",
+            "{}    RX {} B    TX {} B    {}",
             if !s.online {
                 "已断开"
             } else if s.listener() {
@@ -656,6 +656,25 @@ fn text(v: impl Into<String>, color: u32) -> Div {
         .text_color(rgb(color))
         .child(Into::<String>::into(v))
 }
+fn configured_profile(
+    k: &str,
+    selected: usize,
+    preferences: &crate::pages::settings::Preferences,
+) -> Profile {
+    let prefs = preferences.applied();
+    let mut profile = Profile::sample(k, selected);
+    profile.baud = prefs.baud.to_string();
+    profile.parity = prefs.frame.min(2);
+    profile.flow = prefs.flow.min(2);
+    profile.seconds = match k {
+        "ble" => prefs.ble,
+        "tcp" => prefs.tcp,
+        _ => prefs.mqtt,
+    }
+    .to_string();
+
+    profile
+}
 fn pick(k: &'static str, n: usize, label: &str, disabled: bool, cx: &mut Cx<'_>) -> Button {
     Button::new(format!("discover-{k}-{n}"))
         .label(label.to_owned())
@@ -663,16 +682,7 @@ fn pick(k: &'static str, n: usize, label: &str, disabled: bool, cx: &mut Cx<'_>)
         .on_click(cx.listener(move |app, _, window, cx| {
             let prefs = app.preferences.applied();
             let selected = app.devices_ui.mock.land.get(k).map_or(0, |l| l.selected);
-            let mut profile = Profile::sample(k, selected);
-            profile.baud = prefs.baud.to_string();
-            profile.parity = prefs.frame.min(2);
-            profile.flow = prefs.flow.min(2);
-            profile.seconds = match k {
-                "ble" => prefs.ble,
-                "tcp" => prefs.tcp,
-                _ => prefs.mqtt,
-            }
-            .to_string();
+            let profile = configured_profile(k, selected, &app.preferences);
             let defaults = MockDefaults {
                 profile: Some(profile),
                 scroll: prefs.scroll,
@@ -793,6 +803,7 @@ fn pick(k: &'static str, n: usize, label: &str, disabled: bool, cx: &mut Cx<'_>)
 }
 fn landing(
     ui: &DeviceWorkspace,
+    preferences: &crate::pages::settings::Preferences,
     k: &'static str,
     t: &Tokens,
     en: bool,
@@ -1008,7 +1019,18 @@ fn landing(
                 .text_color(rgb(t.ink))
                 .child(target.name),
         )
-        .child(text(target.detail, t.ink_muted));
+        .child(text(
+            if k == "uart" {
+                target
+                    .detail
+                    .rsplit_once(" · ")
+                    .filter(|(_, v)| v.contains(" / "))
+                    .map_or(target.detail, |(v, _)| v)
+            } else {
+                target.detail
+            },
+            t.ink_muted,
+        ));
     let editor = ui.editors.get(&(k, l.selected));
     if let Some(editor) = editor {
         let mut fields = line();
@@ -1036,6 +1058,66 @@ fn landing(
             ));
         }
         details = details.child(switches);
+    } else {
+        let p = configured_profile(k, l.selected, preferences);
+        let summary = match k {
+            "uart" => vec![
+                (["波特率", "Baud"], p.baud),
+                (
+                    ["数据 / 校验 / 停止", "Frame"],
+                    format!(
+                        "{}{}{}",
+                        p.bits,
+                        ["N", "E", "O"][p.parity],
+                        ["1", "2", "1.5"][p.stop]
+                    ),
+                ),
+                (
+                    ["流控", "Flow control"],
+                    [["无", "None"][en as usize], "RTS/CTS", "XON/XOFF"][p.flow].to_owned(),
+                ),
+                (
+                    ["发送行尾", "Send ending"],
+                    ["LF", "CRLF", ["无", "None"][en as usize]]
+                        [preferences.applied().ending.min(2)]
+                    .to_string(),
+                ),
+            ],
+            "tcp" => vec![
+                (
+                    ["模式", "Mode"],
+                    if l.selected == 1 {
+                        ["监听", "Listener"][en as usize]
+                    } else {
+                        ["客户端", "Client"][en as usize]
+                    }
+                    .to_string(),
+                ),
+                (["端口", "Port"], p.port),
+                (["超时", "Timeout"], format!("{} s", p.seconds)),
+            ],
+            "mqtt" => vec![
+                (["客户端标识", "Client ID"], p.client),
+                (["端口", "Port"], p.port),
+                (["心跳", "Keep alive"], format!("{} s", p.seconds)),
+            ],
+            _ => vec![
+                (
+                    ["连接方式", "Transport"],
+                    if l.selected == 3 { "AT" } else { "GATT" }.to_string(),
+                ),
+                (["超时", "Timeout"], format!("{} s", p.seconds)),
+            ],
+        };
+        for (label, value) in summary {
+            details = details.child(
+                line()
+                    .py_1()
+                    .child(text(label[en as usize], t.ink_muted))
+                    .child(div().flex_1())
+                    .child(text(value, t.ink)),
+            );
+        }
     }
     if !l.recent.is_empty() {
         let mut recent = line().child(text("最近 · 点击回填", t.ink_muted));
@@ -1881,7 +1963,23 @@ pub fn render_workspace(
     language: Language,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
-    let t = Tokens::for_theme(theme);
+    render_workspace_with_tokens(
+        ui,
+        kind,
+        Tokens::for_theme(theme),
+        language,
+        &crate::pages::settings::Preferences::default(),
+        cx,
+    )
+}
+pub fn render_workspace_with_tokens(
+    ui: &DeviceWorkspace,
+    kind: &str,
+    t: Tokens,
+    language: Language,
+    preferences: &crate::pages::settings::Preferences,
+    cx: &mut Cx<'_>,
+) -> AnyElement {
     let k = match kind {
         "uart" => "uart",
         "ble" => "ble",
@@ -1894,7 +1992,7 @@ pub fn render_workspace(
     {
         return terminal(s, fields, &t, language == Language::English, cx);
     }
-    landing(ui, k, &t, language == Language::English, cx)
+    landing(ui, preferences, k, &t, language == Language::English, cx)
 }
 
 fn history_boundary(key: &str, line: usize, text: &str) -> bool {
