@@ -1831,7 +1831,14 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                 ),
                 t.ink,
             ))
-            .child(text(targets(s.kind)[s.target].detail, t.ink_muted))
+            .child(text(
+                if targets(s.kind)[s.target].failure.is_some() {
+                    "配置草稿 · 未建立连接"
+                } else {
+                    targets(s.kind)[s.target].detail
+                },
+                t.ink_muted,
+            ))
             .child(text(
                 match s.kind {
                     "tcp" => format!(

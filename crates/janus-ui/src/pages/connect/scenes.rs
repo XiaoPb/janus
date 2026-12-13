@@ -125,7 +125,7 @@ impl DeviceWorkspace {
             params,
             ..
         } = scene;
-        if params && matches!(state, Empty | Failure) {
+        if params && state == Empty {
             self.editors.insert(
                 (k, target),
                 Editor::new(k, target, Profile::sample(k, target), w, cx),
@@ -144,6 +144,25 @@ impl DeviceWorkspace {
                 l.toggle_scan();
                 l.results = 3;
                 return l.scan;
+            }
+            Failure if params => {
+                // A rejected open has no connected session. Keep the edit
+                // controls made by begin(), not a synthetic RX/TX transcript.
+                let Some(profile) = failure_profile(scene) else {
+                    return false;
+                };
+                self.begin(k, sample_defaults(k, target, profile.clone()), w, cx);
+                let Some((id, _, defaults)) = self.requests.remove(k) else {
+                    return false;
+                };
+                if !retain_failed_draft(&mut self.mock, scene, id, profile) {
+                    return false;
+                }
+                let Some(s) = self.mock.sessions.get_mut(&id) else {
+                    return false;
+                };
+                defaults.apply(s);
+                return self.fields.contains_key(&id);
             }
             Failure => {
                 let Some(id) = self.mock.begin_profile(k, &Profile::sample(k, target)) else {
@@ -226,24 +245,7 @@ impl DeviceWorkspace {
         self.mock.land.get_mut(k)?.selected = target;
         self.begin(
             k,
-            MockDefaults {
-                profile: Some(Profile::sample(k, target)),
-                scroll: true,
-                wrap: false,
-                font: 13,
-                lines: 2000,
-                mib: 64,
-                folder: r"D:\Janus\Fixture".into(),
-                raw: true,
-                text: false,
-                stamp: true,
-                hex: false,
-                eol: match (k, target) {
-                    ("ble", 3) => 3,
-                    ("ble" | "mqtt", _) => 0,
-                    _ => 1,
-                },
-            },
+            sample_defaults(k, target, Profile::sample(k, target)),
             w,
             cx,
         );
@@ -253,6 +255,67 @@ impl DeviceWorkspace {
         defaults.apply(s);
         Some(id)
     }
+}
+fn sample_defaults(k: &str, target: usize, profile: Profile) -> MockDefaults {
+    MockDefaults {
+        profile: Some(profile),
+        scroll: true,
+        wrap: false,
+        font: 13,
+        lines: 2000,
+        mib: 64,
+        folder: r"D:\Janus\Fixture".into(),
+        raw: true,
+        text: false,
+        stamp: true,
+        hex: false,
+        eol: match (k, target) {
+            ("ble", 3) => 3,
+            ("ble" | "mqtt", _) => 0,
+            _ => 1,
+        },
+    }
+}
+
+fn failure_profile(scene: Scene) -> Option<Profile> {
+    let mut profile = Profile::sample(scene.kind, scene.target);
+    match scene.id {
+        "uart-error-params" => profile.baud = "9600".into(),
+        "mqtt-error-params" => profile.host = "broker.example.org".into(),
+        _ => return None,
+    }
+    Some(profile)
+}
+
+fn retain_failed_draft(mock: &mut Mock, scene: Scene, id: u64, profile: Profile) -> bool {
+    let k = scene.kind;
+    if mock.land.get(k).and_then(|l| l.pending) != Some((id, scene.target))
+        || mock.open_profiles.get(&id) != Some(&profile)
+        || failure_profile(scene).as_ref() != Some(&profile)
+    {
+        return false;
+    }
+    mock.complete(k, id);
+    let Some(land) = mock.land.get_mut(k) else {
+        return false;
+    };
+    if land.active.is_some() || targets(k)[scene.target].failure != Some(land.message) {
+        return false;
+    }
+    let mut s = Session::new(id, k, scene.target);
+    s.configure(profile);
+    s.lost();
+    s.error = match k {
+        "uart" => "COM5 打开失败：访问被拒绝。请检查权限和占用情况。",
+        "mqtt" => "TLS 主机名校验失败：证书与 broker.example.org 不匹配，未发送凭据。",
+        _ => return false,
+    };
+    s.panel = Some(Panel::Config);
+    s.config_epoch = s.epoch;
+    land.message = s.error;
+    land.active = Some(id);
+    mock.sessions.insert(id, s);
+    true
 }
 fn seed(s: &mut Session, state: State) -> Option<String> {
     s.clear();
@@ -450,6 +513,44 @@ mod tests {
 #[cfg(test)]
 mod parity_coverage {
     use super::*;
+    #[test]
+    fn error_parameter_routes_keep_only_offline_drafts() {
+        for id in ["uart-error-params", "mqtt-error-params"] {
+            let scene = lookup(id).unwrap();
+            let k = scene.kind;
+            let mut mock = Mock::default();
+            mock.land.entry(k.into()).or_default().selected = scene.target;
+            let profile = failure_profile(scene).unwrap();
+            let request = mock.begin_profile(k, &profile).unwrap();
+            assert!(retain_failed_draft(&mut mock, scene, request, profile));
+            assert_eq!(mock.land[k].active, Some(request));
+            assert!(mock.land[k].recent.is_empty() && mock.open_profiles.is_empty());
+            let s = mock.sessions.get_mut(&request).unwrap();
+            assert_eq!(s.panel, Some(Panel::Config));
+            assert_eq!(s.config_epoch, s.epoch);
+            assert_eq!(s.staged, s.profile);
+            if k == "uart" {
+                assert_eq!(s.name(), "COM5");
+                assert_eq!(s.applied, "9600");
+            } else {
+                assert_eq!(s.profile.host, "broker.example.org");
+                assert!(s.profile.tls && s.error.contains("未发送凭据"));
+            }
+            s.tick(5000);
+            assert!(s.lines.is_empty() && s.rx == 0 && s.tx == 0);
+            assert!(!s.online && s.send(s.epoch, "test", 5001).is_err());
+            s.reconnect();
+            assert!(!s.online && s.lines.is_empty());
+        }
+        for id in [
+            "uart-error",
+            "mqtt-error",
+            "uart-empty-params",
+            "uart-params",
+        ] {
+            assert!(failure_profile(lookup(id).unwrap()).is_none());
+        }
+    }
     #[test]
     fn nine_extensions_never_fall_back_to_an_ordinary_session() {
         for (id, state) in [

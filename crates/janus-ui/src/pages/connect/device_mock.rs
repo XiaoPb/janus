@@ -240,6 +240,9 @@ impl Session {
         self.profile = profile;
     }
     pub fn name(&self) -> &'static str {
+        if self.kind == "mqtt" && targets(self.kind)[self.target].failure.is_some() {
+            return "TLS · 校验失败";
+        }
         targets(self.kind)[self.target].name
     }
     pub fn listener(&self) -> bool {
@@ -479,6 +482,12 @@ impl Session {
         }
     }
     pub fn reconnect(&mut self) {
+        // A failed-open draft cannot turn a deterministic rejection into
+        // a connected device merely by clicking Reconnect.
+        if let Some(reason) = targets(self.kind)[self.target].failure {
+            self.error = reason;
+            return;
+        }
         if !self.online && !self.disconnect_after_flush {
             self.online = true;
             self.epoch += 1;
