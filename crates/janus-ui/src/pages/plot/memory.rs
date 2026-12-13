@@ -24,10 +24,11 @@ impl Axis {
             Self::Index => x.to_string(),
             Self::Regular { hz } => format!("{:.4} s", x as f64 / hz),
             Self::Time { unix, .. } => format!(
-                "{}{}.{:09} s",
+                "{}{}{}.{:09} s",
                 if *unix { "UTC " } else { "" },
-                x.div_euclid(NS),
-                x.rem_euclid(NS)
+                if x < 0 { "-" } else { "" },
+                x.unsigned_abs() / NS as u64,
+                x.unsigned_abs() % NS as u64
             )
             .replace(".000000000 ", " "),
         }
@@ -548,6 +549,8 @@ pub(super) struct Chart {
     pub offsets: bool,
     pub configure: bool,
     pub shared: bool,
+    pub fixed: Option<(f64, f64)>,
+    pub box_zoom: bool,
     pub height: f32,
     pub history: Vec<(i64, i64)>,
     pub error: Option<String>,
@@ -562,6 +565,8 @@ impl Chart {
             offsets: false,
             configure: false,
             shared: false,
+            fixed: None,
+            box_zoom: false,
             height: 178.,
             history: vec![],
             error: None,
@@ -569,7 +574,25 @@ impl Chart {
             scale: 1.0,
         }
     }
+    pub fn compatible(&self, data: &Dataset) -> bool {
+        let mut unit = None;
+        for l in &self.lines {
+            let Some((_, u)) = data.names[l.col]
+                .strip_suffix(']')
+                .and_then(|n| n.rsplit_once('['))
+            else {
+                return false;
+            };
+            let u = u.trim();
+            if u.is_empty() || unit.is_some_and(|v| v != u) {
+                return false;
+            }
+            unit = Some(u)
+        }
+        unit.is_some()
+    }
     pub fn assign(&mut self, col: usize) {
+        self.shared = false;
         self.error = None;
         if let Some(i) = self.lines.iter().position(|l| l.col == col) {
             self.lines.remove(i);
@@ -656,6 +679,54 @@ impl Document {
             Axis::Time { .. } => Some(NS as f64),
             Axis::Regular { hz } => Some(hz),
         }
+    }
+    pub fn seek(&mut self, seconds: f64) {
+        let Some(rate) = self.time_base() else { return };
+        let (a, b) = self.data.extent();
+        let playing = self.running;
+        let repeat = self.repeat;
+        self.elapsed = seconds.clamp(0., (b - a) as f64 / rate);
+        self.repeat = false;
+        self.running = true;
+        self.tick(0.);
+        self.running &= playing;
+        self.repeat = repeat;
+    }
+    pub fn undo(&mut self, id: usize) {
+        let Some(previous) = self.charts[id].history.pop() else {
+            return;
+        };
+        self.running = false;
+        self.output = None;
+        for (i, c) in self.charts.iter_mut().enumerate() {
+            if i == id || self.linked {
+                if i != id && c.history.last() == Some(&previous) {
+                    c.history.pop();
+                }
+                c.range = previous;
+                c.selection = None;
+            }
+        }
+    }
+    pub fn wheel(&mut self, id: usize, anchor: i64, up: bool, y: bool) {
+        let chart = &mut self.charts[id];
+        if y {
+            chart.scale = (chart.scale * if up { 1.25 } else { 0.8 }).clamp(0.125, 32.);
+            return;
+        }
+        let (a, b) = chart.range;
+        let width = b - a;
+        let (left, right) = self.data.extent();
+        let new_width = if up {
+            width.saturating_sub((width / 5).max(1)).max(1)
+        } else {
+            width.saturating_add((width / 4).max(1)).min(right - left)
+        };
+        let anchor = anchor.clamp(a, b);
+        let prefix = ((anchor - a) as i128 * new_width as i128 / width as i128) as i64;
+        let start = anchor.saturating_sub(prefix).clamp(left, right - new_width);
+        self.running = false;
+        self.navigate(id, start, start + new_width)
     }
     pub fn stop(&mut self) {
         self.running = false;
@@ -915,6 +986,40 @@ mod tests {
             input.columns = bad.into();
             assert!(input.parse().is_err())
         }
+    }
+    #[test]
+    fn viewport_anchors_and_seek_do_not_rewrite_raw_samples() {
+        let mut doc = Document::build(Import::sample().parse().unwrap());
+        doc.linked = true;
+        doc.wheel(0, 300, true, false);
+        assert!(doc.charts.iter().all(|c| c.range == (60, 540)));
+        doc.wheel(1, 100, false, true);
+        assert_eq!(doc.charts[1].scale, 0.8);
+        assert_eq!(doc.charts[1].range, (60, 540));
+        doc.undo(1);
+        assert!(
+            doc.charts
+                .iter()
+                .all(|c| c.range == (0, 600) && c.history.is_empty())
+        );
+        doc.seek(3.);
+        assert_eq!(doc.charts[0].range, (0, 301));
+        assert!(!doc.running);
+        let mut data = fixture().parse().unwrap();
+        let chart = Chart::new(&data, 0..2);
+        assert!(!chart.compatible(&data));
+        data.names = vec!["x [V]".into(), "y [V]".into()];
+        assert!(chart.compatible(&data));
+        data.names[1] = "y [mV]".into();
+        assert!(!chart.compatible(&data));
+        assert_eq!(
+            Axis::Time {
+                unix: false,
+                quantum: 1
+            }
+            .display(-500_000_000),
+            "-0.500000000 s"
+        );
     }
     #[test]
     fn live_revision_race() {

@@ -115,6 +115,7 @@ pub struct PlotWorkspace {
     recent: Vec<PathBuf>,
     draft_path: Option<PathBuf>,
     sources: Vec<Source>,
+    handles: [gpui_kit::FocusHandle; 6],
     clock: u64,
     playback: u64,
 }
@@ -192,6 +193,7 @@ impl PlotWorkspace {
             recent: vec![],
             draft_path: None,
             sources: vec![],
+            handles: std::array::from_fn(|_| cx.focus_handle()),
             clock: 0,
             playback: 0,
         }
@@ -208,8 +210,11 @@ impl PlotWorkspace {
         if self.live.is_none() {
             let mut live = Document::live();
             self.defaults.apply(&mut live);
+            let source = self.sources.first().cloned().unwrap_or_else(Source::demo);
+            live.source = Some(source.clone());
+            live.data.names[0] = source.channel.clone();
             for i in 0..24 {
-                live.receive(&Source::demo(), live.generation, i as f64)
+                live.receive(&source, live.generation, i as f64)
             }
             self.live = Some(live);
         }
@@ -468,7 +473,11 @@ impl PlotWorkspace {
             })
             .collect();
         if let Some(live) = &mut self.live {
-            if !live.stale && !self.sources.iter().any(|s| Some(s) == live.source.as_ref()) {
+            // The isolated smoke fixture never receives a background subscription.
+            if !live.stale
+                && live.source.as_ref() != Some(&Source::demo())
+                && !self.sources.iter().any(|s| Some(s) == live.source.as_ref())
+            {
                 live.stale = true;
                 live.generation += 1;
                 self.clock += 1;
@@ -756,6 +765,7 @@ fn chart_canvas(
     id: usize,
     t: Tokens,
     overview: bool,
+    handle: &gpui_kit::FocusHandle,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
     let (a, b) = if overview { data.extent() } else { c.range };
@@ -778,7 +788,8 @@ fn chart_canvas(
     }
     let shared = c.shared;
     let range = c.range;
-    let scale = c.scale;
+    let scale = if overview { 1. } else { c.scale };
+    let fixed = if overview { None } else { c.fixed };
     let selected = c.selection;
     let bounds_ref = Rc::new(Cell::new(None::<Bounds<Pixels>>));
     let prepaint_bounds = Rc::clone(&bounds_ref);
@@ -807,7 +818,9 @@ fn chart_canvas(
                 win.paint_path(p, rgb(t.line));
             }
             for (color, v) in traces {
-                let (min, max) = if shared {
+                let (min, max) = if let Some(domain) = fixed {
+                    domain
+                } else if shared {
                     (low, high)
                 } else {
                     (v.stats.min, v.stats.max)
@@ -819,7 +832,8 @@ fn chart_canvas(
                     } else {
                         (y - min) / (max - min)
                     };
-                    let y = (0.5 - (frac - 0.5) * 0.88 * scale).clamp(0., 1.) as f32;
+                    let y = (0.5 - (frac - 0.5) * if fixed.is_some() { 1. } else { 0.88 } * scale)
+                        .clamp(0., 1.) as f32;
                     if !y.is_finite() {
                         continue;
                     }
@@ -848,15 +862,66 @@ fn chart_canvas(
         },
     )
     .size_full();
-    div()
-        .w_full()
+    let wheel_bounds = Rc::clone(&bounds_ref);
+    let handle = handle.clone();
+    let pane = div().id(format!("plot-drag-{id}-{overview}"));
+    let pane = if overview {
+        pane
+    } else {
+        pane.track_focus(&handle)
+            .focus(move |s| s.border_1().border_color(rgb(t.accent)))
+            .on_key_down(cx.listener(move |app, e: &KeyDownEvent, _, cx| {
+                if e.keystroke.modifiers.control && e.keystroke.key == "z" {
+                    if let Some(doc) = app.plot_workspace.current_mut() {
+                        doc.undo(id);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_scroll_wheel(
+                cx.listener(move |app, e: &gpui_kit::ScrollWheelEvent, window, cx| {
+                    let dy = f32::from(e.delta.pixel_delta(px(16.)).y);
+                    let Some(anchor) = wheel_bounds
+                        .get()
+                        .and_then(|bounds| chart_x(bounds, e.position.x, (a, b)))
+                    else {
+                        return;
+                    };
+                    if dy != 0. {
+                        let w = &mut app.plot_workspace;
+                        window.focus(&w.handles[id], cx);
+                        if let Some(doc) = w.current_mut() {
+                            doc.wheel(id, anchor, dy > 0., e.modifiers.control);
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }),
+            )
+    };
+    pane.w_full()
         .h(px(if overview { 34. } else { c.height }))
         .bg(rgb(t.background))
-        .id(format!("plot-drag-{id}-{overview}"))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |app, e: &MouseDownEvent, _, _| {
+            cx.listener(move |app, e: &MouseDownEvent, window, cx| {
                 let w = &mut app.plot_workspace;
+                window.focus(&handle, cx);
+                if e.click_count >= 2 {
+                    w.drag = None;
+                    if let Some(doc) = w.current_mut() {
+                        let (lo, hi) = doc.data.extent();
+                        doc.running = false;
+                        doc.navigate(id, lo, hi);
+                        let chart = &mut doc.charts[id];
+                        chart.fixed = None;
+                        chart.scale = 1.;
+                        chart.selection = None;
+                    }
+                    cx.notify();
+                    return;
+                }
                 w.drag = down_bounds
                     .get()
                     .and_then(|bounds| chart_x(bounds, e.position.x, (a, b)))
@@ -894,7 +959,11 @@ fn chart_canvas(
                 let width = stop.saturating_sub(start);
                 doc.running = false;
                 doc.output = None;
-                if drag.selection {
+                if !overview && doc.charts[id].box_zoom && !drag.selection {
+                    if end != drag.origin {
+                        doc.navigate(id, end.min(drag.origin), end.max(drag.origin));
+                    }
+                } else if drag.selection {
                     let range = (drag.origin.min(end), drag.origin.max(end));
                     doc.charts[id].selection = (range.0 < range.1).then_some(range);
                 } else {
@@ -923,6 +992,7 @@ fn render_chart(
     id: usize,
     d: &Document,
     w: &PlotWorkspace,
+    y: &YRangeInputs<'_>,
     t: Tokens,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
@@ -945,8 +1015,12 @@ fn render_chart(
             format!("通道 {}/4", c.lines.len()),
             cx,
             move |w, _, _| {
-                let c = &mut w.current_mut().unwrap().charts[id];
-                c.configure = !c.configure;
+                let doc = w.current_mut().unwrap();
+                let opening = !doc.charts[id].configure;
+                for c in &mut doc.charts {
+                    c.configure = false;
+                }
+                doc.charts[id].configure = opening;
             },
         ))
         .child(button(
@@ -988,11 +1062,78 @@ fn render_chart(
             ));
         }
         body = body.child(choices);
+        let mut axis = row().child(button(
+            &format!("{prefix}-share"),
+            if c.shared {
+                "同单位共轴"
+            } else {
+                "独立 Y"
+            },
+            cx,
+            move |w, _, _| {
+                let doc = w.current_mut().unwrap();
+                let c = &mut doc.charts[id];
+                c.error = None;
+                if !c.shared && !c.compatible(&doc.data) {
+                    c.error = Some("共轴要求所有列名以相同 [单位] 结尾".into());
+                } else {
+                    c.shared = !c.shared;
+                }
+            },
+        ));
+        if let (Some(min), Some(max)) = (y.min, y.max) {
+            let (lo, hi) = (min.clone(), max.clone());
+            axis = axis
+                .child(field("Y 下限", min, 76.))
+                .child(field("Y 上限", max, 76.))
+                .child(button(
+                    &format!("{prefix}-fixed"),
+                    "固定",
+                    cx,
+                    move |w, _, cx| {
+                        let c = &mut w.current_mut().unwrap().charts[id];
+                        if let Some(range) =
+                            super::YRange::parse(&lo.read(cx).value(), &hi.read(cx).value())
+                                .and_then(|v| v.domain())
+                        {
+                            c.fixed = Some(range);
+                            c.scale = 1.;
+                            c.error = None;
+                        } else {
+                            c.error = Some("请输入有限数字，且 Y 下限小于上限".into());
+                        }
+                    },
+                ))
+                .child(button(
+                    &format!("{prefix}-auto"),
+                    "自动",
+                    cx,
+                    move |w, _, _| {
+                        let c = &mut w.current_mut().unwrap().charts[id];
+                        c.fixed = None;
+                        c.scale = 1.;
+                        c.error = None;
+                    },
+                ));
+        }
+        body = body.child(axis);
         if let Some(e) = &c.error {
             body = body.child(div().text_color(rgb(t.danger)).child(label(e.clone())))
         }
     }
-    let mut actions = row();
+    let mut actions = row().child(button(
+        &format!("{prefix}-box"),
+        if c.box_zoom {
+            "框选放大"
+        } else {
+            "拖动平移"
+        },
+        cx,
+        move |w, _, _| {
+            let c = &mut w.current_mut().unwrap().charts[id];
+            c.box_zoom = !c.box_zoom;
+        },
+    ));
     for (slug, caption) in [
         ("back", "←"),
         ("in", "放大"),
@@ -1033,18 +1174,7 @@ fn render_chart(
                         return;
                     }
                     _ => {
-                        let Some(previous) = doc.charts[id].history.pop() else {
-                            return;
-                        };
-                        doc.charts[id].range = previous;
-                        doc.charts[id].selection = None;
-                        doc.output = None;
-                        if doc.linked {
-                            for chart in &mut doc.charts {
-                                chart.range = previous;
-                                chart.selection = None;
-                            }
-                        }
+                        doc.undo(id);
                         return;
                     }
                 };
@@ -1054,8 +1184,8 @@ fn render_chart(
     }
     body = body
         .child(actions)
-        .child(chart_canvas(&d.data, c, id, t, false, cx))
-        .child(chart_canvas(&d.data, c, id, t, true, cx));
+        .child(chart_canvas(&d.data, c, id, t, false, &w.handles[id], cx))
+        .child(chart_canvas(&d.data, c, id, t, true, &w.handles[id], cx));
     if !c.lines.iter().any(|l| l.visible) {
         body = body.child(label("没有可见曲线，请选择通道或恢复显示。"));
     }
@@ -1125,7 +1255,7 @@ fn render_chart(
         if let Some(selection) = c.selection.filter(|_| line.visible) {
             body = body.child(div().text_color(rgb(t.accent)).child(label(format!(
                 "选区 ΔX {}  ·  {}",
-                axis.display(selection.1 - selection.0),
+                axis.display(selection.1 - selection.0).trim_start_matches("UTC "),
                 d.data.window(col, selection, line.delta).stats.summary()
             ))))
         }
@@ -1203,7 +1333,7 @@ fn render_chart(
 }
 pub fn render(
     context: &PageContext<'_>,
-    _y: &YRangeInputs<'_>,
+    y: &YRangeInputs<'_>,
     w: &PlotWorkspace,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
@@ -1258,7 +1388,17 @@ pub fn render(
     if w.csv.documents.contains_key(&w.active) {
         if d.time_base().is_some() {
             header = header
+                .child(button("seek-back", "−1 s", cx, |w, _, _| {
+                    if let Some(d) = w.current_mut() {
+                        d.seek(d.elapsed - 1.)
+                    }
+                }))
                 .child(label(format!("{:.2} s", d.elapsed)))
+                .child(button("seek-forward", "+1 s", cx, |w, _, _| {
+                    if let Some(d) = w.current_mut() {
+                        d.seek(d.elapsed + 1.)
+                    }
+                }))
                 .child(button(
                     "play",
                     if d.running { "暂停" } else { "回放" },
@@ -1335,7 +1475,7 @@ pub fn render(
         root = root.child(div().text_color(rgb(t.danger)).child(label(error.clone())));
     }
     for id in 0..d.charts.len() {
-        root = root.child(render_chart(id, d, w, t, cx));
+        root = root.child(render_chart(id, d, w, y, t, cx));
     }
     if let Some(output) = &d.output {
         root = root.child(
