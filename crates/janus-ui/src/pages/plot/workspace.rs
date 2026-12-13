@@ -137,6 +137,7 @@ pub struct PlotWorkspace {
     drag: Option<ChartDrag>,
     error: Option<String>,
     // The demo clock never calls a device or legacy parse_key_value path.
+    origins: BTreeMap<usize, PathBuf>,
     recent: Vec<PathBuf>,
     draft_path: Option<PathBuf>,
     sources: Vec<Source>,
@@ -152,7 +153,13 @@ impl PlotWorkspace {
         };
         let skip = field(file.skip.clone(), window, cx);
         let rate = field(file.rate.clone(), window, cx);
-        let time = field("".into(), window, cx);
+        let time = field(
+            file.time_column
+                .map(|n| (n + 1).to_string())
+                .unwrap_or_default(),
+            window,
+            cx,
+        );
 
         let columns = field(file.columns.clone(), window, cx);
         for input in [&skip, &rate, &time, &columns] {
@@ -218,6 +225,7 @@ impl PlotWorkspace {
             editor: None,
             drag: None,
             error: None,
+            origins: BTreeMap::new(),
             recent: vec![],
             draft_path: None,
             sources: vec![],
@@ -238,6 +246,7 @@ impl PlotWorkspace {
                 if let Some((_, doc)) = self.csv.documents.get_mut(&key) {
                     doc.is_example = true;
                     doc.import = Some((2, true));
+                    doc.original_file = Some(Import::sample());
                     self.defaults.apply(doc);
                 }
             }
@@ -304,6 +313,7 @@ impl PlotWorkspace {
             self.live = None;
             self.csv.documents.keys().next_back().copied()
         } else if self.csv.documents.contains_key(&index) {
+            self.origins.remove(&index);
             self.csv.close(index)
         } else {
             return;
@@ -370,6 +380,40 @@ impl PlotWorkspace {
     }
     pub fn recent_paths(&self) -> Vec<PathBuf> {
         self.recent.clone()
+    }
+    // Re-open a fresh draft using the bytes and parser settings captured at commit.
+    // A file changed or deleted since import must not silently change the old document.
+    fn edit_draft(&mut self, control: usize, window: &mut Window, cx: &mut Cx<'_>) {
+        let Some((title, doc)) = self.csv.documents.get(&self.active) else {
+            return;
+        };
+        let Some(file) = doc.original_file.clone() else {
+            return;
+        };
+        self.title = title.clone();
+        self.draft_path = self.origins.get(&self.active).cloned();
+        self.file = file;
+        self.select_tab(0);
+        self.entry = SourcePage::Csv;
+        [self.skip, self.rate, self.time, self.columns] =
+            Self::options_fields(&self.file, window, cx);
+        if control == 2 {
+            self.file.header = !self.file.header;
+        }
+        self.preview(false, window, cx);
+        if control < 2 {
+            let target = if control == 1 {
+                &self.skip
+            } else if self.file.time_column.is_some() {
+                &self.time
+            } else {
+                &self.rate
+            };
+            target.update(cx, |field, cx| {
+                field.focus(window, cx);
+                field.select_all(window, cx);
+            });
+        }
     }
     pub fn reopen(&mut self, path: PathBuf, window: &Window, cx: &mut Cx<'_>) {
         self.select_tab(0);
@@ -658,8 +702,11 @@ impl PlotWorkspace {
             original,
         });
         self.error = None;
-        self.offset
-            .update(cx, |input, cx| input.set_value(s, window, cx));
+        self.offset.update(cx, |input, cx| {
+            input.set_value(s, window, cx);
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
     }
     fn bump(&mut self, id: usize, col: usize, n: i64, win: &mut Window, cx: &mut Cx<'_>) {
         let Some(doc) = self.current_mut() else {
@@ -932,6 +979,7 @@ fn choose_sources(t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
                                 w.defaults.apply(doc);
                                 doc.is_example = true;
                                 doc.import = Some((2, true));
+                                doc.original_file = Some(Import::sample());
                             }
                             w.select_tab(id);
                         }
@@ -1177,12 +1225,14 @@ fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyEl
                                                 && w.file.header
                                                 && w.file.skip == "2"
                                                 && w.file.time_column.is_none();
+                                            doc.original_file = Some(w.file.clone());
                                             doc.import = Some((
                                                 w.file.skip.trim().parse().unwrap_or(0),
                                                 w.file.header,
                                             ));
                                         }
                                         if let Some(path) = w.draft_path.clone() {
+                                            w.origins.insert(id, path.clone());
                                             w.recent.retain(|p| p != &path);
                                             w.recent.insert(0, path);
                                             w.recent.truncate(8);
@@ -2460,11 +2510,36 @@ pub fn render(
             (false, true) => "含表头",
             (false, false) => "无表头",
         };
-        details = details.child(if en {
-            format!("{axis_caption}    ·    Skip {skip}    ·    {header_caption}")
-        } else {
-            format!("采样  {axis_caption}    ·    跳过 {skip} 行    ·    {header_caption}")
-        });
+        for (i, title) in [
+            if en {
+                format!("Rate  {axis_caption}")
+            } else {
+                format!("采样  {axis_caption}")
+            },
+            if en {
+                format!("Skip {skip}")
+            } else {
+                format!("跳过 {skip} 行")
+            },
+            header_caption.to_owned(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            details = details.child(
+                button(
+                    &format!("edit-csv-{i}"),
+                    format!("{title}  ▾"),
+                    cx,
+                    move |w, win, cx| w.edit_draft(i, win, cx),
+                )
+                .tooltip(if en {
+                    "Edit an import draft, preserving this chart"
+                } else {
+                    "编辑导入草稿，原图保持不变"
+                }),
+            );
+        }
     }
     let mut playback = row().gap_1();
     if w.csv.documents.contains_key(&w.active) {
@@ -2724,6 +2799,25 @@ mod csv_tab_tests {
         assert_eq!(tick_label(&Axis::Index, 10), "10");
         assert_eq!(tick_label(&Axis::Regular { hz: 100. }, 10), "0.1s");
         assert_eq!(concise(0.), "0");
+    }
+    #[test]
+    fn reimport_preview_never_mutates_the_committed_chart() {
+        let file = Import::sample();
+        let mut doc = Document::build(file.parse().unwrap());
+        doc.original_file = Some(file.clone());
+        doc.charts[0].lines[0].delta = 8;
+        doc.charts[0].range = (4, 50);
+        let mut draft = doc.original_file.clone().unwrap();
+        draft.rate = "25".into();
+        draft.header = false;
+        assert!(draft.parse().is_err());
+        draft.header = true;
+        let updated = draft.parse().unwrap();
+        assert_eq!(updated.axis, Axis::Regular { hz: 25. });
+        assert_eq!(doc.data.axis, Axis::Regular { hz: 100. });
+        assert_eq!(doc.charts[0].range, (4, 50));
+        assert_eq!(doc.charts[0].lines[0].delta, 8);
+        assert_eq!(doc.original_file, Some(file));
     }
     #[test]
     fn original_row_numbers_survive_long_metadata() {

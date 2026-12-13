@@ -75,6 +75,7 @@ fn input(id: &str) -> Import {
 fn stage_chart(doc: &mut Document, id: &str) -> bool {
     doc.is_example = true;
     doc.import = Some((2, true));
+    doc.original_file = Some(input(id));
     doc.linked = true;
     let [first, second] = doc.charts.as_mut_slice() else {
         return false;
