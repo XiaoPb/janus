@@ -1,4 +1,5 @@
 //! Only blank caption space has the native drag hit test.
+use crate::state::layout::{Part, observed};
 use crate::{
     JanusApp, Route,
     components::{
@@ -268,7 +269,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
         .bg(rgb(t.surface))
         .child(row)
         .child(
-            div()
+            observed(app.layout_probe.as_ref(), div(), 1, Part::Pinned)
                 .w_full()
                 .h(px(TITLE_ROW))
                 .flex()
@@ -277,7 +278,8 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                 .border_b_1()
                 .border_color(rgb(t.line))
                 .child(
-                    div()
+                    observed(app.layout_probe.as_ref(), div(), 0, Part::Slot)
+                        .flex_shrink_0()
                         .w(px(app.rail.width()))
                         .px_1()
                         .flex()

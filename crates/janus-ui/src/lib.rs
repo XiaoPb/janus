@@ -90,6 +90,7 @@ pub struct JanusApp {
     plot_y_max_input: Entity<InputState>,
     plot_y_error: Option<String>,
     /// Sidebar collapsed state
+    layout_probe:Option<state::layout::LayoutProbe>,
     rail: state::navigation::Rail,
     preferences: pages::settings::Preferences,
     toolbox: pages::tools::Toolbox,
@@ -217,6 +218,7 @@ impl JanusApp {
             plot_y_min_input: cx.new(|cx| InputState::new(window, cx).placeholder("min")),
             plot_y_max_input: cx.new(|cx| InputState::new(window, cx).placeholder("max")),
             plot_y_error: None,
+            layout_probe:None,
             rail: Default::default(),
             preferences,
             toolbox: Default::default(),
@@ -748,7 +750,14 @@ impl JanusApp {
 }
 impl Render for JanusApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.render_shell(window, cx)
+        if let Some(probe)=&self.layout_probe {
+            // Hidden native windows may report the monitor size, not the requested client size.
+            // Exercise the actual GPUI subtree within an explicit test viewport.
+            let (width,height)=probe.1;
+            probe.observe(div(),0,state::layout::Part::Shell).w(px(width)).h(px(height)).flex_shrink_0().child(self.render_shell(window,cx)).into_any_element()
+        } else {
+           self.render_shell(window,cx).into_any_element()
+        }
     }
 }
 mod shell;
@@ -809,12 +818,13 @@ pub fn run() {
             // The app draws its own title bar: the window keeps a transparent
             // client-side decoration so dragging, resizing and the window controls
             // stay native, while the look is fully ours.
+            let (width,height)=state::layout::initial_size(smoke,std::env::var("JANUS_SMOKE_SIZE").ok().as_deref());
             let options = WindowOptions {
                 show: !smoke,
                 focus: !smoke,
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(1024.), px(720.)),
+                    size(px(width),px(height)),
                     cx,
                 ))),
                 window_min_size: Some(size(px(880.), px(560.))),
@@ -834,6 +844,8 @@ pub fn run() {
                 if smoke {
                     cx.update(|cx| {
                         assert!(app.read(cx).is_mock());
+                        let probe=state::layout::LayoutProbe::new(width,height);
+                        app.update(cx,|m,_|m.layout_probe=Some(probe.clone()));
                         let mut draws = 0;
                         for compact in [false, true] {
                             for route in Route::ALL {
@@ -851,6 +863,7 @@ pub fn run() {
                                 handle.update(cx, |_, window, cx| {
                                     window.refresh();
                                     window.draw(cx).clear(cx);
+                                    probe.report(window,route,compact);
                                 }).expect("draw hidden Mock route");
                                 draws += 1;
                                 eprintln!("JANUS_SMOKE_ROUTE {route:?} compact={compact} entry");

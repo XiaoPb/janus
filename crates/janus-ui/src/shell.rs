@@ -1,6 +1,7 @@
 //! Native module shell: one title strip, one pinned entry per module.
 use super::*;
 use gpui_kit::component::input::Input;
+use state::layout::{Part, observed};
 use state::navigation::{STATUS_HEIGHT, Tabs};
 
 impl JanusApp {
@@ -188,13 +189,13 @@ impl JanusApp {
             }))
             .child(components::title_bar::render(self, t, window, cx))
             .child(
-                div()
+                observed(self.layout_probe.as_ref(), div(), 0, Part::Rail)
                     .flex_1()
                     .min_h_0()
                     .flex()
                     .child(components::sidebar::render(self, t, cx))
                     .child(
-                        div()
+                        observed(self.layout_probe.as_ref(), div(), 1, Part::Status)
                             .flex_1()
                             .min_w_0()
                             .flex()
