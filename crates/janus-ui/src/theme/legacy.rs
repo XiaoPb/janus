@@ -5,7 +5,10 @@
 
 use std::rc::Rc;
 
-use gpui_kit::{App, component::theme::{Theme, ThemeConfig}};
+use gpui_kit::{
+    App,
+    component::theme::{Theme, ThemeConfig},
+};
 use janus_services::ThemeMode as JanusThemeMode;
 
 const LIGHT: &str = include_str!("../../../../assets/themes/janus-light.json");

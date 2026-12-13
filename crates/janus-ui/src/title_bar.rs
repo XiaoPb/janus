@@ -131,9 +131,14 @@ fn apply_material_effect(
             let g = ((color >> 8) & 0xFF) as f32 / 255.0;
             let b = (color & 0xFF) as f32 / 255.0;
 
-            base.bg(gpui_kit::Rgba { r, g, b, a: opacity })
-                // Note: backdrop-filter blur not directly supported in GPUI yet
-                // This will need custom rendering or compositor effects
+            base.bg(gpui_kit::Rgba {
+                r,
+                g,
+                b,
+                a: opacity,
+            })
+            // Note: backdrop-filter blur not directly supported in GPUI yet
+            // This will need custom rendering or compositor effects
         }
         Material::Mica | Material::MicaAlt => {
             // Mica: desktop wallpaper bleed-through (simulated with high opacity)
@@ -147,7 +152,12 @@ fn apply_material_effect(
             let g = ((color >> 8) & 0xFF) as f32 / 255.0;
             let b = (color & 0xFF) as f32 / 255.0;
 
-            base.bg(gpui_kit::Rgba { r, g, b, a: opacity })
+            base.bg(gpui_kit::Rgba {
+                r,
+                g,
+                b,
+                a: opacity,
+            })
         }
     }
 }
@@ -160,7 +170,15 @@ pub fn render(
     language: Language,
     state: WindowControlState,
 ) -> AnyElement {
-    render_with_material(tokens, title, subtitle, language, state, Material::Solid, &MaterialConfig::default())
+    render_with_material(
+        tokens,
+        title,
+        subtitle,
+        language,
+        state,
+        Material::Solid,
+        &MaterialConfig::default(),
+    )
 }
 
 /// Draws the caption row with material effect support
@@ -178,16 +196,12 @@ pub fn render_with_material(
     // App icon
     let icon = app_icon(tokens);
 
-    let mut identity = div()
-        .flex()
-        .flex_col()
-        .justify_center()
-        .child(
-            div()
-                .text_sm()
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .child(title)
-        );
+    let mut identity = div().flex().flex_col().justify_center().child(
+        div()
+            .text_sm()
+            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+            .child(title),
+    );
 
     if let Some(subtitle) = subtitle {
         identity = identity.child(

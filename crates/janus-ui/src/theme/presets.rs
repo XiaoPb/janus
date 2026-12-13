@@ -225,8 +225,8 @@ impl ThemeManager {
 
     /// Load theme from JSON string
     pub fn load_from_json(&mut self, json: &str) -> Result<()> {
-        let preset: ThemePreset = serde_json::from_str(json)
-            .context("Failed to parse theme JSON")?;
+        let preset: ThemePreset =
+            serde_json::from_str(json).context("Failed to parse theme JSON")?;
 
         self.switch_to_theme(preset)
     }
@@ -244,8 +244,7 @@ impl ThemeManager {
             icon: String::new(), // Icon is not stored in tokens
         };
 
-        serde_json::to_string_pretty(&preset)
-            .context("Failed to serialize theme to JSON")
+        serde_json::to_string_pretty(&preset).context("Failed to serialize theme to JSON")
     }
 }
 
