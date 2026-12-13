@@ -138,6 +138,7 @@ impl MockDefaults {
 pub struct DeviceWorkspace {
     mock: Mock,
     editors: BTreeMap<(&'static str, usize), Editor>,
+    wide_ports: bool,
     expanded_examples: BTreeMap<&'static str, bool>,
     searches: BTreeMap<&'static str, Entity<InputState>>,
     fields: BTreeMap<u64, Fields>,
@@ -146,6 +147,7 @@ pub struct DeviceWorkspace {
 }
 impl DeviceWorkspace {
     pub fn ensure_searches(&mut self, window: &mut Window, cx: &mut Context<JanusApp>) {
+        self.wide_ports = window.viewport_size().width >= px(1160.);
         for k in ["uart", "ble", "tcp", "mqtt"] {
             if self.searches.contains_key(k) {
                 continue;
@@ -925,6 +927,10 @@ fn landing(
         .p_3()
         .child(heading(tr(en, title), icon).mb_3().flex_shrink_0());
     let mut bar = heading(list[en as usize], icon).child(div().flex_1());
+    let wide_ports = k == "uart" && ui.wide_ports;
+    if k == "uart" && !l.empty {
+        bar = bar.child(text(if en { "Enumerated" } else { "已枚举" }, t.ok));
+    }
     if matches!(k, "uart" | "ble") {
         bar = bar.child(pick(
             k,
@@ -1042,12 +1048,16 @@ fn landing(
                 t.ink_muted,
             ))
             .child(div().flex_1())
-            .child(text(if en { "Status" } else { "状态" }, t.ink_muted)),
+            .children(wide_ports.then(|| text("VID : PID", t.ink_muted).w(px(110.))))
+            .child(text(if en { "Status" } else { "状态" }, t.ink_muted).w(px(70.))),
     );
     for (i, target) in targets(k).iter().enumerate() {
         if !visible(i) || !matches_query(target, &l.query) {
             continue;
         }
+        let mut parts = target.detail.split(" · ");
+        let device = parts.next().unwrap_or(target.detail);
+        let vid_pid = parts.next().filter(|v| v.contains(':')).unwrap_or("—");
         page = page.child(
             line()
                 .p_2()
@@ -1068,21 +1078,25 @@ fn landing(
                             div()
                                 .text_xs()
                                 .text_color(rgb(t.ink_muted))
-                                .child(target.detail),
+                                .child(if wide_ports { device } else { target.detail }),
                         ),
                 )
-                .child(text(
-                    if target.failure.is_some() {
-                        ["状态未知", "Unknown"][en as usize]
-                    } else {
-                        ["可用", "Available"][en as usize]
-                    },
-                    if target.failure.is_some() {
-                        t.warn
-                    } else {
-                        t.ok
-                    },
-                )),
+                .children(wide_ports.then(|| text(vid_pid, t.ink).w(px(110.))))
+                .child(
+                    text(
+                        if target.failure.is_some() {
+                            ["状态未知", "Unknown"][en as usize]
+                        } else {
+                            ["可用", "Available"][en as usize]
+                        },
+                        if target.failure.is_some() {
+                            t.warn
+                        } else {
+                            t.ok
+                        },
+                    )
+                    .w(px(70.)),
+                ),
         )
     }
     let target = &targets(k)[l.selected];
@@ -1160,13 +1174,25 @@ fn landing(
                     [["无", "None"][en as usize], "RTS/CTS", "XON/XOFF"][p.flow].to_owned(),
                 ),
                 (
-                    ["发送行尾", "Send ending"],
-                    ["LF", "CRLF", ["无", "None"][en as usize]]
-                        [preferences.applied().ending.min(2)]
+                    ["接收分帧", "RX framing"],
+                    if p.line_rx {
+                        ["按行 · LF", "Line · LF"][en as usize]
+                    } else {
+                        ["原始块", "Raw chunks"][en as usize]
+                    }
                     .to_string(),
                 ),
             ],
             "tcp" => vec![
+                (
+                    ["接收分帧", "RX framing"],
+                    if p.line_rx {
+                        ["按行 · LF", "Line · LF"][en as usize]
+                    } else {
+                        ["原始块", "Raw chunks"][en as usize]
+                    }
+                    .to_string(),
+                ),
                 (
                     ["模式", "Mode"],
                     if l.selected == 1 {
@@ -1337,7 +1363,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                 "GATT · 按服务与特征实例选择读写，重连后重新发现",
             ),
             "ble" => ("控制串口波特率", "AT 命令 · CRLF · 异步事件独立显示"),
-            "tcp" => ("端口 · 1–65535", "连接超时 5 s · 按行分帧 · 不自动补发"),
+            "tcp" => ("端口 · 1–65535", "分帧仅影响接收显示 · 不自动补发"),
             _ => (
                 "发布主题 · 不允许通配符",
                 "TLS 证书与主机名校验 · 身份凭据 ••••••",
@@ -2054,6 +2080,11 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                                     .take(if s.wrap { 152 } else { 76 })
                                     .collect()
                             };
+                            let rendered = if !s.extras && matches!(s.kind, "ble" | "mqtt") {
+                                format!("{}   {rendered}", row.route)
+                            } else {
+                                rendered
+                            };
                             let prefix = if s.stamp {
                                 {
                                     let p = app.preferences.applied();
@@ -2103,14 +2134,14 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                                             .text_color(rgb(color))
                                             .child(rendered),
                                     )
-                                    .child(
+                                    .children(s.extras.then(|| {
                                         div()
                                             .max_w(px(170.))
                                             .truncate()
                                             .text_xs()
                                             .text_color(rgb(t.ink_muted))
-                                            .child(format!("#{}  {}", row.seq, row.route)),
-                                    ),
+                                            .child(format!("#{}  {}", row.seq, row.route))
+                                    })),
                             )
                         })
                         .collect()

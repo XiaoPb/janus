@@ -11,6 +11,7 @@ pub(super) struct Profile {
     pub parity: usize,
     pub stop: usize,
     pub flow: usize,
+    pub line_rx: bool,
     pub dtr: bool,
     pub rts: bool,
     pub keepalive: bool,
@@ -24,6 +25,7 @@ pub(super) enum OptionKey {
     Parity,
     Stop,
     Flow,
+    RxFraming,
     Dtr,
     Rts,
     Keepalive,
@@ -72,6 +74,7 @@ impl Profile {
             parity: usize::from(k == "uart" && i == 1),
             stop: 0,
             flow: 0,
+            line_rx: true,
             dtr: false,
             rts: false,
             keepalive: false,
@@ -97,6 +100,7 @@ impl Profile {
                     self.rts = false
                 }
             }
+            RxFraming => self.line_rx = !self.line_rx,
             Dtr => self.dtr = !self.dtr,
             Rts if self.flow != 1 => self.rts = !self.rts,
             Rts => {}
@@ -114,6 +118,12 @@ impl Profile {
             Parity => ["无校验", "偶校验", "奇校验"][self.parity].into(),
             Stop => format!("停止位 {}", ["1", "2", "1.5"][self.stop]),
             Flow => ["无流控", "RTS/CTS", "XON/XOFF"][self.flow].into(),
+            RxFraming => if self.line_rx {
+                "接收分帧：按行 · LF"
+            } else {
+                "接收分帧：原始块"
+            }
+            .into(),
             Dtr => format!("DTR {}", yn(self.dtr)),
             Rts => format!("RTS {}", yn(self.rts)),
             Keepalive => format!("保活 {}", yn(self.keepalive)),
@@ -135,9 +145,10 @@ impl Profile {
     pub fn options(&self, k: &str, i: usize) -> &'static [OptionKey] {
         use OptionKey::*;
         match (k, i) {
-            ("uart", _) | ("ble", 3) => &[Bits, Parity, Stop, Flow, Dtr, Rts],
-            ("tcp", 1) => &[Keepalive],
-            ("tcp", _) => &[Keepalive, Retry],
+            ("uart", _) => &[Bits, Parity, Stop, Flow, RxFraming, Dtr, Rts],
+            ("ble", 3) => &[Bits, Parity, Stop, Flow, Dtr, Rts],
+            ("tcp", 1) => &[Keepalive, RxFraming],
+            ("tcp", _) => &[Keepalive, Retry, RxFraming],
             ("mqtt", _) => &[Tls, Auth],
             _ => &[],
         }

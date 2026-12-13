@@ -136,6 +136,7 @@ pub(super) struct Session {
     pub max_lines: usize,
     pub max_bytes: usize,
     pub buffered: usize,
+    rx_tail: Vec<u8>,
 }
 impl Session {
     pub fn new(id: u64, kind: &'static str, target: usize) -> Self {
@@ -200,6 +201,7 @@ impl Session {
             max_lines: 2000,
             max_bytes: 64 * 1024 * 1024,
             buffered: 0,
+            rx_tail: Vec::new(),
         }
     }
     pub fn configure(&mut self, profile: Profile) {
@@ -209,6 +211,9 @@ impl Session {
             _ if self.native_ble() => profile.seconds.clone(),
             _ => profile.baud.clone(),
         };
+        if self.profile.line_rx != profile.line_rx {
+            self.rx_tail.clear();
+        }
         self.staged = profile.clone();
         self.profile = profile;
     }
@@ -294,6 +299,35 @@ impl Session {
             data.len(),
             String::from_utf8_lossy(&data).len() + 24,
         );
+        self.push_line(tx, data, time, route);
+    }
+    // Count and record wire bytes before optional display framing. Keep the LF
+    // in the stored payload, flush at 4096 B, and never join different epochs.
+    fn receive_chunk(&mut self, epoch: u64, bytes: &[u8], time: u64) {
+        if epoch != self.epoch || !self.online || bytes.is_empty() {
+            return;
+        }
+        let route = self.route_label();
+        if !self.profile.line_rx {
+            self.ingest(epoch, false, bytes.to_vec(), time, route);
+            return;
+        }
+        self.rx += bytes.len() as u64;
+        self.recording.accept(
+            self.seq + 1,
+            bytes.len(),
+            String::from_utf8_lossy(bytes).len() + 24,
+        );
+        for &b in bytes {
+            self.rx_tail.push(b);
+            if b == b'\n' || self.rx_tail.len() == 4096 {
+                let frame = std::mem::take(&mut self.rx_tail);
+                self.seq += 1;
+                self.push_line(false, frame, time, route.clone());
+            }
+        }
+    }
+    fn push_line(&mut self, tx: bool, data: Vec<u8>, time: u64, route: String) {
         self.buffered += data.len();
         while self.lines.len() >= self.max_lines || self.buffered > self.max_bytes {
             let Some(old) = self.lines.pop_front() else {
@@ -321,6 +355,7 @@ impl Session {
         }
     }
     pub fn clear(&mut self) {
+        self.rx_tail.clear();
         self.lines.clear();
         self.buffered = 0;
         self.dropped = 0;
@@ -398,6 +433,7 @@ impl Session {
         Ok(())
     }
     pub fn lost(&mut self) {
+        self.rx_tail.clear();
         self.online = false;
         self.notify = false;
         self.command = false;
@@ -453,6 +489,13 @@ impl Session {
                     format!("{topic} · 新消息"),
                 );
             }
+            return;
+        }
+        if matches!(self.kind, "uart" | "tcp") {
+            let sample = format!("TEMP=25.{:02}\n", (time / 750) % 100);
+            let (first, last) = sample.as_bytes().split_at(5);
+            self.receive_chunk(self.epoch, first, time);
+            self.receive_chunk(self.epoch, last, time);
             return;
         }
         let (route, value) = match self.kind {
@@ -657,5 +700,44 @@ impl Session {
             self.history_idx = Some(i);
             self.history.get(i).cloned()
         }
+    }
+}
+
+#[cfg(test)]
+mod framing_tests {
+    use super::*;
+    #[test]
+    fn rx_delimiter_is_independent_of_tx_and_recording() {
+        for kind in ["uart", "tcp"] {
+            let mut s = Session::new(1, kind, 0);
+            s.eol = 3;
+            s.recording.sinks[0].selected = true;
+            s.recording.start(true).unwrap();
+            s.receive_chunk(1, b"ab", 0);
+            assert!(s.lines.is_empty());
+            assert_eq!(s.recording.sinks[0].bytes, 2);
+            s.receive_chunk(1, b"c\nd\ne", 1);
+            assert_eq!(s.lines.len(), 2);
+            assert_eq!(s.lines[0].data, b"abc\n");
+            assert_eq!(s.rx, 7);
+            let mut p = s.profile.clone();
+            p.line_rx = false;
+            s.configure(p);
+            s.receive_chunk(1, b"z", 2);
+            assert_eq!(s.lines.back().unwrap().data, b"z");
+            assert_eq!(s.eol, 3);
+            assert_eq!(s.recording.sinks[0].bytes, 8);
+        }
+    }
+    #[test]
+    fn incomplete_lines_have_a_bound_and_do_not_survive_disconnect() {
+        let mut s = Session::new(1, "uart", 0);
+        s.receive_chunk(1, &[0; 4097], 0);
+        assert_eq!(s.lines[0].data.len(), 4096);
+        s.lost();
+        s.reconnect();
+        s.receive_chunk(1, b"old", 1);
+        s.receive_chunk(2, b"new\n", 1);
+        assert_eq!(s.lines.back().unwrap().data, b"new\n");
     }
 }
