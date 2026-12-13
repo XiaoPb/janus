@@ -12,6 +12,7 @@ const SCENES: &[&str] = &[
     "plot-source",
     "plot-unbound",
     "plot-ready",
+    "plot-failure",
     "plot-stream",
     "plot-paused",
     "plot",
@@ -216,7 +217,7 @@ impl PlotWorkspace {
                 self.parity_sources = Some(self.sources.clone());
                 true
             }
-            "plot-ready" => {
+            "plot-ready" | "plot-failure" => {
                 self.entry = SourcePage::Protocol;
                 let source = Source {
                     endpoint: "uart".into(),
@@ -226,7 +227,15 @@ impl PlotWorkspace {
                 };
                 self.sources = vec![source.clone()];
                 self.parity_sources = Some(self.sources.clone());
-                self.await_first(source)
+                if !self.await_first(source.clone()) {
+                    return false;
+                }
+                if id == "plot-failure" {
+                    return self.mock_incomplete(&source, self.clock);
+                }
+                self.first_frame
+                    .as_ref()
+                    .is_some_and(|p| p.bad_width.is_none())
             }
             "plot-stream" | "plot-paused" => {
                 self.sources = vec![Source::demo()];
@@ -271,7 +280,7 @@ mod tests {
     use super::*;
     #[test]
     fn no_fallback_for_missing_scene() {
-        for id in ["plot-failure", "plot-unknown", ""] {
+        for id in ["plot-unknown", "plot-failure-unavailable", ""] {
             assert!(!PlotWorkspace::supports_scene(id));
         }
         assert_eq!(

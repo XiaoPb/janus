@@ -5,13 +5,27 @@ use super::*;
 pub(super) struct Pending {
     pub(super) source: Source,
     generation: u64,
+    pub(super) bad_width: Option<usize>,
 }
 impl Pending {
     fn new(source: Source, generation: u64) -> Self {
-        Self { source, generation }
+        Self {
+            source,
+            generation,
+            bad_width: None,
+        }
     }
-    fn valid(&self, source: &Source, generation: u64, value: f64) -> bool {
-        generation == self.generation && source == &self.source && value.is_finite()
+    // A Mock one-field projection, not transport bytes. A rejected attempt
+    // cannot subsequently publish samples, including late success events.
+    fn accept(&mut self, source: &Source, generation: u64, values: &[f64]) -> Option<f64> {
+        if generation != self.generation || source != &self.source || self.bad_width.is_some() {
+            return None;
+        }
+        let [value] = values else {
+            self.bad_width = Some(values.len());
+            return None;
+        };
+        value.is_finite().then_some(*value)
     }
 }
 impl PlotWorkspace {
@@ -23,16 +37,30 @@ impl PlotWorkspace {
         self.first_frame = Some(Pending::new(source, self.clock));
         true
     }
+    pub(super) fn mock_incomplete(&mut self, source: &Source, generation: u64) -> bool {
+        if !self.sources.contains(source) || self.live.is_some() {
+            return false;
+        }
+        let Some(p) = self.first_frame.as_mut() else {
+            return false;
+        };
+        if p.bad_width.is_some() {
+            return false;
+        }
+        let _ = p.accept(source, generation, &[]);
+        p.bad_width == Some(0)
+    }
     fn accept_first(&mut self, generation: u64, source: &Source, value: f64, cx: &mut Cx<'_>) {
-        if self.live.is_some()
-            || !self.sources.contains(source)
-            || !self
-                .first_frame
-                .as_ref()
-                .is_some_and(|p| p.valid(source, generation, value))
-        {
+        if self.live.is_some() || !self.sources.contains(source) {
             return;
         }
+        let Some(value) = self
+            .first_frame
+            .as_mut()
+            .and_then(|p| p.accept(source, generation, &[value]))
+        else {
+            return;
+        };
         self.first_frame = None;
         self.start_live(source.clone(), cx);
         if let Some(doc) = &mut self.live {
@@ -86,43 +114,79 @@ pub(super) fn panel(p: &Pending, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyEle
         );
     let selected = source.clone();
     let valid = source.clone();
-    body = body.child(
-        div()
-            .p_3()
-            .rounded_md()
-            .bg(rgb(t.accent_soft))
-            .text_color(rgb(t.accent))
-            .child(if en {
-                "Waiting for the first valid frame"
-            } else {
-                "等待首个有效数据帧"
-            })
-            .child(div().text_sm().child(if en {
-                "A valid decoded value starts the plot."
-            } else {
-                "解析器运行中，收到有效数值后自动开始绘图。"
-            })),
-    );
-    let actions = row().child(
-        button(
-            "receive-first",
-            if en {
-                "Simulate data"
-            } else {
-                "模拟收到数据"
-            },
-            cx,
-            move |w, _, cx| {
-                let value = match valid.channel.as_str() {
-                    "hr" => 74.,
-                    "voltage" => 3.3,
-                    _ => 25.,
-                };
-                w.accept_first(gen_id, &valid, value, cx);
-            },
+    let bad = source.clone();
+    let actions = if let Some(actual) = p.bad_width {
+        body=body.child(div().p_3().rounded_md().bg(rgb(t.surface_hover)).border_1().border_color(rgb(t.danger))
+            .child(row().child(Icon::new(IconId::Warning).size(px(18.)).text_color(rgb(t.danger))).child(div().text_color(rgb(t.danger)).child(if en{"Frame decoding failed"}else{"帧解析失败"})))
+            .child(div().text_sm().child(if en{format!("Expected one decoded field, got {actual}. Skipped this frame; no chart or statistics were created.")}else{format!("字段长度不匹配：预期 1 个数值，收到 {actual} 个。无效帧已跳过，未创建图表，也未计入统计。")})));
+        row().child(
+            button(
+                "retry-first",
+                if en { "Retry decoding" } else { "重试解析" },
+                cx,
+                move |w, _, _| {
+                    if w.first_frame
+                        .as_ref()
+                        .is_some_and(|p| p.generation == gen_id && p.bad_width.is_some())
+                    {
+                        w.await_first(valid.clone());
+                    }
+                },
+            )
+            .primary(),
         )
-        .primary(),
-    );
+    } else {
+        body = body.child(
+            div()
+                .p_3()
+                .rounded_md()
+                .bg(rgb(t.accent_soft))
+                .text_color(rgb(t.accent))
+                .child(if en {
+                    "Waiting for the first valid frame"
+                } else {
+                    "等待首个有效数据帧"
+                })
+                .child(div().text_sm().child(if en {
+                    "A valid decoded value starts the plot."
+                } else {
+                    "解析器运行中，收到有效数值后自动开始绘图。"
+                })),
+        );
+        row()
+            .child(
+                button(
+                    "receive-first",
+                    if en {
+                        "Simulate data"
+                    } else {
+                        "模拟收到数据"
+                    },
+                    cx,
+                    move |w, _, cx| {
+                        let value = match valid.channel.as_str() {
+                            "hr" => 74.,
+                            "voltage" => 3.3,
+                            _ => 25.,
+                        };
+                        w.accept_first(gen_id, &valid, value, cx);
+                    },
+                )
+                .primary(),
+            )
+            .child(button(
+                "bad-first",
+                if en {
+                    "Simulate invalid frame"
+                } else {
+                    "模拟解析异常"
+                },
+                cx,
+                move |w, _, _| {
+                    w.mock_incomplete(&bad, gen_id);
+                },
+            ))
+    };
     body.child(
         actions
             .child(
@@ -155,17 +219,31 @@ mod tests {
     #[test]
     fn first_frame_requires_selected_binding_and_current_attempt() {
         let mut source = Source::demo();
-        let p = Pending::new(source.clone(), 5);
-        assert!(!p.valid(&source, 4, 12.));
-        assert!(!p.valid(&source, 5, f64::NAN));
+        let mut p = Pending::new(source.clone(), 5);
+        assert_eq!(p.accept(&source, 4, &[12.]), None);
+        assert_eq!(p.accept(&source, 5, &[f64::NAN]), None);
         source.revision += 1;
-        assert!(!p.valid(&source, 5, 12.));
+        assert_eq!(p.accept(&source, 5, &[12.]), None);
         source = Source::demo();
         source.epoch += 1;
-        assert!(!p.valid(&source, 5, 12.));
+        assert_eq!(p.accept(&source, 5, &[12.]), None);
         source = Source::demo();
         source.route = "lab/b/data".into();
-        assert!(!p.valid(&source, 5, 12.));
-        assert!(p.valid(&Source::demo(), 5, 12.));
+        assert_eq!(p.accept(&source, 5, &[12.]), None);
+        assert_eq!(p.accept(&Source::demo(), 5, &[12.]), Some(12.));
+    }
+    #[test]
+    fn bad_width_never_reaches_plot_and_retry_rejects_old_callbacks() {
+        let source = Source::demo();
+        let mut p = Pending::new(source.clone(), 8);
+        assert_eq!(p.accept(&source, 7, &[]), None);
+        assert_eq!(p.bad_width, None);
+        assert_eq!(p.accept(&source, 8, &[]), None);
+        assert_eq!(p.bad_width, Some(0));
+        assert_eq!(p.accept(&source, 8, &[23.]), None);
+        let mut retry = Pending::new(source.clone(), 9);
+        assert_eq!(retry.accept(&source, 8, &[23.]), None);
+        assert_eq!(retry.accept(&source, 9, &[24.5]), Some(24.5));
+        assert_eq!(retry.bad_width, None);
     }
 }
