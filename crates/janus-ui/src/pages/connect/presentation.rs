@@ -91,6 +91,10 @@ pub(super) fn tr(english: bool, v: &str) -> &str {
         "模拟重试" => "Retry (mock)",
         "收起检查" => "Hide check",
         "最近 · 点击回填" => "Recent · Select to load",
+        "波特率必须为 1–4000000 的整数" => {
+            "Baud rate must be an integer from 1 to 4000000."
+        }
+        "1.5 停止位仅支持 5 数据位" => "1.5 stop bits require 5 data bits.",
         "请填写主机名或地址，不含路径或凭据" => {
             "Enter a host without paths or credentials."
         }
@@ -348,6 +352,47 @@ pub(super) fn tr(english: bool, v: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn parameter_validation_follows_locale() {
+        use super::super::profiles::Profile;
+        for (kind, target, edit) in [
+            ("uart", 0, "baud"),
+            ("ble", 3, "baud"),
+            ("uart", 0, "stop"),
+            ("ble", 0, "seconds"),
+            ("tcp", 0, "host"),
+            ("tcp", 0, "port"),
+            ("mqtt", 0, "client"),
+            ("mqtt", 0, "auth"),
+            ("mqtt", 0, "seconds"),
+        ] {
+            let mut profile = Profile::sample(kind, target);
+            match edit {
+                "baud" => profile.baud.clear(),
+                "stop" => {
+                    profile.bits = 8;
+                    profile.stop = 2;
+                }
+                "host" => profile.host.clear(),
+                "port" => profile.port.clear(),
+                "client" => profile.client.clear(),
+                "auth" => {
+                    profile.auth = true;
+                    profile.tls = false;
+                }
+                "seconds" => profile.seconds.clear(),
+                _ => unreachable!(),
+            }
+            let message = profile.verify(kind, target).unwrap_err();
+            assert_eq!(tr(false, message), message);
+            assert!(
+                !tr(true, message)
+                    .chars()
+                    .any(|c| ('一'..='鿿').contains(&c)),
+                "{kind} {edit}: {message}"
+            );
+        }
+    }
     #[test]
     fn deep_device_panel_labels_follow_locale() {
         for label in [
