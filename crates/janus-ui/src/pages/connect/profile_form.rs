@@ -70,7 +70,7 @@ impl Form {
                 return;
             }
             s.discard = false;
-            s.error = "";
+            s.config_error = "";
             &mut s.staged
         } else {
             if ui

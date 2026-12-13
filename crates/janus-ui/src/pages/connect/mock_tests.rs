@@ -483,3 +483,22 @@ fn staged_ble_scan_holds_until_pause_then_resumes_and_restarts() {
     assert!(l.scan && l.results == 0);
     assert!(l.discovered(l.scan_gen));
 }
+
+#[test]
+fn config_diagnostics_are_not_terminal_notices() {
+    let mut s = Session::new(1, "uart", 0);
+    s.panel = Some(Panel::Config);
+    s.error = "invalid HEX";
+    assert_eq!(s.config_notice(), None);
+    s.config_error = s.apply("0").unwrap_err();
+    assert_eq!(s.config_notice(), Some(s.config_error));
+    s.apply("9600").unwrap();
+    assert_eq!(s.config_notice(), None);
+    assert_eq!(s.error, "invalid HEX");
+
+    let mut tcp = Session::new(2, "tcp", 0);
+    tcp.lost();
+    tcp.error = "disconnected";
+    assert_eq!(tcp.config_notice(), None);
+    assert!(tcp.apply("9001").is_err());
+}

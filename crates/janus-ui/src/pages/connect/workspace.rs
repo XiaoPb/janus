@@ -771,7 +771,7 @@ impl DeviceWorkspace {
                 s.config_epoch = s.epoch;
                 s.staged = s.profile.clone();
                 s.discard = false;
-                s.error = "";
+                s.config_error = "";
                 set(&f.config, s.applied.clone(), w, cx)
             }
             Action::Dismiss => {
@@ -784,11 +784,16 @@ impl DeviceWorkspace {
                             && (f.tools.command != s.command || f.tools.indicate != s.indicate)))
                 {
                     s.discard = true;
-                    s.error = "放弃未应用的参数修改？";
+                    s.config_error = "放弃未应用的参数修改？";
                     return;
                 }
+                if s.panel == Some(Panel::Config) {
+                    s.discard = false;
+                    s.config_error = "";
+                } else {
+                    s.error = "";
+                }
                 s.panel = None;
-                s.error = "";
                 s.recording.close_requested = false;
                 set(&f.folder, s.recording.folder.clone(), w, cx)
             }
@@ -803,7 +808,8 @@ impl DeviceWorkspace {
                     _ => {}
                 }
                 if let Err(e) = p.verify(s.kind, s.target).and_then(|()| s.apply(&v)) {
-                    s.error = e
+                    s.discard = false;
+                    s.config_error = e
                 } else {
                     if s.native_ble() {
                         s.command = f.tools.command;
@@ -1991,16 +1997,73 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
             ),
         };
         let field = tr(en, field);
-        content = content.child(b(
-            Action::Advanced,
-            if f.tools.advanced {
-                "返回基础参数"
-            } else {
-                "高级参数"
-            },
-            false,
-            cx,
-        ));
+        content = content.child(
+            line()
+                .justify_between()
+                .child(
+                    text(
+                        format!(
+                            "{}  /  {}  ·  {}",
+                            tr(en, "参数"),
+                            s.kind.to_uppercase(),
+                            tr(en, s.name())
+                        ),
+                        t.ink,
+                    )
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD),
+                )
+                .child(
+                    b(
+                        Action::Advanced,
+                        if f.tools.advanced {
+                            "返回基础参数"
+                        } else {
+                            "高级参数"
+                        },
+                        false,
+                        cx,
+                    )
+                    .ghost(),
+                ),
+        );
+        content = content
+            .child(text(
+                if targets(s.kind)[s.target].failure.is_some() {
+                    tr(en, "配置草稿 · 未建立连接")
+                } else {
+                    tr(en, targets(s.kind)[s.target].detail)
+                },
+                t.ink_muted,
+            ))
+            .child(text(
+                match s.kind {
+                    "tcp" => format!(
+                        "{}:{} · {} {} s · {}",
+                        s.profile.host,
+                        s.profile.port,
+                        tr(en, "超时"),
+                        s.profile.seconds,
+                        tr(en, &s.profile.caption(OptionKey::Keepalive))
+                    ),
+                    "mqtt" => format!(
+                        "{}:{} · {} · {} {} s · {}",
+                        s.profile.host,
+                        s.profile.port,
+                        s.profile.client,
+                        tr(en, "心跳"),
+                        s.profile.seconds,
+                        tr(en, &s.profile.caption(OptionKey::Tls))
+                    ),
+                    _ => tr(en, note).to_owned(),
+                },
+                t.ink_muted,
+            ))
+            .child(text(
+                format!("{field}    {}{}", tr(en, "当前："), s.applied),
+                t.ink,
+            ))
+            .child(Input::new(&f.config).aria_label(field))
+            .child(profile_form::session_controls(s, f, en, cx));
         if f.tools.advanced {
             content = match s.kind {
                 "ble" if s.native_ble() => content
@@ -2048,79 +2111,22 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                 )),
             };
         }
-        content = content
-            .child(text(
-                format!(
-                    "{}  /  {}  ·  {}",
-                    tr(en, "参数"),
-                    s.kind.to_uppercase(),
-                    tr(en, s.name())
+        if let Some(notice) = s.config_notice() {
+            content = content.child(text(tr(en, notice), t.danger));
+        }
+        content = content.child(
+            line()
+                .child(b(
+                    Action::Dismiss,
+                    if s.discard { "确认放弃" } else { "取消" },
+                    false,
+                    cx,
+                ))
+                .child(
+                    b(Action::Apply, "应用模拟参数", !s.online, cx)
+                        .with_variant(ButtonVariant::Primary),
                 ),
-                t.ink,
-            ))
-            .child(text(
-                if targets(s.kind)[s.target].failure.is_some() {
-                    tr(en, "配置草稿 · 未建立连接")
-                } else {
-                    tr(en, targets(s.kind)[s.target].detail)
-                },
-                t.ink_muted,
-            ))
-            .child(text(
-                match s.kind {
-                    "tcp" => format!(
-                        "{}:{} · {} {} s · {}",
-                        s.profile.host,
-                        s.profile.port,
-                        tr(en, "超时"),
-                        s.profile.seconds,
-                        tr(en, &s.profile.caption(OptionKey::Keepalive))
-                    ),
-                    "mqtt" => format!(
-                        "{}:{} · {} · {} {} s · {}",
-                        s.profile.host,
-                        s.profile.port,
-                        s.profile.client,
-                        tr(en, "心跳"),
-                        s.profile.seconds,
-                        tr(en, &s.profile.caption(OptionKey::Tls))
-                    ),
-                    _ => tr(en, note).to_owned(),
-                },
-                t.ink_muted,
-            ))
-            .child(text(
-                format!("{field}    {}{}", tr(en, "当前："), s.applied),
-                t.ink,
-            ))
-            .child(Input::new(&f.config).aria_label(field))
-            .child(profile_form::session_controls(s, f, en, cx))
-            .child(text(
-                tr(
-                    en,
-                    if s.error.is_empty() {
-                        s.uart_open_failure()
-                            .or_else(|| s.mqtt_tls_failure())
-                            .unwrap_or("")
-                    } else {
-                        s.error
-                    },
-                ),
-                t.danger,
-            ))
-            .child(
-                line()
-                    .child(b(
-                        Action::Dismiss,
-                        if s.discard { "确认放弃" } else { "取消" },
-                        false,
-                        cx,
-                    ))
-                    .child(
-                        b(Action::Apply, "应用模拟参数", !s.online, cx)
-                            .with_variant(ButtonVariant::Primary),
-                    ),
-            );
+        );
     } else {
         let r = &s.recording;
         content = content

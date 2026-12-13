@@ -135,6 +135,7 @@ pub(super) struct Session {
     pub retain: bool,
     pub applied: String,
     pub config_epoch: u64,
+    pub config_error: &'static str,
     pub discard: bool,
     pub disconnect_after_flush: bool,
     pub profile: Profile,
@@ -222,6 +223,7 @@ impl Session {
             retain: false,
             applied: applied.into(),
             config_epoch: 1,
+            config_error: "",
             discard: false,
             disconnect_after_flush: false,
             profile: Profile::sample(kind, target),
@@ -313,6 +315,12 @@ impl Session {
             && (!self.native_ble() || self.route > 0)
             && (!self.listener() || self.peer_connected(self.route))
     }
+    pub fn config_notice(&self) -> Option<&'static str> {
+        if !self.config_error.is_empty() {
+            return Some(self.config_error);
+        }
+        self.uart_open_failure().or_else(|| self.mqtt_tls_failure())
+    }
     pub fn apply(&mut self, v: &str) -> Result<(), &'static str> {
         if !self.online || self.epoch != self.config_epoch {
             return Err("会话已变化，请重新打开参数");
@@ -336,7 +344,8 @@ impl Session {
         }
         self.applied = v.into();
         self.panel = None;
-        self.error = "";
+        self.config_error = "";
+        self.discard = false;
         Ok(())
     }
     pub fn ingest(&mut self, epoch: u64, tx: bool, data: Vec<u8>, time: u64, route: String) {
