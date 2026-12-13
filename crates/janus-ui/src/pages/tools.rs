@@ -341,7 +341,7 @@ fn progress(en: bool, i: usize, cx: &mut Context<JanusApp>) -> Div {
 fn note(t: &Tokens, msg: &'static str) -> Div {
     div().text_sm().text_color(rgb(t.ink_muted)).child(msg)
 }
-pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyElement {
+pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) -> AnyElement {
     let en = context.language == janus_services::Language::English;
     let tr = |s| labels::label(en, s);
     let appearance = context.preferences.applied();
@@ -351,7 +351,14 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
     let tb = context.toolbox;
     let mut page = div().flex().flex_col().gap_3();
     if matches!(tb.active, Catalog | DeviceCatalog) {
-        return catalog::directory(tb.active == DeviceCatalog, en, *t, cx);
+        return catalog::directory(
+            tb.active == DeviceCatalog,
+            en,
+            *t,
+            area,
+            context.service.settings().font_size(),
+            cx,
+        );
     }
     let Some(&(_, title, desc)) = CATALOG.iter().find(|entry| entry.0 == tb.active) else {
         return page.into_any_element();
@@ -361,6 +368,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
             div()
                 .flex()
                 .gap_3()
+                .flex_wrap()
                 .items_center()
                 .child(
                     if matches!(tb.active, Ota | Factory | Loopback | Record | Queue | Batch) {
@@ -387,7 +395,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
         Hex | Crc | Codec | Rate => {
             let modes = tb.active.modes();
             let tool = tb.active;
-            let mut actions = div().flex().gap_2();
+            let mut actions = div().flex().flex_wrap().gap_2();
             for (i, &(_, label, _)) in modes.iter().enumerate() {
                 let b =
                     Button::new(("conversion", i))

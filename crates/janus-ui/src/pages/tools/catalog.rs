@@ -273,16 +273,31 @@ fn gateway(en: bool, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
                 )),
         )
 }
+const DIRECTORY_INSET: f32 = 24.;
+const TILE_GAP: f32 = 18.;
+fn catalog_columns(area: f32, en: bool, font: u8) -> usize {
+    let min_tile = (if en { 348. } else { 304. }) + f32::from(font.saturating_sub(14)) * 6.;
+    let inner = area - 2. * DIRECTORY_INSET;
+    if inner >= 2. * min_tile + TILE_GAP {
+        2
+    } else {
+        1
+    }
+}
+
 #[inline(never)]
 pub(super) fn directory(
     device: bool,
     en: bool,
     t: Tokens,
+    area: f32,
+    font: u8,
     cx: &mut Context<JanusApp>,
 ) -> AnyElement {
     let title = if en { "Toolbox" } else { "工具箱" };
     let mut top = div()
         .flex()
+        .flex_wrap()
         .gap_2()
         .items_center()
         .border_b_1()
@@ -314,8 +329,8 @@ pub(super) fn directory(
     let mut page = div()
         .flex()
         .flex_col()
-        .gap_3()
-        .px_2()
+        .gap(px(TILE_GAP))
+        .px(px(DIRECTORY_INSET - 12.)) // shell supplies p_3
         .child(top.child(div().flex_1()).child(note(
             &t,
             if en {
@@ -355,8 +370,8 @@ pub(super) fn directory(
     } else {
         [0, 1, 2, 3, 4, 11]
     };
-    for line in order.chunks(2) {
-        let mut row = div().flex().gap_3();
+    for line in order.chunks(catalog_columns(area, en, font)) {
+        let mut row = div().flex().flex_shrink_0().gap(px(TILE_GAP));
         for &index in line {
             row = if index == 11 {
                 row.child(gateway(en, t, cx))
@@ -437,4 +452,18 @@ pub(super) fn local_navigation(
         )
         .ghost(),
     )
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::catalog_columns;
+    #[test]
+    fn catalog_reserves_both_insets_and_card_gap() {
+        assert_eq!(catalog_columns(642., false, 14), 1);
+        assert_eq!(catalog_columns(674., false, 14), 2);
+        assert_eq!(catalog_columns(740., true, 14), 1);
+        assert_eq!(catalog_columns(786., true, 14), 2);
+        assert_eq!(catalog_columns(786., true, 20), 1);
+        assert_eq!(catalog_columns(1042., true, 20), 2);
+    }
 }

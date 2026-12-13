@@ -17,6 +17,16 @@ use crate::components::app_icon::IconId;
 
 use crate::{DeviceTab, DeviceView, locale_id};
 
+/// Width inside the workspace frame, including page padding. The layout
+/// probe may render at a different logical size than the host window.
+pub(crate) fn workspace_width(app: &crate::JanusApp, window: &gpui_kit::Window) -> f32 {
+    app.layout_probe.as_ref().map_or_else(
+        || f32::from(window.viewport_size().width),
+        |probe| probe.1.0,
+    ) - app.rail.width()
+        - 2. * (crate::state::navigation::FRAME_INSET + crate::state::navigation::FRAME_STROKE)
+}
+
 /// Data a page needs from the app shell, borrowed for one render pass.
 pub struct PageContext<'a> {
     pub preferences: &'a settings::Preferences,

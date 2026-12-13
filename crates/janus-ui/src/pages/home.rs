@@ -5,16 +5,27 @@ use crate::{
 use gpui_kit::*;
 use janus_services::Language;
 
+fn shortcut_columns(inner: f32, en: bool, font: u8, count: usize) -> usize {
+    const GAP: f32 = 8.;
+    // Budget both icons, the full localized title and horizontal padding.
+    let min_width = (if en { 158. } else { 142. }) + f32::from(font.saturating_sub(14)) * 5.;
+    let fits = |n: usize| inner >= n as f32 * (min_width + GAP) - GAP;
+    if fits(count) {
+        count
+    } else if count == 5 && fits(3) {
+        3
+    } else {
+        2
+    }
+}
+
 pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> AnyElement {
     let en = app.language == Language::English;
     let t = app.ui_tokens();
-    let area = app.layout_probe.as_ref().map_or_else(
-        || f32::from(window.viewport_size().width),
-        |probe| probe.1.0,
-    ) - app.rail.width()
-        - 2. * (crate::state::navigation::FRAME_INSET + crate::state::navigation::FRAME_STROKE);
+    let area = super::workspace_width(app, window);
     let wide = area >= 760.;
     let roomy = area >= 910.;
+    let welcome_pad = if roomy { 28. } else { 18. };
     let word = |zh: &'static str, eg: &'static str| if en { eg } else { zh };
     let paths = app.plot_workspace.recent_paths();
     let no_recents = paths.is_empty() && app.input.recent.is_empty();
@@ -67,7 +78,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
         .border_1()
         .border_color(rgb(t.line))
         .bg(rgb(t.surface))
-        .p(px(if roomy { 28. } else { 18. }))
+        .p(px(welcome_pad))
         .child(
             div()
                 .text_2xl()
@@ -90,97 +101,107 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
                     )
                 }),
         );
-    let mut shortcuts = div().flex().flex_shrink_0().gap_2().mt_4();
-    for route in [
+    let mut shortcuts = div().flex().flex_col().flex_shrink_0().gap(px(8.)).mt_4();
+    let routes = [
         Route::Uart,
         Route::Ble,
         Route::Tcp,
         Route::Mqtt,
         Route::Plot,
-    ] {
-        if app.record_picker && route == Route::Plot {
-            continue;
-        }
-        let label = match route {
-            Route::Uart if wide => word("串口 UART", "UART"),
-            Route::Uart => "UART",
-            Route::Ble if wide => word("蓝牙 BLE", "BLE"),
-            Route::Ble => "BLE",
-            Route::Tcp => "TCP",
-            Route::Mqtt => "MQTT",
-            _ if wide => word("导入 CSV", "Import CSV"),
-            _ => "CSV",
-        };
-        let accessible = if route == Route::Plot {
-            word("导入 CSV", "Import CSV").to_owned()
-        } else {
-            route.pinned(app.language)
-        };
-        let glyph = match route {
-            Route::Plot => IconId::Pulse,
-            Route::Tcp => IconId::Terminal,
-            Route::Mqtt => IconId::Send,
-            _ => route.icon(),
-        };
-        let open = move |this: &mut JanusApp, window: &mut Window, cx: &mut Context<JanusApp>| {
-            this.goto(route);
-            this.select_tab(None);
-            if route == Route::Plot {
-                this.plot_workspace.choose_csv(window, cx);
-            }
-            cx.notify();
-        };
-        shortcuts = shortcuts.child(
-            div()
-                .id(("welcome", route as usize))
-                .role(Role::Button)
-                .min_w_0()
-                .flex_1()
-                .h(px(if roomy { 74. } else { 64. }))
-                .rounded_lg()
-                .bg(rgb(if route == Route::Plot {
-                    t.accent_soft
-                } else {
-                    t.background
-                }))
-                .px(px(if roomy {
-                    14.
-                } else if wide {
-                    8.
-                } else {
-                    5.
-                }))
-                .gap(px(if wide { 8. } else { 3. }))
-                .flex()
-                .items_center()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .focus(move |s| s.border_1().border_color(rgb(t.accent)))
-                .cursor_pointer()
-                .aria_label(accessible)
-                .tab_index(0)
-                .hover(move |s| s.bg(rgb(t.surface_hover)))
-                .on_click(cx.listener(move |this, _, window, cx| open(this, window, cx)))
-                .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
-                    if matches!(e.keystroke.key.as_str(), "enter" | "space") {
-                        open(this, window, cx);
-                        cx.stop_propagation()
+    ];
+    let count = if app.record_picker { 4 } else { routes.len() };
+    let columns = shortcut_columns(
+        area - 2. * (12. + welcome_pad + 1.),
+        en,
+        app.service.settings().font_size(),
+        count,
+    );
+    for group in routes[..count].chunks(columns) {
+        let mut row = div().flex().flex_shrink_0().gap(px(8.));
+        for &route in group {
+            let label = match route {
+                Route::Uart if wide || columns < count => word("串口 UART", "UART"),
+                Route::Uart => "UART",
+                Route::Ble if wide || columns < count => word("蓝牙 BLE", "BLE"),
+                Route::Ble => "BLE",
+                Route::Tcp => "TCP",
+                Route::Mqtt => "MQTT",
+                _ if wide || columns < count => word("导入 CSV", "Import CSV"),
+                _ => "CSV",
+            };
+            let accessible = if route == Route::Plot {
+                word("导入 CSV", "Import CSV").to_owned()
+            } else {
+                route.pinned(app.language)
+            };
+            let glyph = match route {
+                Route::Plot => IconId::Pulse,
+                Route::Tcp => IconId::Terminal,
+                Route::Mqtt => IconId::Send,
+                _ => route.icon(),
+            };
+            let open =
+                move |this: &mut JanusApp, window: &mut Window, cx: &mut Context<JanusApp>| {
+                    this.goto(route);
+                    this.select_tab(None);
+                    if route == Route::Plot {
+                        this.plot_workspace.choose_csv(window, cx);
                     }
-                }))
-                .child(
-                    Icon::new(glyph)
-                        .size(px(if wide { 19. } else { 16. }))
-                        .flex_shrink_0()
-                        .text_color(rgb(t.accent)),
-                )
-                .child(div().flex_1().truncate().child(label))
-                .child(
-                    Icon::new(IconId::Right)
-                        .size(px(if wide { 14. } else { 12. }))
-                        .flex_shrink_0()
-                        .text_color(rgb(t.ink_muted)),
-                ),
-        );
+                    cx.notify();
+                };
+            row = row.child(
+                div()
+                    .id(("welcome", route as usize))
+                    .role(Role::Button)
+                    .min_w_0()
+                    .flex_1()
+                    .h(px(if roomy { 74. } else { 64. }))
+                    .rounded_lg()
+                    .bg(rgb(if route == Route::Plot {
+                        t.accent_soft
+                    } else {
+                        t.background
+                    }))
+                    .px(px(if roomy {
+                        14.
+                    } else if wide {
+                        8.
+                    } else {
+                        5.
+                    }))
+                    .gap(px(if wide { 8. } else { 3. }))
+                    .flex()
+                    .items_center()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .focus(move |s| s.border_1().border_color(rgb(t.accent)))
+                    .cursor_pointer()
+                    .aria_label(accessible)
+                    .tab_index(0)
+                    .hover(move |s| s.bg(rgb(t.surface_hover)))
+                    .on_click(cx.listener(move |this, _, window, cx| open(this, window, cx)))
+                    .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
+                        if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                            open(this, window, cx);
+                            cx.stop_propagation()
+                        }
+                    }))
+                    .child(
+                        Icon::new(glyph)
+                            .size(px(if wide { 19. } else { 16. }))
+                            .flex_shrink_0()
+                            .text_color(rgb(t.accent)),
+                    )
+                    .child(div().flex_1().truncate().child(label))
+                    .child(
+                        Icon::new(IconId::Right)
+                            .size(px(if wide { 14. } else { 12. }))
+                            .flex_shrink_0()
+                            .text_color(rgb(t.ink_muted)),
+                    ),
+            );
+        }
+        shortcuts = shortcuts.child(row);
     }
     pane = pane.child(welcome.child(shortcuts));
     let mut sessions = if app.record_picker {
@@ -433,4 +454,19 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
             .child(shortcuts),
     );
     pane.into_any_element()
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::shortcut_columns;
+    #[test]
+    fn shortcuts_wrap_by_available_card_width() {
+        assert_eq!(shortcut_columns(580., false, 14, 5), 3);
+        assert_eq!(shortcut_columns(480., true, 14, 5), 2);
+        assert_eq!(shortcut_columns(744., false, 14, 5), 5);
+        assert_eq!(shortcut_columns(744., true, 14, 5), 3);
+        assert_eq!(shortcut_columns(744., false, 20, 5), 3);
+        assert_eq!(shortcut_columns(960., true, 14, 5), 5);
+        assert_eq!(shortcut_columns(580., true, 14, 4), 2);
+    }
 }
