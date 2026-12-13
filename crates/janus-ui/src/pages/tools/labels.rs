@@ -74,6 +74,10 @@ pub(super) fn label(en: bool, key: &'static str) -> &'static str {
         }
         "原始 · 校验通过" => "Raw · Verified",
         "文本" => "Text",
+        "仅索引" => "Index only",
+        "仅有 .idx 索引，缺少配套的 .bin 原始数据，无法回放。" => {
+            "Only the .idx index is available. Replay requires the matching .bin data."
+        }
         "缺索引" => "No index",
         "尾部损坏" => "Bad tail",
         "未知版本" => "Unknown version",

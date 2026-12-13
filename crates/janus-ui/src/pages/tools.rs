@@ -562,6 +562,7 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
                 (Segment::VerifiedFixture, tr("原始 · 校验通过")),
                 (Segment::TextOnly, tr("文本")),
                 (Segment::Incomplete, tr("缺索引")),
+                (Segment::OrphanIndex, tr("仅索引")),
                 (Segment::Corrupt, tr("尾部损坏")),
                 (Segment::UnknownVersion, tr("未知版本")),
             ]
@@ -674,6 +675,7 @@ mod selection_tests {
         assert_eq!(super::labels::label(false, "选择样本"), "选择样本");
         for (sample, hint) in [
             (Segment::Incomplete, ".idx"),
+            (Segment::OrphanIndex, ".bin"),
             (Segment::UnknownVersion, "1"),
         ] {
             tb.select_sample(sample);
@@ -700,6 +702,7 @@ mod selection_tests {
         for sample in [
             Segment::TextOnly,
             Segment::Incomplete,
+            Segment::OrphanIndex,
             Segment::Corrupt,
             Segment::UnknownVersion,
             Segment::VerifiedFixture,

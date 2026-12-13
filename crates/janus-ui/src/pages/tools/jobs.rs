@@ -4,6 +4,7 @@ pub enum Segment {
     VerifiedFixture,
     TextOnly,
     Incomplete,
+    OrphanIndex,
     Corrupt,
     UnknownVersion,
 }
@@ -69,7 +70,7 @@ impl Segment {
         }
         let count = verified_prefix(
             if self == Self::UnknownVersion { 2 } else { 1 },
-            &RAW,
+            if self == Self::OrphanIndex { &[] } else { &RAW },
             if self == Self::Incomplete {
                 &[]
             } else {
@@ -78,6 +79,7 @@ impl Segment {
         );
         if count == 0 {
             return Err(match self {
+                Self::OrphanIndex => "仅有 .idx 索引，缺少配套的 .bin 原始数据，无法回放。",
                 Self::Incomplete => "缺少索引，请选择带有配套 .idx 文件的样本。",
                 Self::UnknownVersion => "版本不兼容，请选择版本 1 的样本。",
                 _ => "未找到可验证的帧，请选择其他样本。",
@@ -251,6 +253,7 @@ mod tests {
         for x in [
             Segment::TextOnly,
             Segment::Incomplete,
+            Segment::OrphanIndex,
             Segment::UnknownVersion,
         ] {
             assert!(x.replay().is_err());
