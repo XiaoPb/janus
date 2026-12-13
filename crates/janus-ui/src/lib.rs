@@ -808,11 +808,37 @@ pub fn run() {
                 cx.new(|cx| JanusApp::new(window, cx, AppService::with_mode(mode)))
             });
             cx.spawn(async move |cx| {
-                let (_, app) = opening.await.expect("failed to open the Janus window");
+                let (handle, app) = opening.await.expect("failed to open the Janus window");
                 if smoke {
                     cx.update(|cx| {
                         assert!(app.read(cx).is_mock());
-                        eprintln!("JANUS_SMOKE_OK mock window initialized (hidden)");
+                        for compact in [false, true] {
+                            for route in [
+                                Route::Home,
+                                Route::Uart,
+                                Route::Ble,
+                                Route::Tcp,
+                                Route::Mqtt,
+                                Route::Protocols,
+                                Route::Plot,
+                                Route::Tools,
+                                Route::Settings,
+                            ] {
+                                app.update(cx, |model, cx| {
+                                    model.rail.compact = compact;
+                                    model.goto(route);
+                                    cx.notify();
+                                });
+                                handle
+                                    .update(cx, |_, window, cx| {
+                                        window.refresh();
+                                        window.draw(cx).clear(cx);
+                                    })
+                                    .expect("draw hidden Mock route");
+                                eprintln!("JANUS_SMOKE_ROUTE {route:?} compact={compact}");
+                            }
+                        }
+                        eprintln!("JANUS_SMOKE_OK 18 native Mock route draws (hidden)");
                         cx.quit();
                     });
                 }
