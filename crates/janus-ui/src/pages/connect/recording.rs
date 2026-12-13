@@ -148,7 +148,8 @@ impl Recording {
             Phase::Failed
         };
     }
-    pub fn summary(&self) -> String {
+    pub fn summary(&self, en: bool) -> String {
+        use super::presentation::tr;
         let state = match self.phase {
             Phase::Idle => "未记录",
             Phase::Live => "记录中",
@@ -157,21 +158,21 @@ impl Recording {
             Phase::Stopped => "已停止",
             Phase::Failed => "记录异常",
         };
-        let mut label = state.to_owned();
+        let mut label = tr(en, state).to_owned();
         if self.phase != Phase::Idle {
             for (s, tag) in self.sinks.iter().zip(["BIN", "TXT"]) {
                 if s.selected {
                     label.push_str(&format!(
                         "  {tag} {}",
                         s.failure
-                            .map(str::to_string)
+                            .map(|reason| tr(en, reason).to_string())
                             .unwrap_or_else(|| format!("{:.2} KiB", s.bytes as f64 / 1024.))
                     ))
                 }
             }
         }
         if self.sync_fault {
-            label.push_str(" · 同步失败，请重试")
+            label.push_str(tr(en, " · 同步失败，请重试"))
         }
         label
     }

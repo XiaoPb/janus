@@ -401,3 +401,15 @@ fn listener_choice_only_changes_destination() {
     assert_eq!(s.route, 0);
     assert!(!s.online);
 }
+
+#[test]
+fn recorder_summary_localizes_state_and_errors_without_changing_counters() {
+    let mut s = Session::new(1, "uart", 0);
+    assert_eq!(s.recording.summary(true), "Not recording");
+    assert_eq!(s.recording.summary(false), "未记录");
+    s.recording.start(true).unwrap();
+    assert!(s.recording.summary(true).starts_with("Recording"));
+    s.recording.fail(None, "磁盘满");
+    assert!(s.recording.summary(true).contains("Disk full"));
+    assert!(s.recording.summary(false).contains("磁盘满"));
+}

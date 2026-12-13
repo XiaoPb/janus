@@ -206,7 +206,7 @@ impl JanusApp {
     ) -> impl IntoElement {
         let t = self.ui_tokens();
         let status = if self.route.is_device() {
-            self.devices_ui.status(self.route.key())
+            self.devices_ui.status(self.route.key(), self.language)
         } else {
             self.route.title(self.language)
         };

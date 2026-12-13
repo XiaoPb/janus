@@ -298,26 +298,30 @@ impl DeviceWorkspace {
             s.panel = Some(Panel::Recorder)
         }
     }
-    pub fn status(&self, kind: &str) -> String {
+    pub fn status(&self, kind: &str, language: Language) -> String {
+        let en = language == Language::English;
         let Some(s) = self
             .active_tab(kind)
             .and_then(|id| self.mock.sessions.get(&id))
         else {
-            return "离线演示 · 未访问设备或网络".into();
+            return tr(en, "离线演示 · 未访问设备或网络").into();
         };
         format!(
             "{} · {}    RX {} B    TX {} B    {}",
-            s.name(),
-            if !s.online {
-                "已断开"
-            } else if s.listener() {
-                "监听中"
-            } else {
-                "已连接"
-            },
+            tr(en, s.name()),
+            tr(
+                en,
+                if !s.online {
+                    "已断开"
+                } else if s.listener() {
+                    "监听中"
+                } else {
+                    "已连接"
+                }
+            ),
             s.rx,
             s.tx,
-            s.recording.summary()
+            s.recording.summary(en)
         )
     }
     pub fn tick(&mut self) -> bool {
@@ -1864,7 +1868,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
         }
         content = content
             .child(text(
-                r.summary(),
+                r.summary(en),
                 if r.sync_fault { t.danger } else { t.ink },
             ))
             .child(text(s.error, t.danger))
