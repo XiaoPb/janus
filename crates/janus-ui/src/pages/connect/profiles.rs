@@ -83,31 +83,42 @@ impl Profile {
             auth: true,
         }
     }
-    pub fn change(&mut self, opt: OptionKey) {
+    pub fn select(&mut self, opt: OptionKey, index: usize) {
         use OptionKey::*;
+        if index
+            >= match opt {
+                Bits => 4,
+                Parity | Flow => 3,
+                Stop if self.bits == 5 => 3,
+                _ => 2,
+            }
+        {
+            return;
+        }
+        let on = index != 0;
         match opt {
             Bits => {
-                self.bits = if self.bits >= 8 { 5 } else { self.bits + 1 };
+                self.bits = 5 + index as u8;
                 if self.stop == 2 && self.bits != 5 {
-                    self.stop = 0
+                    self.stop = 0;
                 }
             }
-            Parity => self.parity = (self.parity + 1) % 3,
-            Stop => self.stop = (self.stop + 1) % if self.bits == 5 { 3 } else { 2 },
+            Parity => self.parity = index,
+            Stop => self.stop = index,
             Flow => {
-                self.flow = (self.flow + 1) % 3;
+                self.flow = index;
                 if self.flow == 1 {
-                    self.rts = false
+                    self.rts = false;
                 }
             }
-            RxFraming => self.line_rx = !self.line_rx,
-            Dtr => self.dtr = !self.dtr,
-            Rts if self.flow != 1 => self.rts = !self.rts,
+            RxFraming => self.line_rx = on,
+            Dtr => self.dtr = on,
+            Rts if self.flow != 1 => self.rts = on,
             Rts => {}
-            Keepalive => self.keepalive = !self.keepalive,
-            Retry => self.retry = !self.retry,
-            Tls => self.tls = !self.tls,
-            Auth => self.auth = !self.auth,
+            Keepalive => self.keepalive = on,
+            Retry => self.retry = on,
+            Tls => self.tls = on,
+            Auth => self.auth = on,
         }
     }
     pub fn caption(&self, opt: OptionKey) -> String {

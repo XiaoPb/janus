@@ -177,7 +177,7 @@ fn profiles_are_validated_before_open_and_scans_have_leases() {
     assert_eq!(m.begin_profile("uart", &p), None);
     p.bits = 5;
     p.rts = true;
-    p.change(OptionKey::Flow);
+    p.select(OptionKey::Flow, 1);
     assert!(!p.rts);
     let id = m.begin_profile("uart", &p).unwrap();
     m.complete("uart", id);
@@ -353,4 +353,29 @@ fn requested_granted_and_rejected_filters_are_distinct() {
         s.applied = invalid.into();
         assert!(s.send(s.epoch, "x", 4).is_err());
     }
+}
+
+#[test]
+fn explicit_profile_choices_respect_device_constraints() {
+    use super::profiles::{OptionKey::*, Profile};
+    let mut p = Profile::sample("uart", 0);
+    p.select(Bits, 0);
+    p.select(Stop, 2);
+    assert_eq!(p.stop, 2);
+    p.select(Bits, 3);
+    p.select(Stop, 2);
+    assert_eq!(p.stop, 0);
+    p.select(Flow, 1);
+    p.select(Rts, 1);
+    assert!(!p.rts);
+    p.select(Parity, 2);
+    p.select(Parity, 2);
+    assert_eq!(p.parity, 2);
+    assert!(!p.options("tcp", 1).contains(&Retry));
+    assert!(p.options("ble", 0).is_empty());
+    let mut p = Profile::sample("mqtt", 0);
+    p.select(Tls, 0);
+    assert!(p.verify("mqtt", 0).is_err());
+    p.select(Auth, 0);
+    assert!(p.verify("mqtt", 0).is_ok());
 }

@@ -24,6 +24,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "profile_form.rs"]
+mod profile_form;
 #[path = "scenes.rs"]
 mod scenes;
 struct Editor {
@@ -479,7 +481,6 @@ impl DeviceWorkspace {
             && !matches!(
                 act,
                 Action::Dismiss
-                    | Action::Change(_)
                     | Action::Apply
                     | Action::Choose(_)
                     | Action::Record
@@ -513,7 +514,6 @@ impl DeviceWorkspace {
                     f.log.latest = true
                 }
             }
-            Action::Change(key) => s.staged.change(key),
             Action::Latest => f.log.latest = true,
             Action::Find => {
                 f.tools.finding = !f.tools.finding;
@@ -799,7 +799,6 @@ enum Action {
     Scope,
     Wrap,
     Follow,
-    Change(OptionKey),
     Latest,
     Find,
     Preview,
@@ -966,13 +965,6 @@ fn pick(k: &'static str, n: usize, label: &str, disabled: bool, cx: &mut Cx<'_>)
                         ui.editors
                             .insert((k, idx), Editor::new(k, idx, profile, window, cx));
                         land.message = "已回填，尚未连接"
-                    }
-                }
-                120..=129 => {
-                    if let Some(e) = ui.editors.get_mut(&(k, land.selected))
-                        && let Some(op) = e.opts.options(k, land.selected).get(n - 120)
-                    {
-                        e.opts.change(*op)
                     }
                 }
                 104 => {
@@ -1171,17 +1163,9 @@ fn landing(
                         .child(text(*caption, t.ink_muted))
                         .child(Input::new(e).aria_label(*caption));
                 }
-                let mut opts = line();
-                for (i, &key) in editor.opts.options(k, l.selected).iter().enumerate() {
-                    opts = opts.child(pick(
-                        k,
-                        120 + i,
-                        &editor.opts.caption(key),
-                        key == OptionKey::Rts && editor.opts.flow == 1,
-                        cx,
-                    ));
-                }
-                page = page.child(opts);
+                page = page.child(profile_form::editor_controls(
+                    editor, k, l.selected, busy, en, cx,
+                ));
             }
         }
         return root
@@ -1304,17 +1288,9 @@ fn landing(
             );
         }
         details = details.child(fields);
-        let mut switches = line();
-        for (i, &opt) in editor.opts.options(k, l.selected).iter().enumerate() {
-            switches = switches.child(pick(
-                k,
-                120 + i,
-                &editor.opts.caption(opt),
-                busy || (opt == OptionKey::Rts && editor.opts.flow == 1),
-                cx,
-            ));
-        }
-        details = details.child(switches);
+        details = details.child(profile_form::editor_controls(
+            editor, k, l.selected, busy, en, cx,
+        ));
     } else {
         let p = configured_profile(k, l.selected, preferences);
         let summary = match k {
@@ -1846,23 +1822,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
             ))
             .child(text(format!("{field}    当前：{}", s.applied), t.ink))
             .child(Input::new(&f.config).aria_label(field))
-            .child(
-                s.staged
-                    .options(s.kind, s.target)
-                    .iter()
-                    .filter(|&&key| {
-                        f.tools.advanced
-                            || matches!(key, OptionKey::Bits | OptionKey::Parity | OptionKey::Stop)
-                    })
-                    .fold(line(), |bar, &op| {
-                        bar.child(b(
-                            Action::Change(op),
-                            &s.staged.caption(op),
-                            op == OptionKey::Rts && s.staged.flow == 1,
-                            cx,
-                        ))
-                    }),
-            )
+            .child(profile_form::session_controls(s, f, en, cx))
             .child(text(s.error, t.danger))
             .child(
                 line()
