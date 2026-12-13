@@ -1,0 +1,4 @@
+*.svg -text
+License -text
+manifest.json text eol=lf
+NOTICE.md text eol=lf
