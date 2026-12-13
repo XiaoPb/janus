@@ -842,6 +842,18 @@ pub fn accepts_plot_sample(paused: bool, event_generation: u64, current_generati
     !paused && event_generation == current_generation
 }
 
+fn smoke_variant(value: Option<&str>) -> Result<Option<(Language, ThemeMode)>, &'static str> {
+    let choices = match value {
+        None => return Ok(None),
+        Some("zh-light") => (Language::SimplifiedChinese, ThemeMode::Light),
+        Some("zh-dark") => (Language::SimplifiedChinese, ThemeMode::Dark),
+        Some("en-light") => (Language::English, ThemeMode::Light),
+        Some("en-dark") => (Language::English, ThemeMode::Dark),
+        _ => return Err("JANUS_SMOKE_VARIANT must be zh-light, zh-dark, en-light, or en-dark"),
+    };
+    Ok(Some(choices))
+}
+
 pub fn run() {
     let smoke = std::env::args().any(|arg| arg == "--smoke-mock");
     let mode =
@@ -849,6 +861,16 @@ pub fn run() {
             eprintln!("{err}");
             std::process::exit(2)
         });
+    let variant = if smoke {
+        smoke_variant(std::env::var("JANUS_SMOKE_VARIANT").ok().as_deref()).unwrap_or_else(
+            |error| {
+                eprintln!("{error}");
+                std::process::exit(2)
+            },
+        )
+    } else {
+        None
+    };
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
@@ -890,6 +912,13 @@ pub fn run() {
                 if smoke {
                     cx.update(|cx| {
                         assert!(app.read(cx).is_mock());
+                        if let Some((language, mode)) = variant {
+                            app.update(cx, |model, cx| {
+                                model.set_language_choice(language, cx);
+                                model.set_theme_mode(mode, cx);
+                            });
+                            eprintln!("JANUS_SMOKE_VARIANT {} {mode:?}", locale_id(language));
+                        }
                         let probe=state::layout::LayoutProbe::new(width,height);
                         app.update(cx,|m,_|m.layout_probe=Some(probe.clone()));
                         let mut draws = 0;
@@ -963,6 +992,20 @@ pub fn run() {
                                         cx.notify();
                                     });
                                 }
+                                if route == Route::Tools {
+                                    for index in 0..11 {
+                                        handle.update(cx, |_, window, cx| {
+                                            app.update(cx, |model, cx| {
+                                                assert!(model.toolbox.smoke_select_tool(index, window, cx));
+                                                cx.notify();
+                                            });
+                                            window.refresh();
+                                            window.draw(cx).clear(cx);
+                                        }).expect("draw hidden Mock toolbox detail");
+                                        draws += 1;
+                                        eprintln!("JANUS_SMOKE_ROUTE Tools compact={compact} tool={index}");
+                                    }
+                                }
                                 if route == Route::Settings {
                                     for index in 1..8 {
                                         app.update(cx, |model, cx| {
@@ -979,7 +1022,7 @@ pub fn run() {
                                 }
                             }
                         }
-                        assert_eq!(draws, 56);
+                        assert_eq!(draws, 78);
                         eprintln!("JANUS_SMOKE_OK {draws} native Mock views (hidden)");
                         cx.quit();
                     });
@@ -1004,6 +1047,21 @@ pub mod tests {
         let light = theme_for_appearance(WindowAppearance::Light);
         assert_eq!(resolve_theme(ThemeMode::System, light), ThemeMode::Light);
         assert_eq!(resolve_theme(ThemeMode::Dark, light), ThemeMode::Dark);
+    }
+
+    #[test]
+    fn smoke_variants_are_explicit_and_reject_unknown_values() {
+        use super::{Language, ThemeMode, smoke_variant};
+        assert_eq!(smoke_variant(None), Ok(None));
+        assert_eq!(
+            smoke_variant(Some("en-dark")),
+            Ok(Some((Language::English, ThemeMode::Dark)))
+        );
+        assert_eq!(
+            smoke_variant(Some("zh-light")),
+            Ok(Some((Language::SimplifiedChinese, ThemeMode::Light)))
+        );
+        assert!(smoke_variant(Some("auto")).is_err());
     }
 
     #[test]
