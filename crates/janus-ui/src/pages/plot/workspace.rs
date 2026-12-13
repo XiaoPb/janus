@@ -22,6 +22,7 @@ use gpui_kit::{
 };
 use std::{cell::Cell, collections::BTreeMap, rc::Rc, time::Duration};
 
+mod parity;
 type Cx<'a> = Context<'a, JanusApp>;
 use std::path::PathBuf;
 enum Export {
@@ -139,6 +140,7 @@ pub struct PlotWorkspace {
     recent: Vec<PathBuf>,
     draft_path: Option<PathBuf>,
     sources: Vec<Source>,
+    parity_sources: Option<Vec<Source>>,
     handles: [gpui_kit::FocusHandle; 6],
     clock: u64,
     playback: u64,
@@ -219,6 +221,7 @@ impl PlotWorkspace {
             recent: vec![],
             draft_path: None,
             sources: vec![],
+            parity_sources: None,
             handles: std::array::from_fn(|_| cx.focus_handle()),
             clock: 0,
             playback: 0,
@@ -566,6 +569,10 @@ impl PlotWorkspace {
         .detach();
     }
     pub fn sync_sources(&mut self, sources: Vec<janus_services::LiveSource>) {
+        if let Some(overrides) = &self.parity_sources {
+            self.sources.clone_from(overrides);
+            return;
+        }
         self.sources = sources
             .into_iter()
             .map(|src| Source {

@@ -1,0 +1,282 @@
+//! Deterministic inputs for a dedicated --parity=<id> mock process.
+//! No screenshot pixels, file IO, or routes approximated by unrelated states.
+use super::*;
+
+const SCENES: &[&str] = &[
+    "plot-empty",
+    "plot-import",
+    "plot-metadata",
+    "plot-error",
+    "plot-index",
+    "plot-nohead",
+    "plot-source",
+    "plot-unbound",
+    "plot-stream",
+    "plot-paused",
+    "plot",
+    "plot-config",
+    "plot-config-acc",
+    "plot-limit",
+    "plot-three",
+    "plot-switched",
+    "plot-zoom",
+    "plot-four",
+    "plot-offset",
+    "plot-aligned",
+    "plot-shared",
+    "plot-independent",
+    "plot-clean",
+    "plot-hover",
+    "plot-hide",
+    "plot-height",
+    "plot-after-remove",
+    "plot-y-acc",
+    "plot-only-acc",
+    "plot-indexed",
+];
+
+fn input(id: &str) -> Import {
+    let mut file = Import::sample();
+    match id {
+        "plot-error" => {
+            file.raw = file
+                .raw
+                .lines()
+                .enumerate()
+                .map(|(i, row)| {
+                    if i == 4 {
+                        let mut fields: Vec<&str> = row.split(',').collect();
+                        fields[1] = "invalid";
+                        fields.join(",")
+                    } else {
+                        row.to_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        "plot-metadata" => file.skip = "0".into(),
+        "plot-index" | "plot-indexed" => file.rate.clear(),
+        "plot-nohead" => {
+            file.header = false;
+            file.raw = file
+                .raw
+                .lines()
+                .enumerate()
+                .filter_map(|(i, row)| (i != 2).then_some(row))
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        _ => {}
+    }
+    file
+}
+
+fn stage_chart(doc: &mut Document, id: &str) -> bool {
+    doc.is_example = true;
+    doc.import = Some((2, true));
+    doc.linked = true;
+    let [first, second] = doc.charts.as_mut_slice() else {
+        return false;
+    };
+    if first.lines.len() != 4 || second.lines.len() != 3 {
+        return false;
+    }
+    match id {
+        "plot" => {}
+        "plot-four" => {
+            first.assign(3);
+            first.assign(3);
+            if first.lines.len() != 4 {
+                return false;
+            }
+        }
+        "plot-config" => first.configure = true,
+        "plot-config-acc" => second.configure = true,
+        "plot-limit" => {
+            first.configure = true;
+            first.assign(4);
+            if first.error.is_none() {
+                return false;
+            }
+        }
+        "plot-offset" => first.offsets = true,
+        "plot-aligned" => {
+            first.offsets = true;
+            if first.edit(&doc.data.axis, 0, "8").is_err() {
+                return false;
+            }
+        }
+        "plot-shared" => first.shared = true,
+        "plot-y-acc" => second.shared = true,
+        "plot-switched" => {
+            first.assign(3);
+            first.assign(4);
+        }
+        "plot-zoom" => doc.navigate(0, 100, 300),
+        "plot-independent" => {
+            doc.linked = false;
+            doc.navigate(1, 100, 300);
+        }
+        "plot-three" => {
+            doc.show_stats = false;
+            doc.charts.push(Chart::new(&doc.data, [0, 4].into_iter()));
+        }
+        "plot-hide" => first.lines[3].visible = false,
+        "plot-hover" => first.cursor = Some(324),
+        "plot-clean" => doc.show_stats = false,
+        "plot-height" => first.height = 285.,
+        "plot-after-remove" => {
+            doc.charts.remove(1);
+            doc.charts[0].height = 285.;
+        }
+        "plot-only-acc" => {
+            doc.charts.remove(0);
+            doc.charts[0].height = 285.;
+        }
+        "plot-indexed" => {
+            if doc.data.axis != Axis::Index {
+                return false;
+            }
+            first.offsets = true;
+        }
+        _ => return false,
+    }
+    true
+}
+
+impl PlotWorkspace {
+    pub fn supports_scene(id: &str) -> bool {
+        SCENES.contains(&id)
+    }
+    pub fn stage_scene(&mut self, id: &str, window: &mut Window, cx: &mut Cx<'_>) -> bool {
+        if !Self::supports_scene(id)
+            || !std::env::args().any(|arg| arg.strip_prefix("--parity=") == Some(id))
+            || std::env::var("JANUS_BACKEND").as_deref() != Ok("mock")
+            || !self.csv.documents.is_empty()
+            || self.live.is_some()
+        {
+            return false;
+        }
+        self.select_tab(0);
+        self.invalidate();
+        match id {
+            "plot-empty" => {
+                self.entry = SourcePage::Choose;
+                true
+            }
+            "plot-import" | "plot-index" | "plot-error" | "plot-metadata" | "plot-nohead" => {
+                let file = input(id);
+                let parsed = file.parse();
+                if parsed.is_err() != matches!(id, "plot-metadata" | "plot-error") {
+                    return false;
+                }
+                self.entry = SourcePage::Csv;
+                self.title = if id == "plot-index" {
+                    "motion.csv"
+                } else {
+                    "pulse_run.csv"
+                }
+                .into();
+                [self.skip, self.rate, self.time, self.columns] =
+                    Self::options_fields(&file, window, cx);
+                self.file = file;
+                self.preview.resolve(self.preview.revision, parsed);
+                true
+            }
+            "plot-source" | "plot-unbound" => {
+                self.entry = SourcePage::Protocol;
+                self.sources = if id == "plot-source" {
+                    vec![Source::demo()]
+                } else {
+                    vec![]
+                };
+                self.parity_sources = Some(self.sources.clone());
+                true
+            }
+            "plot-stream" | "plot-paused" => {
+                self.sources = vec![Source::demo()];
+                self.parity_sources = Some(self.sources.clone());
+                self.start_live(Source::demo(), cx);
+                let Some(doc) = self.live.as_mut() else {
+                    return false;
+                };
+                for i in 0..180 {
+                    doc.receive(&Source::demo(), 0, 25. + (i as f64 * 0.17).sin() * 2.5);
+                }
+                doc.paused = id == "plot-paused";
+                true
+            }
+            _ => {
+                let Ok(data) = input(id).parse() else {
+                    return false;
+                };
+                let name = if id == "plot-indexed" {
+                    "motion.csv"
+                } else {
+                    "pulse_run.csv"
+                };
+                let Ok(key) = self.csv.insert(name.into(), data) else {
+                    return false;
+                };
+                let Some((_, doc)) = self.csv.documents.get_mut(&key) else {
+                    return false;
+                };
+                if !stage_chart(doc, id) {
+                    self.csv.close(key);
+                    return false;
+                }
+                self.select_tab(key);
+                true
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn no_fallback_for_missing_scene() {
+        for id in [
+            "plot-failure",
+            "plot-ready",
+            "plot-more",
+            "plot-switch",
+            "plot-unknown",
+            "",
+        ] {
+            assert!(!PlotWorkspace::supports_scene(id));
+        }
+        assert_eq!(
+            SCENES.len(),
+            SCENES
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+        );
+    }
+    #[test]
+    fn fixture_uses_real_validation_and_chart_actions() {
+        assert!(
+            input("plot-error")
+                .parse()
+                .unwrap_err()
+                .contains("第 5 行第 2 列")
+        );
+        assert!(input("plot-metadata").parse().is_err());
+        assert_eq!(input("plot-nohead").parse().unwrap().names[0], "C1");
+        for id in &SCENES[10..] {
+            let mut doc = Document::build(input(id).parse().unwrap());
+            assert!(stage_chart(&mut doc, id), "{id}");
+            match *id {
+                "plot-aligned" => assert_eq!(doc.charts[0].lines[0].delta, 8),
+                "plot-zoom" => assert!(doc.charts.iter().all(|c| c.range == (100, 300))),
+                "plot-independent" => assert_ne!(doc.charts[0].range, doc.charts[1].range),
+                "plot-limit" => assert_eq!(doc.charts[0].lines.len(), 4),
+                "plot-three" => assert_eq!(doc.charts.len(), 3),
+                "plot-indexed" => assert_eq!(doc.data.axis, Axis::Index),
+                _ => {}
+            }
+        }
+    }
+}
