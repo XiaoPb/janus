@@ -234,7 +234,7 @@ impl JanusApp {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(t.background))
+            .bg(t.shell_backdrop())
             .text_color(rgb(t.ink))
             .text_size(px(self.service.settings().font_size() as f32))
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {

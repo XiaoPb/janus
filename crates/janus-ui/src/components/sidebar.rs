@@ -41,7 +41,7 @@ pub fn item(
         .gap_3()
         .rounded_md()
         .text_sm()
-        .bg(rgb(if active { t.accent_soft } else { t.chrome() }))
+        .bg(t.shell_item_fill(active))
         .text_color(rgb(if active { t.accent } else { t.ink }))
         .role(Role::Tab)
         .aria_selected(active)
@@ -120,7 +120,6 @@ pub fn render(app: &JanusApp, t: Tokens, cx: &Context<JanusApp>) -> AnyElement {
         .h_full()
         .flex_shrink_0()
         .flex()
-        .bg(rgb(t.chrome()))
         .child(
             div()
                 .flex_1()
@@ -174,7 +173,8 @@ pub fn render(app: &JanusApp, t: Tokens, cx: &Context<JanusApp>) -> AnyElement {
     if app.shell_locked() {
         pane = pane
             .relative()
-            .child(div().absolute().inset_0().occlude().bg(rgba(0x59627322)));
+            .opacity(0.85)
+            .child(div().absolute().inset_0().occlude());
     }
     pane.into_any_element()
 }

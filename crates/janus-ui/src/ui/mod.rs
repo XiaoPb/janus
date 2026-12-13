@@ -29,6 +29,7 @@ pub struct Tokens {
     pub danger: u32,
     pub warn: u32,
     pub ok: u32,
+    shell_stops: [u32; 2],
     chrome: u32,
     control: u32,
     overlay: u32,
@@ -56,6 +57,8 @@ impl Tokens {
         danger: 0xb32643,
         warn: 0x8b4a05,
         ok: 0x006946,
+        // R5.4 full-window rail gradient, now continued behind both title rows.
+        shell_stops: [0xece6ea, 0xe8ebf1],
         chrome: 0xf7faff,
         control: 0x738298,
         overlay: 0xffffff,
@@ -77,6 +80,7 @@ impl Tokens {
         danger: 0xff99ac,
         warn: 0xf6c36b,
         ok: 0x72d7ad,
+        shell_stops: [0x1d1923, 0x141b29],
         chrome: 0x151e2b,
         control: 0x8398b2,
         overlay: 0x202d3f,
@@ -85,7 +89,44 @@ impl Tokens {
         ],
     };
 
-    /// Shared frame, navigation and status strip; cards sit one tonal step above it.
+    /// A validated custom color replaces both ends of the shell gradient.
+    pub(crate) fn set_window_background(&mut self, bg: u32) {
+        self.background = bg;
+        self.shell_stops = [bg; 2];
+    }
+
+    /// Existing in-app opacity: blend each endpoint against the same opaque
+    /// surface without changing the alpha of controls or the OS window.
+    pub(crate) fn blend_window_background(&mut self, opacity: u8) {
+        let weight = 100 - u32::from(opacity.min(100));
+        self.background = mix_rgb(self.background, self.surface, weight);
+        self.shell_stops = self.shell_stops.map(|bg| mix_rgb(bg, self.surface, weight));
+    }
+
+    /// The only exterior paint layer. Do not restart the gradient on either
+    /// title row, the navigation rail, or the gutters around the workspace.
+    pub(crate) fn shell_backdrop(&self) -> gpui_kit::Background {
+        let [from, to] = self.shell_stops;
+        if from == to {
+            return gpui_kit::solid_background(rgb(from));
+        }
+        gpui_kit::linear_gradient(
+            135.,
+            gpui_kit::linear_color_stop(rgb(from), 0.),
+            gpui_kit::linear_color_stop(rgb(to), 1.),
+        )
+    }
+
+    /// Chrome controls are transparent at rest: the root owns their background.
+    pub(crate) fn shell_item_fill(&self, selected: bool) -> gpui_kit::Rgba {
+        if selected {
+            rgb(self.accent_soft)
+        } else {
+            gpui_kit::rgba(0)
+        }
+    }
+
+    /// Fallback for GPUI component slots, not a separate shell paint layer.
     pub fn chrome(&self) -> u32 {
         self.chrome
     }
@@ -111,6 +152,7 @@ impl Tokens {
         const DEFAULT_BLUE: u32 = 0x1265d7;
         let default = accent == DEFAULT_BLUE || accent == self.accent;
         if high_contrast {
+            self.shell_stops = [self.background; 2];
             self.ink_muted = self.ink;
             self.line = self.ink;
             self.control = self.ink;
@@ -119,6 +161,7 @@ impl Tokens {
             return self;
         }
         let input = if default { self.accent } else { accent };
+        let [shell_start, shell_end] = self.shell_stops;
         let threshold = if high_contrast { 7.0 } else { 4.5 };
         let anchor = contrasting_ink(self.surface);
         for step in 0..=20 {
@@ -130,6 +173,8 @@ impl Tokens {
                 self.chrome,
                 self.surface_hover,
                 self.overlay,
+                shell_start,
+                shell_end,
                 selected,
             ];
             if surfaces
@@ -342,6 +387,46 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn continuous_shell_uses_transparent_idle_controls_and_readable_color_stops() {
+        for base in [Tokens::LIGHT, Tokens::DARK] {
+            assert_eq!(base.shell_item_fill(false).a, 0.);
+            assert_eq!(base.shell_item_fill(true), rgb(base.accent_soft));
+            let [start, end] = base.shell_stops;
+            assert_ne!(start, end);
+            for accent in [0x1265d7, 0x059669, 0x7248c7, 0xffffff, 0] {
+                let t = base.with_appearance(accent, false);
+                for step in 0..=100 {
+                    let bg = mix_rgb(start, end, step);
+                    for fg in [t.ink, t.ink_muted, t.accent] {
+                        assert!(contrast(fg, bg) >= 4.5, "{fg:06x} on {bg:06x}");
+                    }
+                }
+            }
+            assert_eq!(
+                base.with_appearance(base.accent, true).shell_backdrop(),
+                gpui_kit::solid_background(rgb(base.background))
+            );
+            let mut mixed = base;
+            mixed.blend_window_background(50);
+            assert_eq!(
+                mixed.shell_stops,
+                [start, end].map(|c| mix_rgb(c, base.surface, 50))
+            );
+            mixed.blend_window_background(0);
+            assert_eq!(
+                mixed.shell_backdrop(),
+                gpui_kit::solid_background(rgb(base.surface))
+            );
+            // A custom solid is still a solid if its RGB equals the default token.
+            mixed.set_window_background(base.background);
+            assert_eq!(
+                mixed.shell_backdrop(),
+                gpui_kit::solid_background(rgb(base.background))
+            );
         }
     }
 

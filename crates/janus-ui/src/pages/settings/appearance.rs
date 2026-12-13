@@ -32,19 +32,11 @@ impl Values {
             if (t.ink == Tokens::DARK.ink && channels.iter().all(|&c| c <= 64))
                 || (t.ink == Tokens::LIGHT.ink && channels.iter().all(|&c| c >= 220))
             {
-                t.background = bg;
+                t.set_window_background(bg);
             }
         }
-        // Blend the Janus background into its own surface. This changes neither the
-        // OS window alpha nor the contrast of text or controls above the surface.
         if self.opacity < 100 && !self.contrast {
-            let alpha = u32::from(self.opacity);
-            let channel = |shift: u32| {
-                let front = (t.background >> shift) & 255;
-                let back = (t.surface >> shift) & 255;
-                ((front * alpha + back * (100 - alpha) + 50) / 100) << shift
-            };
-            t.background = channel(16) | channel(8) | channel(0);
+            t.blend_window_background(self.opacity);
         }
         t.with_appearance(self.accent_rgb(), self.contrast)
     }

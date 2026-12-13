@@ -57,7 +57,7 @@ fn control(
         .aria_label(name.clone())
         .cursor_pointer()
         .text_color(rgb(if selected { t.accent } else { t.ink }))
-        .bg(rgb(if selected { t.accent_soft } else { t.chrome() }))
+        .bg(t.shell_item_fill(selected))
         .hover(move |s| s.bg(rgb(t.surface_hover)))
         .focus(move |s| s.border_2().border_color(rgb(t.accent)))
         .on_click(click)
@@ -321,11 +321,11 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
     .ml(px(FRAME_INSET))
     .min_w(px(106.))
     .border_b_2()
-    .border_color(rgb(if tabs.selected.is_none() {
-        t.accent
+    .border_color(if tabs.selected.is_none() {
+        rgb(t.accent)
     } else {
-        t.line
-    }));
+        rgba(0)
+    });
     let list = div()
         .id("instance-strip")
         .track_scroll(&app.input.instance_list)
@@ -341,11 +341,11 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                 .flex_shrink_0()
                 .items_center()
                 .border_b_2()
-                .border_color(rgb(if tabs.selected == Some(id) {
-                    t.accent
+                .border_color(if tabs.selected == Some(id) {
+                    rgb(t.accent)
                 } else {
-                    t.chrome()
-                }))
+                    rgba(0)
+                })
                 .child(tab(
                     control(
                         format!("tab-{id}"),
@@ -384,15 +384,6 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
         .flex_shrink_0()
         .flex()
         .flex_col()
-        .bg(if app.theme == ThemeMode::Dark {
-            rgb(t.chrome()).into()
-        } else {
-            linear_gradient(
-                108.,
-                linear_color_stop(rgb(t.chrome()), 0.),
-                linear_color_stop(rgb(t.surface_hover), 1.),
-            )
-        })
         .child(row)
         .child(
             observed(app.layout_probe.as_ref(), div(), 1, Part::Pinned)
@@ -429,7 +420,8 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
     if locked {
         body = body
             .relative()
-            .child(div().absolute().inset_0().occlude().bg(rgba(0x59627322)));
+            .opacity(0.85)
+            .child(div().absolute().inset_0().occlude());
     }
     body.into_any_element()
 }
