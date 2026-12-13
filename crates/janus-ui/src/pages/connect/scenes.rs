@@ -189,6 +189,9 @@ impl DeviceWorkspace {
             if s.subscribe_filter("test/#", 1750).is_ok() {
                 return false;
             }
+            if s.request_filter("lab/+/state", None).is_err() {
+                return false;
+            }
             f.tools.ack_done = s
                 .lines
                 .iter()

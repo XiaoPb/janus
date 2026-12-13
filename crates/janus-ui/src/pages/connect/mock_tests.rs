@@ -256,7 +256,7 @@ fn subscriptions_and_characteristics_follow_the_current_epoch() {
     }
     a.qos = 2;
     a.subscribe_filter("lab/+/temp", 2).unwrap();
-    assert_eq!(a.subscriptions[0].1, Some(1));
+    assert_eq!(a.subscriptions[0].granted, Some(1));
     assert!(a.lines[0].route.contains("保留"));
     assert!(a.subscribe_filter("test/#", 3).is_err());
     assert!(a.online);
@@ -331,4 +331,30 @@ fn gatt_choices_do_not_cross_devices_or_write_battery() {
     a.select_rx(true);
     a.select_write(1, false);
     assert!(!a.notify && a.route == 0);
+}
+
+#[test]
+fn requested_granted_and_rejected_filters_are_distinct() {
+    let mut s = Session::new(1, "mqtt", 0);
+    s.qos = 2;
+    let i = s.request_filter("room/+/temp", None).unwrap();
+    assert_eq!(s.subscriptions[i].status(), "等待 SUBACK");
+    s.qos = 0;
+    s.suback(i, 1).unwrap();
+    assert_eq!(s.subscriptions[i].status(), "已降级");
+    assert_eq!(s.subscriptions[i].requested, 2);
+    assert_eq!(s.subscriptions[i].granted, Some(1));
+    assert!(s.request_filter("bad/#/child", Some(i)).is_err());
+    assert_eq!(s.subscriptions[i].filter, "room/+/temp");
+    s.request_filter("test/#", Some(i)).unwrap();
+    assert!(s.suback(i, 2).is_err());
+    assert_eq!(s.subscriptions[i].status(), "未授权");
+    assert!(!s.notify);
+    s.lost();
+    assert!(s.suback(i, 3).is_err());
+    s.reconnect();
+    for invalid in ["room/+", "room/#"] {
+        s.applied = invalid.into();
+        assert!(s.send(s.epoch, "x", 4).is_err());
+    }
 }

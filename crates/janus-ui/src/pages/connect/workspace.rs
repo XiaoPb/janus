@@ -85,6 +85,7 @@ impl Editor {
 
 #[derive(Default)]
 struct LogTools {
+    editing: Option<usize>,
     advanced: bool,
     ack_pending: Option<u64>,
     ack_done: Option<u64>,
@@ -465,7 +466,10 @@ impl DeviceWorkspace {
             ),
             Some(Panel::Subscriptions) => matches!(
                 act,
-                Action::Subscribe
+                Action::EditFilter(_)
+                    | Action::ConfirmSub(_)
+                    | Action::CancelEdit
+                    | Action::Subscribe
                     | Action::Denied
                     | Action::Remove(_)
                     | Action::Qos
@@ -605,11 +609,31 @@ impl DeviceWorkspace {
                 s.route = 0;
                 s.error = "对端已关闭 · 监听仍在运行"
             }
+            Action::EditFilter(i) => {
+                if let Some(r) = s.subscriptions.get(i) {
+                    f.tools.editing = Some(i);
+                    s.qos = r.requested;
+                    set(&f.filter, r.filter.clone(), w, cx);
+                }
+            }
+            Action::CancelEdit => f.tools.editing = None,
+            Action::ConfirmSub(i) => s.error = s.suback(i, self.mock.time).err().unwrap_or(""),
             Action::Subscribe => {
-                s.error = s
-                    .subscribe_filter(&f.filter.read(cx).value(), self.mock.time)
-                    .err()
-                    .unwrap_or("")
+                let value = f.filter.read(cx).value();
+                if s.panel == Some(Panel::Subscriptions) {
+                    match s.request_filter(&value, f.tools.editing) {
+                        Ok(_) => {
+                            s.error = "";
+                            f.tools.editing = None;
+                        }
+                        Err(e) => s.error = e,
+                    }
+                } else {
+                    s.error = s
+                        .subscribe_filter(&value, self.mock.time)
+                        .err()
+                        .unwrap_or("");
+                }
             }
             Action::Denied => {
                 s.error = s
@@ -620,7 +644,8 @@ impl DeviceWorkspace {
             Action::Remove(i) => {
                 if i < s.subscriptions.len() {
                     s.subscriptions.remove(i);
-                    s.notify = s.subscriptions.iter().any(|(_, q)| q.is_some());
+                    f.tools.editing = None;
+                    s.notify = s.subscriptions.iter().any(|r| r.granted.is_some());
                     s.error = ""
                 }
             }
@@ -692,6 +717,7 @@ impl DeviceWorkspace {
                 set(&f.config, s.applied.clone(), w, cx)
             }
             Action::Dismiss => {
+                f.tools.editing = None;
                 if s.panel == Some(Panel::Config)
                     && !s.discard
                     && (f.config.read(cx).value() != s.applied
@@ -806,6 +832,9 @@ enum Action {
     Timeout,
     PeerGone,
     Subscribe,
+    EditFilter(usize),
+    ConfirmSub(usize),
+    CancelEdit,
     Denied,
     Remove(usize),
     Route,
@@ -1608,19 +1637,73 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
             .child(
                 line()
                     .child(b(Action::Qos, &format!("请求 QoS {}", s.qos), false, cx))
-                    .child(b(Action::Subscribe, "订阅", !s.online, cx))
+                    .child(b(
+                        Action::Subscribe,
+                        if f.tools.editing.is_some() {
+                            "提交修改"
+                        } else {
+                            "订阅"
+                        },
+                        !s.online,
+                        cx,
+                    ))
+                    .children(
+                        f.tools
+                            .editing
+                            .map(|_| b(Action::CancelEdit, "取消修改", false, cx)),
+                    )
                     .child(b(Action::Denied, "模拟未授权", !s.online, cx)),
             );
-        for (i, (name, q)) in s.subscriptions.iter().enumerate() {
-            content = content.child(
-                line()
-                    .child(text(name, t.ink))
-                    .child(text(
-                        q.map_or_else(|| "未授权".into(), |v| format!("获准 QoS {v}")),
-                        if q.is_some() { t.ok } else { t.danger },
-                    ))
-                    .child(b(Action::Remove(i), "移除", false, cx)),
+        content = content.child(text(
+            "+ 独占一层，# 仅可独占末层；发布主题不能含 + 或 #。",
+            t.ink_muted,
+        ));
+        let columns = |name: String, requested: String, granted: String, state: &str, color| {
+            line()
+                .child(div().w(px(152.)).truncate().text_sm().child(name))
+                .child(text(requested, t.ink_muted).w(px(62.)))
+                .child(text(granted, t.ink_muted).w(px(62.)))
+                .child(text(state, color).w(px(98.)))
+        };
+        content = content.child(
+            columns(
+                "过滤器".into(),
+                "请求".into(),
+                "授予".into(),
+                "SUBACK",
+                t.ink_muted,
+            )
+            .bg(rgb(t.background)),
+        );
+        for (i, r) in s.subscriptions.iter().enumerate() {
+            let row = columns(
+                r.filter.clone(),
+                format!("QoS {}", r.requested),
+                r.granted.map_or("—".into(), |n| format!("QoS {n}")),
+                r.status(),
+                if r.pending {
+                    t.warn
+                } else if r.granted.is_some() {
+                    t.ok
+                } else {
+                    t.danger
+                },
             );
+            content = content.child(if r.pending {
+                row.child(b(Action::ConfirmSub(i), "模拟 SUBACK", !s.online, cx))
+            } else {
+                row.child(b(Action::EditFilter(i), "修改", !s.online, cx))
+                    .child(b(
+                        Action::Remove(i),
+                        if r.granted.is_some() {
+                            "退订"
+                        } else {
+                            "移除"
+                        },
+                        false,
+                        cx,
+                    ))
+            });
         }
         content = content
             .child(text(s.error, t.danger))
@@ -2443,9 +2526,11 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
             line()
                 .child(text("过滤器", t.ink_muted))
                 .child(
-                    div()
-                        .w(px(190.))
-                        .child(Input::new(&f.filter).aria_label("订阅过滤器")),
+                    div().w(px(190.)).children(
+                        s.panel
+                            .is_none()
+                            .then(|| Input::new(&f.filter).aria_label("订阅过滤器")),
+                    ),
                 )
                 .child(b(Action::Subscriptions, "订阅与确认", !s.online, cx))
                 .child(b(Action::Subscribe, "订阅", !s.online, cx))
@@ -2464,8 +2549,9 @@ fn terminal(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> A
                 .child(text(format!("发布：{}", s.applied), t.ink)),
         );
         let mut results = line();
-        for (i, (filter, q)) in s.subscriptions.iter().enumerate() {
-            let state = q.map_or("拒绝".to_owned(), |v| format!("QoS {v}"));
+        for (i, r) in s.subscriptions.iter().enumerate() {
+            let filter = &r.filter;
+            let state = r.status();
             results = results.child(b(
                 Action::Remove(i),
                 &format!(

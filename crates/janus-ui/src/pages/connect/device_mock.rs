@@ -118,7 +118,7 @@ pub(super) struct Session {
     pub notify: bool,
     pub command: bool,
     pub indicate: bool,
-    pub subscriptions: Vec<(String, Option<u8>)>,
+    pub subscriptions: Vec<Subscription>,
     pub simulate_timeout: bool,
     pub receipt: &'static str,
     pub history_idx: Option<usize>,
@@ -139,6 +139,26 @@ pub(super) struct Session {
     pub max_bytes: usize,
     pub buffered: usize,
     rx_tail: Vec<u8>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Subscription {
+    pub filter: String,
+    pub requested: u8,
+    pub granted: Option<u8>,
+    pub pending: bool,
+}
+impl Subscription {
+    pub fn status(&self) -> &'static str {
+        if self.pending {
+            "等待 SUBACK"
+        } else {
+            match self.granted {
+                Some(q) if q < self.requested => "已降级",
+                Some(_) => "已确认",
+                None => "未授权",
+            }
+        }
+    }
 }
 impl Session {
     pub fn new(id: u64, kind: &'static str, target: usize) -> Self {
@@ -369,6 +389,11 @@ impl Session {
         if epoch != self.epoch || !self.can_send() {
             return Err("会话或发送目标未就绪");
         }
+        if self.kind == "mqtt"
+            && (self.applied.is_empty() || self.applied.contains(['+', '#', '\0']))
+        {
+            return Err("发布主题不能为空或包含通配符");
+        }
         if text.len() > 4096 {
             return Err("单次模拟发送最多 4096 字节");
         }
@@ -479,7 +504,10 @@ impl Session {
             let topics: Vec<_> = self
                 .subscriptions
                 .iter()
-                .filter_map(|(filter, q)| q.map(|_| filter.replace('+', "A").replace('#', "temp")))
+                .filter_map(|r| {
+                    r.granted
+                        .map(|_| r.filter.replace('+', "A").replace('#', "temp"))
+                })
                 .collect();
             for topic in topics {
                 let sample = format!("temperature={:.2}", 23.0 + (time % 10000) as f32 / 10000.);
@@ -656,7 +684,11 @@ impl Session {
     pub fn mtu(&self) -> usize {
         if self.target == 1 { 247 } else { 185 }
     }
-    pub fn subscribe_filter(&mut self, filter: &str, time: u64) -> Result<(), &'static str> {
+    pub fn request_filter(
+        &mut self,
+        filter: &str,
+        edit: Option<usize>,
+    ) -> Result<usize, &'static str> {
         if !self.online || self.kind != "mqtt" {
             return Err("请先连接代理");
         }
@@ -671,16 +703,45 @@ impl Session {
                 return Err("通配符需独占一层，# 只能在最后一层");
             }
         }
-        if let Some(i) = self.subscriptions.iter().position(|(s, _)| s == filter) {
-            self.subscriptions.remove(i);
+        let duplicate = self.subscriptions.iter().position(|r| r.filter == filter);
+        let index = edit.or(duplicate).unwrap_or(self.subscriptions.len());
+        if edit.is_some()
+            && (index >= self.subscriptions.len() || duplicate.is_some_and(|j| j != index))
+        {
+            return Err("目标已存在或已移除");
         }
-        if self.subscriptions.len() >= 4 {
+        if index >= 4 {
             return Err("模拟订阅上限 4 条，请先移除一条");
         }
+        let item = Subscription {
+            filter: filter.into(),
+            requested: self.qos,
+            granted: None,
+            pending: true,
+        };
+        if index == self.subscriptions.len() {
+            self.subscriptions.push(item);
+        } else {
+            self.subscriptions[index] = item;
+        }
+        self.notify = self.subscriptions.iter().any(|r| r.granted.is_some());
+        Ok(index)
+    }
+    pub fn subscribe_filter(&mut self, filter: &str, time: u64) -> Result<(), &'static str> {
+        let i = self.request_filter(filter, None)?;
+        self.suback(i, time)
+    }
+    pub fn suback(&mut self, index: usize, time: u64) -> Result<(), &'static str> {
+        let r = self
+            .subscriptions
+            .get_mut(index)
+            .filter(|r| r.pending)
+            .ok_or("请求失效")?;
+        let filter = r.filter.clone();
         let allowed = !filter.starts_with("test/");
-        self.subscriptions
-            .push((filter.to_owned(), allowed.then_some(self.qos.min(1))));
-        self.notify = self.subscriptions.iter().any(|(_, q)| q.is_some());
+        r.pending = false;
+        r.granted = allowed.then_some(r.requested.min(1));
+        self.notify = self.subscriptions.iter().any(|r| r.granted.is_some());
         if !allowed {
             return Err("SUBACK 拒绝 · 该连接仍可发布");
         }
