@@ -43,6 +43,9 @@ impl PlotWorkspace {
         {
             return false;
         }
+        // A previous attempt takes precedence over the source chooser in
+        // source_page. Retire it only after validating this explicit jump.
+        self.first_frame = None;
         self.select_tab(0);
         self.source_target = ix;
         self.entry = SourcePage::Protocol;
@@ -50,7 +53,7 @@ impl PlotWorkspace {
     }
 }
 
-fn output(source: &Source) -> String {
+pub(super) fn output(source: &Source) -> String {
     PublishedField::ALL
         .into_iter()
         .find(|f| f.key() == source.channel)

@@ -15,6 +15,11 @@ impl Pending {
             bad_width: None,
         }
     }
+    fn cancel(slot: &mut Option<Self>, generation: u64) {
+        if slot.as_ref().is_some_and(|p| p.generation == generation) {
+            *slot = None;
+        }
+    }
     // A Mock one-field projection, not transport bytes. A rejected attempt
     // cannot subsequently publish samples, including late success events.
     fn accept(&mut self, source: &Source, generation: u64, values: &[f64]) -> Option<f64> {
@@ -110,7 +115,7 @@ pub(super) fn panel(p: &Pending, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyEle
                 } else {
                     "输出字段"
                 }))
-                .child(source.channel.clone()),
+                .child(protocol_source::output(&source)),
         );
     let selected = source.clone();
     let valid = source.clone();
@@ -206,9 +211,14 @@ pub(super) fn panel(p: &Pending, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyEle
             )
             .child(button(
                 "abort-first",
-                if en { "Cancel" } else { "取消等待" },
+                match (p.bad_width.is_some(), en) {
+                    (true, true) => "Back to source",
+                    (true, false) => "返回数据源",
+                    (false, true) => "Cancel",
+                    (false, false) => "取消等待",
+                },
                 cx,
-                |w, _, _| w.first_frame = None,
+                move |w, _, _| Pending::cancel(&mut w.first_frame, gen_id),
             )),
     )
     .into_any_element()
@@ -216,6 +226,14 @@ pub(super) fn panel(p: &Pending, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyEle
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn delayed_cancel_cannot_clear_a_new_attempt() {
+        let mut slot = Some(Pending::new(Source::demo(), 9));
+        Pending::cancel(&mut slot, 8);
+        assert_eq!(slot.as_ref().unwrap().generation, 9);
+        Pending::cancel(&mut slot, 9);
+        assert!(slot.is_none());
+    }
     #[test]
     fn first_frame_requires_selected_binding_and_current_attempt() {
         let mut source = Source::demo();
