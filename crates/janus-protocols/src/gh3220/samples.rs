@@ -1,0 +1,150 @@
+use super::*;
+
+fn wire(dtype: u8, mask: u8, mode: u8, body: &[u8]) -> Vec<u8> {
+    let mut payload = vec![1, dtype, 0, 0, 0, mask, mode, body.len() as u8];
+    payload.extend_from_slice(body);
+    encode_command(11, &payload).unwrap()
+}
+
+#[test]
+fn plain_reference_field_order_and_splits() {
+    // gh-uprotocol/src/data/mod.rs::plain_record, noncontiguous two-channel mask.
+    let body = [
+        7, 0, 1, 0, 2, 0, 3, 0, 1, 2, 3, 0, 4, 5, 6, 15, 0, 0, 0, 0, 18, 0, 0, 0,
+    ];
+    let frame = wire(7, 0x11, 0, &body);
+    for split in 0..=frame.len() {
+        let mut d = Decoder::default();
+        let mut out = d.push_decoded(&frame[..split]);
+        out.extend(d.push_decoded(&frame[split..]));
+        assert_eq!(out.len(), 1);
+        let row = &out[0].records[0];
+        assert_eq!(row.frame_id, 7);
+        assert_eq!(row.header.channel_mask, 0x11);
+        assert_eq!(
+            row.fields,
+            [
+                ("f1.raw[0]".into(), 66051.),
+                ("f1.raw[1]".into(), 263430.),
+                ("f1.agc[0]".into(), 15.),
+                ("f1.agc[1]".into(), 4608.),
+                ("f1.gs[x]".into(), 1.),
+                ("f1.gs[y]".into(), 2.),
+                ("f1.gs[z]".into(), 3.)
+            ]
+        );
+        d.finish().unwrap();
+    }
+}
+
+#[test]
+fn delta_wrap_loss_crc_and_reseed() {
+    // gh-uprotocol/src/data/zip.rs::decode_doc_example.
+    let seed = wire(0, 3, 3, &[255, 0, 0, 3, 232, 0, 0, 7, 208, 0]);
+    let delta = wire(0, 3, 1, &[0, 3, 0, 5, 26, 0]);
+    let mut d = Decoder::default();
+    assert_eq!(d.push_decoded(&delta)[0].kind, FrameKind::Malformed(11));
+    let out = d.push_decoded(&[seed.clone(), delta.clone()].concat());
+    assert_eq!(
+        out[1].records[0].fields,
+        [("f1.raw[0]".into(), 1005.), ("f1.raw[1]".into(), 1990.)]
+    );
+    assert_eq!(d.stats().lost_frames, 0);
+    assert_eq!(
+        d.push_decoded(&wire(0, 3, 1, &[2, 3, 0, 5, 26, 0]))[0].kind,
+        FrameKind::Malformed(11)
+    );
+    d.push_decoded(&seed);
+    let mut bad = delta.clone();
+    bad[6] ^= 1;
+    assert!(d.push_decoded(&bad).is_empty());
+    assert_eq!(d.crc_errors, 1);
+    assert_eq!(d.push_decoded(&delta)[0].kind, FrameKind::Malformed(11));
+    assert_eq!(d.push_decoded(&seed)[0].records.len(), 1);
+}
+
+#[test]
+fn splice_sequence_recovery_and_signed_result() {
+    let first = wire(2, 1, 8, &[9, 0, 0]);
+    let last = wire(
+        2,
+        1,
+        0x30,
+        &[0, 42, 10, 3, 1, 0, 0, 0, 0x85, 255, 255, 255, 255],
+    );
+    let mut d = Decoder::default();
+    assert_eq!(d.push_decoded(&last)[0].kind, FrameKind::Malformed(11));
+    assert!(d.push_decoded(&first)[0].records.is_empty());
+    assert_eq!(d.push_decoded(&first)[0].kind, FrameKind::Malformed(11));
+    d.push_decoded(&first);
+    assert_eq!(d.finish(), Err(crate::CodecError::IncompleteFrame));
+    let out = d.push_decoded(&[first, last].concat());
+    let r = &out[1].records[0];
+    assert_eq!(r.flags[3], 1);
+    assert_eq!(
+        r.fields,
+        [("f1.raw[0]".into(), 42.), ("f1.algo[5]".into(), -1.)]
+    );
+    d.finish().unwrap();
+}
+
+#[test]
+fn strict_lengths_fifo_and_event_no_ack() {
+    let mut d = Decoder::default();
+    assert!(encode_command(11, &[0; 234]).is_err());
+    assert!(d.push_decoded(&[0xaa, 0x11, 11, 234]).is_empty());
+    assert_eq!(d.bad_lengths, 1);
+    for bad in [
+        wire(0, 1, 0, &[0, 0]),
+        wire(0, 1, 0, &[0, 0, 0, 0, 1, 1, 0]),
+        encode_command(11, &[1, 0, 0, 0, 0, 1, 0, 8, 9, 0, 0, 0, 2, 0]).unwrap(),
+    ] {
+        assert_eq!(d.push_decoded(&bad)[0].kind, FrameKind::Malformed(11));
+    }
+    let frames = d.push_decoded(
+        &[
+            wire(0, 1, 4, &[8, 19, 0]),
+            encode_command(22, &[1, 2, 3]).unwrap(),
+        ]
+        .concat(),
+    );
+    assert_eq!(frames[0].records[0].fields, [("f1.fifo_id[0]".into(), 19.)]);
+    assert_eq!(frames[1].event, Some((3, 258)));
+    assert_eq!(encode_command(25, &[1]).unwrap(), version_query());
+}
+
+#[test]
+fn compressed_agc_padding_and_invalid_layout() {
+    let mut d = Decoder::default();
+    let seed = wire(4, 1, 3, &[8, 0, 0, 0, 12, 50, 0, 0, 0, 0]);
+    let delta = wire(4, 1, 1, &[9, 2, 0, 2, 2, 0x12, 0, 0]);
+    let frames = d.push_decoded(&[seed.clone(), delta.clone()].concat());
+    assert_eq!(
+        frames[1].records[0].fields,
+        [("f1.raw[0]".into(), 14.), ("f1.agc[0]".into(), 48.)]
+    );
+    d.push_decoded(&seed);
+    assert_eq!(
+        d.push_decoded(&wire(4, 2, 1, &[9, 2, 0, 2, 2, 0x12, 0, 0]))[0].kind,
+        FrameKind::Malformed(11)
+    );
+    assert_eq!(d.push_decoded(&delta)[0].kind, FrameKind::Malformed(11));
+}
+
+#[test]
+fn mixed_envelopes_preserve_error_order() {
+    let event = encode_command(22, &[1, 2, 3]).unwrap();
+    let mut corrupt = event.clone();
+    corrupt[4] ^= 1;
+    let out = Decoder::default()
+        .push_results(&[event.clone(), corrupt, vec![0xaa, 0x11, 11, 234], event].concat());
+    assert!(matches!(
+        &out[..],
+        [
+            Ok(_),
+            Err(crate::CodecError::InvalidFrame),
+            Err(crate::CodecError::FrameTooLong),
+            Ok(_)
+        ]
+    ));
+}
