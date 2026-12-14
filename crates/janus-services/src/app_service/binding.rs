@@ -105,6 +105,7 @@ impl AppService {
     ) -> Result<StreamBinding, Error> {
         self.require_idle_csv(expected.device_id)?;
         self.checked_stream(expected)?;
+        self.require_idle_protocol_operation(expected.device_id)?;
         self.retire_query(expected.device_id);
         let stream = self.checked_stream(expected)?;
         if !is_line(stream.protocol.id) || !is_line(protocol.id) {

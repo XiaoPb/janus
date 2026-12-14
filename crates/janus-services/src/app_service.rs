@@ -596,8 +596,20 @@ impl AppService {
         self.clear_plot(device_id)
     }
 
+    fn require_idle_protocol_operation(&self, device_id: DeviceId) -> Result<(), Error> {
+        if let Some(Connection::Hardware { stream, .. }) = self.connections.get(&device_id)
+            && stream.history.transactions.blocks_reset()
+        {
+            return Err(Error::InvalidConfiguration(
+                "stop the protocol operation before resetting or rebinding; reconnect if interrupted".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn clear_plot(&mut self, device_id: DeviceId) -> Result<u64, Error> {
         self.require_idle_csv(device_id)?;
+        self.require_idle_protocol_operation(device_id)?;
         self.retire_query(device_id);
         self.reset_plot(device_id)
     }

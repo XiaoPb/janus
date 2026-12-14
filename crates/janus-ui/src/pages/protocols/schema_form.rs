@@ -214,6 +214,9 @@ fn activate(
         return;
     }
     let b = tab.lease.binding;
+    if app.service.gh_rpc_config_requires_reconnect(b) {
+        return;
+    }
     let Ok(profile) = app.service.bound_profile(b) else {
         return;
     };
@@ -343,6 +346,11 @@ impl Form<'_> {
             Widget::Label if r.state == RowState::RpcAction && r.id == "download" => {
                 field.child(hint(
                     match self.app.service.gh_rpc_config_count(binding) {
+                        _ if self.app.service.gh_rpc_config_requires_reconnect(binding) => tr(
+                            self.en,
+                            "配置中断，请重连",
+                            "Transfer interrupted; reconnect",
+                        ),
                         Some(n) => format!("{label} · {n}/300"),
                         None => tr(self.en, "未开始", "Not started"),
                     },
@@ -469,7 +477,8 @@ impl Form<'_> {
             self.app.service.can_prepare_gh_rpc(binding),
             count,
         );
-        let enabled = rpc || register || (count.is_none() && q.eligible(r, self.p));
+        let enabled = !self.app.service.gh_rpc_config_requires_reconnect(binding)
+            && (rpc || register || (count.is_none() && q.eligible(r, self.p)));
         let mut middle = row().flex_1().flex_wrap().min_w(px(144.));
         let mut actions = row().flex_wrap().justify_end();
         let note = if !enabled && r.state == RowState::RpcAction {

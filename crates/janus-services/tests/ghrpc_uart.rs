@@ -347,7 +347,7 @@ fn ghrpc_pair() {
     let mut acknowledged = None;
     let total = cases.len();
     for (cmd, key, is_send, params, goal, expected) in cases {
-        counter += 1;
+        counter += u8::from(is_send);
         assert_eq!(app.gh_rpc_config_count(binding), acknowledged);
         match cmd {
             DownloadBegin => {

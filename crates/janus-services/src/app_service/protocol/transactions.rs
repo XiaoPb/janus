@@ -37,6 +37,7 @@ pub struct TypedPreview {
     id: String,
     kind: Option<u8>,
     invoke: u8,
+    uses_rpc_invoke: bool,
     gh3220: Option<Gh3220Command>,
     gh_rpc: Option<GhRpcCommand>,
     request: TypedRequest,
@@ -112,6 +113,9 @@ pub(in crate::app_service) struct Transactions {
     rpc_config_count: Option<usize>,
     rpc_config_uncertain: bool,
 }
+fn rpc_invoke_exhausted() -> Error {
+    Error::InvalidConfiguration("RPC request numbers exhausted; reconnect the test peer".into())
+}
 fn denied() -> Error {
     Error::InvalidConfiguration("stale, unconfirmed or busy protocol request".into())
 }
@@ -132,6 +136,7 @@ impl Transactions {
             && p.live()
         {
             self.blocked = true;
+            self.rpc_config_uncertain |= p.rpc_config_change.is_some();
             if p.status().phase == TypedPhase::TimedOut {
                 p.finish(TypedPhase::TimedOut)
             } else {
@@ -140,12 +145,20 @@ impl Transactions {
         }
     }
     pub(in crate::app_service) fn before_external(&mut self) -> Result<(), Error> {
-        if self.rpc_config_uncertain
+        if self.factory_active
+            || self.blocked
+                && self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.factory_change.is_some() || p.sampling_change.is_some())
+            || self.rpc_config_uncertain
             || self.rpc_config_count.is_some()
-            || self
-                .pending
-                .as_ref()
-                .is_some_and(|p| p.live() && p.elapsed() < p.request.timeout_ms)
+            || self.pending.as_ref().is_some_and(|p| {
+                p.live()
+                    && (p.elapsed() < p.request.timeout_ms
+                        || p.rpc_config_change.is_some()
+                        || p.factory_change.is_some())
+            })
         {
             return Err(denied());
         }
@@ -153,7 +166,21 @@ impl Transactions {
         Ok(())
     }
     pub(in crate::app_service) fn busy(&self) -> bool {
-        self.blocked || self.pending.as_ref().is_some_and(Pending::live)
+        self.blocked
+            || self.rpc_config_uncertain
+            || self.pending.as_ref().is_some_and(Pending::live)
+    }
+    pub(in crate::app_service) fn blocks_reset(&self) -> bool {
+        self.rpc_config_uncertain
+            || self.rpc_config_count.is_some()
+            || self.factory_active
+            || self.gh3220_running.is_some()
+            || self.pending.as_ref().is_some_and(|p| {
+                (p.live() || self.blocked)
+                    && (p.rpc_config_change.is_some()
+                        || p.factory_change.is_some()
+                        || p.sampling_change.is_some())
+            })
     }
     pub(in crate::app_service) fn transport(&mut self, key: SessionKey, event: &TransportEvent) {
         let Some(p) = &mut self.pending else { return };
@@ -162,6 +189,7 @@ impl Transactions {
         }
         if p.status().phase == TypedPhase::TimedOut {
             self.blocked = true;
+            self.rpc_config_uncertain |= p.rpc_config_change.is_some();
             p.finish(TypedPhase::TimedOut);
             return;
         }
@@ -178,6 +206,7 @@ impl Transactions {
             }
             TransportEvent::SendFailed { request_id, .. } if *request_id == p.status.request_id => {
                 self.blocked = true;
+                self.rpc_config_uncertain |= p.rpc_config_change.is_some();
                 p.finish(TypedPhase::Failed);
             }
             TransportEvent::Closing | TransportEvent::Closed { .. } | TransportEvent::Error(_) => {
@@ -204,6 +233,7 @@ impl Transactions {
         }
         if p.status().phase == TypedPhase::TimedOut {
             self.blocked = true;
+            self.rpc_config_uncertain |= p.rpc_config_change.is_some();
             p.finish(TypedPhase::TimedOut);
             return;
         }
@@ -342,6 +372,17 @@ impl AppService {
         self.prepare_command(binding, command.id(), None, Some(command), None)
     }
 
+    pub fn gh_rpc_config_requires_reconnect(&self, binding: StreamBinding) -> bool {
+        binding.protocol.id == "gh-rpc"
+            && self.protocol_history(binding).is_ok_and(|h| {
+                let tx = &h.transactions;
+                tx.rpc_config_uncertain
+                    || tx.pending.as_ref().is_some_and(|p| {
+                        p.rpc_config_change.is_some() && p.status().phase == TypedPhase::TimedOut
+                    })
+            })
+    }
+
     pub fn gh_rpc_config_count(&self, binding: StreamBinding) -> Option<usize> {
         if !self.can_prepare_gh_rpc(binding) {
             return None;
@@ -366,6 +407,13 @@ impl AppService {
             return Err(Error::InvalidConfiguration(
                 "configuration transfer did not finish; reconnect the test peer".into(),
             ));
+        }
+        // Consume secure SEND IDs exactly once, leaving room for completion
+        // before opening a batch sequence or accepting more data.
+        if matches!(command, DownloadBegin) && tx.invoke > 252
+            || matches!(command, RegList { .. }) && tx.invoke > 253
+        {
+            return Err(rpc_invoke_exhausted());
         }
         match (command, tx.rpc_config_count) {
             (DownloadBegin, None) => Ok(Some(Some(0))),
@@ -420,10 +468,12 @@ impl AppService {
         if tx.busy() || (gh3220.is_none() && tx.factory_active) {
             return Err(denied());
         }
-        let invoke = if binding.protocol.id == "gh-rpc" {
-            tx.invoke.checked_add(1).ok_or_else(denied)?
+        let uses_rpc_invoke =
+            gh_rpc.is_some_and(|command| !command.is_call() && command.expects_reply());
+        let invoke = if uses_rpc_invoke {
+            tx.invoke.checked_add(1).ok_or_else(rpc_invoke_exhausted)?
         } else {
-            1
+            1 // Unused by CALL/publish and the four GH3220 queries.
         };
         let serial = tx.serial;
         let request = match (gh3220, gh_rpc) {
@@ -444,6 +494,7 @@ impl AppService {
             id: id.into(),
             kind,
             invoke,
+            uses_rpc_invoke,
             gh3220: gh3220.cloned(),
             gh_rpc: gh_rpc.cloned(),
             request,
@@ -495,7 +546,7 @@ impl AppService {
         }
         let started = Instant::now();
         stream.history.last_command = Some(started);
-        if ticket.gh_rpc.is_some() {
+        if ticket.uses_rpc_invoke {
             // Do not reuse an invoke byte on one live stream, including after a
             // rebind; otherwise a late final reply could validate a newer send.
             tx.invoke = ticket.invoke;
@@ -545,6 +596,15 @@ impl AppService {
             }
             Err(e) => {
                 p.finish(TypedPhase::Failed);
+                // A transport error after beginning a multi-request operation
+                // cannot be treated as verified device rollback.
+                let config_step = p.rpc_config_change.is_some();
+                if config_step {
+                    self.checked_stream(b)?
+                        .history
+                        .transactions
+                        .rpc_config_uncertain = true;
+                }
                 Err(e)
             }
         }
@@ -692,6 +752,42 @@ mod protocol_transaction {
         assert!(app.protocol_function_mask(b, &[1]).is_err());
         assert_eq!(app.protocol_function_mask(next, &[2, 8]).unwrap(), 0x104);
         assert_eq!(app.devices_stats(next.device_id).unwrap().1, 0);
+    }
+
+    #[test]
+    fn rpc_config_reserves_completion_and_quarantines_an_interrupted_begin() {
+        let (mut app, b, _peer) = connect("gh-rpc");
+        // Internal fixture opt-in only; production callers cannot mark TCP.
+        app.virtual_protocol_session = app.session_key(b.device_id);
+        app.checked_stream(b).unwrap().history.transactions.invoke = 253;
+        assert!(app.prepare_gh_rpc(b, &GhRpcCommand::DownloadBegin).is_err());
+        let read = app
+            .prepare_gh_rpc(b, &GhRpcCommand::Version { kind: 1 })
+            .unwrap();
+        assert!(!read.uses_rpc_invoke);
+        app.checked_stream(b).unwrap().history.transactions.invoke = 0;
+
+        let begin = app.prepare_gh_rpc(b, &GhRpcCommand::DownloadBegin).unwrap();
+        assert!(begin.uses_rpc_invoke);
+        app.submit_typed(begin).unwrap();
+        app.checked_stream(b)
+            .unwrap()
+            .history
+            .transactions
+            .pending
+            .as_mut()
+            .unwrap()
+            .started -= Duration::from_secs(4);
+        assert!(app.gh_rpc_config_requires_reconnect(b));
+        assert!(
+            app.send(b.device_id, b"no raw while the result is uncertain")
+                .is_err()
+        );
+        assert!(app.clear_plot(b.device_id).is_err());
+        assert!(app.bind_protocol(b, "gh-uprotocol", 1, None).is_err());
+        app.cancel_typed(b).unwrap();
+        assert!(app.gh_rpc_config_requires_reconnect(b));
+        assert!(app.prepare_gh_rpc(b, &GhRpcCommand::DownloadEnd).is_err());
     }
 
     #[test]
