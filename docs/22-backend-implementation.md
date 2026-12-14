@@ -30,3 +30,9 @@ BLE 的普通测试使用模拟适配器；MQTT/TCP 使用本机瞬时回环端�
 ## 本轮集成基线
 
 本地分类提交：BLE `ecaa829`、`4a675ef`；MQTT `a7928fb`、`f9c349f`；CSV `8cf12af`、`5123b0a`；RPC `4d9380b`、`119bd73`；有界事件 `5a164f7`。最终 Windows 工作区启用 `ble-native` 测试 425 项通过、5 项需显式运行而未自动执行，严格 Clippy、格式检查通过。模拟慢写时，64 条通知全部按序送达；正在写或排队的请求关闭时收到错误，已经交给系统的操作不能撤回。共享下游旧队列仍无界。MQTT 订阅拒绝只影响当前订阅，原连接和已有订阅保留。
+
+## 真实端点专项验证
+
+- Windows 原生 BLE 扫描（`0cea485`）：Janus `NativeBle` 在约 10 秒内收到 237 条广播事件，去重后 15 个设备标识；未连接、配对、读取 GATT 或保存/输出设备名称与地址。随机设备地址可能影响标识计数。该测试显式忽略，默认测试不打开无线电。
+- EMQX 的本机测试桥验证：连接 [EMQX 官方公共 Broker](https://www.emqx.com/zh/mqtt-dashboard) `broker.emqx.io:8883`，仅信任测试时指定的 CA 文件并验证主机名，未将 CA 安装到系统。两条 TLS 1.3 连接均通过 Janus MQTT 3.1.1 客户端的 CONNECT/SUBSCRIBE/PUBLISH/RECEIVE/DISCONNECT；使用本次随机的精确主题和 8 字节合成负载，QoS 0、非保留。Python 临时转发仅负责 TLS，生产 Janus 客户端仍不包含原生 TLS 或公共 Broker 配置。
+- 真实端点仅用于这两个显式验证项；其余测试仍使用注入 BLE 后端、合成文件与本机回环。没有在本轮验收 BLE 真机连接、持续收发、生产 MQTT TLS、认证或 QoS 1/2。
