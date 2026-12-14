@@ -13,6 +13,12 @@ pub(super) fn binding_target(source: &Source) -> Option<usize> {
         .position(|&target| matches_route(source, target))
 }
 
+pub(super) fn endpoint_label(source: &Source) -> &str {
+    binding_target(source)
+        .map(|ix| TARGETS[ix].label)
+        .unwrap_or(&source.endpoint)
+}
+
 pub(super) fn initial_target(sources: &[Source]) -> usize {
     TARGETS
         .iter()
@@ -253,6 +259,18 @@ mod tests {
             ..Source::demo()
         }
     }
+    #[test]
+    fn endpoint_labels_require_the_exact_route_and_preserve_detached_names() {
+        assert_eq!(endpoint_label(&sample(0)), "UART · COM3");
+        for (ix, target) in TARGETS.iter().enumerate() {
+            assert_eq!(endpoint_label(&sample(ix)), target.label);
+        }
+        let mut unmatched = sample(0);
+        unmatched.route = "other".into();
+        assert_eq!(endpoint_label(&unmatched), unmatched.endpoint);
+        assert_eq!(endpoint_label(&Source::demo()), "Mock / gateway");
+    }
+
     #[test]
     fn topic_selection_never_follows_a_different_binding() {
         let a = sample(3);

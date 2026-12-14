@@ -63,6 +63,16 @@ fn chart_x(bounds: Bounds<Pixels>, position: Pixels, range: (i64, i64)) -> Optio
 }
 
 const LIVE_TAB: usize = 2;
+
+fn stream_tab(doc: &Document, en: bool) -> (u64, String) {
+    let name = match (doc.stale, en) {
+        (true, true) => "Frozen · Mock",
+        (true, false) => "已冻结 · Mock",
+        (false, true) => "Live · Mock",
+        (false, false) => "实时 · Mock",
+    };
+    (LIVE_TAB as u64, name.into())
+}
 const MAX_CSV_TABS: usize = 8;
 
 struct CsvTabs {
@@ -309,15 +319,15 @@ impl PlotWorkspace {
     pub fn active_tab(&self) -> usize {
         self.active
     }
-    pub fn tabs(&self) -> Vec<(u64, String)> {
+    pub fn tabs(&self, en: bool) -> Vec<(u64, String)> {
         let mut items: Vec<_> = self
             .csv
             .documents
             .iter()
             .map(|(id, (name, _))| (*id as u64, name.clone()))
             .collect();
-        if self.live.is_some() {
-            items.push((LIVE_TAB as u64, "Live · Mock".into()));
+        if let Some(doc) = &self.live {
+            items.push(stream_tab(doc, en));
         }
         items
     }
@@ -3607,6 +3617,19 @@ mod csv_tab_tests {
         let empty = metric_cells(Stats::default(), false);
         assert_eq!(empty[0].1, "0");
         assert!(empty[1..].iter().all(|(_, v)| v == "—"));
+    }
+
+    #[test]
+    fn stream_tab_keeps_identity_and_only_freezes_for_stale_bindings() {
+        let mut doc = Document::live();
+        let id = LIVE_TAB as u64;
+        assert_eq!(stream_tab(&doc, true), (id, "Live · Mock".into()));
+        doc.paused = true;
+        assert_eq!(stream_tab(&doc, true), (id, "Live · Mock".into()));
+        assert_eq!(stream_tab(&doc, false), (id, "实时 · Mock".into()));
+        doc.stale = true;
+        assert_eq!(stream_tab(&doc, true), (id, "Frozen · Mock".into()));
+        assert_eq!(stream_tab(&doc, false), (id, "已冻结 · Mock".into()));
     }
 
     #[test]

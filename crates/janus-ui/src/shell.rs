@@ -137,7 +137,10 @@ impl JanusApp {
         }
         if self.route == Route::Plot {
             let w = &self.plot_workspace;
-            return Tabs::from_items(w.tabs(), Some(w.active_tab() as u64));
+            return Tabs::from_items(
+                w.tabs(self.language == janus_services::Language::English),
+                Some(w.active_tab() as u64),
+            );
         }
         Tabs::default()
     }

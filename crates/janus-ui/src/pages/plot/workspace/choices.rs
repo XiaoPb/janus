@@ -402,7 +402,7 @@ pub(super) fn binding_details(source: &Source, en: bool) -> AnyElement {
     let fields = [
         (
             if en { "Endpoint" } else { "端口" },
-            source.endpoint.clone(),
+            protocol_source::endpoint_label(source).to_owned(),
         ),
         (if en { "Route" } else { "路由" }, source.route.clone()),
         (
@@ -442,7 +442,7 @@ pub(super) fn binding_details(source: &Source, en: bool) -> AnyElement {
         .trigger(trigger(
             "plot-live-binding-trigger".into(),
             caption.into(),
-            &source.caption(),
+            &source.caption(protocol_source::endpoint_label(source)),
         ))
         .child(body)
         .into_any_element()

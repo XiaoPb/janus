@@ -561,10 +561,10 @@ pub(super) struct Source {
     pub channel: String,
 }
 impl Source {
-    pub fn caption(&self) -> String {
+    pub fn caption(&self, endpoint_label: &str) -> String {
         format!(
             "Mock · {} / {} · {} · v{} · {}",
-            self.endpoint, self.route, self.binding, self.revision, self.channel
+            endpoint_label, self.route, self.binding, self.revision, self.channel
         )
     }
 
