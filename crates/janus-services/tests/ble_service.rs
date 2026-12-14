@@ -335,3 +335,190 @@ fn gh_notify_reaches_real_service_without_writes_or_cross_generation_fragments()
     }
     assert!(app.protocol_summary(current).is_err());
 }
+
+fn notify_binding(app: &mut AppService) -> (flume::Sender<Vec<u8>>, janus_services::StreamBinding) {
+    let (send, recv) = flume::bounded(8);
+    let ready = app
+        .begin_ble(NotifyOnly(recv), config())
+        .unwrap()
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+    let id = app.attach_ble(ready).unwrap();
+    let token = app
+        .bind_protocol_config(
+            app.stream_binding(id).unwrap(),
+            janus_services::ProtocolConfig {
+                id: "gh-uprotocol".into(),
+                version: 1,
+                line: None,
+            },
+        )
+        .unwrap();
+    (send, token)
+}
+fn multi(function: u8, mask: u8, frame: u8, gs: bool) -> Vec<u8> {
+    assert_eq!(mask.count_ones(), 2);
+    let mut bytes = vec![
+        function,
+        u8::from(gs),
+        0,
+        0,
+        0,
+        mask,
+        0,
+        if gs { 16 } else { 10 },
+        frame,
+    ];
+    if gs {
+        bytes.extend([0, 4, 0, 5, 0, 6])
+    }
+    bytes.extend([0, 0, 0, function, 0, 0, 0, frame, 0]);
+    janus_protocols::gh3220::encode_command(11, &bytes).unwrap()
+}
+fn wait_rows(app: &mut AppService, token: janus_services::StreamBinding, count: u64) {
+    let deadline = Instant::now() + WAIT;
+    while app.protocol_summary(token).unwrap().records < count {
+        assert!(Instant::now() < deadline);
+        app.pump();
+        thread::yield_now();
+    }
+}
+#[test]
+fn ble_groups_keep_sparse_signals_same_timestamp_and_precise_identity() {
+    let mut app = AppService::new();
+    let (send, a) = notify_binding(&mut app);
+    let (other, b) = notify_binding(&mut app);
+    send.send(
+        [
+            multi(1, 3, 255, true),
+            multi(2, 5, 10, false),
+            multi(1, 3, 0, false),
+            multi(2, 5, 12, false),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    other.send(multi(1, 3, 30, false)).unwrap();
+    wait_rows(&mut app, a, 4);
+    wait_rows(&mut app, b, 1);
+    let groups = app.gh_groups(a).unwrap();
+    assert_eq!(groups.len(), 2);
+    let first = &groups[0];
+    let second = &groups[1];
+    assert_eq!(
+        (first.function_id, first.cursor, first.fields.len()),
+        (1, 2, 5)
+    );
+    assert_eq!(
+        (second.function_id, second.cursor, second.fields.len()),
+        (2, 2, 2)
+    );
+    let rows = app.gh_records(first, 0).unwrap().records;
+    let others = app.gh_records(second, 0).unwrap().records;
+    assert_eq!(rows[0].time_ms, others[1].time_ms);
+    assert_eq!(rows[0].fields.len(), 5);
+    assert_eq!(
+        rows[1].fields,
+        [("f1.raw[0]".into(), 1.), ("f1.raw[1]".into(), 0.)]
+    );
+    assert_eq!(rows[1].gh.unwrap().ordinal, 2);
+    assert!(!rows[1].gh.unwrap().discontinuity);
+    assert!(others[1].gh.unwrap().discontinuity);
+    let delta = app.gh_records(first, 1).unwrap();
+    assert_eq!(
+        (delta.cursor, delta.dropped, delta.records.len()),
+        (2, 0, 1)
+    );
+    assert!(std::sync::Arc::ptr_eq(&rows[1], &delta.records[0]));
+    let mut forged = first.clone();
+    forged.session.epoch += 1;
+    assert!(app.gh_records(&forged, 0).is_err());
+    forged = first.clone();
+    forged.route.push('x');
+    assert!(app.gh_records(&forged, 0).is_err());
+    forged = first.clone();
+    forged.binding = b;
+    assert!(app.gh_records(&forged, 0).is_err());
+    send.send([multi(1, 5, 1, false), multi(1, 3, 2, false)].concat())
+        .unwrap();
+    wait_rows(&mut app, a, 6);
+    assert!(app.gh_records(first, 0).is_err());
+    assert_eq!(app.gh_groups(a).unwrap()[0].cursor, 1);
+    assert_eq!(app.gh_records(second, 2).unwrap().dropped, 0);
+    let current = app.gh_groups(a).unwrap()[0].clone();
+    app.disconnect(a.device_id).unwrap();
+    let deadline = Instant::now() + WAIT;
+    while app.is_connected(a.device_id) {
+        assert!(Instant::now() < deadline);
+        app.pump();
+        thread::yield_now()
+    }
+    assert!(app.gh_records(&current, 0).is_err());
+    let b_group = app.gh_groups(b).unwrap().remove(0);
+    assert_eq!(
+        app.gh_records(&b_group, 0).unwrap().records[0]
+            .gh
+            .unwrap()
+            .frame_id,
+        30
+    );
+    app.disconnect(b.device_id).unwrap();
+}
+#[test]
+fn ble_overflow_counts_only_the_requested_function() {
+    let mut app = AppService::new();
+    let (send, token) = notify_binding(&mut app);
+    for i in 0..17 {
+        send.send(
+            (0..16)
+                .flat_map(|n| multi(if n == 0 { 2 } else { 1 }, 3, (16 * i + n) as u8, false))
+                .collect(),
+        )
+        .unwrap();
+        wait_rows(&mut app, token, (16 * i + 16) as u64);
+    }
+    let groups = app.gh_groups(token).unwrap();
+    let a = app.gh_records(&groups[0], 0).unwrap();
+    let b = app.gh_records(&groups[1], 0).unwrap();
+    assert_eq!((a.cursor, b.cursor, a.dropped, b.dropped), (255, 17, 15, 1));
+    assert_eq!(a.records.len() + b.records.len(), 256);
+    assert_eq!(app.gh_records(&groups[1], 1).unwrap().dropped, 0);
+    app.disconnect(token.device_id).unwrap();
+}
+
+#[test]
+fn metadata_does_not_become_a_trace_and_crc_failure_breaks_continuity() {
+    let mut app = AppService::new();
+    let (send, token) = notify_binding(&mut app);
+    let agc = janus_protocols::gh3220::encode_command(
+        11,
+        &[2, 4, 0, 0, 0, 1, 0, 10, 1, 0, 0, 0, 5, 7, 0, 0, 0, 0],
+    )
+    .unwrap();
+    let fifo =
+        janus_protocols::gh3220::encode_command(11, &[3, 0, 0, 0, 0, 1, 4, 3, 4, 11, 0]).unwrap();
+    let mut bad = agc.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    let next =
+        janus_protocols::gh3220::encode_command(11, &[2, 0, 0, 0, 0, 1, 0, 6, 2, 0, 0, 0, 6, 0])
+            .unwrap();
+    send.send([fifo, agc, bad, next].concat()).unwrap();
+    wait_rows(&mut app, token, 3);
+    let summary = app.protocol_summary(token).unwrap();
+    assert_eq!(
+        (
+            summary.numeric_fields,
+            summary.metadata_fields,
+            summary.errors
+        ),
+        (2, 2, 1)
+    );
+    let groups = app.gh_groups(token).unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].fields, ["f2.raw[0]"]);
+    let rows = app.gh_records(&groups[0], 0).unwrap().records;
+    assert_eq!(rows[0].metadata, [("f2.agc[0]".into(), 7.)]);
+    assert!(rows[1].gh.unwrap().discontinuity);
+    app.disconnect(token.device_id).unwrap();
+}
