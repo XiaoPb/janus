@@ -14,6 +14,7 @@ use janus_transports::{DataPacket, SerialConfig, SerialTransport, Transport, Tra
 /// Result produced by a device while it is connected.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DeviceEvent {
+    Packet(DataPacket),
     Text { line: String, direction: Direction },
     Disconnected { reason: String },
     Error(Error),
@@ -112,7 +113,7 @@ impl DeviceManager {
             .map_err(|error| Error::Operation(error.to_string()))
     }
 
-    /// Collects every event that arrived since the last call.
+    /// Limit per-port work so one busy device cannot starve the others.
     ///
     /// A device whose reader hit end of life is closed here and yields
     /// `Disconnected`; pending partial text is flushed first so the terminal
@@ -124,7 +125,9 @@ impl DeviceManager {
                 return Vec::new();
             };
             let mut out = Vec::new();
-            while let Ok(packet) = handle.packets.try_recv() {
+            const PACKET_BUDGET: usize = 32;
+            let mut count = 0;
+            for packet in handle.packets.try_iter().take(PACKET_BUDGET) {
                 match packet.direction {
                     Direction::Tx => out.push(DeviceEvent::Text {
                         line: String::from_utf8_lossy(&packet.payload).into_owned(),
@@ -138,6 +141,12 @@ impl DeviceManager {
                         }));
                     }
                 }
+                count += 1;
+                out.push(DeviceEvent::Packet(packet));
+            }
+            // Never race a disconnect past data queued for the next pump.
+            if count == PACKET_BUDGET {
+                return out;
             }
 
             let mut reason = None;
