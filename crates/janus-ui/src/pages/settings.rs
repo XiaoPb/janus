@@ -35,6 +35,7 @@ use preferences::{
 
 #[derive(Default)]
 pub struct Preferences {
+    pub(crate) interface_fonts: Vec<String>,
     pub(crate) backdrop: crate::theme::material::Backdrop,
     state: Drafts,
     artwork: artwork::Cache,
@@ -77,6 +78,17 @@ impl Values {
 const ABOUT_FEEDBACK: usize = 1;
 
 impl Preferences {
+    pub(crate) fn interface_family(&self, route: Route) -> &str {
+        self.appearance_for(route)
+            .interface_font
+            .as_deref()
+            .filter(|name| {
+                self.interface_fonts
+                    .binary_search_by(|s| s.as_str().cmp(name))
+                    .is_ok()
+            })
+            .unwrap_or(".SystemUIFont")
+    }
     /// A header selection is an in-memory apply. Preserve an explicitly edited
     /// settings draft, but never let a stale mode undo the header on save.
     pub(crate) fn sync_theme_mode(&mut self, mode: ThemeMode) {
@@ -245,6 +257,9 @@ fn choice(
         .accessibility_label(format!("{title}: {}", names[current]))
         .tooltip(title)
         .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
+            if names.len() > 12 {
+                menu = menu.scrollable(true).max_h(px(320.));
+            }
             for (i, name) in names.iter().enumerate() {
                 let view = view.clone();
                 let set = set.clone();

@@ -71,7 +71,7 @@ pub struct JanusApp {
     language: Language,
     theme: ThemeMode,
     system_theme: ThemeMode,
-    kit_style: Option<(ThemeMode, ui::Tokens, u8)>,
+    kit_style: Option<(ThemeMode, ui::Tokens, u8, String)>,
     views: HashMap<DeviceId, DeviceView>,
     plot_paused: bool,
     last_error: Option<String>,
@@ -169,6 +169,28 @@ impl JanusApp {
                 cx.notify();
             },
         )
+        .detach();
+        let text = cx.text_system().clone();
+        cx.spawn(async move |this, cx| {
+            let names = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut names = text.all_font_names();
+                    names.retain(|s| {
+                        !s.starts_with(['@', '.'])
+                            && !s.trim().is_empty()
+                            && !s.chars().any(char::is_control)
+                    });
+                    names.sort();
+                    names.dedup();
+                    names
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.preferences.interface_fonts = names;
+                cx.notify();
+            });
+        })
         .detach();
         let events = service.subscribe(EventFilter::all());
         cx.spawn(async move |this, cx| {
@@ -639,11 +661,16 @@ impl JanusApp {
     fn sync_visual_theme(&mut self, cx: &mut Context<Self>) {
         let visual = self.preferences.appearance_for(self.route);
         self.theme = resolve_theme(visual.theme_mode(), self.system_theme);
-        let style = (self.theme, self.ui_tokens(), self.visual_font_size());
+        let style = (
+            self.theme,
+            self.ui_tokens(),
+            self.visual_font_size(),
+            self.preferences.interface_family(self.route).to_owned(),
+        );
         // Applying a kit theme triggers a redraw. Never reapply an unchanged palette.
-        if self.kit_style != Some(style) {
+        if self.kit_style.as_ref() != Some(&style) {
+            theme::legacy::apply_family(cx, style.0, style.1, style.2, &style.3);
             self.kit_style = Some(style);
-            theme::legacy::apply_resolved(cx, style.0, style.1, style.2);
         }
     }
 
@@ -820,8 +847,12 @@ impl JanusApp {
 impl Render for JanusApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_visual_theme(cx);
-        self.rail
-            .measure(self.language, self.visual_font_size() as f32, window);
+        self.rail.measure(
+            self.language,
+            self.visual_font_size() as f32,
+            self.preferences.interface_family(self.route),
+            window,
+        );
         self.devices_ui.ensure_searches(self.language, window, cx);
         if self.route.is_device() {
             self.devices_ui

@@ -26,7 +26,11 @@ pub fn apply(cx: &mut App, mode: JanusThemeMode) {
 }
 
 pub(crate) fn apply_resolved(cx: &mut App, mode: JanusThemeMode, t: Tokens, size: u8) {
-    let config = component_config(mode, t, size);
+    apply_family(cx, mode, t, size, ".SystemUIFont");
+}
+pub(crate) fn apply_family(cx: &mut App, mode: JanusThemeMode, t: Tokens, size: u8, family: &str) {
+    let mut config = component_config(mode, t, size);
+    config.font_family = Some(family.to_owned().into());
     Theme::update(cx, |theme| theme.apply_config(&Rc::new(config)));
 }
 

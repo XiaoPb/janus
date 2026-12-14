@@ -260,6 +260,7 @@ impl JanusApp {
             .flex_col()
             .bg(material.backdrop(&coat, prefs.opacity))
             .text_color(rgb(t.ink))
+            .font_family(self.preferences.interface_family(self.route).to_owned())
             .text_size(px(self.visual_font_size() as f32))
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
                 if this.rail.resizing {

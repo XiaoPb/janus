@@ -49,8 +49,9 @@ impl Default for Rail {
     }
 }
 impl Rail {
-    pub fn measure(&mut self, language: Language, size: f32, window: &Window) {
+    pub fn measure(&mut self, language: Language, size: f32, family: &str, window: &Window) {
         let mut style = window.text_style();
+        style.font_family = family.to_owned().into();
         style.font_weight = FontWeight::NORMAL;
         let key = (language, style.font(), size);
         if self.measured.as_ref() == Some(&key) {

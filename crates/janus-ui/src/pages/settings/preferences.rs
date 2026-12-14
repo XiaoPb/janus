@@ -82,6 +82,8 @@ pub struct Values {
     pub tint: Option<Tint>,
     #[serde(alias = "compact", deserialize_with = "read_density")]
     pub density: ListDensity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_font: Option<String>,
     pub size: u8,
     pub material: usize,
     #[serde(default = "opaque")]
@@ -144,6 +146,7 @@ impl Default for Values {
             artwork: None,
             tint: None,
             density: ListDensity::Standard,
+            interface_font: None,
             size: 14,
             material: crate::theme::material::DEFAULT_INDEX,
             opacity: opaque(),
@@ -218,6 +221,7 @@ impl Values {
                 artwork,
                 tint,
                 density,
+                interface_font,
                 size,
                 material,
                 opacity,
@@ -246,6 +250,9 @@ impl Values {
         match s {
             Appearance
                 if !(10..=24).contains(&self.size)
+                    || self.interface_font.as_deref().is_some_and(|s| {
+                        s.trim().is_empty() || s.chars().any(char::is_control)
+                    })
                     || self.theme >= 3
                     || self.material >= crate::theme::material::PICKER.len()
                     || self.opacity > 100
@@ -397,6 +404,29 @@ pub fn copy_result(summary: &str, write: impl FnOnce(&str) -> Result<(), ()>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn interface_font_is_optional_and_independent() {
+        let mut p = Drafts {
+            section: Appearance,
+            ..Default::default()
+        };
+        let old = serde_json::to_string(&p.applied).unwrap();
+        assert!(!old.contains("interface_font"));
+        assert_eq!(
+            serde_json::from_str::<Values>(&old).unwrap().interface_font,
+            None
+        );
+        p.draft.interface_font = Some("Example".into());
+        p.draft.font = 1;
+        p.apply(&mut MemoryOnly).unwrap();
+        let restored: Values =
+            serde_json::from_str(&serde_json::to_string(&p.applied).unwrap()).unwrap();
+        assert_eq!(restored.interface_font.as_deref(), Some("Example"));
+        assert_eq!(restored.font, 0);
+        p.draft.interface_font = None;
+        p.discard();
+        assert_eq!(p.draft.interface_font, restored.interface_font);
+    }
     #[test]
     fn font_extremes_apply_and_discard_independently() {
         for (ui, terminal) in [(10, 24), (24, 10)] {

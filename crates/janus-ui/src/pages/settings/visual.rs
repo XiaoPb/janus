@@ -809,7 +809,31 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
             cx,
         ))
         .child(step_size(true, cx).disabled(v.size >= 24));
+    let mut families = vec![w("系统默认", "System default").to_owned()];
+    families.extend(p.interface_fonts.iter().cloned());
+    let selected = v
+        .interface_font
+        .as_ref()
+        .and_then(|name| families.iter().skip(1).position(|s| s == name))
+        .map_or(0, |i| i + 1);
+    let label = w("界面字体", "Interface font");
+    let picker = choice("interface-font", label, &families, selected, cx, |p, i| {
+        p.state.draft.interface_font = i
+            .checked_sub(1)
+            .and_then(|index| p.interface_fonts.get(index))
+            .cloned();
+    });
     let font = group(&t)
+        .child(field(
+            &t,
+            IconId::Terminal,
+            label,
+            w(
+                "仅用于界面，不改变终端字体。",
+                "Leaves the terminal font unchanged.",
+            ),
+            picker,
+        ))
         .child(field(
             &t,
             IconId::Terminal,
