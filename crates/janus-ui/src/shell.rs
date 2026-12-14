@@ -219,7 +219,10 @@ impl JanusApp {
         }
         let t = self.ui_tokens();
         let prefs = self.preferences.applied();
-        let material = self.preferences.backdrop.current(prefs.material, prefs.contrast);
+        let material = self
+            .preferences
+            .backdrop
+            .current(prefs.material, prefs.contrast);
         let status = if self.route.is_device() {
             self.devices_ui.status(self.route.key(), self.language)
         } else {
