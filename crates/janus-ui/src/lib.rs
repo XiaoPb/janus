@@ -1197,6 +1197,20 @@ pub fn run() {
                         })
                     }).expect("failed to configure the Janus window root");
                 }
+                #[cfg(debug_assertions)]
+                if std::env::args().any(|a|a=="--smoke-mqtt-local") && !live_smoke && !fixture_mode && mode==ServiceMode::Hardware {
+                    cx.update(|cx|app.update(cx,|a,cx|{a.goto(Route::Mqtt);cx.notify()}));
+                    let deadline=Instant::now()+Duration::from_secs(20);
+                    let mut step=0;
+                    loop {
+                        cx.background_executor().timer(Duration::from_millis(75)).await;
+                        if cx.update(|cx|handle.update(cx,|_,window,cx|{
+                            window.refresh();window.draw(cx).clear(cx);app.update(cx,|model,cx|model.mqtt_probe_step(&mut step,window,cx))
+                        }).unwrap_or(true)){break}
+                        if Instant::now()>=deadline{eprintln!("JANUS_MQTT_LOCAL_TIMEOUT {step}");break}
+                    }
+                    return;
+                }
                 if gh_smoke {
                     cx.update(|cx|{
                         assert!(!app.read(cx).is_mock());

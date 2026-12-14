@@ -1,0 +1,1259 @@
+//! MQTT-specific parts of the R6 connection and session workspace.
+use super::*;
+use gpui_kit::{ClipboardItem, PathPromptOptions, uniform_list};
+use janus_services::{MqttMessage, MqttProfile, MqttSnapshot};
+use std::{path::PathBuf, sync::Arc};
+
+fn tr2(en: bool, zh: &'static str, eng: &'static str) -> &'static str {
+    if en { eng } else { zh }
+}
+fn field(w: &mut Window, cx: &mut Cx<'_>, s: &str) -> Entity<InputState> {
+    cx.new(|cx| InputState::new(w, cx).default_value(s.to_owned()))
+}
+fn value(i: &Entity<InputState>, cx: &Cx<'_>) -> String {
+    i.read(cx).value().to_string()
+}
+fn set(i: &Entity<InputState>, s: &str, w: &mut Window, cx: &mut Cx<'_>) {
+    i.update(cx, |i, cx| i.set_value(s.to_owned(), w, cx));
+}
+fn path() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join("Janus").join("mqtt-profiles-v1.json"))
+}
+fn stack() -> Div {
+    div().flex().flex_col().gap_2().min_w_0()
+}
+fn row() -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .min_w_0()
+        .flex_shrink_0()
+}
+fn pane(t: &Tokens) -> Div {
+    stack()
+        .bg(rgb(t.surface))
+        .border_1()
+        .border_color(rgb(t.line))
+        .rounded_lg()
+        .p_3()
+}
+fn input(i: &Entity<InputState>, label: &'static str, busy: bool, t: &Tokens) -> Div {
+    stack()
+        .flex_1()
+        .gap_1()
+        .child(text(label, t.ink_muted))
+        .child(
+            profile_form::parameter_input(i)
+                .aria_label(label)
+                .disabled(busy),
+        )
+}
+fn fixed(label: &'static str, s: &'static str, t: &Tokens) -> Div {
+    stack()
+        .flex_1()
+        .gap_1()
+        .child(text(label, t.ink_muted))
+        .child(
+            row()
+                .h(px(34.))
+                .px_2()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(t.line))
+                .child(text(s, t.ink).truncate()),
+        )
+}
+pub(super) struct Book {
+    profiles: Vec<MqttProfile>,
+    pub(super) selected: Option<String>,
+    name: Entity<InputState>,
+    group: Entity<InputState>,
+    query: Entity<InputState>,
+    open: bool,
+    advanced: bool,
+    blocked: bool,
+    status: Option<String>,
+    deleting: bool,
+    drafts: HashMap<String, [String; 6]>,
+}
+impl Book {
+    pub(super) fn new(w: &mut Window, cx: &mut Cx<'_>) -> Self {
+        let loaded = path().and_then(|p| janus_services::load_mqtt_profiles(&p).ok());
+        let query = field(w, cx, "");
+        cx.subscribe(&query, |_, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify()
+            }
+        })
+        .detach();
+        Self {
+            blocked: loaded.is_none(),
+            profiles: loaded.unwrap_or_default(),
+            selected: None,
+            name: field(w, cx, ""),
+            group: field(w, cx, ""),
+            query,
+            open: w.viewport_size().width >= px(1000.),
+            advanced: true,
+            status: None,
+            deleting: false,
+            drafts: HashMap::new(),
+        }
+    }
+    pub(super) fn name(&self, cx: &Cx<'_>) -> String {
+        value(&self.name, cx).trim().to_owned()
+    }
+    fn values(&self, e: &Editor, cx: &Cx<'_>) -> [String; 6] {
+        [
+            value(&self.name, cx),
+            value(&self.group, cx),
+            value(&e.values[0].1, cx),
+            value(&e.values[1].1, cx),
+            value(&e.values[2].1, cx),
+            value(&e.values[3].1, cx),
+        ]
+    }
+    fn assign(&self, e: &Editor, v: [String; 6], w: &mut Window, cx: &mut Cx<'_>) {
+        set(&self.name, &v[0], w, cx);
+        set(&self.group, &v[1], w, cx);
+        for ((_, i), s) in e.values.iter().zip(v.iter().skip(2)) {
+            set(i, s, w, cx)
+        }
+    }
+}
+enum Edit {
+    Open(Option<String>),
+    Copy,
+    Save,
+    Delete,
+    Toggle,
+    More,
+    Refresh,
+}
+impl JanusApp {
+    fn broker_edit(&mut self, act: Edit, w: &mut Window, cx: &mut Cx<'_>) {
+        if self.route != Route::Mqtt || self.devices_ui.active_tab("mqtt").is_some() {
+            return;
+        }
+        let ui = &mut self.devices_ui;
+        let Some(net) = &mut ui.network else { return };
+        if net.busy.contains(&Route::Mqtt) {
+            return;
+        }
+        let Some(book) = &mut net.book else { return };
+        let e = &ui.editors[&("mqtt", 0)];
+        net.errors.remove(&Route::Mqtt);
+        book.status = None;
+        let en = self.language == Language::English;
+        let was_delete = std::mem::take(&mut book.deleting);
+        cx.notify();
+        match act {
+            Edit::Toggle => book.open = !book.open,
+            Edit::More => book.advanced = !book.advanced,
+            Edit::Refresh => set(&e.values[2].1, &defaults("mqtt").client, w, cx),
+            Edit::Open(_) | Edit::Copy => {
+                let prior = book.values(e, cx);
+                let key = book.selected.clone().unwrap_or_default();
+                if matches!(act, Edit::Copy) && book.selected.is_none() {
+                    return;
+                }
+                book.drafts.insert(key, prior.clone());
+                let (id, v) = match act {
+                    Edit::Copy => {
+                        let mut v = prior;
+                        v[0].push_str(" (2)");
+                        v[4] = defaults("mqtt").client;
+                        (None, Some(v))
+                    }
+                    Edit::Open(id) => {
+                        let v = book.drafts.remove(id.as_deref().unwrap_or("")).or_else(|| {
+                            book.profiles
+                                .iter()
+                                .find(|p| Some(&p.id) == id.as_ref())
+                                .map(|p| {
+                                    [
+                                        p.name.clone(),
+                                        p.group.clone(),
+                                        p.host.clone(),
+                                        p.port.to_string(),
+                                        p.client_id.clone(),
+                                        p.ca_path.clone(),
+                                    ]
+                                })
+                        });
+                        (id, v)
+                    }
+                    _ => unreachable!(),
+                };
+                book.selected = id;
+                if let Some(v) = v {
+                    book.assign(e, v, w, cx)
+                } else {
+                    ui.editors.insert(("mqtt", 0), editor("mqtt", w, cx));
+                    set(&book.name, "", w, cx);
+                    set(&book.group, "", w, cx);
+                }
+                if w.viewport_size().width < px(1000.) {
+                    book.open = false
+                }
+            }
+            Edit::Save | Edit::Delete => {
+                if book.blocked {
+                    return;
+                }
+                let mut profiles = book.profiles.clone();
+                let mut selected = book.selected.clone();
+                if matches!(act, Edit::Delete) {
+                    let Some(id) = &selected else { return };
+                    if ui.mock.sessions.values().any(|s| {
+                        s.kind == "mqtt"
+                            && s.network.as_ref().and_then(|l| l.profile_id.as_ref()) == Some(id)
+                    }) {
+                        book.status = Some(
+                            tr2(
+                                en,
+                                "请先关闭对应会话标签",
+                                "Close this profile’s session tab first",
+                            )
+                            .into(),
+                        );
+                        return;
+                    }
+                    if !was_delete {
+                        book.deleting = true;
+                        return;
+                    }
+                    profiles.retain(|p| p.id != *id);
+                    selected = None;
+                } else {
+                    let p = e.snapshot(cx);
+                    let ca = value(&e.values[3].1, cx);
+                    let name = book.name(cx);
+                    if name.is_empty() {
+                        book.status =
+                            Some(tr2(en, "请输入连接名称", "Enter a connection name").into());
+                        return;
+                    }
+                    if let Err(err) = target("mqtt", &p, &ca, false) {
+                        book.status = Some(err);
+                        return;
+                    }
+                    let id = selected
+                        .get_or_insert_with(|| defaults("mqtt").client)
+                        .clone();
+                    let profile = MqttProfile {
+                        id: id.clone(),
+                        name,
+                        client_id: p.client,
+                        group: value(&book.group, cx).trim().to_owned(),
+                        host: p.host.trim().to_owned(),
+                        port: p.port.trim().parse().unwrap_or_default(),
+                        ca_path: ca.trim().to_owned(),
+                        collapsed: false,
+                    };
+                    profiles.retain(|p| p.id != id);
+                    profiles.push(profile);
+                }
+                if !path()
+                    .is_some_and(|p| janus_services::save_mqtt_profiles(&p, &profiles).is_ok())
+                {
+                    book.status = Some(
+                        tr2(
+                            en,
+                            "保存失败，原配置未更改。请检查输入或目录。",
+                            "Save failed; check values and directory.",
+                        )
+                        .into(),
+                    );
+                    return;
+                }
+                book.profiles = profiles;
+                book.drafts.remove(book.selected.as_deref().unwrap_or(""));
+                book.selected = selected;
+                book.status = Some(tr2(en, "已保存到本机", "Saved locally").into());
+            }
+        }
+    }
+}
+pub(in super::super) fn landing(
+    ui: &DeviceWorkspace,
+    t: &Tokens,
+    en: bool,
+    cx: &mut Cx<'_>,
+) -> AnyElement {
+    let l = |cn, eng| tr2(en, cn, eng);
+    let net = ui.network.as_ref().unwrap();
+    let Some(b) = net.book.as_ref() else {
+        return div().into_any_element();
+    };
+    let e = &ui.editors[&("mqtt", 0)];
+    let busy = net.busy.contains(&Route::Mqtt);
+    let edit = |id: &'static str, label: &'static str, act: fn() -> Edit, cx: &mut Cx<'_>| {
+        Button::new(id)
+            .small()
+            .label(label)
+            .disabled(busy)
+            .on_click(cx.listener(move |app, _, w, cx| app.broker_edit(act(), w, cx)))
+    };
+    let mut body = div().flex().flex_1().min_h_0().gap_3().overflow_hidden();
+    if b.open {
+        let q = value(&b.query, cx).to_lowercase();
+        let mut list = stack().id("mqtt-saved").flex_1().overflow_y_scroll();
+        let mut sorted = b
+            .profiles
+            .iter()
+            .filter(|p| {
+                format!("{} {} {}", p.name, p.group, p.host)
+                    .to_lowercase()
+                    .contains(&q)
+            })
+            .collect::<Vec<_>>();
+        sorted.sort_by_key(|p| (&p.group, &p.name));
+        let mut prev = None;
+        for p in sorted {
+            let id = p.id.clone();
+            if prev != Some(&p.group) {
+                prev = Some(&p.group);
+                list = list.child(
+                    text(
+                        if p.group.is_empty() {
+                            l("未分组", "Ungrouped")
+                        } else {
+                            p.group.as_str()
+                        },
+                        t.ink_muted,
+                    )
+                    .truncate(),
+                );
+            }
+            list = list.child(
+                Button::new(format!("broker-{id}"))
+                    .ghost()
+                    .w_full()
+                    .disabled(busy)
+                    .child(
+                        text(
+                            p.name.clone(),
+                            if b.selected.as_ref() == Some(&p.id) {
+                                t.accent
+                            } else {
+                                t.ink
+                            },
+                        )
+                        .truncate(),
+                    )
+                    .on_click(cx.listener(move |a, _, w, cx| {
+                        a.broker_edit(Edit::Open(Some(id.clone())), w, cx)
+                    })),
+            );
+        }
+        if b.profiles.is_empty() {
+            list = list.child(text(
+                l("暂无已保存的连接", "No saved connections"),
+                t.ink_muted,
+            ))
+        }
+        body = body.child(
+            pane(t)
+                .w(px(if ui.wide_ports { 218. } else { 174. }))
+                .flex_shrink_0()
+                .child(
+                    text(l("连接管理", "Connections"), t.ink)
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD),
+                )
+                .child(
+                    Input::new(&b.query)
+                        .aria_label(l("搜索连接", "Search connections"))
+                        .prefix(Icon::new(IconId::Search).size(px(14.))),
+                )
+                .child(edit(
+                    "mqtt-new",
+                    l("+ 新建连接", "+ New"),
+                    || Edit::Open(None),
+                    cx,
+                ))
+                .child(list),
+        )
+    }
+    let mut main = stack().flex_1().min_h_0();
+    let mut form = stack()
+        .id("mqtt-editor")
+        .flex_1()
+        .overflow_y_scroll()
+        .gap_3()
+        .pr_1();
+    let ca = e.values[3].1.clone();
+    let file = Button::new("mqtt-pem")
+        .label(l("浏览…", "Browse…"))
+        .disabled(busy)
+        .on_click(cx.listener(move |_, _, _, cx| {
+            let result = cx.prompt_for_paths(PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: None,
+            });
+            let ca = ca.clone();
+            cx.spawn(async move |this, cx| {
+                if let Ok(Ok(Some(paths))) = result.await
+                    && let Some(path) = paths.first()
+                {
+                    let _ = this.update(cx, |app, cx| {
+                        if let Some(ed) = app.devices_ui.editors.get_mut(&("mqtt", 0))
+                            && ed.values[3].1 == ca
+                        {
+                            let v = path.to_string_lossy().into_owned();
+                            app.devices_ui.network.as_mut().unwrap().ca_pick = Some(v);
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }));
+    let title = row()
+        .child(
+            edit(
+                "mqtt-library",
+                if b.open {
+                    l("收起列表", "Hide list")
+                } else {
+                    l("连接列表", "Profiles")
+                },
+                || Edit::Toggle,
+                cx,
+            )
+            .ghost(),
+        )
+        .child(
+            text(l("连接配置", "Connection configuration"), t.ink)
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD),
+        );
+    let mut name = row()
+        .child(input(&b.name, l("名称", "Name"), busy, t))
+        .child(fixed(l("协议", "Protocol"), "MQTT 3.1.1", t))
+        .child(fixed(l("传输", "Transport"), "TLS", t));
+    if ui.wide_ports {
+        name = name.child(input(&b.group, l("分组", "Group"), busy, t))
+    }
+    let mut basic = pane(t)
+        .gap_3()
+        .flex_shrink_0()
+        .child(
+            row()
+                .child(input(&e.values[0].1, l("主机 *", "Host *"), busy, t))
+                .child(div().w(px(112.)).child(input(
+                    &e.values[1].1,
+                    l("端口 *", "Port *"),
+                    busy,
+                    t,
+                ))),
+        )
+        .child(name);
+    if !ui.wide_ports {
+        basic = basic.child(input(&b.group, l("分组", "Group"), busy, t))
+    }
+    basic = basic
+        .child(
+            row()
+                .items_end()
+                .child(input(&e.values[2].1, "Client ID *", busy, t))
+                .child(
+                    edit(
+                        "mqtt-refresh",
+                        l("重新生成", "Generate"),
+                        || Edit::Refresh,
+                        cx,
+                    )
+                    .h(px(34.)),
+                ),
+        )
+        .child(
+            row()
+                .items_end()
+                .child(input(
+                    &e.values[3].1,
+                    l("CA 证书路径 *", "CA certificate path *"),
+                    busy,
+                    t,
+                ))
+                .child(file.h(px(34.))),
+        );
+    form = form
+        .child(text(l("基本信息", "Basic information"), t.ink))
+        .child(basic)
+        .child(
+            edit(
+                "mqtt-more",
+                if b.advanced {
+                    l("认证与心跳  ▴", "Authentication & heartbeat  ▴")
+                } else {
+                    l("认证与心跳  ▾", "Authentication & heartbeat  ▾")
+                },
+                || Edit::More,
+                cx,
+            )
+            .ghost(),
+        );
+    if b.advanced {
+        form = form.child(
+            pane(t)
+                .flex_shrink_0()
+                .child(
+                    row()
+                        .child(fixed(
+                            l("账户认证", "Authentication"),
+                            l("暂不支持", "Unavailable"),
+                            t,
+                        ))
+                        .child(fixed("Keep Alive", "0 s", t))
+                        .child(fixed("Clean Session", l("开启", "On"), t)),
+                )
+                .child(text(
+                    l(
+                        "手动连接和订阅 · MQTT 5 与遗嘱暂不可用",
+                        "Manual connect and subscribe · MQTT 5 and Will unavailable",
+                    ),
+                    t.ink_muted,
+                )),
+        )
+    }
+    main = main.child(title).child(form);
+    if b.blocked {
+        main = main.child(text(
+            l(
+                "本地配置不可读，已禁止覆盖",
+                "Profiles unavailable; overwriting disabled",
+            ),
+            t.danger,
+        ))
+    }
+    if let Some(msg) = net.errors.get(&Route::Mqtt).or(b.status.as_ref()) {
+        main = main.child(text(msg.clone(), t.ink).truncate())
+    }
+    let mut footer = line()
+        .flex_shrink_0()
+        .border_t_1()
+        .border_color(rgb(t.line))
+        .pt_2();
+    if b.selected.is_some() {
+        footer = footer
+            .child(edit("mqtt-copy", l("复制", "Duplicate"), || Edit::Copy, cx))
+            .child(
+                edit(
+                    "mqtt-delete",
+                    if b.deleting {
+                        l("确认删除", "Confirm delete")
+                    } else {
+                        l("删除", "Delete")
+                    },
+                    || Edit::Delete,
+                    cx,
+                )
+                .disabled(busy || b.blocked),
+            )
+    }
+    let p = e.snapshot(cx);
+    let other = ui
+        .mock
+        .sessions
+        .iter()
+        .find(|(_, s)| s.kind == "mqtt" && s.online && same_mqtt_identity(&s.profile, &p))
+        .map(|(&id, _)| id);
+    footer = footer
+        .child(div().flex_1())
+        .child(edit("mqtt-save", l("保存", "Save"), || Edit::Save, cx).disabled(busy || b.blocked))
+        .child(
+            Button::new("network-connect")
+                .with_variant(ButtonVariant::Primary)
+                .label(if other.is_some() {
+                    l("切到会话", "Show session")
+                } else if busy {
+                    l("连接中…", "Connecting…")
+                } else {
+                    l("连接", "Connect")
+                })
+                .disabled(busy)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if let Some(id) = other {
+                        app.devices_ui.select_tab("mqtt", Some(id));
+                        cx.notify()
+                    } else {
+                        app.connect_network(Route::Mqtt, false, cx)
+                    }
+                })),
+        );
+    body.child(main.child(footer))
+        .p_3()
+        .size_full()
+        .into_any_element()
+}
+
+#[derive(Default, Debug)]
+pub(super) struct View {
+    pub(super) snapshot: MqttSnapshot,
+    paused: Option<Vec<Arc<MqttMessage>>>,
+    clear: u64,
+    dir: u8,
+    topic: Option<String>,
+    collapsed: Option<bool>,
+    logs: bool,
+    reverse: bool,
+    selected: Option<u64>,
+    pub(super) json: bool,
+    pub(super) confirm_empty: Option<String>,
+    pub(super) aliases: HashMap<String, String>,
+}
+fn payload(b: &[u8]) -> String {
+    std::str::from_utf8(b)
+        .map(str::to_owned)
+        .unwrap_or_else(|_| b.iter().map(|v| format!("{v:02X} ")).collect())
+}
+fn short(b: &[u8]) -> String {
+    payload(&b[..b.len().min(100)]).replace(['\r', '\n'], " ")
+}
+fn time(ms: u64) -> String {
+    let s = ms / 1000;
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        s / 3600 % 24,
+        s / 60 % 60,
+        s % 60,
+        ms % 1000
+    )
+}
+fn mutate(app: &mut JanusApp, id: u64, change: impl FnOnce(&mut View), cx: &mut Cx<'_>) {
+    if app.route == Route::Mqtt
+        && app.devices_ui.active_tab("mqtt") == Some(id)
+        && let Some(link) = app
+            .devices_ui
+            .mock
+            .sessions
+            .get_mut(&id)
+            .and_then(|s| s.network.as_mut())
+    {
+        change(&mut link.view);
+        cx.notify()
+    }
+}
+fn matches(m: &MqttMessage, v: &View, q: &str) -> bool {
+    m.sequence > v.clear
+        && (v.dir == 0 || (v.dir == 1) == (m.direction == Direction::Rx))
+        && v.topic.as_ref().is_none_or(|t| *t == m.topic)
+        && (q.is_empty()
+            || m.topic.contains(q)
+            || std::str::from_utf8(&m.payload).is_ok_and(|s| s.contains(q)))
+}
+fn cell(s: impl Into<String>, width: f32, c: u32) -> Div {
+    text(s, c).w(px(width)).flex_shrink_0().truncate()
+}
+fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'_>) -> Div {
+    let l = |zh, eng| tr2(en, zh, eng);
+    let id = s.id;
+    let link = s.network.as_ref().unwrap();
+    let q = value(&f.query, cx);
+    let mut rows = v
+        .paused
+        .as_ref()
+        .unwrap_or(&v.snapshot.messages)
+        .iter()
+        .filter(|m| matches(m, v, &q))
+        .cloned()
+        .collect::<Vec<_>>();
+    if !v.reverse {
+        rows.reverse()
+    }
+    let mut wrap = stack().flex_1().min_h_0().overflow_hidden();
+    let mut header = row();
+    for (i, name) in [l("全部", "All"), l("接收", "RX"), l("发布", "TX")]
+        .into_iter()
+        .enumerate()
+    {
+        header = header.child(
+            Button::new(format!("mqtt-dir-{i}"))
+                .small()
+                .label(name)
+                .with_variant(if v.dir == i as u8 {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .on_click(
+                    cx.listener(move |app, _, _, cx| mutate(app, id, |v| v.dir = i as u8, cx)),
+                ),
+        );
+    }
+    let bar = row()
+        .child(
+            Button::new("mqtt-log")
+                .small()
+                .ghost()
+                .label(if v.logs {
+                    l("消息流", "Messages")
+                } else {
+                    l("日志", "Log")
+                })
+                .on_click(
+                    cx.listener(move |app, _, _, cx| mutate(app, id, |v| v.logs = !v.logs, cx)),
+                ),
+        )
+        .child(
+            text(
+                format!(
+                    "{}  ·  {} {}",
+                    rows.len(),
+                    l("淘汰", "dropped"),
+                    v.snapshot.evicted
+                ),
+                t.ink_muted,
+            )
+            .truncate(),
+        )
+        .child(div().flex_1())
+        .child(
+            Button::new("mqtt-freeze")
+                .small()
+                .ghost()
+                .label(if v.paused.is_some() {
+                    l("恢复显示", "Resume")
+                } else {
+                    l("暂停显示", "Pause")
+                })
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    mutate(
+                        app,
+                        id,
+                        |v| {
+                            v.paused = if v.paused.is_some() {
+                                None
+                            } else {
+                                Some(v.snapshot.messages.clone())
+                            }
+                        },
+                        cx,
+                    )
+                })),
+        )
+        .child(
+            Button::new("mqtt-clear")
+                .small()
+                .ghost()
+                .label(l("清屏", "Clear"))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    mutate(
+                        app,
+                        id,
+                        |v| {
+                            v.clear = v.snapshot.messages.last().map_or(v.clear, |m| m.sequence);
+                            v.selected = None
+                        },
+                        cx,
+                    )
+                })),
+        );
+    wrap = wrap.child(bar);
+    if v.logs {
+        return wrap
+            .child(text(
+                if s.online {
+                    "CONNACK · MQTT 3.1.1 / TLS"
+                } else {
+                    "Disconnected"
+                },
+                t.ink,
+            ))
+            .child(
+                div()
+                    .id("mqtt-log-rows")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .children(
+                        v.snapshot
+                            .subscriptions
+                            .iter()
+                            .map(|name| text(format!("SUBACK · QoS 0 · {name}"), t.ink)),
+                    )
+                    .children(link.error.as_ref().map(|e| text(e.clone(), t.danger))),
+            );
+    }
+    wrap = wrap.child(
+        header.child(
+            div().flex_1().min_w_0().child(
+                Input::new(&f.query)
+                    .aria_label(l("过滤主题或内容", "Filter topic or payload"))
+                    .small(),
+            ),
+        ),
+    );
+    let muted = t.ink_muted;
+    let ink = t.ink;
+    let ok = t.ok;
+    let accent = t.accent;
+    let line = t.line;
+    let headings = row()
+        .px_2()
+        .border_b_1()
+        .border_color(rgb(line))
+        .child(
+            Button::new("mqtt-order")
+                .small()
+                .ghost()
+                .w(px(96.))
+                .label(if v.reverse { "UTC ↑" } else { "UTC ↓" })
+                .on_click(
+                    cx.listener(move |a, _, _, cx| mutate(a, id, |v| v.reverse = !v.reverse, cx)),
+                ),
+        )
+        .child(text(l("主题", "Topic"), muted).flex_1().min_w_0())
+        .child(cell("QoS", 36., muted))
+        .child(cell(l("大小", "Size"), 60., muted))
+        .child(text(l("负载", "Payload"), muted).flex_1().min_w_0());
+    wrap = wrap.child(headings);
+    if rows.is_empty() {
+        return wrap.child(stack().flex_1().justify_center().items_center().child(text(
+            if q.is_empty() && v.topic.is_none() && v.dir == 0 {
+                l(
+                    "暂无消息，订阅后将在此显示",
+                    "No messages yet. Subscribe to receive data.",
+                )
+            } else {
+                l("没有匹配的消息", "No matching messages")
+            },
+            muted,
+        )));
+    }
+    let selected = v
+        .selected
+        .and_then(|seq| rows.iter().find(|m| m.sequence == seq).cloned());
+    let weak = cx.weak_entity();
+    wrap = wrap.child(
+        uniform_list(("mqtt-stream", id), rows.len(), move |range, _, _| {
+            range
+                .map(|i| {
+                    let m = &rows[i];
+                    let tx = m.direction == Direction::Tx;
+                    let seq = m.sequence;
+                    let weak = weak.clone();
+                    row()
+                        .w_full()
+                        .id(("mqtt-row", seq))
+                        .cursor_pointer()
+                        .h(px(36.))
+                        .px_2()
+                        .border_b_1()
+                        .border_color(rgb(line))
+                        .child(cell(time(m.timestamp_ms), 96., muted).text_xs())
+                        .child(
+                            row()
+                                .flex_1()
+                                .child(
+                                    text(
+                                        if tx { "TX" } else { "RX" },
+                                        if tx { accent } else { ok },
+                                    )
+                                    .text_xs(),
+                                )
+                                .child(text(m.topic.clone(), ink).min_w_0().truncate()),
+                        )
+                        .child(cell(if m.retain { "0 R" } else { "0" }, 36., muted))
+                        .child(cell(format!("{} B", m.payload.len()), 60., muted))
+                        .child(text(short(&m.payload), ink).flex_1().min_w_0().truncate())
+                        .on_click(move |_, _, cx| {
+                            let _ = weak.update(cx, |app, cx| {
+                                mutate(
+                                    app,
+                                    id,
+                                    |v| {
+                                        v.selected = if v.selected == Some(seq) {
+                                            None
+                                        } else {
+                                            Some(seq)
+                                        }
+                                    },
+                                    cx,
+                                )
+                            });
+                        })
+                })
+                .collect()
+        })
+        .w_full()
+        .flex_1()
+        .min_h_0(),
+    );
+    if let Some(m) = selected {
+        let topic = m.topic.clone();
+        let input = f.config.clone();
+        wrap = wrap.child(
+            row()
+                .child(text(topic.clone(), ink).flex_1().truncate())
+                .child(
+                    Button::new("mqtt-use")
+                        .small()
+                        .label(l("填入发布主题", "Use topic"))
+                        .on_click(cx.listener(move |_, _, w, cx| set(&input, &topic, w, cx))),
+                )
+                .child(
+                    Button::new("mqtt-copy-body")
+                        .small()
+                        .label(l("复制负载", "Copy payload"))
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(payload(&m.payload)))
+                        }),
+                ),
+        );
+    }
+    wrap
+}
+pub(in super::super) fn session(
+    s: &Session,
+    f: &Fields,
+    t: &Tokens,
+    en: bool,
+    wide: bool,
+    cx: &mut Cx<'_>,
+) -> AnyElement {
+    let l = |zh, eng| tr2(en, zh, eng);
+    let id = s.id;
+    let epoch = s.epoch;
+    let link = s.network.as_ref().unwrap();
+    let v = &link.view;
+    let hidden = v.collapsed.unwrap_or(false);
+    let off = !s.can_send();
+    let toolbar = row()
+        .child(
+            Button::new("mqtt-rail")
+                .small()
+                .ghost()
+                .label(if hidden {
+                    l("订阅 ›", "Topics ›")
+                } else {
+                    l("‹ 收起", "‹ Hide")
+                })
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    mutate(app, id, |v| v.collapsed = Some(!hidden), cx)
+                })),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(Input::new(&f.filter).aria_label(l("订阅精确主题", "Exact topic"))),
+        )
+        .child(text("QoS 0", t.ink_muted))
+        .children(wide.then(|| {
+            div()
+                .w(px(120.))
+                .child(Input::new(&f.folder).aria_label(l("本地别名", "Local alias")))
+        }))
+        .child(
+            action(s, Action::Subscribe, l("+ 订阅", "+ Subscribe"), off, cx)
+                .h(px(34.))
+                .with_variant(ButtonVariant::Primary)
+                .h(px(34.)),
+        )
+        .child(
+            action(
+                s,
+                Action::Connection,
+                if s.online {
+                    l("断开", "Disconnect")
+                } else {
+                    l("已断开", "Offline")
+                },
+                off,
+                cx,
+            )
+            .ghost(),
+        );
+    let mut body = div()
+        .flex()
+        .gap_3()
+        .flex_1()
+        .min_h(px(96.))
+        .overflow_hidden();
+    if !hidden {
+        let mut rail = stack()
+            .w(px(if wide { 208. } else { 146. }))
+            .pr_2()
+            .border_r_1()
+            .border_color(rgb(t.line))
+            .child(
+                Button::new("mqtt-all-topics")
+                    .ghost()
+                    .label(format!(
+                        "{} · {}",
+                        l("全部订阅", "Subscriptions"),
+                        v.snapshot.subscriptions.len()
+                    ))
+                    .on_click(
+                        cx.listener(move |a, _, _, cx| mutate(a, id, |v| v.topic = None, cx)),
+                    ),
+            );
+        let mut items = stack().id("mqtt-subs").flex_1().overflow_y_scroll();
+        for (i, topic) in v.snapshot.subscriptions.iter().enumerate() {
+            let topic = topic.clone();
+            let label = v.aliases.get(&topic).unwrap_or(&topic);
+            let active = v.topic.as_ref() == Some(&topic);
+            items = items.child(
+                Button::new(format!("mqtt-sub-{i}"))
+                    .ghost()
+                    .w_full()
+                    .tooltip(topic.clone())
+                    .child(
+                        text(format!("● {label}"), if active { t.accent } else { t.ink })
+                            .truncate(),
+                    )
+                    .on_click(cx.listener(move |a, _, _, cx| {
+                        mutate(a, id, |v| v.topic = Some(topic.clone()), cx)
+                    })),
+            );
+        }
+        if v.snapshot.subscriptions.is_empty() && v.snapshot.pending.is_empty() {
+            items = items.child(text(l("尚未订阅", "No subscriptions"), t.ink_muted))
+        }
+        rail = rail.child(
+            items.children(
+                v.snapshot
+                    .pending
+                    .iter()
+                    .map(|s| text(format!("… {s}"), t.warn).truncate()),
+            ),
+        );
+        body = body.child(rail);
+    }
+    body = body.child(stream(s, v, t, en, f, cx));
+    let mode = if v.json { 2 } else { u8::from(s.send_hex) };
+    let format = crate::pages::choice::select(
+        format!("mqtt-encoding-{id}"),
+        l("发送格式", "Encoding"),
+        "Text",
+        Some(mode),
+        vec![(0, "Text".into()), (1, "HEX".into()), (2, "JSON".into())],
+        move |a, v, _, cx| {
+            mutate(a, id, |view| view.json = v == 2, cx);
+            if let Some(s) = a.devices_ui.mock.sessions.get_mut(&id) {
+                s.send_hex = v == 1
+            }
+        },
+        cx,
+    );
+    let publisher = row()
+        .border_t_1()
+        .border_color(rgb(t.line))
+        .pt_2()
+        .child(text(l("发布主题", "Publish"), t.ink_muted))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(Input::new(&f.config).aria_label(l("发布主题", "Publish topic"))),
+        )
+        .child(text("QoS 0", t.ink_muted))
+        .child(div().w(px(104.)).child(format))
+        .children(wide.then(|| {
+            Button::new("mqtt-retain")
+                .small()
+                .disabled(true)
+                .label(l("保留", "Retain"))
+                .tooltip(l("当前仅支持非保留消息", "Non-retained messages only"))
+        }))
+        .child(
+            action(
+                s,
+                Action::Send,
+                if v.confirm_empty.as_deref() == Some(f.config.read(cx).value().as_ref())
+                    && f.draft.read(cx).value().is_empty()
+                {
+                    l("确认发空消息", "Send empty?")
+                } else {
+                    l("发送", "Send")
+                },
+                off,
+                cx,
+            )
+            .with_variant(ButtonVariant::Primary)
+            .h(px(34.)),
+        );
+    let keyboard = cx.listener(move |a, ev: &KeyDownEvent, w, cx| {
+        if ev.keystroke.key == "enter" && ev.keystroke.modifiers.control {
+            cx.stop_propagation();
+            w.prevent_default();
+            if !ev.is_held
+                && a.devices_ui
+                    .fields
+                    .get(&id)
+                    .is_some_and(|f| !f.draft.read(cx).is_composing())
+            {
+                a.console_action(id, epoch, Action::Send, w, cx);
+                cx.notify()
+            }
+        }
+    });
+    let mut page = stack().size_full().p_3().overflow_hidden().child(toolbar);
+    if let Some(err) = link
+        .error
+        .as_deref()
+        .or_else(|| (!s.error.is_empty()).then_some(s.error))
+    {
+        page = page.child(text(err, t.danger).truncate())
+    }
+    page.child(body)
+        .child(publisher)
+        .child(
+            div().flex_shrink_0().capture_key_down(keyboard).child(
+                Textarea::new(&f.draft)
+                    .small()
+                    .min_h(px(36.))
+                    .max_h(px(128.))
+                    .aria_label(l("负载，Ctrl+Enter 发送", "Payload · Ctrl+Enter to send")),
+            ),
+        )
+        .into_any_element()
+}
+
+// Explicit, local-only smoke. Never resolves a DNS name or loads a saved profile.
+#[cfg(debug_assertions)]
+impl JanusApp {
+    pub(crate) fn mqtt_probe_step(
+        &mut self,
+        step: &mut usize,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
+    ) -> bool {
+        const TOPIC: &str = "janus/test";
+        const DATA: &str = r#"{"device":"Janus","temperature":23.5}"#;
+        let ui = &mut self.devices_ui;
+        if self.route != Route::Mqtt || self.searching {
+            return false;
+        }
+        let Some(net) = &ui.network else { return false };
+        if let Some(err) = net.errors.get(&Route::Mqtt) {
+            eprintln!("JANUS_MQTT_LOCAL_FAILED {err}");
+            return true;
+        }
+        if net.busy.contains(&Route::Mqtt) {
+            return false;
+        }
+        if *step == 0 || *step == 2 {
+            let port = std::env::var("JANUS_LOCAL_MQTT_PORT")
+                .unwrap()
+                .parse::<u16>()
+                .unwrap();
+            assert!(port > 0);
+            let ca = std::env::var("JANUS_LOCAL_MQTT_CA").unwrap();
+            assert!(std::path::Path::new(&ca).is_file());
+            let client = if *step == 0 { "JanusRx" } else { "JanusTx" };
+            ui.select_tab("mqtt", None);
+            let e = &ui.editors[&("mqtt", 0)];
+            ui.network.as_ref().unwrap().book.as_ref().unwrap().assign(
+                e,
+                [
+                    client.into(),
+                    "Loopback".into(),
+                    "127.0.0.1".into(),
+                    port.to_string(),
+                    client.into(),
+                    ca,
+                ],
+                w,
+                cx,
+            );
+            assert_eq!(e.snapshot(cx).host, "127.0.0.1");
+            self.connect_network(Route::Mqtt, false, cx);
+            *step += 1;
+            return false;
+        }
+        let Some(id) = ui.active_tab("mqtt") else {
+            return false;
+        };
+        let s = &ui.mock.sessions[&id];
+        let epoch = s.epoch;
+        let link = s.network.as_ref().unwrap();
+        let Some(f) = ui.fields.get(&id) else {
+            return false;
+        };
+        match *step {
+            1 => {
+                set(&f.filter, TOPIC, w, cx);
+                self.console_action(id, epoch, Action::Subscribe, w, cx);
+                *step = 4;
+            }
+            4 if link.view.snapshot.subscriptions.iter().any(|t| t == TOPIC) => {
+                *step = 2;
+            }
+            3 => {
+                set(&f.config, TOPIC, w, cx);
+                f.draft.update(cx, |i, cx| i.set_value(DATA, w, cx));
+                self.console_action(id, epoch, Action::Send, w, cx);
+                *step = 5;
+            }
+            5 if link.view.snapshot.messages.iter().any(|m| {
+                m.direction == Direction::Tx
+                    && m.topic == TOPIC
+                    && m.payload.as_ref() == DATA.as_bytes()
+            }) =>
+            {
+                let rx = ui
+                    .mock
+                    .sessions
+                    .iter()
+                    .find(|(_, s)| s.kind == "mqtt" && s.profile.client == "JanusRx")
+                    .unwrap()
+                    .0;
+                ui.select_tab("mqtt", Some(*rx));
+                *step = 6;
+                cx.notify()
+            }
+            6 if link.view.snapshot.messages.iter().any(|m| {
+                m.direction == Direction::Rx
+                    && m.topic == TOPIC
+                    && m.payload.as_ref() == DATA.as_bytes()
+            }) =>
+            {
+                eprintln!(
+                    "JANUS_MQTT_LOCAL_OK two TLS clients, SUBACK, matching TX/RX topic and {} bytes",
+                    DATA.len()
+                );
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mqttx_direction_filter_search_and_clear_do_not_confuse_echo() {
+        let mut v = View::default();
+        let m = MqttMessage {
+            sequence: 9,
+            topic: "a/b".into(),
+            timestamp_ms: 0,
+            direction: Direction::Rx,
+            retain: false,
+            payload: Arc::from(&b"sample"[..]),
+        };
+        assert!(matches(&m, &v, "amp"));
+        assert!(!matches(&m, &v, "absent"));
+        v.dir = 2;
+        assert!(!matches(&m, &v, ""));
+        v.dir = 1;
+        v.topic = Some("a".into());
+        assert!(!matches(&m, &v, ""));
+        v.topic = None;
+        v.clear = 9;
+        assert!(!matches(&m, &v, ""));
+    }
+    #[test]
+    fn mqttx_preview_preserves_binary_and_utc() {
+        assert_eq!(payload(&[255, 128]), "FF 80 ");
+        assert_eq!(time(86400045), "00:00:00.045");
+    }
+}

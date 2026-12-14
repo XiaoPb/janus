@@ -546,7 +546,7 @@ impl DeviceWorkspace {
             TextareaState::new(w, cx)
                 .auto_grow(1, COMPOSER_MAX_ROWS)
                 .soft_wrap(true)
-                .submit_on_enter(true)
+                .submit_on_enter(!(fixture.hardware && k == "mqtt"))
                 .placeholder("输入发送内容")
         });
         let filter = cx.new(|cx| {
@@ -559,8 +559,13 @@ impl DeviceWorkspace {
             })
         });
         let config = cx.new(|cx| InputState::new(w, cx).default_value(fixture.applied.clone()));
-        let folder =
-            cx.new(|cx| InputState::new(w, cx).default_value(fixture.recording.folder.clone()));
+        let folder = cx.new(|cx| {
+            InputState::new(w, cx).default_value(if k == "mqtt" && fixture.hardware {
+                String::new()
+            } else {
+                fixture.recording.folder.clone()
+            })
+        });
         cx.subscribe_in(
             &draft,
             w,
@@ -573,6 +578,7 @@ impl DeviceWorkspace {
                     cx.notify();
                 }
                 if let InputEvent::PressEnter { shift, .. } = event
+                    && !(k == "mqtt" && ui.network.is_some())
                     && ui.active_tab(k) == Some(id)
                     && let Some(s) = ui.mock.sessions.get(&id).filter(|s| {
                         s.panel.is_none() && should_send(*shift, input.read(cx).is_composing())
@@ -588,7 +594,13 @@ impl DeviceWorkspace {
             },
         )
         .detach();
-        let query = cx.new(|cx| InputState::new(w, cx).placeholder("查找 · TX / RX / 文本 / HEX"));
+        let query = cx.new(|cx| {
+            InputState::new(w, cx).placeholder(if k == "mqtt" && fixture.hardware {
+                "过滤主题或内容 / Filter"
+            } else {
+                "查找 · TX / RX / 文本 / HEX"
+            })
+        });
         cx.subscribe(&query, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify()
@@ -3189,7 +3201,7 @@ fn terminal(
         }
         page = page.child(routes);
     } else if let Some(link) = &s.network {
-        page = link.controls(page, s, f, t, en, cx);
+        page = link.controls(page, t);
     } else if s.kind == "mqtt" {
         page =
             page.child(
@@ -3600,6 +3612,16 @@ pub fn render_workspace_with_tokens(
     if let Some(id) = ui.active_tab(k)
         && let (Some(s), Some(fields)) = (ui.mock.sessions.get(&id), ui.fields.get(&id))
     {
+        if k == "mqtt" && s.network.is_some() {
+            return network::mqtt::session(
+                s,
+                fields,
+                &t,
+                language == Language::English,
+                ui.wide_ports,
+                cx,
+            );
+        }
         return terminal(
             TerminalType::applied(preferences, cx),
             s,
@@ -3609,6 +3631,9 @@ pub fn render_workspace_with_tokens(
             ui.composer_probe.as_ref(),
             cx,
         );
+    }
+    if k == "mqtt" && ui.network.is_some() {
+        return network::mqtt::landing(ui, &t, language == Language::English, cx);
     }
     landing(ui, k, &t, language == Language::English, cx)
 }

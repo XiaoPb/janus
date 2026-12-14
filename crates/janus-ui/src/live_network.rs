@@ -1,5 +1,7 @@
 //! Real data adapters for the same discovery cards, session tabs and terminal as R6.
 //! Only explicit actions initiate I/O. A submitted request is not a wire event.
+#[path = "live_mqtt.rs"]
+pub(super) mod mqtt;
 use super::*;
 use crate::{Direction, Route};
 use janus_services::{Control, NetworkTarget, ScanDevice, SendRequest, SessionKey, TransportEvent};
@@ -11,7 +13,8 @@ pub(crate) struct Link {
     pub(crate) label: String,
     error: Option<String>,
     pending: BTreeMap<u64, String>,
-    subscribed: Vec<String>,
+    view: mqtt::View,
+    profile_id: Option<String>,
     close_tab: bool,
     gh: Option<janus_services::GhStats>,
 }
@@ -73,6 +76,8 @@ struct Scan {
 pub(super) struct Network {
     busy: HashSet<Route>,
     errors: HashMap<Route, String>,
+    book: Option<mqtt::Book>,
+    ca_pick: Option<String>,
     scan: Scan,
 }
 fn defaults(k: &str) -> Profile {
@@ -166,20 +171,13 @@ impl Link {
             label,
             error: None,
             pending: Default::default(),
-            subscribed: vec![],
+            view: Default::default(),
+            profile_id: None,
             close_tab: false,
             gh: None,
         }
     }
-    pub(super) fn controls(
-        &self,
-        mut page: Div,
-        s: &Session,
-        f: &Fields,
-        t: &Tokens,
-        en: bool,
-        cx: &mut Cx<'_>,
-    ) -> Div {
+    pub(super) fn controls(&self, mut page: Div, t: &Tokens) -> Div {
         if let Some(gh) = &self.gh {
             page = page.child(terminal_row().child(text(
                 format!(
@@ -188,64 +186,6 @@ impl Link {
                 ),
                 t.ink_muted,
             )));
-        }
-        if s.kind == "mqtt" {
-            let filter = if en { "Filter" } else { "订阅主题" };
-            let topic = if en { "Publish" } else { "发布主题" };
-            page = page.child(
-                terminal_row()
-                    .child(
-                        control_group()
-                            .child(text(filter, t.ink_muted))
-                            .child(
-                                div()
-                                    .w(px(190.))
-                                    .child(Input::new(&f.filter).aria_label(filter)),
-                            )
-                            .child(action(
-                                s,
-                                Action::Subscribe,
-                                if en { "Subscribe" } else { "订阅" },
-                                !s.online || s.disconnect_after_flush,
-                                cx,
-                            )),
-                    )
-                    .child(
-                        control_group()
-                            .child(text(topic, t.ink_muted))
-                            .child(
-                                div()
-                                    .w(px(190.))
-                                    .child(Input::new(&f.config).aria_label(topic)),
-                            )
-                            .child(text(
-                                if en {
-                                    "QoS 0 · exact · no retain"
-                                } else {
-                                    "QoS 0 · 精确主题 · 不保留"
-                                },
-                                t.ink_muted,
-                            )),
-                    ),
-            );
-            if !self.pending.is_empty() || !self.subscribed.is_empty() {
-                page = page.child(
-                    div()
-                        .id(("live-subscriptions", s.id))
-                        .max_h(px(72.))
-                        .overflow_y_scroll()
-                        .children(
-                            self.pending
-                                .iter()
-                                .map(|(id, name)| text(format!("#{id} · {name} …"), t.ink_muted)),
-                        )
-                        .children(
-                            self.subscribed
-                                .iter()
-                                .map(|name| text(format!("SUBACK · {name} · QoS 0"), t.ok)),
-                        ),
-                );
-            }
         }
         if let Some(e) = &self.error {
             page = page.child(text(e.clone(), t.danger).px_3());
@@ -296,12 +236,11 @@ impl DeviceWorkspace {
                 );
             }
             TransportEvent::CommandCompleted { request_id, result } => {
-                let Some(name) = link.pending.remove(&request_id) else {
+                let Some(_name) = link.pending.remove(&request_id) else {
                     return false;
                 };
-                match result {
-                    Ok(()) => link.subscribed.push(name),
-                    Err(e) => link.error = Some(e.to_string()),
+                if let Err(e) = result {
+                    link.error = Some(e.to_string())
                 }
             }
             TransportEvent::Error(e) | TransportEvent::SendFailed { error: e, .. } => {
@@ -314,7 +253,8 @@ impl DeviceWorkspace {
                     self.close_tab(k, key.session_id);
                 } else {
                     link.pending.clear();
-                    link.subscribed.clear();
+                    link.view.snapshot.subscriptions.clear();
+                    link.view.snapshot.pending.clear();
                     link.error.get_or_insert(reason);
                     s.lost();
                     s.disconnect_after_flush = false;
@@ -443,6 +383,25 @@ impl JanusApp {
         if k != "ble" {
             ui.editors.entry((k, 0)).or_insert_with(|| editor(k, w, cx));
         }
+        if k == "mqtt" {
+            let net = ui.network.as_mut().unwrap();
+            net.book.get_or_insert_with(|| mqtt::Book::new(w, cx));
+            if let Some(v) = net.ca_pick.take() {
+                ui.editors[&(k, 0)].values[3]
+                    .1
+                    .update(cx, |s, cx| s.set_value(v, w, cx));
+            }
+            if let Some(id) = ui.active_tab(k)
+                && let Some(link) = ui
+                    .mock
+                    .sessions
+                    .get_mut(&id)
+                    .and_then(|s| s.network.as_mut())
+                && let Some(snapshot) = self.service.mqtt_snapshot(link.key)
+            {
+                link.view.snapshot = snapshot;
+            }
+        }
         if let Some(id) = ui.active_tab(k) {
             if !ui.fields.contains_key(&id)
                 && let Some(s) = ui.mock.sessions.remove(&id)
@@ -450,7 +409,9 @@ impl JanusApp {
                 ui.create_fields(&s, w, cx);
                 ui.mock.sessions.insert(id, s);
             }
-            ui.sync_log(k, &self.preferences, w, cx);
+            if k != "mqtt" {
+                ui.sync_log(k, &self.preferences, w, cx);
+            }
         }
     }
     pub(crate) fn close_network(&mut self, id: u64, close_tab: bool) {
@@ -619,6 +580,17 @@ impl JanusApp {
                 return;
             }
         };
+        let profile_id = net
+            .book
+            .as_ref()
+            .filter(|_| k == "mqtt")
+            .and_then(|b| b.selected.clone());
+        let profile_name = net
+            .book
+            .as_ref()
+            .filter(|_| k == "mqtt")
+            .map(|b| b.name(cx))
+            .filter(|s| !s.is_empty());
         net.busy.insert(route);
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -654,11 +626,12 @@ impl JanusApp {
                             String::new()
                         };
                         let label = if k == "mqtt" {
-                            format!("{} · {}", p.client, endpoint)
+                            profile_name.unwrap_or_else(|| format!("{} · {}", p.client, endpoint))
                         } else {
                             endpoint
                         };
                         s.network = Some(Link::new(key, label));
+                        s.network.as_mut().unwrap().profile_id = profile_id;
                         s.configure(p);
                         let prefs = app.preferences.applied();
                         s.scroll = prefs.scroll;
@@ -730,7 +703,7 @@ impl JanusApp {
                         return;
                     }
                     let link = s.network.as_mut().unwrap();
-                    if link.subscribed.contains(&topic)
+                    if link.view.snapshot.subscriptions.contains(&topic)
                         || link.pending.values().any(|v| v == &topic)
                     {
                         s.error = "Already subscribed or pending / 已订阅或等待确认";
@@ -738,6 +711,10 @@ impl JanusApp {
                     }
                     match self.service.execute(key, Control::Subscribe(topic.clone())) {
                         Ok(id) => {
+                            let alias = f.folder.read(cx).value().trim().to_owned();
+                            if !alias.is_empty() {
+                                link.view.aliases.insert(topic.clone(), alias);
+                            }
                             link.pending.insert(id, topic);
                             link.error = None;
                         }
@@ -749,7 +726,26 @@ impl JanusApp {
                     s.applied = topic.clone();
                 }
                 let value = f.draft.read(cx).value().to_string();
-                let bytes = match s.validated_payload(epoch, &value) {
+                let view = &mut s.network.as_mut().unwrap().view;
+                if k == "mqtt"
+                    && view.json
+                    && serde_json::from_str::<serde_json::Value>(&value).is_err()
+                {
+                    s.error = "无效 JSON / Invalid JSON";
+                    return;
+                }
+                let empty = k == "mqtt" && value.is_empty();
+                if empty && view.confirm_empty.as_deref() != Some(&topic) {
+                    view.confirm_empty = Some(topic.clone());
+                    s.error = "再次点击确认空消息 / Confirm empty payload";
+                    return;
+                }
+                view.confirm_empty = None;
+                let bytes = match if empty {
+                    Ok(Vec::new())
+                } else {
+                    s.validated_payload(epoch, &value)
+                } {
                     Ok(v) => v,
                     Err(e) => {
                         s.error = e;
@@ -1167,9 +1163,14 @@ mod tests {
         assert!(!ui.observe_network(other, ack.clone()));
         assert!(ui.observe_network(key, ack.clone()));
         assert!(!ui.observe_network(key, ack));
-        assert_eq!(
-            ui.mock.sessions[&1].network.as_ref().unwrap().subscribed,
-            ["sensor/1"]
+        // L2 alone owns the confirmed list. Command completion clears the local request, never invents a subscription.
+        assert!(
+            ui.mock.sessions[&1]
+                .network
+                .as_ref()
+                .unwrap()
+                .pending
+                .is_empty()
         );
         assert!(ui.observe_network(
             key,
@@ -1179,7 +1180,17 @@ mod tests {
         ));
         assert!(!ui.observe_network(key, packet(Direction::Rx)));
         let s = &ui.mock.sessions[&1];
-        assert!(!s.online && !s.can_send() && s.network.as_ref().unwrap().subscribed.is_empty());
+        assert!(
+            !s.online
+                && !s.can_send()
+                && s.network
+                    .as_ref()
+                    .unwrap()
+                    .view
+                    .snapshot
+                    .subscriptions
+                    .is_empty()
+        );
         ui.mock
             .sessions
             .get_mut(&2)
