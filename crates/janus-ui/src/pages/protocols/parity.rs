@@ -241,28 +241,14 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens) -> Div {
     stack()
         .w_full()
         .gap_3()
-        .child(
-            row()
-                .justify_between()
-                .child(
-                    div().flex_1().min_w_0().child(page_header(
-                        w("协议库", "Protocol library"),
-                        Some(
-                            w(
-                                "实时绑定只读，暂不支持从此处切换协议。",
-                                "Live bindings are read-only. Editing is not available here.",
-                            )
-                            .into(),
-                        ),
-                        &t,
-                    )),
-                )
-                .child(
-                    Button::new("protocol-manage")
-                        .label(w("配置设备绑定", "Configure binding"))
-                        .disabled(true),
-                ),
-        )
+        .child(page_header(
+            w(
+                "当前协议绑定（只读）",
+                "Current protocol bindings (read-only)",
+            ),
+            None,
+            &t,
+        ))
         .child(panel(t).child(list))
         .child(
             row()

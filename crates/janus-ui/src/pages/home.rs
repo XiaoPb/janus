@@ -382,10 +382,22 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(word("暂无最近记录", "No recent items")),
                 )
-                .child(div().text_sm().text_color(rgb(t.ink_muted)).child(word(
-                    "打开文件或创建连接后，可从这里继续。",
-                    "Open a file or connect a device to continue here later.",
-                )))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(t.ink_muted))
+                        .child(if app.is_mock() {
+                            word(
+                                "打开文件或创建连接后，可从这里继续。",
+                                "Open a file or connect a device to continue here later.",
+                            )
+                        } else {
+                            word(
+                                "创建连接后，可从这里继续。",
+                                "Connect a device to continue here later.",
+                            )
+                        }),
+                )
                 .children(example_link),
         );
     }
