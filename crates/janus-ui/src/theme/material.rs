@@ -15,13 +15,15 @@ pub enum Material {
     MicaAlt,
     /// An opaque, app-rendered refraction tint, not OS blur.
     Glass,
+    /// Unblurred Windows DirectComposition, explicit selection only.
+    Transparent,
 }
 
 impl Material {
     /// Get the default material configuration
     pub fn default_config(&self) -> MaterialConfig {
         match self {
-            Material::Solid | Material::Glass => MaterialConfig {
+            Material::Solid | Material::Glass | Material::Transparent => MaterialConfig {
                 title_bar_opacity: 1.0,
                 sidebar_opacity: 1.0,
                 status_bar_opacity: 1.0,
@@ -60,6 +62,7 @@ impl Material {
             Material::Mica => "Mica",
             Material::MicaAlt => "Mica Alt",
             Material::Glass => "Glass",
+            Material::Transparent => "Transparent",
         }
     }
 
@@ -70,6 +73,7 @@ impl Material {
             Material::Acrylic => "Semi-transparent with blur",
             Material::Mica => "Desktop background transparency",
             Material::MicaAlt => "Less transparent variant",
+            Material::Transparent => "Unblurred transparent frame",
             Material::Glass => "In-app gradient and rim lighting",
         }
     }
@@ -81,7 +85,7 @@ impl Material {
             Material::Acrylic => "Medium",
             Material::Mica => "Higher",
             Material::MicaAlt => "Higher",
-            Material::Glass => "Low",
+            Material::Glass | Material::Transparent => "Low",
         }
     }
 
@@ -92,6 +96,7 @@ impl Material {
             Material::Acrylic => "Modern devices, Windows 11 style",
             Material::Mica => "High-end devices, immersive experience",
             Material::MicaAlt => "Sidebars, menus",
+            Material::Transparent => "Windows frame only",
             Material::Glass => "Opaque in-app glass",
         }
     }
@@ -103,12 +108,13 @@ impl Material {
 }
 
 // Stable on-disk indices; do not derive these from the enum declaration.
-pub(crate) const PICKER: [Material; 5] = [
+pub(crate) const PICKER: [Material; 6] = [
     Material::Solid,
     Material::Mica,
     Material::Acrylic,
     Material::MicaAlt,
     Material::Glass,
+    Material::Transparent,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +123,8 @@ enum Provider {
     AppGlass,
     #[cfg(windows)]
     SystemRequested(u8),
+    #[cfg(windows)]
+    DirectAlpha(u8),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +143,8 @@ enum Fallback {
     Remote,
     #[cfg(windows)]
     ConfirmAcrylic,
+    #[cfg(windows)]
+    ConfirmTransparent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,7 +166,7 @@ pub(crate) fn resolve(index: usize, high_contrast: bool) -> Resolution {
         Solid => None,
         _ if high_contrast => Some(Fallback::HighContrast),
         Glass => None,
-        Mica | MicaAlt | Acrylic => Some(Fallback::CompositionUnverified),
+        Mica | MicaAlt | Acrylic | Transparent => Some(Fallback::CompositionUnverified),
     };
     let effective = if fallback.is_some() { Solid } else { requested };
     let provider = if effective == Glass {
@@ -217,10 +227,16 @@ impl Resolution {
     /// contrast floor computed for the actual shell in the native provider.
     pub(crate) fn with_tint(self, active: bool, opacity: u8) -> Self {
         #[cfg(windows)]
-        if active && let Provider::SystemRequested(alpha) = self.provider {
+        if active
+            && let Provider::SystemRequested(alpha) | Provider::DirectAlpha(alpha) = self.provider
+        {
             let coat = 179 + opacity.min(100) / 5;
             return Self {
-                provider: Provider::SystemRequested(alpha.max(coat)),
+                provider: if self.effective == Material::Transparent {
+                    Provider::DirectAlpha(alpha.max(coat))
+                } else {
+                    Provider::SystemRequested(alpha.max(coat))
+                },
                 ..self
             };
         }
@@ -233,6 +249,16 @@ impl Resolution {
         match (self.fallback, self.provider, en) {
             (Some(Fallback::HighContrast), _, false) => "高对比度下使用纯色，保留材质选择。",
             (Some(Fallback::HighContrast), _, true) => "High contrast uses Solid. Choice retained.",
+            #[cfg(windows)]
+            (Some(Fallback::ConfirmTransparent), _, false) => "重新选择透明以显示后方内容",
+            #[cfg(windows)]
+            (Some(Fallback::ConfirmTransparent), _, true) => {
+                "Reselect Transparent to reveal windows behind."
+            }
+            #[cfg(windows)]
+            (None, Provider::DirectAlpha(_), false) => "窗口框架透出后方内容，不模糊。",
+            #[cfg(windows)]
+            (None, Provider::DirectAlpha(_), true) => "Transparent frame, no desktop blur.",
             #[cfg(windows)]
             (Some(Fallback::ConfirmAcrylic), _, false) => "请重新选择亚克力以启用桌面模糊",
             #[cfg(windows)]
@@ -286,7 +312,7 @@ impl Resolution {
     // Keep all workspace, overlay and status tokens exactly as configured.
     pub(crate) fn shell_tokens(self, t: crate::ui::Tokens) -> crate::ui::Tokens {
         #[cfg(windows)]
-        if let Provider::SystemRequested(alpha) = self.provider {
+        if let Provider::SystemRequested(alpha) | Provider::DirectAlpha(alpha) = self.provider {
             return native::shell_tokens(t, alpha);
         }
         t
@@ -298,7 +324,7 @@ impl Resolution {
             return t.shell_backdrop();
         }
         #[cfg(windows)]
-        if let Provider::SystemRequested(alpha) = self.provider {
+        if let Provider::SystemRequested(alpha) | Provider::DirectAlpha(alpha) = self.provider {
             // Diagnostics only. Compare the exact same RGB against the unmodified
             // system material, rather than comparing two unrelated gradients.
             let alpha = if probe_enabled() {
@@ -450,14 +476,15 @@ mod tests {
                 Material::Mica,
                 Material::Acrylic,
                 Material::MicaAlt,
-                Material::Glass
+                Material::Glass,
+                Material::Transparent
             ]
         );
         for (i, requested) in PICKER.into_iter().enumerate() {
             let result = resolve(i, false);
             assert_eq!(result.requested, requested);
             assert_eq!(resolve(i, true).effective, Material::Solid);
-            assert_eq!(result.fallback.is_some(), (1..=3).contains(&i));
+            assert_eq!(result.fallback.is_some(), matches!(i, 1..=3 | 5));
             assert_eq!(
                 result.effective,
                 if i == 4 {

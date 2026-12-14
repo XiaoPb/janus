@@ -276,12 +276,24 @@ pub(super) fn picker(
     cx: &mut Context<JanusApp>,
 ) -> AnyElement {
     let names: &[&'static str] = match (material, en) {
-        (true, true) => &["Solid", "Mica", "Acrylic", "Mica Alt", "Glass"],
-        (true, false) => &["纯色", "Mica", "Acrylic", "Mica Alt", "玻璃"],
+        (true, true) => &[
+            "Solid",
+            "Mica",
+            "Acrylic",
+            "Mica Alt",
+            "Glass",
+            "Transparent",
+        ],
+        (true, false) => &["纯色", "Mica", "Acrylic", "Mica Alt", "玻璃", "透明"],
         (false, true) => &["Compact", "Standard", "Comfortable"],
         (false, false) => &["紧凑", "标准", "舒适"],
     };
     let v = &p.state.draft;
+    let names = if material && !cfg!(windows) {
+        &names[..5]
+    } else {
+        names
+    };
     let idx = if material {
         v.material
     } else {
@@ -298,6 +310,7 @@ pub(super) fn picker(
     choice(id, title, names, idx, cx, move |p, i| {
         if material {
             p.state.draft.material = i;
+            p.state.draft.native_transparent = i == 5;
             p.state.draft.native_acrylic = crate::theme::material::PICKER.get(i)
                 == Some(&crate::theme::material::Material::Acrylic);
         } else {
@@ -715,7 +728,7 @@ mod tests {
     #[test]
     fn material_roundtrip_preserves_requested_index() {
         let mut v = Values::default();
-        for index in 0..=4 {
+        for index in 0..crate::theme::material::PICKER.len() {
             v.material = index;
             assert!(
                 v.validate(super::super::preferences::Section::Appearance)
@@ -727,7 +740,7 @@ mod tests {
                 index
             );
         }
-        v.material = 5;
+        v.material = crate::theme::material::PICKER.len();
         assert!(
             v.validate(super::super::preferences::Section::Appearance)
                 .is_err()

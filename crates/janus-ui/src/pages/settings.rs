@@ -166,6 +166,7 @@ impl Preferences {
             v.material = index;
             v.contrast = high;
             v.native_acrylic = !legacy && index == 2;
+            v.native_transparent = !legacy && index == 5;
         }
         true
     }

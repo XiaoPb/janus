@@ -62,9 +62,16 @@ fn fixture(id: &str) -> Option<Fixture> {
         _ => {
             let slug = id.strip_prefix("settings-material-")?;
             let name = slug.strip_suffix("-hc").unwrap_or(slug);
-            let index = ["solid", "mica", "acrylic", "mica-alt", "glass"]
-                .iter()
-                .position(|&item| item == name)?;
+            let index = [
+                "solid",
+                "mica",
+                "acrylic",
+                "mica-alt",
+                "glass",
+                "transparent",
+            ]
+            .iter()
+            .position(|&item| item == name)?;
             Material(index, slug != name, false)
         }
     })

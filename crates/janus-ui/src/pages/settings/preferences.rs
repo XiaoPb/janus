@@ -89,6 +89,8 @@ pub struct Values {
     // Older snapshots stored only a request, not permission for desktop Acrylic.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native_acrylic: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_transparent: bool,
     #[serde(default = "opaque")]
     pub opacity: u8,
     pub reduce: bool,
@@ -153,6 +155,7 @@ impl Default for Values {
             size: 14,
             material: crate::theme::material::DEFAULT_INDEX,
             native_acrylic: false,
+            native_transparent: false,
             opacity: opaque(),
             reduce: false,
             dark_gray: false,
@@ -229,6 +232,7 @@ impl Values {
                 size,
                 material,
                 native_acrylic,
+                native_transparent,
                 opacity,
                 reduce,
                 dark_gray,

@@ -98,6 +98,7 @@ impl Family {
             "mica_alt" => Material::MicaAlt,
             "acrylic" => Material::Acrylic,
             "glass" => Material::Glass,
+            "transparent" => Material::Transparent,
             _ => anyhow::bail!("material: unknown material"),
         })
     }

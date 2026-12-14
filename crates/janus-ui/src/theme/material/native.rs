@@ -78,8 +78,8 @@ impl Capabilities {
     }
 }
 
-fn allowed_target(material: Material, high: bool, acrylic: bool) -> Option<i32> {
-    if high || (!acrylic && material == Material::Acrylic) {
+fn allowed_target(material: Material, high: bool, consent: bool) -> Option<i32> {
+    if high || (!consent && matches!(material, Material::Acrylic | Material::Transparent)) {
         return None;
     }
     target(material)
@@ -87,6 +87,7 @@ fn allowed_target(material: Material, high: bool, acrylic: bool) -> Option<i32> 
 
 fn target(material: Material) -> Option<i32> {
     match material {
+        Material::Transparent => Some(DWMSBT_NONE.0),
         Material::Mica => Some(DWMSBT_MAINWINDOW.0),
         Material::Acrylic => Some(DWMSBT_TRANSIENTWINDOW.0),
         Material::MicaAlt => Some(DWMSBT_TABBEDWINDOW.0),
@@ -193,9 +194,9 @@ impl State {
         if !set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, key.dark.into()) {
             return false;
         }
-        // Both variants request an alpha clear. For desktop Acrylic override
+        // Both variants request an alpha clear. For Acrylic and plain transparency override
         // the preliminary Mica attribute synchronously before the next paint;
-        // never use Blurred (legacy private ACCENT policy).
+        // never use Blurred or Transparent (legacy private ACCENT policy).
         window.set_background_appearance(if key.target == DWMSBT_TABBEDWINDOW.0 {
             Appearance::MicaAltBackdrop
         } else {
@@ -210,16 +211,23 @@ impl Backdrop {
     pub(crate) fn sync(
         &mut self,
         window: &Window,
-        (index, acrylic): (usize, bool),
+        (index, consent): (usize, bool),
         high: bool,
         opacity: u8,
         t: &Tokens,
         dark: bool,
     ) {
         let mut base = resolve(index, high);
-        let desired = allowed_target(base.requested, high, acrylic || super::probe_enabled());
+        let desired = allowed_target(
+            base.requested,
+            high,
+            consent || (base.requested == Material::Acrylic && super::probe_enabled()),
+        );
         if !high && base.requested == Material::Acrylic && desired.is_none() {
             base.fallback = Some(Fallback::ConfirmAcrylic);
+        }
+        if !high && base.requested == Material::Transparent && desired.is_none() {
+            base.fallback = Some(Fallback::ConfirmTransparent);
         }
         let Ok(handle) = HasWindowHandle::window_handle(window) else {
             self.resolved = Some(base);
@@ -252,7 +260,11 @@ impl Backdrop {
                 set(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE.0);
             }
             self.native.checked = Some((Instant::now(), key));
-            self.resolved = (base.fallback == Some(Fallback::ConfirmAcrylic)).then_some(base);
+            self.resolved = matches!(
+                base.fallback,
+                Some(Fallback::ConfirmAcrylic | Fallback::ConfirmTransparent)
+            )
+            .then_some(base);
             return;
         }
         if self.native.checked.is_some_and(|(at, previous)| {
@@ -283,7 +295,11 @@ impl Backdrop {
         self.resolved = Some(if accepted {
             Resolution {
                 effective: base.requested,
-                provider: Provider::SystemRequested(key.alpha),
+                provider: if base.requested == Material::Transparent {
+                    Provider::DirectAlpha(key.alpha)
+                } else {
+                    Provider::SystemRequested(key.alpha)
+                },
                 fallback: None,
                 ..base
             }
@@ -304,20 +320,20 @@ impl Backdrop {
 mod tests {
     use super::*;
     #[test]
-    fn only_acrylic_requires_explicit_confirmation() {
+    fn desktop_revealing_materials_require_explicit_confirmation() {
         for consent in [false, true] {
             assert_eq!(
                 super::super::PICKER.map(|m| allowed_target(m, true, consent)),
-                [None; 5]
+                [None; 6]
             );
         }
         assert_eq!(
             super::super::PICKER.map(|m| allowed_target(m, false, false)),
-            [None, Some(2), None, Some(4), None]
+            [None, Some(2), None, Some(4), None, None]
         );
         assert_eq!(
             super::super::PICKER.map(|m| allowed_target(m, false, true)),
-            [None, Some(2), Some(3), Some(4), None]
+            [None, Some(2), Some(3), Some(4), None, Some(1)]
         );
     }
 
@@ -392,7 +408,7 @@ mod tests {
     fn mapping_and_tint_are_bounded() {
         assert_eq!(
             super::super::PICKER.map(target),
-            [None, Some(2), Some(3), Some(4), None]
+            [None, Some(2), Some(3), Some(4), None, Some(1)]
         );
         for mut t in [Tokens::LIGHT, Tokens::DARK] {
             for opacity in [0, 50, 100] {
