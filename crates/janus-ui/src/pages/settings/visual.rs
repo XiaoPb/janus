@@ -29,15 +29,34 @@ fn section_icon(section: Section) -> IconId {
         About => IconId::Info,
     }
 }
+// GPUI already reports logical pixels. Resizing the outer rail must not
+// change the Settings navigation or mutate the current category or draft.
+fn compact_rail(viewport: Pixels) -> bool {
+    viewport < px(1040.)
+}
+pub(super) fn rail_width(viewport: Pixels) -> Pixels {
+    if compact_rail(viewport) {
+        px(56.)
+    } else {
+        px(208.)
+    }
+}
 #[inline(never)]
-pub(super) fn rail(locale: &'static str, t: Tokens, state: &Drafts, cx: &mut Cx<'_>) -> Div {
+pub(super) fn rail(
+    locale: &'static str,
+    t: Tokens,
+    state: &Drafts,
+    viewport_width: Pixels,
+    cx: &mut Cx<'_>,
+) -> Div {
+    use gpui_kit::component::tooltip::Tooltip;
+    let compact = compact_rail(viewport_width);
     let mut nav = div()
         .flex()
         .flex_col()
-        .gap_2()
-        .p_2()
-        .pt_3()
-        .w(px(if locale == "en" { 196. } else { 174. }))
+        .gap(px(2.))
+        .p(px(8.))
+        .w_full()
         .flex_shrink_0()
         .bg(rgb(t.background))
         .rounded_md();
@@ -50,19 +69,25 @@ pub(super) fn rail(locale: &'static str, t: Tokens, state: &Drafts, cx: &mut Cx<
         };
         let mut item = div()
             .id(("preference", i))
+            .relative()
             .flex()
-            .gap_2()
+            .flex_shrink_0()
+            .gap(px(10.))
             .items_center()
             .h(px(35.))
-            .px_1()
+            .when(compact, |s| s.justify_center())
+            .when(!compact, |s| s.px(px(12.)))
+            .border_1()
+            .border_color(rgba(0))
             .rounded_md()
             .text_size(gpui_kit::rems(13. / 14.))
-            .role(Role::Button)
+            .role(Role::Tab)
+            .aria_selected(selected)
             .aria_label(title)
             .tab_index(0)
             .cursor_pointer()
             .hover(move |s| s.bg(rgb(t.surface_hover)))
-            .focus(move |s| s.border_1().border_color(rgb(t.accent)))
+            .focus_visible(move |s| s.border_color(rgb(t.focus_ring())))
             .on_click(cx.listener(move |app, _, _, cx| select(app, section, cx)))
             .on_key_down(cx.listener(move |app, event: &KeyDownEvent, _, cx| {
                 if active_key(event) {
@@ -71,24 +96,41 @@ pub(super) fn rail(locale: &'static str, t: Tokens, state: &Drafts, cx: &mut Cx<
                 }
             }))
             .child(
-                div()
-                    .w(px(2.))
-                    .h(px(17.))
-                    .rounded_full()
-                    .bg(rgb(if selected { t.accent } else { t.background })),
+                glyph(
+                    section_icon(section),
+                    if selected { t.accent } else { t.ink_muted },
+                )
+                .flex_shrink_0(),
             )
-            .child(glyph(
-                section_icon(section),
-                if selected { t.accent } else { t.ink_muted },
-            ))
-            .child(title);
+            .when(!compact, |s| {
+                s.child(div().min_w_0().truncate().child(title))
+            })
+            .tooltip(move |w, cx| Tooltip::new(title).build(w, cx));
         if selected {
             item = item
                 .bg(rgb(t.accent_soft))
                 .font_weight(FontWeight::SEMIBOLD)
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(3.))
+                        .top(px(8.))
+                        .w(px(2.))
+                        .h(px(17.))
+                        .rounded_full()
+                        .bg(rgb(t.accent)),
+                );
         }
         if state.dirty(section) {
-            item = item.child(div().size(px(5.)).rounded_full().bg(rgb(t.accent)))
+            item = item.child(
+                div()
+                    .absolute()
+                    .right(px(3.))
+                    .top(px(4.))
+                    .size(px(5.))
+                    .rounded_full()
+                    .bg(rgb(t.accent)),
+            )
         }
         nav = nav.child(item);
     }
@@ -1402,6 +1444,27 @@ mod material_tests {
             assert!(title.contains("Preview") && hint.contains("Composition unverified"));
             let (title, hint) = material_status(&draft, &draft, false);
             assert!(title.contains("当前") && hint.contains("透明合成") && hint.contains("纯色"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod rail_tests {
+    use super::{px, rail_width};
+
+    #[test]
+    fn settings_rail_uses_logical_window_breakpoint_in_both_directions() {
+        for (logical, expected) in [
+            (1041., 208.),
+            (1040., 208.),
+            (1039., 56.),
+            (880., 56.),
+            (1040., 208.),
+        ] {
+            assert_eq!(rail_width(px(logical)), px(expected));
+        }
+        for (physical, expected) in [(1299., 56.), (1300., 208.)] {
+            assert_eq!(rail_width(px(physical / 1.25)), px(expected));
         }
     }
 }

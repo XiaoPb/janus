@@ -195,9 +195,9 @@ impl JanusApp {
             Route::Tools => self.with_page_context(|context| {
                 pages::tools::render(context, pages::workspace_width(self, window), cx)
             }),
-            Route::Settings => {
-                self.with_page_context(|context| pages::settings::render(context, cx))
-            }
+            Route::Settings => self.with_page_context(|context| {
+                pages::settings::render(context, window.viewport_size().width, cx)
+            }),
         };
         div()
             .id(("workspace", self.route as usize))

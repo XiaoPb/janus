@@ -450,7 +450,11 @@ fn labels(locale: &str, key: &'static str) -> &'static str {
     }
 }
 
-pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyElement {
+pub fn render(
+    context: &PageContext<'_>,
+    viewport_width: Pixels,
+    cx: &mut Context<JanusApp>,
+) -> AnyElement {
     let locale = context.locale();
     let l = move |key: &'static str| labels(locale, key);
     let t = &context.tokens;
@@ -459,7 +463,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
     let v = &state.draft;
     let section = state.section;
     // The page receives applied tokens; never blend draft opacity twice.
-    let nav = visual::rail(locale, *t, state, cx);
+    let nav = visual::rail(locale, *t, state, viewport_width, cx);
     let mut body = if matches!(section, Terminal | Connection | Plot | Storage) {
         visual::group(t)
     } else {
@@ -911,7 +915,16 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
         .child(
             div()
                 .id("settings-rail-scroll")
+                .w(visual::rail_width(viewport_width))
+                .role(Role::TabList)
+                .aria_label(visual::word(
+                    locale == "en",
+                    "设置分类",
+                    "Settings categories",
+                ))
                 .flex_shrink_0()
+                .border_r_1()
+                .border_color(rgb(t.line))
                 .min_h_0()
                 .overflow_y_scroll()
                 .child(nav),
