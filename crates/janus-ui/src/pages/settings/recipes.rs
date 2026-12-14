@@ -1,4 +1,5 @@
-//! Bundled recipes expand into explicit v1 fields; never infer identity from saved colors.
+//! The legacy v1 catalog supplies hues only. Do not infer or apply a mode from a tint.
+#[cfg(test)]
 use super::Values;
 use std::sync::OnceLock;
 
@@ -103,10 +104,18 @@ pub(super) fn all() -> &'static [Recipe] {
     })
 }
 
+// Reuse only the color of a bundled recipe, never its mode, accent
+// selection, contrast preference, or previously saved custom RGB.
+pub(super) fn tint_rgb(id: &str, fallback: u32) -> u32 {
+    all()
+        .iter()
+        .find(|r| r.id == id)
+        .and_then(|r| r.background)
+        .unwrap_or(fallback)
+}
+
+#[cfg(test)]
 impl Recipe {
-    pub(super) fn label(&self, en: bool) -> &str {
-        if en { &self.en } else { &self.zh }
-    }
     pub(super) fn stage(&self, v: &mut Values) {
         if self.id == "custom" {
             v.custom_accent = Some(v.accent_rgb());

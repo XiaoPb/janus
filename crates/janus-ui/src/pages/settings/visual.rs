@@ -521,7 +521,7 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
     ] {
         strip = strip.child(preview(i, name, v, t, cx));
     }
-    let theme = group(&t).child(strip).child(preset_grid(p, en, t, cx));
+    let theme = group(&t).child(strip);
     let size = div()
         .flex()
         .items_center()
@@ -573,7 +573,7 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
         .flex()
         .flex_col()
         .gap_2()
-        .child(caption(w("主题预设", "Theme presets")))
+        .child(caption(w("主题模式", "Theme mode")))
         .child(theme)
         .child(caption(w("颜色与背景", "Colors and background")))
         .child(custom_colors(p, en, t, cx))
@@ -944,98 +944,6 @@ fn step_size(inc: bool, cx: &mut Cx<'_>) -> Button {
             cx.notify()
         }))
 }
-#[inline(never)]
-fn preset_grid(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
-    let v = &p.state.draft;
-    let mut grid = div().flex().flex_col().gap_1().pb_2();
-    // Keep three short rows at the minimum window size. The entire tile,
-    // including its sample, is the same keyboard and pointer hit target.
-    for (row_index, recipes) in recipes::all().chunks(3).enumerate() {
-        let mut row = div().flex().gap_2();
-        for (col, recipe) in recipes.iter().enumerate() {
-            let label = recipe.label(en);
-            let mut sample = v.clone();
-            recipe.stage(&mut sample);
-            let selected = sample == *v;
-            let mode = crate::resolve_theme(
-                sample.theme_mode(),
-                if t.ink == Tokens::DARK.ink {
-                    ThemeMode::Dark
-                } else {
-                    ThemeMode::Light
-                },
-            );
-            let preview = sample.appearance_tokens(Tokens::for_theme(mode));
-            let choose = move |app: &mut JanusApp, cx: &mut Cx<'_>| {
-                let p = &mut app.preferences;
-                recipe.stage(&mut p.state.draft);
-                p.edits.clear(1);
-                p.edits.clear(2);
-                p.state.note = None;
-                cx.notify()
-            };
-            row = row.child(
-                div()
-                    .id(("preset", 3 * row_index + col))
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(36.))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(if selected { t.accent } else { t.line }))
-                    .bg(rgb(if selected { t.accent_soft } else { t.surface }))
-                    .role(Role::RadioButton)
-                    .aria_label(label)
-                    .aria_selected(selected)
-                    .cursor_pointer()
-                    .tab_index(0)
-                    .focus(move |s| s.border_color(rgb(t.ink)))
-                    .hover(move |s| s.border_color(rgb(t.accent)))
-                    .on_click(cx.listener(move |app, _, _, cx| choose(app, cx)))
-                    .on_key_down(cx.listener(move |app, e: &KeyDownEvent, _, cx| {
-                        if active_key(e) {
-                            choose(app, cx);
-                            cx.stop_propagation()
-                        }
-                    }))
-                    .child(
-                        div()
-                            .w(px(25.))
-                            .h(px(22.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(rgb(preview.background))
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(rgb(preview.line))
-                            .child(
-                                div()
-                                    .h(px(5.))
-                                    .w(px(15.))
-                                    .bg(rgb(preview.accent))
-                                    .rounded_sm(),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(gpui_kit::rems(12. / 14.))
-                            .child(label),
-                    ),
-            );
-        }
-        grid = grid.child(row);
-    }
-    grid
-}
-
 #[inline(never)]
 fn custom_colors(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
     let w = |a, b| word(en, a, b);

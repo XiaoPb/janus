@@ -40,6 +40,7 @@ pub enum Tint {
     Lilac,
     Sand,
     Rose,
+    Slate,
     Custom,
 }
 

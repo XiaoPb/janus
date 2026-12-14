@@ -1,7 +1,7 @@
 use super::preferences::Tint;
 use super::*;
 
-const TINTS: [Tint; 9] = [
+const TINTS: [Tint; 10] = [
     Tint::Default,
     Tint::Accent,
     Tint::Workspace,
@@ -10,6 +10,7 @@ const TINTS: [Tint; 9] = [
     Tint::Lilac,
     Tint::Sand,
     Tint::Rose,
+    Tint::Slate,
     Tint::Custom,
 ];
 
@@ -22,8 +23,9 @@ pub(super) fn tint_picker(p: &Preferences, en: bool, cx: &mut Context<JanusApp>)
             "Mist blue",
             "Jade",
             "Lilac",
-            "Sand",
+            "Amber",
             "Rose",
+            "Slate",
             "Custom",
         ]
     } else {
@@ -34,8 +36,9 @@ pub(super) fn tint_picker(p: &Preferences, en: bool, cx: &mut Context<JanusApp>)
             "雾蓝",
             "青玉",
             "丁香",
-            "浅砂",
+            "琥珀",
             "蔷薇",
+            "岩灰",
             "自定义",
         ]
     };
@@ -106,11 +109,12 @@ impl Values {
         }
         Some(match self.tint_choice() {
             Tint::Accent => self.accent_rgb(),
-            Tint::Mist => 0x5284b9,
-            Tint::Jade => 0x369678,
-            Tint::Lilac => 0x9862bb,
-            Tint::Sand => 0xc4914a,
+            Tint::Mist => recipes::tint_rgb("azure", 0x5284b9),
+            Tint::Jade => recipes::tint_rgb("jade", 0x369678),
+            Tint::Lilac => recipes::tint_rgb("violet", 0x9862bb),
+            Tint::Sand => recipes::tint_rgb("amber", 0xc4914a),
             Tint::Rose => 0xc65778,
+            Tint::Slate => recipes::tint_rgb("slate", 0x31363e),
             Tint::Custom => self.custom_background.unwrap_or(0x808080),
             _ => return None,
         })
@@ -280,6 +284,34 @@ pub(super) fn picker(
 #[cfg(test)]
 mod tests {
     use super::{Appearance, Tokens, Values};
+    #[test]
+    fn named_tints_are_distinct_and_independent_of_theme_mode() {
+        use super::Tint;
+        let mut colors = std::collections::HashSet::new();
+        let mut v = Values {
+            theme: 2,
+            material: 3,
+            custom_accent: Some(0xaabbcc),
+            custom_background: Some(0xccbb00),
+            ..Values::default()
+        };
+        for tint in [
+            Tint::Mist,
+            Tint::Jade,
+            Tint::Lilac,
+            Tint::Sand,
+            Tint::Rose,
+            Tint::Slate,
+        ] {
+            v.tint = Some(tint);
+            let coat = v.tinted_shell(v.appearance_tokens(Tokens::DARK));
+            assert!(colors.insert(coat.background));
+            assert_eq!(
+                (v.theme, v.material, v.accent_rgb(), v.custom_background),
+                (2, 3, 0xaabbcc, Some(0xccbb00))
+            );
+        }
+    }
     #[test]
     fn tint_snapshot_apply_discard_and_legacy_rgb() {
         use super::{Drafts, MemoryOnly, Tint};
