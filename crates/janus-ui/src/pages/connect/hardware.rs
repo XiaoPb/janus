@@ -44,7 +44,16 @@ impl JanusApp {
         ui.mock
             .sessions
             .retain(|id, _| self.live_configs.contains_key(id));
-        ui.fields.retain(|id, _| self.live_configs.contains_key(id));
+        ui.fields.retain(|id, fields| {
+            let keep = self.live_configs.contains_key(id);
+            if !keep
+                && let Some(r) = fields.capture.take()
+                && r.has_attempt()
+            {
+                ui.detached.insert(*id, r);
+            }
+            keep
+        });
         if self.route != crate::Route::Uart {
             return;
         }
@@ -137,6 +146,14 @@ impl JanusApp {
         s.max_lines = prefs.lines.max(1) as usize;
         s.max_bytes = (prefs.mib.max(1) as usize).saturating_mul(1024 * 1024);
         self.devices_ui.create_fields(&s, w, cx);
+        if let Some(f) = self.devices_ui.fields.get_mut(&id) {
+            f.capture = Some(capture::Capture::new(
+                port,
+                &prefs.path,
+                prefs.raw,
+                prefs.text,
+            ));
+        }
         self.devices_ui.mock.sessions.insert(id, s);
         self.devices_ui.select_tab("uart", Some(id));
     }
@@ -194,6 +211,14 @@ impl JanusApp {
                     .update(cx, |input, cx| input.set_value(String::new(), w, cx));
             }
             Action::Connection => self.close_live(id),
+            Action::Choose(_) | Action::Record => {
+                if s.panel == Some(Panel::Recorder)
+                    && let Some(rec) = ui.fields.get_mut(&id).and_then(|f| f.capture.as_mut())
+                {
+                    rec.dispatch(id, a, &mut self.service);
+                }
+            }
+            Action::Recorder | Action::Dismiss => ui.action(id, epoch, a, w, cx),
             Action::Pause
             | Action::Clear
             | Action::Extra
@@ -247,6 +272,9 @@ impl JanusApp {
             .border_1()
             .border_color(rgb(t.line))
             .bg(rgb(t.surface));
+        for r in ui.detached.values().rev() {
+            form = form.child(r.summary(&t, en));
+        }
         if let Some(picker) = &ui.port_picker {
             let label = if en { "Serial port" } else { "串口" };
             form = form.child(

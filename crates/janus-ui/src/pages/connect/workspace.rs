@@ -23,6 +23,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "capture.rs"]
+mod capture;
 #[path = "hardware.rs"]
 mod hardware;
 #[path = "profile_form.rs"]
@@ -105,6 +107,7 @@ struct LogTools {
     snapshot: Option<(usize, String)>,
 }
 struct Fields {
+    capture: Option<capture::Capture>,
     repeat_open: bool,
     interval: Entity<InputState>,
     repeat: Option<repeat::Run>,
@@ -159,6 +162,7 @@ impl MockDefaults {
 pub struct DeviceWorkspace {
     mock: Mock,
     hardware_port: Option<String>,
+    detached: BTreeMap<u64, capture::Capture>,
     editors: BTreeMap<(&'static str, usize), Editor>,
     wide_ports: bool,
     port_picker: Option<uart_picker::Picker>,
@@ -557,6 +561,7 @@ impl DeviceWorkspace {
         self.fields.insert(
             id,
             Fields {
+                capture: None,
                 repeat_open: false,
                 interval,
                 repeat: None,
@@ -1704,12 +1709,8 @@ fn landing(
 }
 fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) -> Button {
     let (id, epoch) = (s.id, s.epoch);
-    let disabled = disabled
-        || (s.hardware
-            && matches!(
-                a,
-                Action::Recorder | Action::Config | Action::Repeat | Action::Preview
-            ));
+    let disabled =
+        disabled || (s.hardware && matches!(a, Action::Config | Action::Repeat | Action::Preview));
     let button = Button::new(format!("terminal-{id}-{a:?}")).small();
     let icon = match a {
         Action::Pause => Some(if s.paused.is_some() {
@@ -2236,6 +2237,8 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                         .with_variant(ButtonVariant::Primary),
                 ),
         );
+    } else if let Some(capture) = &f.capture {
+        content = content.child(capture.panel(s, t, en, cx));
     } else {
         let r = &s.recording;
         content = content
@@ -2860,7 +2863,12 @@ fn terminal(
         .child(div().flex_1())
         .child(
             control_group()
-                .child(tool(Action::Recorder, "记录", false, cx))
+                .child(tool(
+                    Action::Recorder,
+                    f.capture.as_ref().map_or("记录", |r| r.label(en)),
+                    false,
+                    cx,
+                ))
                 .child(
                     tool(
                         Action::Pause,

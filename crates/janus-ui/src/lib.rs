@@ -761,7 +761,7 @@ impl JanusApp {
         // mock connections publish from their own thread and ignore this.
         self.service.pump();
         let hardware = !self.is_mock();
-        let mut changed = false;
+        let mut changed = hardware && self.poll_captures();
         for event in self.events.try_iter() {
             match event {
                 AppEvent::Connected { device_id, .. } => {
