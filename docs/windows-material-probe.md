@@ -13,3 +13,11 @@
 gpui-component 0.13 的 WindowState::style 会在 Janus 下方绘制不透明的主题背景。若外壳使用相同 RGB，改变其 Alpha 也不会改变最终像素。gpui-base 的 Root 在插件之后应用自身样式，因此仅在 Windows 探针窗口将 Root 的背景覆盖为透明，不改共享主题。看到 `JANUS_BACKDROP_PROBE kit_root=transparent` 只表示已设置覆盖，不能证明合成成功。
 
 复验时等待该标记及页面稳定。在同一窗口、相同主题和焦点下，对比纯色、Mica、Mica Alt、Acrylic、再回纯色。1024×720 逻辑尺寸下取标题空白区 (222,12) 到 (290,36)，按实际 DPI 缩放，避开文字、悬停和窗口边缘。记录各通道中位数及回切误差，同时核对不透明工作区。若变化未超过回切误差，仍记为未证实。禁用 DirectComposition 的对照进程和高对比模式须保持不透明回退。移除探针变量重新启动即恢复默认路径。
+
+
+
+### Windows 应用默认材质
+
+2026-12-14 在受支持的 Windows 上将 Mica Alt 作为没有已保存材质选择时的默认值。普通 Windows 构建不需要探针环境变量；非 Windows 默认纯色，Windows 渲染环境不满足条件或启用高对比时实际使用纯色，原选择保留。Mica 与 Acrylic 仍仅上探针，不作为发布默认。设置页提示的是 Windows 是否接受请求，不把它当作像素证明。设置不修改系统主题或壁纸；工作区和状态栏保持不透明。
+
+公开 Win32 合成属性以 Windows 11 build 22621 为 API 支持起点，实测为 build 26300：[微软 DWM 文档](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwm_systembackdrop_type)。不凭 Windows 版本跳过合成能力、可读性或回读检查。
