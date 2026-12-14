@@ -12,6 +12,8 @@ mod function_picker;
 mod local_readout;
 #[path = "register_form.rs"]
 mod register_form;
+#[path = "rpc_clock.rs"]
+mod rpc_clock;
 #[path = "rpc_form.rs"]
 mod rpc_form;
 #[path = "sampling_form.rs"]
@@ -82,6 +84,9 @@ pub(in crate::pages::protocols::live::workspace) fn initialize(
     let binding = tab.lease.binding;
     for r in &page.rows {
         for c in &r.controls {
+            if c.widget == Widget::DateTime {
+                rpc_clock::init(tab, r, win, cx);
+            }
             if c.widget != Widget::Input {
                 continue;
             }
@@ -328,6 +333,7 @@ impl Form<'_> {
             return field.child(function_picker::picker(self.tab, r, c, self.en, cx));
         }
         match c.widget {
+            Widget::DateTime => field.child(rpc_clock::render(q, r, self.en, self.t, cx)),
             // The Kit's shared Select disables its trigger when there are no
             // selectable options. Keep that field visible rather than using text.
             Widget::Select | Widget::Combobox => {

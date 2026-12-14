@@ -115,10 +115,10 @@ pages:
         capability: "gh3036.timestamp"
         wire: "gh_timestamp_set"
         state: "unavailable"
-        note: "时间单位尚未确认。"
-        note_en: "Timestamp units are unverified."
+        note: "清空选择可恢复电脑当前时间。固件时间基准和单位尚未确认，当前仅本地预览。"
+        note_en: "Clear to use computer time. Preview only: firmware epoch and units are unverified."
         controls:
-          - {id: "ts", widget: "input", label: "时间戳", label_en: "Timestamp", bind: "ts", format: "u32"}
+          - {id: "clock", widget: "date_time", label: "本地时间", label_en: "Local time", bind: "clock"}
           - {id: "action", widget: "button", label: "设置", label_en: "Set"}
       - id: "time"
         label: "设置时间"
@@ -126,11 +126,10 @@ pages:
         capability: "gh3036.time"
         wire: "gh_time_set"
         state: "unavailable"
-        note: "时间单位尚未确认，小时偏移为有符号 8 位。"
-        note_en: "Units unverified. The hour offset is signed 8-bit."
+        note: "清空选择可恢复电脑当前时间。固件时间基准和单位尚未确认，当前仅本地预览。"
+        note_en: "Clear to use computer time. Preview only: firmware epoch and units are unverified."
         controls:
-          - {id: "ts", widget: "input", label: "时间戳", label_en: "Timestamp", bind: "ts", format: "u32"}
-          - {id: "hour_offset", widget: "input", label: "时区偏移（小时）", label_en: "Hour offset", bind: "hour_offset", format: "i8"}
+          - {id: "clock", widget: "date_time", label: "本地时间", label_en: "Local time", bind: "clock"}
           - {id: "action", widget: "button", label: "设置", label_en: "Set"}
   - id: "registers"
     title: "寄存器"

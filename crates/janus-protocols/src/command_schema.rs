@@ -116,6 +116,7 @@ impl OutputSource {
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Widget {
+    DateTime,
     Label,
     Input,
     ReadOnly,
@@ -228,6 +229,15 @@ impl WorkspaceSchema {
                 }
                 let mut controls = BTreeSet::new();
                 for c in &row.controls {
+                    if c.widget == Widget::DateTime
+                        && !(chip == Chip::Gh3036
+                            && row.state == RowState::Unavailable
+                            && matches!(row.id.as_str(), "time" | "timestamp")
+                            && c.id == "clock"
+                            && c.bind.as_deref() == Some("clock"))
+                    {
+                        return Err(fail("Local time preview cannot trigger a command"));
+                    }
                     if !valid_identifier(&c.id)
                         || !controls.insert(&c.id)
                         || !text(&c.label, 128)
