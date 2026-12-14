@@ -1,0 +1,272 @@
+//! Explicit BLE operations only. Run synchronous Transport methods on an L2
+//! worker, not on a UI thread. A scan never connects; discovery does.
+use super::{DataPacket, Subscribers, Transport, TransportError as Error, TransportEvent};
+use futures_util::{Stream, StreamExt};
+use janus_core::Direction;
+use std::{
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+use tokio::{
+    sync::{mpsc as channel, oneshot},
+    time::timeout,
+};
+mod native;
+pub use bluest::DeviceId as NativeDeviceId;
+pub use native::NativeBle;
+
+type Result<T> = std::result::Result<T, Error>;
+const LIMIT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Advertisement<I> {
+    pub id: I,
+    pub name: Option<String>,
+    pub rssi: Option<i16>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Path {
+    pub service: u128,
+    pub characteristic: u128,
+}
+#[derive(Debug, Clone, Copy)]
+pub struct Channel {
+    pub path: Path,
+    pub notify: bool,
+    pub write: bool,
+    pub write_without_response: bool,
+}
+#[derive(Clone)]
+pub struct BleConfig<I> {
+    pub id: I,
+    pub rx: Path,
+    pub tx: Path,
+    pub without_response: bool,
+}
+#[allow(async_fn_in_trait)]
+pub trait BleBackend: Send + Sync + 'static {
+    type Id: Clone + Send + 'static;
+    type Connection: Gatt;
+    async fn advertisements(&self) -> Result<impl Stream<Item = Advertisement<Self::Id>> + '_>;
+    async fn connect(&self, id: &Self::Id) -> Result<Self::Connection>;
+}
+#[allow(async_fn_in_trait)]
+pub trait Gatt {
+    async fn discover(&mut self) -> Result<Vec<Channel>>;
+    /// Dropping this stream must revoke the notification subscription.
+    async fn subscribe(&self, rx: Path) -> Result<impl Stream<Item = Result<Vec<u8>>> + '_>;
+    async fn write(&self, tx: Path, data: &[u8], without_response: bool) -> Result<()>;
+    async fn disconnect(self) -> Result<()>;
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum ScanEnd {
+    Cancelled,
+    TimedOut,
+    Ended,
+}
+/// Cancellation includes adapter initialization. A dropped sender cancels too.
+/// Repeated advertisements update RSSI; consumers key by opaque device id.
+pub async fn scan<B: BleBackend>(
+    backend: &B,
+    limit: Duration,
+    stop: oneshot::Receiver<()>,
+    mut found: impl FnMut(Advertisement<B::Id>),
+) -> Result<ScanEnd> {
+    tokio::select! {
+        biased;
+        _=stop=>Ok(ScanEnd::Cancelled),
+        _=tokio::time::sleep(limit)=>Ok(ScanEnd::TimedOut),
+        result=async {
+            let stream=backend.advertisements().await?;
+            tokio::pin!(stream);
+            while let Some(ad)=stream.next().await {
+                found(ad);
+                tokio::task::yield_now().await;
+            }
+            Ok(ScanEnd::Ended)
+        }=>result,
+    }
+}
+async fn bounded<T>(future: impl Future<Output = Result<T>>) -> Result<T> {
+    timeout(LIMIT, future)
+        .await
+        .map_err(|_| Error::Operation("BLE timeout".into()))?
+}
+pub async fn discover<B: BleBackend>(backend: &B, id: &B::Id) -> Result<Vec<Channel>> {
+    let mut conn = bounded(backend.connect(id)).await?;
+    let channels = bounded(conn.discover()).await;
+    let closed = bounded(conn.disconnect()).await;
+    let channels = channels?;
+    closed?;
+    Ok(channels)
+}
+fn validate<I>(channels: &[Channel], cfg: &BleConfig<I>) -> Result<()> {
+    for path in [cfg.rx, cfg.tx] {
+        let mut matches = channels.iter().filter(|c| c.path == path);
+        let Some(c) = matches.next() else {
+            return Err(Error::InvalidConfiguration(
+                "missing GATT characteristic".into(),
+            ));
+        };
+        let writable = if cfg.without_response {
+            c.write_without_response
+        } else {
+            c.write
+        };
+        if matches.next().is_some()
+            || (path == cfg.rx && !c.notify)
+            || (path == cfg.tx && !writable)
+        {
+            return Err(Error::InvalidConfiguration(
+                "ambiguous or incompatible GATT characteristic".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+type Write = (Vec<u8>, mpsc::Sender<Result<()>>);
+struct Worker {
+    commands: channel::Sender<Write>,
+    task: thread::JoinHandle<Result<()>>,
+}
+#[derive(Clone, Default)]
+struct Output {
+    packets: Subscribers<DataPacket>,
+    events: Subscribers<TransportEvent>,
+}
+impl Output {
+    fn packet(&self, direction: Direction, payload: Vec<u8>) {
+        self.packets.publish(&DataPacket {
+            timestamp: Instant::now(),
+            direction,
+            payload,
+        });
+    }
+}
+async fn run<B: BleBackend>(
+    backend: &B,
+    cfg: BleConfig<B::Id>,
+    mut commands: channel::Receiver<Write>,
+    ready: &mut Option<mpsc::Sender<Result<()>>>,
+    out: &Output,
+) -> Result<()> {
+    let mut conn = bounded(backend.connect(&cfg.id)).await?;
+    let result=async {
+        validate(&bounded(conn.discover()).await?,&cfg)?;
+        let rx=bounded(conn.subscribe(cfg.rx)).await?;
+        tokio::pin!(rx);
+        out.events.publish(&TransportEvent::Open);
+        ready.take().unwrap().send(Ok(())).map_err(|_|Error::NotOpen)?;
+        loop {
+            tokio::select! {
+                biased;
+                req=commands.recv()=>{
+                    let Some((bytes,ack))=req else{return Ok(())};
+                    let result=bounded(conn.write(cfg.tx,&bytes,cfg.without_response)).await;
+                    if result.is_ok(){out.packet(Direction::Tx,bytes);}
+                    let _=ack.send(result.clone());
+                    result?;
+                }
+                packet=rx.next()=>out.packet(Direction::Rx,packet.ok_or_else(||Error::Operation("BLE disconnected".into()))??),
+            }
+        }
+    }.await;
+    result.and(bounded(conn.disconnect()).await)
+}
+pub struct BleTransport<B: BleBackend = NativeBle> {
+    backend: std::sync::Arc<B>,
+    cfg: BleConfig<B::Id>,
+    worker: Option<Worker>,
+    out: Output,
+}
+impl<B: BleBackend> BleTransport<B> {
+    pub fn new(backend: B, cfg: BleConfig<B::Id>) -> Self {
+        Self {
+            backend: std::sync::Arc::new(backend),
+            cfg,
+            worker: None,
+            out: Output::default(),
+        }
+    }
+}
+impl<B: BleBackend> Transport for BleTransport<B> {
+    fn open(&mut self) -> Result<()> {
+        if let Some(w) = &self.worker {
+            if !w.task.is_finished() {
+                return Err(Error::AlreadyOpen);
+            }
+            let _ = self.close();
+        }
+        let (commands, rx) = channel::channel(1);
+        let (tx, ready) = mpsc::channel();
+        let backend = self.backend.clone();
+        let cfg = self.cfg.clone();
+        let out = self.out.clone();
+        let task = thread::Builder::new()
+            .name("janus-ble".into())
+            .spawn(move || {
+                let mut signal = Some(tx);
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| Error::OpenFailed(e.to_string()))
+                    .and_then(|rt| rt.block_on(run(&*backend, cfg, rx, &mut signal, &out)));
+                if let Some(tx) = signal {
+                    let _ = tx.send(result.clone());
+                } else {
+                    if let Err(e) = &result {
+                        out.events.publish(&TransportEvent::Error(e.clone()));
+                    }
+                    out.events.publish(&TransportEvent::Disconnected {
+                        reason: result
+                            .as_ref()
+                            .err()
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| "closed".into()),
+                    });
+                }
+                result
+            })
+            .map_err(|e| Error::OpenFailed(e.to_string()))?;
+        self.worker = Some(Worker { commands, task });
+        let result = ready
+            .recv()
+            .unwrap_or_else(|_| Err(Error::OpenFailed("BLE worker exited".into())));
+        if result.is_err() {
+            let _ = self.close();
+        }
+        result
+    }
+    fn send(&mut self, data: &[u8]) -> Result<()> {
+        let w = self.worker.as_ref().ok_or(Error::NotOpen)?;
+        let (tx, rx) = mpsc::channel();
+        w.commands
+            .try_send((data.to_vec(), tx))
+            .map_err(|_| Error::NotOpen)?;
+        rx.recv().map_err(|_| Error::NotOpen)?
+    }
+    fn close(&mut self) -> Result<()> {
+        if let Some(Worker { commands, task }) = self.worker.take() {
+            drop(commands);
+            task.join()
+                .map_err(|_| Error::Operation("BLE worker panicked".into()))??;
+        }
+        Ok(())
+    }
+    fn subscribe(&self) -> mpsc::Receiver<DataPacket> {
+        self.out.packets.subscribe()
+    }
+    fn subscribe_events(&self) -> mpsc::Receiver<TransportEvent> {
+        self.out.events.subscribe()
+    }
+}
+impl<B: BleBackend> Drop for BleTransport<B> {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests;

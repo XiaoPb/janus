@@ -10,3 +10,9 @@ janus-core.workspace = true
 thiserror.workspace = true
 serialport.workspace = true
 parking_lot.workspace = true
+bluest = { version = "0.7.0", optional = true }
+tokio = { version = "1", features = ["rt","time","sync","macros"], optional = true }
+futures-util = { version = "0.3", optional = true }
+
+[features]
+ble-native = ["dep:bluest","dep:tokio","dep:futures-util"]

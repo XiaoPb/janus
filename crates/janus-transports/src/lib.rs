@@ -100,3 +100,6 @@ impl<T: Clone + Send + 'static> Subscribers<T> {
             .retain(|sender| sender.send(value.clone()).is_ok());
     }
 }
+
+#[cfg(feature = "ble-native")]
+pub mod ble;
