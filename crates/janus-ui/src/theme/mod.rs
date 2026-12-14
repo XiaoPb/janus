@@ -8,6 +8,7 @@
 //! - Chart color palettes
 
 pub mod constants;
+pub mod family;
 pub mod legacy;
 pub mod material;
 pub mod presets;

@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "janus",
+  "label": {
+    "zh-CN": "初雪 / 墨夜",
+    "en": "Janus"
+  },
+  "material": "mica_alt",
+  "variants": {
+    "light": {
+      "base": "snow",
+      "accent": "#1265D7",
+      "background": "#EFF3F8"
+    },
+    "dark": {
+      "base": "ink",
+      "accent": "#85BDFF",
+      "background": "#101621"
+    }
+  }
+}

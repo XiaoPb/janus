@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "jade",
+  "label": {
+    "zh-CN": "翡翠",
+    "en": "Jade"
+  },
+  "material": "glass",
+  "variants": {
+    "light": {
+      "base": "snow",
+      "accent": "#00664D",
+      "background": "#E1F4E9"
+    },
+    "dark": {
+      "base": "ink",
+      "accent": "#70E1B4",
+      "background": "#112B24"
+    }
+  }
+}
