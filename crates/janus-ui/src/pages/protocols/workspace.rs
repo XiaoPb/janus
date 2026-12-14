@@ -50,7 +50,21 @@ impl Desk {
     pub(super) fn current(&self) -> Option<&Tab> {
         self.tabs.iter().find(|tab| Some(tab.id) == self.active)
     }
+    pub(super) fn clear_tickets(&mut self) {
+        self.confirm = None;
+        for t in &mut self.tabs {
+            t.queries.reset();
+        }
+    }
+    pub(super) fn disconnect(&mut self, id: u64) {
+        for t in &mut self.tabs {
+            if t.lease.binding.device_id == id {
+                t.queries.reset();
+            }
+        }
+    }
     pub(super) fn open(&mut self, lease: Lease, title: String) {
+        self.clear_tickets();
         if let Some(tab) = self.tabs.iter().find(|tab| tab.lease == lease) {
             self.active = Some(tab.id);
             return;
@@ -89,6 +103,9 @@ impl ProtocolPanel {
     pub(crate) fn select_protocol(&mut self, id: Option<u64>) {
         self.live.preview = None;
         let desk = &mut self.live.desk;
+        if desk.active != id {
+            desk.clear_tickets();
+        }
         desk.active = id.filter(|id| desk.tabs.iter().any(|tab| tab.id == *id));
     }
     pub(crate) fn close_protocol(&mut self, id: u64) {
@@ -131,13 +148,17 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
                     .outline()
                     .label(name)
                     .tooltip(lease.route.clone())
-                    .on_click(cx.listener(move |app, _, _, cx| {
+                    .on_click(cx.listener(move |app, _, window, cx| {
                         if lease.valid(app) {
                             app.protocol_panel.live.preview = None;
                             app.protocol_panel
                                 .live
                                 .desk
                                 .open(lease.clone(), display.clone());
+                            let desk = &mut app.protocol_panel.live.desk;
+                            if let Some(tab) = desk.active.and_then(|id| desk.lookup(id)) {
+                                commands::initialize(tab, window, cx);
+                            }
                             cx.notify();
                         }
                     })),
@@ -188,6 +209,7 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
                     } else if e.desk.confirm.take() == Some(b) {
                         match app.service.unbind_protocol(b) {
                             Ok(raw) => {
+                                e.desk.disconnect(id);
                                 e.applied.remove(&id);
                                 if e.target == Some(b) {
                                     e.target = Some(raw);
@@ -250,6 +272,10 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
             .child(plain(w("会话已失效 · 只读", "Session expired · Read only")))
             .child(commands::history(app, tab, t, cx));
     }
+    let declared = app.service.bound_profile(b).ok();
+    if let Some(profile) = &declared {
+        root = root.child(commands::render(app, tab, profile, t, cx));
+    }
     if b.protocol.id == "gh-uprotocol" {
         root = root.child(
             panel(t)
@@ -257,10 +283,8 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
                 .child(app.function_buttons(b, app.language == Language::English, cx)),
         );
     }
-    if let Ok(profile) = app.service.bound_profile(b) {
-        root = root
-            .child(commands::render(app, tab, &profile, t, cx))
-            .child(capture(app, tab, &profile, t, cx));
+    if let Some(profile) = declared {
+        root = root.child(capture(app, tab, &profile, t, cx));
     }
     if let Ok(s) = app.service.protocol_summary(b) {
         root = root.child(

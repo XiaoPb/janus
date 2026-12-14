@@ -234,7 +234,12 @@ impl Editor {
     }
 }
 impl ProtocolPanel {
+    pub(crate) fn dismiss_previews(&mut self) {
+        self.live.preview = None;
+        self.live.desk.clear_tickets();
+    }
     pub(crate) fn retire_live(&mut self, id: u64) {
+        self.live.desk.disconnect(id);
         self.live.applied.remove(&id);
         if self.live.target.is_some_and(|b| b.device_id == id) {
             self.live.invalidate();
@@ -298,6 +303,7 @@ impl JanusApp {
         }) {
             Err(err) => e.feedback = Some(err),
             Ok(next) => {
+                e.desk.disconnect(b.device_id);
                 e.target = Some(next);
                 e.id = next.protocol.id;
                 if reset {

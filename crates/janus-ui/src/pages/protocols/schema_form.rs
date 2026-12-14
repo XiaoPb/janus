@@ -1,0 +1,542 @@
+//! Data-only form adapter. Executable capabilities are resolved from the bound
+//! profile; wire labels, free text and file paths are never interpreted as commands.
+use super::*;
+use janus_services::command_schema::{self, CommandRow, Control, Page, RowState, Widget};
+
+fn tr(en: bool, zh: &str, english: &str) -> String {
+    if en { english } else { zh }.to_owned()
+}
+fn key(r: &CommandRow, c: &Control) -> String {
+    format!("{}.{}", r.id, c.id)
+}
+impl Queries {
+    fn select_page(&mut self, index: usize) {
+        self.reset();
+        self.page = index;
+    }
+    fn set_choice(&mut self, key: String, value: u32) {
+        self.reset();
+        self.choices.insert(key, value);
+    }
+    fn choice(&self, r: &CommandRow, c: &Control) -> Option<u32> {
+        self.choices
+            .get(&key(r, c))
+            .copied()
+            .or_else(|| c.options.first().map(|o| o.value))
+    }
+    fn kind(&self, r: &CommandRow) -> Option<u8> {
+        let c = r
+            .controls
+            .iter()
+            .find(|c| c.bind.as_deref() == Some("kind"))?;
+        let v = self.choice(r, c)?;
+        c.options
+            .iter()
+            .any(|o| o.value == v)
+            .then_some(v)?
+            .try_into()
+            .ok()
+    }
+    fn eligible(&self, r: &CommandRow, p: &Profile) -> bool {
+        matches!(r.state, RowState::Query | RowState::Preview)
+            && p.commands.iter().any(|cmd| {
+                Some(&cmd.id) == r.capability.as_ref()
+                    && cmd.disabled_reason.is_none()
+                    && self
+                        .kind(r)
+                        .map_or_else(|| cmd.options.is_empty(), |n| cmd.options.contains(&n))
+            })
+    }
+    fn may_send(&self, r: &CommandRow, p: &Profile) -> bool {
+        r.state == RowState::Query && p.protocol == "gh-uprotocol" && self.eligible(r, p)
+    }
+}
+fn current(tab: &Tab) -> Option<&'static Page> {
+    command_schema::builtin(tab.lease.binding.protocol.id)
+        .ok()?
+        .pages
+        .get(tab.queries.page)
+}
+pub(in crate::pages::protocols::live::workspace) fn initialize(
+    tab: &mut Tab,
+    win: &mut Window,
+    cx: &mut Context<JanusApp>,
+) {
+    let Some(page) = current(tab) else { return };
+    let id = tab.id;
+    for r in &page.rows {
+        for c in &r.controls {
+            if c.widget != Widget::Input {
+                continue;
+            }
+            tab.queries.inputs.entry(key(r, c)).or_insert_with(|| {
+                let state = cx.new(|cx| {
+                    InputState::new(win, cx).placeholder(c.format.clone().unwrap_or_default())
+                });
+                cx.subscribe_in(&state, win, move |app, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change)
+                        && let Some(tab) = app.protocol_panel.live.desk.lookup(id)
+                    {
+                        tab.queries.reset();
+                        cx.notify();
+                    }
+                })
+                .detach();
+                state
+            });
+        }
+    }
+}
+
+fn result_value(bind: Option<&str>, bytes: &[u8]) -> Option<String> {
+    match (bind?, bytes) {
+        ("max_len", [len, ..]) => Some(len.to_string()),
+        ("func_mask", [_, a, b, c, d]) => Some(format!("0x{a:02X}{b:02X}{c:02X}{d:02X}")),
+        ("version", x) if !x.is_empty() => Some(
+            std::str::from_utf8(x)
+                .ok()
+                .filter(|s| !s.chars().any(char::is_control))
+                .map(str::to_owned)
+                .unwrap_or_else(|| hex(x)),
+        ),
+        ("data", x) if !x.is_empty() => Some(hex(x)),
+        _ => None,
+    }
+}
+fn readout(q: &Queries, r: &CommandRow, c: &Control, last: Option<&TypedStatus>) -> Option<String> {
+    let (rid, kind) = q.output.get(&r.id)?;
+    if *kind != q.kind(r) {
+        return None;
+    }
+    let s = last
+        .into_iter()
+        .chain(q.previous.iter().map(|(s, _)| s))
+        .find(|s| {
+            s.request_id == *rid
+                && s.phase == TypedPhase::Matched
+                && Some(&s.id) == r.capability.as_ref()
+        })?;
+    result_value(c.bind.as_deref(), s.value.as_deref()?)
+}
+fn activate(
+    app: &mut JanusApp,
+    id: u64,
+    r: &'static CommandRow,
+    confirm: bool,
+    cx: &mut Context<JanusApp>,
+) {
+    let desk = &app.protocol_panel.live.desk;
+    let Some(tab) = desk
+        .current()
+        .filter(|tab| tab.id == id && tab.lease.valid(app))
+    else {
+        return;
+    };
+    if !current(tab).is_some_and(|page| page.rows.iter().any(|other| std::ptr::eq(other, r))) {
+        return;
+    }
+    let b = tab.lease.binding;
+    let Ok(profile) = app.service.bound_profile(b) else {
+        return;
+    };
+    let Some(command) = r.capability.as_deref() else {
+        return;
+    };
+    let Some(tab) = app.protocol_panel.live.desk.lookup(id) else {
+        return;
+    };
+    let q = &mut tab.queries;
+    if !q.eligible(r, &profile) || app.service.capabilities(b.device_id).is_none() {
+        return;
+    }
+    if !confirm {
+        q.reset();
+        q.focus = Some(&r.id);
+        match app.service.prepare_typed(b, command, q.kind(r)) {
+            Ok(ticket) => q.ticket = Some(ticket),
+            Err(err) => q.error = Some(err.to_string()),
+        }
+    } else if q.may_send(r, &profile)
+        && q.focus == Some(r.id.as_str())
+        && q.ticket.as_ref().is_some_and(|ticket| {
+            !ticket.is_expired() && ticket.binding() == b && ticket.id() == command
+        })
+        && let Some(ticket) = q.ticket.take()
+    {
+        let bytes = hex(ticket.bytes());
+        if let Some(s) = app.service.typed_status(b) {
+            q.remember(s);
+        }
+        match app.service.submit_typed(ticket) {
+            Ok(rid) => {
+                q.sent = Some((rid, bytes));
+                q.output.insert(r.id.clone(), (rid, q.kind(r)));
+            }
+            Err(err) => q.error = Some(err.to_string()),
+        }
+    }
+    cx.notify();
+}
+struct Form<'a> {
+    tab: &'a Tab,
+    p: &'a Profile,
+    last: Option<TypedStatus>,
+    en: bool,
+    t: Tokens,
+    blocked: bool,
+}
+impl Form<'_> {
+    fn control(
+        &self,
+        r: &'static CommandRow,
+        c: &'static Control,
+        cx: &mut Context<JanusApp>,
+    ) -> Div {
+        let q = &self.tab.queries;
+        let id = self.tab.id;
+        let k = key(r, c);
+        let label = tr(self.en, &c.label, &c.label_en);
+        let field = div().flex_1().min_w(px(132.));
+        let ident = format!("schema-{id}-{k}");
+        match c.widget {
+            Widget::Select | Widget::Combobox if !c.options.is_empty() => {
+                let opts = c
+                    .options
+                    .iter()
+                    .map(|o| (o.value, tr(self.en, &o.label, &o.label_en)))
+                    .collect();
+                let change = move |app: &mut JanusApp,
+                                   v: u32,
+                                   _: &mut Window,
+                                   cx: &mut Context<JanusApp>| {
+                    if let Some(tab) = app.protocol_panel.live.desk.lookup(id)
+                        && current(tab)
+                            .is_some_and(|page| page.rows.iter().any(|row| std::ptr::eq(row, r)))
+                    {
+                        tab.queries.set_choice(k.clone(), v);
+                        cx.notify();
+                    }
+                };
+                field.child(if c.widget == Widget::Combobox {
+                    crate::pages::choice::searchable_select(
+                        ident,
+                        label.clone(),
+                        label,
+                        q.choice(r, c),
+                        opts,
+                        change,
+                        cx,
+                    )
+                } else {
+                    select(
+                        ident,
+                        label.clone(),
+                        label,
+                        q.choice(r, c),
+                        opts,
+                        change,
+                        cx,
+                    )
+                })
+            }
+            Widget::Input if q.inputs.contains_key(&k) => field.child(
+                row()
+                    .child(hint(label.clone(), self.t).flex_shrink_0())
+                    .child(
+                        div().flex_1().min_w(px(62.)).child(
+                            Input::new(&q.inputs[&k])
+                                .aria_label(label)
+                                .disabled(c.format.as_deref() == Some("path")),
+                        ),
+                    ),
+            ),
+            Widget::ReadOnly => {
+                if let Some(value) = readout(q, r, c, self.last.as_ref()) {
+                    let text = format!("{label} · {value}");
+                    field.child(
+                        Button::new(ident)
+                            .outline()
+                            .w_full()
+                            .tooltip(tr(self.en, "复制结果", "Copy result"))
+                            .child(plain(text).truncate())
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(value.clone()))
+                            })),
+                    )
+                } else {
+                    field.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .px_3()
+                            .min_h(px(34.))
+                            .rounded_md()
+                            .bg(rgb(self.t.surface_hover))
+                            .child(hint(format!("{label} · —"), self.t)),
+                    )
+                }
+            }
+            _ => field.child(hint(label, self.t)),
+        }
+    }
+    fn row(&self, r: &'static CommandRow, cx: &mut Context<JanusApp>) -> Div {
+        let id = self.tab.id;
+        let q = &self.tab.queries;
+        let enabled = q.eligible(r, self.p);
+        let mut middle = row().flex_1().flex_wrap().min_w(px(144.));
+        let mut actions = row().flex_wrap();
+        let note = if self.en { &r.note_en } else { &r.note };
+        for c in &r.controls {
+            if c.widget == Widget::Button {
+                let label = tr(self.en, &c.label, &c.label_en);
+                let action = Button::new(format!("run-{id}-{}", key(r, c)))
+                    .label(label)
+                    .min_w(px(84.))
+                    .disabled(!enabled || self.blocked)
+                    .tooltip(
+                        note.clone()
+                            .unwrap_or_else(|| tr(self.en, "预览编码", "Preview bytes")),
+                    )
+                    .on_click(cx.listener(move |app, _, _, cx| activate(app, id, r, false, cx)));
+                actions = actions.child(if enabled { action.outline() } else { action });
+            } else {
+                middle = middle.child(self.control(r, c, cx));
+            }
+        }
+        let mut line = stack()
+            .gap_1()
+            .py_2()
+            .border_t_1()
+            .border_color(rgb(self.t.line))
+            .child(
+                row()
+                    .flex_wrap()
+                    .child(plain(tr(self.en, &r.label, &r.label_en)).w(px(if self.en {
+                        166.
+                    } else {
+                        128.
+                    })))
+                    .child(middle)
+                    .child(actions),
+            );
+        if let Some(note) = note {
+            line = line.child(hint(note.clone(), self.t));
+        }
+        if !enabled && matches!(r.state, RowState::Preview | RowState::Query) {
+            line = line.child(hint(
+                tr(
+                    self.en,
+                    "当前声明未开放此命令或参数",
+                    "This command or parameter is unavailable in this profile.",
+                ),
+                self.t,
+            ));
+        }
+        if q.focus == Some(r.id.as_str()) {
+            if let Some(ticket) = &q.ticket {
+                let mut preview = row()
+                    .flex_wrap()
+                    .child(hint(
+                        format!(
+                            "TX · {} {} ms · {}",
+                            tr(self.en, "应答超时", "Response timeout"),
+                            ticket.timeout_ms(),
+                            hex(ticket.bytes())
+                        ),
+                        self.t,
+                    ))
+                    .child(div().flex_1());
+                if ticket.is_expired() {
+                    preview = preview.child(hint(
+                        tr(self.en, "已过期，请重新预览", "Expired. Preview again."),
+                        self.t,
+                    ));
+                }
+                if q.may_send(r, self.p) {
+                    preview = preview.child(
+                        Button::new(format!("submit-{id}-{}", r.id))
+                            .primary()
+                            .label(tr(self.en, "确认发送", "Confirm send"))
+                            .disabled(self.blocked || ticket.is_expired())
+                            .on_click(
+                                cx.listener(move |app, _, _, cx| activate(app, id, r, true, cx)),
+                            ),
+                    );
+                }
+                line = line.child(preview);
+            }
+            if let Some(e) = &q.error {
+                line = line.child(plain(e.clone()));
+            }
+        }
+        line
+    }
+}
+pub(in crate::pages::protocols::live::workspace) fn render(
+    app: &JanusApp,
+    tab: &Tab,
+    p: &Profile,
+    t: Tokens,
+    cx: &mut Context<JanusApp>,
+) -> Div {
+    let en = app.language == Language::English;
+    let mut card = panel(t);
+    let Ok(schema) = command_schema::builtin(p.protocol) else {
+        return card.child(hint(
+            tr(en, "暂无可用的命令声明", "No command schema available"),
+            t,
+        ));
+    };
+    let id = tab.id;
+    let mut sections = row().flex_wrap();
+    for (i, page) in schema.pages.iter().enumerate() {
+        let button = Button::new(format!("schema-page-{id}-{}", page.id))
+            .label(tr(en, &page.title, &page.title_en))
+            .on_click(cx.listener(move |app, _, win, cx| {
+                if let Some(tab) = app.protocol_panel.live.desk.lookup(id)
+                    && tab.queries.page != i
+                {
+                    tab.queries.select_page(i);
+                    initialize(tab, win, cx);
+                    cx.notify();
+                }
+            }));
+        sections = sections.child(if i == tab.queries.page {
+            button.primary()
+        } else {
+            button.ghost()
+        });
+    }
+    card = card.child(sections);
+    let last = app.service.typed_status(tab.lease.binding);
+    let blocked = app
+        .service
+        .capabilities(tab.lease.binding.device_id)
+        .is_none()
+        || last
+            .as_ref()
+            .is_some_and(|s| matches!(s.phase, TypedPhase::Queued | TypedPhase::Transmitted));
+    let form = Form {
+        tab,
+        p,
+        last,
+        en,
+        t,
+        blocked,
+    };
+    if let Some(page) = schema.pages.get(tab.queries.page) {
+        for r in &page.rows {
+            card = card.child(form.row(r, cx));
+        }
+    }
+    card.child(history(app, tab, t, cx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn find(protocol: &str, id: &str) -> &'static CommandRow {
+        command_schema::builtin(protocol)
+            .unwrap()
+            .pages
+            .iter()
+            .flat_map(|p| &p.rows)
+            .find(|r| r.id == id)
+            .unwrap()
+    }
+    #[test]
+    fn only_registered_gh_queries_accept_approval() {
+        for protocol in ["gh-uprotocol", "gh-rpc"] {
+            let profile = janus_services::profile::builtin(protocol).unwrap();
+            let schema = command_schema::builtin(protocol).unwrap();
+            let q = Queries::default();
+            let mut enabled = vec![];
+            for r in schema.pages.iter().flat_map(|p| &p.rows) {
+                if q.may_send(r, &profile) {
+                    enabled.push(r.capability.as_deref().unwrap());
+                }
+                if matches!(
+                    r.state,
+                    RowState::Unavailable | RowState::Receive | RowState::Local
+                ) {
+                    assert!(!q.eligible(r, &profile));
+                }
+            }
+            enabled.sort_unstable();
+            if protocol == "gh-uprotocol" {
+                assert_eq!(
+                    enabled,
+                    [
+                        "gh3220.debug_status",
+                        "gh3220.max_len",
+                        "gh3220.opened_func",
+                        "gh3220.version"
+                    ]
+                );
+            } else {
+                assert!(enabled.is_empty());
+                assert!(q.eligible(find(protocol, "version"), &profile));
+            }
+        }
+    }
+    #[test]
+    fn choices_and_page_switches_scope_preview_to_one_device() {
+        let r = find("gh-uprotocol", "version");
+        let c = r
+            .controls
+            .iter()
+            .find(|c| c.bind.as_deref() == Some("kind"))
+            .unwrap();
+        let mut a = Queries::default();
+        let other = Queries::default();
+        a.focus = Some(&r.id);
+        a.set_choice(key(r, c), 10);
+        assert!(a.focus.is_none());
+        assert_eq!(a.kind(r), Some(10));
+        assert_eq!(other.kind(r), Some(1));
+        a.focus = Some(&r.id);
+        a.select_page(1);
+        assert!(a.focus.is_none());
+        assert_eq!(a.kind(r), Some(10));
+        let mut profile = janus_services::profile::builtin("gh-uprotocol").unwrap();
+        a.set_choice(key(r, c), 257);
+        assert!(!a.eligible(r, &profile));
+        profile.commands.clear();
+        assert!(!other.may_send(r, &profile));
+    }
+    #[test]
+    fn readout_requires_matching_request_command_and_argument() {
+        let r = find("gh-uprotocol", "version");
+        let output = r
+            .controls
+            .iter()
+            .find(|c| c.widget == Widget::ReadOnly)
+            .unwrap();
+        let mut q = Queries::default();
+        q.output.insert(r.id.clone(), (12, Some(1)));
+        let mut s = TypedStatus {
+            id: "gh3220.version".into(),
+            request_id: 12,
+            phase: TypedPhase::Matched,
+            elapsed_ms: 9,
+            value: Some(b"v2".to_vec()),
+        };
+        assert_eq!(readout(&q, r, output, Some(&s)).as_deref(), Some("v2"));
+        s.request_id = 13;
+        assert!(readout(&q, r, output, Some(&s)).is_none());
+        s.request_id = 12;
+        s.phase = TypedPhase::Failed;
+        assert!(readout(&q, r, output, Some(&s)).is_none());
+        s.phase = TypedPhase::Matched;
+        s.id = "gh3036.version".into();
+        assert!(readout(&q, r, output, Some(&s)).is_none());
+        s.id = "gh3220.version".into();
+        q.output.insert(r.id.clone(), (12, Some(10)));
+        assert!(readout(&q, r, output, Some(&s)).is_none());
+        assert_eq!(
+            result_value(Some("func_mask"), &[36, 1, 2, 3, 4]).as_deref(),
+            Some("0x01020304")
+        );
+        assert!(result_value(Some("func_mask"), &[1, 2, 3, 4]).is_none());
+    }
+}
