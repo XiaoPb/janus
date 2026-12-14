@@ -522,3 +522,109 @@ fn metadata_does_not_become_a_trace_and_crc_failure_breaks_continuity() {
     assert!(rows[1].gh.unwrap().discontinuity);
     app.disconnect(token.device_id).unwrap();
 }
+
+#[test]
+fn late_channels_outlive_the_window_and_frame_id_is_a_separate_column() {
+    use janus_services::{GH_DEFAULT_FPS, GH_FRAME_ID, gh_field_label};
+    let mut app = AppService::new();
+    let (send, token) = notify_binding(&mut app);
+    send.send(multi(1, 3, 255, false)).unwrap();
+    wait_rows(&mut app, token, 1);
+    let first = app.gh_groups(token).unwrap().remove(0);
+    assert_eq!(first.columns(), ["f1.raw[0]", "f1.raw[1]", GH_FRAME_ID]);
+    send.send([multi(1, 3, 0, true), multi(1, 3, 0, false)].concat())
+        .unwrap();
+    wait_rows(&mut app, token, 3);
+    let grown = app.gh_groups(token).unwrap().remove(0);
+    assert_eq!(grown.revision, first.revision);
+    assert_eq!(grown.fields.len(), 5);
+    assert_eq!(grown.columns().last().unwrap(), "Frame ID");
+    assert_eq!(gh_field_label(1, GH_FRAME_ID).as_deref(), Some("Frame ID"));
+    let batch = app.gh_records(&first, 0).unwrap();
+    let frames = batch
+        .records
+        .iter()
+        .map(|r| r.gh.unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        frames.iter().map(|f| f.frame_id).collect::<Vec<_>>(),
+        [255, 0, 0]
+    );
+    assert_eq!(
+        frames.iter().map(|f| f.discontinuity).collect::<Vec<_>>(),
+        [false, false, true]
+    );
+    assert_eq!(
+        frames
+            .iter()
+            .map(|f| f.relative_seconds(GH_DEFAULT_FPS))
+            .collect::<Vec<_>>(),
+        [Some(0.), Some(0.04), Some(0.08)]
+    );
+    assert_eq!(frames[1].relative_seconds(50.), Some(0.02));
+    assert!(frames[1].device_time().is_none());
+    assert!(frames[1].relative_seconds(0.).is_none());
+    assert!(frames[1].relative_seconds(f64::NAN).is_none());
+    assert_eq!(batch.records[1].time_ms, batch.records[2].time_ms);
+    assert_eq!(batch.records[2].fields.len(), 2);
+    for i in 0..16 {
+        send.send(
+            (1..=16)
+                .flat_map(|n| multi(1, 3, (16 * i + n) as u8, false))
+                .collect(),
+        )
+        .unwrap();
+        wait_rows(&mut app, token, (16 * i + 19) as u64);
+    }
+    let window = app.gh_records(&grown, 0).unwrap();
+    assert_eq!(window.dropped, 3);
+    assert_eq!(
+        window.records[0]
+            .gh
+            .unwrap()
+            .relative_seconds(GH_DEFAULT_FPS),
+        Some(0.12)
+    );
+    assert_eq!(app.gh_groups(token).unwrap()[0].fields, grown.fields);
+    assert_eq!(
+        app.protocol_snapshot(token, 0).unwrap().fields,
+        grown.fields
+    );
+    app.disconnect(token.device_id).unwrap();
+}
+#[test]
+fn agc_and_duplicate_algorithm_results_never_overwrite_signals() {
+    let mut app = AppService::new();
+    let (send, token) = notify_binding(&mut app);
+    let wire = janus_protocols::gh3220::encode_command(
+        11,
+        &[
+            2, 6, 0, 0, 0, 1, 0, 20, 1, 0, 0, 0, 5, 7, 0, 0, 0, 10, 0x81, 1, 0, 0, 0, 0x81, 2, 0,
+            0, 0,
+        ],
+    )
+    .unwrap();
+    send.send(wire).unwrap();
+    wait_rows(&mut app, token, 1);
+    let group = app.gh_groups(token).unwrap().remove(0);
+    assert_eq!(group.fields, ["f2.raw[0]", "f2.algo[1]"]);
+    assert_eq!(group.agc_fields, ["f2.agc[0]"]);
+    assert_eq!(
+        group.columns(),
+        ["f2.raw[0]", "f2.algo[1]", "Frame ID", "f2.agc[0]"]
+    );
+    let stats = app.protocol_summary(token).unwrap();
+    assert_eq!(
+        (
+            stats.numeric_fields,
+            stats.metadata_fields,
+            stats.duplicate_fields
+        ),
+        (2, 2, 1)
+    );
+    let rows = app.gh_records(&group, 0).unwrap().records;
+    assert_eq!(rows[0].fields[1].1, 1.);
+    assert_eq!(rows[0].metadata[0], ("f2.agc[0]".into(), 7.));
+    assert_eq!(rows[0].metadata[1].1, 2.);
+    app.disconnect(token.device_id).unwrap();
+}
