@@ -1,6 +1,13 @@
 //! Choice menus never open a connection. Commit only into the originating draft.
 use super::super::models::BAUD_RATES;
 use super::*;
+use gpui_kit::{
+    App, RenderOnce, WeakEntity,
+    component::{
+        IndexPath,
+        select::{SearchableVec, Select, SelectEvent, SelectState},
+    },
+};
 #[derive(Clone)]
 struct Form {
     kind: &'static str,
@@ -256,12 +263,37 @@ impl Form {
                 ));
             }
         }
-        let mut fields = fields.into_iter();
-        while let Some(first) = fields.next() {
-            bar = bar.child(row().child(first).children(fields.next()));
-        }
-        if !checks.is_empty() {
-            bar = bar.child(line().gap(px(18.)).min_h(px(30.)).children(checks));
+        let serial = matches!((self.kind, self.row), ("uart", _) | ("ble", 3));
+        if serial {
+            // Three fluid columns at desktop widths; wrap at the field minimum.
+            // Put the two modem lines beside framing, not on a fourth row.
+            if !checks.is_empty() {
+                fields.push(
+                    line()
+                        .min_w(px(164.))
+                        .flex_1()
+                        .gap(px(14.))
+                        .min_h(px(34.))
+                        .children(checks),
+                );
+            }
+            let mut items = fields.into_iter();
+            while let Some(first) = items.next() {
+                bar = bar.child(
+                    row()
+                        .items_end()
+                        .child(first)
+                        .children(items.by_ref().take(2)),
+                );
+            }
+        } else {
+            let mut items = fields.into_iter();
+            while let Some(first) = items.next() {
+                bar = bar.child(row().child(first).children(items.next()));
+            }
+            if !checks.is_empty() {
+                bar = bar.child(line().gap(px(18.)).min_h(px(30.)).children(checks));
+            }
         }
         bar
     }
@@ -273,38 +305,83 @@ impl Form {
         current: Option<usize>,
         cx: &mut Cx<'_>,
     ) -> AnyElement {
-        let value = current
-            .and_then(|i| values.get(i))
-            .map(String::as_str)
-            .unwrap_or(if self.en { "Custom" } else { "自定义" });
-        let button = Button::new(format!("profile-{:?}-{key:?}", self.field.entity_id()))
-            .w_full()
-            .h(px(34.))
-            .justify_between()
-            .label(value.to_owned())
-            .accessibility_label(format!("{label}: {value}"))
-            .child(Icon::new(IconId::Expand).size(px(14.)));
-        if self.busy {
-            return button.disabled(true).into_any_element();
+        ParameterSelect {
+            form: self.clone(),
+            key,
+            label: label.to_owned(),
+            values,
+            current,
+            view: cx.entity().downgrade(),
         }
-        let view = cx.entity().downgrade();
-        let form = self.clone();
-        button
-            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
-                for (i, value) in values.iter().enumerate() {
-                    let form = form.clone();
-                    let view = view.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(value.clone())
-                            .checked(current == Some(i))
-                            .on_click(move |_, w, cx| {
-                                let _ = view.update(cx, |app, cx| form.apply(key, i, app, w, cx));
-                            }),
-                    );
-                }
-                menu
-            })
-            .into_any_element()
+        .into_any_element()
+    }
+}
+
+#[derive(IntoElement)]
+struct ParameterSelect {
+    form: Form,
+    key: Option<OptionKey>,
+    label: String,
+    values: Vec<String>,
+    current: Option<usize>,
+    view: WeakEntity<JanusApp>,
+}
+
+impl RenderOnce for ParameterSelect {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            form,
+            key,
+            values,
+            label,
+            current,
+            view,
+        } = self;
+        let id = format!("profile-{:?}-{key:?}", form.field.entity_id());
+        let placeholder = if form.en { "Custom" } else { "自定义" };
+        let search = if form.en { "Search" } else { "搜索" };
+        let busy = form.busy;
+        let selected = current.and_then(|i| values.get(i)).cloned();
+        // Rebuild only when the delegate changes (locale, epoch or 5-bit stop options).
+        // Do not treat a keyboard cursor or filtered row index as a committed value.
+        let cache = format!("{id}-{:?}-{busy}-{:?}", form.session, values);
+        let state = window.use_keyed_state(cache, cx, |window, cx| {
+            let delegate = SearchableVec::new(values.clone());
+            let state = cx.new(|cx| {
+                SelectState::new(delegate, current.map(IndexPath::new), window, cx)
+                    .searchable(values.len() > 8)
+            });
+            cx.subscribe_in(
+                &state,
+                window,
+                move |_, _, event: &SelectEvent<SearchableVec<String>>, window, cx| {
+                    if let SelectEvent::Confirm(Some(value)) = event
+                        && let Some(index) = values.iter().position(|v| v == value)
+                    {
+                        let _ = view.update(cx, |app, cx| form.apply(key, index, app, window, cx));
+                    }
+                },
+            )
+            .detach();
+            state
+        });
+        let state = state.read(cx).clone();
+        if state.read(cx).selected_value() != selected.as_ref() {
+            state.update(cx, |s, cx| {
+                s.set_selected_index(current.map(IndexPath::new), window, cx)
+            });
+        }
+        div().w_full().h(px(34.)).flex_none().child(
+            Select::new(&state)
+                .id(id)
+                .w_full()
+                .h(px(34.))
+                .disabled(busy)
+                .accessibility_label(label)
+                .placeholder(placeholder)
+                .search_placeholder(search)
+                .menu_max_h(px(244.)),
+        )
     }
 }
 

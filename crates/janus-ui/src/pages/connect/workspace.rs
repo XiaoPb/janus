@@ -2063,12 +2063,15 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                 .child(content_body),
         );
     } else if s.panel == Some(Panel::Config) {
+        use gpui_kit::component::{scroll::ScrollableElement, tooltip::Tooltip};
+        let serial = s.kind == "uart" || (s.kind == "ble" && !s.native_ble());
         // Protect the entire card (padding included), not its full-width centering
         // wrapper. Wheel events still reach the viewport on short windows.
         content = content
-            .max_w(px(490.))
-            .p(px(16.))
-            .gap(px(14.))
+            .max_w(px(590.))
+            .px(px(16.))
+            .py(px(12.))
+            .gap(px(10.))
             .max_h_full()
             .min_h_0()
             .block_mouse_except_scroll();
@@ -2089,6 +2092,16 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
             ),
         };
         let field = tr(en, field);
+        let mut hint = tr(en, note).to_string();
+        if serial {
+            hint = format!(
+                "{field} · {}{} / {}\n{hint}\n{}",
+                tr(en, "当前："),
+                s.applied,
+                s.profile.frame_shorthand(),
+                tr(en, "流控与分帧 · LF 最大 4096 B · 切换分帧清除半帧")
+            );
+        }
         content = content.child(
             line()
                 .justify_between()
@@ -2104,7 +2117,9 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                         ),
                         t.ink,
                     )
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD),
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .id(("parameter-summary", s.id))
+                    .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx)),
                 )
                 .child(
                     b(
@@ -2121,68 +2136,53 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                     .h(px(34.)),
                 ),
         );
-        let mut body = col().flex_none().gap(px(14.)).child(
-            col()
-                .gap(px(4.))
-                .child(text(
-                    if targets(s.kind)[s.target].failure.is_some() {
-                        tr(en, "配置草稿 · 未建立连接")
-                    } else if s.kind == "uart" {
-                        let detail = targets(s.kind)[s.target].detail;
-                        // The inventory hint's default frame is not the applied frame.
-                        detail.rsplit_once(" · ").map_or(detail, |(id, _)| id)
-                    } else if s.kind == "ble" && !s.native_ble() {
-                        if en { "AT module" } else { "AT 模块" }
-                    } else {
-                        tr(en, targets(s.kind)[s.target].detail)
-                    },
-                    t.ink_muted,
-                ))
-                .child(text(
-                    match s.kind {
-                        "tcp" => format!(
-                            "{}:{} · {} {} s · {}",
-                            s.profile.host,
-                            s.profile.port,
-                            tr(en, "超时"),
-                            s.profile.seconds,
-                            tr(en, &s.profile.caption(OptionKey::Keepalive))
-                        ),
-                        "mqtt" => format!(
-                            "{}:{} · {} · {} {} s · {}",
-                            s.profile.host,
-                            s.profile.port,
-                            s.profile.client,
-                            tr(en, "心跳"),
-                            s.profile.seconds,
-                            tr(en, &s.profile.caption(OptionKey::Tls))
-                        ),
-                        _ => tr(en, note).to_owned(),
-                    },
-                    t.ink_muted,
-                ))
-                .child(text(
-                    if s.kind == "uart" || (s.kind == "ble" && !s.native_ble()) {
-                        format!(
-                            "{field}    {}{} / {}",
-                            tr(en, "当前："),
-                            s.applied,
-                            s.profile.frame_shorthand()
-                        )
-                    } else {
-                        format!("{field}    {}{}", tr(en, "当前："), s.applied)
-                    },
-                    t.ink,
-                )),
-        );
-        let serial = s.kind == "uart" || (s.kind == "ble" && !s.native_ble());
+        let mut body = col().flex_none().gap(px(12.));
         if !serial {
+            body = body.child(
+                col()
+                    .gap(px(4.))
+                    .child(text(
+                        if targets(s.kind)[s.target].failure.is_some() {
+                            tr(en, "配置草稿 · 未建立连接")
+                        } else {
+                            tr(en, targets(s.kind)[s.target].detail)
+                        },
+                        t.ink_muted,
+                    ))
+                    .child(text(
+                        match s.kind {
+                            "tcp" => format!(
+                                "{}:{} · {} {} s · {}",
+                                s.profile.host,
+                                s.profile.port,
+                                tr(en, "超时"),
+                                s.profile.seconds,
+                                tr(en, &s.profile.caption(OptionKey::Keepalive))
+                            ),
+                            "mqtt" => format!(
+                                "{}:{} · {} · {} {} s · {}",
+                                s.profile.host,
+                                s.profile.port,
+                                s.profile.client,
+                                tr(en, "心跳"),
+                                s.profile.seconds,
+                                tr(en, &s.profile.caption(OptionKey::Tls))
+                            ),
+                            _ => tr(en, note).to_owned(),
+                        },
+                        t.ink_muted,
+                    ))
+                    .child(text(
+                        format!("{field}    {}{}", tr(en, "当前："), s.applied),
+                        t.ink,
+                    )),
+            );
             body = body.child(profile_form::parameter_input(&f.config).aria_label(field));
         }
         if serial || (f.tools.advanced && !s.native_ble()) {
             body = body.child(profile_form::session_controls(s, f, en, cx));
         }
-        if f.tools.advanced {
+        if f.tools.advanced && !serial {
             let section = col()
                 .gap(px(10.))
                 .border_t_1()
@@ -2238,10 +2238,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                         tr(en, "TCP 读取边界不是消息边界，断线不补发。"),
                         t.ink_muted,
                     )),
-                _ => section.child(text(
-                    tr(en, "流控与分帧 · LF 最大 4096 B · 切换分帧清除半帧"),
-                    t.accent,
-                )),
+                _ => section,
             });
         }
         content = content.child(
@@ -2249,9 +2246,9 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                 .id(("parameter-body", s.id))
                 .min_h_0()
                 .w_full()
-                .overflow_y_scroll()
                 .py_1()
-                .child(body),
+                .child(body)
+                .overflow_y_scrollbar(),
         );
         if let Some(notice) = s.config_notice() {
             content = content.child(text(tr(en, notice), t.danger));
@@ -2263,7 +2260,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                 .gap(px(14.))
                 .border_t_1()
                 .border_color(rgb(t.line))
-                .pt(px(12.))
+                .pt(px(8.))
                 .child(
                     b(
                         Action::Dismiss,
