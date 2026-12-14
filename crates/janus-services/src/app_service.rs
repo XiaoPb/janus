@@ -76,6 +76,8 @@ impl Connection {
 
 /// One decoder per connection, never shared with the lossy display decoder.
 struct PlainStream {
+    #[cfg(feature = "ble-native")]
+    paths: Option<[crate::ble::Path; 2]>,
     source: &'static str,
     started: Instant,
     boundary: Instant,
@@ -89,6 +91,8 @@ struct PlainStream {
 impl PlainStream {
     fn new(source: &'static str, started: Instant) -> Self {
         Self {
+            #[cfg(feature = "ble-native")]
+            paths: None,
             source,
             started,
             boundary: started,
@@ -100,6 +104,24 @@ impl PlainStream {
         }
     }
 
+    fn raw_channel(&self, direction: Direction) -> String {
+        let label = match direction {
+            Direction::Rx => "rx",
+            Direction::Tx => "tx",
+        };
+        #[cfg(feature = "ble-native")]
+        if let Some([rx, tx]) = self.paths {
+            let path = match direction {
+                Direction::Rx => rx,
+                Direction::Tx => tx,
+            };
+            return format!(
+                "ble/{:032x}/{:032x}/{label}",
+                path.service, path.characteristic
+            );
+        }
+        format!("{}/{label}", self.source)
+    }
     fn reset(&mut self) {
         self.boundary = Instant::now();
         self.codec.finish();
@@ -362,6 +384,10 @@ impl AppService {
 
     pub fn disconnect(&mut self, device_id: DeviceId) -> Result<(), Error> {
         if self.mode == ServiceMode::Hardware {
+            // GATT cleanup runs on L0. Keep pumping until its terminal event.
+            if self.devices.request_stop(device_id) {
+                return Ok(());
+            }
             let result = self.devices.close_with_tail(device_id).map(|events| {
                 for event in events {
                     self.handle_device_event(device_id, event);
@@ -399,6 +425,7 @@ impl AppService {
         Ok(())
     }
 
+    /// BLE success means queued, not acknowledged. Observe TX or terminal events.
     pub fn send(&mut self, device_id: DeviceId, data: &[u8]) -> Result<(), Error> {
         if !self.connections.contains_key(&device_id) {
             return Err(Error::Disconnected(device_id));
@@ -492,14 +519,7 @@ impl AppService {
                     frame: janus_core::Frame {
                         device_id,
                         timestamp: packet.timestamp,
-                        channel: format!(
-                            "{}/{}",
-                            stream.source,
-                            match packet.direction {
-                                Direction::Rx => "rx",
-                                Direction::Tx => "tx",
-                            }
-                        ),
+                        channel: stream.raw_channel(packet.direction),
                         value: None,
                         raw: packet.payload,
                         direction: packet.direction,
@@ -1132,3 +1152,6 @@ mod serial_tests {
         fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[cfg(feature = "ble-native")]
+mod ble_service;

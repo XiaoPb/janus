@@ -34,3 +34,8 @@ pub mod recording;
 
 mod recorder;
 pub use recorder::RecordingStatus;
+
+#[cfg(feature="ble-native")]
+pub use device_manager::PreparedBle;
+#[cfg(feature="ble-native")]
+pub use janus_transports::ble;

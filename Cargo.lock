@@ -3789,6 +3789,7 @@ dependencies = [
 name = "janus-services"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "janus-core",
  "janus-protocols",
  "janus-transports",

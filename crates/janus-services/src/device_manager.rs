@@ -36,6 +36,12 @@ pub enum DeviceEvent {
 
 trait ManagedTransport: Transport + Send {
     fn counters(&self) -> (u64, u64);
+    fn submit(&mut self, data: &[u8]) -> Result<(), janus_transports::TransportError> {
+        self.send(data)
+    }
+    fn request_stop(&mut self) -> bool {
+        false
+    }
 }
 impl ManagedTransport for SerialTransport {
     fn counters(&self) -> (u64, u64) {
@@ -130,6 +136,12 @@ impl DeviceManager {
         Ok(())
     }
 
+    pub(crate) fn request_stop(&mut self, id: DeviceId) -> bool {
+        self.devices
+            .get_mut(&id)
+            .is_some_and(|h| h.transport.request_stop())
+    }
+
     pub fn disconnect(&mut self, device_id: DeviceId) -> Result<(), Error> {
         let mut handle = self
             .devices
@@ -153,7 +165,7 @@ impl DeviceManager {
             .ok_or(Error::Disconnected(device_id))?;
         handle
             .transport
-            .send(data)
+            .submit(data)
             .map_err(|error| Error::Operation(error.to_string()))
     }
 
@@ -275,6 +287,60 @@ impl DeviceManager {
             .map(|handle| handle.transport.counters())
     }
 }
+
+#[cfg(feature = "ble-native")]
+mod ble {
+    use super::*;
+    use janus_transports::ble::{BleBackend, BleConfig, BleTransport, Path};
+    impl<B: BleBackend> ManagedTransport for BleTransport<B> {
+        fn counters(&self) -> (u64, u64) {
+            self.stats()
+        }
+        fn submit(&mut self, data: &[u8]) -> Result<(), janus_transports::TransportError> {
+            // Completion is published by L0 as TX or terminal error.
+            self.begin_send(data).map(drop)
+        }
+        fn request_stop(&mut self) -> bool {
+            self.request_close();
+            true
+        }
+    }
+    /// A successful subscription not yet registered with an AppService.
+    pub struct PreparedBle {
+        handle: DeviceHandle,
+        pub(crate) paths: [Path; 2],
+        pub(crate) started: std::time::Instant,
+    }
+    impl PreparedBle {
+        pub(crate) fn open<B: BleBackend>(
+            backend: B,
+            cfg: BleConfig<B::Id>,
+        ) -> Result<Self, Error> {
+            let started = std::time::Instant::now();
+            let paths = [cfg.rx, cfg.tx];
+            let mut transport = BleTransport::new(backend, cfg);
+            let (packets, transport_events) = subscribe_and_start(&mut transport)?;
+            Ok(Self {
+                started,
+                paths,
+                handle: DeviceHandle {
+                    transport: Box::new(transport),
+                    protocol: PlainTextProtocol::default(),
+                    packets,
+                    transport_events,
+                    terminal: Vec::new(),
+                },
+            })
+        }
+    }
+    impl DeviceManager {
+        pub(crate) fn attach_ble(&mut self, id: DeviceId, ready: PreparedBle) {
+            self.devices.insert(id, ready.handle);
+        }
+    }
+}
+#[cfg(feature = "ble-native")]
+pub use ble::PreparedBle;
 
 #[cfg(test)]
 mod tests {
