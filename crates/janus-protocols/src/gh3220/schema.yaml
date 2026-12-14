@@ -195,7 +195,7 @@ pages:
         wire: "12"
         state: "device_action"
         controls:
-          - {id: "thr", widget: "input", label: "阈值", label_en: "Threshold", bind: "thr", format: "u16"}
+          - {id: "thr", widget: "input", label: "阈值（3–800）", label_en: "Threshold (3–800)", bind: "thr", format: "u16"}
           - {id: "action", widget: "button", label: "设置", label_en: "Set"}
       - id: "capture_start"
         label: "开始采集"
@@ -281,12 +281,12 @@ pages:
         label_en: "Packet test"
         capability: "gh3220.package_test"
         wire: "05"
-        state: "unavailable"
-        note: "请求与回包格式尚未核实。"
-        note_en: "Request and reply formats are unverified."
+        state: "device_action"
+        note: "仅验证设备回传的长度及数据前缀，不代表设备动作成功。"
+        note_en: "Checks a length and data prefix only, not device execution."
         controls:
-          - {id: "data", widget: "input", label: "数据", label_en: "Payload", bind: "data", format: "bytes"}
-          - {id: "reply", widget: "read_only", label: "原始应答", label_en: "Raw response", bind: "reply", format: "bytes"}
+          - {id: "data", widget: "input", label: "十六进制字节", label_en: "Hex bytes", bind: "data", format: "bytes"}
+          - {id: "reply", widget: "read_only", label: "回传前缀", label_en: "Returned prefix", bind: "reply", format: "bytes", source: {offset: 0, encoding: hex}}
           - {id: "action", widget: "button", label: "测试", label_en: "Test"}
       - id: "ecg_classification"
         label: "心电分类"
@@ -303,11 +303,17 @@ pages:
         label_en: "ECG cascade"
         capability: "gh3220.ecg_cascade"
         wire: "26"
-        state: "unavailable"
-        note: "请求与回包格式尚未核实。"
-        note_en: "Request and reply formats are unverified."
+        state: "device_action"
+        note: "此命令没有设备应答。"
+        note_en: "There is no device acknowledgement."
         controls:
-          - {id: "result", widget: "read_only", label: "结果", label_en: "Result", bind: "result", format: "status"}
+          - {id: "operation", widget: "select", label: "操作", label_en: "Operation", bind: "operation", format: "enum", options: [
+              {value: 0, label: "关闭级联", label_en: "Disable cascade"},
+              {value: 1, label: "开启级联", label_en: "Enable cascade"},
+              {value: 2, label: "选择芯片 0", label_en: "Select chip 0"},
+              {value: 3, label: "选择芯片 1", label_en: "Select chip 1"},
+            ]}
+          - {id: "action", widget: "button", label: "设置", label_en: "Set"}
       - id: "bp_transfer"
         label: "血压数据传输"
         label_en: "BP data transfer"
@@ -323,9 +329,9 @@ pages:
         label_en: "Function information update"
         capability: "gh3220.function_info"
         wire: "2C"
-        state: "unavailable"
-        note: "请求与回包格式尚未核实。"
-        note_en: "Request and reply formats are unverified."
+        state: "receive"
+        note: "由设备上报，无主动发送操作。"
+        note_en: "Device notification only."
         controls:
           - {id: "result", widget: "read_only", label: "结果", label_en: "Result", bind: "result", format: "status"}
       - id: "send_raw"
@@ -370,7 +376,7 @@ pages:
         label_en: "Enter MPT"
         capability: "gh3220.mpt_enter"
         wire: "10"
-        state: "unavailable"
+        state: "factory"
         note: "需产测工具独占设备。"
         note_en: "Requires exclusive factory access."
         controls:
@@ -381,7 +387,7 @@ pages:
         label_en: "Exit MPT"
         capability: "gh3220.mpt_exit"
         wire: "10"
-        state: "unavailable"
+        state: "factory"
         note: "需产测工具独占设备。"
         note_en: "Requires exclusive factory access."
         controls:
@@ -392,7 +398,7 @@ pages:
         label_en: "Start item"
         capability: "gh3220.mpt_start"
         wire: "80"
-        state: "unavailable"
+        state: "factory"
         note: "需产测工具独占设备。"
         note_en: "Requires exclusive factory access."
         controls:
@@ -410,7 +416,7 @@ pages:
         label_en: "Item result"
         capability: "gh3220.mpt_result"
         wire: "81"
-        state: "unavailable"
+        state: "factory"
         note: "需产测工具独占设备。"
         note_en: "Requires exclusive factory access."
         controls:
@@ -422,18 +428,18 @@ pages:
         label_en: "Stop item"
         capability: "gh3220.mpt_stop"
         wire: "82"
-        state: "unavailable"
+        state: "factory"
         note: "需产测工具独占设备。"
         note_en: "Requires exclusive factory access."
         controls:
-          - {id: "result", widget: "read_only", label: "结果", label_en: "Result", bind: "result", format: "status"}
+          - {id: "result", widget: "label", label: "停止后请查询状态", label_en: "Check status after stopping"}
           - {id: "action", widget: "button", label: "停止", label_en: "Stop"}
       - id: "mpt_status"
         label: "单项状态"
         label_en: "Item status"
         capability: "gh3220.mpt_status"
         wire: "83"
-        state: "unavailable"
+        state: "factory"
         note: "需产测工具独占设备。"
         note_en: "Requires exclusive factory access."
         controls:

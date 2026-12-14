@@ -13,6 +13,26 @@ pub(super) fn allowed(r: &CommandRow, p: &Profile, gate: bool, started: Option<u
                 "report_event" | "switch_slot_func" | "fifo_thr"
             ))
 }
+fn packet(raw: &str) -> Option<Vec<u8>> {
+    let hex = raw
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .take(465)
+        .collect::<String>();
+    if hex.is_empty() || hex.len() > 464 || !hex.len().is_multiple_of(2) || !hex.is_ascii() {
+        return None;
+    }
+    hex.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| {
+            u8::from_str_radix(std::str::from_utf8(b).ok()?, 16)
+                .ok()
+                .filter(|_| b.iter().all(u8::is_ascii_hexdigit))
+        })
+        .collect()
+}
 fn batch(raw: &str) -> Option<Vec<(u16, u16)>> {
     let regs = raw
         .trim()
@@ -83,8 +103,32 @@ pub(super) fn draft(
         "report_event" => Gh3220Command::ReportEvent {
             mask: events(ids("mask")).ok_or_else(invalid)?,
         },
+        "ecg_cascade" => {
+            let (op, value) = match option("operation")? {
+                0 => (1, 0),
+                1 => (1, 1),
+                2 => (2, 0),
+                3 => (3, 0),
+                _ => return Err(invalid()),
+            };
+            Gh3220Command::EcgCascade { op, value }
+        }
+        "package_test" => Gh3220Command::PackageTest {
+            data: packet(&text("data")).ok_or_else(|| {
+                tr(
+                    en,
+                    "请填写 1–232 个十六进制字节，如 0A FF",
+                    "Use 1–232 hex bytes, e.g. 0A FF",
+                )
+            })?,
+        },
         "fifo_thr" => Gh3220Command::FifoThr {
-            thr: text("thr").trim().parse::<u16>().map_err(|_| invalid())?,
+            thr: text("thr")
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|v| (3..=800).contains(v))
+                .ok_or_else(invalid)?,
         },
         "switch_slot_func" => Gh3220Command::SwitchSlotFunc {
             slot: text("slot").trim().parse::<u8>().map_err(|_| invalid())?,
@@ -111,6 +155,9 @@ mod tests {
         assert!(batch("1234=1,2=10000").is_none());
         assert!(batch(&["31=2"; 51].join(",")).is_none());
         assert_eq!(events(&[0, 4, 14]), Some(0x4011));
+        assert_eq!(packet("0A ff"), Some(vec![10, 255]));
+        assert!(packet("F").is_none());
+        assert!(packet(&"ff".repeat(233)).is_none());
         assert_eq!(events(&[]), Some(0));
         for n in [3, 7, 15, 255] {
             assert_eq!(events(&[n]), None);

@@ -4,6 +4,8 @@ use super::*;
 use gpui_kit::{Anchor, component::popover::Popover};
 #[path = "device_form.rs"]
 mod device_form;
+#[path = "factory_form.rs"]
+mod factory_form;
 #[path = "function_picker.rs"]
 mod function_picker;
 #[path = "local_readout.rs"]
@@ -91,7 +93,9 @@ pub(in crate::pages::protocols::live::workspace) fn initialize(
                 if r.state == RowState::DeviceAction
                     && matches!(c.id.as_str(), "slot" | "extra" | "thr")
                 {
-                    state.update(cx, |input, cx| input.set_value("0", win, cx));
+                    state.update(cx, |input, cx| {
+                        input.set_value(if c.id == "thr" { "3" } else { "0" }, win, cx)
+                    });
                 }
                 cx.subscribe_in(&state, win, move |app, _, event: &InputEvent, _, cx| {
                     if matches!(event, InputEvent::Change)
@@ -160,6 +164,9 @@ fn readout(
                 && s.phase == TypedPhase::Matched
                 && Some(&s.id) == r.capability.as_ref()
         })?;
+    if r.state == RowState::Factory {
+        return factory_form::output(&r.id, &c.id, s.value.as_deref()?, en);
+    }
     if c.format.as_deref() == Some("function_mask") {
         let source = c.source.as_ref()?;
         if source.encoding != OutputEncoding::BeU32 {
@@ -203,9 +210,12 @@ fn activate(
     };
     let gate = app.service.can_prepare_gh3220(b);
     let started = app.service.gh3220_started_mask(b);
-    let register = register_form::allowed(r, &profile, gate)
-        || sampling_form::allowed(r, &profile, gate, started)
-        || device_form::allowed(r, &profile, gate, started);
+    let factory = app.service.gh3220_factory_active(b);
+    let register = factory_form::allowed(r, &profile, gate, started, factory)
+        || (!factory
+            && (register_form::allowed(r, &profile, gate)
+                || sampling_form::allowed(r, &profile, gate, started)
+                || device_form::allowed(r, &profile, gate, started)));
     let en = app.language == Language::English;
     let Some(tab) = app.protocol_panel.live.desk.lookup(id) else {
         return;
@@ -218,7 +228,9 @@ fn activate(
         q.reset();
         q.focus = Some(&r.id);
         let prepared = if register {
-            let draft = if r.state == RowState::DeviceAction {
+            let draft = if r.state == RowState::Factory {
+                factory_form::draft(q, r, en)
+            } else if r.state == RowState::DeviceAction {
                 device_form::draft(q, r, en, cx, |ids| {
                     app.service.protocol_function_mask(b, ids).ok()
                 })
@@ -400,9 +412,13 @@ impl Form<'_> {
         let id = self.tab.id;
         let binding = self.tab.lease.binding;
         let q = &self.tab.queries;
-        let register = register_form::allowed(r, self.p, self.register_allowed)
-            || sampling_form::allowed(r, self.p, self.register_allowed, self.started)
-            || device_form::allowed(r, self.p, self.register_allowed, self.started);
+        let factory = self.app.service.gh3220_factory_active(binding);
+        let register =
+            factory_form::allowed(r, self.p, self.register_allowed, self.started, factory)
+                || (!factory
+                    && (register_form::allowed(r, self.p, self.register_allowed)
+                        || sampling_form::allowed(r, self.p, self.register_allowed, self.started)
+                        || device_form::allowed(r, self.p, self.register_allowed, self.started)));
         let enabled = register || q.eligible(r, self.p);
         let mut middle = row().flex_1().flex_wrap().min_w(px(144.));
         let mut actions = row().flex_wrap().justify_end();
@@ -494,10 +510,14 @@ impl Form<'_> {
             .child(row().flex_wrap().child(title).child(middle).child(actions));
         if q.focus == Some(r.id.as_str()) {
             if let Some(ticket) = &q.ticket {
-                let caption = if r.capability.as_deref() == Some("gh3220.reg_write") {
+                let caption = if !ticket.expects_reply() {
                     format!(
                         "TX · {} · {}",
-                        tr(self.en, "请单独读回核对", "Read back separately"),
+                        tr(
+                            self.en,
+                            "无可靠回执，请另行核对",
+                            "No reliable acknowledgement; verify separately"
+                        ),
                         hex(ticket.bytes())
                     )
                 } else {

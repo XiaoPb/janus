@@ -63,6 +63,7 @@ pub enum RowState {
     Register,
     Sampling,
     DeviceAction,
+    Factory,
     Unavailable,
     Receive,
     Local,
@@ -276,8 +277,59 @@ impl WorkspaceSchema {
                 if row.state == RowState::Receive && buttons != 0 {
                     return Err(fail("Receive-only rows cannot declare a button"));
                 }
+                if row.state == RowState::Factory {
+                    let valid = match (row.id.as_str(), row.controls.as_slice()) {
+                        ("mpt_enter" | "mpt_exit" | "mpt_stop", [label, _]) => {
+                            label.widget == Widget::Label
+                        }
+                        ("mpt_start", [item, _]) => {
+                            item.widget == Widget::Select
+                                && item.id == "item"
+                                && item.options.iter().map(|o| o.value).eq(0..6)
+                        }
+                        ("mpt_result" | "mpt_status", [item, result, _]) => {
+                            item.widget == Widget::ReadOnly
+                                && item.id == "item"
+                                && result.widget == Widget::ReadOnly
+                                && result.id
+                                    == if row.id == "mpt_result" {
+                                        "values"
+                                    } else {
+                                        "running"
+                                    }
+                        }
+                        _ => false,
+                    };
+                    if chip != Chip::Gh3220
+                        || !valid
+                        || row
+                            .capability
+                            .as_deref()
+                            .and_then(|v| v.strip_prefix("gh3220."))
+                            != Some(row.id.as_str())
+                        || buttons != 1
+                        || !row
+                            .controls
+                            .last()
+                            .is_some_and(|c| c.widget == Widget::Button)
+                    {
+                        return Err(fail("Unexpected MPT operation or control layout"));
+                    }
+                }
                 if row.state == RowState::DeviceAction {
                     let valid = match (row.id.as_str(), row.controls.as_slice()) {
+                        ("ecg_cascade", [action, _]) => {
+                            action.widget == Widget::Select
+                                && action.id == "operation"
+                                && action.options.iter().map(|o| o.value).eq(0..4)
+                        }
+                        ("package_test", [data, reply, _]) => {
+                            data.widget == Widget::Input
+                                && data.id == "data"
+                                && reply.widget == Widget::ReadOnly
+                                && reply.id == "reply"
+                                && reply.source.is_some()
+                        }
                         ("load_reg_list", [table, _]) => {
                             table.widget == Widget::Input && table.id == "regs"
                         }
