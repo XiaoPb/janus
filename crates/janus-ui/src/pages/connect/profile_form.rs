@@ -305,9 +305,13 @@ impl Form {
         current: Option<usize>,
         cx: &mut Cx<'_>,
     ) -> AnyElement {
+        let form = self.clone();
         ParameterSelect {
-            form: self.clone(),
-            key,
+            id: format!("profile-{:?}-{key:?}", self.field.entity_id()),
+            session: self.session,
+            busy: self.busy,
+            en: self.en,
+            confirm: Box::new(move |i, app, w, cx| form.apply(key, i, app, w, cx)),
             label: label.to_owned(),
             values,
             current,
@@ -317,10 +321,78 @@ impl Form {
     }
 }
 
+// Staged GATT choices edit the open draft only. Keep the live GATT
+// commands in selector() on their existing action path.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ble_mode(
+    s: &Session,
+    key: &str,
+    label: &str,
+    value: String,
+    options: Vec<(String, Action)>,
+    blocked: bool,
+    en: bool,
+    cx: &mut Cx<'_>,
+) -> AnyElement {
+    let (id, epoch) = (s.id, s.epoch);
+    let (values, actions): (Vec<_>, Vec<_>) = options.into_iter().unzip();
+    ParameterSelect {
+        id: format!("terminal-{id}-{key}-true"),
+        session: Some((id, epoch)),
+        busy: blocked || !s.online || s.config_epoch != epoch,
+        en,
+        label: label.to_string(),
+        current: values.iter().position(|v| v == &value),
+        values,
+        view: cx.entity().downgrade(),
+        confirm: Box::new(move |index, app, w, cx| {
+            let ui = &mut app.devices_ui;
+            if ui.active_tab("ble") != Some(id) {
+                return;
+            }
+            let Some(s) = ui.mock.sessions.get_mut(&id) else {
+                return;
+            };
+            if !s.native_ble()
+                || s.panel != Some(Panel::Config)
+                || !s.online
+                || s.epoch != epoch
+                || s.config_epoch != epoch
+            {
+                return;
+            }
+            let Some(&action) = actions.get(index) else {
+                return;
+            };
+            if !can_stage(action, s.route, s.notify) {
+                return;
+            }
+            if s.discard {
+                s.discard = false;
+                s.config_error = "";
+            }
+            ui.action(id, epoch, action, w, cx);
+            cx.notify();
+        }),
+    }
+    .into_any_element()
+}
+
+fn can_stage(action: Action, route: usize, notify: bool) -> bool {
+    match action {
+        Action::StageCommand(_) => matches!(route, 1 | 2),
+        Action::StageIndicate(_) => !notify,
+        _ => false,
+    }
+}
+type Confirm = Box<dyn Fn(usize, &mut JanusApp, &mut Window, &mut Cx<'_>)>;
 #[derive(IntoElement)]
 struct ParameterSelect {
-    form: Form,
-    key: Option<OptionKey>,
+    id: String,
+    session: Option<(u64, u64)>,
+    en: bool,
+    busy: bool,
+    confirm: Confirm,
     label: String,
     values: Vec<String>,
     current: Option<usize>,
@@ -330,21 +402,22 @@ struct ParameterSelect {
 impl RenderOnce for ParameterSelect {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let Self {
-            form,
-            key,
+            id,
+            session,
+            en,
+            busy,
+            confirm,
             values,
             label,
             current,
             view,
         } = self;
-        let id = format!("profile-{:?}-{key:?}", form.field.entity_id());
-        let placeholder = if form.en { "Custom" } else { "自定义" };
-        let search = if form.en { "Search" } else { "搜索" };
-        let busy = form.busy;
+        let placeholder = if en { "Custom" } else { "自定义" };
+        let search = if en { "Search" } else { "搜索" };
         let selected = current.and_then(|i| values.get(i)).cloned();
         // Rebuild only when the delegate changes (locale, epoch or 5-bit stop options).
         // Do not treat a keyboard cursor or filtered row index as a committed value.
-        let cache = format!("{id}-{:?}-{busy}-{:?}", form.session, values);
+        let cache = format!("{id}-{:?}-{busy}-{:?}", session, values);
         let state = window.use_keyed_state(cache, cx, |window, cx| {
             let delegate = SearchableVec::new(values.clone());
             let state = cx.new(|cx| {
@@ -358,7 +431,7 @@ impl RenderOnce for ParameterSelect {
                     if let SelectEvent::Confirm(Some(value)) = event
                         && let Some(index) = values.iter().position(|v| v == value)
                     {
-                        let _ = view.update(cx, |app, cx| form.apply(key, index, app, window, cx));
+                        let _ = view.update(cx, |app, cx| confirm(index, app, window, cx));
                     }
                 },
             )
@@ -388,6 +461,18 @@ impl RenderOnce for ParameterSelect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ble_select_can_stage_only_allowed_draft_values() {
+        for on in [false, true] {
+            assert!(can_stage(Action::StageCommand(on), 1, false));
+            assert!(can_stage(Action::StageCommand(on), 2, true));
+            assert!(!can_stage(Action::StageCommand(on), 0, false));
+            assert!(can_stage(Action::StageIndicate(on), 1, false));
+            assert!(!can_stage(Action::StageIndicate(on), 1, true));
+            assert!(!can_stage(Action::SetWrite(on), 1, false));
+            assert!(!can_stage(Action::SetRx(on), 1, false));
+        }
+    }
     #[test]
     fn pairs_frame_fields_and_keeps_all_advanced_choices() {
         use OptionKey::*;

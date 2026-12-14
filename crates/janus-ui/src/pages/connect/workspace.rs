@@ -2709,6 +2709,9 @@ fn selector(s: &Session, field: Field, en: bool, cx: &mut Cx<'_>) -> AnyElement 
                 )
             }
         };
+    if matches!(field, Field::StageWrite(_) | Field::StageRx(_)) {
+        return profile_form::ble_mode(s, key, label, value, options, blocked, en, cx);
+    }
     let button = Button::new(format!("terminal-{id}-{key}-{}", panel.is_some()))
         .small()
         .h(px(28.))
