@@ -6,6 +6,11 @@ use legacy_gh_rpc::commands as c;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GhRpcCommand {
+    DownloadBegin,
+    DownloadEnd,
+    RegList {
+        regs: Vec<(u16, u16)>,
+    },
     Version {
         kind: u8,
     },
@@ -50,6 +55,8 @@ use GhRpcCommand::*;
 impl GhRpcCommand {
     pub fn id(&self) -> &'static str {
         match self {
+            DownloadBegin | DownloadEnd => "gh3036.download",
+            RegList { .. } => "gh3036.reg_list",
             Version { .. } => "gh3036.version",
             RegRead { .. } => "gh3036.reg_read",
             LinkStatus { .. } => "gh3036.link_status",
@@ -154,6 +161,20 @@ pub fn preview_gh_rpc(
         .ok_or("missing RPC capability")?;
     let valid = |mask| mask != 0 && crate::function_mask::selected(profile.protocol, mask).1 == 0;
     let (fmt, raw) = match *cmd {
+        DownloadBegin => (c::FMT_DOWNLOAD_CONFIG, vec![0]),
+        DownloadEnd => (c::FMT_DOWNLOAD_CONFIG, vec![1]),
+        // One acknowledged SEND per batch. The service owns begin/end
+        // ordering and the target-wide 300 pair cap, not this stateless codec.
+        RegList { ref regs }
+            if (1..=50).contains(&regs.len()) && regs.iter().all(|(addr, _)| *addr < 0xfffe) =>
+        {
+            let mut raw = ((regs.len() * 2) as u16).to_le_bytes().to_vec();
+            for (addr, value) in regs {
+                raw.extend(addr.to_le_bytes());
+                raw.extend(value.to_le_bytes());
+            }
+            (c::FMT_GH3X_REGS_LIST_WRITE_CMD, raw)
+        }
         Version { kind } if matches!(kind, 1 | 3..=10) && spec.options.contains(&kind) => {
             (c::FMT_GH3X_GET_VERSION, vec![kind])
         }
@@ -392,5 +413,26 @@ mod tests {
         assert!(
             preview_gh_rpc(&builtin("gh-uprotocol").unwrap(), &Version { kind: 1 }, 1).is_err()
         );
+    }
+    #[test]
+    fn config_batch_is_one_frame_and_requires_its_own_return() {
+        let begin = check(DownloadBegin, &[0x59, 0], Some(7));
+        check(DownloadEnd, &[0x59, 1], Some(7));
+        let batch = check(
+            RegList {
+                regs: vec![(0x1234, 0xabcd), (2, 3)],
+            },
+            &[0x65, 4, 52, 18, 205, 171, 2, 0, 3, 0],
+            Some(7),
+        );
+        let reply = incoming(c::KEY_GH3X_REGS_LIST_WRITE_CMD, &[25, 2, 25, 7]);
+        assert!(batch.matches(&reply).is_some() && begin.matches(&reply).is_none());
+        let max = run(RegList {
+            regs: vec![(4, 5); 50],
+        });
+        assert!(max.bytes.len() <= crate::rpc::MAX_TX_BYTES);
+        for regs in [vec![], vec![(4, 5); 51], vec![(0xfffe, 1)]] {
+            assert!(preview_gh_rpc(&builtin("gh-rpc").unwrap(), &RegList { regs }, 7).is_err());
+        }
     }
 }

@@ -71,6 +71,8 @@ fn secure_key(key: &[u8]) -> bool {
             | b"GHSetWorkModeCmd"
             | b"GH3X_SwFunctionCmd"
             | b"F_SetMode"
+            | b"download_config"
+            | b"GH3X_RegsListWriteCmd"
     )
 }
 
