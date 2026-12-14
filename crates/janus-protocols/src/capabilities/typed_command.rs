@@ -284,3 +284,14 @@ fn typed_command_register_table_is_bounded_by_legacy_fifty_pair_batches() {
     assert_eq!(&batches[0][200..], &[49, 18, 49, 90, 119]);
     assert_eq!(batches[1], [170, 17, 161, 4, 50, 18, 50, 90, 106]);
 }
+
+#[test]
+fn opened_functions_accepts_sdk_zero_prefix_but_not_query_echo() {
+    let p = builtin("gh-uprotocol").unwrap();
+    let q = preview(&p, "gh3220.opened_func", None, 1).unwrap();
+    let reply = |payload| BinaryMessage::UProtocol { cmd: 0x25, payload };
+    let data = vec![0, 0, 0, 0, 3];
+    assert_eq!(q.matcher.matches(&reply(data.clone())).unwrap().value, data);
+    assert!(q.matcher.matches(&reply(vec![0])).is_none());
+    assert!(q.matcher.matches(&reply(vec![0; 6])).is_none());
+}

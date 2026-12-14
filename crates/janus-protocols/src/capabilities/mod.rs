@@ -233,7 +233,9 @@ impl ReplyMatcher {
                         v.to_vec()
                     }
                     (0xa0, [n]) if *n != 0 => vec![*n],
-                    (0x25, [n, _, _, _, _]) if *n != 0 => payload.clone(),
+                    // GH3X2X_UprotocolHandleGetOpenedFuncCmd sets byte 0 to zero;
+                    // other firmware reports max packet length there.
+                    (0x25, [_, _, _, _, _]) => payload.clone(),
                     (0xa2, [kind, n, data @ ..])
                         if Some(*kind) == self.kind && data.len() == 4 && (1..=4).contains(n) =>
                     {
