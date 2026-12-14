@@ -25,6 +25,8 @@ use std::{
 
 #[path = "profile_form.rs"]
 mod profile_form;
+#[path = "repeat.rs"]
+mod repeat;
 #[path = "scenes.rs"]
 mod scenes;
 #[path = "uart_picker.rs"]
@@ -101,6 +103,9 @@ struct LogTools {
     snapshot: Option<(usize, String)>,
 }
 struct Fields {
+    repeat_open: bool,
+    interval: Entity<InputState>,
+    repeat: Option<repeat::Run>,
     log: live_log::LiveLog,
     tools: LogTools,
     query: Entity<InputState>,
@@ -321,6 +326,9 @@ impl DeviceWorkspace {
     }
     pub fn select_tab(&mut self, kind: &str, id: Option<u64>) {
         if id.is_none_or(|id| self.mock.sessions.get(&id).is_some_and(|s| s.kind == kind)) {
+            if self.active_tab(kind) != id {
+                self.stop_repeats();
+            }
             self.mock.land.entry(kind.into()).or_default().active = id
         }
     }
@@ -426,7 +434,7 @@ impl DeviceWorkspace {
             s.recording.summary(en)
         )
     }
-    pub fn tick(&mut self) -> bool {
+    pub(crate) fn tick(&mut self, visible: Option<&str>, cx: &Cx<'_>) -> bool {
         let now = Instant::now();
         let mut changed = false;
         self.requests.retain(|&kind, (id, due, defaults)| {
@@ -457,7 +465,7 @@ impl DeviceWorkspace {
                 changed |= before != (s.seq, s.recording.phase)
             }
         }
-        changed
+        changed | self.poll_repeats(visible, now, cx)
     }
     fn begin(
         &mut self,
@@ -498,6 +506,9 @@ impl DeviceWorkspace {
             move |this, input, event: &InputEvent, window, cx| {
                 let ui = &mut this.devices_ui;
                 if matches!(event, InputEvent::Change) && ui.active_tab(k) == Some(id) {
+                    if let Some(f) = ui.fields.get_mut(&id) {
+                        f.repeat = None;
+                    }
                     cx.notify();
                 }
                 if let InputEvent::PressEnter { shift, .. } = event
@@ -522,9 +533,19 @@ impl DeviceWorkspace {
             }
         })
         .detach();
+        let interval = cx.new(|cx| InputState::new(w, cx).default_value("1000"));
+        cx.subscribe(&interval, |_, _, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::Change) {
+                cx.notify()
+            }
+        })
+        .detach();
         self.fields.insert(
             id,
             Fields {
+                repeat_open: false,
+                interval,
+                repeat: None,
                 query,
                 tools: LogTools::default(),
                 log: live_log::LiveLog::new(id, w, cx),
@@ -654,7 +675,30 @@ impl DeviceWorkspace {
                     s.eol = n;
                 }
             }
+            Action::StopRepeat => f.repeat = None,
+            Action::Repeat => {
+                if f.repeat.take().is_none() {
+                    f.repeat_open = !f.repeat_open;
+                }
+            }
+            Action::StartRepeat => {
+                if f.repeat_open
+                    && f.repeat.is_none()
+                    && self.mock.land.get(s.kind).and_then(|l| l.active) == Some(id)
+                {
+                    f.repeat = repeat::Run::start(
+                        s,
+                        &f.draft.read(cx).value(),
+                        &f.interval.read(cx).value(),
+                        Instant::now(),
+                    );
+                    if f.repeat.is_some() {
+                        f.repeat_open = false;
+                    }
+                }
+            }
             Action::Send => {
+                f.repeat = None;
                 let text = f.draft.read(cx).value().to_string();
                 if s.hex_error(&text).is_some() {
                     return;
@@ -798,9 +842,11 @@ impl DeviceWorkspace {
             }
             Action::CheckCertificate => {
                 self.inspect_certificate(id, epoch);
+                return;
             }
             Action::CheckPort => {
                 self.check_uart_port(id, epoch);
+                return;
             }
             Action::Config => {
                 f.tools.advanced = false;
@@ -904,10 +950,19 @@ impl DeviceWorkspace {
                 s.recording.flush(false)
             }
         }
+        if f.repeat
+            .as_ref()
+            .is_some_and(|r| !r.matches(s, &f.draft.read(cx).value()))
+        {
+            f.repeat = None;
+        }
     }
 }
 #[derive(Clone, Copy, Debug)]
 enum Action {
+    Repeat,
+    StartRepeat,
+    StopRepeat,
     Pause,
     Clear,
     Extra,
@@ -1653,6 +1708,7 @@ fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) 
         Action::Recorder => Some(IconId::Record),
         Action::Send => Some(IconId::Send),
         Action::HistoryList => Some(IconId::History),
+        Action::Repeat => Some(IconId::Loopback),
         Action::Extra => Some(IconId::More),
         Action::Connection if !s.online => Some(IconId::Retry),
         _ => None,
@@ -1663,7 +1719,7 @@ fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) 
                 .accessibility_label(label.to_owned())
                 .tooltip(label.to_owned())
                 .child(Icon::new(i).size(px(15.)));
-            if matches!(a, Action::HistoryList) {
+            if matches!(a, Action::HistoryList | Action::Repeat) {
                 b.ghost().w(px(30.))
             } else {
                 b.child(label.to_owned())
@@ -3279,6 +3335,7 @@ fn terminal(
         .flex_col()
         .gap_2()
         .child(upper)
+        .children(repeat::controls(s, f, t, en, cx))
         .child(
             composer
                 .items_end()
@@ -3310,6 +3367,17 @@ fn terminal(
                                 }),
                         ),
                 )
+                .child(compose_button(
+                    Action::Repeat,
+                    match (en, f.repeat.is_some()) {
+                        (true, true) => "Stop repeating",
+                        (true, false) => "Repeat send",
+                        (false, true) => "停止循环发送",
+                        (false, false) => "循环发送",
+                    },
+                    false,
+                    cx,
+                ))
                 .child(compose_button(
                     Action::HistoryList,
                     if en { "Send history" } else { "发送历史" },

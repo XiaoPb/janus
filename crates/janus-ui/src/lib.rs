@@ -209,7 +209,13 @@ impl JanusApp {
                         view.refresh_effective_theme(cx);
                     }
                     view.status_second = second;
-                    if view.drain_events() | view.devices_ui.tick() | show_clock {
+                    if view.drain_events()
+                        | view.devices_ui.tick(
+                            (!view.searching && !view.record_picker).then(|| view.route.key()),
+                            cx,
+                        )
+                        | show_clock
+                    {
                         cx.notify();
                     }
                 }) {
@@ -691,6 +697,9 @@ impl JanusApp {
         }
         self.dismiss_search_for_navigation();
         self.record_picker = false;
+        if self.route != route {
+            self.devices_ui.stop_repeats();
+        }
         self.route = route;
     }
 

@@ -474,7 +474,11 @@ impl Session {
         Ok(bytes)
     }
 
-    pub fn send(&mut self, epoch: u64, text: &str, now: u64) -> Result<(), &'static str> {
+    pub(super) fn validated_payload(
+        &self,
+        epoch: u64,
+        text: &str,
+    ) -> Result<Vec<u8>, &'static str> {
         if epoch != self.epoch || !self.can_send() {
             return Err("会话或发送目标未就绪");
         }
@@ -483,7 +487,11 @@ impl Session {
         {
             return Err("发布主题不能为空或包含通配符");
         }
-        let bytes = self.payload(text)?;
+        self.payload(text)
+    }
+
+    pub fn send(&mut self, epoch: u64, text: &str, now: u64) -> Result<(), &'static str> {
+        let bytes = self.validated_payload(epoch, text)?;
         let mut route = self.route_label();
         if self.native_ble() {
             route.push_str(if self.command {
