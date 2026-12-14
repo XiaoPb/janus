@@ -1,0 +1,15 @@
+# 31 · 通用行协议的表单与保存契约
+
+[内置声明](../crates/janus-protocols/src/simple_schema.yaml) 对应 [L1 校验器](../crates/janus-protocols/src/simple_schema.rs) 和 [SessionRegistry](../crates/janus-protocols/src/session.rs) 的四个 v1 解码器；不增加新线协议，不把独立二进制 rpc 或两个 GH 协议当成文本。声明只描述解析草稿，不允许脚本、原始包、任意路径或隐式发包。
+
+|协议 ID|pattern|mapping|function|
+|---|---|---|---|
+|plain-text|无|无；键值行如 temp=23.5，左侧作通道，右侧须为有限数值|PlainText|
+|line-delimited|1–16 字节字面分隔符，默认逗号，支持 `\t`；不是带引号转义的 CSV 语法|例如 `1:temp,3:note:text`，空列仍计位置|Delimited|
+|line-regex|最多 4096 字节，默认 `^(.+)$`|例如 `(?<t>.+)` 对应 `t:temp`，或按组号 `1:temp`|Regex|
+|json-lines|最多 1024 字节的 RFC 6901 指针，默认 `/value`，空指针指根|单个数值通道，默认 value，最长 128 字节；不转换带引号的数字|JsonLines|
+
+- 分隔和正则映射最长 4096 字节，最多 32 项。每项 `来源:别名[:number或text]`，省略类型为 number。列序号 1–256；正则组从 1 开始，也可引用实际存在的命名组。别名去首尾空白、非空、不重复、无控制字符，最多 128 字节。由 LineDecoder 最终检查组名、大小和编译限制。
+- UI 通过 builtin(id) 取得字段和双语名称。parse(id, pattern, mapping) 生成 Rule；纯文本传两个空串。Line 使用 SessionRegistry::open_config；Json 使用 SessionRegistry::open + NumericMapping。先验证完整草稿，失败不替换当前绑定；每个会话/代次单独解码。选择协议、预览和编辑不触发发送或写盘。
+- 保存根目录取自应用已生效的记录设置。function 是经过白名单校验的单一目录段，作为 `<记录目录>/<function>/*.csv` 的分类名，不能使用任意输入、接收通道名或 JSON 路径拼目录。文件命名、分段、防覆盖、写入错误与停止排空由 L2 负责，L1 不接触文件。表单声明不等于已开启录制。
+- 验证：`cargo test -p janus-protocols simple_schema` 覆盖四个默认声明打开、非法声明拒绝、映射/指针和越界项。实际 UI 绑定、录制文件及串口收发须独立验收。

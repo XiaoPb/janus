@@ -23,3 +23,4 @@ pub mod capabilities;
 pub mod command_schema;
 pub mod csv_projection;
 pub mod profile;
+pub mod simple_schema;

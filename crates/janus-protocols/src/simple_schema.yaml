@@ -1,0 +1,30 @@
+- id: plain-text
+  version: 1
+  title: 纯文本
+  title_en: Plain text
+  function: PlainText
+  fields: []
+- id: line-delimited
+  version: 1
+  title: 分隔符
+  title_en: Delimited
+  function: Delimited
+  fields:
+    - { id: pattern, label: 分隔符, label_en: Delimiter, default: ',', max_bytes: 16 }
+    - { id: mapping, label: 列映射, label_en: Column mapping, default: '1:value', max_bytes: 4096 }
+- id: line-regex
+  version: 1
+  title: 正则表达式
+  title_en: Regular expression
+  function: Regex
+  fields:
+    - { id: pattern, label: 正则表达式, label_en: Regular expression, default: '^(.+)$', max_bytes: 4096 }
+    - { id: mapping, label: 捕获组映射, label_en: Capture mapping, default: '1:value', max_bytes: 4096 }
+- id: json-lines
+  version: 1
+  title: JSON 行
+  title_en: JSON Lines
+  function: JsonLines
+  fields:
+    - { id: pattern, label: JSON 指针, label_en: JSON Pointer, default: '/value', max_bytes: 1024 }
+    - { id: mapping, label: 数值通道, label_en: Numeric channel, default: value, max_bytes: 128 }
