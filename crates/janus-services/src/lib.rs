@@ -11,7 +11,8 @@ mod plot_pipeline;
 mod settings;
 
 pub use app_service::{
-    AppService, RpcBatch, StreamBinding, STUB_CHANNEL, ServiceMode, TEXT_CHANNEL, parse_key_value, validate_params,
+    AppService, RpcBatch, STUB_CHANNEL, ServiceMode, StreamBinding, TEXT_CHANNEL, parse_key_value,
+    validate_params,
 };
 pub use device_manager::{DeviceEvent, DeviceManager};
 pub use event_bus::{
