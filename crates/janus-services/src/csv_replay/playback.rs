@@ -172,3 +172,131 @@ impl<R: BufRead + Seek> CsvPlayback<R> {
         Ok(Some(Duration::ZERO))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::csv_replay::CsvConfig;
+    use std::{
+        fs::File,
+        io::{Cursor, Write},
+    };
+
+    fn config() -> CsvConfig {
+        CsvConfig {
+            time: Some(0),
+            columns: vec![],
+            skip: 0,
+        }
+    }
+    fn player(data: String) -> CsvPlayback<Cursor<String>> {
+        let mut p = CsvPlayback::new(CsvReplay::new(Cursor::new(data), config()).unwrap());
+        p.play();
+        p
+    }
+    #[test]
+    fn file_channels_pause_speed_seek_cancel() {
+        let path = std::env::temp_dir().join(format!(
+            "janus-play-{}-{}.csv",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut file = File::create_new(&path).unwrap();
+        writeln!(file, "info\nt,b,a\n42,9,1\n44,7,2\n44,8,3").unwrap();
+        drop(file);
+        let mut p = CsvPlayback::new(
+            CsvReplay::open(
+                &path,
+                CsvConfig {
+                    skip: 1,
+                    columns: vec![2, 1],
+                    ..config()
+                },
+            )
+            .unwrap(),
+        );
+        let c = AtomicBool::new(false);
+        assert_eq!(p.channels().collect::<Vec<_>>(), [(2, "a"), (1, "b")]);
+        p.play();
+        let start = p.poll(Duration::from_secs(1), &c);
+        assert_eq!(start.rows.len(), 1);
+        assert_eq!(start.rows[0].time, 42.);
+        assert_eq!(start.rows[0].values, [Cell::Value(1.), Cell::Value(9.)]);
+        p.pause();
+        assert!(p.poll(Duration::MAX, &c).rows.is_empty());
+        p.set_speed(2.).unwrap();
+        p.play();
+        assert!(p.poll(Duration::from_millis(499), &c).rows.is_empty());
+        let done = p.poll(Duration::from_millis(1), &c);
+        assert_eq!(done.rows.len(), 2);
+        assert_eq!(done.state, PlaybackState::Completed);
+        p.seek(0, &c).unwrap();
+        p.play();
+        assert_eq!(p.poll(Duration::ZERO, &c).rows[0].index, 0);
+        p.seek(2, &c).unwrap();
+        assert_eq!(p.poll(Duration::ZERO, &c).rows[0].index, 2);
+        c.store(true, Ordering::Relaxed);
+        assert!(p.seek(0, &c).is_err());
+        assert_eq!(p.state(), PlaybackState::Cancelled);
+        drop(p);
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn deadlines_errors_and_cancel() {
+        let c = AtomicBool::new(false);
+        let mut p = player("t,x\n0,1\n1,2\n1e300,3".into());
+        for speed in [0., -1., f64::NAN, f64::INFINITY] {
+            assert!(p.set_speed(speed).is_err());
+        }
+        p.set_speed(f64::MIN_POSITIVE).unwrap();
+        assert_eq!(
+            p.poll(Duration::ZERO, &c).wake_after,
+            Some(Duration::from_millis(100))
+        );
+        p.set_speed(f64::MAX).unwrap();
+        let b = p.poll(Duration::MAX, &c);
+        assert_eq!(b.rows.len(), 1);
+        assert!(b.error.is_some());
+        assert_eq!(b.state, PlaybackState::Failed);
+        p.seek(0, &c).unwrap();
+        p.play();
+        c.store(true, Ordering::Relaxed);
+        assert_eq!(p.poll(Duration::ZERO, &c).state, PlaybackState::Cancelled);
+    }
+    #[test]
+    fn bounded_duplicate_time_burst_preserves_peaks() {
+        for width in [1, 1023] {
+            let mut p = player(format!(
+                "t{}\n{}0{}\n",
+                ",x".repeat(width),
+                format!("0{}\n", ",0".repeat(width)).repeat(520),
+                ",99".repeat(width)
+            ));
+            let mut count = 0;
+            loop {
+                let b = p.poll(Duration::ZERO, &AtomicBool::new(false));
+                assert!(b.rows.len() <= ROW_LIMIT);
+                assert!(
+                    b.rows.len() * (size_of::<CsvRow>() + width * size_of::<Cell>())
+                        <= PAYLOAD_LIMIT
+                );
+                for row in b.rows {
+                    assert_eq!(row.index, count);
+                    assert_eq!(
+                        row.values[0],
+                        Cell::Value(if count == 520 { 99. } else { 0. })
+                    );
+                    count += 1;
+                }
+                if b.state == PlaybackState::Completed {
+                    break;
+                }
+                assert_eq!(b.wake_after, Some(Duration::ZERO));
+            }
+            assert_eq!(count, 521);
+        }
+    }
+}
