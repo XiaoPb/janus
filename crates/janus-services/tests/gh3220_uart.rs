@@ -122,9 +122,9 @@ fn extra() -> Vec<Vector> {
             rx: &[0],
         },
         Vector {
-            cmd: FifoThr { thr: 0x1234 },
+            cmd: FifoThr { thr: 0x0123 },
             op: 0x12,
-            tx: &[18, 52],
+            tx: &[1, 35],
             rx: &[0],
         },
         Vector {
@@ -144,6 +144,30 @@ fn extra() -> Vec<Vector> {
             op: 5,
             tx: &[2, 12, 45],
             rx: &[2, 12], // gh_uprotocol.c:1041 returns the first length bytes, including LEN.
+        },
+        Vector {
+            cmd: EcgCascade { op: 1, value: 1 },
+            op: 0x26,
+            tx: &[1, 1],
+            rx: &[],
+        },
+        Vector {
+            cmd: EcgCascade { op: 2, value: 0 },
+            op: 0x26,
+            tx: &[2, 0],
+            rx: &[],
+        },
+        Vector {
+            cmd: EcgCascade { op: 3, value: 0 },
+            op: 0x26,
+            tx: &[3, 0],
+            rx: &[],
+        },
+        Vector {
+            cmd: EcgCascade { op: 1, value: 0 },
+            op: 0x26,
+            tx: &[1, 0],
+            rx: &[],
         },
         Vector {
             cmd: MptEnter,
@@ -294,7 +318,11 @@ fn peer(ready: std::sync::mpsc::Sender<()>, interactive: bool) {
                     }
                     _ => {}
                 }
-                wire(vector.op, vector.rx)
+                if vector.op == 0x26 {
+                    Vec::new()
+                } else {
+                    wire(vector.op, vector.rx)
+                }
             } else {
                 let case = CASES
                     .iter()
@@ -306,9 +334,11 @@ fn peer(ready: std::sync::mpsc::Sender<()>, interactive: bool) {
                 wire(case.op, case.reply)
             };
             eprintln!("COM10 RX {request:02X?}, reply {reply:02X?}");
-            server.send(device, &reply[..2]).unwrap();
-            std::thread::sleep(Duration::from_millis(10));
-            server.send(device, &reply[2..]).unwrap();
+            if !reply.is_empty() {
+                server.send(device, &reply[..2]).unwrap();
+                std::thread::sleep(Duration::from_millis(10));
+                server.send(device, &reply[2..]).unwrap();
+            }
             count += 1;
         }
         if !interactive && count == CASES.len() + 5 + extra().len() {
@@ -476,11 +506,11 @@ fn gh3220_pair() {
             app.pump();
             let status = app.typed_status(binding).unwrap();
             assert_eq!(request, status.request_id);
-            if v.op == 0x82 && status.phase == TypedPhase::SentWithoutReply {
+            if matches!(v.op, 0x26 | 0x82) && status.phase == TypedPhase::SentWithoutReply {
                 break;
             }
             if status.phase == TypedPhase::Matched {
-                assert_ne!(v.op, 0x82);
+                assert!(!matches!(v.op, 0x26 | 0x82));
                 assert_eq!(
                     status.value.as_deref(),
                     Some(if v.op == 3 { &v.rx[4..] } else { v.rx })
