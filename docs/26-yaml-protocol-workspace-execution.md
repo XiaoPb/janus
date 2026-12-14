@@ -162,7 +162,7 @@ HR/HR-GH3220_Nordic-GH-uProtocol-20261214T151013000Z-s0002.csv.partial
 在 Janus 根目录执行以下离线回归，另检查真实设备专测默认 ignored：
 
 ```powershell
-cargo fmt --all -- --check
+pwsh -NoProfile -File scripts/check-format.ps1
 cargo test -p janus-protocols profile
 cargo test -p janus-protocols typed_command
 cargo test -p janus-services protocol_csv

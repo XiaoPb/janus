@@ -21,7 +21,7 @@ cargo run --locked --offline -p janus-ui --bin janus-ui
 ## 复测
 
 ~~~
-cargo fmt --all -- --check
+pwsh -NoProfile -File scripts/check-format.ps1
 cargo check --workspace --all-targets --locked --offline
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 cargo test --workspace --locked --offline

@@ -15,7 +15,7 @@
 ## 复测
 
 ```powershell
-cargo fmt --all -- --check
+pwsh -NoProfile -File scripts/check-format.ps1
 cargo test --workspace --locked --offline
 cargo test --workspace --locked --offline --features janus-transports/ble-native
 cargo clippy --workspace --all-targets --locked --offline --features janus-transports/ble-native -- -D warnings

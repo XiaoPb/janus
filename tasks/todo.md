@@ -54,7 +54,7 @@
 
 ```powershell
 cargo metadata --no-deps --locked --offline --format-version=1
-cargo fmt --all -- --check
+pwsh -NoProfile -File scripts/check-format.ps1
 cargo check -p janus-ui --locked
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings

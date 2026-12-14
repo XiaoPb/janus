@@ -26,7 +26,7 @@ $ cargo test --workspace
 $ cargo test -p janus-tools
 
 # 格式与静态检查
-$ cargo fmt --all -- --check
+$ pwsh -NoProfile -File scripts/check-format.ps1
 $ cargo clippy --workspace --all-targets -- -D warnings
 ```
 

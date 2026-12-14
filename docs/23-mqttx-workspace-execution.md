@@ -98,7 +98,7 @@
 - **协议**：拒绝/迟到/乱序 SUBACK、提前 retained 消息、半包粘包、空负载、非 UTF-8、超长、回送、两个同主题异会话、订阅中断线、旧 epoch 回调，计数与实际包逐项比对。
 - **负载**：本机合成 10 万条混合长度消息；记录峰值内存与队列、被淘汰条数、交互响应、暂停恢复和关页释放；达到预算必须显式淘汰或告警，禁止静默遗漏。历史窗口用上限/上限+1 测试。
 - **截图**：1440×900 和 880×560，浅/深、中/英、100/125/150% 交叉覆盖；连接页上下两段、空态、混合方向、失败、暂停、折叠、详情、多行发布，另复验 BLE 真机入口没有退回模拟。窗口隔离配置，不关闭用户现有串口窗口，不拍密码、设备地址或真实数据。
-- **命令**：cargo fmt --all -- --check；cargo test --locked --offline --workspace --all-features；cargo clippy --locked --offline --workspace --all-features --all-targets -- -D warnings。另跑 janus-ui --smoke-hardware 与显式 JANUS_BACKEND=mock 的 --smoke-mock，新增本机 Broker 路径单测，既有 TCP 回显不代表 MQTT 通过。真实公网、硬件专测默认忽略，不使用 --ignored 批跑。验收记录按本机/模拟/外网区分，列出提交、限制与下一步。
+- **命令**：pwsh -NoProfile -File scripts/check-format.ps1；cargo test --locked --offline --workspace --all-features；cargo clippy --locked --offline --workspace --all-features --all-targets -- -D warnings。另跑 janus-ui --smoke-hardware 与显式 JANUS_BACKEND=mock 的 --smoke-mock，新增本机 Broker 路径单测，既有 TCP 回显不代表 MQTT 通过。真实公网、硬件专测默认忽略，不使用 --ignored 批跑。验收记录按本机/模拟/外网区分，列出提交、限制与下一步。
 
 
 ## 6. 首轮交付与复验记录 · 2026-12-14

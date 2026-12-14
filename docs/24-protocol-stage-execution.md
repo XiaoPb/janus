@@ -46,7 +46,7 @@ pages/protocols.rs 用真实 L2 列表和 Kit Select 选择设备/路由、协�
 
 ## P4 · 发布门槛
 
-1. 每模块提交前运行 cargo test -p janus-protocols；集成后 cargo test -p janus-services、cargo test -p janus-ui、cargo fmt --all -- --check、cargo clippy --workspace --all-targets -- -D warnings、cargo test --workspace 及完整应用构建。复验 plain-text、JSON Pointer、原 rpc drain、日志、录制和绘图；必要时仅 COM9→COM10 合成文本回环。记录失败和未跑项，禁止将 mock 算成真机。
+1. 每模块提交前运行 cargo test -p janus-protocols；集成后 cargo test -p janus-services、cargo test -p janus-ui、pwsh -NoProfile -File scripts/check-format.ps1、cargo clippy --workspace --all-targets -- -D warnings、cargo test --workspace 及完整应用构建。复验 plain-text、JSON Pointer、原 rpc drain、日志、录制和绘图；必要时仅 COM9→COM10 合成文本回环。记录失败和未跑项，禁止将 mock 算成真机。
 2. Windows 仅唯一匹配 GH3220_Nordic，已有连接占用则停止，不抢占、不关闭用户应用。核实 --smoke-gh3220 与进程环境 JANUS_TEST_GH3220=GH3220_Nordic 双门禁及实际调用链；短时订阅 Notify（约 5 秒），允许一次上述只读 GET_VER，无重试，不配对、不配置采集、不写寄存器、无 OTA/产测。只释放本次订阅和连接。禁止保存或输出地址、原始通知、版本内容、样本值。
 3. 仅报告通知数/字节、合法帧、CRC/长度错误、有效记录/数值字段数量、丢帧、版本响应次数与断开状态。至少一条有效 0B 记录和对应字段进入真实 L2 才通过数据链路；仅识别帧头不算。无推流、设备不可达、权限受限或版本未回应须逐项标未验证。按模块记录 commit、测试范围、兼容差异和剩余风险；不推送。
 
