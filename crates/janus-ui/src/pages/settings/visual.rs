@@ -137,7 +137,7 @@ pub(super) fn rail(
             .tooltip(move |w, cx| Tooltip::new(title).build(w, cx));
         if selected {
             item = item
-                .bg(rgb(t.accent_soft))
+                .bg(rgb(t.surface_hover))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(
                     div()
@@ -819,7 +819,7 @@ fn material_field(p: &Preferences, t: Tokens, en: bool, cx: &mut Cx<'_>) -> Div 
                         .flex_1()
                         .min_w_0()
                         .text_color(rgb(t.ink_muted))
-                        .child(word(en, "背景色调", "Background tint")),
+                        .child(word(en, "外框色调", "Frame tint")),
                 )
                 .child(appearance::tint_picker(p, en, cx)),
         )
@@ -1369,8 +1369,8 @@ fn custom_colors(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
     );
     let contrast_label = w("高对比度", "High contrast");
     let opacity_help = w(
-        "不透明度调节应用底色。高对比模式停用色调。",
-        "Opacity adjusts the app coat. High contrast disables tint.",
+        "色调仅影响外框，不改变工作区。高对比模式停用色调。",
+        "Tint affects only the frame, not the workspace. High contrast disables tint.",
     );
     group(&t)
         .child(palette(p, en, t, cx))

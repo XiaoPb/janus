@@ -61,7 +61,8 @@ fn component_config(mode: JanusThemeMode, t: Tokens, size: u8) -> ThemeConfig {
     paint!(t.control_border() => input);
     paint!(t.accent => primary, button_primary, accent_foreground, ring, caret, link, tab_active_foreground, sidebar_accent_foreground, sidebar_primary, list_active_border, table_active_border);
     paint!(t.accent_ink => primary_foreground, button_primary_foreground, sidebar_primary_foreground);
-    paint!(t.accent_soft => accent, button_active, secondary_hover, selection, tab_active, list_active, table_active, sidebar_accent);
+    paint!(t.surface => tab_active, sidebar_accent);
+    paint!(t.accent_soft => accent, button_active, secondary_hover, selection, list_active, table_active);
     // Keep the foreground readable through the whole interaction.
     let anchor = if t.accent_ink == 0xffffff {
         0

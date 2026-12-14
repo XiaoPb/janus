@@ -836,13 +836,7 @@ impl JanusApp {
             last_error: self.last_error.as_deref(),
             language: self.language,
             theme: self.theme,
-            tokens: if self.route == Route::Settings {
-                self.preferences
-                    .appearance_for(self.route)
-                    .settings_paper(self.ui_tokens())
-            } else {
-                self.ui_tokens()
-            },
+            tokens: self.ui_tokens(),
             plot_paused: self.plot_paused,
             serial_params: &self.serial_params,
             connected_ports: &connected_ports,

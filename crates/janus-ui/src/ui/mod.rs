@@ -33,7 +33,8 @@ impl ListDensity {
     }
 }
 
-/// Semantic colors derived from the bundled Janus themes.
+/// Neutral ground, paper and overlay follow Arke's three palettes. Resolve
+/// interactive accents against them, never the other way around.
 ///
 /// Values mirror `assets/themes/janus-light.json` and `janus-dark.json`; the unit
 /// tests below keep them in sync.
@@ -70,12 +71,12 @@ impl Tokens {
 
     pub const LIGHT: Self = Self {
         density: ListDensity::Standard,
-        background: 0xeff3f8,
-        surface: 0xffffff,
-        surface_hover: 0xe8eef6,
+        background: 0xf3f3f3,
+        surface: 0xfbfbfb,
+        surface_hover: 0xe9e9e9,
         ink: 0x16273c,
         ink_muted: 0x4c6077,
-        line: 0xd4dfeb,
+        line: 0xdedede,
         accent: 0x1356b0,
         accent_ink: 0xffffff,
         accent_soft: 0xe0ecff,
@@ -84,8 +85,8 @@ impl Tokens {
         ok: 0x006946,
         rail_violet: 0x7852ab,
         // R5.4 full-window rail gradient, now continued behind both title rows.
-        shell_stops: [0xece6ea, 0xe8ebf1],
-        chrome: 0xf7faff,
+        shell_stops: [0xececec, 0xf3f3f3],
+        chrome: 0xf3f3f3,
         control: 0x738298,
         overlay: 0xffffff,
         channels: [
@@ -95,12 +96,12 @@ impl Tokens {
 
     pub const DARK: Self = Self {
         density: ListDensity::Standard,
-        background: 0x101621,
-        surface: 0x192230,
-        surface_hover: 0x253348,
+        background: 0x101012,
+        surface: 0x18191b,
+        surface_hover: 0x252628,
         ink: 0xe6edf7,
         ink_muted: 0xadbed3,
-        line: 0x334258,
+        line: 0x343537,
         accent: 0x8abfff,
         accent_ink: 0x0b1a2c,
         accent_soft: 0x223e5e,
@@ -108,10 +109,10 @@ impl Tokens {
         warn: 0xf6c36b,
         ok: 0x72d7ad,
         rail_violet: 0xc7afff,
-        shell_stops: [0x1d1923, 0x141b29],
-        chrome: 0x151e2b,
+        shell_stops: [0x19191b, 0x101012],
+        chrome: 0x101012,
         control: 0x8398b2,
-        overlay: 0x202d3f,
+        overlay: 0x222326,
         channels: [
             0x8abfff, 0x72d7ad, 0xffb37c, 0xd0a6ff, 0xff93b4, 0x59d8e3, 0xf8d470, 0xb2b0ff,
         ],
@@ -119,12 +120,12 @@ impl Tokens {
 
     /// Neutral raised surfaces, keeping the semantic dark ink and chart palette.
     pub(crate) const DARK_GRAY: Self = Self {
-        background: 0x242424,
-        surface: 0x303030,
+        background: 0x1c1c1c,
+        surface: 0x272727,
         surface_hover: 0x3b3b3b,
         line: 0x505050,
-        shell_stops: [0x222222, 0x282828],
-        chrome: 0x292929,
+        shell_stops: [0x222222, 0x1c1c1c],
+        chrome: 0x1c1c1c,
         overlay: 0x353535,
         control: 0xa0a0a0,
         ..Self::DARK
@@ -161,7 +162,7 @@ impl Tokens {
     /// Chrome controls are transparent at rest: the root owns their background.
     pub(crate) fn shell_item_fill(&self, selected: bool) -> gpui_kit::Rgba {
         if selected {
-            rgb(self.accent_soft)
+            rgb(self.surface)
         } else {
             gpui_kit::rgba(0)
         }
@@ -435,7 +436,7 @@ mod tests {
     fn continuous_shell_uses_transparent_idle_controls_and_readable_color_stops() {
         for base in [Tokens::LIGHT, Tokens::DARK] {
             assert_eq!(base.shell_item_fill(false).a, 0.);
-            assert_eq!(base.shell_item_fill(true), rgb(base.accent_soft));
+            assert_eq!(base.shell_item_fill(true), rgb(base.surface));
             let [start, end] = base.shell_stops;
             assert_ne!(start, end);
             for accent in [0x1265d7, 0x059669, 0x7248c7, 0xffffff, 0] {

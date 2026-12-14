@@ -54,11 +54,7 @@ pub(super) fn tint_picker(p: &Preferences, en: bool, cx: &mut Context<JanusApp>)
     let current = p.state.draft.tint_choice();
     choice(
         "settings-background-tint",
-        if en {
-            "Background tint"
-        } else {
-            "背景色调"
-        },
+        if en { "Frame tint" } else { "外框色调" },
         &names,
         TINTS.iter().position(|&v| v == current).unwrap_or(0),
         cx,
@@ -132,59 +128,33 @@ impl Values {
             _ => return None,
         })
     }
-    // Arke's ground and paper, not its native alpha. The Windows contrast
-    // probe and actual shell paint both use tinted_shell below.
-    fn mica_paper(&self, t: Tokens) -> Option<(u32, u32)> {
-        use crate::theme::material::{Material, PICKER};
-        if self.contrast
-            || self.tint_choice() != Tint::Default
-            || PICKER.get(self.material) != Some(&Material::MicaAlt)
-        {
-            return None;
-        }
-        let (ground, paper) = if t.ink == Tokens::LIGHT.ink {
-            (0xf3f3f3, 0xfbfbfb)
-        } else if self.dark_gray {
-            (0x1c1c1c, 0x272727)
-        } else {
-            (0x101012, 0x18191b)
-        };
-        // Rebuild from the reference pair, not the already-blended page.
-        let ground = crate::ui::mix_rgb(paper, ground, u32::from(self.opacity.min(100)));
-        Some((ground, paper))
-    }
-
-    // Keep opaque paper scoped to Settings, and never weaken accent legibility.
-    pub(crate) fn settings_paper(&self, mut t: Tokens) -> Tokens {
-        if let Some((ground, paper)) = self.mica_paper(t)
-            && [t.ink, t.ink_muted, t.accent].into_iter().all(|fg| {
-                [ground, paper]
-                    .into_iter()
-                    .all(|bg| crate::ui::contrast(fg, bg) >= 4.5)
-            })
-        {
-            t.background = ground;
-            t.surface = paper;
-        }
-        t
-    }
-
+    // Only the title, navigation and gutters consume this copy. Never write
+    // a shell wash to page, status, GPUI control or chart background tokens.
     pub(crate) fn tinted_shell(&self, mut t: Tokens) -> Tokens {
+        use crate::theme::material::{Material, PICKER};
         if self.contrast {
             return t;
         }
-        if let Some((ground, _)) = self.mica_paper(t) {
-            t.set_window_background(ground);
-        } else if self.tint_choice() == Tint::Workspace {
+        if self.tint_choice() == Tint::Workspace {
             t.set_window_background(t.surface);
         } else if let Some(c) = self.hue() {
-            let shell = wash(t, c, 24);
-            t.set_window_background(crate::ui::mix_rgb(
-                t.surface,
-                shell,
-                u32::from(self.opacity.min(100)),
-            ));
+            t.set_window_background(wash(t, c, 24));
+        } else if PICKER.get(self.material) == Some(&Material::MicaAlt) {
+            t.set_window_background(t.background);
         }
+        if self.opacity < 100 {
+            t.blend_window_background(self.opacity);
+        }
+        // A dark/light extreme in an explicit frame colour must not push
+        // the entire workspace to a different palette. Adapt shell ink only.
+        let adapt = |fg| {
+            (0..=10)
+                .map(|step| crate::ui::mix_rgb(fg, t.ink, step * 10))
+                .find(|&c| crate::ui::contrast(c, t.background) >= 4.5)
+                .unwrap_or(t.ink)
+        };
+        t.ink_muted = adapt(t.ink_muted);
+        t.accent = adapt(t.accent);
         t
     }
     pub(crate) fn tinted_material(&self) -> bool {
@@ -194,29 +164,6 @@ impl Values {
         // The caller already resolved System; previews pass their own base.
         if self.dark_gray && !self.contrast && t == Tokens::DARK {
             t = Tokens::DARK_GRAY;
-        }
-        if let Some(c) = self.hue() {
-            // Preserve muted recipe and legacy values within their original
-            // brightness band. Never apply an arbitrary saturated RGB verbatim.
-            let legacy = self.tint.is_none()
-                && [0, 8, 16].into_iter().all(|shift: u32| {
-                    let value = (c >> shift) & 255;
-                    if t.ink == Tokens::DARK.ink {
-                        value <= 64
-                    } else {
-                        value >= 220
-                    }
-                });
-            let candidate = if legacy { c } else { wash(t, c, 11) };
-            if [t.ink, t.ink_muted, t.accent]
-                .into_iter()
-                .all(|ink| crate::ui::contrast(ink, candidate) >= 4.5)
-            {
-                t.set_window_background(candidate);
-            }
-        }
-        if self.opacity < 100 && !self.contrast {
-            t.blend_window_background(self.opacity);
         }
         let mut styled = t.with_appearance(self.accent_rgb(), self.contrast);
         styled.density = self.density;
@@ -414,50 +361,63 @@ mod tests {
         assert_eq!(serde_json::from_value::<Values>(old).unwrap(), v);
     }
     #[test]
-    fn default_mica_alt_neutralizes_only_shell_and_settings_paper() {
+    fn workspace_is_neutral_across_materials_tints_and_accents() {
         use super::Tint;
         for (base, gray, ground, paper) in [
-            (Tokens::LIGHT, true, 0xf3f3f3, 0xfbfbfb),
+            (Tokens::LIGHT, false, 0xf3f3f3, 0xfbfbfb),
             (Tokens::DARK, false, 0x101012, 0x18191b),
             (Tokens::DARK, true, 0x1c1c1c, 0x272727),
         ] {
-            let mut v = Values {
-                material: 3,
-                dark_gray: gray,
-                ..Default::default()
-            };
-            let t = v.appearance_tokens(base);
-            let shell = v.tinted_shell(t);
-            let settings = v.settings_paper(t);
-            assert_eq!(shell.background, ground);
-            assert_eq!(shell.surface, t.surface);
-            assert_eq!((settings.background, settings.surface), (ground, paper));
-            assert_eq!(settings.status_surface(), t.status_surface());
-            assert_eq!(settings.accent, t.accent);
-            for bg in [ground, paper, settings.accent_soft] {
-                for fg in [settings.ink, settings.ink_muted, settings.accent] {
-                    assert!(crate::ui::contrast(fg, bg) >= 4.5);
+            for material in 0..=4 {
+                for tint in super::TINTS {
+                    for opacity in [0, 50, 100] {
+                        let mut v = Values {
+                            material,
+                            dark_gray: gray,
+                            tint: Some(tint),
+                            custom_background: Some(0xff0088),
+                            opacity,
+                            ..Default::default()
+                        };
+                        let before = v.appearance_tokens(base);
+                        let shell = v.tinted_shell(before);
+                        v.custom_accent = Some(0x00a64e);
+                        let after = v.appearance_tokens(base);
+                        let other = v.tinted_shell(after);
+                        assert_eq!(
+                            (before.background, before.surface, before.status_surface()),
+                            (ground, paper, ground)
+                        );
+                        assert_ne!(before.accent, after.accent);
+                        assert_ne!(before.accent_soft, after.accent_soft);
+                        let mut normalized = after;
+                        normalized.accent = before.accent;
+                        normalized.accent_ink = before.accent_ink;
+                        normalized.accent_soft = before.accent_soft;
+                        assert_eq!(normalized, before);
+                        if tint == Tint::Accent && opacity > 0 {
+                            assert_ne!(shell.background, other.background);
+                        } else {
+                            assert_eq!(shell.background, other.background);
+                        }
+                        if tint == Tint::Workspace {
+                            assert_eq!(shell.background, paper);
+                        }
+                        if tint == Tint::Default && opacity == 100 {
+                            assert_eq!(shell.background, ground);
+                        }
+                        for t in [before, after, shell, other] {
+                            for fg in [t.ink, t.ink_muted, t.accent] {
+                                for bg in [t.background, t.surface, t.status_surface()] {
+                                    assert!(
+                                        crate::ui::contrast(fg, bg) >= 4.5,
+                                        "{fg:06x} on {bg:06x}"
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
-            }
-            v.opacity = 50;
-            let half = crate::ui::mix_rgb(paper, ground, 50);
-            assert_eq!(v.tinted_shell(t).background, half);
-            assert_eq!(v.settings_paper(t).background, half);
-            v.opacity = 100;
-            for m in [0, 1, 2, 4] {
-                v.material = m;
-                assert_eq!(v.tinted_shell(t), t);
-                assert_eq!(v.settings_paper(t), t);
-            }
-            v.material = 3;
-            v.contrast = true;
-            assert_eq!(v.tinted_shell(t), t);
-            assert_eq!(v.settings_paper(t), t);
-            v.contrast = false;
-            for tint in super::TINTS.into_iter().filter(|&x| x != Tint::Default) {
-                v.tint = Some(tint);
-                assert_eq!(v.settings_paper(t), t);
-                assert_eq!(v.mica_paper(t), None);
             }
         }
     }
@@ -518,7 +478,7 @@ mod tests {
         assert_ne!(legacy.appearance_tokens(Tokens::LIGHT).background, 0xff00aa);
     }
     #[test]
-    fn two_level_tint_limits_chroma_and_preserves_reading_surfaces() {
+    fn only_shell_tint_has_chroma_and_reading_surfaces_are_protected() {
         use super::Tint;
         let span = |c: u32| {
             let rgb = [c >> 16, (c >> 8) & 255, c & 255];
@@ -536,11 +496,8 @@ mod tests {
                     let content = v.appearance_tokens(base);
                     let shell = v.tinted_shell(content);
                     assert_eq!(content.surface, base.surface);
-                    if v.hue().is_some() {
-                        assert!(span(content.background) <= 11);
-                    } else {
-                        assert_eq!(content.background, base.background);
-                    }
+                    assert_eq!(content.background, base.background);
+                    assert_eq!(content.status_surface(), base.status_surface());
                     assert!(span(shell.background) <= 24);
                     if tint == Tint::Workspace {
                         assert_eq!(shell.background, base.surface);
@@ -608,7 +565,7 @@ mod tests {
         v.edit(2, "#e8ebf1").unwrap();
         assert_eq!(v.custom_background, Some(0xe8ebf1));
         assert_ne!(v.appearance_tokens(Tokens::LIGHT).background, 0xe8ebf1);
-        assert_ne!(
+        assert_eq!(
             v.appearance_tokens(Tokens::DARK).background,
             Tokens::DARK.background
         );
@@ -627,7 +584,8 @@ mod tests {
         v.edit(2, "#ff00a0").unwrap();
         for base in [Tokens::LIGHT, Tokens::DARK] {
             let t = v.appearance_tokens(base);
-            assert_ne!(t.background, base.background);
+            assert_eq!(t.background, base.background);
+            assert_ne!(v.tinted_shell(t).background, base.background);
             assert_ne!(t.background, base.surface);
             for ink in [t.ink, t.ink_muted, t.accent] {
                 assert!(crate::ui::contrast(ink, t.background) >= 4.5);
@@ -645,10 +603,15 @@ mod tests {
             v.edit(3, "100%").unwrap();
             assert_eq!(v.appearance_tokens(base).background, base.background);
             v.edit(3, "0").unwrap();
-            assert_eq!(v.appearance_tokens(base).background, base.surface);
+            assert_eq!(
+                v.tinted_shell(v.appearance_tokens(base)).background,
+                base.surface
+            );
             v.edit(3, "50%").unwrap();
-            assert_ne!(v.appearance_tokens(base).background, base.background);
-            assert_ne!(v.appearance_tokens(base).background, base.surface);
+            assert_eq!(v.appearance_tokens(base).background, base.background);
+            let shell = v.tinted_shell(v.appearance_tokens(base));
+            assert_ne!(shell.background, base.background);
+            assert_ne!(shell.background, base.surface);
             v.contrast = true;
             assert_eq!(v.appearance_tokens(base).background, base.background);
             v.contrast = false;

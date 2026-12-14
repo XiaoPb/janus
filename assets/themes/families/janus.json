@@ -10,12 +10,12 @@
     "light": {
       "base": "snow",
       "accent": "#1265D7",
-      "background": "#EFF3F8"
+      "background": "#F3F3F3"
     },
     "dark": {
       "base": "ink",
       "accent": "#85BDFF",
-      "background": "#101621"
+      "background": "#101012"
     }
   }
 }

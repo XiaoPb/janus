@@ -297,25 +297,20 @@ impl Resolution {
     }
 }
 
-// Keep all reading surfaces opaque. Pull the frost toward the user's accent
-// only up to the contrast budget of the shell labels and selected controls.
+// The glass frame uses only the explicit frame tint and neutral frost,
+// never an implicit wash derived from button colours.
 fn glass_stops(t: &crate::ui::Tokens, opacity: u8) -> [u32; 2] {
-    use crate::ui::{contrast, mix_rgb};
-    let tint = |color, strength| {
-        for amount in (1..=strength).rev() {
-            let candidate = mix_rgb(t.surface, color, amount);
-            if [t.ink, t.ink_muted, t.accent]
-                .iter()
-                .all(|&ink| contrast(ink, candidate) >= 4.5)
-            {
-                return candidate;
-            }
-        }
-        t.surface
+    use crate::ui::mix_rgb;
+    // Both endpoints are blends of already budgeted opaque frame surfaces.
+    // Keep a small neutral glint even with zero tint or frame == paper.
+    let glint = if t.ink == crate::ui::Tokens::LIGHT.ink {
+        0xffffff
+    } else {
+        0
     };
     [
-        tint(t.accent, 6 + u32::from(opacity.min(100)) / 10),
-        tint(t.background, 25),
+        mix_rgb(t.surface, glint, 25 + u32::from(opacity.min(100)) / 5),
+        mix_rgb(t.surface, t.background, 70),
     ]
 }
 
@@ -449,6 +444,9 @@ mod tests {
             for opacity in [0, 50, 100] {
                 let [a, b] = glass_stops(&t, opacity);
                 assert_ne!(a, b);
+                let green = t.with_appearance(0x00a64e, false);
+                assert_ne!(green.accent, t.accent);
+                assert_eq!(glass_stops(&green, opacity), [a, b]);
                 for bg in [a, b] {
                     for text in [t.ink, t.ink_muted, t.accent] {
                         assert!(contrast(text, bg) >= 4.5);

@@ -247,10 +247,17 @@ mod tests {
             let loaded: Values = serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
             assert_eq!(v, loaded);
             let t = loaded.appearance_tokens(Tokens::for_theme(loaded.theme_mode()));
-            if let Some(bg) = v.custom_background {
-                assert_eq!(t.background, bg, "{}", r.id);
-            }
-            assert!(results.insert((t.accent, t.background, t.line)), "{}", r.id);
+            let shell = loaded.tinted_shell(t);
+            assert_eq!(
+                t.background,
+                Tokens::for_theme(loaded.theme_mode()).background
+            );
+            assert_eq!(v.custom_background, r.background);
+            assert!(
+                results.insert((t.accent, shell.background, t.line)),
+                "{}",
+                r.id
+            );
             let floor = if v.contrast { 7. } else { 4.5 };
             for ink in [t.ink, t.ink_muted, t.accent] {
                 assert!(
