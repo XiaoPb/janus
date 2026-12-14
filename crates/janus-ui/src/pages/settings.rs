@@ -27,7 +27,9 @@ use gpui_kit::{
     *,
 };
 use janus_services::{Language as AppLanguage, ThemeMode};
-use preferences::{Drafts, MemoryOnly, SECTIONS, Section, Section::*, Values, diagnostic};
+use preferences::{
+    Drafts, Feedback, MemoryOnly, SECTIONS, Section, Section::*, Values, diagnostic,
+};
 
 #[derive(Default)]
 pub struct Preferences {
@@ -131,6 +133,50 @@ impl Preferences {
             Err(msg) => prefs.restore_issue = Some(msg),
         }
         prefs
+    }
+
+    // Commit synchronously. The store takes a nonblocking lock and checks
+    // its revision before replacing any data. Never publish a pending draft.
+    fn commit(
+        &mut self,
+        target: Option<Result<std::path::PathBuf, &'static str>>,
+    ) -> Result<(), &'static str> {
+        let persist = target.is_some();
+        let result = match target {
+            Some(path) => path.and_then(|path| self.save_to(path)),
+            None => self.state.apply(&mut MemoryOnly),
+        };
+        self.state.note = Some(match (persist, result) {
+            (true, Err(error)) => Feedback::SaveFailed(error),
+            (false, Err(error)) => Feedback::Message(error),
+            (true, Ok(())) => Feedback::Message("已保存生效设置。其他分类的草稿未提交。"),
+            (false, Ok(())) => Feedback::Message("已应用于当前进程，未写入磁盘。"),
+        });
+        result
+    }
+
+    fn feedback(&self, en: bool) -> Option<String> {
+        match self.state.note? {
+            Feedback::Message(msg) => Some(localized_feedback(msg, en).into()),
+            Feedback::SaveFailed(error) => {
+                let prefix = if en {
+                    "Save failed. "
+                } else {
+                    "保存失败。"
+                };
+                let detail = if self.restore_issue == Some(error) {
+                    // The persistent banner above the section already explains recovery.
+                    if en {
+                        "Original not overwritten. Drafts kept."
+                    } else {
+                        "未覆盖原件，草稿已保留。"
+                    }
+                } else {
+                    localized_feedback(error, en)
+                };
+                Some(format!("{prefix}{detail}"))
+            }
+        }
     }
 
     fn save_to(&mut self, path: std::path::PathBuf) -> Result<(), &'static str> {
@@ -243,22 +289,11 @@ fn apply(this: &mut JanusApp, cx: &mut Context<JanusApp>, persist: bool) {
         return;
     }
     let dirty = p.state.dirty(p.state.section);
-    let result = if persist {
-        storage::location().and_then(|path| p.save_to(path))
-    } else {
-        p.state.apply(&mut MemoryOnly)
-    };
-    let s = &mut p.state;
-    if let Err(e) = result {
-        s.note = Some(e);
+    if p.commit(persist.then(storage::location)).is_err() {
         cx.notify();
         return;
     }
-    s.note = Some(if persist {
-        "已保存生效设置。其他分类的草稿未提交。"
-    } else {
-        "已应用于当前进程，未写入磁盘。"
-    });
+    let s = &mut p.state;
     if !dirty {
         cx.notify();
         return;
@@ -768,15 +803,17 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
         } else {
             state.draft.validate(section)
         };
-        let message = result
-            .err()
-            .or(state.note.filter(|msg| Some(*msg) != prefs.restore_issue))
-            .map(|value| localized_feedback(value, locale == "en"))
-            .unwrap_or(if dirty {
-            l("prefs_this_section_has_unapplied_changes")
-        } else {
-            l("prefs_apply_for_this_run_only_saving_commits_this_section_and_stores_all_applied_values")
-        });
+        let warning = result.is_err() || matches!(state.note, Some(Feedback::SaveFailed(_)));
+        let message = result.err()
+            .map(|value| localized_feedback(value, locale == "en").to_owned())
+            .or_else(|| prefs.feedback(locale == "en"))
+            .unwrap_or_else(|| {
+                if dirty {
+                    l("prefs_this_section_has_unapplied_changes")
+                } else {
+                    l("prefs_apply_for_this_run_only_saving_commits_this_section_and_stores_all_applied_values")
+                }.to_owned()
+            });
         content = content
             .child(
                 div()
@@ -784,7 +821,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                     .border_t_1()
                     .border_color(rgb(t.line))
                     .pt_1()
-                    .child(note(t, message)),
+                    .child(note(t, message).when(warning, |el| el.text_color(rgb(t.warn)))),
             )
             .child(
                 div()
@@ -962,9 +999,7 @@ mod localization_tests {
 
 #[cfg(test)]
 mod recovery_tests {
-    use super::{
-        Appearance, MemoryOnly, Preferences, Terminal, Values, localized_feedback, storage,
-    };
+    use super::{Appearance, Preferences, Terminal, Values, localized_feedback, storage};
     use std::fs;
 
     #[test]
@@ -994,14 +1029,42 @@ mod recovery_tests {
         prefs.state.discard();
         prefs.state.section = Appearance;
         prefs.state.draft.size = 23;
-        assert_eq!(prefs.save_to(path.clone()), Err(issue));
+        assert_eq!(prefs.commit(Some(Ok(path.clone()))), Err(issue));
+        assert_eq!(
+            prefs.feedback(false).unwrap(),
+            "保存失败。未覆盖原件，草稿已保留。"
+        );
+        assert_eq!(
+            prefs.feedback(true).unwrap(),
+            "Save failed. Original not overwritten. Drafts kept."
+        );
+        prefs.state.section = super::Language;
+        prefs.state.draft.english = true;
+        assert_eq!(prefs.commit(Some(Ok(path.clone()))), Err(issue));
+        assert!(!prefs.state.applied.english);
+        assert!(prefs.feedback(false).unwrap().starts_with("保存失败"));
+        prefs.state.section = Appearance;
         assert_eq!(prefs.state.draft.size, 23);
         assert_eq!(prefs.state.applied, Values::default());
-        prefs.state.apply(&mut MemoryOnly).unwrap();
+        prefs.commit(None).unwrap();
+        assert!(!prefs.feedback(true).unwrap().contains("failed"));
         assert_eq!(prefs.restore_issue, Some(issue));
         assert_eq!(fs::read(&path).unwrap(), b"{");
+        let lock = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(path.with_extension("lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        assert!(prefs.commit(Some(Ok(path.clone()))).is_err());
+        assert!(prefs.feedback(true).unwrap().contains("Another window"));
+        assert!(prefs.feedback(false).unwrap().contains("稍后重试"));
+        assert_eq!(prefs.restore_issue, Some(issue));
+        drop(lock);
         fs::rename(&path, &backup).unwrap();
-        prefs.save_to(path.clone()).unwrap();
+        prefs.commit(Some(Ok(path.clone()))).unwrap();
+        assert!(prefs.state.dirty(super::Language));
+        assert!(prefs.feedback(true).unwrap().starts_with("Saved"));
         assert_eq!(prefs.restore_issue, None);
         let reopened = Preferences::restore(storage::read(&path));
         assert_eq!(reopened.revision, 1);

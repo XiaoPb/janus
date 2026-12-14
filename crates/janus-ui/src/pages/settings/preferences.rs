@@ -284,12 +284,17 @@ impl SettingsApi for MemoryOnly {
         snapshot.validate(category)
     }
 }
+#[derive(Clone, Copy)]
+pub enum Feedback {
+    Message(&'static str),
+    SaveFailed(&'static str),
+}
 #[derive(Default)]
 pub struct Drafts {
     pub section: Section,
     pub applied: Values,
     pub draft: Values,
-    pub note: Option<&'static str>,
+    pub note: Option<Feedback>,
 }
 impl Drafts {
     pub fn dirty(&self, s: Section) -> bool {
