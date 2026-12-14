@@ -1,15 +1,18 @@
 use super::preferences::Tint;
 use super::*;
 
-const TINTS: [Tint; 10] = [
+const TINTS: [Tint; 13] = [
     Tint::Default,
     Tint::Accent,
     Tint::Workspace,
     Tint::Mist,
-    Tint::Jade,
+    Tint::Indigo,
     Tint::Lilac,
-    Tint::Sand,
     Tint::Rose,
+    Tint::Red,
+    Tint::Sand,
+    Tint::Jade,
+    Tint::Teal,
     Tint::Slate,
     Tint::Custom,
 ];
@@ -20,12 +23,15 @@ pub(super) fn tint_picker(p: &Preferences, en: bool, cx: &mut Context<JanusApp>)
             "Default",
             "Follow accent",
             "Workspace base",
-            "Mist blue",
-            "Jade",
-            "Lilac",
-            "Amber",
+            "Blue",
+            "Indigo",
+            "Violet",
             "Rose",
-            "Slate",
+            "Red",
+            "Amber",
+            "Green",
+            "Teal",
+            "Graphite",
             "Custom",
         ]
     } else {
@@ -33,12 +39,15 @@ pub(super) fn tint_picker(p: &Preferences, en: bool, cx: &mut Context<JanusApp>)
             "默认",
             "跟随强调色",
             "与工作区同底色",
-            "雾蓝",
-            "青玉",
-            "丁香",
+            "蓝色",
+            "靛蓝",
+            "紫色",
+            "桃红",
+            "红色",
             "琥珀",
-            "蔷薇",
-            "岩灰",
+            "绿色",
+            "青色",
+            "石墨",
             "自定义",
         ]
     };
@@ -115,6 +124,9 @@ impl Values {
             Tint::Lilac => recipes::tint_rgb("violet", 0x9862bb),
             Tint::Sand => recipes::tint_rgb("amber", 0xc4914a),
             Tint::Rose => 0xc65778,
+            Tint::Indigo => visual::COLORS[4],
+            Tint::Red => visual::COLORS[6],
+            Tint::Teal => visual::COLORS[8],
             Tint::Slate => recipes::tint_rgb("slate", 0x31363e),
             Tint::Custom => self.custom_background.unwrap_or(0x808080),
             _ => return None,
