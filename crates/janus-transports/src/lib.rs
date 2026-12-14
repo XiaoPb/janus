@@ -4,6 +4,7 @@
 //! [`Transport`] abstraction with serial and loopback TCP implementations, and it never
 //! interprets protocols or touches the GPUI UI.
 
+pub mod mqtt;
 mod serial;
 mod tcp;
 pub use tcp::TcpTransport;

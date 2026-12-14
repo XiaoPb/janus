@@ -1,0 +1,239 @@
+//! Blocking, loopback-only MQTT 3.1.1 subset. Run on a worker, not the UI thread.
+//! Clean sessions, exact topics, QoS 0, no keepalive, authentication or TLS.
+//! No automatic retries. Explicit reconnect drops pending messages and subscriptions.
+//! Maximum Remaining Length: 1 MiB; up to eight messages buffered before SUBACK.
+//! Wire rules: <https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html>
+//! A successful publish means written to TCP, not acknowledged by the broker.
+use std::{
+    collections::VecDeque,
+    io::{self, Error, ErrorKind, Read, Write},
+    net::{SocketAddr, TcpStream},
+    time::{Duration, Instant},
+};
+
+const LIMIT: usize = 1024 * 1024;
+const INVALID: ErrorKind = ErrorKind::InvalidData;
+const INPUT: ErrorKind = ErrorKind::InvalidInput;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Publication {
+    pub topic: String,
+    pub payload: Vec<u8>,
+    pub retain: bool,
+}
+
+pub struct Mqtt311Client {
+    addr: SocketAddr,
+    timeout: Duration,
+    hello: Vec<u8>,
+    stream: Option<TcpStream>,
+    pending: VecDeque<Publication>,
+}
+
+impl Mqtt311Client {
+    pub fn connect(addr: SocketAddr, id: &str, timeout: Duration) -> io::Result<Self> {
+        if !addr.ip().is_loopback()
+            || addr.port() == 0
+            || timeout.is_zero()
+            || timeout > Duration::from_secs(300)
+            || !(1..=23).contains(&id.len())
+            || !id.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return Err(Error::new(
+                INPUT,
+                "expected loopback, timeout up to 300s and 1-23 ASCII alphanumeric client ID",
+            ));
+        }
+        let mut hello = b"\x00\x04MQTT\x04\x02\x00\x00".to_vec();
+        hello.extend_from_slice(&field(id)?);
+        let mut client = Self {
+            addr,
+            timeout,
+            hello,
+            stream: None,
+            pending: VecDeque::new(),
+        };
+        client.reconnect()?;
+        Ok(client)
+    }
+
+    /// Starts a fresh session; call subscribe again after reconnecting.
+    pub fn reconnect(&mut self) -> io::Result<()> {
+        self.stream = None;
+        self.pending.clear();
+        let mut socket = TcpStream::connect_timeout(&self.addr, self.timeout)?;
+        socket.set_write_timeout(Some(self.timeout))?;
+        send(&mut socket, 0x10, &self.hello)?;
+        match frame(&mut socket, Instant::now() + self.timeout)? {
+            None => Err(ErrorKind::TimedOut.into()),
+            Some((0x20, body)) if body == [0, 0] => {
+                self.stream = Some(socket);
+                Ok(())
+            }
+            Some((0x20, body)) if matches!(body.as_slice(), [0, 1..=5]) => Err(Error::new(
+                ErrorKind::ConnectionRefused,
+                "broker refused CONNECT",
+            )),
+            _ => Err(Error::new(
+                INVALID,
+                "expected successful clean-session CONNACK",
+            )),
+        }
+    }
+
+    fn exchange<T>(
+        &mut self,
+        op: impl FnOnce(&mut TcpStream, &mut VecDeque<Publication>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut socket = self.stream.take().ok_or(ErrorKind::NotConnected)?;
+        let result = op(&mut socket, &mut self.pending)?;
+        self.stream = Some(socket);
+        Ok(result)
+    }
+
+    pub fn subscribe(&mut self, topic: &str) -> io::Result<()> {
+        // Only one request in flight; identifier 1 is reusable after SUBACK.
+        let mut body = vec![0, 1];
+        body.extend_from_slice(&field(topic)?);
+        body.push(0);
+        let timeout = self.timeout;
+        self.exchange(|socket, pending| {
+            send(socket, 0x82, &body)?;
+            let deadline = Instant::now() + timeout;
+            loop {
+                let (header, bytes) = frame(socket, deadline)?.ok_or(ErrorKind::TimedOut)?;
+                if header == 0x90 {
+                    return match bytes.as_slice() {
+                        [0, 1, 0] => Ok(()),
+                        [0, 1, 128] => Err(Error::new(
+                            ErrorKind::PermissionDenied,
+                            "subscription denied",
+                        )),
+                        _ => Err(Error::new(INVALID, "unexpected SUBACK")),
+                    };
+                }
+                // A broker may send retained PUBLISH before SUBACK.
+                if pending.len() >= 8 {
+                    return Err(Error::new(INVALID, "pre-SUBACK queue full"));
+                }
+                pending.push_back(decode(header, bytes)?);
+            }
+        })
+    }
+
+    pub fn publish(&mut self, topic: &str, payload: &[u8], retain: bool) -> io::Result<()> {
+        let mut body = field(topic)?;
+        if payload.len() > LIMIT - body.len() {
+            return Err(INPUT.into());
+        }
+        body.extend_from_slice(payload);
+        self.exchange(|socket, _| send(socket, 0x30 | u8::from(retain), &body))
+    }
+
+    /// None means idle. A partial frame timeout or wire error closes the session.
+    pub fn receive(&mut self) -> io::Result<Option<Publication>> {
+        let timeout = self.timeout;
+        self.exchange(|socket, pending| {
+            if let Some(item) = pending.pop_front() {
+                return Ok(Some(item));
+            }
+            frame(socket, Instant::now() + timeout)?
+                .map(|(h, b)| decode(h, b))
+                .transpose()
+        })
+    }
+
+    pub fn disconnect(&mut self) -> io::Result<()> {
+        self.pending.clear();
+        if let Some(mut socket) = self.stream.take() {
+            send(&mut socket, 0xe0, &[])?
+        }
+        Ok(())
+    }
+}
+
+fn valid_topic(s: &str) -> bool {
+    !s.is_empty() && s.len() <= u16::MAX as usize && !s.contains(['\0', '#', '+'])
+}
+fn field(s: &str) -> io::Result<Vec<u8>> {
+    if !valid_topic(s) {
+        return Err(Error::new(INPUT, "invalid exact topic"));
+    }
+    let mut buf = (s.len() as u16).to_be_bytes().to_vec();
+    buf.extend_from_slice(s.as_bytes());
+    Ok(buf)
+}
+
+fn decode(header: u8, body: Vec<u8>) -> io::Result<Publication> {
+    if !matches!(header, 0x30 | 0x31) || body.len() < 2 {
+        return Err(INVALID.into());
+    }
+    let end = 2 + usize::from(u16::from_be_bytes([body[0], body[1]]));
+    let topic = body
+        .get(2..end)
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .filter(|s| valid_topic(s))
+        .ok_or(INVALID)?;
+    Ok(Publication {
+        topic: topic.to_owned(),
+        payload: body[end..].to_vec(),
+        retain: header == 0x31,
+    })
+}
+
+fn send(socket: &mut TcpStream, header: u8, body: &[u8]) -> io::Result<()> {
+    let mut packet = vec![header];
+    let mut n = body.len();
+    loop {
+        let part = (n % 128) as u8;
+        n /= 128;
+        packet.push(if n > 0 { part | 128 } else { part });
+        if n == 0 {
+            break;
+        }
+    }
+    packet.extend_from_slice(body);
+    socket.write_all(&packet)
+}
+
+fn read(socket: &mut TcpStream, deadline: Instant, mut dst: &mut [u8]) -> io::Result<()> {
+    while !dst.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        socket.set_read_timeout(Some(left))?;
+        match socket.read(dst) {
+            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            Ok(n) => dst = &mut dst[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn frame(socket: &mut TcpStream, deadline: Instant) -> io::Result<Option<(u8, Vec<u8>)>> {
+    let mut header = [0];
+    match read(socket, deadline, &mut header) {
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            return Ok(None);
+        }
+        other => other?,
+    }
+    let mut size = 0;
+    for shift in [0, 7, 14] {
+        let mut byte = [0];
+        read(socket, deadline, &mut byte)?;
+        size |= usize::from(byte[0] & 127) << shift;
+        if size > LIMIT || (shift != 0 && byte[0] == 0) {
+            return Err(INVALID.into());
+        }
+        if byte[0] < 128 {
+            let mut body = vec![0; size];
+            read(socket, deadline, &mut body)?;
+            return Ok(Some((header[0], body)));
+        }
+    }
+    Err(INVALID.into())
+}
