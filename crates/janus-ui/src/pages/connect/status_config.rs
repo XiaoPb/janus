@@ -25,6 +25,7 @@ pub(super) fn summary(s: &Session, en: bool) -> String {
     }
     let p = &s.profile;
     let body = match s.kind {
+        "ble" if s.hardware => "Notify 0003 · Write 0004".to_string(),
         "ble" if s.native_ble() => {
             let write = match s.route {
                 1 | 2 if s.command => "Command",

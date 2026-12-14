@@ -3127,7 +3127,7 @@ fn terminal(
                 })),
         );
     }
-    if s.native_ble() || s.listener() {
+    if s.network.is_none() && (s.native_ble() || s.listener()) {
         let mut routes =
             terminal_row().child(control_group().child(selector(s, Field::Route, en, cx)));
         if s.native_ble() {

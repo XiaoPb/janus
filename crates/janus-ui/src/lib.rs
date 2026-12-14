@@ -1109,7 +1109,9 @@ fn smoke_variant(value: Option<&str>) -> Result<Option<(Language, ThemeMode)>, &
 }
 
 pub fn run() {
-    let live_smoke = std::env::args().any(|arg| arg == "--smoke-hardware");
+    let gh_smoke = std::env::args().any(|a| a == "--smoke-gh3220")
+        && std::env::var("JANUS_TEST_GH3220").as_deref() == Ok("GH3220_Nordic");
+    let live_smoke = gh_smoke || std::env::args().any(|arg| arg == "--smoke-hardware");
     let smoke = std::env::args().any(|arg| arg == "--smoke-mock");
     let parity = std::env::args().find_map(|arg| arg.strip_prefix("--parity=").map(str::to_owned));
     if parity
@@ -1194,6 +1196,25 @@ pub fn run() {
                             }
                         })
                     }).expect("failed to configure the Janus window root");
+                }
+                if gh_smoke {
+                    cx.update(|cx|{
+                        assert!(!app.read(cx).is_mock());
+                        app.update(cx,|model,cx|{model.goto(Route::Ble);cx.notify();});
+                        handle.update(cx,|_,window,cx|{window.refresh();window.draw(cx).clear(cx);}).unwrap();
+                        app.update(cx,|model,cx|model.start_scan(cx));
+                    });
+                    let deadline=Instant::now()+Duration::from_secs(75);
+                    let mut sent=None;
+                    loop{
+                        cx.background_executor().timer(Duration::from_millis(40)).await;
+                        if cx.update(|cx|handle.update(cx,|_,window,cx|{
+                            window.refresh();window.draw(cx).clear(cx);app.update(cx,|model,cx|model.check_gh(&mut sent,window,cx))
+                        }).unwrap()){break}
+                        if Instant::now()>=deadline{eprintln!("GH3220 timeout");break}
+                    }
+                    cx.update(|cx|cx.quit());
+                    return;
                 }
                 if live_smoke {
                     cx.update(|cx| {

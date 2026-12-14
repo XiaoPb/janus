@@ -13,6 +13,7 @@ pub(crate) struct Link {
     pending: BTreeMap<u64, String>,
     subscribed: Vec<String>,
     close_tab: bool,
+    gh: Option<janus_services::GhStats>,
 }
 
 #[derive(Default)]
@@ -120,6 +121,7 @@ impl Link {
             pending: Default::default(),
             subscribed: vec![],
             close_tab: false,
+            gh: None,
         }
     }
     pub(super) fn controls(
@@ -131,6 +133,15 @@ impl Link {
         en: bool,
         cx: &mut Cx<'_>,
     ) -> Div {
+        if let Some(gh) = &self.gh {
+            page = page.child(terminal_row().child(text(
+                format!(
+                    "GH3220 · Notify 0003 / Write 0004 · RX {} · Frames {} · CRC {}",
+                    gh.notifications, gh.frames, gh.crc
+                ),
+                t.ink_muted,
+            )));
+        }
         if s.kind == "mqtt" {
             let filter = if en { "Filter" } else { "订阅主题" };
             let topic = if en { "Publish" } else { "发布主题" };
@@ -209,12 +220,24 @@ impl DeviceWorkspace {
         let link = s.network.as_mut().unwrap();
         match event {
             TransportEvent::Data { packet, .. } => {
+                if packet.direction == Direction::Rx
+                    && let Some(stats) = &mut link.gh
+                {
+                    stats.observe(&packet.payload);
+                }
                 let ms = crate::pages::connect::wire_time(packet.timestamp);
                 let route = match packet.route {
                     janus_services::Route::Topic(v) => format!(
                         "{v} · QoS 0{}",
                         if packet.retain { " · retain" } else { "" }
                     ),
+                    janus_services::Route::Gatt { .. } => {
+                        if packet.direction == Direction::Rx {
+                            "Notify 0003".into()
+                        } else {
+                            "Write 0004".into()
+                        }
+                    }
                     _ => "stream".into(),
                 };
                 s.ingest(
@@ -282,6 +305,8 @@ impl JanusApp {
             "{} · {state}{}    RX {} B    TX {} B",
             if !s.online {
                 s.name()
+            } else if k == "ble" {
+                "GH3220_Nordic"
             } else if k == "mqtt" {
                 &s.profile.client
             } else {
@@ -341,14 +366,14 @@ impl JanusApp {
         }
         link.close_tab |= close_tab;
     }
-    fn start_scan(&mut self, cx: &mut Cx<'_>) {
+    pub(crate) fn start_scan(&mut self, cx: &mut Cx<'_>) {
         if self.is_mock() || self.route != Route::Ble {
             return;
         }
         let Some(net) = &mut self.devices_ui.network else {
             return;
         };
-        if net.scan.busy {
+        if net.scan.busy || net.busy.contains(&Route::Ble) {
             return;
         }
         net.scan = Scan {
@@ -384,6 +409,71 @@ impl JanusApp {
             return;
         }
         let ui = &mut self.devices_ui;
+        if k == "ble" {
+            let Some(net) = &mut ui.network else { return };
+            let Some(device) = net.selected_gh() else {
+                return;
+            };
+            if net.scan.busy || !net.busy.insert(route) {
+                return;
+            }
+            net.errors.remove(&route);
+            if ui
+                .mock
+                .sessions
+                .values()
+                .any(|s| s.online && s.kind == "ble")
+            {
+                net.errors
+                    .insert(route, "GH3220 already connected / 已连接".into());
+                net.busy.remove(&route);
+                cx.notify();
+                return;
+            }
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                let ready = cx
+                    .background_executor()
+                    .spawn(async move { device.open_gh3220() })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    let ui = &mut app.devices_ui;
+                    let Some(net) = &mut ui.network else { return };
+                    net.busy.remove(&route);
+                    match ready.and_then(|r| app.service.attach_ble(r).map_err(|e| e.to_string())) {
+                        Ok(id) => {
+                            let key = app.service.session_key(id).expect("attached BLE");
+                            let mut s = Session::new(id, "ble", 0);
+                            s.hardware = true;
+                            s.epoch = key.epoch;
+                            let mut link = Link::new(key, "GH3220_Nordic".into());
+                            link.gh = Some(Default::default());
+                            s.network = Some(link);
+                            s.route = 1;
+                            s.notify = true;
+                            s.display_hex = true;
+                            s.send_hex = true;
+                            s.eol = 0;
+                            let prefs = app.preferences.applied();
+                            s.scroll = prefs.scroll;
+                            s.wrap = prefs.wrap;
+                            s.stamp = prefs.timestamp;
+                            s.rx_only = prefs.rx_only;
+                            s.max_lines = prefs.lines.max(1) as usize;
+                            s.max_bytes = (prefs.mib.max(1) as usize).saturating_mul(1024 * 1024);
+                            ui.mock.sessions.insert(id, s);
+                            ui.select_tab("ble", Some(id));
+                        }
+                        Err(e) => {
+                            net.errors.insert(route, e);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
         let (Some(net), Some(e)) = (&mut ui.network, ui.editors.get(&(k, 0))) else {
             return;
         };
@@ -586,6 +676,70 @@ impl JanusApp {
             _ => {}
         }
     }
+    pub(crate) fn check_gh(
+        &mut self,
+        sent: &mut Option<Instant>,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
+    ) -> bool {
+        let ui = &mut self.devices_ui;
+        let current = ui.active_tab("ble");
+        let net = ui.network.as_mut().unwrap();
+        if let Some(e) = net.errors.get(&Route::Ble) {
+            eprintln!("GH3220 open failed: {e}");
+            return true;
+        }
+        let Some(id) = current else {
+            if net.scan.busy || net.busy.contains(&Route::Ble) {
+                return false;
+            }
+            let Some(Ok(results)) = &net.scan.result else {
+                eprintln!("GH3220 scan error");
+                return true;
+            };
+            let Some(d) = janus_services::gh3220_target(results) else {
+                eprintln!(
+                    "GH3220 exact hits={}",
+                    results
+                        .iter()
+                        .filter(|d| d.name.as_deref() == Some("GH3220_Nordic"))
+                        .count()
+                );
+                return true;
+            };
+            net.scan.selected = results.iter().position(|x| x == &d);
+            eprintln!("GH3220 unique target");
+            self.connect_network(Route::Ble, false, cx);
+            return false;
+        };
+        let s = &ui.mock.sessions[&id];
+        let gh = s.network.as_ref().unwrap().gh.as_ref().unwrap();
+        if !s.online {
+            eprintln!("GH3220 closed rx={} tx={} {gh:?}", s.rx, s.tx);
+            return true;
+        }
+        if let Some(t) = sent {
+            if !s.disconnect_after_flush
+                && (t.elapsed() >= Duration::from_secs(5)
+                    || gh.notifications >= 512
+                    || s.rx >= 131072)
+            {
+                eprintln!("GH3220 disconnect requested rx={} tx={} {gh:?}", s.rx, s.tx);
+                self.close_network(id, false);
+            }
+        } else {
+            let epoch = s.epoch;
+            let payload = janus_services::gh3220_version_query()
+                .map(|v| format!("{v:02X}"))
+                .join(" ");
+            ui.fields[&id]
+                .draft
+                .update(cx, |input, cx| input.set_value(payload, w, cx));
+            *sent = Some(Instant::now());
+            self.console_action(id, epoch, Action::Send, w, cx);
+        }
+        false
+    }
     pub(crate) fn check_echo(&mut self, sent: &mut bool, w: &mut Window, cx: &mut Cx<'_>) -> bool {
         let ui = &self.devices_ui;
         assert!(
@@ -627,6 +781,12 @@ impl JanusApp {
     }
 }
 impl Network {
+    fn selected_gh(&self) -> Option<ScanDevice> {
+        let devices = self.scan.result.as_ref()?.as_ref().ok()?;
+        let d = janus_services::gh3220_target(devices)?;
+        (devices.get(self.scan.selected?)? == &d).then_some(d)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn landing(
         &self,
@@ -722,8 +882,8 @@ impl Network {
             }
             details = details.child(text(
                 w(
-                    "仅扫描广播 · 暂不支持 GATT 连接",
-                    "Advertisements only · GATT unavailable",
+                    "请选择唯一的 GH3220_Nordic · 连接后订阅通知",
+                    "Select unique GH3220_Nordic · connect and subscribe",
                 ),
                 t.ink_muted,
             ));
@@ -803,14 +963,14 @@ impl Network {
                 }
             }));
         let action = Button::new("network-connect")
-            .label(if busy && k != "ble" {
+            .label(if self.busy.contains(&route) {
                 w("连接中…", "Connecting…")
             } else {
                 w("连接", "Connect")
             })
             .with_variant(ButtonVariant::Primary)
             .h(px(34.))
-            .disabled(busy || k == "ble")
+            .disabled(busy || k == "ble" && self.selected_gh().is_none())
             .on_click(cx.listener(move |app, _, _, cx| app.connect_network(route, false, cx)));
         (page, details, rows, footer, reset, action, notice)
     }

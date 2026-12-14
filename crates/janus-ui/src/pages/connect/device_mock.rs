@@ -287,6 +287,9 @@ impl Session {
         self.kind == "ble" && self.target != 3
     }
     pub fn route_label(&self) -> String {
+        if self.hardware && self.native_ble() {
+            return "GH3220 · 0003 / 0004".into();
+        }
         self.route_option(self.route)
     }
     pub fn route_option(&self, route: usize) -> String {
