@@ -342,8 +342,25 @@ pub(crate) fn exercise(app: &Entity<JanusApp>, window: &mut Window, cx: &mut App
 pub(crate) const CHOICE_KEYS: [&str; 8] = [
     "enter", "down", "escape", "enter", "down", "down", "enter", "tab",
 ];
-struct Triggers(FocusHandle, FocusHandle);
+struct Triggers(FocusHandle, FocusHandle, bool);
 impl Global for Triggers {}
+
+pub(crate) fn select_trigger<T: gpui_kit::Focusable + 'static>(
+    id: &str,
+    state: &Entity<T>,
+    cx: &mut App,
+) {
+    if !cx.try_global::<Triggers>().is_some_and(|t| t.2) {
+        return;
+    }
+    let focus = state.read(cx).focus_handle(cx);
+    let handles = cx.global_mut::<Triggers>();
+    match id {
+        "slash" | "protocol-target" => handles.0 = focus,
+        "twelve" | "protocol-field" => handles.1 = focus,
+        _ => {}
+    }
+}
 
 pub(crate) fn trigger(button: Button, id: &str, cx: &App) -> Button {
     let Some(handles) = cx.try_global::<Triggers>() else {
@@ -364,7 +381,7 @@ pub(crate) fn choices(
     step: usize,
 ) {
     if step == 0 {
-        cx.set_global(Triggers(cx.focus_handle(), cx.focus_handle()));
+        cx.set_global(Triggers(cx.focus_handle(), cx.focus_handle(), true));
         app.update(cx, |m, cx| {
             m.goto(route);
             if route == Route::Settings {
@@ -375,10 +392,12 @@ pub(crate) fn choices(
             cx.notify();
         });
         draw(window, cx);
+        // SelectState returns the popup focus while open; retain the closed trigger handles.
+        cx.global_mut::<Triggers>().2 = false;
         cx.global::<Triggers>().0.clone().focus(window, cx);
     }
     draw(window, cx);
-    let Triggers(first, next) = cx.global::<Triggers>();
+    let Triggers(first, next, _) = cx.global::<Triggers>();
     let value = if route == Route::Settings {
         usize::from(app.read(cx).preferences.smoke_date())
     } else {
@@ -400,7 +419,12 @@ pub(crate) fn choices(
         ),
     }
     if let Some(key) = CHOICE_KEYS.get(step) {
-        press(window, cx, key);
+        // Unlike the old popup menu, Select opens on the *committed* item.
+        match (route, step) {
+            (Route::Protocols, 4 | 5) => press(window, cx, "up"),
+            (Route::Settings, 5) => draw(window, cx),
+            _ => press(window, cx, key),
+        }
     } else {
         cx.remove_global::<Triggers>();
         eprintln!("JANUS_CHOICE route={route:?} escape=restored enter={initial}->{value} tab=next");
