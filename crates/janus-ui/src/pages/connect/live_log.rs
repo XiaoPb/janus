@@ -134,6 +134,12 @@ pub(super) struct LiveLog {
     pub(super) latest: bool,
 }
 
+// Only the composer needs the 24 px floor for button alignment.
+// Limit extra leading in small log fonts without changing large rows.
+fn log_line_height(typography: &TerminalType) -> f32 {
+    typography.line.min((typography.size * 1.5).ceil())
+}
+
 fn at_bottom(state: &TextareaState) -> bool {
     state.content_height_f64() + state.scroll_y_f64()
         <= f64::from(f32::from(state.input_bounds().size.height)) + 2.
@@ -230,7 +236,7 @@ impl LiveLog {
                             })
                             .font_family(typography.family.clone())
                             .text_size(px(typography.size))
-                            .line_height(px(typography.line))
+                            .line_height(px(log_line_height(typography)))
                             .h(gpui_kit::relative(1.)),
                     ),
             )
@@ -672,6 +678,22 @@ impl DeviceWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_leading_tracks_small_fonts_without_changing_large_rows() {
+        for size in 10..=24 {
+            let ty = TerminalType {
+                family: "Consolas".into(),
+                size: size.into(),
+                line: terminal_line(size),
+            };
+            let line = log_line_height(&ty);
+            assert!((ty.size * 1.4..=(ty.size * 1.5).ceil()).contains(&line));
+            if size >= 16 {
+                assert_eq!(line, ty.line);
+            }
+        }
+    }
 
     #[test]
     fn mqtt_locale_changes_only_the_mock_rx_annotation() {
