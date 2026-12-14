@@ -51,7 +51,10 @@ impl AppService {
         })
     }
 
-    fn checked_stream(&mut self, expected: StreamBinding) -> Result<&mut PlainStream, Error> {
+    pub(super) fn checked_stream(
+        &mut self,
+        expected: StreamBinding,
+    ) -> Result<&mut PlainStream, Error> {
         if self.stream_binding(expected.device_id)? != expected {
             return Err(Error::InvalidConfiguration(
                 "stale or mismatched binding".into(),
@@ -73,16 +76,24 @@ impl AppService {
         version: u16,
         mapping: Option<NumericMapping<'_>>,
     ) -> Result<StreamBinding, Error> {
-        let stream = self.checked_stream(expected)?;
+        self.checked_stream(expected)?;
         let codec = SessionRegistry::open(id, version, mapping)
             .map_err(|e| Error::InvalidConfiguration(e.to_string()))?;
         let protocol = SessionRegistry::DESCRIPTORS
             .iter()
             .find(|p| p.id == id && p.version == version)
             .ok_or_else(|| Error::InvalidConfiguration("unknown protocol".into()))?;
-        // Binary data has no newline boundary. The RPC decoder synchronizes
-        // on its own header. Only line-to-line edits discard a split line.
-        if matches!(stream.codec, Session::Rpc(_)) || matches!(codec, Session::Rpc(_)) {
+        self.replace_binding(expected, codec, protocol)
+    }
+
+    pub(super) fn replace_binding(
+        &mut self,
+        expected: StreamBinding,
+        codec: Session,
+        protocol: &'static ProtocolDescriptor,
+    ) -> Result<StreamBinding, Error> {
+        let stream = self.checked_stream(expected)?;
+        if !is_line(stream.protocol.id) || !is_line(protocol.id) {
             stream.partial = false;
         }
         stream.codec = codec;

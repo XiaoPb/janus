@@ -33,6 +33,19 @@ use crate::{
 };
 use janus_protocols::{DecodeEvent, TextCodec, session::Session};
 mod binding;
+mod commands;
+pub use commands::{CommandPreview, ProtocolCommand};
+mod protocol;
+pub use protocol::{
+    ProtocolConfig, ProtocolRecord, ProtocolSnapshot, ProtocolSummary, preview_protocol,
+};
+fn is_line(id: &str) -> bool {
+    matches!(
+        id,
+        "plain-text" | "json-lines" | "line-delimited" | "line-regex"
+    )
+}
+
 pub use binding::{RpcBatch, StreamBinding};
 use janus_transports::DataPacket;
 
@@ -90,6 +103,7 @@ struct PlainStream {
     partial: bool,
     skip_tail: bool,
     last_ts: f64,
+    history: Box<protocol::History>,
 }
 
 impl PlainStream {
@@ -107,6 +121,7 @@ impl PlainStream {
             partial: false,
             skip_tail: false,
             last_ts: 0.0,
+            history: Box::default(),
         }
     }
 
@@ -131,6 +146,9 @@ impl PlainStream {
     fn reset(&mut self) {
         self.boundary = Instant::now();
         match &mut self.codec {
+            Session::Structured(codec) => {
+                let _ = codec.finish();
+            }
             Session::Lines(codec) => {
                 codec.finish();
             }
@@ -153,32 +171,60 @@ impl PlainStream {
         if packet.direction != Direction::Rx || bytes.is_empty() {
             return;
         }
+        if is_line(self.protocol.id) {
+            self.partial = !bytes.ends_with(b"\n");
+            if packet.timestamp < self.boundary {
+                self.skip_tail = self.partial;
+                return;
+            }
+            if self.skip_tail {
+                let Some(end) = bytes.iter().position(|b| *b == b'\n') else {
+                    return;
+                };
+                bytes = &bytes[end + 1..];
+                self.skip_tail = false;
+            }
+        } else if packet.timestamp < self.boundary {
+            return;
+        }
+        let route = self.raw_channel(Direction::Rx);
+        let time_ms = packet
+            .timestamp
+            .saturating_duration_since(self.started)
+            .as_millis() as u64;
         let codec = match &mut self.codec {
+            Session::Structured(codec) => {
+                // Do not fan out high-rate data via the unbounded event bus.
+                codec.feed_into(bytes, |event| self.history.event(&route, time_ms, event));
+                return;
+            }
             Session::Rpc(codec) => {
-                if packet.timestamp >= self.boundary {
-                    self.rpc.get_or_insert_default().append(codec.feed(bytes));
+                for chunk in bytes.chunks(1024) {
+                    let frames = codec.feed(chunk);
+                    for f in &frames {
+                        self.history.rpc(f.is_ok())
+                    }
+                    self.rpc.get_or_insert_default().append(frames);
                 }
                 return;
             }
             Session::Lines(codec) => codec,
         };
-        self.partial = !bytes.ends_with(b"\n");
-        if packet.timestamp < self.boundary {
-            // Queued before clear/rebind. Never turn a split suffix into a fresh key.
-            self.skip_tail = self.partial;
-            return;
-        }
-        if self.skip_tail {
-            let Some(end) = bytes.iter().position(|b| *b == b'\n') else {
-                return;
-            };
-            bytes = &bytes[end + 1..];
-            self.skip_tail = false;
-        }
         for decoded in codec.feed(bytes) {
-            let DecodeEvent::Sample { channel, value } = decoded else {
-                continue;
+            let (channel, value) = match decoded {
+                DecodeEvent::Sample { channel, value } => (channel, value),
+                DecodeEvent::Diagnostic(_) => {
+                    self.history.error();
+                    continue;
+                }
+                DecodeEvent::Text(text) => {
+                    self.history
+                        .record(&route, time_ms, vec![], vec![("text".into(), text)]);
+                    continue;
+                }
             };
+            self.history
+                .record(&route, time_ms, vec![(channel.clone(), value)], vec![]);
             if self.key.as_ref().is_some_and(|key| key != &channel) {
                 continue;
             }
@@ -514,6 +560,7 @@ impl AppService {
         if let Connection::Hardware { stream, .. } = connection {
             stream.reset();
             stream.rpc = None;
+            stream.history.clear();
             self.pipeline.remove_stream(stream.source, device_id);
         }
         Ok(connection.generation().fetch_add(1, Ordering::AcqRel) + 1)
@@ -661,6 +708,7 @@ impl AppService {
                     writer.interrupt(error.to_string());
                 }
                 stream.reset();
+                stream.history.error();
                 self.event_bus.publish(AppEvent::Error { device_id, error });
             }
         }

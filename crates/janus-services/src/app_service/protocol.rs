@@ -1,0 +1,238 @@
+use super::*;
+use janus_protocols::session::{SessionRegistry, StructuredEvent};
+use std::collections::{BTreeSet, VecDeque};
+
+#[derive(Clone, Debug)]
+pub struct ProtocolConfig {
+    pub id: String,
+    pub version: u16,
+    pub line: Option<janus_protocols::line_rules::LineRule>,
+}
+impl ProtocolConfig {
+    fn open(self) -> Result<(Session, &'static janus_protocols::ProtocolDescriptor), Error> {
+        let protocol = SessionRegistry::DESCRIPTORS
+            .iter()
+            .find(|p| p.id == self.id && p.version == self.version)
+            .ok_or_else(|| Error::InvalidConfiguration("unknown protocol".into()))?;
+        let codec = SessionRegistry::open_config(&self.id, self.version, self.line)
+            .map_err(|e| Error::InvalidConfiguration(e.to_string()))?;
+        Ok((codec, protocol))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ProtocolRecord {
+    pub seq: u64,
+    /// Host receive time since opening. Multiple records can share a timestamp.
+    pub time_ms: u64,
+    pub route: String,
+    pub fields: Vec<(String, f64)>,
+    pub text: Vec<(String, String)>,
+}
+impl ProtocolRecord {
+    fn cost(&self) -> usize {
+        size_of::<Self>()
+            + self.route.capacity()
+            + self.fields.capacity() * size_of::<(String, f64)>()
+            + self.text.capacity() * size_of::<(String, String)>()
+            + self.fields.iter().map(|(k, _)| k.capacity()).sum::<usize>()
+            + self
+                .text
+                .iter()
+                .map(|(k, v)| k.capacity() + v.capacity())
+                .sum::<usize>()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProtocolSummary {
+    pub records: u64,
+    pub numeric_fields: u64,
+    pub errors: u64,
+    pub replies: u64,
+    pub unknown: u64,
+    pub unmatched: u64,
+    pub dropped: u64,
+}
+#[derive(Clone, Debug)]
+pub struct ProtocolSnapshot {
+    pub binding: StreamBinding,
+    pub cursor: u64,
+    /// Unavailable records since caller's cursor, not total historical evictions.
+    pub dropped: u64,
+    pub records: Vec<ProtocolRecord>,
+    pub fields: Vec<String>,
+    pub errors: u64,
+    pub replies: u64,
+    pub unknown: u64,
+    pub unmatched: u64,
+}
+
+#[derive(Default)]
+pub(super) struct History {
+    pub(super) last_command: Option<Instant>,
+    rows: VecDeque<ProtocolRecord>,
+    used: usize,
+    stats: ProtocolSummary,
+}
+impl History {
+    pub(super) fn clear(&mut self) {
+        *self = Self {
+            last_command: self.last_command,
+            ..Default::default()
+        };
+    }
+    pub(super) fn record(
+        &mut self,
+        route: &str,
+        time_ms: u64,
+        fields: Vec<(String, f64)>,
+        text: Vec<(String, String)>,
+    ) {
+        const LIMIT: usize = 1 << 20;
+        self.stats.records += 1;
+        self.stats.numeric_fields += fields.len() as u64;
+        let row = ProtocolRecord {
+            seq: self.stats.records,
+            time_ms,
+            route: route.into(),
+            fields,
+            text,
+        };
+        let cost = row.cost();
+        while !self.rows.is_empty() && (self.rows.len() >= 256 || self.used + cost > LIMIT) {
+            self.used -= self.rows.pop_front().unwrap().cost();
+            self.stats.dropped += 1;
+        }
+        if cost > LIMIT {
+            self.stats.dropped += 1;
+            return;
+        }
+        self.used += cost;
+        self.rows.push_back(row);
+    }
+    pub(super) fn error(&mut self) {
+        self.stats.errors += 1;
+    }
+    pub(super) fn rpc(&mut self, ok: bool) {
+        if ok {
+            self.stats.replies += 1;
+        } else {
+            self.error()
+        }
+    }
+    pub(super) fn event(&mut self, route: &str, time_ms: u64, event: StructuredEvent) {
+        match event {
+            StructuredEvent::Record(fields) => self.record(route, time_ms, fields, vec![]),
+            StructuredEvent::Line { fields, text } => self.record(route, time_ms, fields, text),
+            StructuredEvent::Reply(_) => self.stats.replies += 1,
+            StructuredEvent::Unknown(_) => self.stats.unknown += 1,
+            StructuredEvent::Unmatched => self.stats.unmatched += 1,
+            StructuredEvent::Diagnostic(_) => self.error(),
+        }
+    }
+    fn snapshot(&self, binding: StreamBinding, after: u64) -> Result<ProtocolSnapshot, Error> {
+        let cursor = self.stats.records;
+        if after > cursor {
+            return Err(Error::InvalidConfiguration(
+                "invalid protocol cursor".into(),
+            ));
+        }
+        let records: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|r| r.seq > after)
+            .cloned()
+            .collect();
+        let fields = self
+            .rows
+            .iter()
+            .flat_map(|r| r.fields.iter().map(|(k, _)| k))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .cloned()
+            .collect();
+        Ok(ProtocolSnapshot {
+            binding,
+            cursor,
+            dropped: cursor - after - records.len() as u64,
+            records,
+            fields,
+            errors: self.stats.errors,
+            replies: self.stats.replies,
+            unknown: self.stats.unknown,
+            unmatched: self.stats.unmatched,
+        })
+    }
+}
+
+impl AppService {
+    pub fn bind_protocol_config(
+        &mut self,
+        expected: StreamBinding,
+        config: ProtocolConfig,
+    ) -> Result<StreamBinding, Error> {
+        self.checked_stream(expected)?;
+        let (codec, protocol) = config.open()?;
+        self.replace_binding(expected, codec, protocol)
+    }
+    fn protocol_history(&self, expected: StreamBinding) -> Result<&History, Error> {
+        if self.stream_binding(expected.device_id)? != expected {
+            return Err(Error::InvalidConfiguration("stale binding".into()));
+        }
+        match self.connections.get(&expected.device_id) {
+            Some(Connection::Hardware { stream, .. }) => Ok(&stream.history),
+            _ => Err(Error::DeviceNotFound(expected.device_id)),
+        }
+    }
+    pub fn protocol_summary(&self, expected: StreamBinding) -> Result<ProtocolSummary, Error> {
+        Ok(self.protocol_history(expected)?.stats)
+    }
+    pub fn protocol_snapshot(
+        &self,
+        expected: StreamBinding,
+        after: u64,
+    ) -> Result<ProtocolSnapshot, Error> {
+        self.protocol_history(expected)?.snapshot(expected, after)
+    }
+}
+
+/// Isolated preview. ID zero is never allocated by AppService.
+pub fn preview_protocol(config: ProtocolConfig, bytes: &[u8]) -> Result<ProtocolSnapshot, Error> {
+    if bytes.len() > 65536 {
+        return Err(Error::InvalidConfiguration("preview exceeds 64 KiB".into()));
+    }
+    let (codec, protocol) = config.open()?;
+    let now = Instant::now();
+    let mut stream = PlainStream::new("preview", now);
+    stream.codec = codec;
+    stream.protocol = protocol;
+    stream.receive(
+        &DataPacket {
+            timestamp: now,
+            direction: Direction::Rx,
+            payload: bytes.to_vec(),
+        },
+        0,
+        0,
+        &EventBus::default(),
+        &mut PlotPipeline::default(),
+    );
+    let partial = match &mut stream.codec {
+        Session::Structured(c) => c.finish().is_some(),
+        Session::Lines(c) => c.finish().is_some(),
+        Session::Rpc(c) => c.finish().is_err(),
+    };
+    if partial {
+        stream.history.error()
+    }
+    stream.history.snapshot(
+        StreamBinding {
+            device_id: 0,
+            generation: 0,
+            transport: TransportType::Serial,
+            protocol: *protocol,
+        },
+        0,
+    )
+}

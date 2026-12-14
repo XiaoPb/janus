@@ -13,8 +13,9 @@ mod plot_pipeline;
 mod settings;
 
 pub use app_service::{
-    AppService, NetworkTarget, PreparedNetwork, RpcBatch, STUB_CHANNEL, ServiceMode, StreamBinding,
-    TEXT_CHANNEL, parse_key_value, validate_params,
+    AppService, CommandPreview, NetworkTarget, PreparedNetwork, ProtocolCommand, ProtocolConfig,
+    ProtocolRecord, ProtocolSnapshot, ProtocolSummary, RpcBatch, STUB_CHANNEL, ServiceMode,
+    StreamBinding, TEXT_CHANNEL, parse_key_value, preview_protocol, validate_params,
 };
 pub use device_manager::{DeviceEvent, DeviceManager, LiveSession, SessionManager};
 pub use event_bus::{
@@ -25,6 +26,7 @@ pub use janus_core::{
     ConnectParams, DeviceId, DeviceStatus, Direction, Error, LiveSource, Parity, PlotSource,
     SerialPortInfo, SessionKey, TransportType,
 };
+pub use janus_protocols::line_rules;
 pub use janus_protocols::session::NumericMapping;
 pub use janus_protocols::{CodecError, DecodeEvent, ProtocolDescriptor};
 pub use janus_transports::session::{
