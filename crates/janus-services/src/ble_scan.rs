@@ -5,7 +5,7 @@ use std::{collections::HashMap, time::Duration};
 /// A device observed in a native BLE scan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanDevice {
-    pub id: String,
+    pub mac: Option<String>,
     native_id: crate::ble::NativeDeviceId,
     pub name: Option<String>,
     pub rssi: Option<i16>,
@@ -37,10 +37,13 @@ pub fn scan_ble(
                         let mut devices = HashMap::new();
                         let (_keep_scan_alive, stop) = tokio::sync::oneshot::channel();
                         janus_transports::ble::scan(&backend, duration, stop, |advertisement| {
-                            let id = format!("{:?}", advertisement.id);
+                            let id = advertisement.id;
                             let entry = devices.entry(id.clone()).or_insert(ScanDevice {
-                                id,
-                                native_id: advertisement.id,
+                                #[cfg(windows)]
+                                mac: windows_remote_mac(&id.to_string()),
+                                #[cfg(not(windows))]
+                                mac: None,
+                                native_id: id,
                                 name: None,
                                 rssi: None,
                             });
@@ -55,7 +58,7 @@ pub fn scan_ble(
                         .await
                         .map_err(|error| error.to_string())?;
                         let mut devices: Vec<_> = devices.into_values().collect();
-                        devices.sort_by(|a, b| b.rssi.cmp(&a.rssi).then_with(|| a.id.cmp(&b.id)));
+                        devices.sort_by(|a, b| b.rssi.cmp(&a.rssi).then_with(|| a.mac.cmp(&b.mac)));
                         Ok(devices)
                     })
                 });
@@ -210,4 +213,51 @@ impl GhStats {
         }
         self.crc = self.decoder.crc_errors;
     }
+}
+
+// bluest Windows DeviceId::Display returns the WinRT BluetoothLEDevice.DeviceId.
+// Recognize only the complete adapter-peer pair, never a suffix of arbitrary text.
+#[cfg(any(windows, test))]
+fn windows_remote_mac(id: &str) -> Option<String> {
+    fn octets(s: &str) -> Option<[u8; 6]> {
+        let mut out = [0; 6];
+        let mut parts = s.split(':');
+        for b in &mut out {
+            let x = parts.next()?;
+            if x.len() != 2 || !x.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            *b = u8::from_str_radix(x, 16).ok()?;
+        }
+        parts.next().is_none().then_some(out)
+    }
+    let (adapter, peer) = id
+        .strip_prefix("BluetoothLE#BluetoothLE")?
+        .split_once('-')?;
+    let local = octets(adapter)?;
+    let remote = octets(peer)?;
+    if remote == local || remote == [0; 6] || remote == [255; 6] {
+        return None;
+    }
+    Some(peer.to_ascii_uppercase())
+}
+#[test]
+fn display_only_windows_peer() {
+    let prefix = "BluetoothLE#BluetoothLE02:11:22:33:44:55-";
+    assert_eq!(
+        windows_remote_mac(&format!("{prefix}02:00:ab:cd:ef:01")).as_deref(),
+        Some("02:00:AB:CD:EF:01")
+    );
+    for invalid in [
+        "",
+        "00:00:00:00:00:00",
+        "FF:FF:FF:FF:FF:FF",
+        "02:11:22:33:44:55",
+        "010203040506",
+        "02:11:22:33:44:5Z",
+        "01:02:03:04:05:06:07",
+    ] {
+        assert_eq!(windows_remote_mac(&format!("{prefix}{invalid}")), None);
+    }
+    assert_eq!(windows_remote_mac("DeviceId(01:02:03:04:05:06)"), None);
 }
