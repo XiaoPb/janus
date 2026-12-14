@@ -68,7 +68,7 @@ div()
     // 2. 主工作区
     .child(
         h_resizable("main-split")
-            .child(resizable_panel().size(px(220.)).child(sidebar_view(cx)))
+            .child(resizable_panel().size(px(rail_width)).child(sidebar_view(cx)))
             .child(
                 div()
                     .flex_col()
@@ -86,7 +86,7 @@ div()
 ### 2.3 行为细节
 
 - **TitleBar**：使用 `TitleBar::window_options()` 让窗口支持拖拽；Windows 下如需完全自绘，可在右侧放置 `IconButton` 实现最小化/最大化/关闭。
-- **Sidebar 宽度**：默认 220 px，用户拖拽后持久化到 `SettingsStore`；折叠后变为 56 px 图标栏。
+- **Sidebar 宽度**：展开默认按当前语言、实际字体和最宽菜单项测量，另计图标、边距与标题区避让。手动拖动范围为当前最小宽度到其两倍；折叠为 56 px 图标栏，本次运行中再次展开恢复拖宽值。收起按钮始终靠近侧栏右缘。
 - **TabBar**：只在需要多实例的页面出现（如连接页显示多个串口/BLE 连接、绘图页显示多个 ChartGroup）。单例页面（设置、工具箱）不显示 TabBar。
 - **StatusBar**：左侧显示连接状态与设备名，中间显示实时 TX/RX 字节数，右侧显示主题/语言/版本。
 
