@@ -972,6 +972,22 @@ pub fn run() {
             });
             cx.spawn(async move |cx| {
                 let (handle, app) = opening.await.expect("failed to open the Janus window");
+                #[cfg(windows)]
+                if theme::material::probe_enabled() {
+                    // WindowState::style paints the opaque kit background beneath Janus.
+                    // Base Root applies its own style last. Override only this window,
+                    // leaving the theme (including menus) and opaque fallbacks intact.
+                    cx.update(|cx| {
+                        handle.update(cx, |_, window, cx| {
+                            base::Root::update(window, cx, |root, _, cx| {
+                                root.style().background = Some(rgba(0).into());
+                                cx.notify();
+                            });
+                            window.refresh();
+                            eprintln!("JANUS_BACKDROP_PROBE kit_root=transparent");
+                        })
+                    }).expect("failed to configure the Janus probe root");
+                }
                 if let Some(id) = parity {
                     let ok = cx.update(|cx| {
                         handle.update(cx, |_, window, cx| {
