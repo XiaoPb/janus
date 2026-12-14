@@ -6,8 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-# Enable as a default only after validating the Windows compositor and fallbacks.
-default = []
+# Windows selects Mica Alt with an opaque fallback; other platforms remain Solid.
+default = ["windows-mica-alt"]
 windows-mica-alt = []
 
 [dependencies]
