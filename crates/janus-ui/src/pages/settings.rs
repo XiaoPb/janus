@@ -34,6 +34,8 @@ pub struct Preferences {
     pub(crate) backdrop: crate::theme::material::Backdrop,
     state: Drafts,
     revision: u64,
+    // Section changes and session-only actions must not dismiss a failed startup restore.
+    restore_issue: Option<&'static str>,
     path: Option<Entity<InputState>>,
     edits: appearance::Edits,
     version_copied: bool,
@@ -114,17 +116,36 @@ impl Preferences {
         true
     }
     pub fn load_local() -> Self {
+        Self::restore(storage::location().and_then(|path| storage::read(&path)))
+    }
+
+    fn restore(snapshot: Result<Option<storage::Snapshot>, &'static str>) -> Self {
         let mut prefs = Self::default();
-        match storage::location().and_then(|path| storage::read(&path)) {
+        match snapshot {
             Ok(Some(snap)) => {
                 prefs.revision = snap.revision;
                 prefs.state.draft = snap.values.clone();
                 prefs.state.applied = snap.values;
             }
             Ok(None) => {}
-            Err(msg) => prefs.state.note = Some(msg),
+            Err(msg) => prefs.restore_issue = Some(msg),
         }
         prefs
+    }
+
+    fn save_to(&mut self, path: std::path::PathBuf) -> Result<(), &'static str> {
+        let mut store = storage::LocalStore {
+            path,
+            revision: self.revision,
+        };
+        if self.state.dirty(self.state.section) {
+            self.state.apply(&mut store)?;
+        } else {
+            store.save(&self.state.applied)?;
+        }
+        self.revision = store.revision;
+        self.restore_issue = None;
+        Ok(())
     }
 
     pub(crate) fn smoke_date(&self) -> bool {
@@ -221,25 +242,13 @@ fn apply(this: &mut JanusApp, cx: &mut Context<JanusApp>, persist: bool) {
     if p.state.section == Appearance && p.edits.invalid() {
         return;
     }
-    let s = &mut p.state;
-    let dirty = s.dirty(s.section);
+    let dirty = p.state.dirty(p.state.section);
     let result = if persist {
-        storage::location().and_then(|path| {
-            let mut store = storage::LocalStore {
-                path,
-                revision: p.revision,
-            };
-            if dirty {
-                s.apply(&mut store)?
-            } else {
-                store.save(&s.applied)?
-            }
-            p.revision = store.revision;
-            Ok(())
-        })
+        storage::location().and_then(|path| p.save_to(path))
     } else {
-        s.apply(&mut MemoryOnly)
+        p.state.apply(&mut MemoryOnly)
     };
+    let s = &mut p.state;
     if let Err(e) = result {
         s.note = Some(e);
         cx.notify();
@@ -357,6 +366,9 @@ fn localized_feedback(message: &'static str, en: bool) -> &'static str {
         }
         "未找到本地应用数据目录。" => "The local app data directory was not found.",
         "偏好值超出可用范围。" => "A preference is outside its allowed range.",
+        "其他窗口正在保存，请稍后重试。" => {
+            "Another window is saving. Try again shortly."
+        }
         "设置文件不可读，已保留原件。" => {
             "The settings file cannot be read. The original is unchanged."
         }
@@ -729,6 +741,13 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
         .rounded_lg()
         .min_h_0()
         .child(head.flex_shrink_0())
+        .when_some(prefs.restore_issue, |el, issue| {
+            el.child(
+                note(t, localized_feedback(issue, locale == "en"))
+                    .text_color(rgb(t.warn))
+                    .flex_shrink_0(),
+            )
+        })
         .child(
             contents
                 .id(("settings-body", section as usize))
@@ -751,7 +770,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
         };
         let message = result
             .err()
-            .or(state.note)
+            .or(state.note.filter(|msg| Some(*msg) != prefs.restore_issue))
             .map(|value| localized_feedback(value, locale == "en"))
             .unwrap_or(if dirty {
             l("prefs_this_section_has_unapplied_changes")
@@ -938,5 +957,59 @@ mod localization_tests {
         assert_eq!(with_custom.len(), expected.len() + 1);
         assert!(with_custom.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(with_custom.contains(&76_800));
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::{
+        Appearance, MemoryOnly, Preferences, Terminal, Values, localized_feedback, storage,
+    };
+    use std::fs;
+
+    #[test]
+    fn corrupt_startup_warning_survives_edits_until_explicit_recovery() {
+        let dir = std::env::temp_dir().join(format!(
+            "janus-restore-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("preferences-v1.json");
+        let backup = path.with_extension("bak");
+        assert!(
+            Preferences::restore(storage::read(&path))
+                .restore_issue
+                .is_none()
+        );
+        fs::write(&path, b"{").unwrap();
+        let mut prefs = Preferences::restore(storage::read(&path));
+        let issue = prefs.restore_issue.unwrap();
+        assert!(localized_feedback(issue, true).contains("Back up"));
+        assert_eq!(prefs.state.applied, Values::default());
+        prefs.state.section = Terminal;
+        prefs.state.discard();
+        prefs.state.section = Appearance;
+        prefs.state.draft.size = 23;
+        assert_eq!(prefs.save_to(path.clone()), Err(issue));
+        assert_eq!(prefs.state.draft.size, 23);
+        assert_eq!(prefs.state.applied, Values::default());
+        prefs.state.apply(&mut MemoryOnly).unwrap();
+        assert_eq!(prefs.restore_issue, Some(issue));
+        assert_eq!(fs::read(&path).unwrap(), b"{");
+        fs::rename(&path, &backup).unwrap();
+        prefs.save_to(path.clone()).unwrap();
+        assert_eq!(prefs.restore_issue, None);
+        let reopened = Preferences::restore(storage::read(&path));
+        assert_eq!(reopened.revision, 1);
+        assert_eq!(reopened.state.applied.size, 23);
+        assert_eq!(fs::read(&backup).unwrap(), b"{");
+        for file in [path.with_extension("lock"), path, backup] {
+            fs::remove_file(file).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
     }
 }
