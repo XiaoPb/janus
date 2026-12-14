@@ -12,6 +12,8 @@ mod function_picker;
 mod local_readout;
 #[path = "register_form.rs"]
 mod register_form;
+#[path = "rpc_form.rs"]
+mod rpc_form;
 #[path = "sampling_form.rs"]
 mod sampling_form;
 use janus_services::command_schema::{self, CommandRow, Control, Page, RowState, Widget};
@@ -87,7 +89,9 @@ pub(in crate::pages::protocols::live::workspace) fn initialize(
                 let state = cx.new(|cx| {
                     InputState::new(win, cx).placeholder(c.format.clone().unwrap_or_default())
                 });
-                if r.state == RowState::Register && c.id == "count" {
+                if (r.state == RowState::Register && c.id == "count")
+                    || (r.state == RowState::RpcAction && c.id == "read_len")
+                {
                     state.update(cx, |input, cx| input.set_value("1", win, cx));
                 }
                 if r.state == RowState::DeviceAction
@@ -164,6 +168,9 @@ fn readout(
                 && s.phase == TypedPhase::Matched
                 && Some(&s.id) == r.capability.as_ref()
         })?;
+    if r.state == RowState::RpcAction {
+        return rpc_form::output(&r.id, s.value.as_deref()?, en);
+    }
     if r.state == RowState::Factory {
         return factory_form::output(&r.id, &c.id, s.value.as_deref()?, en);
     }
@@ -208,6 +215,7 @@ fn activate(
     let Some(command) = r.capability.as_deref() else {
         return;
     };
+    let rpc = rpc_form::allowed(&tab.queries, r, &profile, app.service.can_prepare_gh_rpc(b));
     let gate = app.service.can_prepare_gh3220(b);
     let started = app.service.gh3220_started_mask(b);
     let factory = app.service.gh3220_factory_active(b);
@@ -221,13 +229,24 @@ fn activate(
         return;
     };
     let q = &mut tab.queries;
-    if !(register || q.eligible(r, &profile)) || app.service.capabilities(b.device_id).is_none() {
+    if !(rpc || register || q.eligible(r, &profile))
+        || app.service.capabilities(b.device_id).is_none()
+    {
         return;
     }
     if !confirm {
         q.reset();
         q.focus = Some(&r.id);
-        let prepared = if register {
+        let prepared = if rpc {
+            rpc_form::draft(q, r, en, cx, |ids| {
+                app.service.protocol_function_mask(b, ids).ok()
+            })
+            .and_then(|cmd| {
+                app.service
+                    .prepare_gh_rpc(b, &cmd)
+                    .map_err(|e| e.to_string())
+            })
+        } else if register {
             let draft = if r.state == RowState::Factory {
                 factory_form::draft(q, r, en)
             } else if r.state == RowState::DeviceAction {
@@ -255,7 +274,7 @@ fn activate(
             Ok(ticket) => q.ticket = Some(ticket),
             Err(err) => q.error = Some(err),
         }
-    } else if (register || q.may_send(r, &profile))
+    } else if (rpc || register || q.may_send(r, &profile))
         && q.focus == Some(r.id.as_str())
         && q.ticket.as_ref().is_some_and(|ticket| {
             !ticket.is_expired() && ticket.binding() == b && ticket.id() == command
@@ -330,6 +349,7 @@ impl Form<'_> {
                         && current(tab)
                             .is_some_and(|page| page.rows.iter().any(|row| std::ptr::eq(row, r)))
                     {
+                        tab.queries.output.remove(&r.id);
                         tab.queries.set_choice(k.clone(), v);
                         cx.notify();
                     }
@@ -419,10 +439,17 @@ impl Form<'_> {
                     && (register_form::allowed(r, self.p, self.register_allowed)
                         || sampling_form::allowed(r, self.p, self.register_allowed, self.started)
                         || device_form::allowed(r, self.p, self.register_allowed, self.started)));
-        let enabled = register || q.eligible(r, self.p);
+        let rpc = rpc_form::allowed(q, r, self.p, self.app.service.can_prepare_gh_rpc(binding));
+        let enabled = rpc || register || q.eligible(r, self.p);
         let mut middle = row().flex_1().flex_wrap().min_w(px(144.));
         let mut actions = row().flex_wrap().justify_end();
-        let note = if local_readout::supported(binding.protocol.id, r) {
+        let note = if !enabled && r.state == RowState::RpcAction {
+            Some(tr(
+                self.en,
+                "此连接或配置不允许该 RPC 操作",
+                "RPC action unavailable on this connection or profile.",
+            ))
+        } else if local_readout::supported(binding.protocol.id, r) {
             None
         } else if !enabled && r.state == RowState::DeviceAction {
             Some(tr(
@@ -538,7 +565,7 @@ impl Form<'_> {
                         self.t,
                     ));
                 }
-                if register || q.may_send(r, self.p) {
+                if rpc || register || q.may_send(r, self.p) {
                     preview = preview.child(
                         Button::new(format!("submit-{id}-{}", r.id))
                             .primary()

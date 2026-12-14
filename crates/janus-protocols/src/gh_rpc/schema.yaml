@@ -13,8 +13,8 @@ pages:
         capability: "gh3036.version"
         wire: "GH3X_GetVersion"
         state: "preview"
-        note: "仅预览请求，不会发送。"
-        note_en: "Preview only. Nothing is transmitted."
+        note: "预览请求。仅在连接允许时可确认发送。"
+        note_en: "Preview requests. Confirm only on permitted connections."
         controls:
           - {id: "kind", widget: "select", label: "版本类型", label_en: "Version type", bind: "kind", format: "u8", options: [
               {value: 1, label: "固件", label_en: "Firmware"},
@@ -42,17 +42,15 @@ pages:
         label_en: "Chip control"
         capability: "gh3036.chip_ctrl"
         wire: "GH3X_ChipCtrl"
-        state: "unavailable"
-        note: "需确认芯片空闲，控制功能未开放。"
-        note_en: "Chip control requires verified idle state and is disabled."
+        state: "rpc_action"
+        note: "复位会中断当前会话，请谨慎选择。"
+        note_en: "Reset may interrupt the session."
         controls:
           - {id: "ctrl_type", widget: "select", label: "操作", label_en: "Action", bind: "ctrl_type", format: "u8", options: [
-              {value: 0, label: "空闲", label_en: "Idle"},
-              {value: 192, label: "硬复位", label_en: "Hard reset"},
-              {value: 193, label: "RX 复位", label_en: "RX reset"},
-              {value: 194, label: "软复位", label_en: "Soft reset"},
+              {value: 195, label: "唤醒", label_en: "Wake"},
               {value: 196, label: "睡眠", label_en: "Sleep"},
-              {value: 195, label: "唤醒", label_en: "Wake"}
+              {value: 194, label: "软复位", label_en: "Soft reset"},
+              {value: 192, label: "硬复位", label_en: "Hard reset"}
             ]}
           - {id: "action", widget: "button", label: "发送", label_en: "Send"}
       - id: "work_mode"
@@ -75,12 +73,10 @@ pages:
         label_en: "Chip link"
         capability: "gh3036.link_status"
         wire: "get_chip_link_status"
-        state: "unavailable"
-        note: "设备的请求和响应格式尚未核实。"
-        note_en: "The device request and reply are unverified."
+        state: "rpc_action"
         controls:
-          - {id: "link_type", widget: "input", label: "链路类型", label_en: "Link type", bind: "link_type", format: "u8"}
-          - {id: "result", widget: "read_only", label: "状态数组", label_en: "Signed status list", bind: "result", format: "list"}
+          - {id: "link_type", widget: "select", label: "链路类型", label_en: "Link type", bind: "link_type", format: "u8", options: [{value: 0, label: "芯片 ID 检查", label_en: "Chip ID check"}]}
+          - {id: "result", widget: "read_only", label: "状态", label_en: "Status", bind: "result", format: "list"}
           - {id: "action", widget: "button", label: "查询", label_en: "Query"}
   - id: "sampling"
     title: "采集与时间"
@@ -91,7 +87,7 @@ pages:
         label_en: "Sampling"
         capability: "gh3036.switch"
         wire: "GH3X_SwFunctionCmd"
-        state: "unavailable"
+        state: "rpc_action"
         note: "至少选择一个功能才可启动，停止需匹配当前运行功能。含 ADT 时旧固件可能优先仅开启 ADT。"
         note_en: "Select one or more functions to start; stop must match the active functions. Older firmware prioritizes ADT when selected."
         controls:
@@ -145,9 +141,9 @@ pages:
         label_en: "Read registers"
         capability: "gh3036.reg_read"
         wire: "GH3X_RegsReadCmd"
-        state: "unavailable"
-        note: "数量须为正，需核实空闲状态及地址范围。"
-        note_en: "A positive count, idle state and allowed address range are required."
+        state: "rpc_action"
+        note: "十六进制地址，十进制数量 1–200。"
+        note_en: "Hex address; decimal count 1–200."
         controls:
           - {id: "reg_addr", widget: "input", label: "地址", label_en: "Address", bind: "reg_addr", format: "hex16"}
           - {id: "read_len", widget: "input", label: "数量", label_en: "Count", bind: "read_len", format: "i32"}
@@ -158,11 +154,12 @@ pages:
         label_en: "Write registers"
         capability: "gh3036.reg_write"
         wire: "GH3X_RegsWriteCmd"
-        state: "unavailable"
-        note: "尚未开放写入 16 位寄存器。"
-        note_en: "Writing 16-bit registers is disabled."
+        state: "rpc_action"
+        note: "十六进制地址和值；写入后请单独读回。"
+        note_en: "Hex address and value. Read back separately."
         controls:
-          - {id: "regs", widget: "input", label: "地址和值对", label_en: "Address/value pairs", bind: "regs", format: "list"}
+          - {id: "reg_addr", widget: "input", label: "地址", label_en: "Address", bind: "reg_addr", format: "hex16"}
+          - {id: "reg_val", widget: "input", label: "值", label_en: "Value", bind: "reg_val", format: "hex16"}
           - {id: "action", widget: "button", label: "写入", label_en: "Write"}
       - id: "bit_write"
         label: "写入位域"
@@ -245,7 +242,7 @@ pages:
         label_en: "Set test mode"
         capability: "gh3036.factory_set"
         wire: "F_SetMode"
-        state: "unavailable"
+        state: "rpc_action"
         note: "需要独占产测会话。"
         note_en: "Requires an exclusive factory session."
         controls:
@@ -263,7 +260,7 @@ pages:
         label_en: "Get test results"
         capability: "gh3036.factory_get"
         wire: "F_GetMode"
-        state: "unavailable"
+        state: "rpc_action"
         note: "需要独占产测会话，结果为 16 位数组。"
         note_en: "Requires an exclusive factory session. Returns a 16-bit array."
         controls:

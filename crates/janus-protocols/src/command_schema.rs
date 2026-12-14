@@ -64,6 +64,7 @@ pub enum RowState {
     Sampling,
     DeviceAction,
     Factory,
+    RpcAction,
     Unavailable,
     Receive,
     Local,
@@ -276,6 +277,62 @@ impl WorkspaceSchema {
                     .count();
                 if row.state == RowState::Receive && buttons != 0 {
                     return Err(fail("Receive-only rows cannot declare a button"));
+                }
+                if row.state == RowState::RpcAction {
+                    let input = |c: &Control, name: &str| {
+                        c.widget == Widget::Input && c.id == name && c.bind.as_deref() == Some(name)
+                    };
+                    let select = |c: &Control, name: &str, choices: &[u32]| {
+                        c.widget == Widget::Select
+                            && c.id == name
+                            && c.bind.as_deref() == Some(name)
+                            && c.options
+                                .iter()
+                                .map(|o| o.value)
+                                .eq(choices.iter().copied())
+                    };
+                    let output = |c: &Control| c.widget == Widget::ReadOnly && c.id == "result";
+                    let valid = match (row.id.as_str(), row.controls.as_slice()) {
+                        ("reg_read", [addr, count, result, _]) => {
+                            input(addr, "reg_addr") && input(count, "read_len") && output(result)
+                        }
+                        ("reg_write", [addr, value, _]) => {
+                            input(addr, "reg_addr") && input(value, "reg_val")
+                        }
+                        ("link_status", [kind, result, _]) => {
+                            select(kind, "link_type", &[0]) && output(result)
+                        }
+                        ("factory_get", [mode, result, _]) => {
+                            select(mode, "test_mode", &[1, 2, 4, 8, 16, 32]) && output(result)
+                        }
+                        ("factory_set", [mode, _]) => {
+                            select(mode, "test_mode", &[1, 2, 4, 8, 16, 32])
+                        }
+                        ("chip_ctrl", [ctrl, _]) => {
+                            select(ctrl, "ctrl_type", &[195, 196, 194, 192])
+                        }
+                        ("switch", [func, ctrl, _]) => {
+                            func.id == "target_func_mode"
+                                && func.options_from.as_deref() == Some("protocol_functions")
+                                && select(ctrl, "ctrl_type", &[0, 1])
+                        }
+                        _ => false,
+                    };
+                    if chip != Chip::Gh3036
+                        || !valid
+                        || row
+                            .capability
+                            .as_deref()
+                            .and_then(|v| v.strip_prefix("gh3036."))
+                            != Some(row.id.as_str())
+                        || buttons != 1
+                        || !row
+                            .controls
+                            .last()
+                            .is_some_and(|c| c.widget == Widget::Button)
+                    {
+                        return Err(fail("Unexpected GH RPC operation or control layout"));
+                    }
                 }
                 if row.state == RowState::Factory {
                     let valid = match (row.id.as_str(), row.controls.as_slice()) {
