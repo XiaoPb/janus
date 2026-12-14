@@ -570,14 +570,13 @@ fn switch(
     knob.child(div().size(px(14.)).rounded_full().bg(rgb(0xffffff)))
         .into_any_element()
 }
-// Both views edit the same draft. Label the projected provider explicitly
-// until Apply updates the snapshot used by the shell (including contrast).
+// The current appearance draft is previewed, without applying or saving it.
 fn material_status(applied: &Values, draft: &Values, en: bool) -> (&'static str, &'static str) {
     use crate::theme::material::resolve;
     let current = resolve(applied.material, applied.contrast);
     let requested = resolve(draft.material, draft.contrast);
     let label = if requested != current {
-        word(en, "背景质感 · 待应用", "Material · After Apply")
+        word(en, "背景质感 · 预览中", "Material · Preview")
     } else {
         word(en, "背景质感 · 当前", "Material · Current")
     };
@@ -587,19 +586,11 @@ fn material_status(applied: &Values, draft: &Values, en: bool) -> (&'static str,
 fn material_field(p: &Preferences, t: Tokens, en: bool, cx: &mut Cx<'_>) -> Div {
     let (label, mut description) = material_status(p.applied(), &p.state.draft, en);
     if crate::theme::material::native_enabled() {
-        let draft = &p.state.draft;
-        description =
-            if draft.material == p.applied().material && draft.contrast == p.applied().contrast {
-                p.backdrop
-                    .current(draft.material, draft.contrast)
-                    .description(en)
-            } else {
-                word(
-                    en,
-                    "应用后检查系统材质支持。",
-                    "System support checked on Apply.",
-                )
-            };
+        let visual = p.appearance_for(Route::Settings);
+        description = p
+            .backdrop
+            .current(visual.material, visual.contrast)
+            .description(en);
     }
     // One material setting, with a subordinate tint row. Match copy()'s
     // 16 px glyph and scalable gap so both labels align at any font size.
@@ -1237,7 +1228,7 @@ mod material_tests {
         let mut draft = solid.clone();
         draft.material = 4;
         let (title, hint) = material_status(&solid, &draft, true);
-        assert!(title.contains("After Apply") && hint.contains("In-app Glass"));
+        assert!(title.contains("Preview") && hint.contains("In-app Glass"));
         let glass = draft.clone();
         let (title, hint) = material_status(&glass, &draft, false);
         assert!(title.contains("当前") && hint.contains("应用内玻璃"));
@@ -1248,7 +1239,7 @@ mod material_tests {
         for index in 1..=3 {
             draft.material = index;
             let (title, hint) = material_status(&glass, &draft, true);
-            assert!(title.contains("After Apply") && hint.contains("Composition unverified"));
+            assert!(title.contains("Preview") && hint.contains("Composition unverified"));
             let (title, hint) = material_status(&draft, &draft, false);
             assert!(title.contains("当前") && hint.contains("透明合成") && hint.contains("纯色"));
         }

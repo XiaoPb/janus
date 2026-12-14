@@ -820,7 +820,9 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
             .map(|value| localized_feedback(value, locale == "en").to_owned())
             .or_else(|| prefs.feedback(locale == "en"))
             .unwrap_or_else(|| {
-                if dirty {
+                if dirty && section == Appearance {
+                    if locale == "en" { "Previewing appearance. Apply for this run or save locally." } else { "正在预览外观。可仅应用于本次运行，或保存到本机。" }
+                } else if dirty {
                     l("prefs_this_section_has_unapplied_changes")
                 } else {
                     l("prefs_apply_for_this_run_only_saving_commits_this_section_and_stores_all_applied_values")

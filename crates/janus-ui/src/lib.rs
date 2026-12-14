@@ -178,7 +178,10 @@ impl JanusApp {
                         || view.preferences.backdrop.polling())
                         && second != view.status_second;
                     if second != view.status_second
-                        && view.preferences.applied().refresh_system_accent()
+                        && view
+                            .preferences
+                            .appearance_for(view.route)
+                            .refresh_system_accent()
                     {
                         view.refresh_effective_theme(cx);
                     }
