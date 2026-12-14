@@ -1364,6 +1364,11 @@ fn landing(
                                 "继续扫描以查找附近设备。",
                                 "Resume scanning to find nearby devices.",
                             ][en as usize]
+                        } else if k == "ble" {
+                            [
+                                "未发现匹配设备，请重新扫描或清除筛选。",
+                                "No matching devices. Scan again or clear the filter.",
+                            ][en as usize]
                         } else {
                             tr(en, "未发现匹配目标，请刷新或重置筛选。")
                         },
@@ -2832,6 +2837,7 @@ fn terminal(
         )
         .child(
             control_group()
+                .gap_x(px(12.))
                 .child(tool(Action::Config, "参数", false, cx))
                 .child(tool(
                     Action::Connection,
