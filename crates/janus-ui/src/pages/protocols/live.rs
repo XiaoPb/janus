@@ -84,6 +84,8 @@ fn config(id: &str, pattern: &str, mapping: &str) -> Result<ProtocolConfig, Stri
     })
 }
 
+#[path = "declaration.rs"]
+mod declaration;
 #[cfg(debug_assertions)]
 #[path = "fixture.rs"]
 mod fixture;
@@ -94,6 +96,7 @@ mod workspace;
 
 pub(super) struct Editor {
     revision: u64,
+    declaration: Option<declaration::Draft>,
     desk: workspace::Desk,
     by_function: bool,
     busy: bool,
@@ -126,6 +129,7 @@ impl Editor {
         };
         Self {
             revision: 0,
+            declaration: None,
             desk: workspace::Desk::default(),
             by_function: false,
             busy: false,
@@ -159,6 +163,7 @@ impl Editor {
         )
     }
     fn choose(&mut self, id: &'static str, w: &mut Window, cx: &mut Context<JanusApp>) {
+        self.declaration = None;
         self.id = id;
         self.invalidate();
         let (mut pattern, mut mapping) = if id == "line-regex" {
@@ -278,14 +283,26 @@ impl JanusApp {
             e.draft(cx)
         };
         match cfg.and_then(|cfg| {
-            self.service
-                .bind_protocol_config(b, cfg)
-                .map_err(|e| e.to_string())
+            if !reset && let Some(d) = &e.declaration {
+                if d.profile.protocol != cfg.id {
+                    return Err("Protocol mismatch".into());
+                }
+                self.service
+                    .bind_profile(b, &d.profile.declaration)
+                    .map_err(|err| err.to_string())
+            } else {
+                self.service
+                    .bind_protocol_config(b, cfg)
+                    .map_err(|e| e.to_string())
+            }
         }) {
             Err(err) => e.feedback = Some(err),
             Ok(next) => {
                 e.target = Some(next);
                 e.id = next.protocol.id;
+                if reset {
+                    e.declaration = None;
+                }
                 e.field = None;
                 e.applied.insert(
                     b.device_id,
@@ -529,6 +546,9 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
         ));
     }
     card = card.child(actions);
+    if matches!(e.id, "gh-uprotocol" | "gh-rpc") {
+        card = card.child(declaration::controls(app, t, cx));
+    }
     if let Some(msg) = &e.feedback {
         card = card.child(plain(msg.clone()));
     }
@@ -666,7 +686,7 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
     root = root.child(preview);
     if let Some(b) = active
         && b.protocol.id == e.id
-        && b.protocol.id != "raw"
+        && !matches!(b.protocol.id, "raw" | "gh-uprotocol" | "gh-rpc")
         && app.service.capabilities(b.device_id).is_some()
     {
         let mut cmd = panel(t).child(heading(w("发送命令", "Send command")));

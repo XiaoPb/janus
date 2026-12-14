@@ -1,7 +1,15 @@
 //! View leases are independent of device lifetime. Closing a tab never disconnects a device.
 use super::*;
 use crate::state::navigation::Tabs;
+use gpui_kit::{PathPromptOptions, component::checkbox::Checkbox};
 use janus_services::SessionKey;
+#[derive(Default)]
+struct Capture {
+    folder: Option<std::path::PathBuf>,
+    functions: std::collections::BTreeSet<u8>,
+    feedback: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Lease {
     binding: StreamBinding,
@@ -27,6 +35,7 @@ pub(super) struct Tab {
     id: u64,
     lease: Lease,
     title: String,
+    capture: Capture,
 }
 #[derive(Default)]
 pub(super) struct Desk {
@@ -50,7 +59,11 @@ impl Desk {
             id: self.next,
             lease,
             title,
+            capture: Capture::default(),
         });
+    }
+    fn lookup(&mut self, id: u64) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|tab| tab.id == id)
     }
     fn close(&mut self, id: u64) {
         self.tabs.retain(|tab| tab.id != id);
@@ -106,6 +119,8 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
             .map(|n| format!("{n} ms"))
             .unwrap_or_else(|| "—".into());
         let id = b.device_id;
+        let csv = app.service.protocol_csv_status(b);
+        let blocked = csv.as_ref().is_some_and(|s| !s.finished);
         let line = row()
             .flex_wrap()
             .child(
@@ -136,6 +151,7 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
                 ),
                 t,
             ))
+            .child(hint(csv_text(csv.as_ref(), app.language), t))
             .child(div().flex_1())
             .child(
                 Button::new(format!("locate-bound-{id}"))
@@ -153,6 +169,7 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
         let confirm = app.protocol_panel.live.desk.confirm == Some(b);
         let mut line = line.child(
             Button::new(format!("unbind-{id}"))
+                .disabled(blocked)
                 .label(if confirm {
                     w("确认解绑", "Confirm unbind")
                 } else {
@@ -223,6 +240,9 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
         )));
     let mut root = stack().w_full().gap_3().child(top);
     if !tab.lease.valid(app) {
+        if let Some(s) = app.service.protocol_csv_status(b) {
+            root = root.child(hint(csv_text(Some(&s), app.language), t));
+        }
         return root.child(plain(w("会话已失效 · 只读", "Session expired · Read only")));
     }
     if b.protocol.id == "gh-uprotocol" {
@@ -231,6 +251,9 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
                 .child(heading(w("实时绘图", "Live plots")))
                 .child(app.function_buttons(b, app.language == Language::English, cx)),
         );
+    }
+    if let Ok(profile) = app.service.bound_profile(b) {
+        root = root.child(capture(app, tab, &profile, t, cx));
     }
     if let Ok(s) = app.service.protocol_summary(b) {
         root = root.child(
@@ -248,6 +271,175 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
         );
     }
     root
+}
+fn csv_text(status: Option<&janus_services::ProtocolCsvStatus>, l: Language) -> String {
+    let w = |z, e| wf(l, z, e);
+    let Some(s) = status else {
+        return w("未录制", "Not recording").into();
+    };
+    let state = if s.error.is_some() {
+        w("写入失败", "Write failed")
+    } else if s.finished {
+        w("已结束", "Finished")
+    } else if s.active {
+        w("录制中", "Recording")
+    } else {
+        w("排空中", "Draining")
+    };
+    format!("CSV · {state} · {} {}", w("已同步", "Synced"), s.synced)
+}
+fn capture(
+    app: &JanusApp,
+    tab: &Tab,
+    profile: &janus_services::profile::Profile,
+    t: Tokens,
+    cx: &mut Context<JanusApp>,
+) -> Div {
+    let w = |z, e| wf(app.language, z, e);
+    let b = tab.lease.binding;
+    let id = tab.id;
+    let state = app.service.protocol_csv_status(b);
+    let busy = state.as_ref().is_some_and(|s| !s.finished);
+    let active = state.as_ref().is_some_and(|s| s.active && !s.finished);
+    let groups = app.service.gh_groups(b).unwrap_or_default();
+    let mut list = row().flex_wrap();
+    for f in &profile.functions {
+        let code = f.id;
+        let samples = groups
+            .iter()
+            .find(|g| g.function_id == code)
+            .map_or(0, |g| g.cursor);
+        let status = if samples == 0 {
+            w("待观察", "Waiting").to_owned()
+        } else {
+            format!("{samples} {}", w("帧", "frames"))
+        };
+        let label = format!("{} · {}", f.label, status);
+        let selected = if busy {
+            state.as_ref().is_some_and(|s| s.selected.contains(&code))
+        } else {
+            tab.capture.functions.contains(&code)
+        };
+        list = list.child(
+            div().w(px(196.)).child(
+                Checkbox::new(format!("cap-{id}-{code}"))
+                    .label(label)
+                    .checked(selected)
+                    .disabled(busy)
+                    .tooltip(format!("{} · 0x{code:02X}", f.name))
+                    .on_change(cx.listener(move |app, _, _, cx| {
+                        if let Some(tab) = app.protocol_panel.live.desk.lookup(id) {
+                            if !tab.capture.functions.remove(&code) {
+                                tab.capture.functions.insert(code);
+                            }
+                            cx.notify();
+                        }
+                    })),
+            ),
+        );
+    }
+    let folder = tab
+        .capture
+        .folder
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| w("选择目录", "Choose folder").into());
+    let actions = row()
+        .flex_wrap()
+        .child(
+            Button::new("csv-folder")
+                .label(w("选择目录", "Choose folder"))
+                .disabled(busy)
+                .tooltip(folder.clone())
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    let picker = cx.prompt_for_paths(PathPromptOptions {
+                        files: false,
+                        directories: true,
+                        multiple: false,
+                        prompt: None,
+                    });
+                    cx.spawn(async move |this, cx| {
+                        if let Ok(Ok(Some(paths))) = picker.await {
+                            let _ = this.update(cx, |app, cx| {
+                                if let Some(tab) = app.protocol_panel.live.desk.lookup(id) {
+                                    tab.capture.folder = paths.into_iter().next();
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    })
+                    .detach();
+                })),
+        )
+        .child(
+            Button::new("csv-start")
+                .primary()
+                .label(w("开始录制", "Start recording"))
+                .disabled(busy || tab.capture.folder.is_none() || tab.capture.functions.is_empty())
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if !app.binding_open(b) {
+                        return;
+                    }
+                    if let Some(tab) = app.protocol_panel.live.desk.lookup(id)
+                        && let Some(path) = &tab.capture.folder
+                    {
+                        let ids = tab.capture.functions.iter().copied().collect::<Vec<_>>();
+                        tab.capture.feedback = app
+                            .service
+                            .start_protocol_csv(b, path, &ids)
+                            .err()
+                            .map(|e| e.to_string());
+                        cx.notify();
+                    }
+                })),
+        )
+        .child(
+            Button::new("csv-stop")
+                .label(w("停止录制", "Stop recording"))
+                .disabled(!active)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if let Some(tab) = app.protocol_panel.live.desk.lookup(id) {
+                        tab.capture.feedback = app
+                            .service
+                            .stop_protocol_csv(b)
+                            .err()
+                            .map(|e| e.to_string());
+                        cx.notify();
+                    }
+                })),
+        )
+        .child(hint(csv_text(state.as_ref(), app.language), t));
+    let mut card = panel(t)
+        .gap_2()
+        .child(heading(w("功能与 CSV 录制", "Functions and CSV recording")))
+        .child(list)
+        .child(actions);
+    if tab.capture.folder.is_some() {
+        card = card.child(hint(folder, t));
+    }
+    if let Some(s) = state {
+        card = card.child(hint(
+            format!(
+                "{} {} · {} {} · {} {} · {} {}",
+                w("入队", "Queued"),
+                s.queued,
+                w("写入", "Written"),
+                s.written,
+                w("未映射", "Unmapped"),
+                s.unmapped,
+                w("文件", "Files"),
+                s.files.len()
+            ),
+            t,
+        ));
+        if let Some(error) = s.error {
+            card = card.child(plain(error));
+        }
+    }
+    if let Some(error) = &tab.capture.feedback {
+        card = card.child(plain(error.clone()));
+    }
+    card
 }
 #[cfg(test)]
 mod tests {
