@@ -373,13 +373,40 @@ fn material_field(p: &Preferences, t: Tokens, en: bool, cx: &mut Cx<'_>) -> Div 
                 )
             };
     }
-    field(
-        &t,
-        IconId::WindowMaximize,
-        label,
-        description,
-        appearance::picker(true, p, en, cx),
-    )
+    // One material setting, with a subordinate tint row. Match copy()'s
+    // 16 px glyph and scalable gap so both labels align at any font size.
+    div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .gap_2()
+        .py_2()
+        .border_b_1()
+        .border_color(rgba((t.ink_muted << 8) | 0x50))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .justify_between()
+                .child(copy(&t, IconId::WindowMaximize, label, description))
+                .child(appearance::picker(true, p, en, cx)),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().w(px(16.)).flex_none())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(rgb(t.ink_muted))
+                        .child(word(en, "背景色调", "Background tint")),
+                )
+                .child(appearance::tint_picker(p, en, cx)),
+        )
 }
 
 #[inline(never)]
@@ -989,23 +1016,6 @@ fn custom_colors(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
     group(&t)
         .child(palette(v, en, t, cx))
         .child(material_field(p, t, en, cx))
-        .child(field(
-            &t,
-            IconId::Palette,
-            w("背景色调", "Background tint"),
-            if v.tint_choice() == preferences::Tint::Workspace {
-                w(
-                    "与工作区共用底色，系统材质仍可透出。",
-                    "Shares the workspace base. Material can still show through.",
-                )
-            } else {
-                w(
-                    "顶栏和侧栏使用柔和色调，内容区更淡。",
-                    "Tint the title and sidebar, with a lighter wash around content.",
-                )
-            },
-            appearance::tint_picker(p, en, cx),
-        ))
         .child(colors)
         .child(help(&t, opacity_help))
         .child(field(
