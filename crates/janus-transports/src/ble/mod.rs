@@ -145,7 +145,7 @@ impl Drop for Write {
     }
 }
 struct Worker {
-    cancel: oneshot::Sender<()>,
+    cancel: Option<oneshot::Sender<()>>,
     commands: channel::Sender<Write>,
     task: thread::JoinHandle<Result<()>>,
 }
@@ -233,9 +233,7 @@ impl<B: BleBackend> BleTransport<B> {
     }
     /// Request cancellation without joining. Keep draining until Disconnected.
     pub fn request_close(&mut self) {
-        if let Some(w) = self.worker.as_mut() {
-            let (replacement, _) = oneshot::channel();
-            let cancel = std::mem::replace(&mut w.cancel, replacement);
+        if let Some(cancel) = self.worker.as_mut().and_then(|w| w.cancel.take()) {
             let _ = cancel.send(());
         }
     }
@@ -253,7 +251,11 @@ impl<B: BleBackend> BleTransport<B> {
     /// and one queued. Closing cancels outstanding acknowledgements; a native
     /// write already submitted to the OS cannot be recalled.
     pub fn begin_send(&self, data: &[u8]) -> Result<mpsc::Receiver<Result<()>>> {
-        let w = self.worker.as_ref().ok_or(Error::NotOpen)?;
+        let w = self
+            .worker
+            .as_ref()
+            .filter(|w| w.cancel.is_some())
+            .ok_or(Error::NotOpen)?;
         let (tx, rx) = mpsc::channel();
         w.commands
             .try_send(Write {
@@ -312,7 +314,7 @@ impl<B: BleBackend> Transport for BleTransport<B> {
         self.worker = Some(Worker {
             commands,
             task,
-            cancel,
+            cancel: Some(cancel),
         });
         let result = ready
             .recv()
@@ -333,7 +335,9 @@ impl<B: BleBackend> Transport for BleTransport<B> {
             cancel,
         }) = self.worker.take()
         {
-            let _ = cancel.send(());
+            if let Some(cancel) = cancel {
+                let _ = cancel.send(());
+            }
             drop(commands);
             task.join()
                 .map_err(|_| Error::Operation("BLE worker panicked".into()))??;
