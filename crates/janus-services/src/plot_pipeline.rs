@@ -139,19 +139,27 @@ impl PlotPipeline {
         self.channels.values().map(PlotChannel::len).sum()
     }
 
-    /// Plain-text session keys include the generation to isolate rebinding.
+    /// Decoded session keys include the generation to isolate rebinding.
     /// Refuse extra names instead of evicting an active stream. This is a
     /// retention limit only: L2 still publishes every valid decoded sample.
     pub(crate) fn push_stream(
         &mut self,
         source: &str,
+        protocol: janus_protocols::ProtocolDescriptor,
         id: janus_core::DeviceId,
         generation: u64,
         field: &str,
         sample: PlotSample,
     ) {
         const MAX_FIELDS: usize = 64;
-        let prefix = format!("{source}/{id}/plain/{generation}/");
+        let prefix = if protocol == janus_protocols::PLAIN_TEXT_V1 {
+            format!("{source}/{id}/plain/{generation}/")
+        } else {
+            format!(
+                "{source}/{id}/{}/v{}/{generation}/",
+                protocol.id, protocol.version
+            )
+        };
         let key = format!("{prefix}{field}");
         if !self.channels.contains_key(&key)
             && self

@@ -11,7 +11,7 @@ mod plot_pipeline;
 mod settings;
 
 pub use app_service::{
-    AppService, STUB_CHANNEL, ServiceMode, TEXT_CHANNEL, parse_key_value, validate_params,
+    AppService, RpcBatch, StreamBinding, STUB_CHANNEL, ServiceMode, TEXT_CHANNEL, parse_key_value, validate_params,
 };
 pub use device_manager::{DeviceEvent, DeviceManager};
 pub use event_bus::{
@@ -22,6 +22,7 @@ pub use janus_core::{
     ConnectParams, DeviceId, DeviceStatus, Direction, Error, LiveSource, Parity, PlotSource,
     SerialPortInfo, SessionKey, TransportType,
 };
+pub use janus_protocols::session::NumericMapping;
 pub use janus_protocols::{CodecError, DecodeEvent, ProtocolDescriptor};
 pub use plot_pipeline::{PlotChannel, PlotPipeline, PlotSample};
 pub use settings::{Language, SettingsStore, ThemeMode, WindowBounds};

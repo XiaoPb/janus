@@ -6,8 +6,8 @@
 //! - [`ServiceMode::Mock`]: virtual COM1/COM2 devices and a synthetic signal,
 //!   used by tests and by demos on machines without hardware.
 //! - [`ServiceMode::Hardware`]: real serial ports and loopback TCP through
-//!   [`DeviceManager`](crate::DeviceManager), decoded with the plain text
-//!   protocol.
+//!   [`DeviceManager`](crate::DeviceManager), decoded with a session-local
+//!   protocol (plain text by default).
 //!
 //! Both modes publish the same [`AppEvent`]s on the same [`EventBus`], so pages
 //! subscribing to `TextLine`/`PlotPoint` behave identically.
@@ -31,7 +31,9 @@ use crate::{
     AppEvent, DeviceEvent, DeviceManager, EventBus, EventFilter, PlotPipeline, PlotSample,
     SettingsStore,
 };
-use janus_protocols::{Codec, DecodeEvent, TextCodec};
+use janus_protocols::{DecodeEvent, TextCodec, session::Session};
+mod binding;
+pub use binding::{RpcBatch, StreamBinding};
 use janus_transports::DataPacket;
 
 /// How often mock devices publish a sample.
@@ -81,7 +83,9 @@ struct PlainStream {
     source: &'static str,
     started: Instant,
     boundary: Instant,
-    codec: TextCodec,
+    codec: Session,
+    protocol: &'static janus_protocols::ProtocolDescriptor,
+    rpc: Option<Box<RpcBatch>>,
     key: Option<String>,
     partial: bool,
     skip_tail: bool,
@@ -96,7 +100,9 @@ impl PlainStream {
             source,
             started,
             boundary: started,
-            codec: TextCodec::default(),
+            codec: Session::Lines(Box::<TextCodec>::default()),
+            protocol: &janus_protocols::PLAIN_TEXT_V1,
+            rpc: None,
             key: None,
             partial: false,
             skip_tail: false,
@@ -124,7 +130,14 @@ impl PlainStream {
     }
     fn reset(&mut self) {
         self.boundary = Instant::now();
-        self.codec.finish();
+        match &mut self.codec {
+            Session::Lines(codec) => {
+                codec.finish();
+            }
+            Session::Rpc(codec) => {
+                let _ = codec.finish();
+            }
+        }
         self.skip_tail = self.partial;
     }
 
@@ -140,6 +153,15 @@ impl PlainStream {
         if packet.direction != Direction::Rx || bytes.is_empty() {
             return;
         }
+        let codec = match &mut self.codec {
+            Session::Rpc(codec) => {
+                if packet.timestamp >= self.boundary {
+                    self.rpc.get_or_insert_default().append(codec.feed(bytes));
+                }
+                return;
+            }
+            Session::Lines(codec) => codec,
+        };
         self.partial = !bytes.ends_with(b"\n");
         if packet.timestamp < self.boundary {
             // Queued before clear/rebind. Never turn a split suffix into a fresh key.
@@ -153,7 +175,7 @@ impl PlainStream {
             bytes = &bytes[end + 1..];
             self.skip_tail = false;
         }
-        for decoded in self.codec.feed(bytes) {
+        for decoded in codec.feed(bytes) {
             let DecodeEvent::Sample { channel, value } = decoded else {
                 continue;
             };
@@ -169,6 +191,7 @@ impl PlainStream {
             self.last_ts = ts;
             pipeline.push_stream(
                 self.source,
+                *self.protocol,
                 device_id,
                 generation,
                 &channel,
@@ -468,6 +491,11 @@ impl AppService {
                 "requires a hardware stream".into(),
             ));
         };
+        if *stream.protocol != janus_protocols::PLAIN_TEXT_V1 {
+            return Err(Error::InvalidConfiguration(
+                "requires plain-text binding".into(),
+            ));
+        }
         stream.key = Some(key.to_owned());
         self.clear_plot(device_id)
     }
@@ -479,6 +507,7 @@ impl AppService {
             .ok_or(Error::DeviceNotFound(device_id))?;
         if let Connection::Hardware { stream, .. } = connection {
             stream.reset();
+            stream.rpc = None;
             self.pipeline.remove_stream(stream.source, device_id);
         }
         Ok(connection.generation().fetch_add(1, Ordering::AcqRel) + 1)
@@ -896,6 +925,152 @@ mod tests {
 #[cfg(test)]
 mod serial_tests {
     use super::*;
+    #[test]
+    fn same_field_on_different_transports_has_distinct_history() {
+        let mut app = AppService::new();
+        for (id, source, transport) in [
+            (1, "tcp", TransportType::Tcp),
+            (2, "ble", TransportType::BleNative),
+        ] {
+            app.connections.insert(
+                id,
+                Connection::Hardware {
+                    stream: PlainStream::new(source, Instant::now()),
+                    generation: Arc::new(AtomicU64::new(0)),
+                },
+            );
+            let binding = app.stream_binding(id).unwrap();
+            assert_eq!(binding.transport, transport);
+            app.bind_protocol(
+                binding,
+                "json-lines",
+                1,
+                Some(crate::NumericMapping {
+                    pointer: "/v",
+                    channel: "v",
+                }),
+            )
+            .unwrap();
+            app.handle_device_event(id, packet(b"{\"v\":"));
+        }
+        app.handle_device_event(2, packet(b"2}\n"));
+        app.handle_device_event(1, packet(b"1}\n"));
+        assert_eq!(
+            app.pipeline()
+                .latest("tcp/1/json-lines/v1/1/v")
+                .unwrap()
+                .value,
+            1.
+        );
+        assert_eq!(
+            app.pipeline()
+                .latest("ble/2/json-lines/v1/1/v")
+                .unwrap()
+                .value,
+            2.
+        );
+    }
+
+    #[test]
+    fn protocol_revision_is_atomic_per_device_and_preserves_raw_packets() {
+        let mut app = AppService::new();
+        attach(&mut app, 1);
+        attach(&mut app, 2);
+        let rx = app.subscribe(EventFilter::all());
+        let before = app.stream_binding(1).unwrap();
+        let map = || {
+            Some(crate::NumericMapping {
+                pointer: "/raw/x",
+                channel: "temperature",
+            })
+        };
+        assert!(
+            app.bind_protocol(
+                StreamBinding {
+                    transport: TransportType::Tcp,
+                    ..before
+                },
+                "json-lines",
+                1,
+                map()
+            )
+            .is_err()
+        );
+        let bound = app.bind_protocol(before, "json-lines", 1, map()).unwrap();
+        app.handle_device_event(1, packet(b"{\"raw\":"));
+        app.handle_device_event(2, packet(b"temperature=7\n"));
+        assert!(app.bind_protocol(before, "plain-text", 1, None).is_err());
+        assert!(app.bind_protocol(bound, "json-lines", 2, map()).is_err());
+        assert!(app.bind_protocol(bound, "json-lines", 1, None).is_err());
+        assert!(app.bind_plot_key(1, "other").is_err());
+        app.handle_device_event(1, packet(b"{\"x\":42}}\n\xff\nx=5\n{\"raw\":"));
+        assert_eq!(
+            app.pipeline()
+                .latest("serial/1/json-lines/v1/1/temperature")
+                .unwrap()
+                .value,
+            42.
+        );
+        let next = app.bind_protocol(bound, "plain-text", 1, None).unwrap();
+        assert_eq!(app.pipeline().channels(), ["serial/2/plain/0/temperature"]);
+        app.handle_device_event(1, packet(b"x=2\nx=3\n"));
+        let mut raw = Vec::new();
+        let mut points = Vec::new();
+        for event in rx.try_iter() {
+            match event {
+                AppEvent::FrameReceived {
+                    device_id: 1,
+                    frame,
+                } => raw.extend(frame.raw),
+                AppEvent::PlotPoint {
+                    device_id: 1,
+                    channel,
+                    generation,
+                    value,
+                    ..
+                } => points.push((channel, generation, value)),
+                _ => {}
+            }
+        }
+        assert_eq!(raw, b"{\"raw\":{\"x\":42}}\n\xff\nx=5\n{\"raw\":x=2\nx=3\n");
+        assert_eq!(
+            points,
+            [
+                ("temperature".into(), bound.generation, 42.),
+                ("x".into(), next.generation, 3.)
+            ]
+        );
+    }
+
+    #[test]
+    fn rpc_is_bounded_generation_scoped_and_never_plotted() {
+        use janus_protocols::rpc::RpcFrame;
+        let mut app = AppService::new();
+        attach(&mut app, 1);
+        let rpc = app
+            .bind_protocol(app.stream_binding(1).unwrap(), "rpc", 1, None)
+            .unwrap();
+        let frame = RpcFrame::command(b"k", None, None, b"\nx=3\n").unwrap();
+        let bytes = frame.encode().unwrap();
+        app.handle_device_event(1, packet(&bytes[..2]));
+        app.handle_device_event(1, packet(&bytes[2..]));
+        app.handle_device_event(1, packet(&bytes.repeat(256)));
+        let batch = app.drain_rpc(rpc).unwrap();
+        assert_eq!(batch.frames, vec![Ok(frame); 256]);
+        assert_eq!(batch.dropped, 1);
+        assert_eq!(app.pipeline().channel_count(), 0);
+        app.handle_device_event(1, packet(&bytes));
+        app.handle_device_event(1, packet(&bytes[..2]));
+        app.clear_plot(1).unwrap();
+        app.handle_device_event(1, packet(&bytes[2..]));
+        assert!(app.drain_rpc(rpc).is_err());
+        assert!(
+            app.drain_rpc(app.stream_binding(1).unwrap())
+                .unwrap()
+                .frames
+                .is_empty()
+        );
+    }
 
     fn attach(app: &mut AppService, id: DeviceId) {
         app.connections.insert(
@@ -1094,6 +1269,17 @@ mod serial_tests {
         attach(&mut app, 1);
         attach(&mut app, 2);
         assert!(app.start_recording(1, &a, false, false).is_err());
+        // Even invalid JSON must be captured byte-for-byte, independent of parsing.
+        app.bind_protocol(
+            app.stream_binding(1).unwrap(),
+            "json-lines",
+            1,
+            Some(crate::NumericMapping {
+                pointer: "/x",
+                channel: "x",
+            }),
+        )
+        .unwrap();
         app.start_recording(1, &a, true, true).unwrap();
         assert!(app.start_recording(1, &b, true, true).is_err());
         app.start_recording(2, &b, false, true).unwrap();
