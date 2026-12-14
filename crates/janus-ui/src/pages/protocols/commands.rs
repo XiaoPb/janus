@@ -5,6 +5,7 @@ use janus_services::{TypedPhase, TypedPreview, TypedStatus, profile::Profile};
 #[derive(Default)]
 pub(super) struct Queries {
     page: usize,
+    functions: std::collections::BTreeMap<String, Vec<u8>>,
     choices: std::collections::BTreeMap<String, u32>,
     inputs: std::collections::BTreeMap<String, Entity<InputState>>,
     focus: Option<&'static str>,

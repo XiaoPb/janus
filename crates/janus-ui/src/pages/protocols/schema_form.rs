@@ -2,6 +2,8 @@
 //! profile; wire labels, free text and file paths are never interpreted as commands.
 use super::*;
 use gpui_kit::{Anchor, component::popover::Popover};
+#[path = "function_picker.rs"]
+mod function_picker;
 use janus_services::command_schema::{self, CommandRow, Control, Page, RowState, Widget};
 
 fn tr(en: bool, zh: &str, english: &str) -> String {
@@ -65,6 +67,7 @@ pub(in crate::pages::protocols::live::workspace) fn initialize(
 ) {
     let Some(page) = current(tab) else { return };
     let id = tab.id;
+    let binding = tab.lease.binding;
     for r in &page.rows {
         for c in &r.controls {
             if c.widget != Widget::Input {
@@ -76,7 +79,12 @@ pub(in crate::pages::protocols::live::workspace) fn initialize(
                 });
                 cx.subscribe_in(&state, win, move |app, _, event: &InputEvent, _, cx| {
                     if matches!(event, InputEvent::Change)
-                        && let Some(tab) = app.protocol_panel.live.desk.lookup(id)
+                        && let Some(tab) = app
+                            .protocol_panel
+                            .live
+                            .desk
+                            .lookup(id)
+                            .filter(|tab| tab.lease.binding == binding)
                     {
                         tab.queries.reset();
                         cx.notify();
@@ -94,11 +102,7 @@ use janus_services::command_schema::{OutputEncoding, OutputSource};
 /// Slice only the already-matched L2 reply value, never arbitrary transport bytes.
 fn result_value(source: Option<&OutputSource>, bytes: &[u8]) -> Option<String> {
     let source = source?;
-    let tail = bytes.get(source.offset..)?;
-    let data = tail.get(..source.length.unwrap_or(tail.len()))?;
-    if data.is_empty() {
-        return None;
-    }
+    let data = bound_slice(source, bytes)?;
     Some(match &source.encoding {
         OutputEncoding::U8 => u8::from_be_bytes(data.try_into().ok()?).to_string(),
         OutputEncoding::BeU32 => format!("0x{:08X}", u32::from_be_bytes(data.try_into().ok()?)),
@@ -114,7 +118,19 @@ fn result_value(source: Option<&OutputSource>, bytes: &[u8]) -> Option<String> {
         OutputEncoding::Hex => hex(data),
     })
 }
-fn readout(q: &Queries, r: &CommandRow, c: &Control, last: Option<&TypedStatus>) -> Option<String> {
+fn bound_slice<'a>(source: &OutputSource, bytes: &'a [u8]) -> Option<&'a [u8]> {
+    let tail = bytes.get(source.offset..)?;
+    let data = tail.get(..source.length.unwrap_or(tail.len()))?;
+    (!data.is_empty()).then_some(data)
+}
+fn readout(
+    q: &Queries,
+    r: &CommandRow,
+    c: &Control,
+    last: Option<&TypedStatus>,
+    protocol: &str,
+    en: bool,
+) -> Option<String> {
     let (rid, kind) = q.output.get(&r.id)?;
     if *kind != q.kind(r) {
         return None;
@@ -127,20 +143,35 @@ fn readout(q: &Queries, r: &CommandRow, c: &Control, last: Option<&TypedStatus>)
                 && s.phase == TypedPhase::Matched
                 && Some(&s.id) == r.capability.as_ref()
         })?;
+    if c.format.as_deref() == Some("function_mask") {
+        let source = c.source.as_ref()?;
+        if source.encoding != OutputEncoding::BeU32 {
+            return None;
+        }
+        let data = bound_slice(source, s.value.as_deref()?)?;
+        return Some(function_picker::summary(
+            protocol,
+            u32::from_be_bytes(data.try_into().ok()?),
+            en,
+        ));
+    }
     result_value(c.source.as_ref(), s.value.as_deref()?)
 }
 fn activate(
     app: &mut JanusApp,
     id: u64,
+    binding: StreamBinding,
     r: &'static CommandRow,
     confirm: bool,
     cx: &mut Context<JanusApp>,
 ) {
     let desk = &app.protocol_panel.live.desk;
-    let Some(tab) = desk
-        .current()
-        .filter(|tab| tab.id == id && tab.lease.valid(app))
-    else {
+    let Some(tab) = desk.current().filter(|tab| {
+        app.route == Route::Protocols
+            && tab.id == id
+            && tab.lease.binding == binding
+            && tab.lease.valid(app)
+    }) else {
         return;
     };
     if !current(tab).is_some_and(|page| page.rows.iter().any(|other| std::ptr::eq(other, r))) {
@@ -205,10 +236,14 @@ impl Form<'_> {
     ) -> Div {
         let q = &self.tab.queries;
         let id = self.tab.id;
+        let binding = self.tab.lease.binding;
         let k = key(r, c);
         let label = tr(self.en, &c.label, &c.label_en);
         let field = div().flex_1().min_w(px(132.));
-        let ident = format!("schema-{id}-{k}");
+        let ident = format!("schema-{id}-{}-{k}", binding.generation);
+        if c.widget == Widget::Combobox && c.options_from.as_deref() == Some("protocol_functions") {
+            return field.child(function_picker::picker(self.tab, r, c, self.en, cx));
+        }
         match c.widget {
             // The Kit's shared Select disables its trigger when there are no
             // selectable options. Keep that field visible rather than using text.
@@ -222,7 +257,12 @@ impl Form<'_> {
                                    v: u32,
                                    _: &mut Window,
                                    cx: &mut Context<JanusApp>| {
-                    if let Some(tab) = app.protocol_panel.live.desk.lookup(id)
+                    if let Some(tab) = app
+                        .protocol_panel
+                        .live
+                        .desk
+                        .lookup(id)
+                        .filter(|tab| tab.lease.binding == binding)
                         && current(tab)
                             .is_some_and(|page| page.rows.iter().any(|row| std::ptr::eq(row, r)))
                     {
@@ -264,13 +304,18 @@ impl Form<'_> {
                     ),
             ),
             Widget::ReadOnly => {
-                if let Some(value) = readout(q, r, c, self.last.as_ref()) {
+                if let Some(value) = readout(q, r, c, self.last.as_ref(), self.p.protocol, self.en)
+                {
                     let text = format!("{label} · {value}");
                     field.child(
                         Button::new(ident)
                             .outline()
                             .w_full()
-                            .tooltip(tr(self.en, "复制结果", "Copy result"))
+                            .tooltip(format!(
+                                "{} · {}",
+                                tr(self.en, "复制结果", "Copy result"),
+                                value
+                            ))
                             .child(plain(text).truncate())
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(value.clone()))
@@ -294,6 +339,7 @@ impl Form<'_> {
     }
     fn row(&self, r: &'static CommandRow, cx: &mut Context<JanusApp>) -> Div {
         let id = self.tab.id;
+        let binding = self.tab.lease.binding;
         let q = &self.tab.queries;
         let enabled = q.eligible(r, self.p);
         let mut middle = row().flex_1().flex_wrap().min_w(px(144.));
@@ -350,7 +396,9 @@ impl Form<'_> {
                         note.clone()
                             .unwrap_or_else(|| tr(self.en, "预览编码", "Preview bytes")),
                     )
-                    .on_click(cx.listener(move |app, _, _, cx| activate(app, id, r, false, cx)));
+                    .on_click(
+                        cx.listener(move |app, _, _, cx| activate(app, id, binding, r, false, cx)),
+                    );
                 actions = actions.child(if enabled { action.outline() } else { action });
             } else {
                 middle = middle.child(self.control(r, c, cx));
@@ -388,9 +436,9 @@ impl Form<'_> {
                             .primary()
                             .label(tr(self.en, "确认发送", "Confirm send"))
                             .disabled(self.blocked || ticket.is_expired())
-                            .on_click(
-                                cx.listener(move |app, _, _, cx| activate(app, id, r, true, cx)),
-                            ),
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                activate(app, id, binding, r, true, cx)
+                            })),
                     );
                 }
                 line = line.child(preview);
@@ -418,12 +466,18 @@ pub(in crate::pages::protocols::live::workspace) fn render(
         ));
     };
     let id = tab.id;
+    let binding = tab.lease.binding;
     let mut sections = row().flex_wrap();
     for (i, page) in schema.pages.iter().enumerate() {
         let button = Button::new(format!("schema-page-{id}-{}", page.id))
             .label(tr(en, &page.title, &page.title_en))
             .on_click(cx.listener(move |app, _, win, cx| {
-                if let Some(tab) = app.protocol_panel.live.desk.lookup(id)
+                if let Some(tab) = app
+                    .protocol_panel
+                    .live
+                    .desk
+                    .lookup(id)
+                    .filter(|tab| tab.lease.binding == binding)
                     && tab.queries.page != i
                 {
                     tab.queries.select_page(i);
@@ -562,18 +616,21 @@ mod tests {
             elapsed_ms: 9,
             value: Some(b"v2".to_vec()),
         };
-        assert_eq!(readout(&q, r, output, Some(&s)).as_deref(), Some("v2"));
+        assert_eq!(
+            readout(&q, r, output, Some(&s), "gh-uprotocol", true).as_deref(),
+            Some("v2")
+        );
         s.request_id = 13;
-        assert!(readout(&q, r, output, Some(&s)).is_none());
+        assert!(readout(&q, r, output, Some(&s), "gh-uprotocol", true).is_none());
         s.request_id = 12;
         s.phase = TypedPhase::Failed;
-        assert!(readout(&q, r, output, Some(&s)).is_none());
+        assert!(readout(&q, r, output, Some(&s), "gh-uprotocol", true).is_none());
         s.phase = TypedPhase::Matched;
         s.id = "gh3036.version".into();
-        assert!(readout(&q, r, output, Some(&s)).is_none());
+        assert!(readout(&q, r, output, Some(&s), "gh-uprotocol", true).is_none());
         s.id = "gh3220.version".into();
         q.output.insert(r.id.clone(), (12, Some(10)));
-        assert!(readout(&q, r, output, Some(&s)).is_none());
+        assert!(readout(&q, r, output, Some(&s), "gh-uprotocol", true).is_none());
     }
 
     #[test]
