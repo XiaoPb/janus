@@ -194,7 +194,7 @@ impl Values {
             Appearance
                 if !(10..=24).contains(&self.size)
                     || self.theme >= 3
-                    || self.material >= 4
+                    || self.material >= crate::theme::material::PICKER.len()
                     || self.opacity > 100
                     || [self.custom_accent, self.custom_background]
                         .into_iter()

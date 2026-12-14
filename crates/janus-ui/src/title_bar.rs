@@ -119,7 +119,7 @@ fn apply_material_effect(
     tokens: &Tokens,
 ) -> gpui_kit::Div {
     match material {
-        Material::Solid => {
+        Material::Solid | Material::Glass => {
             // Solid: opaque background, no transparency
             base.bg(rgb(tokens.surface))
         }

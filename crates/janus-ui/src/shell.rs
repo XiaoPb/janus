@@ -218,6 +218,8 @@ impl JanusApp {
             self.input.shell.focus(window, cx);
         }
         let t = self.ui_tokens();
+        let prefs = self.preferences.applied();
+        let material = crate::theme::material::resolve(prefs.material, prefs.contrast);
         let status = if self.route.is_device() {
             self.devices_ui.status(self.route.key(), self.language)
         } else {
@@ -250,7 +252,7 @@ impl JanusApp {
             .size_full()
             .flex()
             .flex_col()
-            .bg(t.shell_backdrop())
+            .bg(material.backdrop(&t, prefs.opacity))
             .text_color(rgb(t.ink))
             .text_size(px(self.service.settings().font_size() as f32))
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
@@ -302,7 +304,7 @@ impl JanusApp {
                             .overflow_hidden()
                             .rounded(px(FRAME_RADIUS))
                             .border(px(FRAME_STROKE))
-                            .border_color(rgb(t.line))
+                            .border_color(rgb(material.frame(&t)))
                             .bg(rgb(t.status_surface()))
                             .child(
                                 div()

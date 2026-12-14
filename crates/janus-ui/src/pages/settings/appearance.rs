@@ -132,8 +132,8 @@ pub(super) fn picker(
     cx: &mut Context<JanusApp>,
 ) -> AnyElement {
     let names: &[&'static str] = match (material, en) {
-        (true, true) => &["Solid", "Mica", "Acrylic", "Mica Alt"],
-        (true, false) => &["纯色", "Mica", "Acrylic", "Mica Alt"],
+        (true, true) => &["Solid", "Mica", "Acrylic", "Mica Alt", "Glass"],
+        (true, false) => &["纯色", "Mica", "Acrylic", "Mica Alt", "玻璃"],
         (false, true) => &["Comfortable", "Compact"],
         (false, false) => &["舒适", "紧凑"],
     };
@@ -162,6 +162,27 @@ pub(super) fn picker(
 #[cfg(test)]
 mod tests {
     use super::{Appearance, Tokens, Values};
+    #[test]
+    fn material_roundtrip_preserves_requested_index() {
+        let mut v = Values::default();
+        for index in 0..=4 {
+            v.material = index;
+            assert!(
+                v.validate(super::super::preferences::Section::Appearance)
+                    .is_ok()
+            );
+            let json = serde_json::to_string(&v).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Values>(&json).unwrap().material,
+                index
+            );
+        }
+        v.material = 5;
+        assert!(
+            v.validate(super::super::preferences::Section::Appearance)
+                .is_err()
+        );
+    }
     #[test]
     fn invalid_edits_keep_previous_value() {
         let mut v = Values::default();

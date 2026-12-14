@@ -445,10 +445,7 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
             &t,
             IconId::WindowMaximize,
             w("窗口材质", "Window material"),
-            w(
-                "材质不可用时回退纯色。",
-                "Falls back to a solid background.",
-            ),
+            crate::theme::material::resolve(v.material, v.contrast).description(en),
             appearance::picker(true, p, en, cx),
         ));
     let size = div()
