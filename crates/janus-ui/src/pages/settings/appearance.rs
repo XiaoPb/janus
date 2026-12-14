@@ -83,6 +83,7 @@ fn wash(base: Tokens, color: u32, span: i32) -> u32 {
 
 #[derive(Default)]
 pub(super) struct Edits {
+    pub(super) hue_drag: bool,
     input: [Option<Entity<InputState>>; 4],
     bad: [bool; 4],
 }

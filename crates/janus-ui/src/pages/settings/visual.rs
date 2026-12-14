@@ -407,6 +407,114 @@ impl AccentChoice {
         }
     }
 }
+// A complete hue turn in ten-degree steps. Keep a little headroom on
+// both ends; the semantic token mapper still enforces text contrast.
+const HUES: usize = 36;
+fn hue_rgb(step: usize) -> u32 {
+    let n = step % HUES;
+    let ramp = 26 * (n % 6) as u32;
+    let (low, high) = (48, 204);
+    let (up, down) = (low + ramp, high - ramp);
+    let [r, g, b] = match n / 6 {
+        0 => [high, up, low],
+        1 => [down, high, low],
+        2 => [low, high, up],
+        3 => [low, down, high],
+        4 => [up, low, high],
+        _ => [high, low, down],
+    };
+    r << 16 | g << 8 | b
+}
+fn nearest_hue(color: u32) -> usize {
+    (0..HUES)
+        .min_by_key(|&i| {
+            let c = hue_rgb(i);
+            [0, 8, 16]
+                .into_iter()
+                .map(|s: u32| ((color >> s) & 255).abs_diff((c >> s) & 255).pow(2))
+                .sum::<u32>()
+        })
+        .unwrap_or(0)
+}
+fn pick_hue(app: &mut JanusApp, i: usize, cx: &mut Cx<'_>) {
+    let p = &mut app.preferences;
+    let rgb = hue_rgb(i);
+    if p.state.draft.custom_accent == Some(rgb) && !p.edits.invalid() {
+        return;
+    }
+    p.edits.clear(1);
+    p.state.draft.follow_windows_accent = false;
+    p.state.draft.custom_accent = Some(rgb);
+    p.state.note = None;
+    cx.notify();
+}
+#[inline(never)]
+fn hue_strip(v: &Values, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
+    let active = nearest_hue(v.manual_accent_rgb());
+    let release = |app: &mut JanusApp, _: &MouseUpEvent, _: &mut Window, _: &mut Cx<'_>| {
+        app.preferences.edits.hue_drag = false
+    };
+    let mut strip = div()
+        .id("custom-accent-hue")
+        .flex_1()
+        .min_w(px(144.))
+        .max_w(px(288.))
+        .flex()
+        .h(px(22.))
+        .overflow_hidden()
+        .rounded_full()
+        .cursor_pointer()
+        .tab_index(0)
+        .role(Role::Slider)
+        .aria_label(format!("{}: {}°", word(en, "色相", "Hue"), active * 10))
+        .border_1()
+        .border_color(rgb(t.line))
+        .focus(move |s| s.border_color(rgb(t.ink)))
+        .on_mouse_up(MouseButton::Left, cx.listener(release))
+        .on_mouse_up_out(MouseButton::Left, cx.listener(release))
+        .on_key_down(cx.listener(|app, e: &KeyDownEvent, _, cx| {
+            if e.keystroke.modifiers != Modifiers::default() {
+                return;
+            }
+            let old = nearest_hue(app.preferences.state.draft.manual_accent_rgb());
+            let next = match e.keystroke.key.as_str() {
+                "left" | "down" => (old + HUES - 1) % HUES,
+                "right" | "up" => (old + 1) % HUES,
+                "home" => 0,
+                "end" => HUES - 1,
+                _ => return,
+            };
+            pick_hue(app, next, cx);
+            cx.stop_propagation();
+        }));
+    for i in 0..HUES {
+        strip = strip.child(
+            div()
+                .flex_1()
+                .h_full()
+                .bg(rgb(hue_rgb(i)))
+                .when(i == active, |d| {
+                    d.border_1()
+                        .border_color(rgb(t.ink))
+                        .child(div().size_full().border_1().border_color(rgb(t.surface)))
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |app, _, _, cx| {
+                        app.preferences.edits.hue_drag = true;
+                        pick_hue(app, i, cx);
+                    }),
+                )
+                .on_mouse_move(cx.listener(move |app, e: &MouseMoveEvent, _, cx| {
+                    if app.preferences.edits.hue_drag && e.pressed_button == Some(MouseButton::Left)
+                    {
+                        pick_hue(app, i, cx);
+                    }
+                })),
+        );
+    }
+    strip.into_any_element()
+}
 #[inline(never)]
 fn palette(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
     use AccentChoice::*;
@@ -500,7 +608,23 @@ fn palette(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
                         "For selection, primary actions and focus.",
                     ),
                 ))
-                .child(help(&t, current.label(en))),
+                .child(help(&t, current.label(en)))
+                .when(current != Swatch(0), |row| {
+                    row.child(
+                        Button::new("reset-accent")
+                            .ghost()
+                            .child(glyph(IconId::Retry, t.ink_muted))
+                            .accessibility_label(word(en, "重置强调色", "Reset accent"))
+                            .tooltip(word(en, "重置强调色", "Reset accent"))
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                let p = &mut app.preferences;
+                                Swatch(0).stage(&mut p.state.draft);
+                                p.edits.clear(1);
+                                p.state.note = None;
+                                cx.notify();
+                            })),
+                    )
+                }),
         )
         .child(strip)
         .when(current == Custom, |s| {
@@ -509,7 +633,9 @@ fn palette(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
                     .flex()
                     .pl(px(24.))
                     .items_center()
+                    .flex_wrap()
                     .gap_2()
+                    .child(hue_strip(v, t, en, cx))
                     .child(
                         div()
                             .size(px(16.))
@@ -1177,6 +1303,15 @@ fn custom_colors(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
 mod material_tests {
     use super::{Values, material_status};
 
+    #[test]
+    fn hue_strip_is_bounded_reversible_and_wraps() {
+        for i in 0..super::HUES {
+            let c = super::hue_rgb(i);
+            assert_eq!(super::nearest_hue(c), i);
+            assert_eq!(super::hue_rgb(i + super::HUES), c);
+            assert!(c <= 0xffffff);
+        }
+    }
     #[test]
     fn accent_source_distinguishes_matching_rgb_and_preserves_manual_color() {
         use super::AccentChoice::*;
