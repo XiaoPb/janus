@@ -407,7 +407,13 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
         .items_center()
         .gap_1()
         .child(step_size(false, cx).disabled(v.size <= 10))
-        .child(appearance::entry(0, p, t, cx))
+        .child(appearance::entry(
+            0,
+            l("prefs_interface_font_size_px"),
+            p,
+            t,
+            cx,
+        ))
         .child(step_size(true, cx).disabled(v.size >= 24));
     let font = group(&t)
         .child(field(
@@ -937,7 +943,17 @@ fn custom_colors(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
                             .border_1()
                             .border_color(rgb(t.line)),
                     )
-                    .child(appearance::entry(i, p, t, cx)),
+                    .child(appearance::entry(
+                        i,
+                        if i == 1 {
+                            w("强调色 #RRGGBB", "Accent #RRGGBB")
+                        } else {
+                            w("窗口底色 #RRGGBB", "Background #RRGGBB")
+                        },
+                        p,
+                        t,
+                        cx,
+                    )),
             ),
         );
     }
@@ -952,7 +968,13 @@ fn custom_colors(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(appearance::entry(3, p, t, cx))
+                    .child(appearance::entry(
+                        3,
+                        w("不透明度 %", "Background opacity %"),
+                        p,
+                        t,
+                        cx,
+                    ))
                     .child("%"),
             ),
     );

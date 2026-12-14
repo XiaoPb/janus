@@ -336,6 +336,31 @@ pub fn copy_result(summary: &str, write: impl FnOnce(&str) -> Result<(), ()>) ->
 mod tests {
     use super::*;
     #[test]
+    fn font_extremes_apply_and_discard_independently() {
+        for (ui, terminal) in [(10, 24), (24, 10)] {
+            let mut p = Drafts {
+                section: Appearance,
+                ..Default::default()
+            };
+            p.draft.size = ui;
+            p.draft.terminal_size = terminal;
+            p.apply(&mut MemoryOnly).unwrap();
+            assert_eq!((p.applied.size, p.applied.terminal_size), (ui, 14));
+            assert_eq!(p.draft.terminal_size, terminal);
+            p.draft.size = 14;
+            p.section = Terminal;
+            p.apply(&mut MemoryOnly).unwrap();
+            assert_eq!(p.draft.size, 14);
+            p.draft.terminal_size = 14;
+            p.section = Appearance;
+            p.discard();
+            assert_eq!((p.draft.size, p.draft.terminal_size), (ui, 14));
+            p.section = Terminal;
+            p.discard();
+            assert_eq!((p.draft.size, p.draft.terminal_size), (ui, terminal));
+        }
+    }
+    #[test]
     fn font_drafts_only_apply_in_their_own_section_and_roundtrip() {
         let mut p = Drafts {
             section: Terminal,

@@ -80,6 +80,7 @@ impl Values {
 #[inline(never)]
 pub(super) fn entry(
     i: usize,
+    accessible_name: &'static str,
     p: &Preferences,
     t: Tokens,
     cx: &mut Context<JanusApp>,
@@ -98,14 +99,7 @@ pub(super) fn entry(
             .border_1()
             .rounded_md()
             .border_color(rgb(if p.edits.bad[i] { t.danger } else { t.line }))
-            .child(Input::new(input).aria_label(
-                [
-                    "px",
-                    "Accent #RRGGBB",
-                    "Background #RRGGBB",
-                    "Background opacity %",
-                ][i],
-            ))
+            .child(Input::new(input).aria_label(accessible_name))
             .into_any_element();
     }
     Button::new(("appearance-edit", i))
