@@ -18,8 +18,8 @@ uart-history-params,串口 · 暂停与发送历史 · 设备参数弹窗,03dcba
 uart-empty-params,串口 · 未发现端口 · 设备参数弹窗,d344889,parity-44-candidate/zh/uart-empty-params.png,partial,离线空选草稿，不自动连接，原生控件可见；协议、取消与下次连接语义和原型弹窗有差异，未保存。
 uart-error-params,串口 · 打开失败 · 设备参数弹窗,b2215f1,parity-31-transports/uart-error-params/01-04,partial,权限错误保留、左缘对齐、检查端口定位 COM5 和切回原实例通过；下次连接应用、协议及控制线待验。
 uart-offline-params,串口 · 断线恢复 · 设备参数弹窗,60cbfbf,parity-45-final/zh/uart-offline-params.png,partial,已断开，应用禁用、发送禁用、草稿在，未实操重连后的参数策略。
-ble,BLE · 设备与通知,03dcba4,parity-44-ble-baseline/ble.png,partial,英文深色 880×560 / 150%，日志工具栏三行内缩约 12 px，无贴边；GATT 二级动作与终端可见。缺原型的多设备和 AT 快捷入口，断开宜分组。
-ble-scan,BLE · 扫描设备,9492cc2,parity-44-final/connect/ble-scan.png;ble-scan-paused.png;ble-scan-resumed.png;ble-scan-restart.png;connect-zh/ble-scan.png;ble-scan-zero-match.png;parity-44-ble-candidate/en/ble-scan-resumed.png,partial,紧凑连接操作、暂停保持和继续；中文扫描已有 3 个发现、0 筛选匹配时显示等待而非失败。新重扫实拍已发现 1 项，非初始零发现证据。
+ble,BLE · 设备与通知,889f8d3,parity-48-final/devices/ble.png;parity-48-final/native-zh/ble.png,partial,1024 英文参数与断开间隔增至12，GATT 二级行不挤压。880 中文参数和断开换行、首屏仍可见发送及状态栏。测试截图未覆盖所有扩展按钮、多设备和连接组合。
+ble-scan,BLE · 扫描设备,18fe2dc,parity-48-candidate/native-en/ble-empty-complete.png;ble-empty-retry.png;ble-recovered.png;ble-filter-empty.png;parity-48-candidate/native-zh/ble-restored.png;parity-48-candidate/edge-en/ble-paused.png;parity-48-candidate/edge-en/ble-resumed-complete.png,visual-scoped-pass,双语完成零发现、扫描中零发现、已发现4但筛选无匹配分开；空态不可连接。暂停维持3，继续到4；英文重新扫描、中文恢复列表成功。最终 889f8d3 的筛选提示与 Scan 动作一致；只验 Mock。
 ble-gatt,BLE · 服务与特征,480226a,parity-45-interact/en/ble-gatt.png;wide/ble-gatt.png,visual-scoped-pass,英文双尺寸首屏 GATT/读取/MTU/最大写/Indicate 不等于业务反馈完整，真实读写、通知点击热区未复验；旧 GATT 操作范围不归本版。
 ble-advanced,BLE · 写入与连接参数,6a295bc,parity-10/device-advanced/ble-advanced.jpg,partial,MTU/PHY 等可见；通道映射、写入能力和长度约束未完整可见
 ble-at,BLE · AT 模块,493c9f6,parity-47-verified/native-en/ble-at.png;ble-at-send-state.png,partial,扫描和 Sensor A 的固定/设备 Tab 保持。AT/TX、RSP、EVENT 分开，扫描终止后查询 IDLE，点击再次发送实证 TX 20→31 B、RX 66→80 B，无 READY 刷屏；未验硬件与真实零发现。
@@ -57,7 +57,7 @@ protocols-test,协议 · 解析测试,9492cc2,parity-44-final/protocols/protocol
 protocols-invalid,协议 · 异常帧恢复,9492cc2,parity-44-final/protocols/protocols-invalid.png;test-to-invalid.png;raw-to-invalid.png,visual-scoped-pass,固定异常首帧错误路径 $.ppg.g，无值并保留原始字节；次帧恢复，导航可往返。仅样本。
 protocols-apply,协议 · 发布与回退,9492cc2,parity-44-final/protocols/protocols-apply.png;rollback-to-apply.png,partial,首屏显示 r3/r4 差异与禁用应用，实际可查看回退和取消回来。说明边界下缘紧，未真实写入。
 protocols-rollback,协议 · 回退确认,9492cc2,parity-44-final/protocols/protocols-rollback.png;apply-to-rollback.png,partial,首屏回退预览、取消及禁用确认，显示 r3/r2 差异和历史保留；实际只进入/取消，未生产回退。
-protocols-raw,协议 · 原始诊断,493c9f6,parity-47-verified/native-en/protocols-raw.png;protocols-raw-bound.png;protocols-raw-to-source.png,visual-scoped-pass,只读 Telemetry r3 固定样本与在线 Mock 应用 r1 temp (°C) 分列。未绑定入口禁用、绑定时仅跳同一 r1 的源选择不启动。行内 #/ms/RX/HEX/状态可辨，尚未对应独立表头。
+protocols-raw,协议 · 原始诊断,18fe2dc,parity-48-candidate/native-en/protocols-raw.png;parity-48-candidate/native-zh/protocols-raw.png;parity-48-candidate/toolbar-en/protocols-raw.png;parity-48-candidate/edge-en/raw-bound.png;parity-48-candidate/edge-en/raw-to-bound-source.png,visual-scoped-pass,双语 880/1024 实窗补齐五列，两个时间/前缀/结果对齐且警示未裁。绑定时 r3 固定样本与 Mock r1 temp °C 分开，实点只进入 r1 源选择不启动；不代表实时接收或回放。
 plot,CSV 多图分析,d32706a,parity-46-candidate/en/plot.png;all-wide/plot.png,partial,1280×800英语浅色两图首屏、四列统计无挤压，880英文深色最新窗口；宽度与逻辑轴并非所有硬件DPI都验过。
 plot-empty,绘图 · 选择数据源,36ee2ce,parity-01/Plot-source-light.jpg,visual-scoped-pass,数据源双入口通过；候选旧，需最新基线复验
 plot-import,CSV · 跳行与表头预览,d32706a,parity-46-candidate/en/plot-import.png,partial,两行元信息跳过，物理第 3 行表头，显示最多8行/前7列，以及校验并预览。窄窗下面需滚动；未按原型做尺寸大于当前上限或列选表单。
@@ -72,11 +72,11 @@ plot-three,三图联动,60cbfbf,parity-45-final/en/plot-three.png;plot-three-tai
 plot-switch,更换图一通道,cd139d8,parity-09/plot-switch.jpg,partial,待确认可见；继承目标轴和单位预览待补
 plot-switched,更换后的波形,60cbfbf,parity-45-final/focused/plot-switched.png;plot-switched-menu.png;plot-channel-slot-free.png;plot-channel-swap-applied.png,visual-scoped-pass,四选时其他三项禁用，取消 AccX、选择 Blue 应用后波形及单位更新，图 2 可见的标题/轴/高度未变；未实测图 2 数值不变。
 plot-zoom,区间放大与原始统计,d32706a,parity-46-candidate/wide/plot-zoom-controls.png;plot-relinked.png;plot-undo-from-chart2.png;plot-undo-full.png,visual-scoped-pass,实际局部放大、恢复联动、第二图键盘撤销，窗口和统计样本同步；仍未独立重算汇总或验极端长UTC。
-plot-source,协议 · 选择端口与配置,3cbdfac,parity-42-sources/zh-light/source-01.png;source-02-menu.png;source-03-mqtt-a.png;source-04-mqtt-b.png,partial,五路真实下拉；A 和 B 没串字段，与 RX 路由同步且不自动开图；单字段 Mock，未验多字段或按单位分图。
-plot-unbound,协议 · 未绑定,3cbdfac,parity-42-sources/zh-light/unbound-01.png;unbound-02-protocol.png;unbound-03-applied.png;unbound-04-returned.png,partial,选中 COM3 不变，跳协议发布模拟绑定 r1，返回原端口可手动启动；尚缺原型部分解释/回图路径。
+plot-source,协议 · 选择端口与配置,18fe2dc,parity-48-candidate/native-en/plot-source.png;plot-rebind-source.png;plot-new-source.png;plot-new-hr-wait.png,partial,原端点 #1 r1 temp °C，解绑重绑后 #1 r6 hr bpm；保留旧图时明确先关图再开，新源不自动启动。单路，未验组合多路。
+plot-unbound,协议 · 未绑定,889f8d3,parity-48-final/native-en/plot-frozen.png;plot-frozen-later.png;plot-frozen-closed.png;parity-48-final/native-zh/plot-frozen.png,partial,解绑后双语明确 Frozen / 已冻结，旧图样本、单位、统计保持且无恢复按钮。点关闭同一 Tab 可回 COM3 未绑定选择器；未覆盖全部原型错误与多源场景。
 plot-ready,协议 · 等待解析帧,493c9f6,parity-47-verified/native-en/plot-ready.png;plot-retry.png,partial,等待和重试都显示 UART · COM3 serial/rx、#1 / r3、temp · °C；有效帧才开图。缺完整配置、字段列表和旧图返回路径。
-plot-stream,协议 · 实时绘图,493c9f6,parity-47-verified/native-en/plot-recovered-stream.png;plot-recovered-stream-grown.png,partial,合成有效首帧起图 n1→55，统计列齐，时间递进；仍是单字段，实时图标签无 °C，缺按单位分图和实设备数据。
-plot-paused,协议 · 暂停,703c511,parity-47-release/native-en/plot-paused.png;plot-paused-later.png;plot-resumed.png,partial,窄窗同一 Mock 曲线暂停时 63.4–73.4 s、100 槽和统计不变；实际恢复跳到 67.6–77.6 s。仅单路，后台缓冲实现及多路联动未据截图通过。
+plot-stream,协议 · 实时绘图,18fe2dc,parity-48-candidate/native-en/plot-bound-grown.png;plot-new-hr.png;plot-new-hr-binding-details.png;plot-new-hr-grown.png;plot-four.png,partial,实际选源、首帧和实时图显示 r1 temp °C 与新建 r6 hr bpm，CSV 不借用实时单位，四行统计仍对齐；仍无多路同时消费或按单位拆图实证。
+plot-paused,协议 · 暂停,18fe2dc,parity-48-candidate/native-en/plot-bound-paused.png;plot-bound-frozen.png;plot-bound-frozen-later.png;plot-rebind-old-frozen.png;plot-new-hr.png,partial,3.4–13.4 s / n100 暂停后解绑并重绑到 r6，旧 r1 波形和统计完全保持，Resume 消失；手动关旧图、新选源和有效帧后才用 hr bpm。单路 Mock。
 plot-failure,协议 · 解析错误,493c9f6,parity-47-verified/native-en/plot-invalid-click.png;plot-failure-back.png;plot-retry.png;plot-recovered-stream-grown.png,partial,实际点模拟坏帧时展示 0/1 并不建图，返回 r3 相同数据源或重试回等待再点有效帧可开图。未实证延迟取消竞态或真实解析器。
 plot-four,单图四通道,60cbfbf,parity-45-final/focused/plot-four.png;plot-switched-menu.png;plot-channel-slot-free.png;plot-channel-swap-applied.png,visual-scoped-pass,四条上限及释放槽位后换选已实点，四行统计完整，未测试含隐藏项切换。
 plot-config-acc,编辑图 2 · 运动通道,cd139d8,parity-09/plot-config-acc.jpg,partial,7行分配轴/单位/线色/显隐；需名额提示，操作未验
