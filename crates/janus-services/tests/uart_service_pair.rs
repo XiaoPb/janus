@@ -23,6 +23,7 @@ fn uart_service_pair() {
     let to_b = b"humidity=41\r\ntemp=99\r\n";
     app.send(a, to_b).unwrap();
     app.send(b, to_a).unwrap();
+    let mut sent = [Vec::new(), Vec::new()];
     let mut raw = [Vec::new(), Vec::new()];
     let mut lines = [Vec::new(), Vec::new()];
     let mut points = [Vec::new(), Vec::new()];
@@ -35,6 +36,12 @@ fn uart_service_pair() {
                     if frame.direction == Direction::Rx =>
                 {
                     raw[usize::from(device_id == b)].extend(frame.raw)
+                }
+                AppEvent::FrameReceived { device_id, frame }
+                    if frame.direction == Direction::Tx =>
+                {
+                    assert!(device_id == a || device_id == b);
+                    sent[usize::from(device_id == b)].extend(frame.raw)
                 }
                 AppEvent::TextLine {
                     device_id,
@@ -52,13 +59,19 @@ fn uart_service_pair() {
                 _ => {}
             }
         }
-        if raw[0].len() >= to_a.len() && raw[1].len() >= to_b.len() {
+        if raw[0].len() >= to_a.len()
+            && raw[1].len() >= to_b.len()
+            && sent[0].len() >= to_b.len()
+            && sent[1].len() >= to_a.len()
+        {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
     app.disconnect(a).unwrap();
     app.disconnect(b).unwrap();
+    assert_eq!(sent[0], to_b);
+    assert_eq!(sent[1], to_a);
     assert_eq!(raw[0], to_a);
     assert_eq!(raw[1], to_b);
     assert_eq!(lines[0], ["temp=23.5", "humidity=40"]);
