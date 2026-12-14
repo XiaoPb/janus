@@ -143,7 +143,7 @@ fn extra() -> Vec<Vector> {
             cmd: PackageTest { data: vec![12, 45] },
             op: 5,
             tx: &[2, 12, 45],
-            rx: &[12, 45],
+            rx: &[2, 12], // gh_uprotocol.c:1041 returns the first length bytes, including LEN.
         },
         Vector {
             cmd: MptEnter,
