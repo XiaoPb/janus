@@ -272,7 +272,6 @@ fn sample_defaults(k: &str, target: usize, profile: Profile) -> MockDefaults {
         profile: Some(profile),
         scroll: true,
         wrap: false,
-        font: 13,
         lines: 2000,
         mib: 64,
         folder: r"D:\Janus\Fixture".into(),

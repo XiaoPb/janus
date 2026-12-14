@@ -172,9 +172,15 @@ impl LiveLog {
         }
     }
 
-    pub(super) fn view(&self, s: &Session, en: bool, t: &Tokens, cx: &mut Cx<'_>) -> Div {
+    pub(super) fn view(
+        &self,
+        id: u64,
+        typography: &TerminalType,
+        en: bool,
+        t: &Tokens,
+        cx: &mut Cx<'_>,
+    ) -> Div {
         use gpui_kit::MouseButton;
-        let id = s.id;
         let release = move |app: &mut JanusApp,
                             _: &gpui_kit::MouseUpEvent,
                             _: &mut Window,
@@ -222,8 +228,9 @@ impl LiveLog {
                             } else {
                                 "收发记录"
                             })
-                            .font_family("Consolas")
-                            .text_size(px(s.font as f32))
+                            .font_family(typography.family.clone())
+                            .text_size(px(typography.size))
+                            .line_height(px(typography.line))
                             .h(gpui_kit::relative(1.)),
                     ),
             )
@@ -414,6 +421,7 @@ impl DeviceWorkspace {
             let f = &ui.fields[&ui.active_tab("ble").unwrap()];
             (f.log.editor.clone(), f.draft.clone())
         });
+        let lh = terminal_line(app.read(cx).preferences.applied().terminal_size);
         for expanded in [false, true] {
             app.update(cx, |m, cx| {
                 let ui = &mut m.devices_ui;
@@ -441,12 +449,12 @@ impl DeviceWorkspace {
                     "JANUS_COMPOSER expanded={expanded} rows={rows} log_h={log} height={height} bottom={bottom} send_bottom={send_bottom} status_top={status}"
                 );
                 assert!(bottom < status && (bottom - send_bottom).abs() <= 1.);
-                assert!(height <= composer_height(rows) + 1. && height >= 29.);
-                assert!((f32::from(send.size.height) - composer_height(1)).abs() <= 1.);
+                assert!(height <= composer_height(lh, rows) + 1. && height >= 29.);
+                assert!((f32::from(send.size.height) - composer_height(lh, 1)).abs() <= 1.);
                 assert!(log >= LOG_VIEWPORT_MIN - 1.);
                 // A short editor must not waste enough space for another row.
-                if height + 1. < composer_height(rows) {
-                    assert!(log < LOG_VIEWPORT_MIN + COMPOSER_LINE + 1.);
+                if height + 1. < composer_height(lh, rows) {
+                    assert!(log < LOG_VIEWPORT_MIN + lh + 1.);
                 }
                 if rows == 8 {
                     draft.update(cx, |state, cx| state.set_scroll_y_f64(-1e9, cx));

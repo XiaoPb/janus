@@ -388,7 +388,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
     };
     let mut head = div().flex().items_center().justify_between().child(
         div()
-            .text_size(px(22.))
+            .text_size(gpui_kit::rems(22. / 14.))
             .font_weight(FontWeight::BOLD)
             .child(if section == About {
                 if locale == "en" {

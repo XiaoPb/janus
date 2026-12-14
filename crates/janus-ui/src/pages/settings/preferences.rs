@@ -336,6 +336,27 @@ pub fn copy_result(summary: &str, write: impl FnOnce(&str) -> Result<(), ()>) ->
 mod tests {
     use super::*;
     #[test]
+    fn font_drafts_only_apply_in_their_own_section_and_roundtrip() {
+        let mut p = Drafts {
+            section: Terminal,
+            ..Default::default()
+        };
+        p.draft.size = 20;
+        p.draft.font = 1;
+        p.draft.terminal_size = 24;
+        assert_eq!((p.applied.font, p.applied.terminal_size), (0, 14));
+        p.apply(&mut MemoryOnly).unwrap();
+        assert_eq!(
+            (p.applied.size, p.applied.font, p.applied.terminal_size),
+            (14, 1, 24)
+        );
+        p.section = Appearance;
+        p.apply(&mut MemoryOnly).unwrap();
+        let saved: Values =
+            serde_json::from_slice(&serde_json::to_vec(&p.applied).unwrap()).unwrap();
+        assert_eq!((saved.size, saved.font, saved.terminal_size), (20, 1, 24));
+    }
+    #[test]
     fn terminal_scope_is_backward_compatible_and_isolated() {
         let mut old = serde_json::to_value(Values::default()).unwrap();
         old.as_object_mut().unwrap().remove("rx_only");

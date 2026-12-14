@@ -51,7 +51,7 @@ pub(super) fn reference(t: &Tokens, locale: &str) -> Div {
         let mut section = div().flex().flex_col().flex_none().min_w_0().child(
             div()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(13.))
+                .text_size(gpui_kit::rems(13. / 14.))
                 .py_1()
                 .child(labels(locale, group)),
         );
@@ -69,7 +69,7 @@ pub(super) fn reference(t: &Tokens, locale: &str) -> Div {
                         div()
                             .flex_1()
                             .min_w(px(145.))
-                            .text_size(px(13.))
+                            .text_size(gpui_kit::rems(13. / 14.))
                             .child(labels(locale, action)),
                     )
                     .child(
@@ -81,7 +81,7 @@ pub(super) fn reference(t: &Tokens, locale: &str) -> Div {
                             .bg(rgb(t.surface_hover))
                             .border_1()
                             .border_color(rgb(t.line))
-                            .text_size(px(12.))
+                            .text_size(gpui_kit::rems(12. / 14.))
                             .child(key_name(locale, key)),
                     ),
             );

@@ -113,7 +113,6 @@ struct MockDefaults {
     profile: Option<Profile>,
     scroll: bool,
     wrap: bool,
-    font: u8,
     lines: u32,
     mib: u32,
     folder: String,
@@ -139,7 +138,6 @@ impl MockDefaults {
         session.eol = self.eol;
         session.scroll = self.scroll;
         session.wrap = self.wrap;
-        session.font = self.font;
         session.max_lines = self.lines.max(1) as usize;
         session.max_bytes = (self.mib.max(1) as usize).saturating_mul(1024 * 1024);
         if let Some(p) = &self.profile {
@@ -323,7 +321,6 @@ impl DeviceWorkspace {
                     profile: None,
                     scroll: true,
                     wrap: true,
-                    font: 14,
                     lines: 2000,
                     mib: 64,
                     folder: r"D:\Janus\Fixture".into(),
@@ -982,7 +979,6 @@ fn pick(k: &'static str, n: usize, label: &str, disabled: bool, cx: &mut Cx<'_>)
                 profile: Some(profile),
                 scroll: prefs.scroll,
                 wrap: prefs.wrap,
-                font: prefs.terminal_size,
                 lines: prefs.lines,
                 mib: prefs.mib,
                 folder: prefs.path.clone(),
@@ -2428,15 +2424,51 @@ fn export_sample(s: &Session, query: &str) -> (usize, String) {
 // gpui-kit Small textarea: 2 px inset and 1 px border on each side.
 // Keep the editor on its intrinsic auto-grow path, never pin its current height.
 const COMPOSER_MAX_ROWS: usize = 6;
-const COMPOSER_LINE: f32 = 24.;
-const LOG_VIEWPORT_MIN: f32 = 96.;
-
-fn composer_limit(log_height: f32, input_height: f32) -> usize {
-    let room = (log_height + input_height - LOG_VIEWPORT_MIN - composer_height(1)).max(0.);
-    (1 + (room / COMPOSER_LINE).floor() as usize).min(COMPOSER_MAX_ROWS)
+/// Typography follows applied settings for open tabs without replacing the editors.
+struct TerminalType {
+    family: gpui_kit::SharedString,
+    size: f32,
+    line: f32,
+}
+fn selected_mono(index: usize) -> Option<&'static str> {
+    match index {
+        0 => Some("Cascadia Mono"),
+        1 => Some("Consolas"),
+        _ => None,
+    }
+}
+fn terminal_line(size: u8) -> f32 {
+    (f32::from(size) * 1.4).ceil().max(24.)
+}
+impl TerminalType {
+    fn applied(prefs: &crate::pages::settings::Preferences, cx: &Cx<'_>) -> Self {
+        use gpui_kit::component::theme::ActiveTheme;
+        let v = prefs.applied();
+        // Follow gpui-component's missing-family fallback probe, not a localized name list.
+        let family = selected_mono(v.font)
+            .filter(|name| {
+                let ts = cx.text_system();
+                ts.resolve_font(&gpui_kit::font(*name))
+                    != ts.resolve_font(&gpui_kit::font("__JanusMissingMono__"))
+            })
+            .map(gpui_kit::SharedString::from)
+            .unwrap_or_else(|| cx.theme().mono_font_family.clone());
+        Self {
+            family,
+            size: v.terminal_size.into(),
+            line: terminal_line(v.terminal_size),
+        }
+    }
 }
 
-const fn composer_height(rows: usize) -> f32 {
+const LOG_VIEWPORT_MIN: f32 = 96.;
+
+fn composer_limit(lh: f32, log_height: f32, input_height: f32) -> usize {
+    let room = (log_height + input_height - LOG_VIEWPORT_MIN - composer_height(lh, 1)).max(0.);
+    (1 + (room / lh).floor() as usize).min(COMPOSER_MAX_ROWS)
+}
+
+const fn composer_height(lh: f32, rows: usize) -> f32 {
     let visible = if rows == 0 {
         1
     } else if rows > COMPOSER_MAX_ROWS {
@@ -2444,7 +2476,7 @@ const fn composer_height(rows: usize) -> f32 {
     } else {
         rows
     };
-    COMPOSER_LINE * visible as f32 + 2. * (2. + 1.)
+    lh * visible as f32 + 2. * (2. + 1.)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2618,7 +2650,7 @@ fn selector(s: &Session, field: Field, en: bool, cx: &mut Cx<'_>) -> AnyElement 
         .into_any_element()
 }
 
-fn send_selector(s: &Session, endings: bool, en: bool, cx: &mut Cx<'_>) -> AnyElement {
+fn send_selector(s: &Session, lh: f32, endings: bool, en: bool, cx: &mut Cx<'_>) -> AnyElement {
     let (id, epoch) = (s.id, s.epoch);
     let (key, label, values, current) = if endings {
         (
@@ -2641,7 +2673,7 @@ fn send_selector(s: &Session, endings: bool, en: bool, cx: &mut Cx<'_>) -> AnyEl
     };
     let button = Button::new(format!("terminal-{id}-{key}"))
         .small()
-        .h(px(composer_height(1)));
+        .h(px(composer_height(lh, 1)));
     if endings && s.send_hex {
         let hint = if en {
             "HEX sends exact bytes without a line ending"
@@ -2747,6 +2779,7 @@ type NativeBox = gpui_kit::Bounds<gpui_kit::Pixels>;
 type ComposerProbe = std::rc::Rc<std::cell::Cell<Option<(NativeBox, NativeBox)>>>;
 
 fn terminal(
+    typography: TerminalType,
     s: &Session,
     f: &Fields,
     t: &Tokens,
@@ -3151,15 +3184,13 @@ fn terminal(
         cx.notify();
     });
 
-    page = page.child(
-        f.log
-            .view(s, en, t, cx)
-            .min_h(px(if f.composer_limit.get() == 1 {
-                LOG_VIEWPORT_MIN + 26.
-            } else {
-                40.
-            })),
-    );
+    page = page.child(f.log.view(s.id, &typography, en, t, cx).min_h(px(
+        if f.composer_limit.get() == 1 {
+            LOG_VIEWPORT_MIN + 26.
+        } else {
+            40.
+        },
+    )));
     if s.dropped > 0 {
         page = page.child(text(format!("较早记录已淘汰 {} 行", s.dropped), t.warn))
     }
@@ -3260,8 +3291,9 @@ fn terminal(
         }
         upper = upper.child(menu);
     }
+    let lh = typography.line;
     let compose_button =
-        |act, n: &str, off, cx: &mut Cx<'_>| b(act, n, off, cx).h(px(composer_height(1)));
+        |act, n: &str, off, cx: &mut Cx<'_>| b(act, n, off, cx).h(px(composer_height(lh, 1)));
     let probe = probe.cloned();
     let limit = f.composer_limit.clone();
     let draft = f.draft.clone();
@@ -3274,7 +3306,7 @@ fn terminal(
         // Both panes have settled here. Their combined budget automatically
         // reflects wrapping controls, locale, sidebar, DPI and window height.
         let actual = f32::from(editor.read(cx).input_bounds().size.height);
-        let cap = composer_limit(actual, f32::from(input.size.height));
+        let cap = composer_limit(lh, actual, f32::from(input.size.height));
         if limit.replace(cap) != cap {
             draft.update(cx, |state, cx| state.set_auto_grow(1, cap, cx));
             window.refresh();
@@ -3296,8 +3328,8 @@ fn terminal(
                 .border_1()
                 .border_color(rgb(t.line))
                 .rounded_lg()
-                .child(send_selector(s, false, en, cx))
-                .child(send_selector(s, true, en, cx))
+                .child(send_selector(s, lh, false, en, cx))
+                .child(send_selector(s, lh, true, en, cx))
                 .child(
                     div()
                         .flex_1()
@@ -3306,9 +3338,11 @@ fn terminal(
                         .child(
                             Textarea::new(&f.draft)
                                 .small()
-                                .line_height(px(COMPOSER_LINE))
-                                .min_h(px(composer_height(1)))
-                                .max_h(px(composer_height(COMPOSER_MAX_ROWS)))
+                                .font_family(typography.family)
+                                .text_size(px(typography.size))
+                                .line_height(px(lh))
+                                .min_h(px(composer_height(lh, 1)))
+                                .max_h(px(composer_height(lh, COMPOSER_MAX_ROWS)))
                                 .aria_label(if en {
                                     "Message: Enter to send, Shift+Enter for a new line"
                                 } else {
@@ -3412,6 +3446,7 @@ pub fn render_workspace_with_tokens(
         && let (Some(s), Some(fields)) = (ui.mock.sessions.get(&id), ui.fields.get(&id))
     {
         return terminal(
+            TerminalType::applied(preferences, cx),
             s,
             fields,
             &t,
@@ -3674,26 +3709,53 @@ mod defaults_tests {
         }
     }
     #[test]
+    fn terminal_type_follows_preferences_and_keeps_log_visible() {
+        assert_eq!(selected_mono(0), Some("Cascadia Mono"));
+        assert_eq!(selected_mono(1), Some("Consolas"));
+        assert_eq!(selected_mono(2), None);
+        for size in 10..=24 {
+            let h = terminal_line(size);
+            assert!(h >= f32::from(size) * 1.4);
+            assert_eq!(
+                composer_limit(h, LOG_VIEWPORT_MIN, composer_height(h, 1)),
+                1
+            );
+            assert_eq!(
+                composer_limit(h, LOG_VIEWPORT_MIN + h, composer_height(h, 1)),
+                2
+            );
+        }
+    }
+    #[test]
     fn composer_reserves_visible_log_before_it_uses_another_row() {
         for allowed in 1..=6 {
             for visible in 1..=allowed {
-                let log = LOG_VIEWPORT_MIN + COMPOSER_LINE * (allowed - visible) as f32;
-                let input = composer_height(visible);
-                assert_eq!(composer_limit(log, input), allowed);
-                assert_eq!(composer_limit(log - 1., input), (allowed - 1).max(1));
+                let log = LOG_VIEWPORT_MIN + terminal_line(14) * (allowed - visible) as f32;
+                let input = composer_height(terminal_line(14), visible);
+                assert_eq!(composer_limit(terminal_line(14), log, input), allowed);
+                assert_eq!(
+                    composer_limit(terminal_line(14), log - 1., input),
+                    (allowed - 1).max(1)
+                );
             }
         }
-        assert_eq!(composer_limit(0., 30.), 1);
-        assert_eq!(composer_limit(900., 30.), 6);
+        assert_eq!(composer_limit(terminal_line(14), 0., 30.), 1);
+        assert_eq!(composer_limit(terminal_line(14), 900., 30.), 6);
     }
     #[test]
     fn composer_uses_one_to_six_visible_rows_even_after_reflow() {
-        assert_eq!(composer_height(0), 30.);
+        assert_eq!(composer_height(terminal_line(14), 0), 30.);
         for rows in 1..=6 {
-            assert_eq!(composer_height(rows), 30. + (rows - 1) as f32 * 24.);
+            assert_eq!(
+                composer_height(terminal_line(14), rows),
+                30. + (rows - 1) as f32 * 24.
+            );
         }
         for rows in [7, 8, usize::MAX, 6, 2, 1] {
-            assert_eq!(composer_height(rows), 6. + rows.min(6) as f32 * 24.);
+            assert_eq!(
+                composer_height(terminal_line(14), rows),
+                6. + rows.min(6) as f32 * 24.
+            );
         }
     }
     #[test]
@@ -3797,7 +3859,6 @@ mod defaults_tests {
             profile: None,
             scroll: true,
             wrap: true,
-            font: 14,
             lines: 2000,
             mib: 64,
             folder: r"E:\Janus\Fixtures".into(),
