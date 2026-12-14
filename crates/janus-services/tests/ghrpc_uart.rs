@@ -45,6 +45,7 @@ fn secure(key: &str, code: u8, invoke: u8) -> Vec<u8> {
 struct Peer {
     pending: Vec<u8>,
     reg: u16,
+    staged: Option<Vec<(u16, u16)>>,
     seen: usize,
 }
 impl Peer {
@@ -86,6 +87,33 @@ impl Peer {
             | ("GH3X_RegBitFieldWriteCmd", Some(i), [33, 52, 18, 25, 0, 25, 3, 97, 5, 0])
             | ("GH3X_SwFunctionCmd", Some(i), [41, 2, 0, 0, 0, 89, 0 | 1]) => secure(key, 2, i),
             ("gh_low_power_cmd", None, [41, 2, 0, 0, 0, 89, 0]) => Vec::new(),
+            ("download_config", Some(i), [89, 0]) => {
+                assert!(self.staged.is_none());
+                self.staged = Some(Vec::new());
+                secure(key, 2, i)
+            }
+            ("GH3X_RegsListWriteCmd", Some(i), [0x65, n, data @ ..]) => {
+                assert_eq!(*n as usize * 2, data.len());
+                assert!((4..=200).contains(&data.len()));
+                let (pairs, rem) = data.as_chunks::<4>();
+                assert!(rem.is_empty());
+                let stage = self.staged.as_mut().expect("batch before begin");
+                for [a, b, c, d] in pairs {
+                    stage.push((u16::from_le_bytes([*a, *b]), u16::from_le_bytes([*c, *d])));
+                }
+                assert!(stage.len() <= 300);
+                secure(key, 2, i)
+            }
+            ("download_config", Some(i), [89, 1]) => {
+                let stage = self.staged.take().expect("end without begin");
+                assert!(!stage.is_empty());
+                for (a, v) in stage {
+                    if a == 0x1234 {
+                        self.reg = v;
+                    }
+                }
+                secure(key, 2, i)
+            }
             _ => panic!("unrecognized RPC fixture {key} {request:02X?}"),
         }
     }
@@ -149,7 +177,7 @@ fn ghrpc_pair() {
     let write = RegWrite {
         regs: vec![(0x1234, 0xabcd)],
     };
-    let cases = vec![
+    let mut cases = vec![
         (
             Version { kind: 1 },
             VERSION,
@@ -263,9 +291,95 @@ fn ghrpc_pair() {
             Some(vec![3, 0]),
         ),
     ];
+    let one = RegList {
+        regs: vec![(0x1234, 1)],
+    };
+    assert!(app.prepare_gh_rpc(binding, &one).is_err());
+    assert!(app.prepare_gh_rpc(binding, &DownloadEnd).is_err());
+    cases.push((
+        DownloadBegin,
+        "download_config",
+        true,
+        vec![89, 0],
+        TypedPhase::Matched,
+        None,
+    ));
+    for batch in 0..6u16 {
+        let regs: Vec<_> = (0..50u16)
+            .map(|i| {
+                let index = batch * 50 + i;
+                (0x1234 + index, 0x5678 + index)
+            })
+            .collect();
+        let mut params = vec![0x65, 100];
+        for (addr, value) in &regs {
+            params.extend(addr.to_le_bytes());
+            params.extend(value.to_le_bytes());
+        }
+        cases.push((
+            RegList { regs },
+            "GH3X_RegsListWriteCmd",
+            true,
+            params,
+            TypedPhase::Matched,
+            None,
+        ));
+    }
+    cases.push((
+        DownloadEnd,
+        "download_config",
+        true,
+        vec![89, 1],
+        TypedPhase::Matched,
+        None,
+    ));
+    cases.push((
+        RegRead {
+            addr: 0x1234,
+            count: 1,
+        },
+        READ,
+        false,
+        vec![0x21, 52, 18, 0x6a, 1, 0, 0, 0],
+        TypedPhase::Matched,
+        Some(vec![0x78, 0x56]),
+    ));
+    let mut acknowledged = None;
     let total = cases.len();
     for (cmd, key, is_send, params, goal, expected) in cases {
         counter += 1;
+        assert_eq!(app.gh_rpc_config_count(binding), acknowledged);
+        match cmd {
+            DownloadBegin => {
+                acknowledged = Some(0);
+            }
+            RegList { ref regs } => {
+                let count = acknowledged.unwrap();
+                if count == 0 {
+                    assert!(app.prepare_gh_rpc(binding, &DownloadEnd).is_err());
+                    assert!(app.prepare_gh_rpc(binding, &DownloadBegin).is_err());
+                    assert!(app.prepare_gh_rpc(binding, &Version { kind: 1 }).is_err());
+                    assert!(app.send(com9, b"not sent").is_err());
+                    assert!(
+                        app.prepare_gh_rpc(
+                            binding,
+                            &RegList {
+                                regs: vec![(1, 2); 51]
+                            }
+                        )
+                        .is_err()
+                    );
+                }
+                acknowledged = Some(count + regs.len());
+            }
+            DownloadEnd => {
+                assert_eq!(acknowledged, Some(300));
+                assert!(app.prepare_gh_rpc(binding, &one).is_err());
+                assert_eq!(peer.reg, 0xabcd);
+                acknowledged = None;
+            }
+            _ => {}
+        }
         let preview = app.prepare_gh_rpc(binding, &cmd).unwrap();
         let request = packet(key, is_send.then_some(counter), &params);
         assert_eq!(preview.bytes(), request);
@@ -331,6 +445,7 @@ fn ghrpc_pair() {
         if key == WRITE && goal == TypedPhase::Rejected {
             assert_eq!(peer.reg, 0);
         }
+        assert_eq!(app.gh_rpc_config_count(binding), acknowledged);
         std::thread::sleep(Duration::from_millis(120));
     }
     assert_eq!(peer.seen, total);
