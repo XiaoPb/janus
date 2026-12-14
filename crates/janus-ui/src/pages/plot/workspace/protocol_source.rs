@@ -1,4 +1,4 @@
-//! The current Mock scope publishes one decoded field per endpoint + RX route.
+//! The current Mock scope publishes one decoded projection per endpoint + RX route.
 //! A changing binding never redirects a user's selection to another route.
 use super::*;
 use janus_services::protocol_mock::{Field as PublishedField, TARGETS, Target};
@@ -30,8 +30,9 @@ fn published(sources: &[Source], selected: usize) -> Option<&Source> {
     let target = *TARGETS.get(selected)?;
     let mut found = sources.iter().filter(|s| matches_route(s, target));
     let first = found.next()?;
-    // Fail closed if a future provider emits multiple fields for one route:
-    // this single-field Mock must never start an arbitrary stream.
+    first.projection()?;
+    // Fail closed if a future provider emits multiple projections for one route:
+    // this Mock must never start an arbitrary stream.
     found.next().is_none().then_some(first)
 }
 
@@ -66,16 +67,16 @@ impl PlotWorkspace {
 }
 
 pub(super) fn field_unit(source: &Source) -> Option<&'static str> {
-    PublishedField::ALL
-        .into_iter()
-        .find(|f| f.key() == source.channel)
+    source
+        .projection()
         .map(PublishedField::unit)
         .filter(|unit| !unit.trim().is_empty())
 }
 
 pub(super) fn output(source: &Source) -> String {
-    field_unit(source)
-        .map(|unit| format!("{} · {unit}", source.channel))
+    source
+        .projection()
+        .map(|f| format!("{} · {}", f.label(), f.unit()))
         .unwrap_or_else(|| source.channel.clone())
 }
 

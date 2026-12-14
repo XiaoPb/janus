@@ -290,18 +290,21 @@ impl PlotWorkspace {
             }
         }
         if self.live.is_none() {
-            let mut live = Document::live();
-            self.defaults.apply(&mut live);
             let source = self.sources.first().cloned().unwrap_or_else(Source::demo);
-            live.source = Some(source.clone());
-            live.data.names[0] = source.channel.clone();
-            for i in 0..24 {
-                live.receive(&source, live.generation, i as f64)
+            if let Some(field) = source.projection()
+                && let Some(mut live) = Document::live_for(source.clone())
+            {
+                self.defaults.apply(&mut live);
+                for i in 0..24 {
+                    live.receive_frame(&source, live.generation, &field.sample(i))
+                }
+                self.live = Some(live);
             }
-            self.live = Some(live);
         }
         let mut ids: Vec<_> = self.csv.documents.keys().copied().collect();
-        ids.push(LIVE_TAB);
+        if self.live.is_some() {
+            ids.push(LIVE_TAB);
+        }
         ids
     }
 
@@ -706,10 +709,13 @@ impl PlotWorkspace {
             return;
         }
         if self.live.is_none() {
-            let mut live = Document::live();
+            let Some(field) = source.projection() else {
+                return;
+            };
+            let Some(mut live) = Document::live_for(source.clone()) else {
+                return;
+            };
             self.defaults.apply(&mut live);
-            live.data.names[0] = source.channel.clone();
-            live.source = Some(source.clone());
             self.live = Some(live);
             self.clock += 1;
             let session = self.clock;
@@ -728,13 +734,7 @@ impl PlotWorkspace {
                             return false;
                         };
                         tick += 1;
-                        let (base, spread) = match source.channel.as_str() {
-                            "hr" => (74., 8.),
-                            "voltage" => (3.3, 0.05),
-                            _ => (25., 2.5),
-                        };
-                        let v = base + (tick as f64 * 0.17).sin() * spread;
-                        live.receive(&source, 0, v);
+                        live.receive_frame(&source, 0, &field.sample(tick));
                         if w.active == 2 && !live.paused {
                             cx.notify();
                         }
@@ -2126,10 +2126,10 @@ fn tick_label(axis: &Axis, x: i64) -> String {
     }
 }
 // Units belong to the captured binding, never to a CSV column with the same
-// spelling. The Mock contract publishes exactly one decoded column.
+// spelling.
 fn live_unit(d: &Document, col: usize) -> Option<&'static str> {
     let source = d.source.as_ref()?;
-    if col != 0 || d.data.names.first()? != &source.channel {
+    if d.data.names.get(col)? != *source.projection()?.columns().get(col)? {
         return None;
     }
     protocol_source::field_unit(source)
@@ -2326,10 +2326,12 @@ fn plot_frame(
 }
 fn axis_unit<'a>(d: &'a Document, c: &Chart) -> Option<&'a str> {
     if d.source.is_some() {
-        return match c.lines.as_slice() {
-            [line] => live_unit(d, line.col),
-            _ => None,
-        };
+        let unit = live_unit(d, c.lines.first()?.col)?;
+        return c
+            .lines
+            .iter()
+            .all(|line| live_unit(d, line.col) == Some(unit))
+            .then_some(unit);
     }
     if c.compatible(&d.data) {
         return d.data.names[c.lines[0].col]

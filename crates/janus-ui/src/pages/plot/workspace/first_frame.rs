@@ -1,4 +1,4 @@
-//! Explicit Mock first-frame transition. Only decoded, matching scalar
+//! Explicit Mock first-frame transition. Only decoded, matching numeric
 //! samples may create a dataset. No transport is opened by this module.
 use super::*;
 
@@ -20,17 +20,22 @@ impl Pending {
             *slot = None;
         }
     }
-    // A Mock one-field projection, not transport bytes. A rejected attempt
+    // A decoded Mock projection, not transport bytes. A rejected attempt
     // cannot subsequently publish samples, including late success events.
-    fn accept(&mut self, source: &Source, generation: u64, values: &[f64]) -> Option<f64> {
+    fn accept<'a>(
+        &mut self,
+        source: &Source,
+        generation: u64,
+        values: &'a [f64],
+    ) -> Option<&'a [f64]> {
         if generation != self.generation || source != &self.source || self.bad_width.is_some() {
             return None;
         }
-        let [value] = values else {
+        if values.len() != source.projection()?.columns().len() {
             self.bad_width = Some(values.len());
             return None;
-        };
-        value.is_finite().then_some(*value)
+        }
+        values.iter().all(|v| v.is_finite()).then_some(values)
     }
 }
 impl PlotWorkspace {
@@ -55,21 +60,21 @@ impl PlotWorkspace {
         let _ = p.accept(source, generation, &[]);
         p.bad_width == Some(0)
     }
-    fn accept_first(&mut self, generation: u64, source: &Source, value: f64, cx: &mut Cx<'_>) {
+    fn accept_first(&mut self, generation: u64, source: &Source, values: &[f64], cx: &mut Cx<'_>) {
         if self.live.is_some() || !source.uniquely_published_by(&self.sources) {
             return;
         }
         let Some(value) = self
             .first_frame
             .as_mut()
-            .and_then(|p| p.accept(source, generation, &[value]))
+            .and_then(|p| p.accept(source, generation, values))
         else {
             return;
         };
         self.first_frame = None;
         self.start_live(source.clone(), cx);
         if let Some(doc) = &mut self.live {
-            doc.receive(source, doc.generation, value);
+            doc.receive_frame(source, doc.generation, value);
         }
     }
 }
@@ -120,10 +125,11 @@ pub(super) fn panel(p: &Pending, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyEle
     let selected = source.clone();
     let valid = source.clone();
     let bad = source.clone();
+    let width = source.projection().map_or(0, |field| field.columns().len());
     let actions = if let Some(actual) = p.bad_width {
         body=body.child(div().p_3().rounded_md().bg(rgb(t.surface_hover)).border_1().border_color(rgb(t.danger))
             .child(row().child(Icon::new(IconId::Warning).size(px(18.)).text_color(rgb(t.danger))).child(div().text_color(rgb(t.danger)).child(if en{"Frame decoding failed"}else{"帧解析失败"})))
-            .child(div().text_sm().child(if en{format!("Expected one decoded field, got {actual}. Skipped this frame; no chart or statistics were created.")}else{format!("字段长度不匹配：预期 1 个数值，收到 {actual} 个。无效帧已跳过，未创建图表，也未计入统计。")})));
+            .child(div().text_sm().child(if en{format!("Expected {width} decoded field(s), got {actual}. Skipped this frame; no chart or statistics were created.")}else{format!("字段长度不匹配：预期 {width} 个数值，收到 {actual} 个。无效帧已跳过，未创建图表，也未计入统计。")})));
         row().child(
             button(
                 "retry-first",
@@ -153,9 +159,9 @@ pub(super) fn panel(p: &Pending, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyEle
                     "等待首个有效数据帧"
                 })
                 .child(div().text_sm().child(if en {
-                    "A valid decoded value starts the plot."
+                    "A complete decoded frame starts the plot."
                 } else {
-                    "解析器运行中，收到有效数值后自动开始绘图。"
+                    "解析器运行中，收到完整有效帧后自动开始绘图。"
                 })),
         );
         row()
@@ -169,12 +175,9 @@ pub(super) fn panel(p: &Pending, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyEle
                     },
                     cx,
                     move |w, _, cx| {
-                        let value = match valid.channel.as_str() {
-                            "hr" => 74.,
-                            "voltage" => 3.3,
-                            _ => 25.,
-                        };
-                        w.accept_first(gen_id, &valid, value, cx);
+                        if let Some(field) = valid.projection() {
+                            w.accept_first(gen_id, &valid, &field.sample(0), cx);
+                        }
                     },
                 )
                 .primary(),
@@ -263,7 +266,7 @@ mod tests {
         source = Source::demo();
         source.route = "lab/b/data".into();
         assert_eq!(p.accept(&source, 5, &[12.]), None);
-        assert_eq!(p.accept(&Source::demo(), 5, &[12.]), Some(12.));
+        assert_eq!(p.accept(&Source::demo(), 5, &[12.]), Some(&[12.][..]));
     }
     #[test]
     fn bad_width_never_reaches_plot_and_retry_rejects_old_callbacks() {
@@ -276,7 +279,73 @@ mod tests {
         assert_eq!(p.accept(&source, 8, &[23.]), None);
         let mut retry = Pending::new(source.clone(), 9);
         assert_eq!(retry.accept(&source, 8, &[23.]), None);
-        assert_eq!(retry.accept(&source, 9, &[24.5]), Some(24.5));
+        assert_eq!(retry.accept(&source, 9, &[24.5]), Some(&[24.5][..]));
         assert_eq!(retry.bad_width, None);
+    }
+
+    #[test]
+    fn dual_projection_requires_a_complete_frame_then_tracks_both_columns_atomically() {
+        use janus_services::protocol_mock::{Field, Scope};
+        let mut scope = Scope::default();
+        scope.select(3);
+        let rev = scope.apply(0, false, Field::DualTemperature).unwrap();
+        let mut publications = scope.plot_sources();
+        assert_eq!(publications.len(), 1);
+        let src = publications.pop().unwrap();
+        let source = Source {
+            channel: src.channel,
+            endpoint: src.endpoint,
+            route: src.route,
+            session: src.session.session_id,
+            epoch: src.session.epoch,
+            binding: src.binding_id,
+            revision: src.revision,
+        };
+        assert_eq!(source.revision, rev);
+        let field = source.projection().unwrap();
+        let mut attempt = Pending::new(source.clone(), 1);
+        assert_eq!(attempt.accept(&source, 1, &[2.]), None);
+        assert_eq!(attempt.bad_width, Some(1));
+        let first = field.sample(0);
+        assert_eq!(attempt.accept(&source, 1, &first), None);
+        let mut retry = Pending::new(source.clone(), 2);
+        assert_eq!(retry.accept(&source, 1, &first), None);
+        assert_eq!(retry.accept(&source, 2, &[2., f64::NAN]), None);
+        let row = retry.accept(&source, 2, &first).unwrap();
+        let mut d = Document::live_for(source.clone()).unwrap();
+        d.receive_frame(&source, 0, row);
+        assert_eq!(d.data.names, ["temp_a", "temp_b"]);
+        assert_eq!(d.charts[0].lines.len(), 2);
+        assert_eq!(axis_unit(&d, &d.charts[0]), Some("°C"));
+        assert_eq!(d.data.values[0][1], Some(25.));
+        assert_eq!(d.data.values[1][1], Some(25.4));
+        d.receive_frame(&source, 0, &[3.]);
+        d.receive_frame(&source, 0, &[3., f64::INFINITY]);
+        let mut other = source.clone();
+        other.route = "lab/b/data".into();
+        d.receive_frame(&other, 0, &first);
+        d.receive_frame(&source, 1, &first);
+        assert_eq!(d.data.x.len(), 2);
+        d.toggle_live_pause();
+        for i in 1..=2100 {
+            d.receive_frame(&source, 0, &field.sample(i));
+        }
+        assert_eq!(d.data.x.len(), 2);
+        d.toggle_live_pause();
+        assert_eq!(d.data.x.len(), 2000);
+        for (col, value) in d.data.values.iter().zip(field.sample(2100)) {
+            assert_eq!(col.len(), 2000);
+            assert_eq!(col.last(), Some(&Some(value)));
+        }
+        d.charts[0].channel_draft = Some(vec![1]);
+        assert!(d.charts[0].commit_channels(2));
+        assert!(title_for_chart(&d, 0, true).contains("temp_b [°C]"));
+        let mut replacement = source.clone();
+        replacement.revision += 1;
+        assert!(d.retire_if_changed(&[replacement.clone()]));
+        let last = d.data.x.last().copied();
+        d.receive_frame(&source, 0, &first);
+        d.receive_frame(&replacement, 1, &first);
+        assert_eq!(d.data.x.last().copied(), last);
     }
 }

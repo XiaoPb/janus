@@ -49,19 +49,57 @@ pub enum Field {
     Temperature,
     HeartRate,
     Voltage,
+    DualTemperature,
 }
 impl Field {
-    pub const ALL: [Self; 3] = [Self::Temperature, Self::HeartRate, Self::Voltage];
+    pub const ALL: [Self; 4] = [
+        Self::Temperature,
+        Self::HeartRate,
+        Self::Voltage,
+        Self::DualTemperature,
+    ];
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.key() == key)
+    }
+
+    // One publication per versioned route. Its key identifies the entire
+    // decoded projection, never two independently published scalar sources.
+    pub fn columns(self) -> &'static [&'static str] {
+        match self {
+            Self::Temperature => &["temp"],
+            Self::HeartRate => &["hr"],
+            Self::Voltage => &["voltage"],
+            Self::DualTemperature => &["temp_a", "temp_b"],
+        }
+    }
+    pub fn label(self) -> String {
+        self.columns().join(" + ")
+    }
+
+    /// Deterministic decoded Mock values, in schema order, on one 10 Hz clock.
+    pub fn sample(self, tick: u64) -> Vec<f64> {
+        let t = tick as f64;
+        match self {
+            Self::Temperature => vec![25. + (t * 0.17).sin() * 2.5],
+            Self::HeartRate => vec![74. + (t * 0.17).sin() * 8.],
+            Self::Voltage => vec![3.3 + (t * 0.17).sin() * 0.05],
+            Self::DualTemperature => {
+                vec![25. + (t * 0.17).sin() * 2.5, 24. + (t * 0.09).cos() * 1.4]
+            }
+        }
+    }
     pub fn key(self) -> &'static str {
         match self {
             Self::Temperature => "temp",
             Self::HeartRate => "hr",
             Self::Voltage => "voltage",
+            Self::DualTemperature => "temp_pair",
         }
     }
     pub fn unit(self) -> &'static str {
         match self {
-            Self::Temperature => "°C",
+            Self::Temperature | Self::DualTemperature => "°C",
             Self::HeartRate => "bpm",
             Self::Voltage => "V",
         }

@@ -561,7 +561,10 @@ pub(super) struct Source {
     pub channel: String,
 }
 impl Source {
-    // A second projection makes the current single-field route ambiguous,
+    pub fn projection(&self) -> Option<janus_services::protocol_mock::Field> {
+        janus_services::protocol_mock::Field::from_key(&self.channel)
+    }
+    // A second projection makes the current route ambiguous,
     // even if the original projection is still present while awaiting a frame.
     pub fn uniquely_published_by(&self, published: &[Self]) -> bool {
         let mut route = published
@@ -1036,25 +1039,35 @@ impl Document {
         }
         self.output = None;
     }
+    #[cfg(test)]
     pub fn live() -> Self {
+        Self::live_for(Source::demo()).unwrap()
+    }
+    pub fn live_for(source: Source) -> Option<Self> {
+        let names = source.projection()?.columns();
         let mut d = Self::build(Dataset {
             blank_cells: 0,
             na_cells: 0,
             axis: Axis::Regular { hz: 10. },
             x: vec![0],
-            names: vec!["temp".into()],
-            values: vec![vec![None]],
+            names: names.iter().map(|name| name.to_string()).collect(),
+            values: vec![vec![None]; names.len()],
         });
-        d.source = Some(Source::demo());
+        d.source = Some(source);
         d.follow = true;
-        d
+        Some(d)
     }
     // Only previously decoded, scope-checked mock samples are accepted here.
     pub fn receive(&mut self, src: &Source, epoch: u64, value: f64) {
+        self.receive_frame(src, epoch, &[value])
+    }
+
+    pub fn receive_frame(&mut self, src: &Source, epoch: u64, values: &[f64]) {
         if self.stale
             || self.source.as_ref() != Some(src)
             || epoch != self.generation
-            || !value.is_finite()
+            || values.len() != self.data.values.len()
+            || values.iter().any(|v| !v.is_finite())
         {
             return;
         }
@@ -1065,10 +1078,14 @@ impl Document {
         };
         let x = data.x.last().copied().unwrap_or(-1) + 1;
         data.x.push(x);
-        data.values[0].push(Some(value));
+        for (column, &v) in data.values.iter_mut().zip(values) {
+            column.push(Some(v));
+        }
         if data.x.len() > (self.seconds as usize * 10).max(2000) {
             data.x.remove(0);
-            data.values[0].remove(0);
+            for column in &mut data.values {
+                column.remove(0);
+            }
         }
         if self.follow && !self.paused {
             self.latest()

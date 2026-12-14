@@ -376,7 +376,7 @@ pub fn render(
         Some(panel.field),
         Field::ALL
             .into_iter()
-            .map(|f| (f, format!("{} · {}", f.key(), f.unit())))
+            .map(|f| (f, format!("{} · {}", f.label(), f.unit())))
             .collect(),
         move |app, field| {
             let p = &mut app.protocol_panel;
@@ -395,7 +395,7 @@ pub fn render(
             format!(
                 "r{} · {} ({}) · {}",
                 b.revision,
-                b.field.key(),
+                b.field.label(),
                 b.field.unit(),
                 if b.request_reply { "RX + TX" } else { "RX" }
             )
@@ -404,7 +404,7 @@ pub fn render(
     let old = panel
         .scope
         .previous()
-        .map(|b| format!("r{} / {}", b.revision, b.field.key()))
+        .map(|b| format!("r{} / {}", b.revision, b.field.label()))
         .unwrap_or_else(|| "—".into());
     let waiting = matches!(panel.scope.state(), CommandState::Waiting { .. });
     let mut binding = div()
