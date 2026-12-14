@@ -257,3 +257,76 @@ fn frame(socket: &mut TcpStream, deadline: Instant) -> io::Result<Option<(u8, Ve
     }
     Err(INVALID.into())
 }
+
+// Python's standard library supplies only the TLS transport in this test.
+// The Janus client still connects exclusively to loopback; not native Rust TLS.
+// PowerShell: $env:JANUS_TEST_EMQX="1"; $env:JANUS_EMQX_CA="path\to\trusted-ca.pem"; cargo test -p janus-transports --lib emqx_tls_roundtrip -- --ignored --nocapture
+#[cfg(test)]
+#[test]
+#[ignore = "public EMQX TLS; explicitly set JANUS_EMQX_CA to a trusted CA PEM path"]
+fn emqx_tls_roundtrip() -> io::Result<()> {
+    use std::{
+        hash::{BuildHasher, RandomState},
+        io::{BufRead, BufReader},
+        process::{Command, Stdio},
+    };
+    assert_eq!(std::env::var("JANUS_TEST_EMQX").as_deref(), Ok("1"));
+    let ca = std::env::var_os("JANUS_EMQX_CA").expect("set JANUS_EMQX_CA");
+    let mut relay = Command::new("python")
+        .args(["-I", "-c", include_str!("../tests/emqx_tls.py")])
+        .arg(ca)
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut line = String::new();
+    BufReader::new(relay.stdout.take().unwrap()).read_line(&mut line)?;
+    let port = line
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| Error::new(INVALID, "TLS relay startup failed"))?;
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let nonce = RandomState::new().hash_one("janus");
+    let topic = format!("janus/test/{nonce:016x}");
+    let payload = nonce.to_be_bytes();
+    let connect = |role: char| {
+        Mqtt311Client::connect(
+            addr,
+            &format!("j{role}{nonce:016x}"),
+            Duration::from_secs(5),
+        )
+    };
+    let result = (|| -> io::Result<()> {
+        let mut sender = connect('s')?;
+        let mut peer = match connect('p') {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = sender.disconnect();
+                return Err(e);
+            }
+        };
+        let roundtrip = (|| -> io::Result<()> {
+            for client in [&mut sender, &mut peer] {
+                client.subscribe(&topic)?;
+                eprintln!("CONNACK + SUBACK QoS 0");
+            }
+            sender.publish(&topic, &payload, false)?;
+            for client in [&mut sender, &mut peer] {
+                let msg = client.receive()?.ok_or(ErrorKind::TimedOut)?;
+                if msg.topic != topic || msg.payload != payload || msg.retain {
+                    return Err(Error::new(INVALID, "publication mismatch"));
+                }
+                eprintln!("matched exact topic and 8 bytes, retain=false");
+            }
+            Ok(())
+        })();
+        let a = sender.disconnect();
+        let b = peer.disconnect();
+        roundtrip.and(a).and(b)
+    })();
+    if result.is_err() {
+        let _ = relay.kill();
+    }
+    let status = relay.wait()?;
+    result?;
+    assert!(status.success());
+    Ok(())
+}
