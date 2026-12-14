@@ -1,0 +1,265 @@
+//! Declarative protocol workspace layout. Data only: wire labels are never
+//! executed and eligibility still comes from the typed service ticket.
+use crate::{capabilities::catalog, profile::Chip};
+use serde::Deserialize;
+use std::{collections::BTreeSet, sync::OnceLock};
+
+const MAX_BYTES: usize = 256 * 1024;
+const FORMATS: &[&str] = &[
+    "text", "u8", "u16", "u32", "i32", "u64", "hex8", "hex16", "hex32", "bytes", "path", "bool",
+    "enum", "count", "list", "json", "status",
+];
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceSchema {
+    pub version: u16,
+    pub protocol: String,
+    pub pages: Vec<Page>,
+}
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Page {
+    pub id: String,
+    pub title: String,
+    pub title_en: String,
+    pub rows: Vec<CommandRow>,
+}
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CommandRow {
+    pub id: String,
+    pub label: String,
+    pub label_en: String,
+    pub capability: Option<String>,
+    pub wire: Option<String>,
+    pub state: RowState,
+    pub note: Option<String>,
+    pub note_en: Option<String>,
+    pub controls: Vec<Control>,
+}
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RowState {
+    Query,
+    Preview,
+    Unavailable,
+    Receive,
+    Local,
+}
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Control {
+    pub id: String,
+    pub widget: Widget,
+    pub label: String,
+    pub label_en: String,
+    pub bind: Option<String>,
+    pub format: Option<String>,
+    #[serde(default)]
+    pub options: Vec<Choice>,
+}
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Widget {
+    Label,
+    Input,
+    ReadOnly,
+    Button,
+    Select,
+    Combobox,
+}
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Choice {
+    pub value: u32,
+    pub label: String,
+    pub label_en: String,
+}
+
+fn chip(protocol: &str) -> Result<Chip, String> {
+    match protocol {
+        "gh-uprotocol" => Ok(Chip::Gh3220),
+        "gh-rpc" => Ok(Chip::Gh3036),
+        _ => Err("No command schema adapter registered for this protocol".into()),
+    }
+}
+fn valid_identifier(s: &str) -> bool {
+    let b = s.as_bytes();
+    (1..=64).contains(&b.len())
+        && b[0].is_ascii_lowercase()
+        && b.iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+fn text(s: &str, max: usize) -> bool {
+    !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control)
+}
+
+pub fn parse(yaml: &str) -> Result<WorkspaceSchema, String> {
+    if yaml.len() > MAX_BYTES
+        || yaml.contains(['&', '*', '!', '%', '\0'])
+        || yaml.lines().any(|s| {
+            let s = s.trim_start();
+            s.starts_with("---") || s.starts_with("...")
+        })
+    {
+        return Err("Schema exceeds limits or uses YAML directives, tags, anchors, aliases or multiple documents".into());
+    }
+    let schema: WorkspaceSchema = serde_yaml::from_str(yaml).map_err(|e| e.to_string())?;
+    schema.validate()?;
+    Ok(schema)
+}
+
+impl WorkspaceSchema {
+    fn validate(&self) -> Result<(), String> {
+        if self.version != 1 || !(1..=16).contains(&self.pages.len()) {
+            return Err("Invalid schema version or page count".into());
+        }
+        let chip = chip(&self.protocol)?;
+        let caps = catalog(chip);
+        let mut page_ids = BTreeSet::new();
+        let mut row_ids = BTreeSet::new();
+        let mut seen_caps = BTreeSet::new();
+        for page in &self.pages {
+            if !valid_identifier(&page.id)
+                || !page_ids.insert(&page.id)
+                || !text(&page.title, 128)
+                || !text(&page.title_en, 128)
+                || page.rows.is_empty()
+            {
+                return Err(format!("Invalid or duplicate page: {}", page.id));
+            }
+            for row in &page.rows {
+                let fail = |why: &str| format!("{}.{}: {why}", page.id, row.id);
+                if !valid_identifier(&row.id)
+                    || !row_ids.insert(&row.id)
+                    || row_ids.len() > 128
+                    || !text(&row.label, 128)
+                    || !text(&row.label_en, 128)
+                    || row.note.as_ref().is_some_and(|s| !text(s, 700))
+                    || row.note_en.as_ref().is_some_and(|s| !text(s, 700))
+                    || row.wire.as_ref().is_some_and(|s| !text(s, 256))
+                    || !(1..=12).contains(&row.controls.len())
+                {
+                    return Err(fail("Invalid row, duplicate ID, or row limit exceeded"));
+                }
+                let cap = if let Some(id) = row.capability.as_ref() {
+                    if !seen_caps.insert(id) {
+                        return Err(fail("Duplicate capability"));
+                    }
+                    Some(
+                        caps.iter()
+                            .find(|c| &c.id == id)
+                            .ok_or_else(|| fail("Unknown capability"))?,
+                    )
+                } else {
+                    None
+                };
+                let mut controls = BTreeSet::new();
+                for c in &row.controls {
+                    if !valid_identifier(&c.id)
+                        || !controls.insert(&c.id)
+                        || !text(&c.label, 128)
+                        || !text(&c.label_en, 128)
+                        || c.bind.as_ref().is_some_and(|s| !valid_identifier(s))
+                        || c.format.as_deref().is_some_and(|f| !FORMATS.contains(&f))
+                        || c.options.len() > 256
+                        || (!c.options.is_empty()
+                            && !matches!(c.widget, Widget::Select | Widget::Combobox))
+                    {
+                        return Err(fail("Invalid, unknown or duplicate control"));
+                    }
+                    let mut choices = BTreeSet::new();
+                    for option in &c.options {
+                        if !choices.insert(option.value)
+                            || !text(&option.label, 128)
+                            || !text(&option.label_en, 128)
+                        {
+                            return Err(fail("Invalid or duplicate choice"));
+                        }
+                    }
+                }
+                let buttons = row
+                    .controls
+                    .iter()
+                    .filter(|c| c.widget == Widget::Button)
+                    .count();
+                if row.state == RowState::Receive && buttons != 0 {
+                    return Err(fail("Receive-only rows cannot declare a button"));
+                }
+                if matches!(row.state, RowState::Query | RowState::Preview) {
+                    let c = cap.ok_or_else(|| fail("Missing typed adapter capability"))?;
+                    if c.disabled_reason.is_some()
+                        || (row.state == RowState::Query && chip != Chip::Gh3220)
+                        || buttons != 1
+                        || row
+                            .controls
+                            .last()
+                            .is_none_or(|c| c.widget != Widget::Button)
+                    {
+                        return Err(fail(
+                            "Adapter not executable for this state, or invalid action",
+                        ));
+                    }
+                    let params: Vec<_> = row
+                        .controls
+                        .iter()
+                        .filter(|c| {
+                            matches!(c.widget, Widget::Input | Widget::Select | Widget::Combobox)
+                        })
+                        .collect();
+                    if c.options.is_empty() {
+                        if !params.is_empty() {
+                            return Err(fail("Adapter accepts no parameters"));
+                        }
+                    } else if !matches!(params.as_slice(), [k] if k.bind.as_deref() == Some("kind")
+                        && matches!(k.widget, Widget::Select | Widget::Combobox)
+                        && !k.options.is_empty()
+                        && k.options.iter().all(|o| u8::try_from(o.value).is_ok_and(|v| c.options.contains(&v))))
+                    {
+                        return Err(fail("Options do not match the typed kind adapter"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_complete(&self) -> Result<(), String> {
+        let declared = self
+            .pages
+            .iter()
+            .flat_map(|p| &p.rows)
+            .filter_map(|r| r.capability.as_deref())
+            .collect::<BTreeSet<_>>();
+        let caps = catalog(chip(&self.protocol)?);
+        if let Some(missing) = caps.iter().find(|c| !declared.contains(c.id.as_str())) {
+            return Err(format!("Built-in command schema missing {}", missing.id));
+        }
+        Ok(())
+    }
+}
+
+pub fn builtin(protocol: &str) -> Result<&'static WorkspaceSchema, String> {
+    type Cache = OnceLock<Result<WorkspaceSchema, String>>;
+    static U: Cache = OnceLock::new();
+    static RPC: Cache = OnceLock::new();
+    let (cache, source) = match chip(protocol)? {
+        Chip::Gh3220 => (&U, include_str!("gh3220/schema.yaml")),
+        Chip::Gh3036 => (&RPC, include_str!("gh_rpc/schema.yaml")),
+    };
+    cache
+        .get_or_init(|| {
+            let s = parse(source)?;
+            if s.protocol != protocol {
+                return Err("Built-in schema's protocol ID does not match the registry".into());
+            }
+            s.validate_complete()?;
+            Ok(s)
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+#[cfg(test)]
+mod tests;
