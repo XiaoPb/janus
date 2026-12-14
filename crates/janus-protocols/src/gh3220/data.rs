@@ -105,6 +105,7 @@ pub struct Record {
     pub agc: Vec<u32>,
     pub amb: Vec<u32>,
     pub flags: [u32; 5],
+    pub flags_present: u8,
     pub algo: Vec<(u8, i32)>,
 }
 
@@ -474,8 +475,10 @@ fn parse_result_block(
             rec.algo.push((ty & 0x7F, v));
         } else if ty == 0 && h.zip() && h.function_id != 7 {
             // §5.4: non-ECG compressed soft AGC flag, never a signal.
+            rec.flags_present |= 1;
             rec.flags[0] = v as u32;
         } else if (2..=4).contains(&ty) {
+            rec.flags_present |= 1 << ty;
             rec.flags[ty as usize] = v as u32;
         }
     }

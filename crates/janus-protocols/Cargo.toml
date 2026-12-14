@@ -8,3 +8,5 @@ license.workspace = true
 [dependencies]
 serde_json.workspace = true
 regex = "1"
+serde_yaml = "0.9"
+serde.workspace = true

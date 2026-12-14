@@ -18,3 +18,7 @@ pub mod json_lines;
 pub mod line_rules;
 pub mod rpc;
 pub mod session;
+
+pub mod capabilities;
+pub mod csv_projection;
+pub mod profile;

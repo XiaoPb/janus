@@ -51,6 +51,7 @@ pub enum StructuredEvent {
     Record(Vec<(String, f64)>),
     /// One complete µProtocol sample, not one plot point per channel.
     GhSample(gh3220::Sample),
+    RpcSample(gh_rpc::Sample),
     /// A recognized control frame, not proof of a matched request. L2 checks correlation.
     Reply(BinaryMessage),
     Unknown(BinaryMessage),
@@ -147,6 +148,7 @@ impl StructuredDecoder {
                             }
                             Version { .. } => emit(Reply(msg(0x19))),
                             Event => emit(Reply(msg(0x16))),
+                            Other(cmd @ (0xa0 | 0x25 | 0xa2)) => emit(Reply(msg(cmd))),
                             Other(cmd) => emit(Unknown(msg(cmd))),
                             Malformed(_) => emit(Diagnostic(CodecError::InvalidFrame)),
                         }
@@ -161,8 +163,8 @@ impl StructuredDecoder {
                                 emit(Reply(BinaryMessage::Rpc(m.frame)))
                             }
                             Ok(m) => {
-                                for fields in m.into_records() {
-                                    emit(Record(fields));
+                                for sample in m.samples {
+                                    emit(RpcSample(sample));
                                 }
                             }
                         }

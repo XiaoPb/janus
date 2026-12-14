@@ -105,6 +105,7 @@ pub struct Sample {
     pub frame_id: u8,
     pub slot_cfg: Option<i32>,
     pub flags: [u32; 5],
+    pub flags_present: u8,
     /// Ordinal, not physical slot. This format carries no sample clock.
     pub fields: Vec<(String, f64)>,
     // FIFO id and packed AGC words form one contiguous metadata span.
@@ -174,6 +175,7 @@ impl Sample {
             frame_id: rec.frame_id,
             slot_cfg: rec.slot_cfg,
             flags: rec.flags,
+            flags_present: rec.flags_present,
             metadata: first_meta..end_meta,
             fields,
         }
