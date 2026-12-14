@@ -170,7 +170,8 @@ pub fn render(app: &JanusApp, t: Tokens, cx: &Context<JanusApp>) -> AnyElement {
                     MouseButton::Left,
                     cx.listener(|this, e: &MouseDownEvent, _, cx| {
                         if !this.shell_locked() {
-                            this.rail.start_resize(e.click_count == 2);
+                            this.rail
+                                .start_resize(e.position.x.into(), e.click_count == 2);
                             cx.notify();
                         }
                     }),

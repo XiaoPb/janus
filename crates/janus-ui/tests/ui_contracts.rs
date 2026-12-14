@@ -73,9 +73,9 @@ fn collapsed_rail_ignores_drag_and_preserves_custom_width() {
         (990., fitted * 2.),
     ] {
         rail.resize(drag);
-        rail.resizing = true;
+        rail.start_resize(rail.width() - 2., false);
         rail.toggle();
-        assert!(!rail.resizing);
+        assert!(!rail.resizing());
         rail.resize(300.);
         assert_eq!(rail.width(), 56.);
         rail.toggle();

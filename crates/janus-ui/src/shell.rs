@@ -263,18 +263,18 @@ impl JanusApp {
             .font_family(self.preferences.interface_family(self.route).to_owned())
             .text_size(px(self.visual_font_size() as f32))
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
-                if this.rail.resizing {
+                if this.rail.resizing() {
                     if e.pressed_button == Some(MouseButton::Left) {
-                        this.rail.resize(e.position.x.into());
+                        this.rail.drag_to(e.position.x.into());
                     } else {
-                        this.rail.resizing = false;
+                        this.rail.end_resize();
                     }
                     cx.notify();
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.rail.resizing = false),
+                cx.listener(|this, _, _, _| this.rail.end_resize()),
             )
             .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                 if this.searching

@@ -109,7 +109,7 @@ pub(crate) fn exercise(app: &Entity<JanusApp>, window: &mut Window, cx: &mut App
                 }),
                 cx,
             );
-            assert_eq!(app.read(cx).rail.resizing, click_count == 1);
+            assert_eq!(app.read(cx).rail.resizing(), click_count == 1);
             window.dispatch_event(
                 PlatformInput::MouseUp(MouseUpEvent {
                     button: MouseButton::Left,

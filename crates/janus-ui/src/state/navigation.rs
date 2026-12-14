@@ -36,9 +36,16 @@ pub const FRAME_STROKE: f32 = 1.;
 pub const STATUS_HEIGHT: f32 = 32.;
 
 #[derive(Debug, Clone)]
+struct RailDrag {
+    start_x: f32,
+    start_width: f32,
+    moved: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct Rail {
     pub compact: bool,
-    pub resizing: bool,
+    drag: Option<RailDrag>,
     fitted: f32,
     manual: Option<f32>,
     measured: Option<(Language, Font, f32)>,
@@ -47,7 +54,7 @@ impl Default for Rail {
     fn default() -> Self {
         Self {
             compact: false,
-            resizing: false,
+            drag: None,
             fitted: fitted_width(56., 42.),
             manual: None,
             measured: None,
@@ -115,14 +122,41 @@ impl Rail {
     }
     pub fn toggle(&mut self) {
         self.compact = !self.compact;
-        self.resizing = false;
+        self.end_resize();
     }
-    pub fn start_resize(&mut self, double_click: bool) {
-        self.resizing = !self.compact && !double_click;
-        if double_click && !self.compact {
+    pub fn resizing(&self) -> bool {
+        self.drag.is_some()
+    }
+    pub fn end_resize(&mut self) {
+        self.drag = None;
+    }
+    pub fn start_resize(&mut self, x: f32, double_click: bool) {
+        self.end_resize();
+        if self.compact || !x.is_finite() {
+            return;
+        }
+        if double_click {
             // Drop only the override. Keep the measured font and localized label metrics.
             self.manual = None;
+        } else {
+            self.drag = Some(RailDrag {
+                start_x: x,
+                start_width: self.width(),
+                moved: false,
+            });
         }
+    }
+    pub fn drag_to(&mut self, x: f32) {
+        let Some(drag) = &mut self.drag else { return };
+        let delta = x - drag.start_x;
+        // A press anywhere inside the handle, including jitter between clicks,
+        // must not shift the divider before the second mouse-down arrives.
+        if !delta.is_finite() || (!drag.moved && delta.abs() < 4.) {
+            return;
+        }
+        drag.moved = true;
+        let width = drag.start_width + delta;
+        self.resize(width);
     }
     pub fn resize(&mut self, width: f32) {
         if !self.compact && width.is_finite() {
@@ -184,21 +218,46 @@ mod tests {
         assert_eq!(TITLE_ROW * 1.5, 72.);
     }
     #[test]
+    fn divider_ignores_click_jitter_then_tracks_relative_motion() {
+        let mut rail = Rail::default();
+        rail.resize(220.);
+        rail.start_resize(218., false);
+        for x in [218., 217., 221., 215.] {
+            rail.drag_to(x);
+            assert_eq!(rail.width(), 220.);
+        }
+        rail.end_resize();
+        rail.drag_to(245.);
+        assert_eq!(rail.width(), 220.);
+        rail.start_resize(218., true);
+        rail.drag_to(245.);
+        assert_eq!(rail.width(), rail.intrinsic_width());
+
+        rail.resize(220.);
+        rail.start_resize(218., false);
+        for (x, expected) in [(222., 224.), (219., 221.), (218., 220.), (209., 211.)] {
+            rail.drag_to(x);
+            assert_eq!(rail.width(), expected);
+        }
+        rail.end_resize();
+        assert!(!rail.resizing());
+    }
+    #[test]
     fn double_click_releases_drag_and_tracks_future_label_widths() {
         let mut rail = Rail::default();
-        rail.start_resize(false);
-        assert!(rail.resizing);
+        rail.start_resize(132., false);
+        assert!(rail.resizing());
         rail.resize(220.);
         rail.fitted = 180.;
-        rail.start_resize(true);
-        assert!(!rail.resizing);
+        rail.start_resize(132., true);
+        assert!(!rail.resizing());
         assert_eq!(rail.width(), 180.);
         rail.fitted = 130.;
         assert_eq!(rail.width(), 130.);
-        rail.start_resize(false);
+        rail.start_resize(132., false);
         rail.resize(205.);
         rail.toggle();
-        rail.start_resize(true);
+        rail.start_resize(132., true);
         rail.toggle();
         assert_eq!(rail.width(), 205.);
     }
