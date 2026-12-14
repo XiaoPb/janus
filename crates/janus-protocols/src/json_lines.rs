@@ -95,7 +95,7 @@ mod tests {
         };
         for split in 0..valid.len() {
             assert!(stream.feed(&valid[..split]).is_empty());
-            assert_eq!(stream.feed(&valid[split..]), [sample.clone()]);
+            assert_eq!(stream.feed(&valid[split..]), std::slice::from_ref(&sample));
         }
         assert_eq!(
             stream.feed(b"\xff\n{\n{}\n{\"a/b\":[{\"~\":\"2\"}]}\n"),
