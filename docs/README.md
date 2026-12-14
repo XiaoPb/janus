@@ -24,6 +24,7 @@
 | 13 | [13-themes.md](13-themes.md) | 主题视觉设想（历史参考） | 设计主题时 |
 | 16 | [16-ui-parity-queue.md](16-ui-parity-queue.md) | 原型对齐、实窗证据和独立审查 | 当前优先 |
 | 17 | [17-theme-system-execution.md](17-theme-system-execution.md) | JSON 主题、五种材质、可访问性和逐主题实窗矩阵 | 全部适用原型验收后 |
+| 20 | [20-gpui-kit-component-audit.md](20-gpui-kit-component-audit.md) | 全局原生组件、复用边界、连接单选与验收 | UI 实现与审查 |
 
 ---
 
