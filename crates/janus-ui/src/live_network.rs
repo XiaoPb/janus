@@ -16,8 +16,55 @@ pub(crate) struct Link {
     gh: Option<janus_services::GhStats>,
 }
 
+use gpui_kit::component::{
+    IndexPath,
+    list::{List, ListDelegate, ListEvent, ListItem, ListState},
+};
+struct Nearby(Vec<(String, String, String)>);
+impl ListDelegate for Nearby {
+    type Item = ListItem;
+    fn items_count(&self, _: usize, _: &gpui_kit::App) -> usize {
+        self.0.len()
+    }
+    fn set_selected_index(
+        &mut self,
+        _: Option<IndexPath>,
+        _: &mut Window,
+        _: &mut Context<ListState<Self>>,
+    ) {
+    }
+    fn render_item(
+        &mut self,
+        ix: IndexPath,
+        _: &mut Window,
+        _: &mut Context<ListState<Self>>,
+    ) -> Option<ListItem> {
+        let (name, mac, rssi) = self.0.get(ix.row)?;
+        Some(
+            ListItem::new(ix.row)
+                .h(px(52.))
+                .accessibility_label(format!("{name} {mac} {rssi}"))
+                .child(
+                    col()
+                        .min_w_0()
+                        .gap_0()
+                        .child(div().text_sm().truncate().child(name.clone()))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_3()
+                                .text_xs()
+                                .child(mac.clone())
+                                .child(rssi.clone()),
+                        ),
+                ),
+        )
+    }
+}
 #[derive(Default)]
 struct Scan {
+    list: Option<Entity<ListState<Nearby>>>,
+    en: bool,
     busy: bool,
     result: Option<Result<Vec<ScanDevice>, String>>,
     selected: Option<usize>,
@@ -323,7 +370,74 @@ impl JanusApp {
         }
         let k = self.route.key();
         let ui = &mut self.devices_ui;
-        ui.network.get_or_insert_with(Default::default);
+        let net = ui.network.get_or_insert_with(Default::default);
+        if k == "ble" {
+            let en = self.language == Language::English;
+            let scan = &mut net.scan;
+            let fixture =
+                cfg!(debug_assertions) && std::env::args().any(|s| s == "--ble-list-demo");
+            if (scan.list.is_none() || scan.en != en)
+                && (fixture || matches!(&scan.result,Some(Ok(d)) if !d.is_empty()))
+            {
+                let rows = if fixture {
+                    (0..90)
+                        .map(|i| {
+                            (
+                                format!("Demo Peripheral {i:02}"),
+                                format!("02:00:00:00:00:{i:02X}"),
+                                "-58 dBm".into(),
+                            )
+                        })
+                        .collect()
+                } else {
+                    scan.result
+                        .as_ref()
+                        .unwrap()
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .map(|d| {
+                            (
+                                d.name.clone().unwrap_or_else(|| {
+                                    if en {
+                                        "Unnamed device".into()
+                                    } else {
+                                        "未命名设备".into()
+                                    }
+                                }),
+                                d.mac.clone().unwrap_or_else(|| {
+                                    if en {
+                                        "MAC unavailable".into()
+                                    } else {
+                                        "MAC 地址不可用".into()
+                                    }
+                                }),
+                                d.rssi.map(|v| format!("{v} dBm")).unwrap_or_default(),
+                            )
+                        })
+                        .collect()
+                };
+                let state = cx.new(|cx| {
+                    ListState::new(Nearby(rows), w, cx)
+                        .searchable(false)
+                        .selectable(true)
+                });
+                cx.subscribe(&state, |app, entity, event: &ListEvent, cx| {
+                    if let Some(net) = &mut app.devices_ui.network
+                        && net.scan.list.as_ref() == Some(&entity)
+                    {
+                        net.scan.selected = match event {
+                            ListEvent::Select(ix) | ListEvent::Confirm(ix) => Some(ix.row),
+                            _ => None,
+                        };
+                        cx.notify();
+                    }
+                })
+                .detach();
+                scan.list = Some(state);
+                scan.en = en;
+            }
+        }
         ui.search_language = Some(self.language);
         ui.wide_ports = w.viewport_size().width >= px(1160.);
         if k != "ble" {
@@ -814,29 +928,32 @@ impl Network {
         let mut notice = self.errors.get(&route).map(|e| text(e.clone(), t.danger));
         let count;
         if k == "ble" {
-            let devices = match &self.scan.result {
-                Some(Ok(v)) => v.as_slice(),
-                Some(Err(e)) => {
-                    notice = Some(text(e.clone(), t.danger));
-                    &[]
-                }
-                None => &[],
-            };
-            count = devices.len();
+            if let Some(Err(e)) = &self.scan.result {
+                notice = Some(text(e.clone(), t.danger));
+            }
+            count = self
+                .scan
+                .list
+                .as_ref()
+                .map(|l| l.read(cx).delegate().0.len())
+                .unwrap_or(0);
             page = page.child(
-                line().child(
+                line().flex_shrink_0().child(
                     Button::new("ble-scan")
                         .label(if busy {
                             w("扫描中…", "Scanning…")
                         } else {
                             w("扫描设备", "Scan devices")
                         })
-                        .disabled(busy)
+                        .disabled(
+                            busy || (cfg!(debug_assertions)
+                                && std::env::args().any(|s| s == "--ble-list-demo")),
+                        )
                         .h(px(34.))
                         .on_click(cx.listener(|app, _, _, cx| app.start_scan(cx))),
                 ),
             );
-            if !busy && devices.is_empty() {
+            if !busy && count == 0 {
                 rows = rows.child(text(
                     if self.scan.result.is_some() {
                         w("未发现设备", "No devices found")
@@ -849,36 +966,22 @@ impl Network {
                     t.ink_muted,
                 ));
             }
-            for (i, d) in devices.iter().enumerate() {
-                let name = d
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| w("未命名设备", "Unnamed device").into());
-                let rssi = d.rssi.map(|v| format!("{v} dBm")).unwrap_or_default();
-                rows = rows.child(
-                    Button::new(("ble-result", i))
-                        .w_full()
-                        .ghost()
-                        .label(format!("{name} · {rssi}"))
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            if let Some(net) = &mut app.devices_ui.network
-                                && !net.scan.busy
-                            {
-                                net.scan.selected = Some(i);
-                                cx.notify();
-                            }
-                        })),
-                );
-            }
-            if let Some(d) = self.scan.selected.and_then(|i| devices.get(i)) {
-                details = details
-                    .child(text(
-                        d.name
-                            .clone()
-                            .unwrap_or_else(|| w("未命名设备", "Unnamed device").into()),
-                        t.ink,
-                    ))
-                    .child(text(d.id.clone(), t.ink_muted));
+            if let Some(list) = &self.scan.list {
+                rows = rows.child(List::new(list).size_full());
+                if let Some((name, mac, _)) = self
+                    .scan
+                    .selected
+                    .and_then(|i| list.read(cx).delegate().0.get(i))
+                {
+                    details = details.child(
+                        div()
+                            .flex()
+                            .gap_3()
+                            .min_w_0()
+                            .child(text(name.clone(), t.ink).truncate())
+                            .child(text(mac.clone(), t.ink_muted).flex_shrink_0()),
+                    );
+                }
             }
             details = details.child(text(
                 w(

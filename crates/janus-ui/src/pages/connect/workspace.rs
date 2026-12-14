@@ -1329,7 +1329,25 @@ fn landing(
         // The action row never scrolls with a tall editor or the discovery list.
         let root = root();
         let mut page = page;
-        let content = if k == "uart" {
+        let content = if k == "ble" && ui.network.is_some() {
+            let root = div().id("ble-fixed").flex().p_3().overflow_hidden().gap_3();
+            let rows = rows.flex_1().min_h_0().overflow_hidden();
+            if compact {
+                root.child(
+                    page.min_h_0()
+                        .min_w_0()
+                        .gap_2()
+                        .p_2()
+                        .children(notice)
+                        .child(details.w_full().gap_1().p_2())
+                        .child(rows)
+                        .child(footer),
+                )
+            } else {
+                root.child(page.min_h_0().child(rows).child(footer))
+                    .child(details.children(notice))
+            }
+        } else if k == "uart" {
             page = page.flex_none().w_full().children(notice).child(details);
             if !l.recent.is_empty() {
                 page = page.child(rows);
