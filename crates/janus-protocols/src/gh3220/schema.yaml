@@ -43,7 +43,7 @@ pages:
         state: "query"
         controls:
           - {id: "max_len", widget: "read_only", label: "最大长度", label_en: "Maximum length", bind: "max_len", format: "u8", source: {offset: 0, length: 1, encoding: u8}}
-          - {id: "func_mask", widget: "read_only", label: "功能掩码", label_en: "Function mask", bind: "func_mask", format: "hex32", source: {offset: 1, length: 4, encoding: be_u32}}
+          - {id: "func_mask", widget: "read_only", label: "开启的功能", label_en: "Active functions", bind: "func_mask", format: "function_mask", source: {offset: 1, length: 4, encoding: be_u32}}
           - {id: "action", widget: "button", label: "查询", label_en: "Query"}
       - id: "debug_status"
         label: "调试状态"
@@ -147,7 +147,7 @@ pages:
               {value: 6, label: "事件应答", label_en: "Event ACK"},
               {value: 7, label: "MPT 并行", label_en: "MPT parallel"},
             ]}
-          - {id: "func_mask", widget: "input", label: "功能掩码", label_en: "Function mask", bind: "func_mask", format: "hex32"}
+          - {id: "func_mask", widget: "combobox", label: "功能", label_en: "Functions", bind: "func_mask", format: "function_mask", options_from: "protocol_functions"}
           - {id: "action", widget: "button", label: "设置", label_en: "Set"}
       - id: "start"
         label: "启动采样"
@@ -160,7 +160,7 @@ pages:
         controls:
           - {id: "mode", widget: "label", label: "模式 0", label_en: "Mode 0"}
           - {id: "slot_en", widget: "input", label: "槽位掩码", label_en: "Slot mask", bind: "slot_en", format: "hex8"}
-          - {id: "func_mask", widget: "input", label: "功能掩码", label_en: "Function mask", bind: "func_mask", format: "hex32"}
+          - {id: "func_mask", widget: "combobox", label: "功能", label_en: "Functions", bind: "func_mask", format: "function_mask", options_from: "protocol_functions"}
           - {id: "action", widget: "button", label: "启动", label_en: "Start"}
       - id: "stop"
         label: "停止采样"
@@ -172,7 +172,7 @@ pages:
         note_en: "Device changes are disabled."
         controls:
           - {id: "mode", widget: "label", label: "模式 0 · 槽位 0", label_en: "Mode 0 · Slot 0"}
-          - {id: "func_mask", widget: "read_only", label: "启动时的掩码", label_en: "Started mask", bind: "func_mask", format: "hex32"}
+          - {id: "func_mask", widget: "read_only", label: "启动时的功能", label_en: "Started functions", bind: "func_mask", format: "function_mask"}
           - {id: "action", widget: "button", label: "停止", label_en: "Stop"}
       - id: "switch_slot_func"
         label: "切换槽位功能"
@@ -185,7 +185,7 @@ pages:
         controls:
           - {id: "slot", widget: "input", label: "槽位", label_en: "Slot", bind: "slot", format: "u8"}
           - {id: "extra", widget: "input", label: "附加值", label_en: "Extra", bind: "extra", format: "hex8"}
-          - {id: "func_mask", widget: "input", label: "功能掩码", label_en: "Function mask", bind: "func_mask", format: "hex32"}
+          - {id: "func_mask", widget: "combobox", label: "功能", label_en: "Functions", bind: "func_mask", format: "function_mask", options_from: "protocol_functions"}
           - {id: "on", widget: "select", label: "开关", label_en: "State", bind: "on", format: "u8", options: [
               {value: 1, label: "开", label_en: "On"},
               {value: 0, label: "关", label_en: "Off"},
@@ -223,7 +223,7 @@ pages:
               {value: 7, label: "MPT 并行", label_en: "MPT parallel"},
             ]}
           - {id: "slot_en", widget: "input", label: "槽位掩码", label_en: "Slot mask", bind: "slot_en", format: "hex8"}
-          - {id: "func_mask", widget: "input", label: "功能掩码", label_en: "Function mask", bind: "func_mask", format: "hex32"}
+          - {id: "func_mask", widget: "combobox", label: "功能", label_en: "Functions", bind: "func_mask", format: "function_mask", options_from: "protocol_functions"}
           - {id: "channels_override", widget: "input", label: "指定通道数", label_en: "Channel count", bind: "channels_override", format: "count"}
           - {id: "csv_enabled", widget: "input", label: "保存 CSV", label_en: "Save CSV", bind: "csv_enabled", format: "bool"}
           - {id: "action", widget: "button", label: "启动", label_en: "Start"}

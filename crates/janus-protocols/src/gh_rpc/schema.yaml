@@ -92,10 +92,10 @@ pages:
         capability: "gh3036.switch"
         wire: "GH3X_SwFunctionCmd"
         state: "unavailable"
-        note: "启动需非零掩码，停止需匹配本次启动掩码。"
-        note_en: "Start needs a nonzero mask. Stop must match the active mask."
+        note: "至少选择一个功能才可启动，停止需匹配当前运行功能。含 ADT 时旧固件可能优先仅开启 ADT。"
+        note_en: "Select one or more functions to start; stop must match the active functions. Older firmware prioritizes ADT when selected."
         controls:
-          - {id: "target_func_mode", widget: "input", label: "功能掩码", label_en: "Function mask", bind: "target_func_mode", format: "hex32"}
+          - {id: "target_func_mode", widget: "combobox", label: "功能", label_en: "Functions", bind: "target_func_mode", format: "function_mask", options_from: "protocol_functions"}
           - {id: "ctrl_type", widget: "select", label: "操作", label_en: "Action", bind: "ctrl_type", format: "u8", options: [
               {value: 0, label: "启动", label_en: "Start"},
               {value: 1, label: "停止", label_en: "Stop"}
@@ -110,7 +110,7 @@ pages:
         note: "此操作无设备回执，暂不可用。"
         note_en: "This operation has no device acknowledgement and is disabled."
         controls:
-          - {id: "target_func_mode", widget: "input", label: "功能掩码", label_en: "Function mask", bind: "target_func_mode", format: "hex32"}
+          - {id: "target_func_mode", widget: "combobox", label: "功能", label_en: "Functions", bind: "target_func_mode", format: "function_mask", options_from: "protocol_functions"}
           - {id: "ctrl_type", widget: "input", label: "控制值", label_en: "Control", bind: "ctrl_type", format: "u8"}
           - {id: "action", widget: "button", label: "发送", label_en: "Send"}
       - id: "timestamp"

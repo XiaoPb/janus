@@ -36,6 +36,20 @@ impl AppService {
             .clone()
             .map_err(Error::InvalidConfiguration)
     }
+    /// Map semantic function IDs for this open binding. This only validates
+    /// and encodes a draft; it neither builds a ticket nor sends a request.
+    pub fn protocol_function_mask(&self, binding: StreamBinding, ids: &[u8]) -> Result<u32, Error> {
+        if self.stream_binding(binding.device_id)? != binding
+            || !self
+                .session_key(binding.device_id)
+                .and_then(|key| self.live_session(key))
+                .is_some_and(|s| s.state == crate::TransportState::Open)
+        {
+            return Err(Error::Disconnected(binding.device_id));
+        }
+        crate::function_mask::encode(binding.protocol.id, ids).map_err(Error::InvalidConfiguration)
+    }
+
     pub fn start_protocol_csv(
         &mut self,
         binding: StreamBinding,

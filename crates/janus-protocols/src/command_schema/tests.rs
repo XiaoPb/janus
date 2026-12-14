@@ -115,3 +115,43 @@ fn version_limits_and_yaml_features_are_checked_before_loading() {
     duplicate.pages.push(page);
     assert!(duplicate.validate().is_err());
 }
+
+#[test]
+fn editable_function_masks_can_only_come_from_the_semantic_catalog() {
+    for (protocol, expected) in [("gh-uprotocol", 4), ("gh-rpc", 2)] {
+        let schema = builtin(protocol).unwrap();
+        let options = schema
+            .pages
+            .iter()
+            .flat_map(|p| &p.rows)
+            .flat_map(|r| &r.controls)
+            .filter(|c| c.options_from.as_deref() == Some("protocol_functions"))
+            .collect::<Vec<_>>();
+        assert_eq!(options.len(), expected);
+        assert!(
+            options
+                .iter()
+                .all(|c| c.widget == Widget::Combobox && c.options.is_empty())
+        );
+    }
+    let field = "{id: value, widget: combobox, label: Functions, label_en: Functions, bind: function_mask, format: function_mask, options_from: protocol_functions}";
+    let layout = MINI
+        .replace("state: query", "state: unavailable")
+        .replace("{id: value, widget: read_only, label: 版本, label_en: Version, bind: value, format: text, source: {offset: 0, encoding: utf8_or_hex}}", field);
+    assert!(parse(&layout).is_ok());
+    for invalid in [
+        field.replace(
+            "options_from: protocol_functions",
+            "options_from: device_url",
+        ),
+        field.replace(", options_from: protocol_functions", ""),
+        field.replace("widget: combobox", "widget: input"),
+        field.replace("widget: combobox", "widget: select"),
+        field.replace(
+            "protocol_functions}",
+            "protocol_functions, options: [{value: 16, label: Test, label_en: Test}]}",
+        ),
+    ] {
+        assert!(parse(&layout.replace(field, &invalid)).is_err());
+    }
+}

@@ -427,6 +427,18 @@ mod protocol_transaction {
         assert_eq!(app.typed_status(b).unwrap().phase, TypedPhase::TimedOut);
     }
     #[test]
+    fn function_selection_uses_the_current_protocol_and_never_writes() {
+        let (mut app, b, _peer) = connect("gh-uprotocol");
+        assert_eq!(app.protocol_function_mask(b, &[1, 6]).unwrap(), 0x42);
+        assert_eq!(app.protocol_function_mask(b, &[]).unwrap(), 0);
+        assert!(app.protocol_function_mask(b, &[16]).is_err());
+        let next = app.bind_protocol(b, "gh-rpc", 1, None).unwrap();
+        assert!(app.protocol_function_mask(b, &[1]).is_err());
+        assert_eq!(app.protocol_function_mask(next, &[2, 8]).unwrap(), 0x104);
+        assert_eq!(app.devices_stats(next.device_id).unwrap().1, 0);
+    }
+
+    #[test]
     fn disconnect_retires_pending_and_rpc_is_preview_only() {
         let (mut app, b, _peer) = connect("gh-rpc");
         let rpc = app.prepare_typed(b, "gh3036.version", Some(1)).unwrap();

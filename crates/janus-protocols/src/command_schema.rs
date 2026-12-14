@@ -6,8 +6,25 @@ use std::{collections::BTreeSet, sync::OnceLock};
 
 const MAX_BYTES: usize = 256 * 1024;
 const FORMATS: &[&str] = &[
-    "text", "u8", "u16", "u32", "i8", "i32", "u64", "hex8", "hex16", "hex32", "bytes", "path",
-    "bool", "enum", "count", "list", "json", "status",
+    "text",
+    "u8",
+    "u16",
+    "u32",
+    "i8",
+    "i32",
+    "u64",
+    "hex8",
+    "hex16",
+    "hex32",
+    "bytes",
+    "path",
+    "bool",
+    "enum",
+    "count",
+    "list",
+    "json",
+    "status",
+    "function_mask",
 ];
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -56,6 +73,7 @@ pub struct Control {
     pub label_en: String,
     pub bind: Option<String>,
     pub format: Option<String>,
+    pub options_from: Option<String>,
     pub source: Option<OutputSource>,
     #[serde(default)]
     pub options: Vec<Choice>,
@@ -214,6 +232,23 @@ impl WorkspaceSchema {
                         || c.source
                             .as_ref()
                             .is_some_and(|source| c.widget != Widget::ReadOnly || !source.valid())
+                        || c.options_from.as_deref().is_some_and(|catalog| {
+                            catalog != "protocol_functions"
+                                || c.widget != Widget::Combobox
+                                || c.format.as_deref() != Some("function_mask")
+                                || c.bind.is_none()
+                                || !c.options.is_empty()
+                                || c.source.is_some()
+                        })
+                        || (c.format.as_deref() == Some("function_mask")
+                            && match c.widget {
+                                Widget::Combobox => c.options_from.is_none(),
+                                Widget::ReadOnly => c
+                                    .source
+                                    .as_ref()
+                                    .is_some_and(|s| s.encoding != OutputEncoding::BeU32),
+                                _ => true,
+                            })
                         || c.options.len() > 256
                         || (!c.options.is_empty()
                             && !matches!(c.widget, Widget::Select | Widget::Combobox))
