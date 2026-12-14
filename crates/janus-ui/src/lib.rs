@@ -732,6 +732,9 @@ impl JanusApp {
             self.devices_ui.stop_repeats();
         }
         self.route = route;
+        if route == Route::Plot && !self.is_mock() {
+            self.sync_uart_plot();
+        }
     }
 
     pub fn adjust_font_size(&mut self, delta: i16) {
@@ -757,6 +760,7 @@ impl JanusApp {
         // Real serial connections only surface data when the service is pumped;
         // mock connections publish from their own thread and ignore this.
         self.service.pump();
+        let hardware = !self.is_mock();
         let mut changed = false;
         for event in self.events.try_iter() {
             match event {
@@ -807,6 +811,9 @@ impl JanusApp {
                     direction,
                     line,
                 } => {
+                    if hardware && !self.live_configs.contains_key(&device_id) {
+                        continue;
+                    }
                     let timestamp_ms = self.terminal_clock.elapsed().as_millis() as u64;
                     {
                         let view = self.views.entry(device_id).or_default();
@@ -832,6 +839,9 @@ impl JanusApp {
                     value,
                     generation,
                 } => {
+                    if hardware && !self.live_configs.contains_key(&device_id) {
+                        continue;
+                    }
                     let generation_current = self
                         .views
                         .get(&device_id)
@@ -849,14 +859,21 @@ impl JanusApp {
                     view.channels.ingest(&channel, ts, value, capacity);
                     view.latest_plot = Some(value);
                     view.plot_samples += 1;
-                    // The bounded pipeline is the long-running store; the UI
-                    // window above stays small so the chart scale is stable.
-                    self.service
-                        .push_plot_sample(&format!("device-{device_id}"), PlotSample { ts, value });
+                    // L2 retains real samples keyed by session and field; only Mock
+                    // needs this legacy aggregate from the UI.
+                    if !hardware {
+                        self.service.push_plot_sample(
+                            &format!("device-{device_id}"),
+                            PlotSample { ts, value },
+                        );
+                    }
                     changed = true;
                 }
                 AppEvent::Status { .. } | AppEvent::FrameReceived { .. } => {}
             }
+        }
+        if changed && hardware {
+            self.sync_uart_plot();
         }
         changed
     }
