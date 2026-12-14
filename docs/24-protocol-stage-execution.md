@@ -49,3 +49,12 @@ pages/protocols.rs 用真实 L2 列表和 Kit Select 选择设备/路由、协�
 1. 每模块提交前运行 cargo test -p janus-protocols；集成后 cargo test -p janus-services、cargo test -p janus-ui、cargo fmt --all -- --check、cargo clippy --workspace --all-targets -- -D warnings、cargo test --workspace 及完整应用构建。复验 plain-text、JSON Pointer、原 rpc drain、日志、录制和绘图；必要时仅 COM9→COM10 合成文本回环。记录失败和未跑项，禁止将 mock 算成真机。
 2. Windows 仅唯一匹配 GH3220_Nordic，已有连接占用则停止，不抢占、不关闭用户应用。核实 --smoke-gh3220 与进程环境 JANUS_TEST_GH3220=GH3220_Nordic 双门禁及实际调用链；短时订阅 Notify（约 5 秒），允许一次上述只读 GET_VER，无重试，不配对、不配置采集、不写寄存器、无 OTA/产测。只释放本次订阅和连接。禁止保存或输出地址、原始通知、版本内容、样本值。
 3. 仅报告通知数/字节、合法帧、CRC/长度错误、有效记录/数值字段数量、丢帧、版本响应次数与断开状态。至少一条有效 0B 记录和对应字段进入真实 L2 才通过数据链路；仅识别帧头不算。无推流、设备不可达、权限受限或版本未回应须逐项标未验证。按模块记录 commit、测试范围、兼容差异和剩余风险；不推送。
+
+## 实际验收 · 第一批（代码截至 23308b2）
+
+| 范围 | 已验证 | 边界与后续 |
+| --- | --- | --- |
+| GH3220_Nordic 真机 → L2 | 经授权关闭旧 Janus 后独立运行 --smoke-gh3220，唯一匹配。31 次 Notify，RX 5796 B；单次 GET_VER，TX 6 B。30 个数据帧、1 次固件版本响应，CRC 和长度错误均为 0。L2 输出 150 条记录、1530 个数值字段，错误和丢弃均为 0，正常 Closed。 | 旧窗口仍开时精确匹配为 0，不能据此认定进程占用。仅证明此次数据链路，不含真机绘图或全部包型；压缩且带 AGC 的 FIFO 包仍拒绝解析。 |
+| 行规则 → 实时绘图 | 独立 Windows 窗口，880×560、英文深色；本机 TCP 送入 56 条合成记录，经 line-delimited 映射 value 绘图。 | 不等于 BLE 真机曲线或所有正则场景验收。 |
+| 规则持久化 | c8e2fe1 验证 L2 命名规则存储 API，严格校验 schema、原子替换；草稿不含活跃绑定、命令或样本。 | 不代表 UI 重启恢复已验收；不自动连接或发送。 |
+| GH RPC 与路由 | 已有离线分片组装及 G 数据解码。当前协议流绑定支持串口、TCP、原生 BLE。 | 分片关联不等于请求应答匹配。待补 RPC 应答关联、请求超时、真实 RPC 设备验证，以及 MQTT 按实际 topic 隔离的接入。 |
