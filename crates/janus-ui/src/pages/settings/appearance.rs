@@ -132,11 +132,50 @@ impl Values {
             _ => return None,
         })
     }
+    // Arke's ground and paper, not its native alpha. The Windows contrast
+    // probe and actual shell paint both use tinted_shell below.
+    fn mica_paper(&self, t: Tokens) -> Option<(u32, u32)> {
+        use crate::theme::material::{Material, PICKER};
+        if self.contrast
+            || self.tint_choice() != Tint::Default
+            || PICKER.get(self.material) != Some(&Material::MicaAlt)
+        {
+            return None;
+        }
+        let (ground, paper) = if t.ink == Tokens::LIGHT.ink {
+            (0xf3f3f3, 0xfbfbfb)
+        } else if self.dark_gray {
+            (0x1c1c1c, 0x272727)
+        } else {
+            (0x101012, 0x18191b)
+        };
+        // Rebuild from the reference pair, not the already-blended page.
+        let ground = crate::ui::mix_rgb(paper, ground, u32::from(self.opacity.min(100)));
+        Some((ground, paper))
+    }
+
+    // Keep opaque paper scoped to Settings, and never weaken accent legibility.
+    pub(crate) fn settings_paper(&self, mut t: Tokens) -> Tokens {
+        if let Some((ground, paper)) = self.mica_paper(t)
+            && [t.ink, t.ink_muted, t.accent].into_iter().all(|fg| {
+                [ground, paper]
+                    .into_iter()
+                    .all(|bg| crate::ui::contrast(fg, bg) >= 4.5)
+            })
+        {
+            t.background = ground;
+            t.surface = paper;
+        }
+        t
+    }
+
     pub(crate) fn tinted_shell(&self, mut t: Tokens) -> Tokens {
         if self.contrast {
             return t;
         }
-        if self.tint_choice() == Tint::Workspace {
+        if let Some((ground, _)) = self.mica_paper(t) {
+            t.set_window_background(ground);
+        } else if self.tint_choice() == Tint::Workspace {
             t.set_window_background(t.surface);
         } else if let Some(c) = self.hue() {
             let shell = wash(t, c, 24);
@@ -374,6 +413,55 @@ mod tests {
         old.as_object_mut().unwrap().remove("dark_gray");
         assert_eq!(serde_json::from_value::<Values>(old).unwrap(), v);
     }
+    #[test]
+    fn default_mica_alt_neutralizes_only_shell_and_settings_paper() {
+        use super::Tint;
+        for (base, gray, ground, paper) in [
+            (Tokens::LIGHT, true, 0xf3f3f3, 0xfbfbfb),
+            (Tokens::DARK, false, 0x101012, 0x18191b),
+            (Tokens::DARK, true, 0x1c1c1c, 0x272727),
+        ] {
+            let mut v = Values {
+                material: 3,
+                dark_gray: gray,
+                ..Default::default()
+            };
+            let t = v.appearance_tokens(base);
+            let shell = v.tinted_shell(t);
+            let settings = v.settings_paper(t);
+            assert_eq!(shell.background, ground);
+            assert_eq!(shell.surface, t.surface);
+            assert_eq!((settings.background, settings.surface), (ground, paper));
+            assert_eq!(settings.status_surface(), t.status_surface());
+            assert_eq!(settings.accent, t.accent);
+            for bg in [ground, paper, settings.accent_soft] {
+                for fg in [settings.ink, settings.ink_muted, settings.accent] {
+                    assert!(crate::ui::contrast(fg, bg) >= 4.5);
+                }
+            }
+            v.opacity = 50;
+            let half = crate::ui::mix_rgb(paper, ground, 50);
+            assert_eq!(v.tinted_shell(t).background, half);
+            assert_eq!(v.settings_paper(t).background, half);
+            v.opacity = 100;
+            for m in [0, 1, 2, 4] {
+                v.material = m;
+                assert_eq!(v.tinted_shell(t), t);
+                assert_eq!(v.settings_paper(t), t);
+            }
+            v.material = 3;
+            v.contrast = true;
+            assert_eq!(v.tinted_shell(t), t);
+            assert_eq!(v.settings_paper(t), t);
+            v.contrast = false;
+            for tint in super::TINTS.into_iter().filter(|&x| x != Tint::Default) {
+                v.tint = Some(tint);
+                assert_eq!(v.settings_paper(t), t);
+                assert_eq!(v.mica_paper(t), None);
+            }
+        }
+    }
+
     #[test]
     fn named_tints_are_distinct_and_independent_of_theme_mode() {
         use super::Tint;
