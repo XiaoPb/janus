@@ -1,7 +1,8 @@
 //! Hardware recorder controls. Only the service observes wire bytes and writes files.
 use super::*;
+use crate::pages::resolve_recording_root as resolve;
 use janus_services::{AppService, RecordingStatus as Status};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[derive(Debug)]
 pub(super) struct Capture {
@@ -11,23 +12,6 @@ pub(super) struct Capture {
     segment: Option<PathBuf>,
     status: Option<Status>,
     request_error: Option<String>,
-}
-
-fn resolve(folder: &str, home: Option<PathBuf>) -> Option<PathBuf> {
-    let path = Path::new(folder);
-    if path
-        .components()
-        .any(|v| matches!(v, std::path::Component::ParentDir))
-    {
-        return None;
-    }
-    if path.is_absolute() {
-        return Some(path.to_owned());
-    }
-    if !path.starts_with("Documents") {
-        return None;
-    }
-    Some(home?.join(path))
 }
 
 impl Capture {

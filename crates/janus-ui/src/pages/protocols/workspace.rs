@@ -3,11 +3,10 @@ use super::*;
 #[path = "commands.rs"]
 mod commands;
 use crate::state::navigation::Tabs;
-use gpui_kit::{PathPromptOptions, component::checkbox::Checkbox};
+use gpui_kit::component::checkbox::Checkbox;
 use janus_services::SessionKey;
 #[derive(Default)]
 struct Capture {
-    folder: Option<std::path::PathBuf>,
     functions: std::collections::BTreeSet<u8>,
     feedback: Option<String>,
 }
@@ -296,6 +295,16 @@ fn csv_text(status: Option<&janus_services::ProtocolCsvStatus>, l: Language) -> 
     };
     format!("CSV · {state} · {} {}", w("已同步", "Synced"), s.synced)
 }
+fn capture_root(
+    applied: &str,
+    home: Option<std::path::PathBuf>,
+    state: Option<&janus_services::ProtocolCsvStatus>,
+) -> Option<std::path::PathBuf> {
+    if let Some(status) = state.filter(|s| !s.finished) {
+        return Some(status.root.clone());
+    }
+    crate::pages::resolve_recording_root(applied, home)
+}
 fn capture(
     app: &JanusApp,
     tab: &Tab,
@@ -346,55 +355,32 @@ fn capture(
             ),
         );
     }
-    let folder = tab
-        .capture
-        .folder
-        .as_ref()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| w("选择目录", "Choose folder").into());
+    let root = capture_root(
+        &app.preferences.applied().path,
+        std::env::home_dir(),
+        state.as_ref(),
+    );
     let actions = row()
         .flex_wrap()
-        .child(
-            Button::new("csv-folder")
-                .label(w("选择目录", "Choose folder"))
-                .disabled(busy)
-                .tooltip(folder.clone())
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    let picker = cx.prompt_for_paths(PathPromptOptions {
-                        files: false,
-                        directories: true,
-                        multiple: false,
-                        prompt: None,
-                    });
-                    cx.spawn(async move |this, cx| {
-                        if let Ok(Ok(Some(paths))) = picker.await {
-                            let _ = this.update(cx, |app, cx| {
-                                if let Some(tab) = app.protocol_panel.live.desk.lookup(id) {
-                                    tab.capture.folder = paths.into_iter().next();
-                                    cx.notify();
-                                }
-                            });
-                        }
-                    })
-                    .detach();
-                })),
-        )
         .child(
             Button::new("csv-start")
                 .primary()
                 .label(w("开始录制", "Start recording"))
-                .disabled(busy || tab.capture.folder.is_none() || tab.capture.functions.is_empty())
+                .disabled(busy || root.is_none() || tab.capture.functions.is_empty())
                 .on_click(cx.listener(move |app, _, _, cx| {
                     if !app.binding_open(b) {
                         return;
                     }
                     if let Some(tab) = app.protocol_panel.live.desk.lookup(id)
-                        && let Some(path) = &tab.capture.folder
+                        && let Some(path) = crate::pages::resolve_recording_root(
+                            &app.preferences.applied().path,
+                            std::env::home_dir(),
+                        )
                     {
                         let ids = tab.capture.functions.iter().copied().collect::<Vec<_>>();
                         tab.capture.feedback = app
                             .service
-                            .start_protocol_csv(b, path, &ids)
+                            .start_protocol_csv(b, &path, &ids)
                             .err()
                             .map(|e| e.to_string());
                         cx.notify();
@@ -422,10 +408,62 @@ fn capture(
         .child(heading(w("功能与 CSV 录制", "Functions and CSV recording")))
         .child(list)
         .child(actions);
-    if tab.capture.folder.is_some() {
-        card = card.child(hint(folder, t));
+    let mut paths = stack().gap_1();
+    if let Some(path) = root {
+        let mut count = 0;
+        for f in &profile.functions {
+            let selected = if busy {
+                state.as_ref().is_some_and(|s| s.selected.contains(&f.id))
+            } else {
+                tab.capture.functions.contains(&f.id)
+            };
+            if selected {
+                count += 1;
+                let target = path.join(f.name.to_ascii_uppercase()).join("*.csv");
+                let rows = state
+                    .as_ref()
+                    .filter(|s| s.root == path)
+                    .and_then(|s| s.by_function.get(&f.id))
+                    .copied()
+                    .unwrap_or(0);
+                paths = paths.child(hint(
+                    format!("{} · {} {}", target.display(), rows, w("行", "rows")),
+                    t,
+                ));
+            }
+        }
+        if count == 0 {
+            paths = paths.child(hint(
+                format!("{} · {}", w("保存目录", "Recording folder"), path.display()),
+                t,
+            ));
+        }
+    } else {
+        paths = paths.child(hint(
+            w(
+                "请在设置中配置有效保存目录。",
+                "Configure a valid recording folder in Settings.",
+            ),
+            t,
+        ));
     }
+    if !busy {
+        paths = paths.child(
+            Button::new("csv-storage-settings")
+                .label(w("前往保存设置", "Storage settings"))
+                .on_click(
+                    cx.listener(|app, _, _, cx| crate::pages::settings::open_storage(app, cx)),
+                ),
+        );
+    }
+    card = card.child(paths);
     if let Some(s) = state {
+        if s.finished {
+            card = card.child(hint(
+                format!("{} · {}", w("上次录制", "Last recording"), s.root.display()),
+                t,
+            ));
+        }
         card = card.child(hint(
             format!(
                 "{} {} · {} {} · {} {} · {} {}",
@@ -445,7 +483,13 @@ fn capture(
         }
     }
     if let Some(error) = &tab.capture.feedback {
-        card = card.child(plain(error.clone()));
+        card = card.child(plain(error.clone())).child(hint(
+            w(
+                "请检查保存路径及写入权限，并核对所选功能。",
+                "Check the recording path, write access and selected functions.",
+            ),
+            t,
+        ));
     }
     card
 }
@@ -453,6 +497,31 @@ fn capture(
 mod tests {
     use super::*;
 
+    #[test]
+    fn capture_path_stays_locked_until_drain_finishes() {
+        let home = std::env::temp_dir();
+        let original = home.join("original");
+        let mut status = janus_services::ProtocolCsvStatus {
+            active: true,
+            root: original.clone(),
+            ..Default::default()
+        };
+        for active in [true, false] {
+            status.active = active;
+            assert_eq!(
+                capture_root("Documents/Next", Some(home.clone()), Some(&status)),
+                Some(original.clone())
+            );
+        }
+        status.finished = true;
+        assert_eq!(
+            capture_root("Documents/Next", Some(home.clone()), Some(&status)),
+            Some(home.join("Documents/Next"))
+        );
+        assert!(capture_root("Next", Some(home.clone()), None).is_none());
+        assert!(capture_root("Documents/../Next", Some(home), None).is_none());
+        assert!(capture_root("Documents/Next", None, None).is_none());
+    }
     #[test]
     fn reuse_requires_exact_route_epoch_and_binding() {
         let mut d = Desk::default();

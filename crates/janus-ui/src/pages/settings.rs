@@ -362,6 +362,10 @@ fn change(
             cx.notify();
         }))
 }
+pub(crate) fn open_storage(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
+    app.goto(crate::Route::Settings);
+    select(app, Storage, cx);
+}
 fn select(this: &mut JanusApp, section: Section, cx: &mut Context<JanusApp>) {
     this.preferences.state.section = section;
     this.preferences.state.note = None;

@@ -4,6 +4,26 @@
 //! state, so switching routes is free and the service stays the single source of
 //! truth.
 
+use std::path::{Path, PathBuf};
+
+/// The only relative settings alias is Documents, never the process working directory.
+pub(crate) fn resolve_recording_root(folder: &str, home: Option<PathBuf>) -> Option<PathBuf> {
+    let path = Path::new(folder);
+    if path
+        .components()
+        .any(|v| matches!(v, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    if path.is_absolute() {
+        return Some(path.to_owned());
+    }
+    if !path.starts_with("Documents") {
+        return None;
+    }
+    Some(home?.join(path))
+}
+
 pub(crate) mod choice;
 pub mod connect;
 pub mod plot;
