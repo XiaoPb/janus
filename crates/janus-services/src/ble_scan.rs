@@ -137,6 +137,50 @@ fn smoke_occupancy_fails_closed_without_logging_backend_details() {
     );
 }
 
+fn smoke_allowed(
+    windows: bool,
+    debug: bool,
+    target: Option<&str>,
+    args: impl Iterator<Item = String>,
+) -> bool {
+    if !windows || target != Some(TARGET) {
+        return false;
+    }
+    let mut enabled = false;
+    for arg in args {
+        match arg.as_str() {
+            "--smoke-gh3220" if !enabled => enabled = true,
+            "--smoke-gh3220-plot" if debug && !enabled => enabled = true,
+            "--smoke-gh3220" | "--smoke-gh3220-plot" => return false,
+            _ => {}
+        }
+    }
+    enabled
+}
+
+#[test]
+fn smoke_flags_are_exclusive_and_plot_is_debug_only() {
+    let allowed = |win, debug, target, args: &[&str]| {
+        smoke_allowed(win, debug, target, args.iter().map(|a| a.to_string()))
+    };
+    let plot = "--smoke-gh3220-plot";
+    let old = "--smoke-gh3220";
+    assert!(allowed(true, true, Some(TARGET), &[plot]));
+    assert!(allowed(true, false, Some(TARGET), &[old]));
+    assert!(!allowed(true, false, Some(TARGET), &[plot]));
+    assert!(!allowed(true, true, Some(TARGET), &[plot, old]));
+    assert!(!allowed(true, true, Some(TARGET), &[old, plot]));
+    assert!(!allowed(
+        true,
+        true,
+        Some(TARGET),
+        &["--smoke-gh3220-plot-extra"]
+    ));
+    assert!(!allowed(false, true, Some(TARGET), &[plot]));
+    assert!(!allowed(true, true, None, &[plot]));
+    assert!(!allowed(true, true, Some("GH3220"), &[plot]));
+}
+
 impl ScanDevice {
     pub fn open_gh3220(self) -> Result<crate::PreparedBle, String> {
         self.open_checked(false)
@@ -144,10 +188,12 @@ impl ScanDevice {
 
     /// Dedicated acceptance path: refuse a shared or indeterminate connection.
     pub fn open_gh3220_for_smoke(self) -> Result<crate::PreparedBle, String> {
-        if !cfg!(windows)
-            || !std::env::args().any(|arg| arg == "--smoke-gh3220")
-            || std::env::var("JANUS_TEST_GH3220").as_deref() != Ok(TARGET)
-        {
+        if !smoke_allowed(
+            cfg!(windows),
+            cfg!(debug_assertions),
+            std::env::var("JANUS_TEST_GH3220").ok().as_deref(),
+            std::env::args().skip(1),
+        ) {
             return Err("smoke gated".into());
         }
         self.open_checked(true)
