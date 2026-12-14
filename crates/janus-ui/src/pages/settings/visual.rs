@@ -56,7 +56,7 @@ pub(super) fn rail(locale: &'static str, t: Tokens, state: &Drafts, cx: &mut Cx<
             .h(px(35.))
             .px_1()
             .rounded_md()
-            .text_size(px(13.))
+            .text_size(gpui_kit::rems(13. / 14.))
             .role(Role::Button)
             .aria_label(title)
             .tab_index(0)
@@ -114,13 +114,13 @@ pub(super) fn defaults_heading(t: &Tokens, icon: IconId, text: &'static str) -> 
 }
 pub(super) fn caption(text: &'static str) -> Div {
     div()
-        .text_size(px(13.))
+        .text_size(gpui_kit::rems(13. / 14.))
         .font_weight(FontWeight::SEMIBOLD)
         .child(text)
 }
 pub(super) fn help(t: &Tokens, text: &'static str) -> Div {
     div()
-        .text_size(px(12.))
+        .text_size(gpui_kit::rems(12. / 14.))
         .text_color(rgb(t.ink_muted))
         .child(text)
 }
@@ -207,7 +207,7 @@ fn preview(
         .child(
             div()
                 .text_center()
-                .text_size(px(12.))
+                .text_size(gpui_kit::rems(12. / 14.))
                 .font_weight(if selected {
                     FontWeight::BOLD
                 } else {
@@ -606,7 +606,7 @@ pub(super) fn about(
                 .gap_1()
                 .child(
                     div()
-                        .text_size(px(22.))
+                        .text_size(gpui_kit::rems(22. / 14.))
                         .font_weight(FontWeight::BOLD)
                         .child("Janus"),
                 )
@@ -896,7 +896,13 @@ fn preset_grid(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
                                     .rounded_sm(),
                             ),
                     )
-                    .child(div().min_w_0().truncate().text_size(px(12.)).child(label)),
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(gpui_kit::rems(12. / 14.))
+                            .child(label),
+                    ),
             );
         }
         grid = grid.child(row);
