@@ -515,7 +515,13 @@ impl JanusApp {
             cx.spawn(async move |this, cx| {
                 let ready = cx
                     .background_executor()
-                    .spawn(async move { device.open_gh3220() })
+                    .spawn(async move {
+                        if std::env::args().any(|a| a == "--smoke-gh3220") {
+                            device.open_gh3220_for_smoke()
+                        } else {
+                            device.open_gh3220()
+                        }
+                    })
                     .await;
                 let _ = this.update(cx, |app, cx| {
                     let ui = &mut app.devices_ui;
@@ -795,14 +801,19 @@ impl JanusApp {
     pub(crate) fn check_gh(
         &mut self,
         sent: &mut Option<Instant>,
-        w: &mut Window,
+        _w: &mut Window,
         cx: &mut Cx<'_>,
     ) -> bool {
         let ui = &mut self.devices_ui;
         let current = ui.active_tab("ble");
         let net = ui.network.as_mut().unwrap();
         if let Some(e) = net.errors.get(&Route::Ble) {
-            eprintln!("GH3220 open failed: {e}");
+            let reason = match e.as_str() {
+                "target busy" => "busy",
+                "occupancy unavailable" => "unverified",
+                _ => "failed",
+            };
+            eprintln!("GH3220 open {reason}");
             return true;
         }
         let Some(id) = current else {
@@ -840,19 +851,40 @@ impl JanusApp {
                     || gh.notifications >= 512
                     || s.rx >= 131072)
             {
+                // A retired stream is no longer queryable after disconnect.
+                match self
+                    .service
+                    .stream_binding(id)
+                    .and_then(|binding| self.service.protocol_summary(binding))
+                {
+                    Ok(summary) => eprintln!("GH3220 L2 {summary:?}"),
+                    Err(_) => eprintln!("GH3220 L2 unavailable"),
+                }
                 eprintln!("GH3220 disconnect requested rx={} tx={} {gh:?}", s.rx, s.tx);
                 self.close_network(id, false);
             }
         } else {
-            let epoch = s.epoch;
-            let payload = janus_services::gh3220_version_query()
-                .map(|v| format!("{v:02X}"))
-                .join(" ");
-            ui.fields[&id]
-                .draft
-                .update(cx, |input, cx| input.set_value(payload, w, cx));
+            // Bind before the single allowed read. Do not reuse terminal drafts,
+            // EOL preferences, or retry on errors.
             *sent = Some(Instant::now());
-            self.console_action(id, epoch, Action::Send, w, cx);
+            let preview = self
+                .service
+                .stream_binding(id)
+                .and_then(|binding| self.service.bind_protocol(binding, "gh-uprotocol", 1, None))
+                .and_then(|binding| {
+                    self.service
+                        .preview_command(binding, janus_services::ProtocolCommand::Version)
+                });
+            let accepted = match preview {
+                Ok(ticket) if ticket.bytes() == janus_services::gh3220_version_query() => {
+                    self.service.send_command(ticket).is_ok()
+                }
+                _ => false,
+            };
+            if !accepted {
+                eprintln!("GH3220 L2 binding or submission failed");
+                self.close_network(id, false);
+            }
         }
         false
     }

@@ -9,6 +9,15 @@ fn error(e: bluest::Error) -> Error {
 #[derive(Clone)]
 pub struct NativeBle(Adapter);
 impl NativeBle {
+    /// Windows OS connection snapshot only; never discover, subscribe, or disconnect.
+    /// This is a preflight check, not an exclusive reservation.
+    #[cfg(windows)]
+    pub async fn has_connection(&self, target: &DeviceId) -> Result<bool> {
+        let devices = bounded(async { self.0.connected_devices().await.map_err(error) }).await?;
+        Ok(devices
+            .iter()
+            .any(|d| d.id().to_string().eq_ignore_ascii_case(&target.to_string())))
+    }
     pub async fn new() -> Result<Self> {
         bounded(async { Adapter::default().await.map(Self).map_err(error) }).await
     }

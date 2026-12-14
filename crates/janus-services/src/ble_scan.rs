@@ -118,8 +118,42 @@ pub fn gh3220_target(devices: &[ScanDevice]) -> Option<ScanDevice> {
     let d = hits.next()?;
     hits.next().is_none().then(|| d.clone())
 }
+#[cfg(any(windows, test))]
+fn require_idle<E>(status: Result<bool, E>) -> Result<(), String> {
+    match status {
+        Ok(false) => Ok(()),
+        Ok(true) => Err("target busy".into()),
+        Err(_) => Err("occupancy unavailable".into()),
+    }
+}
+
+#[test]
+fn smoke_occupancy_fails_closed_without_logging_backend_details() {
+    assert_eq!(require_idle::<()>(Ok(false)), Ok(()));
+    assert_eq!(require_idle::<()>(Ok(true)), Err("target busy".into()));
+    assert_eq!(
+        require_idle(Err("private error")),
+        Err("occupancy unavailable".into())
+    );
+}
+
 impl ScanDevice {
     pub fn open_gh3220(self) -> Result<crate::PreparedBle, String> {
+        self.open_checked(false)
+    }
+
+    /// Dedicated acceptance path: refuse a shared or indeterminate connection.
+    pub fn open_gh3220_for_smoke(self) -> Result<crate::PreparedBle, String> {
+        if !cfg!(windows)
+            || !std::env::args().any(|arg| arg == "--smoke-gh3220")
+            || std::env::var("JANUS_TEST_GH3220").as_deref() != Ok(TARGET)
+        {
+            return Err("smoke gated".into());
+        }
+        self.open_checked(true)
+    }
+
+    fn open_checked(self, smoke: bool) -> Result<crate::PreparedBle, String> {
         if self.name.as_deref() != Some(TARGET) {
             return Err("Not GH3220_Nordic".into());
         }
@@ -131,6 +165,12 @@ impl ScanDevice {
             let b = crate::ble::NativeBle::new()
                 .await
                 .map_err(|e| e.to_string())?;
+            if smoke {
+                #[cfg(windows)]
+                require_idle(b.has_connection(&self.native_id).await)?;
+                #[cfg(not(windows))]
+                return Err("occupancy unavailable".into());
+            }
             let ch = crate::ble::discover(&b, &self.native_id)
                 .await
                 .map_err(|e| e.to_string())?;
