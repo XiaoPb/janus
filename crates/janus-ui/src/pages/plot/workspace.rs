@@ -1939,6 +1939,41 @@ fn hover_sample(data: &Dataset, line: &Line, x: i64) -> String {
         .unwrap_or_else(|| "\u{2014}".into());
     format!("{value}   \u{00b7}   {}", data.axis.display(data.x[i]))
 }
+// Cursors sample the two guides like hover, including the right guide.
+// The separate statistics row intentionally keeps its half-open [left, right) window.
+fn cursor_delta(data: &Dataset, line: &Line, (left, right): (i64, i64)) -> Option<f64> {
+    let at = |x| {
+        let row = data.nearest(x, line.delta)?;
+        data.values[line.col][row].filter(|y| y.is_finite())
+    };
+    let dy = at(right)? - at(left)?;
+    dy.is_finite().then_some(dy)
+}
+
+fn measurement(d: &Document, c: &Chart, line: &Line, range: (i64, i64), en: bool) -> String {
+    let axis = &d.data.axis;
+    let dx = axis.display(range.1 - range.0);
+    let dy = cursor_delta(&d.data, line, range)
+        .map(|value| concise(value))
+        .unwrap_or_else(|| "—".into());
+    let name = &d.data.names[line.col];
+    let (label, unit) = name
+        .strip_suffix(']')
+        .and_then(|n| n.rsplit_once('['))
+        .filter(|(n, u)| !n.trim().is_empty() && !u.trim().is_empty())
+        .map(|(n, u)| (n.trim(), Some(u.trim())))
+        .unwrap_or_else(|| (name.as_str(), axis_unit(d, c)));
+    let suffix = unit.map(|unit| format!(" {unit}")).unwrap_or_default();
+    format!(
+        "{} · {} ΔX {}   ΔY {}{}",
+        label,
+        if en { "Selection" } else { "选区" },
+        dx.trim_start_matches("UTC "),
+        dy,
+        suffix
+    )
+}
+
 fn concise(v: f64) -> String {
     if !v.is_finite() {
         return "—".into();
@@ -2832,13 +2867,7 @@ fn render_chart(
             body = body.child(
                 div()
                     .text_color(rgb(t.accent))
-                    .child(label(format!(
-                        "{} · {} ΔX {}",
-                        name,
-                        if en { "Selection" } else { "选区" },
-                        axis.display(selection.1 - selection.0)
-                            .trim_start_matches("UTC "),
-                    )))
+                    .child(label(measurement(d, c, line, selection, en)))
                     .w_full()
                     .min_w_0()
                     .child(
@@ -3729,6 +3758,30 @@ mod csv_tab_tests {
         assert_eq!(doc.charts[1].number, 3);
         assert_eq!(doc.reveal_chart.get(), Some(1));
     }
+    #[test]
+    fn cursor_measurement_is_signed_offset_aware_and_not_peak_to_peak() {
+        let mut doc = Document::build(Import::sample().parse().unwrap());
+        doc.is_example = true;
+        doc.charts[0].edit(&doc.data.axis, 0, "8").unwrap();
+        let c = &doc.charts[0];
+        let line = &c.lines[0];
+        let values = &mut doc.data.values[line.col];
+        values[92..95].copy_from_slice(&[Some(7.), Some(110.), Some(3.)]);
+        assert_eq!(cursor_delta(&doc.data, line, (100, 102)), Some(-4.));
+        assert!(measurement(&doc, c, line, (100, 102), true).ends_with("ΔY -4 ADC"));
+        assert_eq!(cursor_delta(&doc.data, line, (0, 102)), None);
+        let second = &doc.charts[1];
+        assert!(measurement(&doc, second, &second.lines[0], (100, 102), false).ends_with(" g"));
+        doc.data.names[line.col] = "Probe [mV]".into();
+        let mixed = measurement(&doc, c, line, (100, 102), true);
+        assert!(mixed.starts_with("Probe ·") && mixed.ends_with("ΔY -4 mV"));
+        doc.data.values[line.col][94] = None;
+        assert_eq!(cursor_delta(&doc.data, line, (100, 102)), None);
+        doc.data.values[line.col][92] = Some(-f64::MAX);
+        doc.data.values[line.col][94] = Some(f64::MAX);
+        assert_eq!(cursor_delta(&doc.data, line, (100, 102)), None);
+    }
+
     #[test]
     fn hover_keeps_raw_precision_and_source_position_after_live_offset() {
         let mut doc = Document::build(Import::sample().parse().unwrap());
