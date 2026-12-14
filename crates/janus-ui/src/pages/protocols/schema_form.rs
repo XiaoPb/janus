@@ -1,6 +1,7 @@
 //! Data-only form adapter. Executable capabilities are resolved from the bound
 //! profile; wire labels, free text and file paths are never interpreted as commands.
 use super::*;
+use gpui_kit::{Anchor, component::popover::Popover};
 use janus_services::command_schema::{self, CommandRow, Control, Page, RowState, Widget};
 
 fn tr(en: bool, zh: &str, english: &str) -> String {
@@ -199,7 +200,9 @@ impl Form<'_> {
         let field = div().flex_1().min_w(px(132.));
         let ident = format!("schema-{id}-{k}");
         match c.widget {
-            Widget::Select | Widget::Combobox if !c.options.is_empty() => {
+            // The Kit's shared Select disables its trigger when there are no
+            // selectable options. Keep that field visible rather than using text.
+            Widget::Select | Widget::Combobox => {
                 let opts = c
                     .options
                     .iter()
@@ -272,7 +275,7 @@ impl Form<'_> {
                             .min_h(px(34.))
                             .rounded_md()
                             .bg(rgb(self.t.surface_hover))
-                            .child(hint(format!("{label} · —"), self.t)),
+                            .child(hint(format!("{label} · —"), self.t).min_w_0().truncate()),
                     )
                 }
             }
@@ -284,8 +287,48 @@ impl Form<'_> {
         let q = &self.tab.queries;
         let enabled = q.eligible(r, self.p);
         let mut middle = row().flex_1().flex_wrap().min_w(px(144.));
-        let mut actions = row().flex_wrap();
-        let note = if self.en { &r.note_en } else { &r.note };
+        let mut actions = row().flex_wrap().justify_end();
+        let note = if !enabled && matches!(r.state, RowState::Preview | RowState::Query) {
+            Some(tr(
+                self.en,
+                "当前声明未开放此命令或参数",
+                "This command or parameter is unavailable in this profile.",
+            ))
+        } else if self.en {
+            r.note_en.clone()
+        } else {
+            r.note.clone()
+        };
+        let name = tr(self.en, &r.label, &r.label_en);
+        let mut title = row()
+            .gap_1()
+            .w(px(if self.en { 178. } else { 138. }))
+            .flex_shrink_0()
+            .child(plain(name.clone()).min_w_0().truncate());
+        if let Some(note) = &note {
+            title = title.child(
+                Popover::new(format!("schema-info-{id}-{}", r.id))
+                    .anchor(Anchor::TopLeft)
+                    .trigger(
+                        Button::new(format!("schema-help-{id}-{}", r.id))
+                            .ghost()
+                            .w(px(24.))
+                            .h(px(24.))
+                            .p_0()
+                            .flex_shrink_0()
+                            .child(Icon::new(IconId::Info).size(px(15.)))
+                            .tooltip(note.clone())
+                            .accessibility_label(format!("{name} · {note}")),
+                    )
+                    .child(
+                        stack()
+                            .p_3()
+                            .w(px(280.))
+                            .child(plain(name))
+                            .child(hint(note.clone(), self.t)),
+                    ),
+            );
+        }
         for c in &r.controls {
             if c.widget == Widget::Button {
                 let label = tr(self.en, &c.label, &c.label_en);
@@ -308,30 +351,7 @@ impl Form<'_> {
             .py_2()
             .border_t_1()
             .border_color(rgb(self.t.line))
-            .child(
-                row()
-                    .flex_wrap()
-                    .child(plain(tr(self.en, &r.label, &r.label_en)).w(px(if self.en {
-                        166.
-                    } else {
-                        128.
-                    })))
-                    .child(middle)
-                    .child(actions),
-            );
-        if let Some(note) = note {
-            line = line.child(hint(note.clone(), self.t));
-        }
-        if !enabled && matches!(r.state, RowState::Preview | RowState::Query) {
-            line = line.child(hint(
-                tr(
-                    self.en,
-                    "当前声明未开放此命令或参数",
-                    "This command or parameter is unavailable in this profile.",
-                ),
-                self.t,
-            ));
-        }
+            .child(row().flex_wrap().child(title).child(middle).child(actions));
         if q.focus == Some(r.id.as_str()) {
             if let Some(ticket) = &q.ticket {
                 let mut preview = row()
@@ -443,6 +463,17 @@ mod tests {
             .flat_map(|p| &p.rows)
             .find(|r| r.id == id)
             .unwrap()
+    }
+    #[test]
+    fn empty_options_leave_a_disabled_field_with_no_executable_value() {
+        let mut row = find("gh-uprotocol", "version").clone();
+        let mut q = Queries::default();
+        let k = key(&row, &row.controls[0]);
+        row.controls[0].options.clear();
+        assert_eq!(q.choice(&row, &row.controls[0]), None);
+        q.set_choice(k, 1);
+        let profile = janus_services::profile::builtin("gh-uprotocol").unwrap();
+        assert!(!q.eligible(&row, &profile));
     }
     #[test]
     fn only_registered_gh_queries_accept_approval() {
