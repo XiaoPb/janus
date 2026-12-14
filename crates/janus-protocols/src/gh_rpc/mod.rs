@@ -53,6 +53,41 @@ fn known(key: &[u8]) -> bool {
     matches!(key, b"GH3X_GetVersion" | b"Event" | b"F" | b"FW" | b"G")
 }
 
+// The rollback implementation and pinned command must address the same key.
+const _: () = assert!(matches!(
+    legacy_gh_rpc::commands::KEY_GH3X_GET_VERSION.as_bytes(),
+    b"GH3X_GetVersion"
+));
+
+// Fixed command only. Never pass a user-defined format to the legacy packer.
+pub(crate) fn version_query(kind: u8, invoke: u8) -> Result<Vec<u8>, FrameError> {
+    #[cfg(not(feature = "gh-rpc-pre-vendor"))]
+    let params = {
+        use legacy_gh_rpc::commands::{Command, Gh3xGetVersionParams};
+        let cmd = Command::Gh3xGetVersion(Gh3xGetVersionParams { ver_type: kind });
+        if cmd.key() != "GH3X_GetVersion" || cmd.format() != "<u8>" {
+            return Err(FrameError::InvalidLayout);
+        }
+        legacy_rpc::Package::pack(cmd.format(), &[kind]).map_err(|_| FrameError::InvalidLayout)?
+    };
+    #[cfg(feature = "gh-rpc-pre-vendor")]
+    let params = [0x59, kind];
+    RpcFrame::command(b"GH3X_GetVersion", Some(invoke), None, &params)?.encode()
+}
+
+#[cfg(not(feature = "gh-rpc-pre-vendor"))]
+fn scalar(chunk: &[u8]) -> Result<u64, GhRpcError> {
+    use legacy_rpc::Unpackage;
+    match chunk.len() {
+        1 => Unpackage::unpack_u8(chunk).map(u64::from),
+        2 => Unpackage::unpack_u16(chunk).map(u64::from),
+        4 => Unpackage::unpack_u32(chunk).map(u64::from),
+        8 => Unpackage::unpack_u64(chunk),
+        _ => return Err(BadParameter),
+    }
+    .map_err(|_| BadParameter)
+}
+
 /// ComBridge rpc/package.rs TypeHeader: kind, array, log2(bits), end, split.
 pub fn unpack(mut p: &[u8]) -> Result<Vec<Parameter>, GhRpcError> {
     let mut out = Vec::new();
@@ -84,9 +119,14 @@ pub fn unpack(mut p: &[u8]) -> Result<Vec<Parameter>, GhRpcError> {
             let (data, rest) = p.split_at_checked(count * n).ok_or(BadParameter)?;
             p = rest;
             for chunk in data.chunks_exact(n) {
-                let mut b = [0; 8];
-                b[..n].copy_from_slice(chunk);
-                values.push(u64::from_le_bytes(b));
+                #[cfg(not(feature = "gh-rpc-pre-vendor"))]
+                values.push(scalar(chunk)?);
+                #[cfg(feature = "gh-rpc-pre-vendor")]
+                {
+                    let mut b = [0; 8];
+                    b[..n].copy_from_slice(chunk);
+                    values.push(u64::from_le_bytes(b));
+                }
             }
             if h & 128 == 0 {
                 if (h & 64 != 0) != p.is_empty() {

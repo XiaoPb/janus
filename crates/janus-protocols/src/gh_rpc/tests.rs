@@ -161,3 +161,81 @@ fn poisoned_routes_bounded_and_reset() {
     assert!(d.finish().is_err());
     assert!(d.feed(&wire(0, None, &[]))[0].is_ok());
 }
+
+#[test]
+fn typed_wire_vectors_preserve_nul_and_binary_arrays() {
+    use legacy_gh_rpc::commands::*;
+    use legacy_rpc::{Package, frame::FrameBuilder};
+    let key = KEY_GH3X_GET_VERSION;
+    let args = Package::pack(FMT_GH3X_GET_VERSION, &[1]).unwrap();
+    assert_eq!(args, [0x59, 1]);
+    let mut builder = FrameBuilder::new();
+    let request = builder.build_frame(key, &args, true, true, 5, 0);
+    assert_eq!(version_query(1, 5).unwrap(), request);
+    let version = Package::pack(RET_GH3X_GET_VERSION, &[3, 0, b'V', b'1', 0]).unwrap();
+    let fw = Package::pack(FMT_FW, &[3, 0, 0, 128, 255]).unwrap();
+    assert_eq!(version, [93, 3, 86, 49, 0]);
+    assert_eq!(fw, [93, 3, 0, 128, 255]);
+    let reply = Package::pack("<u8><u8><u8*>", &[2, 5, 3, 0, 86, 49, 0]).unwrap();
+    for (wire, values) in [
+        (request, vec![1]),
+        (
+            builder.build_frame(key, &version, false, true, 0, 0),
+            vec![86, 49, 0],
+        ),
+        (
+            builder.build_frame(key, &reply, false, true, 0, 0),
+            vec![86, 49, 0],
+        ),
+        (
+            builder.build_frame(KEY_FW, &fw, false, true, 0, 0),
+            vec![0, 128, 255],
+        ),
+    ] {
+        for split in 0..=wire.len() {
+            let mut d = GhRpcDecoder::default();
+            let mut out = d.feed(&wire[..split]);
+            out.extend(d.feed(&wire[split..]));
+            assert_eq!(out.len(), 1);
+            let msg = out.pop().unwrap().unwrap();
+            assert_eq!(msg.frame.encode().unwrap(), wire);
+            let params = msg.parameters.unwrap();
+            assert_eq!(
+                params.last().unwrap().values,
+                Values::Unsigned(values.clone())
+            );
+        }
+    }
+}
+
+#[test]
+fn sample_delta_keeps_unsigned_low_word_and_unknown_id() {
+    // Timestamp=1, then delta high=1 low=0x80000000; frame counters 7 and 8.
+    let rows = samples::decode(&[128, 1, 2, 0, 14, 128, 1, 255, 255, 255, 255, 15, 2, 16]).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].timestamp, Some(0x1_8000_0001));
+    assert_eq!((rows[1].frame_cnt, rows[1].id), (8, None));
+    for bad in [
+        &[0, 128, 128, 128, 128, 16][..],
+        &[0, 128, 128, 128, 128, 128, 0],
+        &[0, 128],
+    ] {
+        assert_eq!(samples::decode(bad), Err(InvalidSample));
+    }
+}
+
+#[test]
+fn binary_keys_and_noncanonical_array_keys_remain_lossless() {
+    for (ty, key) in [(0x9a, 0xff), (0x9e, b'F'), (0x99, b'G')] {
+        let mut body = vec![ty];
+        if ty & 4 != 0 {
+            body.push(1);
+        }
+        body.push(key);
+        let mut wire = vec![170, 17, body.len() as u8];
+        wire.extend(&body);
+        wire.push(body.iter().copied().fold(0u8, u8::wrapping_add));
+        let f = RpcDecoder::default().feed(&wire).pop().unwrap().unwrap();
+        assert_eq!(f.encode().unwrap(), wire);
+    }
+}

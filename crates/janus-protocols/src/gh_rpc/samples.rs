@@ -31,6 +31,19 @@ impl Sample {
 }
 struct Reader<'a>(&'a [u8]);
 impl Reader<'_> {
+    #[cfg(not(feature = "gh-rpc-pre-vendor"))]
+    fn read(&mut self) -> Result<i32, GhRpcError> {
+        use legacy_gh_rpc::frame_decoder::{varint_decode, zigzag_decode};
+        let mut pos = 0;
+        let value = varint_decode(self.0, &mut pos).map_err(|_| InvalidSample)?;
+        // Upstream truncates the fifth byte to four bits; reject overflow.
+        if pos == 5 && self.0[4] > 15 {
+            return Err(InvalidSample);
+        }
+        self.0 = &self.0[pos..];
+        Ok(zigzag_decode(value))
+    }
+    #[cfg(feature = "gh-rpc-pre-vendor")]
     fn read(&mut self) -> Result<i32, GhRpcError> {
         let mut v = 0u32;
         for shift in (0..=28).step_by(7) {

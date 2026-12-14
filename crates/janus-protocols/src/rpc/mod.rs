@@ -33,6 +33,11 @@ pub struct RpcFrame {
     pub params: Vec<u8>,
 }
 
+const _: () = assert!(legacy_rpc::GHRPC_FRAME_SIZE == MAX_TX_BYTES);
+#[cfg(not(feature = "gh-rpc-pre-vendor"))]
+use legacy_rpc::frame::calculate_crc as checksum;
+
+#[cfg(feature = "gh-rpc-pre-vendor")]
 fn checksum(body: &[u8]) -> u8 {
     body.iter().copied().fold(0, u8::wrapping_add)
 }
@@ -95,6 +100,22 @@ impl RpcFrame {
 
     pub fn encode(&self) -> Result<Vec<u8>, FrameError> {
         self.validate_tx()?;
+        // FrameBuilder takes a string and always emits a signed, width-3
+        // canonical key. Keep the lossless path for every other representation.
+        #[cfg(not(feature = "gh-rpc-pre-vendor"))]
+        if self.type_key & !(INVOKE | FIN | ARRAY) == 0x1a
+            && (self.type_key & ARRAY != 0) == (self.key.len() > 1)
+            && let Ok(key) = std::str::from_utf8(&self.key)
+        {
+            return Ok(legacy_rpc::frame::FrameBuilder::new().build_frame(
+                key,
+                &self.params,
+                self.invoke.is_some(),
+                self.index.is_none(),
+                self.invoke.unwrap_or_default(),
+                self.index.unwrap_or_default(),
+            ));
+        }
         let mut bytes = HEADER.to_vec();
         bytes.extend([0, self.type_key]);
         if self.type_key & ARRAY != 0 {

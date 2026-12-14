@@ -1,9 +1,10 @@
 //! Local allow-list only: user declarations cannot provide a wire key or bytes.
+#[cfg(test)]
+use crate::rpc::RpcFrame;
 use crate::{
     gh_rpc::{self, Values},
     gh3220,
     profile::{Chip, Profile},
-    rpc::RpcFrame,
     session::BinaryMessage,
 };
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,14 +183,8 @@ pub fn preview(
         // Use the existing typed SALL secure-request envelope, not the
         // old manager's CALL without an on-wire correlation byte.
         "gh3036.version" if invoke != 0 => {
-            let bytes = RpcFrame::command(
-                b"GH3X_GetVersion",
-                Some(invoke),
-                None,
-                &[0x59, kind.ok_or("missing kind")?],
-            )
-            .and_then(|f| f.encode())
-            .map_err(|_| "invalid RPC command")?;
+            let bytes = gh_rpc::version_query(kind.ok_or("missing kind")?, invoke)
+                .map_err(|_| "invalid RPC command")?;
             return Ok(TypedRequest {
                 bytes,
                 matcher: ReplyMatcher {
