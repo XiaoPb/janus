@@ -1032,4 +1032,103 @@ mod serial_tests {
         app.handle_device_event(1, packet(b"temp=88\n"));
         assert_eq!(app.pipeline().channels(), vec!["serial/10/plain/0/temp"]);
     }
+
+    fn await_result(app: &AppService, id: DeviceId) -> crate::RecordingStatus {
+        let start = Instant::now();
+        loop {
+            let status = app.recording_status(id).unwrap();
+            if matches!(
+                status,
+                crate::RecordingStatus::Failed(_) | crate::RecordingStatus::Finished
+            ) {
+                return status;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "stalled: {status:?}"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn recording_taps_each_packet_once_and_drains_split_lines_on_disconnect() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!(
+            "janus-writer-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let a = root.join("nested").join("a");
+        let b = root.join("b");
+        let mut app = AppService::new();
+        assert!(app.start_recording(1, &a, true, true).is_err());
+        attach(&mut app, 1);
+        attach(&mut app, 2);
+        assert!(app.start_recording(1, &a, false, false).is_err());
+        app.start_recording(1, &a, true, true).unwrap();
+        assert!(app.start_recording(1, &b, true, true).is_err());
+        app.start_recording(2, &b, false, true).unwrap();
+        app.handle_device_event(1, packet(&[0xe4]));
+        app.handle_device_event(2, packet(b"other"));
+        app.handle_device_event(
+            1,
+            DeviceEvent::Text {
+                line: "display only".into(),
+                direction: Direction::Rx,
+            },
+        );
+        app.handle_device_event(1, packet(b"\xb8\xad\r\ntail"));
+        app.handle_device_event(
+            1,
+            DeviceEvent::Packet(DataPacket {
+                payload: b"go\r\nnext".to_vec(),
+                direction: Direction::Tx,
+                timestamp: Instant::now(),
+            }),
+        );
+        app.handle_device_event(
+            1,
+            DeviceEvent::Disconnected {
+                reason: "test".into(),
+            },
+        );
+        app.stop_recording(2).unwrap();
+        app.handle_device_event(2, packet(b"not captured"));
+        assert_eq!(await_result(&app, 1), crate::RecordingStatus::Finished);
+        assert_eq!(await_result(&app, 2), crate::RecordingStatus::Finished);
+        assert_eq!(
+            fs::read(a.join("capture.bin")).unwrap(),
+            "中\r\ntailgo\r\nnext".as_bytes()
+        );
+        assert_eq!(
+            fs::read_to_string(a.join("capture.idx"))
+                .unwrap()
+                .lines()
+                .count(),
+            4
+        );
+        let text = fs::read_to_string(a.join("capture.txt")).unwrap();
+        assert_eq!(
+            text.lines()
+                .map(|l| l.split_once('\t').unwrap().1)
+                .collect::<Vec<_>>(),
+            ["RX\t中", "TX\tgo", "TX\tnext", "RX\ttail"]
+        );
+        assert!(!b.join("capture.bin").exists());
+        let other = fs::read_to_string(b.join("capture.txt")).unwrap();
+        assert!(other.ends_with("\tRX\tother\n"));
+        app.start_recording(2, &b, true, true).unwrap();
+        assert!(matches!(
+            await_result(&app, 2),
+            crate::RecordingStatus::Failed(_)
+        ));
+        drop(app);
+        assert_eq!(fs::read_to_string(b.join("capture.txt")).unwrap(), other);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

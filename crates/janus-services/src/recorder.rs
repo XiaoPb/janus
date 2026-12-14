@@ -173,3 +173,35 @@ impl Drop for Recorder {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn saturating_the_queue_closes_only_the_producer_and_drains_accepted_packets() {
+        let (release, gate) = mpsc::channel();
+        let (report, accepted) = mpsc::channel();
+        let mut recorder = Recorder::spawn(1, move |rx, _| {
+            gate.recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap();
+            report
+                .send(rx.into_iter().map(|p| p.payload).collect::<Vec<_>>())
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        for n in 1..=3 {
+            recorder.offer(&DataPacket {
+                timestamp: Instant::now(),
+                direction: Direction::Rx,
+                payload: vec![n],
+            });
+        }
+        assert!(
+            matches!(recorder.status(),RecordingStatus::Failed(message) if message.contains("queue full"))
+        );
+        release.send(()).unwrap();
+        drop(recorder);
+        assert_eq!(accepted.recv().unwrap(), vec![vec![1]]);
+    }
+}
