@@ -1,88 +1,38 @@
 # Janus
 
-> Janus 是从 Tauri/React 的 `combridge-rust` 重构成 GPUI + Rust 原生桌面的串口/BLE 调试工具。
-> 当前已完成 Phase 0–3 的 stub 后端与可交互 UI；接下来按计划接入真实串口后端。
+Janus 是用 Rust 与 GPUI Kit 构建的桌面调试工具。面向 Windows。v3 先以模拟应用服务完成前端：CSV 多图分析、UART/BLE/TCP/MQTT 多会话调试与实时记录、协议映射与实时绘图，再分批替换真实后端。原型和计划不代表这些功能已可运行。
 
-## 当前状态
+## 从这里开始
 
-- ✅ 项目目录已创建
-- ✅ 设计文档已复制到 `docs/`
-- ✅ 实施计划已复制到 `tasks/plan.md` 和 `tasks/todo.md`
-- ✅ 六 crate Cargo workspace、Rust 1.100.0 工具链和 Apache-2.0 许可证已创建
-- ✅ Hello Janus GPUI 窗口已构建并启动，展示 stub 设备连接状态
-- ✅ 原创 Janus 图标（PNG/多尺寸 ICO）已生成并嵌入 Windows 可执行文件
-- ✅ Phase 1：核心类型、EventBus、AppService stub 与 SettingsStore 已实现并测试
-- ✅ Phase 2：五路由主窗口、Fluent Light/Dark 主题、中英文切换和设备 Tab
-- ✅ Phase 3：stub 连接/断开、终端收发、LineChart 暂停清空、工具箱占位和设置控件
-- ✅ 原创 Janus PNG/多尺寸 ICO 已嵌入 Windows EXE，运行截图确认
+| 想了解什么 | 文档 |
+|---|---|
+| 产品目标、页面原型和分阶段验收 | [产品需求文档（PRD）](docs/PRD.md) · [v3 · R5.4 原型图谱（R6 PRD 基线）](docs/prototypes/janus-v3.html) |
+| 当前阻塞、开发顺序、哪些功能后做 | [实施计划](tasks/plan.md) · [分工、顺序与测试](tasks/execution/01-execution.md) |
+| 接下来改什么、怎样算通过 | [验收清单](tasks/todo.md) |
+| 主页、紧凑侧栏、调试会话和功能页 | [UI 布局](docs/design_prototype/ui.md) · [视觉与语言](docs/design_prototype/visual-system.md) |
+| 波形交互、CSV、采样与测量 | [绘图规格](docs/design_prototype/plot.md) |
+| 应用偏好、跨会话默认值与持久化 | [设置规格](docs/design_prototype/settings.md) |
+| 数据流、设备扩展与工具 | [架构](docs/design_prototype/architecture.md) · [传输与协议](docs/design_prototype/io.md) · [工具箱](docs/design_prototype/tools.md) |
+| 本机 MCP 的配置、权限与接入 | [MCP 规格](docs/design_prototype/mcp.md) |
+| 旧版迁移、安装与更新 | [迁移对照](docs/design_prototype/migration.md) · [发布](docs/design_prototype/release.md) |
 
-## 目录结构
+## 本地验证
 
-```text
-janus/
-├── Cargo.toml              # 六 crate workspace
-├── README.md               # 本文件
-├── assets/
-│   ├── themes/             # 主题 JSON 待创建
-│   ├── icons/              # Janus PNG/ICO 应用图标
-│   └── fonts/              # 字体资源待添加
-├── crates/
-│   ├── janus-core/         # 基础类型、Error、Transport trait
-│   ├── janus-transports/   # Serial/BLE/TCP/CSV 实现
-│   ├── janus-protocols/    # 协议注册表、PlainText/GH3036/GH3220/Lua/JSON
-│   ├── janus-services/     # AppService、EventBus、PlotPipeline、SettingsStore
-│   ├── janus-tools/        # OTA/产测/回环/缓冲/批处理工具
-│   └── janus-ui/           # GPUI 入口、主题、窗口、页面
-├── docs/                   # 设计文档
-├── locales/                # rust-i18n 多语言文件
-├── scripts/                # 构建/打包脚本
-├── tasks/                  # 实施计划与任务清单
-└── tests/                  # 集成测试与 fixtures
-```
+当前工作区存在缺失的演示清单和 UI 入口语法错误，先按[U0](tasks/plan.md)排除阻塞，再执行以下命令。
 
-## 设计文档
-
-按阅读顺序：
-
-1. `docs/01-project-setup.md` — 目录布局与依赖规则
-2. `docs/02-architecture.md` — L0-L3 架构与发布订阅薄层
-3. `docs/03-transport.md` — 传输层
-4. `docs/04-protocol.md` — 协议层
-5. `docs/05-services.md` — 应用服务层（含 EventBus）
-6. `docs/06-ui-framework.md` — UI 框架与 gpui-kit 组合
-7. `docs/07-icons-assets.md` — 图标与资源
-8. `docs/08-i18n.md` — 多语言
-9. `docs/09-chart.md` — 绘图方案
-10. `docs/10-tools.md` — 工具箱
-11. `docs/11-migration.md` — 旧代码迁移清单
-12. `docs/12-build-packaging.md` — 构建与打包
-13. `docs/13-themes.md` — 主题设计与命名
-
-## 实施计划
-
-见 `tasks/plan.md` 和 `tasks/todo.md`。
-
-本次路线：**先做 stub 后端，再做 UI，最后替换真实后端。**
-
-## 构建与运行
-
-需要 Windows 的 Visual Studio 2022 C++ 桌面开发工具（MSVC 与 Windows SDK），以及可用的图形驱动。
-Rust 由 [rust-toolchain.toml](rust-toolchain.toml) 固定为 1.100.0；首次构建会下载 GPUI 依赖。
+使用 Visual Studio 2022 的 C++ 桌面开发工具、Windows SDK 和可用的图形驱动。Rust 版本由 [rust-toolchain.toml](rust-toolchain.toml) 固定，依赖见 [Cargo.toml](Cargo.toml)。在仓库根目录用 Developer PowerShell 运行：
 
 ```powershell
-cargo build -p janus-ui --locked
+cargo check -p janus-ui --locked
+```
+
+检查通过后，在单独的 PowerShell 会话用模拟设备看界面，不需要接串口：
+
+```powershell
+$env:JANUS_BACKEND = "mock"
 cargo run -p janus-ui --locked
 ```
 
-预期：弹出标题为 Janus 的 960 × 640 窗口，中央显示 **Hello Janus**；关闭最后一个窗口后进程退出。
-如果普通终端缺少 C++ 构建环境，请在 **Developer PowerShell for VS 2022** 中运行上述命令。
+未设置 `JANUS_BACKEND` 时默认使用真实串口。切回硬件模式可在当前会话执行 `$env:JANUS_BACKEND = "hardware"` 后重新启动。原型是目标布局，当前构建状态见[实施计划](tasks/plan.md)。
 
-```powershell
-cargo fmt --all -- --check
-cargo test --workspace --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
-```
-
-当前仅实现项目骨架与 Hello Window。后续按计划先实现 stub 服务契约，再实现 UI 页面，最后接入真实后端。
-UI 通过 `janus-services` 访问业务，不直接依赖协议和传输 crate；不引入 arke-ui/Argus 或旧 Tauri/React 代码。
-项目源码采用 [Apache-2.0](LICENSE)，第三方依赖保留各自许可证。
+项目采用 [Apache-2.0](LICENSE)；第三方依赖保留各自许可证。

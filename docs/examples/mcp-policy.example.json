@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "enabled": false,
+  "transport": "stdio",
+  "protocolVersion": "2026-07-28",
+  "source": "demo",
+  "grantId": null,
+  "maxRequestBytes": 16384,
+  "maxResponseBytes": 65536,
+  "maxWindowBins": 600,
+  "timeoutMs": 2000
+}

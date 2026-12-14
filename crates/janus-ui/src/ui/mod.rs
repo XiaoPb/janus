@@ -4,7 +4,7 @@
 //! hand-picking colors and paddings, so light/dark stay consistent and a page
 //! never drifts from the rest of the app.
 
-use gpui_kit::{AnyElement, IntoElement, ParentElement, Styled, component::button::Button, div, px, rgb};
+use gpui_kit::{IntoElement, ParentElement, Styled, div, px, rgb};
 use janus_services::ThemeMode;
 
 pub mod imp;
@@ -111,7 +111,8 @@ impl BadgeTone {
     }
 }
 
-/// `£`-style leading tint block used by tool cards and port rows.
+/// Leading tint block used by tool cards and port rows: a rounded square with
+/// the entry's initial, so a tool reads as an icon before one ships.
 pub fn tint_block(letter: &str, color: u32) -> impl IntoElement {
     div()
         .size(px(20.))
@@ -127,12 +128,6 @@ pub fn tint_block(letter: &str, color: u32) -> impl IntoElement {
         )
 }
 
-/// Optional action slot rendered inside an empty state.
-pub type EmptyAction = Option<Button>;
-
-/// Convenience alias kept so pages can name the toolbars they build.
-pub type ToolbarItems = Vec<AnyElement>;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,7 +138,10 @@ mod tests {
         let config: serde_json::Value = serde_json::from_str(json).expect("valid theme json");
         let colors = &config["colors"];
 
-        assert_eq!(hex_of(colors["background"].as_str(), 0xf3f3f3), Tokens::LIGHT.background);
+        assert_eq!(
+            hex_of(colors["background"].as_str(), 0xf3f3f3),
+            Tokens::LIGHT.background
+        );
         assert_eq!(hex_of(colors["surface"].as_str(), 0), Tokens::LIGHT.surface);
         assert_eq!(hex_of(colors["foreground"].as_str(), 0), Tokens::LIGHT.ink);
         assert_eq!(hex_of(colors["primary"].as_str(), 0), Tokens::LIGHT.accent);
@@ -156,7 +154,10 @@ mod tests {
         let config: serde_json::Value = serde_json::from_str(json).expect("valid theme json");
         let colors = &config["colors"];
 
-        assert_eq!(hex_of(colors["background"].as_str(), 0), Tokens::DARK.background);
+        assert_eq!(
+            hex_of(colors["background"].as_str(), 0),
+            Tokens::DARK.background
+        );
         assert_eq!(hex_of(colors["surface"].as_str(), 0), Tokens::DARK.surface);
         assert_eq!(hex_of(colors["foreground"].as_str(), 0), Tokens::DARK.ink);
         assert_eq!(hex_of(colors["primary"].as_str(), 0), Tokens::DARK.accent);
@@ -177,7 +178,10 @@ mod tests {
         assert_eq!(BadgeTone::Danger.background(&tokens), tokens.danger);
         assert_eq!(BadgeTone::Neutral.background(&tokens), tokens.line);
         assert_eq!(BadgeTone::Neutral.foreground(&tokens), tokens.ink);
-        assert_ne!(BadgeTone::Ok.foreground(&tokens), BadgeTone::Ok.background(&tokens));
+        assert_ne!(
+            BadgeTone::Ok.foreground(&tokens),
+            BadgeTone::Ok.background(&tokens)
+        );
     }
 
     #[test]

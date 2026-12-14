@@ -97,3 +97,62 @@ current_port: 端口
 current_frame: 串口参数
 recent_error_title: 最近错误
 mock_port_hint: 模拟后端提供的虚拟端口。
+plot_total_samples: 总采样
+plot_channel_count: 通道数
+plot_window_points: 窗口点数
+plot_window_capacity: "窗口 %{count}"
+plot_dropped: 丢弃点
+plot_paused: 已暂停
+plot_live: 实时接收
+plot_show_all: 全部显示
+plot_hide_all: 全部隐藏
+plot_empty_mock: 在连接页连接一个模拟设备即可看到示例曲线。
+plot_empty_description: 在终端发送形如 key=value 的行即可驱动绘图。
+plot_no_channels: 还没有通道数据
+plot_no_visible_channel: 所有通道都已隐藏，点「全部显示」恢复绘图。
+plot_chart_accessibility: 通道采样随时间变化
+plot_channels: 通道
+plot_channel_samples: "%{count} 个采样点"
+plot_latest: "最新 %{value}"
+plot_show_channel: 显示
+plot_hide_channel: 隐藏
+plot_disconnected_hint: 连接设备后可实时绘图。
+plot_y_auto: 自动
+plot_y_fixed: 固定
+plot_y_hint: Y 轴范围
+plot_y_auto_hint: 按可见数据自适应
+plot_range_now: "%{min} … %{max}"
+plot_y_min: 最小
+plot_y_max: 最大
+plot_y_apply: 应用
+plot_y_invalid: 最小值必须小于最大值
+terminal_empty_title: 未连接设备
+terminal_empty_description: 请先连接串口设备，之后收发的内容会显示在这里。
+terminal_waiting_lines: 等待数据…
+terminal_auto_scroll_on: 自动滚动：开
+terminal_auto_scroll_off: 自动滚动：关
+terminal_auto_scroll_hint: 保持最新一行可见
+terminal_scroll_bottom: 滚动到底部
+terminal_rx_count: 接收 %{count}
+terminal_tx_count: 发送 %{count}
+terminal_line_count: "%{count} 行"
+terminal_folded: +%{count} 行已折叠
+terminal_send: 发送
+terminal_send_hint: 回车以 %{format} 发送 · ↑/↓ 调出历史
+terminal_format_text: 文本
+terminal_format_hex: 十六进制
+terminal_toggle_format_hint: 在文本与十六进制发送之间切换
+terminal_input_placeholder: 输入命令，回车发送
+terminal_hex_invalid_char: 十六进制输入包含非法字符：%{ch}
+terminal_hex_odd_digits: 十六进制输入为 %{count} 位，必须是偶数位
+terminal_history_empty: 暂无发送历史
+terminal_history_count: 历史：%{count}/10
+terminal_ready: 就绪
+terminal_not_connected: 未连接
+terminal_input_placeholder_hex: 十六进制字节，例如 01 ff 0A
+terminal_history_last: "最近发送：%{line}"
+terminal_line_range: 第 %{first}–%{last} 行 · 共 %{total} 行
+title_bar_minimize: 最小化
+title_bar_maximize: 最大化
+title_bar_restore: 还原
+title_bar_close: 关闭

@@ -10,7 +10,7 @@ pub mod settings;
 pub mod terminal;
 pub mod tools;
 
-use janus_services::{AppService, Language, SerialPortInfo, ServiceMode, ThemeMode};
+use janus_services::{AppService, ConnectParams, Language, SerialPortInfo, ServiceMode, ThemeMode};
 use rust_i18n::t;
 
 use crate::{DeviceTab, DeviceView, locale_id};
@@ -26,6 +26,10 @@ pub struct PageContext<'a> {
     pub language: Language,
     pub theme: ThemeMode,
     pub plot_paused: bool,
+    /// Serial frame settings the connect page edits.
+    pub serial_params: &'a ConnectParams,
+    /// Ports that currently own a connected device tab.
+    pub connected_ports: &'a [String],
 }
 
 impl PageContext<'_> {
