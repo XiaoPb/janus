@@ -203,8 +203,13 @@ impl DeviceManager {
         if !handle.terminal.is_empty() && count < PACKET_BUDGET {
             Self::flush(handle, &mut out);
             let mut terminal = std::mem::take(&mut handle.terminal);
+            // A worker can both publish its failure and return it from join.
+            // Suppress only that echo, never a distinct teardown failure.
             if let Err(error) = self.disconnect(device_id) {
-                out.push(DeviceEvent::Error(error));
+                let close = DeviceEvent::Error(error);
+                if !terminal.contains(&close) {
+                    out.push(close);
+                }
             }
             out.append(&mut terminal);
         }
@@ -374,11 +379,34 @@ mod tests {
             mpsc::channel().1
         }
         fn close(&mut self) -> Result<(), TransportError> {
-            Ok(())
+            Err(TransportError::Operation("close failed".into()))
         }
         fn send(&mut self, _: &[u8]) -> Result<(), TransportError> {
             unreachable!()
         }
+    }
+
+    impl ManagedTransport for EarlyReader {
+        fn counters(&self) -> (u64, u64) {
+            (0, 0)
+        }
+    }
+
+    #[test]
+    fn distinct_close_error_does_not_suppress_read_failure_or_tail() {
+        let (mut manager, tx, events) = fixture();
+        manager.devices.get_mut(&1).unwrap().transport = Box::<EarlyReader>::default();
+        tx.send(packet(b"tail")).unwrap();
+        events
+            .send(TransportEvent::Error(TransportError::Operation(
+                "read failed".into(),
+            )))
+            .unwrap();
+        let batch = manager.drain(1);
+        assert!(
+            matches!(&batch[..],[DeviceEvent::Packet(_),DeviceEvent::Text{line,..},DeviceEvent::Error(a),DeviceEvent::Error(b),DeviceEvent::Disconnected{..}] if line=="tail" && a.to_string().contains("close failed") && b.to_string().contains("read failed"))
+        );
+        assert!(manager.drain(1).is_empty());
     }
 
     #[test]

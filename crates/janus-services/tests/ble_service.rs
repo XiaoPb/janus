@@ -55,6 +55,9 @@ impl Gatt for Fake {
     async fn write(&self, tx: Path, data: &[u8], without_response: bool) -> R<()> {
         assert_eq!(tx, TX);
         assert!(!without_response);
+        if data == b"fail" {
+            return Err(TransportError::Operation("write rejected".into()));
+        }
         assert_eq!(data, b"go");
         Ok(())
     }
@@ -153,4 +156,35 @@ fn no_mock_access_invalid_paths_and_abandonment_leave_no_connection() {
     drop(app.begin_ble(Fake(tx), config()).unwrap());
     closed.recv_timeout(WAIT).unwrap();
     assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn failed_gatt_write_is_reported_once_before_disconnect() {
+    let (tx, closed) = mpsc::channel();
+    let mut app = AppService::new();
+    let events = app.subscribe(EventFilter::all());
+    let ready = app
+        .begin_ble(Fake(tx), config())
+        .unwrap()
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+    let id = app.attach_ble(ready).unwrap();
+    app.send(id, b"fail").unwrap();
+    closed.recv_timeout(WAIT).unwrap();
+    let end = Instant::now() + WAIT;
+    while app.is_connected(id) {
+        assert!(Instant::now() < end);
+        app.pump();
+        thread::yield_now();
+    }
+    app.pump();
+    let terminal: Vec<_> = events
+        .try_iter()
+        .filter(|e| matches!(e, AppEvent::Error { .. } | AppEvent::Disconnected { .. }))
+        .collect();
+    assert!(
+        matches!(&terminal[..],[AppEvent::Error{device_id,error},AppEvent::Disconnected{device_id:closed_id,..}] if *device_id==id && *closed_id==id && error.to_string().contains("write rejected")),
+        "{terminal:?}"
+    );
 }
