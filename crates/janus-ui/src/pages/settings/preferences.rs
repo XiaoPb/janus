@@ -29,6 +29,20 @@ impl Section {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tint {
+    Default,
+    Accent,
+    Workspace,
+    Mist,
+    Jade,
+    Lilac,
+    Sand,
+    Rose,
+    Custom,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Values {
@@ -38,6 +52,9 @@ pub struct Values {
     pub custom_accent: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_background: Option<u32>,
+    // Absent in earlier v1 snapshots and bundled recipes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tint: Option<Tint>,
     pub compact: bool,
     pub size: u8,
     pub material: usize,
@@ -95,6 +112,7 @@ impl Default for Values {
             accent: 0,
             custom_accent: None,
             custom_background: None,
+            tint: None,
             compact: false,
             size: 14,
             material: crate::theme::material::DEFAULT_INDEX,
@@ -165,6 +183,7 @@ impl Values {
                 accent,
                 custom_accent,
                 custom_background,
+                tint,
                 compact,
                 size,
                 material,

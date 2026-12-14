@@ -118,6 +118,7 @@ impl Recipe {
         v.accent = self.swatch;
         v.contrast = self.id == "high-contrast";
         v.custom_background = self.background;
+        v.tint = None;
     }
 }
 

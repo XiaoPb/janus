@@ -349,9 +349,9 @@ fn material_status(applied: &Values, draft: &Values, en: bool) -> (&'static str,
     let current = resolve(applied.material, applied.contrast);
     let requested = resolve(draft.material, draft.contrast);
     let label = if requested != current {
-        word(en, "窗口材质 · 待应用", "Material · After Apply")
+        word(en, "背景质感 · 待应用", "Material · After Apply")
     } else {
-        word(en, "窗口材质 · 当前", "Material · Current")
+        word(en, "背景质感 · 当前", "Material · Current")
     };
     (label, requested.description(en))
 }
@@ -925,10 +925,13 @@ fn custom_colors(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
         (1, w("强调色", "Accent"), v.accent_rgb()),
         (
             2,
-            w("窗口底色", "Background"),
-            v.custom_background.unwrap_or(t.background),
+            w("自定义色调", "Custom tint"),
+            v.custom_background.unwrap_or(0x808080),
         ),
     ] {
+        if i == 2 && v.tint_choice() != preferences::Tint::Custom {
+            continue;
+        }
         colors = colors.child(
             div().flex().flex_col().gap_1().child(label).child(
                 div()
@@ -948,7 +951,7 @@ fn custom_colors(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
                         if i == 1 {
                             w("强调色 #RRGGBB", "Accent #RRGGBB")
                         } else {
-                            w("窗口底色 #RRGGBB", "Background #RRGGBB")
+                            w("自定义色调 #RRGGBB", "Background #RRGGBB")
                         },
                         p,
                         t,
@@ -980,14 +983,31 @@ fn custom_colors(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
     );
     let contrast_label = w("高对比度", "High contrast");
     let opacity_help = w(
-        "不透明度仅混合应用内底色，不影响系统窗口。高对比时使用默认底色。",
-        "Opacity blends the app background only. High contrast uses the default background.",
+        "不透明度调节应用底色。高对比模式停用色调。",
+        "Opacity adjusts the app coat. High contrast disables tint.",
     );
     group(&t)
         .child(palette(v, en, t, cx))
+        .child(material_field(p, t, en, cx))
+        .child(field(
+            &t,
+            IconId::Palette,
+            w("背景色调", "Background tint"),
+            if v.tint_choice() == preferences::Tint::Workspace {
+                w(
+                    "与工作区共用底色，系统材质仍可透出。",
+                    "Shares the workspace base. Material can still show through.",
+                )
+            } else {
+                w(
+                    "顶栏和侧栏使用柔和色调，内容区更淡。",
+                    "Tint the title and sidebar, with a lighter wash around content.",
+                )
+            },
+            appearance::tint_picker(p, en, cx),
+        ))
         .child(colors)
         .child(help(&t, opacity_help))
-        .child(material_field(p, t, en, cx))
         .child(field(
             &t,
             IconId::Contrast,

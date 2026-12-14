@@ -814,7 +814,7 @@ impl Render for JanusApp {
         if theme::material::native_enabled() {
             let prefs = self.preferences.applied();
             let (material, contrast, opacity) = (prefs.material, prefs.contrast, prefs.opacity);
-            let tokens = self.ui_tokens();
+            let tokens = prefs.tinted_shell(self.ui_tokens());
             self.preferences.backdrop.sync(
                 window,
                 material,

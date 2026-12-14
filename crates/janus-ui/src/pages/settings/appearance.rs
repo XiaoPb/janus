@@ -1,4 +1,82 @@
+use super::preferences::Tint;
 use super::*;
+
+const TINTS: [Tint; 9] = [
+    Tint::Default,
+    Tint::Accent,
+    Tint::Workspace,
+    Tint::Mist,
+    Tint::Jade,
+    Tint::Lilac,
+    Tint::Sand,
+    Tint::Rose,
+    Tint::Custom,
+];
+
+pub(super) fn tint_picker(p: &Preferences, en: bool, cx: &mut Context<JanusApp>) -> AnyElement {
+    let names = if en {
+        [
+            "Default",
+            "Follow accent",
+            "Workspace base",
+            "Mist blue",
+            "Jade",
+            "Lilac",
+            "Sand",
+            "Rose",
+            "Custom",
+        ]
+    } else {
+        [
+            "默认",
+            "跟随强调色",
+            "与工作区同底色",
+            "雾蓝",
+            "青玉",
+            "丁香",
+            "浅砂",
+            "蔷薇",
+            "自定义",
+        ]
+    };
+    let current = p.state.draft.tint_choice();
+    choice(
+        "settings-background-tint",
+        if en {
+            "Background tint"
+        } else {
+            "背景色调"
+        },
+        &names,
+        TINTS.iter().position(|&v| v == current).unwrap_or(0),
+        cx,
+        |p, i| {
+            p.edits.clear(2);
+            p.state.draft.tint = Some(TINTS[i]);
+        },
+    )
+}
+
+// Project the source hue onto a neutral at theme brightness. The channel
+// span, not raw RGB brightness, controls the strength of the wash.
+fn wash(base: Tokens, color: u32, span: i32) -> u32 {
+    let center = if base.ink == Tokens::DARK.ink {
+        26
+    } else {
+        240
+    };
+    let channels = [
+        (color >> 16) as i32,
+        ((color >> 8) & 255) as i32,
+        (color & 255) as i32,
+    ];
+    let [r, g, b] = channels;
+    let y = (54 * r + 183 * g + 19 * b) / 256;
+    let range = (r.max(g).max(b) - r.min(g).min(b)).max(40);
+    channels.into_iter().fold(0, |rgb, c| {
+        (rgb << 8) | (center + (c - y) * span / range).clamp(0, 255) as u32
+    })
+}
 
 #[derive(Default)]
 pub(super) struct Edits {
@@ -15,33 +93,66 @@ impl Edits {
     }
 }
 impl Values {
+    pub(super) fn tint_choice(&self) -> Tint {
+        self.tint.unwrap_or(if self.custom_background.is_some() {
+            Tint::Custom
+        } else {
+            Tint::Default
+        })
+    }
+    fn hue(&self) -> Option<u32> {
+        if self.contrast {
+            return None;
+        }
+        Some(match self.tint_choice() {
+            Tint::Accent => self.accent_rgb(),
+            Tint::Mist => 0x5284b9,
+            Tint::Jade => 0x369678,
+            Tint::Lilac => 0x9862bb,
+            Tint::Sand => 0xc4914a,
+            Tint::Rose => 0xc65778,
+            Tint::Custom => self.custom_background.unwrap_or(0x808080),
+            _ => return None,
+        })
+    }
+    pub(crate) fn tinted_shell(&self, mut t: Tokens) -> Tokens {
+        if self.contrast {
+            return t;
+        }
+        if self.tint_choice() == Tint::Workspace {
+            t.set_window_background(t.surface);
+        } else if let Some(c) = self.hue() {
+            let shell = wash(t, c, 24);
+            t.set_window_background(crate::ui::mix_rgb(
+                t.surface,
+                shell,
+                u32::from(self.opacity.min(100)),
+            ));
+        }
+        t
+    }
+    pub(crate) fn tinted_material(&self) -> bool {
+        !self.contrast && self.tint_choice() != Tint::Default
+    }
     pub fn appearance_tokens(&self, mut t: Tokens) -> Tokens {
-        // Preserve the theme's text contrast in system, light, dark and high contrast modes.
-        if let Some(bg) = self
-            .custom_background
-            .filter(|&bg| bg <= 0xffffff && !self.contrast)
-        {
-            // Prefer the requested RGB verbatim. For saturated or midtone
-            // colors, tint toward a readable surface instead of silently
-            // rejecting the whole color when just one channel is out of range.
-            let dark = t.ink == Tokens::DARK.ink;
-            let channels = [bg >> 16, (bg >> 8) & 255, bg & 255];
-            let opposite = if dark {
-                channels.iter().all(|&c| c >= 220)
-            } else {
-                channels.iter().all(|&c| c <= 64)
-            };
-            if !opposite {
-                for weight in (0..=100).step_by(5) {
-                    let candidate = crate::ui::mix_rgb(bg, t.surface, weight);
-                    if [t.ink, t.ink_muted, t.accent]
-                        .iter()
-                        .all(|&ink| crate::ui::contrast(ink, candidate) >= 4.5)
-                    {
-                        t.set_window_background(candidate);
-                        break;
+        if let Some(c) = self.hue() {
+            // Preserve muted recipe and legacy values within their original
+            // brightness band. Never apply an arbitrary saturated RGB verbatim.
+            let legacy = self.tint.is_none()
+                && [0, 8, 16].into_iter().all(|shift: u32| {
+                    let value = (c >> shift) & 255;
+                    if t.ink == Tokens::DARK.ink {
+                        value <= 64
+                    } else {
+                        value >= 220
                     }
-                }
+                });
+            let candidate = if legacy { c } else { wash(t, c, 11) };
+            if [t.ink, t.ink_muted, t.accent]
+                .into_iter()
+                .all(|ink| crate::ui::contrast(ink, candidate) >= 4.5)
+            {
+                t.set_window_background(candidate);
             }
         }
         if self.opacity < 100 && !self.contrast {
@@ -71,6 +182,7 @@ impl Values {
             if i == 1 {
                 self.custom_accent = Some(color)
             } else {
+                self.tint = Some(Tint::Custom);
                 self.custom_background = Some(color)
             }
         }
@@ -90,7 +202,7 @@ pub(super) fn entry(
         0 => v.size.to_string(),
         3 => v.opacity.to_string(),
         1 => format!("#{:06X}", v.accent_rgb()),
-        _ => format!("#{:06X}", v.custom_background.unwrap_or(t.background)),
+        _ => format!("#{:06X}", v.custom_background.unwrap_or(0x808080)),
     };
     let width = px(if i == 0 || i == 3 { 66. } else { 114. });
     if let Some(input) = &p.edits.input[i] {
@@ -169,6 +281,79 @@ pub(super) fn picker(
 mod tests {
     use super::{Appearance, Tokens, Values};
     #[test]
+    fn tint_snapshot_apply_discard_and_legacy_rgb() {
+        use super::{Drafts, MemoryOnly, Tint};
+        let mut state = Drafts::default();
+        state.draft.edit(2, "#ff00aa").unwrap();
+        state.draft.opacity = 73;
+        state.apply(&mut MemoryOnly).unwrap();
+        for tint in super::TINTS {
+            state.draft.tint = Some(tint);
+            if state.dirty(Appearance) {
+                state.apply(&mut MemoryOnly).unwrap();
+            }
+            state.reset();
+            state.discard();
+            let saved = serde_json::to_value(&state.applied).unwrap();
+            let loaded: Values = serde_json::from_value(saved).unwrap();
+            assert_eq!(loaded, state.draft);
+            assert_eq!(loaded.tint_choice(), tint);
+            assert_eq!(loaded.custom_background, Some(0xff00aa));
+            assert_eq!(loaded.opacity, 73);
+        }
+        let mut old = serde_json::to_value(state.applied).unwrap();
+        old.as_object_mut().unwrap().remove("tint");
+        let legacy: Values = serde_json::from_value(old).unwrap();
+        assert_eq!(legacy.tint_choice(), Tint::Custom);
+        assert_ne!(legacy.appearance_tokens(Tokens::LIGHT).background, 0xff00aa);
+    }
+    #[test]
+    fn two_level_tint_limits_chroma_and_preserves_reading_surfaces() {
+        use super::Tint;
+        let span = |c: u32| {
+            let rgb = [c >> 16, (c >> 8) & 255, c & 255];
+            rgb.iter().max().unwrap() - rgb.iter().min().unwrap()
+        };
+        for base in [Tokens::LIGHT, Tokens::DARK] {
+            for tint in super::TINTS {
+                for c in [0xff0000, 0x00ff00, 0x0000ff, 0xffffff, 0] {
+                    let mut v = Values {
+                        tint: Some(tint),
+                        custom_background: Some(c),
+                        custom_accent: Some(c),
+                        ..Values::default()
+                    };
+                    let content = v.appearance_tokens(base);
+                    let shell = v.tinted_shell(content);
+                    assert_eq!(content.surface, base.surface);
+                    if v.hue().is_some() {
+                        assert!(span(content.background) <= 11);
+                    } else {
+                        assert_eq!(content.background, base.background);
+                    }
+                    assert!(span(shell.background) <= 24);
+                    if tint == Tint::Workspace {
+                        assert_eq!(shell.background, base.surface);
+                    }
+                    if matches!(tint, Tint::Custom | Tint::Accent) && c == 0xff0000 {
+                        assert!(span(shell.background) > span(content.background));
+                    }
+                    for bg in [content.background, shell.background] {
+                        for ink in [content.ink, content.ink_muted] {
+                            assert!(crate::ui::contrast(ink, bg) >= 4.5);
+                        }
+                    }
+                    v.contrast = true;
+                    assert!(!v.tinted_material());
+                    assert_eq!(
+                        v.tinted_shell(v.appearance_tokens(base)).background,
+                        base.background
+                    );
+                }
+            }
+        }
+    }
+    #[test]
     fn material_roundtrip_preserves_requested_index() {
         let mut v = Values::default();
         for index in 0..=4 {
@@ -211,8 +396,9 @@ mod tests {
         assert!(!old.contains("custom_"));
         let mut v: Values = serde_json::from_str(&old).unwrap();
         v.edit(2, "#e8ebf1").unwrap();
-        assert_eq!(v.appearance_tokens(Tokens::LIGHT).background, 0xe8ebf1);
-        assert_eq!(
+        assert_eq!(v.custom_background, Some(0xe8ebf1));
+        assert_ne!(v.appearance_tokens(Tokens::LIGHT).background, 0xe8ebf1);
+        assert_ne!(
             v.appearance_tokens(Tokens::DARK).background,
             Tokens::DARK.background
         );

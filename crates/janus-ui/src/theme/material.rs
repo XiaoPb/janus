@@ -202,6 +202,25 @@ impl Backdrop {
 }
 
 impl Resolution {
+    /// A selected tint gets up to 78% app coverage. Never weaken the
+    /// contrast floor computed for the actual shell in the native provider.
+    pub(crate) fn with_tint(self, active: bool, opacity: u8) -> Self {
+        #[cfg(windows)]
+        if active
+            && self.effective == Material::MicaAlt
+            && let Provider::SystemRequested(alpha) = self.provider
+        {
+            let coat = 179 + opacity.min(100) / 5;
+            return Self {
+                provider: Provider::SystemRequested(alpha.max(coat)),
+                ..self
+            };
+        }
+        #[cfg(not(windows))]
+        let _ = (active, opacity);
+        self
+    }
+
     pub(crate) fn description(self, en: bool) -> &'static str {
         match (self.fallback, self.provider, en) {
             (Some(Fallback::HighContrast), _, false) => "高对比度下使用纯色，保留材质选择。",

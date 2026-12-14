@@ -223,7 +223,9 @@ impl JanusApp {
             .preferences
             .backdrop
             .current(prefs.material, prefs.contrast);
-        let shell = material.shell_tokens(t);
+        let material = material.with_tint(prefs.tinted_material(), prefs.opacity);
+        let coat = prefs.tinted_shell(t);
+        let shell = material.shell_tokens(coat);
         let status = if self.route.is_device() {
             self.devices_ui.status(self.route.key(), self.language)
         } else {
@@ -256,7 +258,7 @@ impl JanusApp {
             .size_full()
             .flex()
             .flex_col()
-            .bg(material.backdrop(&t, prefs.opacity))
+            .bg(material.backdrop(&coat, prefs.opacity))
             .text_color(rgb(t.ink))
             .text_size(px(self.service.settings().font_size() as f32))
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
