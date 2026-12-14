@@ -378,9 +378,10 @@ fn capture(
                         )
                     {
                         let ids = tab.capture.functions.iter().copied().collect::<Vec<_>>();
+                        let name = app.devices_ui.recording_name(tab.lease.session);
                         tab.capture.feedback = app
                             .service
-                            .start_protocol_csv(b, &path, &ids)
+                            .start_named_protocol_csv(b, &path, &ids, name)
                             .err()
                             .map(|e| e.to_string());
                         cx.notify();

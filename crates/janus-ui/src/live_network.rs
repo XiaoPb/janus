@@ -11,6 +11,8 @@ use std::collections::{HashMap, HashSet};
 pub(crate) struct Link {
     key: SessionKey,
     pub(crate) label: String,
+    // Only the original advertised name or explicit user alias. Never the display fallback.
+    recording_alias: Option<String>,
     error: Option<String>,
     pending: BTreeMap<u64, String>,
     view: mqtt::View,
@@ -169,6 +171,7 @@ impl Link {
         Self {
             key,
             label,
+            recording_alias: None,
             error: None,
             pending: Default::default(),
             view: Default::default(),
@@ -195,6 +198,18 @@ impl Link {
 }
 
 impl DeviceWorkspace {
+    /// Empty asks L2 to generate DeviceNN. Use the exact session, never tab captions.
+    pub(crate) fn recording_name(&self, key: SessionKey) -> &str {
+        self.mock
+            .sessions
+            .get(&key.session_id)
+            .filter(|s| s.hardware && s.online && matches!(s.kind, "ble" | "mqtt"))
+            .and_then(|s| s.network.as_ref())
+            .filter(|l| l.key == key)
+            .and_then(|l| l.recording_alias.as_deref())
+            .and_then(recording_name)
+            .unwrap_or_default()
+    }
     pub(crate) fn observe_network(&mut self, key: SessionKey, event: TransportEvent) -> bool {
         let Some(s) = self
             .mock
@@ -520,7 +535,7 @@ impl JanusApp {
                 cx.notify();
                 return;
             }
-            let device_name = device.name.clone().unwrap_or_else(|| "BLE".into());
+            let device_name = device.name.clone();
             cx.notify();
             cx.spawn(async move |this, cx| {
                 let ready = cx
@@ -544,7 +559,9 @@ impl JanusApp {
                             let mut s = Session::new(id, "ble", 0);
                             s.hardware = true;
                             s.epoch = key.epoch;
-                            let mut link = Link::new(key, device_name);
+                            let mut link =
+                                Link::new(key, device_name.clone().unwrap_or_else(|| "BLE".into()));
+                            link.recording_alias = device_name;
                             link.gh = Some(Default::default());
                             s.network = Some(link);
                             s.route = 1;
@@ -651,12 +668,16 @@ impl JanusApp {
                         let label = if echo && crate::workspace_probe_enabled() {
                             "Local fixture".to_owned()
                         } else if k == "mqtt" {
-                            profile_name.unwrap_or_else(|| format!("{} · {}", p.client, endpoint))
+                            profile_name
+                                .clone()
+                                .unwrap_or_else(|| format!("{} · {}", p.client, endpoint))
                         } else {
                             endpoint
                         };
-                        s.network = Some(Link::new(key, label));
-                        s.network.as_mut().unwrap().profile_id = profile_id;
+                        let mut link = Link::new(key, label);
+                        link.recording_alias = profile_name;
+                        link.profile_id = profile_id;
+                        s.network = Some(link);
                         s.configure(p);
                         let prefs = app.preferences.applied();
                         s.scroll = prefs.scroll;
@@ -1171,6 +1192,40 @@ impl Network {
     }
 }
 
+// Reject address-shaped names even when supplied by an advertising device.
+fn recording_name(raw: &str) -> Option<&str> {
+    let name = raw.trim();
+    if name.is_empty()
+        || name.len() > 512
+        || !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '_' | '-'))
+    {
+        return None;
+    }
+    let mut hex = 0;
+    for word in name.split([' ', '_', '-']) {
+        let token = word.to_ascii_lowercase();
+        if ["uid", "uuid", "bluetoothle"]
+            .iter()
+            .any(|p| token.starts_with(p))
+            || ["mac", "id", "serial"]
+                .iter()
+                .any(|&k| word.eq_ignore_ascii_case(k))
+        {
+            return None;
+        }
+        if word.bytes().all(|c| c.is_ascii_hexdigit()) {
+            hex += word.len();
+            if hex >= 12 {
+                return None;
+            }
+        } else {
+            hex = 0;
+        }
+    }
+    Some(name)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1209,6 +1264,44 @@ mod tests {
                 retain: true,
             },
             request_id: None,
+        }
+    }
+    #[test]
+    fn recording_uses_original_device_name_not_caption_endpoint_or_identifier() {
+        let mut ui = DeviceWorkspace::default();
+        for (id, kind, name, expected) in [
+            (1, "ble", "GH3220_Nordic", "GH3220_Nordic"),
+            (2, "mqtt", "采集站 A", "采集站 A"),
+            (3, "tcp", "Local fixture", ""),
+        ] {
+            let key = fixture(&mut ui, id, kind);
+            assert_eq!(ui.recording_name(key), "");
+            let s = ui.mock.sessions.get_mut(&id).unwrap();
+            s.online = true;
+            s.network.as_mut().unwrap().recording_alias = Some(name.into());
+            assert_eq!(ui.recording_name(key), expected);
+            assert_eq!(
+                ui.recording_name(SessionKey {
+                    epoch: key.epoch + 1,
+                    ..key
+                }),
+                ""
+            );
+        }
+        for v in [
+            "BLE · GH3220_Nordic #1",
+            "00:11:22:33:44:55",
+            "AA-BB-CC-DD-EE-FF",
+            "Sensor_001122334455",
+            "UID_1234",
+            "UID12345",
+            "BLE-uuid12345",
+            "00112233-4455-6677-8899-AABBCCDDEEFF",
+            "127.0.0.1:9000",
+            "host.local",
+            "",
+        ] {
+            assert_eq!(recording_name(v), None, "{v}");
         }
     }
     #[test]
