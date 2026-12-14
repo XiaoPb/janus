@@ -1,4 +1,4 @@
-//! Only blank caption space has the native drag hit test.
+//! The entire first row is a native caption except for its controls.
 use crate::state::layout::{Part, observed};
 use crate::{
     JanusApp, Route,
@@ -106,6 +106,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             t,
             cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)),
         )
+        .occlude()
         .track_focus(&app.input.toggle)
         .tab_stop(!locked)
         .aria_expanded(!compact)
@@ -122,6 +123,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
         div()
             .id(id)
             .aria_label(name)
+            .occlude()
             .window_control_area(area)
             .w(px(46.))
             .h_full()
@@ -175,12 +177,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             )
             .child(toggle());
     }
-    let drag = || {
-        div()
-            .flex_1()
-            .h_full()
-            .window_control_area(WindowControlArea::Drag)
-    };
+    let spacer = || div().flex_1().h_full();
     let menu_button = |id: &'static str, label: String, glyph| {
         Button::new(id)
             .ghost()
@@ -241,13 +238,19 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
         }
         menu
     });
+    // GPUI picks the first registered control in the mouse hit chain. Occlude
+    // the caption under each button (including menu triggers), not under the
+    // brand or spacers. A closing modal must not expose a drag target either.
     let row = observed(app.layout_probe.as_ref(), div(), 2, Part::Search)
         .w_full()
         .h(px(TITLE_ROW))
         .flex()
         .items_center()
+        .when(!locked, |row| {
+            row.window_control_area(WindowControlArea::Drag)
+        })
         .child(brand)
-        .child(drag())
+        .child(spacer())
         .child(
             control(
                 "search",
@@ -259,6 +262,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                 cx.listener(|this, _, window, cx| this.toggle_search(window, cx)),
             )
             .tab_stop(!locked)
+            .occlude()
             .bg(rgb(t.background))
             .text_color(rgb(t.ink_muted))
             .w(px(if detailed { 268. } else { 38. }))
@@ -273,9 +277,9 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             }))
             .aria_keyshortcuts("Control+K"),
         )
-        .children(detailed.then(drag))
-        .child(lang_menu)
-        .child(theme_menu)
+        .children(detailed.then(spacer))
+        .child(div().occlude().child(lang_menu))
+        .child(div().occlude().child(theme_menu))
         .child(controls(
             "window-min",
             word("最小化", "Minimize"),
