@@ -98,6 +98,60 @@ fn alpha(t: &Tokens, opacity: u8) -> Option<u8> {
     None
 }
 
+// Mica Alt is already tinted by Windows. A second 92-95% application
+// coat used to erase almost all of its remaining spatial colour variation.
+// Preserve the main ink, including the translucent tab hover, and adapt
+// only the secondary shell colours rather than sacrificing the whole layer.
+fn mica_alt_alpha(t: &Tokens, opacity: u8) -> Option<u8> {
+    let budget = 30 + (100 - u32::from(opacity.min(100))) / 10;
+    for amount in (1..=budget).rev() {
+        let a = 255 - (255 * amount / 100) as u8;
+        let [low, high] = extremes(t.background, a);
+        if readable(t.ink, low, high, 4.5)
+            && readable(t.ink, mix_rgb(low, t.ink, 6), mix_rgb(high, t.ink, 6), 4.5)
+        {
+            return Some(a);
+        }
+    }
+    None
+}
+
+// Premultiplied 8-bit background over any system colour. Round each bound
+// outwards, including the upper bound of the quantized alpha itself.
+fn extremes(bg: u32, a: u8) -> [u32; 2] {
+    let a = u32::from(a);
+    let bound = |shift: u32| {
+        let c = (bg >> shift) & 255;
+        [
+            (c * a / 255) << shift,
+            ((c * a).div_ceil(255) + 255 - a) << shift,
+        ]
+    };
+    let [r, g, b] = [16, 8, 0].map(bound);
+    [r[0] | g[0] | b[0], r[1] | g[1] | b[1]]
+}
+
+fn readable(fg: u32, low: u32, high: u32, threshold: f64) -> bool {
+    (contrast(fg, 0) < contrast(low, 0) || contrast(fg, 0) > contrast(high, 0))
+        && contrast(fg, low) >= threshold
+        && contrast(fg, high) >= threshold
+}
+
+pub(super) fn shell_tokens(mut t: Tokens, a: u8) -> Tokens {
+    let [low, high] = extremes(t.background, a);
+    let adapt = |fg, threshold| {
+        (0..10)
+            .map(|step| mix_rgb(fg, t.ink, step * 10))
+            .find(|&c| readable(c, low, high, threshold))
+            .unwrap_or(t.ink)
+    };
+    t.ink_muted = adapt(t.ink_muted, 4.5);
+    t.accent = adapt(t.accent, 4.5);
+    t.ok = adapt(t.ok, 3.);
+    t.rail_violet = adapt(t.rail_violet, 3.);
+    t
+}
+
 fn get(hwnd: HWND, attr: DWMWINDOWATTRIBUTE) -> Option<i32> {
     let mut value = 0i32;
     // SAFETY: both queried attributes use a four-byte BOOL or enum.
@@ -195,7 +249,12 @@ impl Backdrop {
             hwnd: raw.hwnd.get(),
             target: desired.unwrap_or(DWMSBT_NONE.0),
             dark,
-            alpha: alpha(t, opacity).unwrap_or(255),
+            alpha: if desired == Some(DWMSBT_TABBEDWINDOW.0) {
+                mica_alt_alpha(t, opacity)
+            } else {
+                alpha(t, opacity)
+            }
+            .unwrap_or(255),
         };
         if self.native.checked.is_some_and(|(at, previous)| {
             key == previous && at.elapsed() < Duration::from_millis(800)
@@ -285,6 +344,33 @@ mod tests {
             assert!(!blocked.allowed());
         }
     }
+    #[test]
+    fn mica_alt_preserves_visible_system_contribution_and_safe_ink() {
+        for t in [Tokens::LIGHT, Tokens::DARK] {
+            for opacity in [0, 50, 100] {
+                let a = mica_alt_alpha(&t, opacity).unwrap();
+                assert!((153..=179).contains(&a), "{a}");
+                let shell = shell_tokens(t, a);
+                let [lo, hi] = extremes(t.background, a);
+                for fg in [shell.ink, shell.ink_muted, shell.accent] {
+                    assert!(readable(fg, lo, hi, 4.5));
+                }
+                for fg in [shell.ok, shell.rail_violet] {
+                    assert!(readable(fg, lo, hi, 3.));
+                }
+                assert_eq!(shell.background, t.background);
+                assert_eq!(shell.surface, t.surface);
+                assert_eq!(shell.status_surface(), t.status_surface());
+                assert!(contrast(shell.accent, shell.accent_soft) >= 4.5);
+                assert_eq!(resolve(3, true).shell_tokens(t), t);
+                assert_eq!(resolve(3, false).shell_tokens(t), t);
+            }
+            let mut invalid = t;
+            invalid.background = t.ink;
+            assert_eq!(mica_alt_alpha(&invalid, 100), None);
+        }
+    }
+
     #[test]
     fn mapping_and_tint_are_bounded() {
         assert_eq!(

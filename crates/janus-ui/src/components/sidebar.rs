@@ -17,13 +17,7 @@ pub fn item(
     let tint = match route {
         Route::Uart => t.ok,
         Route::Tcp | Route::Settings => t.ink_muted,
-        Route::Mqtt | Route::Protocols | Route::Tools => {
-            if app.theme == janus_services::ThemeMode::Dark {
-                0xc7afff
-            } else {
-                0x7852ab
-            }
-        }
+        Route::Mqtt | Route::Protocols | Route::Tools => t.rail_violet,
         _ => t.accent,
     };
     let mut el = div()

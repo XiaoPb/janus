@@ -29,6 +29,7 @@ pub struct Tokens {
     pub danger: u32,
     pub warn: u32,
     pub ok: u32,
+    pub(crate) rail_violet: u32,
     shell_stops: [u32; 2],
     chrome: u32,
     control: u32,
@@ -57,6 +58,7 @@ impl Tokens {
         danger: 0xb32643,
         warn: 0x8b4a05,
         ok: 0x006946,
+        rail_violet: 0x7852ab,
         // R5.4 full-window rail gradient, now continued behind both title rows.
         shell_stops: [0xece6ea, 0xe8ebf1],
         chrome: 0xf7faff,
@@ -80,6 +82,7 @@ impl Tokens {
         danger: 0xff99ac,
         warn: 0xf6c36b,
         ok: 0x72d7ad,
+        rail_violet: 0xc7afff,
         shell_stops: [0x1d1923, 0x141b29],
         chrome: 0x151e2b,
         control: 0x8398b2,

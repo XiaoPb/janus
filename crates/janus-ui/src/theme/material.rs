@@ -229,6 +229,18 @@ impl Resolution {
         }
     }
 
+    // Only the title rows and rail sit directly on the system material.
+    // Keep all workspace, overlay and status tokens exactly as configured.
+    pub(crate) fn shell_tokens(self, t: crate::ui::Tokens) -> crate::ui::Tokens {
+        #[cfg(windows)]
+        if let Provider::SystemRequested(alpha) = self.provider
+            && self.effective == Material::MicaAlt
+        {
+            return native::shell_tokens(t, alpha);
+        }
+        t
+    }
+
     pub(crate) fn backdrop(self, t: &crate::ui::Tokens, opacity: u8) -> gpui_kit::Background {
         use gpui_kit::{linear_color_stop, linear_gradient, rgb};
         if self.provider == Provider::Opaque {
@@ -236,6 +248,17 @@ impl Resolution {
         }
         #[cfg(windows)]
         if let Provider::SystemRequested(alpha) = self.provider {
+            // Diagnostics only. Compare the exact same RGB against the unmodified
+            // system material, rather than comparing two unrelated gradients.
+            let alpha = if self.effective == Material::MicaAlt && probe_enabled() {
+                match std::env::var("JANUS_MICA_ALT_REFERENCE").as_deref() {
+                    Ok("opaque") => 255,
+                    Ok("native") => 0,
+                    _ => alpha,
+                }
+            } else {
+                alpha
+            };
             return gpui_kit::rgba((t.background << 8) | u32::from(alpha)).into();
         }
         let [from, to] = glass_stops(t, opacity);

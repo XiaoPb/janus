@@ -223,6 +223,7 @@ impl JanusApp {
             .preferences
             .backdrop
             .current(prefs.material, prefs.contrast);
+        let shell = material.shell_tokens(t);
         let status = if self.route.is_device() {
             self.devices_ui.status(self.route.key(), self.language)
         } else {
@@ -285,13 +286,13 @@ impl JanusApp {
                     this.shell_key(e, window, cx)
                 }
             }))
-            .child(components::title_bar::render(self, t, window, cx))
+            .child(components::title_bar::render(self, shell, window, cx))
             .child(
                 observe_pair(self.layout_probe.as_ref(), Part::Rail, Part::Frame)
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .child(components::sidebar::render(self, t, cx))
+                    .child(components::sidebar::render(self, shell, cx))
                     .child(
                         // The frame owns all four corners and the bottom stroke.
                         // Only its body scrolls; the status is a non-scrolling sibling.
