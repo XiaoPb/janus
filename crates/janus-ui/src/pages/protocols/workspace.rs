@@ -1,5 +1,7 @@
 //! View leases are independent of device lifetime. Closing a tab never disconnects a device.
 use super::*;
+#[path = "commands.rs"]
+mod commands;
 use crate::state::navigation::Tabs;
 use gpui_kit::{PathPromptOptions, component::checkbox::Checkbox};
 use janus_services::SessionKey;
@@ -35,6 +37,7 @@ pub(super) struct Tab {
     id: u64,
     lease: Lease,
     title: String,
+    queries: commands::Queries,
     capture: Capture,
 }
 #[derive(Default)]
@@ -59,6 +62,7 @@ impl Desk {
             id: self.next,
             lease,
             title,
+            queries: Default::default(),
             capture: Capture::default(),
         });
     }
@@ -243,7 +247,9 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
         if let Some(s) = app.service.protocol_csv_status(b) {
             root = root.child(hint(csv_text(Some(&s), app.language), t));
         }
-        return root.child(plain(w("会话已失效 · 只读", "Session expired · Read only")));
+        return root
+            .child(plain(w("会话已失效 · 只读", "Session expired · Read only")))
+            .child(commands::history(app, tab, t, cx));
     }
     if b.protocol.id == "gh-uprotocol" {
         root = root.child(
@@ -253,7 +259,9 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
         );
     }
     if let Ok(profile) = app.service.bound_profile(b) {
-        root = root.child(capture(app, tab, &profile, t, cx));
+        root = root
+            .child(commands::render(app, tab, &profile, t, cx))
+            .child(capture(app, tab, &profile, t, cx));
     }
     if let Ok(s) = app.service.protocol_summary(b) {
         root = root.child(
@@ -444,6 +452,7 @@ fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn reuse_requires_exact_route_epoch_and_binding() {
         let mut d = Desk::default();
