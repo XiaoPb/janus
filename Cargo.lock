@@ -3781,6 +3781,9 @@ dependencies = [
 [[package]]
 name = "janus-protocols"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "janus-services"

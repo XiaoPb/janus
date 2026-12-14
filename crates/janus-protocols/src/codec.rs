@@ -185,8 +185,12 @@ pub struct TextCodec {
     discarding: bool,
 }
 
-impl Codec for TextCodec {
-    fn feed(&mut self, bytes: &[u8]) -> Vec<DecodeEvent> {
+impl TextCodec {
+    pub(crate) fn feed_lines(
+        &mut self,
+        bytes: &[u8],
+        decode: impl Fn(&[u8]) -> DecodeEvent,
+    ) -> Vec<DecodeEvent> {
         let mut events = Vec::new();
         for &byte in bytes {
             if self.discarding {
@@ -195,7 +199,7 @@ impl Codec for TextCodec {
                 }
             } else if byte == b'\n' {
                 let data = self.pending.strip_suffix(b"\r").unwrap_or(&self.pending);
-                events.push(decode_body(data));
+                events.push(decode(data));
                 self.pending.clear();
             } else if self.pending.len() < MAX_PENDING_BYTES
                 || (self.pending.len() == MAX_PENDING_BYTES && byte == b'\r')
@@ -209,6 +213,12 @@ impl Codec for TextCodec {
             }
         }
         events
+    }
+}
+
+impl Codec for TextCodec {
+    fn feed(&mut self, bytes: &[u8]) -> Vec<DecodeEvent> {
+        self.feed_lines(bytes, decode_body)
     }
 
     fn finish(&mut self) -> Option<DecodeEvent> {
