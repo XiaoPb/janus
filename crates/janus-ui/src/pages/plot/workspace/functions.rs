@@ -1,7 +1,7 @@
 //! Typed µProtocol sources. Identity never depends on user-visible labels.
 use super::*;
 use gpui_kit::base::Disableable;
-use janus_services::{GhBatch, GhGroup, StreamBinding};
+use janus_services::{GH_DEFAULT_FPS, GH_FRAME_ID, GhBatch, GhGroup, StreamBinding};
 
 #[cfg(any(test, debug_assertions))]
 #[path = "function_probe.rs"]
@@ -36,13 +36,16 @@ const MAX_SAMPLES: usize = 2048;
 const MAX_TABS: usize = 16;
 
 fn empty(g: &GhGroup) -> Dataset {
+    let names = g.columns();
     Dataset {
-        axis: Axis::Samples {
+        axis: Axis::Frames {
+            function_id: g.function_id,
+            fps: GH_DEFAULT_FPS,
             breaks: Default::default(),
         },
         x: vec![],
-        names: g.fields.clone(),
-        values: vec![vec![]; g.fields.len()],
+        values: vec![vec![]; names.len()],
+        names,
         blank_cells: 0,
         na_cells: 0,
     }
@@ -68,15 +71,15 @@ fn append(d: &mut Dataset, g: &GhGroup, batch: GhBatch, after: u64) -> bool {
             continue;
         };
         if !changed {
-            for name in &g.fields {
-                if !d.names.contains(name) {
-                    d.names.push(name.clone());
+            for name in g.columns() {
+                if !d.names.contains(&name) {
+                    d.names.push(name);
                     d.values.push(vec![None; d.x.len()]);
                 }
             }
         }
         if (f.discontinuity || f.ordinal != prev + 1 || (!changed && batch.dropped > 0))
-            && let Axis::Samples { breaks } = &mut d.axis
+            && let Axis::Frames { breaks, .. } = &mut d.axis
         {
             breaks.insert(x);
         }
@@ -85,8 +88,12 @@ fn append(d: &mut Dataset, g: &GhGroup, batch: GhBatch, after: u64) -> bool {
         for col in &mut d.values {
             col.push(None);
         }
-        for (name, v) in &r.fields {
-            if v.is_finite()
+        if let Some(i) = d.names.iter().position(|key| key == GH_FRAME_ID) {
+            d.values[i][index] = Some(f64::from(f.frame_id));
+        }
+        for (name, v) in r.fields.iter().chain(r.metadata.iter()) {
+            if name != GH_FRAME_ID
+                && v.is_finite()
                 && let Some(i) = d.names.iter().position(|n| n == name)
             {
                 d.values[i][index] = Some(*v);
@@ -101,7 +108,7 @@ fn append(d: &mut Dataset, g: &GhGroup, batch: GhBatch, after: u64) -> bool {
         for col in &mut d.values {
             col.drain(..trim);
         }
-        if let Axis::Samples { breaks } = &mut d.axis {
+        if let Axis::Frames { breaks, .. } = &mut d.axis {
             *breaks = breaks.split_off(&d.x[0]);
         }
     }
@@ -129,22 +136,55 @@ impl FunctionTab {
             first: None,
         })
     }
+    pub(super) fn fps(&self) -> f64 {
+        match self.doc.data.axis {
+            Axis::Frames { fps, .. } => fps,
+            _ => GH_DEFAULT_FPS,
+        }
+    }
+    pub(super) fn set_fps(&mut self, text: &str) {
+        let rate = text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && (0.001..=1_000_000.).contains(v))
+            .unwrap_or(GH_DEFAULT_FPS);
+        let d = &mut self.doc;
+        for data in std::iter::once(&mut d.data).chain(d.queued.iter_mut()) {
+            if let Axis::Frames { fps, .. } = &mut data.axis {
+                *fps = rate;
+            }
+        }
+        if !d.paused && d.follow {
+            d.latest();
+        }
+    }
     pub(super) fn title(&self, en: bool) -> String {
         title(&self.group, en)
     }
     pub(super) fn description(&self, en: bool) -> String {
         let g = &self.group;
-        let n = self.doc.data.names.len();
+        let n = self.group.fields.len();
+        let data = &self.doc.data;
+        let frame = data.x.last().copied().unwrap_or_default();
+        let id = data
+            .names
+            .iter()
+            .position(|s| s == GH_FRAME_ID)
+            .and_then(|i| data.values[i].last().copied().flatten())
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "—".into());
+        let seconds = (frame as f64 - 1.) / self.fps();
         let lost = self.lost;
         if en {
             format!(
-                "{} · ID {} · {n} channels · Sample index · {lost} dropped",
+                "{} · F{} · {n} signals · Frame {frame} · Frame ID {id} · ≈{seconds:.3} s · {lost} dropped",
                 self.title(en),
                 g.function_id
             )
         } else {
             format!(
-                "{} · ID {} · {n} 通道 · 样本序号 · 丢弃 {lost}",
+                "{} · F{} · {n} 路信号 · 第 {frame} 帧 · Frame ID {id} · ≈{seconds:.3} s · 丢弃 {lost}",
                 self.title(en),
                 g.function_id
             )
@@ -161,6 +201,7 @@ impl FunctionTab {
         }
         if !format_matches(&self.group, &g) {
             if let Some(mut replacement) = Self::create(g, b, defaults) {
+                replacement.set_fps(&self.fps().to_string());
                 replacement.doc.saving = self.doc.saving;
                 *self = replacement;
             } else {
@@ -313,11 +354,20 @@ impl JanusApp {
                 if en { "channels" } else { "通道" }
             );
             let blocked = full && self.plot_workspace.function_id(&g).is_none();
+            let tooltip = g
+                .columns()
+                .iter()
+                .map(|k| {
+                    janus_services::gh_field_label(g.function_id, k).unwrap_or_else(|| k.clone())
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
             out = out.child(
                 Button::new(format!("gh-{}-{}", b.device_id, g.function_id))
                     .outline()
                     .disabled(blocked)
                     .label(label)
+                    .tooltip(tooltip)
                     .on_click(cx.listener(move |app, _, _, cx| {
                         app.open_functions(b, Some(&g));
                         cx.notify();
@@ -333,4 +383,152 @@ impl JanusApp {
         }
         out
     }
+}
+
+pub(super) fn column_label(d: &Dataset, col: usize) -> String {
+    let key = &d.names[col];
+    let Axis::Frames { function_id, .. } = d.axis else {
+        return key.clone();
+    };
+    let Some(short) = janus_services::gh_field_label(function_id, key) else {
+        return key.clone();
+    };
+    if d.names.iter().enumerate().any(|(i, k)| {
+        i != col
+            && janus_services::gh_field_label(function_id, k)
+                .as_deref()
+                .unwrap_or(k)
+                == short
+    }) {
+        format!("{short} #{}", col + 1)
+    } else {
+        short
+    }
+}
+
+pub(super) fn column_hint(d: &Dataset, col: usize, en: bool) -> String {
+    let key = &d.names[col];
+    if let Axis::Frames { function_id, .. } = d.axis
+        && key.starts_with(&format!("f{function_id}.agc["))
+    {
+        return format!(
+            "{} · {key}",
+            if en {
+                "AGC register"
+            } else {
+                "AGC 寄存器值"
+            }
+        );
+    }
+    key.clone()
+}
+
+pub(super) fn rate_editor(
+    w: &PlotWorkspace,
+    f: &FunctionTab,
+    en: bool,
+    cx: &mut Cx<'_>,
+) -> AnyElement {
+    let tab = w.active;
+    let title = if en {
+        "Relative time · frames/s"
+    } else {
+        "相对时间 · 帧/秒"
+    };
+    if w.editing_fps == Some(tab) {
+        return action_group()
+            .child(title)
+            .child(
+                div()
+                    .w(px(78.))
+                    .child(Input::new(&w.fps).aria_label(title).with_size(Size::Small)),
+            )
+            .into_any_element();
+    }
+    let rate = f.fps();
+    button(
+        "gh-rate",
+        format!("{title}  {rate}"),
+        cx,
+        move |w, win, cx| {
+            if w.active != tab {
+                return;
+            }
+            w.editing_fps = Some(tab);
+            w.fps.update(cx, |i, cx| {
+                i.set_value(rate.to_string(), win, cx);
+                i.focus(win, cx);
+                i.select_all(win, cx);
+            });
+        },
+    )
+    .tooltip(if en {
+        "Edit the rate used to estimate relative time"
+    } else {
+        "编辑相对时间换算帧率"
+    })
+    .into_any_element()
+}
+
+/// A new tab is an unconfigured source. Opening a source does not decide the
+/// user's trace count. A column starts an editable chart draft, never a new tab.
+pub(super) fn available(f: &FunctionTab, t: Tokens, en: bool, cx: &mut Cx<'_>) -> gpui_kit::Div {
+    let mut rows = toolbar().gap_2();
+    let data = &f.doc.data;
+    for (col, key) in data.names.iter().enumerate() {
+        let value = data.values[col]
+            .last()
+            .copied()
+            .flatten()
+            .map(concise)
+            .unwrap_or_else(|| "—".into());
+        let name = column_label(data, col);
+        let label = if f.group.agc_fields.contains(key) {
+            format!(
+                "{} · {name}   {value}",
+                if en { "Register" } else { "寄存器" }
+            )
+        } else {
+            format!("{name}   {value}")
+        };
+        let identity = (
+            f.group.binding,
+            f.group.session,
+            f.group.function_id,
+            f.group.revision,
+        );
+        rows = rows.child(
+            button(
+                &format!("gh-add-column-{col}"),
+                label,
+                cx,
+                move |w, _, _| {
+                    if let Some(tab) = w.functions.get_mut(&w.active)
+                        && (
+                            tab.group.binding,
+                            tab.group.session,
+                            tab.group.function_id,
+                            tab.group.revision,
+                        ) == identity
+                        && col < tab.doc.data.names.len()
+                        && tab.doc.begin_chart()
+                    {
+                        let d = &mut tab.doc;
+                        if let Some(draft) = &mut d.draft {
+                            draft.lines = Chart::new(&d.data, std::iter::once(col)).lines;
+                        }
+                    }
+                },
+            )
+            .outline()
+            .tooltip(column_hint(data, col, en)),
+        );
+    }
+    card(t)
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(if en {
+            "Available columns"
+        } else {
+            "可选数据列"
+        }))
+        .child(rows)
 }

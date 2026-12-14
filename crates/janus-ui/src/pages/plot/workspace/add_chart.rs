@@ -139,7 +139,12 @@ pub(super) fn assignments(
             .flex_none()
             .border_b_1()
             .border_color(rgb(t.line))
-            .child(div().w(px(165.)).truncate().child(name.clone()))
+            .child(
+                div()
+                    .w(px(165.))
+                    .truncate()
+                    .child(functions::column_label(&doc.data, col)),
+            )
             .child(div().w(px(65.)).child(units.to_owned()))
             .child(div().w(px(68.)).child(axis));
 
@@ -210,6 +215,9 @@ fn axis_label(draft: &Chart, slot: Option<usize>, shared: bool, en: bool) -> Str
     }
 }
 fn units<'a>(doc: &Document, name: &'a str) -> &'a str {
+    if matches!(doc.data.axis, Axis::Frames { .. }) {
+        return "—";
+    }
     if doc.is_example && matches!(name, "Green" | "IR" | "Red" | "Blue") {
         "ADC"
     } else if doc.is_example && matches!(name, "AccX" | "AccY" | "AccZ") {
@@ -229,9 +237,9 @@ pub(super) fn preview(doc: &Document, chart: &Chart, old: usize, new: usize, en:
     format!(
         "{} {} [{}]  →  {} [{}] · {}",
         if en { "Replace" } else { "替换" },
-        doc.data.names[old],
+        functions::column_label(&doc.data, old),
         units(doc, &doc.data.names[old]),
-        name,
+        functions::column_label(&doc.data, new),
         units(doc, name),
         axis
     )

@@ -7,7 +7,9 @@ const NS: i64 = 1_000_000_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Axis {
-    Samples {
+    Frames {
+        function_id: u8,
+        fps: f64,
         breaks: std::collections::BTreeSet<i64>,
     },
     Index,
@@ -23,13 +25,15 @@ impl Axis {
     pub fn unit(&self) -> &'static str {
         match self {
             Self::Index => "行",
-            Self::Regular { .. } | Self::Samples { .. } => "点",
+            Self::Regular { .. } => "点",
+            Self::Frames { .. } => "帧",
             Self::Time { .. } => "ms",
         }
     }
     pub fn display(&self, x: i64) -> String {
         match self {
-            Self::Index | Self::Samples { .. } => x.to_string(),
+            Self::Index => x.to_string(),
+            Self::Frames { fps, .. } => format!("{x} · ≈{:.3} s", (x as f64 - 1.) / fps),
             Self::Regular { hz } => format!("{:.4} s", x as f64 / hz),
             Self::Time { unix, .. } => format!(
                 "{}{}{}.{:09} s",
@@ -145,7 +149,7 @@ impl Dataset {
                 continue;
             };
             let x = shift(self.x[row]) as i64;
-            if let Axis::Samples { breaks } = &self.axis
+            if let Axis::Frames { breaks, .. } = &self.axis
                 && breaks.contains(&self.x[row])
             {
                 gap = true;
@@ -178,7 +182,7 @@ impl Dataset {
             Axis::Time { unix: true, .. } => "Timestamp",
             Axis::Time { .. } => "Time",
             Axis::Index => "Index",
-            Axis::Samples { .. } => "Sample",
+            Axis::Frames { .. } => "Frame",
             Axis::Regular { .. } => "Time",
         };
         let mut s = format!("{axis},\"{}\"\n", self.names[column].replace('"', "\"\""));
@@ -188,7 +192,7 @@ impl Dataset {
                 continue;
             }
             let key = match self.axis {
-                Axis::Index | Axis::Samples { .. } => x.to_string(),
+                Axis::Index | Axis::Frames { .. } => x.to_string(),
                 Axis::Regular { hz } => (x as f64 / hz).to_string(),
                 Axis::Time { .. } => format!(
                     "{}{}.{:09}",
@@ -672,6 +676,9 @@ impl Chart {
         self
     }
     pub fn compatible(&self, data: &Dataset) -> bool {
+        if matches!(data.axis, Axis::Frames { .. }) {
+            return false;
+        }
         let mut unit = None;
         for l in &self.lines {
             let Some((_, u)) = data.names[l.col]
@@ -844,8 +851,12 @@ pub(super) struct Document {
 impl Document {
     pub fn build(data: Dataset) -> Self {
         let len = data.names.len();
-        let mut charts = vec![Chart::new(&data, 0..len)];
-        if len > 4 {
+        let mut charts = if matches!(data.axis, Axis::Frames { .. }) {
+            vec![]
+        } else {
+            vec![Chart::new(&data, 0..len)]
+        };
+        if len > 4 && !charts.is_empty() {
             charts.push(Chart::new(&data, 4..len).numbered(2));
         }
         Self {
@@ -910,16 +921,23 @@ impl Document {
         }
         let mut chart = self.draft.take().expect("draft verified");
         chart.error = None;
-        if self.linked {
-            chart.history.clone_from(&self.charts[0].history);
+        if self.linked
+            && let Some(first) = self.charts.first()
+        {
+            chart.history.clone_from(&first.history);
         }
-        chart.range = if self.linked || self.source.is_some() {
-            self.charts[0].range
+        chart.range = if (self.linked || self.source.is_some())
+            && let Some(first) = self.charts.first()
+        {
+            first.range
         } else {
             self.data.extent()
         };
         self.reveal_chart.set(Some(self.charts.len()));
         self.charts.push(chart);
+        if self.follow && !self.paused && matches!(self.data.axis, Axis::Frames { .. }) {
+            self.latest();
+        }
         true
     }
     pub fn time_base(&self) -> Option<f64> {
@@ -927,7 +945,7 @@ impl Document {
             return None;
         }
         match self.data.axis {
-            Axis::Index | Axis::Samples { .. } => None,
+            Axis::Index | Axis::Frames { .. } => None,
             Axis::Time { .. } => Some(NS as f64),
             Axis::Regular { hz } => Some(hz),
         }
@@ -1146,15 +1164,12 @@ impl Document {
         self.follow = true;
         let (base, end) = self.data.extent();
         for chart in &mut self.charts {
-            let ticks = if matches!(self.data.axis, Axis::Time { .. }) {
-                1_000_000_000
-            } else {
-                10
+            let span = match self.data.axis {
+                Axis::Time { .. } => i64::from(self.seconds) * 1_000_000_000,
+                Axis::Frames { fps, .. } => (fps * f64::from(self.seconds)).round().max(1.) as i64,
+                _ => i64::from(self.seconds) * 10,
             };
-            chart.range = (
-                base.max(end.saturating_sub(i64::from(self.seconds) * ticks)),
-                end,
-            );
+            chart.range = (base.max(end.saturating_sub(span)), end);
         }
     }
     pub fn navigate(&mut self, index: usize, start: i64, end: i64) {

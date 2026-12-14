@@ -271,11 +271,11 @@ pub(super) fn replacement(
     single(
         trigger(
             format!("chart-{id}-replace"),
-            d.data.names[new].chars().take(16).collect(),
+            trace_label(d, new, 16),
             if en { "Replace with" } else { "替换为" },
         ),
         cols.iter()
-            .map(|&col| (d.data.names[col].clone(), col == new, false))
+            .map(|&col| (functions::column_label(&d.data, col), col == new, false))
             .collect(),
         cx,
         move |w, i| {
@@ -334,7 +334,7 @@ pub(super) fn channels(
     let summary = c
         .lines
         .iter()
-        .map(|l| d.data.names[l.col].as_str())
+        .map(|l| functions::column_label(&d.data, l.col))
         .collect::<Vec<_>>()
         .join(", ");
     let mut popup = Popover::new(format!("choose-{key}"))
@@ -366,12 +366,8 @@ pub(super) fn channels(
             list = list.child(
                 div().flex_none().child(
                     Checkbox::new(format!("{key}-{col}"))
-                        .label(format!(
-                            "{} · {}",
-                            col + 1,
-                            name.chars().take(21).collect::<String>()
-                        ))
-                        .tooltip(name.clone())
+                        .label(format!("{} · {}", col + 1, trace_label(d, col, 21)))
+                        .tooltip(functions::column_hint(&d.data, col, en))
                         .accessibility_label(format!("{} · {name}", col + 1))
                         .checked(checked)
                         .disabled(full && !checked)

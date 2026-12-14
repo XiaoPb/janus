@@ -168,6 +168,8 @@ pub struct PlotWorkspace {
     defaults: Defaults,
     time: Field,
     offset: Field,
+    fps: Field,
+    editing_fps: Option<usize>,
     editor: Option<Editor>,
     fixed_editor: Option<fixed::Draft>,
     drag: Option<ChartDrag>,
@@ -218,6 +220,20 @@ impl PlotWorkspace {
             c.new(|cx| InputState::new(w, cx).default_value(value))
         };
         let [skip, rate, time, columns] = Self::options_fields(&file, window, cx);
+        let fps = field(janus_services::GH_DEFAULT_FPS.to_string(), window, cx);
+        cx.subscribe_in(&fps, window, |app, input, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                let w = &mut app.plot_workspace;
+                if let Some(tab) = w.editing_fps.take()
+                    && tab == w.active
+                    && let Some(f) = w.functions.get_mut(&tab)
+                {
+                    f.set_fps(&input.read(cx).value());
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
         let offset = field("0".into(), window, cx);
         cx.subscribe_in(&offset, window, |app, field, evt: &InputEvent, _, cx| {
             let w = &mut app.plot_workspace;
@@ -263,6 +279,8 @@ impl PlotWorkspace {
             },
             time,
             offset,
+            fps,
+            editing_fps: None,
             editor: None,
             fixed_editor: None,
             drag: None,
@@ -364,6 +382,7 @@ impl PlotWorkspace {
                 }
             }
             self.fixed_editor = None;
+            self.editing_fps = None;
             self.active = index;
             self.drag = None;
             self.editor = None;
@@ -906,7 +925,8 @@ fn unit(axis: &Axis, en: bool) -> &'static str {
     match axis {
         Axis::Time { .. } => "ms",
         Axis::Index => "rows",
-        Axis::Regular { .. } | Axis::Samples { .. } => "samples",
+        Axis::Regular { .. } => "samples",
+        Axis::Frames { .. } => "frames",
     }
 }
 fn csv_status(issue: &CsvIssue, en: bool) -> String {
@@ -1163,8 +1183,8 @@ fn choose_sources(t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
 
 fn preview_axis(axis: &Axis, en: bool) -> &'static str {
     match (axis, en) {
-        (Axis::Samples { .. }, true) => "Sample index",
-        (Axis::Samples { .. }, false) => "样本序号",
+        (Axis::Frames { .. }, true) => "Decoded frame",
+        (Axis::Frames { .. }, false) => "解析帧序号",
         (Axis::Index, true) => "Row index",
         (Axis::Index, false) => "行号",
         (Axis::Regular { .. }, true) => "Seconds (sample rate)",
@@ -2018,6 +2038,9 @@ fn measurement(d: &Document, c: &Chart, line: &Line, range: (i64, i64)) -> Strin
     let dy = cursor_delta(&d.data, line, range)
         .map(concise)
         .unwrap_or_else(|| "—".into());
+    if matches!(d.data.axis, Axis::Frames { .. }) {
+        return format!("ΔY {dy}");
+    }
     let name = &d.data.names[line.col];
     let (_, unit) = name
         .strip_suffix(']')
@@ -2168,7 +2191,7 @@ fn tick_label(axis: &Axis, x: i64) -> String {
     match axis {
         Axis::Time { unix: true, .. } => axis.display(x).trim_start_matches("UTC ").to_owned(),
         Axis::Time { .. } => format!("{}s", concise(x as f64 / 1e9)),
-        Axis::Index | Axis::Samples { .. } => x.to_string(),
+        Axis::Index | Axis::Frames { .. } => x.to_string(),
         Axis::Regular { hz } => format!("{}s", concise(x as f64 / hz)),
     }
 }
@@ -2183,7 +2206,10 @@ fn live_unit(d: &Document, col: usize) -> Option<&'static str> {
 }
 
 fn trace_label(d: &Document, col: usize, limit: usize) -> String {
-    let name = d.data.names[col].chars().take(limit).collect::<String>();
+    let name = functions::column_label(&d.data, col)
+        .chars()
+        .take(limit)
+        .collect::<String>();
     match live_unit(d, col) {
         Some(unit) => format!("{name} [{unit}]"),
         None => name,
@@ -2412,7 +2438,7 @@ fn offset_description(number: usize, name: &str, axis: &Axis, delta: i64, en: bo
     } else {
         format!("图 {number} · {name} · X 偏移：{amount} {unit}")
     };
-    if let Axis::Regular { hz } = axis {
+    if let Axis::Regular { hz } | Axis::Frames { fps: hz, .. } = axis {
         description.push_str(&format!(" ({} ms)", concise(delta as f64 * 1000. / hz)));
     }
     description
@@ -2487,6 +2513,8 @@ fn render_chart(
                 .child(format!(
                     "{visible_samples} {} · {unit_name}",
                     match (d.source.is_some(), en) {
+                        (_, true) if matches!(d.data.axis, Axis::Frames { .. }) => "frames",
+                        (_, false) if matches!(d.data.axis, Axis::Frames { .. }) => "帧",
                         (true, true) => "time slots",
                         (true, false) => "个时间槽",
                         (false, true) => "samples",
@@ -2557,7 +2585,7 @@ fn render_chart(
             }
         },
     ));
-    if d.charts.len() > 1 {
+    if d.charts.len() > 1 || matches!(axis, Axis::Frames { .. }) {
         header = header.child(
             action_group()
                 .pl(px(4.))
@@ -2573,7 +2601,8 @@ fn render_chart(
                         w.drag = None;
                         w.fixed_editor = None;
                         if let Some(doc) = w.current_mut()
-                            && doc.charts.len() > 1
+                            && (doc.charts.len() > 1
+                                || matches!(doc.data.axis, Axis::Frames { .. }))
                             && id < doc.charts.len()
                         {
                             doc.charts.remove(id);
@@ -2830,7 +2859,7 @@ fn render_chart(
     for (line, stats, tools) in traces {
         let col = line.col;
         let tag = format!("{prefix}-{col}");
-        let name = &d.data.names[col];
+        let name = &functions::column_label(&d.data, col);
         let color = channel_color(&t, line.color);
         let mut metric = if c.selection.is_some() {
             metric_row().gap(px(4.))
@@ -2851,23 +2880,39 @@ fn render_chart(
             (false, false) => "显示",
         };
         metric = metric.child(
-            div().w(px(64.)).flex_none().truncate().child(
-                button(
-                    &format!("{tag}-toggle"),
-                    format!("{} {}", if line.visible { "●" } else { "○" }, name),
-                    cx,
-                    move |w, _, _| {
-                        if let Some(doc) = w.current_mut()
-                            && let Some(l) = doc.charts[id].lines.iter_mut().find(|l| l.col == col)
-                        {
-                            l.visible = !l.visible;
-                        }
-                    },
-                )
-                .tooltip(format!("{visibility} {}", trace_label(d, col, name.len())))
-                .with_size(Size::XSmall)
-                .text_color(rgb(if line.visible { color } else { t.ink_muted })),
-            ),
+            div()
+                .w(px(if matches!(d.data.axis, Axis::Frames { .. }) {
+                    86.
+                } else {
+                    64.
+                }))
+                .flex_none()
+                .truncate()
+                .child(
+                    button(
+                        &format!("{tag}-toggle"),
+                        format!("{} {}", if line.visible { "●" } else { "○" }, name),
+                        cx,
+                        move |w, _, _| {
+                            if let Some(doc) = w.current_mut()
+                                && let Some(l) =
+                                    doc.charts[id].lines.iter_mut().find(|l| l.col == col)
+                            {
+                                l.visible = !l.visible;
+                            }
+                        },
+                    )
+                    .tooltip(format!(
+                        "{visibility} {}",
+                        functions::column_hint(&d.data, col, en)
+                    ))
+                    .with_size(Size::XSmall)
+                    .text_color(rgb(if line.visible {
+                        color
+                    } else {
+                        t.ink_muted
+                    })),
+                ),
         );
         if let Some(range) = c.selection.filter(|_| line.visible) {
             metric = metric.child(
@@ -3074,7 +3119,7 @@ fn render_chart(
                 .w(px(26.))
                 .flex_none(),
             );
-            if let Axis::Regular { hz } = axis {
+            if let Axis::Regular { hz } | Axis::Frames { fps: hz, .. } = axis {
                 let ms = concise(line.delta as f64 * 1000. / hz);
                 editrow = editrow.child(
                     div()
@@ -3200,7 +3245,9 @@ pub fn render(
         .child(source_actions);
     let mut details = toolbar().text_size(px(11.)).text_color(rgb(t.ink_muted));
     if let Some(f) = function {
-        details = details.child(f.description(en));
+        details = details
+            .child(f.description(en))
+            .child(functions::rate_editor(w, f, en, cx));
     } else if let Some(u) = &w.uart {
         details = details.child(format!(
             "{} · {} · {}   {} {}",
@@ -3329,7 +3376,7 @@ pub fn render(
             Axis::Regular { hz } => format!("{} Hz", concise(hz)),
             Axis::Time { unix: true, .. } => "Timestamp · UTC".into(),
             Axis::Time { .. } => "Time · s".into(),
-            Axis::Samples { .. } => preview_axis(&d.data.axis, en).into(),
+            Axis::Frames { .. } => preview_axis(&d.data.axis, en).into(),
             Axis::Index => {
                 if en {
                     "Row index".to_owned()
@@ -3451,38 +3498,40 @@ pub fn render(
             }))
         }
     }
-    let zooming = d.charts.iter().all(|chart| chart.box_zoom);
-    header = header.child(
-        action_group()
-            .child(button(
-                "workspace-zoom",
-                match (zooming, en) {
-                    (true, true) => "Pan",
-                    (true, false) => "平移模式",
-                    (false, true) => "Box zoom",
-                    (false, false) => "区间放大",
-                },
-                cx,
-                move |w, _, _| {
-                    if let Some(doc) = w.current_mut() {
-                        for chart in &mut doc.charts {
-                            chart.box_zoom = !zooming;
+    let zooming = !d.charts.is_empty() && d.charts.iter().all(|chart| chart.box_zoom);
+    if !d.charts.is_empty() {
+        header = header.child(
+            action_group()
+                .child(button(
+                    "workspace-zoom",
+                    match (zooming, en) {
+                        (true, true) => "Pan",
+                        (true, false) => "平移模式",
+                        (false, true) => "Box zoom",
+                        (false, false) => "区间放大",
+                    },
+                    cx,
+                    move |w, _, _| {
+                        if let Some(doc) = w.current_mut() {
+                            for chart in &mut doc.charts {
+                                chart.box_zoom = !zooming;
+                            }
                         }
-                    }
-                },
-            ))
-            .child(button(
-                "workspace-reset",
-                if en { "Reset" } else { "复位" },
-                cx,
-                |w, _, _| {
-                    w.fixed_editor = None;
-                    if let Some(doc) = w.current_mut() {
-                        doc.reset_viewports();
-                    }
-                },
-            )),
-    );
+                    },
+                ))
+                .child(button(
+                    "workspace-reset",
+                    if en { "Reset" } else { "复位" },
+                    cx,
+                    |w, _, _| {
+                        w.fixed_editor = None;
+                        if let Some(doc) = w.current_mut() {
+                            doc.reset_viewports();
+                        }
+                    },
+                )),
+        );
+    }
     let link_name = if en { "Link X" } else { "联动 X 轴" };
     let stats_name = if en { "Statistics" } else { "显示统计" };
     let link = Switch::new("plot-link")
@@ -3540,6 +3589,13 @@ pub fn render(
     if let Some(draft) = &d.draft {
         return root
             .child(add_chart::panel(d, draft, w.active, t, en, cx))
+            .into_any_element();
+    }
+    if let Some(f) = function
+        && d.charts.is_empty()
+    {
+        return root
+            .child(functions::available(f, t, en, cx))
             .into_any_element();
     }
     // Separate the draft scroll from the per-document chart viewport. Reveal once
