@@ -13,7 +13,9 @@ pub use app_service::{
     AppService, STUB_CHANNEL, ServiceMode, TEXT_CHANNEL, parse_key_value, validate_params,
 };
 pub use device_manager::{DeviceEvent, DeviceManager};
-pub use event_bus::{AppEvent, AppEventKind, EventBus, EventFilter};
+pub use event_bus::{
+    AppEvent, AppEventKind, BoundedRecvError, BoundedSubscription, EventBus, EventFilter,
+};
 pub use facade::{AppFacade, MockFacade, decode_hex};
 pub use janus_core::{
     ConnectParams, DeviceId, DeviceStatus, Direction, Error, LiveSource, Parity, PlotSource,
