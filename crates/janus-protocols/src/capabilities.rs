@@ -271,3 +271,6 @@ impl ReplyMatcher {
         Some(DecodedReply { value })
     }
 }
+
+#[cfg(test)]
+mod typed_command;
