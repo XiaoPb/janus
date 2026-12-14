@@ -198,3 +198,59 @@ fn configuration_bounds() {
         assert_eq!(LineDecoder::new(regex("(a)", fields)).is_ok(), n <= 32);
     }
 }
+
+#[test]
+fn name_and_total_schema_bytes_are_bounded_before_trimming() {
+    for n in [128, 129] {
+        assert_eq!(
+            LineDecoder::new(LineRule::comma(vec![field(
+                Column(0),
+                &format!("a{}", " ".repeat(n - 1)),
+                LineKind::Text
+            )]))
+            .is_ok(),
+            n == 128
+        );
+    }
+    for n in [127, 128] {
+        let mut fields: Vec<_> = (0..63)
+            .map(|i| field(Column(i), &format!("{i:0128}"), LineKind::Text))
+            .collect();
+        fields.push(field(Column(63), &"b".repeat(n), LineKind::Text));
+        assert_eq!(LineDecoder::new(LineRule::comma(fields)).is_ok(), n == 127);
+    }
+}
+
+#[test]
+fn dense_rows_stop_atomically_and_recover() {
+    let mut d = LineDecoder::new(LineRule::comma(
+        (0..255)
+            .map(|i| field(Column(0), &format!("a{i}"), LineKind::Number))
+            .collect(),
+    ))
+    .unwrap();
+    let rows = d.feed_rows(&b"1\n".repeat(32768));
+    assert_eq!(rows.len(), MAX_EVENTS / 255 + 1);
+    assert!(rows[..rows.len() - 1].iter().all(|r| r.len() == 255));
+    assert_eq!(
+        rows.last().unwrap(),
+        &[Diagnostic(CodecError::FrameTooLong)]
+    );
+    assert_eq!(d.feed(b"2\n").len(), 255);
+}
+
+#[test]
+fn projected_text_bytes_checked_before_copying() {
+    let mut d = LineDecoder::new(regex(
+        "(.+)",
+        (0..32)
+            .map(|i| field(Group(1), &format!("a{i}"), LineKind::Text))
+            .collect(),
+    ))
+    .unwrap();
+    assert_eq!(
+        d.feed(format!("{}\n", "a".repeat(MAX_PENDING_BYTES)).as_bytes()),
+        [Diagnostic(CodecError::FrameTooLong)]
+    );
+    assert_eq!(d.feed(b"ok\n").len(), 32);
+}

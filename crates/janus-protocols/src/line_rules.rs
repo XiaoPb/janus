@@ -7,6 +7,11 @@ use crate::{
 use regex::{Regex, RegexBuilder};
 use std::collections::HashSet;
 
+const MAX_NAME_BYTES: usize = 128;
+const MAX_SCHEMA_BYTES: usize = 8192;
+const MAX_EVENTS: usize = 4096;
+const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+
 const MAX_COLUMNS: usize = 256;
 const MAX_PATTERN: usize = 4096;
 const ENGINE_LIMIT: usize = 2 * 1024 * 1024;
@@ -119,9 +124,24 @@ impl LineDecoder {
         if fields.is_empty() {
             return Err(invalid);
         }
+        let mut schema_bytes = match &extractor {
+            Extractor::Literal(s) => s.len(),
+            Extractor::Pattern(r) => r.as_str().len(),
+        };
         let mut aliases = HashSet::new();
         let mut mappings = Vec::with_capacity(fields.len());
         for field in fields {
+            let name_len = match &field.source {
+                LineSource::Name(s) => s.len(),
+                _ => 0,
+            };
+            if field.alias.len() > MAX_NAME_BYTES || name_len > MAX_NAME_BYTES {
+                return Err(invalid);
+            }
+            schema_bytes += field.alias.len() + name_len;
+            if schema_bytes > MAX_SCHEMA_BYTES {
+                return Err(invalid);
+            }
             let index = match (&extractor, field.source) {
                 (Extractor::Literal(_), LineSource::Column(i)) if i < MAX_COLUMNS => i,
                 (Extractor::Pattern(re), LineSource::Group(i))
@@ -160,25 +180,47 @@ impl LineDecoder {
     }
     /// Keep sibling fields together for L2 timestamp and sample grouping.
     pub fn feed_rows(&mut self, bytes: &[u8]) -> Vec<Vec<LineEvent>> {
-        let lines = self
-            .framer
-            .feed_lines(bytes, |body| match std::str::from_utf8(body) {
-                Ok(line) => DecodeEvent::Text(line.to_owned()),
-                Err(_) => DecodeEvent::Diagnostic(CodecError::InvalidUtf8),
-            });
+        // Bound allocations even for dense one-byte records. Keep consuming
+        // the input after overflow so no bytes leak into the next frame.
         let mut rows = Vec::new();
-        for event in lines {
-            let mut out = Vec::new();
-            match event {
-                DecodeEvent::Diagnostic(err) => out.push(LineEvent::Diagnostic(err)),
-                DecodeEvent::Text(line) if !line.is_empty() => self.extract(&line, &mut out),
-                DecodeEvent::Text(_) => {}
-                DecodeEvent::Sample { .. } => {
-                    unreachable!("the framer only returns raw lines or errors")
+        let mut budget = Budget {
+            events: MAX_EVENTS,
+            bytes: MAX_OUTPUT_BYTES,
+        };
+        let mut exhausted = false;
+        for chunk in bytes.chunks(1024) {
+            let lines = self
+                .framer
+                .feed_lines(chunk, |body| match std::str::from_utf8(body) {
+                    Ok(line) => DecodeEvent::Text(line.to_owned()),
+                    Err(_) => DecodeEvent::Diagnostic(CodecError::InvalidUtf8),
+                });
+            for event in lines {
+                if exhausted {
+                    continue;
                 }
-            }
-            if !out.is_empty() {
-                rows.push(out);
+                let mut out = Vec::new();
+                match event {
+                    DecodeEvent::Diagnostic(err) => out.push(LineEvent::Diagnostic(err)),
+                    DecodeEvent::Text(line) if !line.is_empty() => {
+                        if !self.extract(&line, &mut out, &mut budget) {
+                            exhausted = true;
+                        }
+                    }
+                    DecodeEvent::Text(_) => {}
+                    DecodeEvent::Sample { .. } => {
+                        unreachable!("the framer only returns raw lines or errors")
+                    }
+                }
+                if out.len() > budget.events {
+                    exhausted = true;
+                }
+                if exhausted {
+                    rows.push(vec![LineEvent::Diagnostic(CodecError::FrameTooLong)]);
+                } else if !out.is_empty() {
+                    budget.events -= out.len();
+                    rows.push(out);
+                }
             }
         }
         rows
@@ -190,29 +232,54 @@ impl LineDecoder {
             .map(|_| LineEvent::Diagnostic(CodecError::IncompleteFrame))
     }
 
-    fn extract(&self, line: &str, out: &mut Vec<LineEvent>) {
+    fn extract(&self, line: &str, out: &mut Vec<LineEvent>, budget: &mut Budget) -> bool {
+        if self.mappings.len() > budget.events {
+            return false;
+        }
+        let mut values = Vec::with_capacity(self.mappings.len());
         match &self.extractor {
             Extractor::Literal(delim) => {
                 let columns: Vec<_> = line.split(delim).take(MAX_COLUMNS + 1).collect();
                 if columns.len() > MAX_COLUMNS {
                     out.push(LineEvent::Diagnostic(CodecError::InvalidField));
-                    return;
+                    return true;
                 }
                 for mapping in &self.mappings {
-                    out.push(mapping.convert(columns.get(mapping.index).copied()));
+                    values.push(columns.get(mapping.index).copied());
                 }
             }
             Extractor::Pattern(re) => {
                 let Some(captures) = re.captures(line) else {
                     out.push(LineEvent::Unmatched);
-                    return;
+                    return true;
                 };
                 for mapping in &self.mappings {
-                    out.push(mapping.convert(captures.get(mapping.index).map(|m| m.as_str())));
+                    values.push(captures.get(mapping.index).map(|m| m.as_str()));
                 }
             }
         }
+        // Different aliases may intentionally expose one source as text and
+        // number. Charge every projected copy (even overlapping captures)
+        // before allocating any owned output for this row.
+        for (mapping, value) in self.mappings.iter().zip(&values) {
+            let cost = mapping.alias.len()
+                + if mapping.kind == LineKind::Text {
+                    value.unwrap_or_default().len()
+                } else {
+                    0
+                };
+            if cost > budget.bytes {
+                return false;
+            }
+            budget.bytes -= cost;
+        }
+        out.extend(self.mappings.iter().zip(values).map(|(m, v)| m.convert(v)));
+        true
     }
+}
+struct Budget {
+    events: usize,
+    bytes: usize,
 }
 impl Mapping {
     fn convert(&self, raw: Option<&str>) -> LineEvent {
