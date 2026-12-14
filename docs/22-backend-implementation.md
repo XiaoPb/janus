@@ -1,5 +1,7 @@
 # Janus 底层实现与验收
 
+> 历史阶段记录。文中的默认 Mock、仅本机 MQTT 和 TLS 测试桥均描述当时基线；当前统一会话和原生 TLS 记录见 [l0-sessions.md](l0-sessions.md)。
+
 本轮按 L0 传输、L1 解析、L2 服务递进，保持 L3 不直接访问设备或解析原始字节。默认运行仍为 Mock。串口、录制和 TCP 的已验收路径见 [UART 执行记录](21-uart-backend-execution.md)。
 
 | 领域 | 已落地 | 尚未验收或未实现 |

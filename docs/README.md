@@ -1,65 +1,20 @@
-# Janus GPUI 重构文档目录
+# Janus 文档入口
 
-> 本目录集中存放 Janus 从 Tauri/React 重构成 GPUI + Rust 原生应用的全部设计文档。
-> 与 `docs/design-system/`（Arke/arke-ui/Argus 分析）互补：那边讲「可参考什么」，这边讲「Janus 怎么做」。
+开发规则先读 [AGENTS.md](../AGENTS.md)。同一主题以最新可验证的代码和验收记录为准；旧方案不是当前运行行为。
 
----
+| 用途 | 文档 |
+| --- | --- |
+| 上手与运行 | [README](../README.md)、[项目初始化](01-project-setup.md)、[构建打包](12-build-packaging.md) |
+| 产品与交互 | [PRD](prd/PRD.md)、[UI 与原型](design_prototype/ui.md)、[视觉规范](design_prototype/visual-system.md)、[MCP 设计](design_prototype/mcp.md)、[MCP 策略示例](examples/mcp-policy.example.json) |
+| 设计边界 | [分层架构](02-architecture.md)、[传输](03-transport.md)、[协议](04-protocol.md)、[应用服务](05-services.md)、[UI 框架](06-ui-framework.md)、[多语言](08-i18n.md)、[绘图](09-chart.md)、[工具箱](10-tools.md) |
+| 当前通讯实现与验收 | [统一 L0 会话与真实端点记录](l0-sessions.md)。按条区分服务测试、实际通讯和界面验证 |
+| 执行与 UI 验收 | [总计划](../tasks/plan.md)、[任务清单](../tasks/todo.md)、[执行进度](../tasks/execution/implementation-progress.md)、[UI 验收](14-ui-acceptance.md)、[实现边界](15-ui-implementation.md)、[原型差异队列](16-ui-parity-queue.md) |
+| 主题与组件 | [主题执行](17-theme-system-execution.md)、[Tabler Icons](18-tabler-icons.md)、[工具栏审查](18-toolbar-layout-audit.md)、[原生表单](19-native-form-controls.md)、[GPUI Kit 组件审查](20-gpui-kit-component-audit.md) |
+| 诊断记录 | [Windows 窗口材质](windows-material-probe.md)、[Windows UIA 关闭问题](windows-uia-close.md) |
+| 历史参考 | [旧迁移计划](11-migration.md)、[旧主题设想](13-themes.md)、[早期图标方案](07-icons-assets.md)、[早期串口验收](21-uart-backend-execution.md)、[早期后端验收](22-backend-implementation.md) |
 
-## 文档清单
+## 保留和清理
 
-| 编号 | 文档 | 内容 | 何时读 |
-|---|---|---|---|
-| 01 | [01-project-setup.md](01-project-setup.md) | 新建仓库还是原地重构、目录布局、crate 分层、依赖规则 | 开始重构前 |
-| 02 | [02-architecture.md](02-architecture.md) | L0/L1/L2/L3 架构、数据流、边界、错误链 | 定架构时 |
-| 03 | [03-transport.md](03-transport.md) | L0 传输层：串口/BLE/TCP/CSV 回放 | 实现传输时 |
-| 04 | [04-protocol.md](04-protocol.md) | L1 协议层：注册表、PlainText/GH3036/GH3220/Lua/JSON | 实现协议时 |
-| 05 | [05-services.md](05-services.md) | L2 应用服务：AppService、DeviceManager、EventBus、PlotPipeline、SettingsStore | 实现业务中台时 |
-| 06 | [06-ui-framework.md](06-ui-framework.md) | L3 UI：gpui-kit 组合实现 Arke 风格、主题、布局、组件映射 | 实现 UI 时 |
-| 07 | [07-icons-assets.md](07-icons-assets.md) | 图标资源方案：gpui-kit 内置图标、自定义 SVG、应用图标、字体 | 准备资源时 |
-| 08 | [08-i18n.md](08-i18n.md) | 多语言方案：rust-i18n、locale 文件、切换语言、旧翻译迁移 | 做多语言时 |
-| 09 | [09-chart.md](09-chart.md) | 绘图方案：gpui-kit Chart 实时/历史、降采样、必要时接 Argus 核心 | 实现图表时 |
-| 10 | [10-tools.md](10-tools.md) | 工具箱：OTA/产测/回环测速/数据缓冲/脚本批处理 | 实现工具箱时 |
-| 11 | [11-migration.md](11-migration.md) | 旧代码迁移策略：哪些搬走、哪些重写、迁移顺序、checklist | 迁移阶段 |
-| 12 | [12-build-packaging.md](12-build-packaging.md) | 构建、打包、签名、自动更新、与旧 Tauri app 的发布策略 | 发布前 |
-| 13 | [13-themes.md](13-themes.md) | 主题视觉设想（历史参考） | 设计主题时 |
-| 16 | [16-ui-parity-queue.md](16-ui-parity-queue.md) | 原型对齐、实窗证据和独立审查 | 当前优先 |
-| 17 | [17-theme-system-execution.md](17-theme-system-execution.md) | JSON 主题、五种材质、可访问性和逐主题实窗矩阵 | 全部适用原型验收后 |
-| 20 | [20-gpui-kit-component-audit.md](20-gpui-kit-component-audit.md) | 全局原生组件、复用边界、连接单选与验收 | UI 实现与审查 |
-| 21 | [21-uart-backend-execution.md](21-uart-backend-execution.md) | 真实串口首轮接入、COM9/COM10 复测和后续边界 | 后端迁移与验收 |
-| 22 | [22-backend-implementation.md](22-backend-implementation.md) | BLE、MQTT、CSV、RPC 和事件订阅的底层边界与验证 | 底层接入及服务集成 |
-
----
-
-## 两条技术路线
-
-### 路线 A：gpui-kit 风格（推荐快速落地）
-- UI 全用 gpui-kit 组件组合；
-- 主题参考 Arke，但用 gpui-kit `ThemeConfig` 实现；
-- 图表先用 gpui-kit Chart + L2 降采样；
-- 新仓库许可证可独立选择 Apache-2.0。
-
-阅读顺序：
-```
-01 → 02 → 03 → 04 → 05 → 06 → 07 → 08 → 09 → 10 → 11 → 12
-```
-
-### 路线 B：arke-ui 风格（长期可控）
-- 通用组件用 Arke 自研 `arke-ui`；
-- 图表按 12 号文档把 Argus 自研核心接入 arke-ui；
-- 新仓库会继承 AGPL 约束。
-
-阅读顺序：
-```
-01 → 02 → 03 → 04 → 05 →（参考 docs/design-system/18 改 UI）→ 07 → 08 → 09 → 10 → 11 → 12
-```
-
----
-
-## 关键外部参考
-
-- `docs/design-system/21-gpui-kit-vs-arke-ui.md` — gpui-kit 与 arke-ui 的关系澄清
-- `docs/design-system/22-arke-ui-vs-gpui-kit-replace-assessment.md` — 替换 arke-ui 的评估
-- `docs/design-system/23-license-agpl-vs-apache.md` — 许可证影响
-- `docs/design-system/24-gpui-kit-arke-style-mapping.md` — gpui-kit 组合实现 Arke 风格
-- `docs/design-system/25-gpui-kit-chart-vs-argus.md` — gpui-kit Chart 与 Argus 图表对比
-- `docs/design-system/26-janus-restructure-plan.md` — 重构方式与目录框架
+- 保留需求、原型、交互/架构设计、执行计划和可重放的验收记录。旧主题、Remix 图标计划和早期通讯说明保留为历史，不能覆盖当前实现。
+- 本机的 `docs/prd/`、`docs/design_prototype/` 和未跟踪的 `tasks/execution/` 文件包含独有需求及验收素材。它们目前不随 Git 历史备份；迁移或清理前须单独备份并核对。本页指向这些资料供本机阅读。
+- 已移除到不存在的 `docs/design-system/` 的导航和旧双技术路线入口；Arke 是对照参考，Janus 使用 GPUI Kit。未发现可直接删除的重复文档。
