@@ -1,4 +1,5 @@
 use super::*;
+mod capture;
 mod gh;
 pub use gh::{GH_DEFAULT_FPS, GH_FRAME_ID, GhBatch, GhFrame, GhGroup, gh_field_label};
 use janus_protocols::session::{SessionRegistry, StructuredEvent};
@@ -89,6 +90,8 @@ pub struct ProtocolSnapshot {
 
 #[derive(Default)]
 pub(super) struct History {
+    pub(super) csv: Option<crate::protocol_csv::Sink>,
+    profile: Option<Arc<janus_protocols::profile::Profile>>,
     pub(super) last_command: Option<Instant>,
     rows: VecDeque<Arc<ProtocolRecord>>,
     groups: std::collections::BTreeMap<u8, gh::GroupState>,

@@ -634,3 +634,115 @@ fn agc_and_duplicate_algorithm_results_never_overwrite_signals() {
     assert_eq!(rows[0].metadata[1].1, 2.);
     app.disconnect(token.device_id).unwrap();
 }
+
+fn csv_dir() -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "janus-record-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&path).unwrap();
+    path
+}
+fn await_csv(
+    app: &AppService,
+    b: janus_services::StreamBinding,
+) -> janus_services::ProtocolCsvStatus {
+    let end = Instant::now() + WAIT;
+    loop {
+        let status = app.protocol_csv_status(b).unwrap();
+        if status.finished {
+            return status;
+        }
+        assert!(Instant::now() < end);
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn protocol_csv_real_files_per_session_function_and_layout_without_a_plot() {
+    let root = csv_dir();
+    let mut app = AppService::new();
+    let (send, a) = notify_binding(&mut app);
+    let (other, b) = notify_binding(&mut app);
+    assert!(app.start_protocol_csv(a, &root, &[249]).is_err());
+    app.start_protocol_csv(a, &root, &[1, 2]).unwrap();
+    app.start_protocol_csv(b, &root, &[1]).unwrap();
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    assert!(app.unbind_protocol(a).is_err());
+    assert!(app.bind_protocol(a, "plain-text", 1, None).is_err());
+    assert!(app.clear_plot(a.device_id).is_err());
+    send.send(
+        [
+            multi(1, 3, 255, true),
+            multi(2, 5, 7, false),
+            multi(1, 3, 0, false),
+            multi(1, 5, 2, false),
+            multi(1, 3, 3, false),
+            multi(4, 3, 3, false),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    other.send(multi(1, 3, 9, false)).unwrap();
+    wait_rows(&mut app, a, 6);
+    wait_rows(&mut app, b, 1);
+    app.stop_protocol_csv(a).unwrap();
+    app.disconnect(b.device_id).unwrap();
+    let deadline = Instant::now() + WAIT;
+    while app.is_connected(b.device_id) {
+        assert!(Instant::now() < deadline);
+        app.pump();
+        thread::yield_now();
+    }
+    let sa = await_csv(&app, a);
+    let sb = await_csv(&app, b);
+    assert_eq!((sa.error, sb.error), (None, None));
+    assert_eq!(
+        (sa.queued, sa.written, sa.synced, sa.files.len()),
+        (5, 5, 5, 4)
+    );
+    assert_eq!(
+        (sb.queued, sb.written, sb.synced, sb.files.len()),
+        (1, 1, 1, 1)
+    );
+    assert_eq!(sa.by_function[&1], 4);
+    assert_eq!(sa.by_function[&2], 1);
+    let mut frames = vec![];
+    for path in &sa.files {
+        assert!(!sb.files.contains(path));
+        let data = std::fs::read_to_string(path).unwrap();
+        let mut lines = data.lines();
+        assert_eq!(lines.next(), Some("Version: GH3220"));
+        let heads = lines.next().unwrap().split(',').collect::<Vec<_>>();
+        assert_eq!(heads.len(), 136);
+        assert_eq!(heads[1], "FRAME_ID");
+        for line in lines {
+            let cells = line.split(',').collect::<Vec<_>>();
+            assert_eq!(cells.len(), 136);
+            assert_eq!(cells[0], "");
+            if cells[1] == "0" {
+                assert_eq!(cells[6], "0");
+                assert_eq!(cells[2], "");
+            }
+            if cells[1] == "255" {
+                assert_eq!(cells[2], "4");
+            }
+            frames.push(cells[1].parse::<u8>().unwrap());
+        }
+    }
+    frames.sort();
+    assert_eq!(frames, [0, 2, 3, 7, 255]);
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 5);
+    let raw = app.unbind_protocol(a).unwrap();
+    assert!(app.start_protocol_csv(a, &root, &[1]).is_err());
+    assert_eq!(raw.protocol.id, "raw");
+    for path in sa.files.into_iter().chain(sb.files) {
+        std::fs::remove_file(path).unwrap()
+    }
+    std::fs::remove_dir(root).unwrap();
+    app.disconnect(a.device_id).unwrap();
+}

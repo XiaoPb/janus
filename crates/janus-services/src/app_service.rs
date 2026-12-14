@@ -200,7 +200,14 @@ impl PlainStream {
         let codec = match &mut self.codec {
             Session::Structured(codec) => {
                 // Do not fan out high-rate data via the unbounded event bus.
-                codec.feed_into(bytes, |event| self.history.event(&route, time_ms, event));
+                codec.feed_into(bytes, |event| {
+                    if let Some(sink) = &mut self.history.csv
+                        && packet.timestamp >= sink.since
+                    {
+                        sink.offer(&event, time_ms);
+                    }
+                    self.history.event(&route, time_ms, event);
+                });
                 return;
             }
             Session::Rpc(codec) => {
@@ -273,6 +280,7 @@ pub struct AppService {
     pipeline: PlotPipeline,
     recordings: HashMap<DeviceId, crate::recorder::Recorder>,
     recording_epoch: u64,
+    csv_monitors: HashMap<DeviceId, crate::protocol_csv::Monitor>,
     pub(crate) mqtt_views: crate::mqtt_workspace::Views,
     mqtt_sessions: HashMap<DeviceId, mqtt_service::Actor>,
     next_device_id: DeviceId,
@@ -301,6 +309,7 @@ impl AppService {
             pipeline: PlotPipeline::default(),
             recordings: HashMap::new(),
             recording_epoch: 0,
+            csv_monitors: HashMap::new(),
             mqtt_views: Default::default(),
             mqtt_sessions: HashMap::new(),
             next_device_id: 1,
@@ -558,6 +567,7 @@ impl AppService {
     }
 
     pub fn clear_plot(&mut self, device_id: DeviceId) -> Result<u64, Error> {
+        self.require_idle_csv(device_id)?;
         let connection = self
             .connections
             .get_mut(&device_id)
@@ -716,6 +726,9 @@ impl AppService {
                     writer.interrupt(error.to_string());
                 }
                 stream.reset();
+                if let Some(mut sink) = stream.history.csv.take() {
+                    sink.stop(Some("Transport gap"));
+                }
                 stream.history.gap();
                 stream.history.error();
                 self.event_bus.publish(AppEvent::Error { device_id, error });
@@ -812,6 +825,7 @@ impl AppService {
 
 impl Drop for AppService {
     fn drop(&mut self) {
+        self.drain_csv();
         for (_, connection) in self.connections.drain() {
             if let Connection::Mock {
                 stop,

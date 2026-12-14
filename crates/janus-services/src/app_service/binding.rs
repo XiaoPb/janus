@@ -103,6 +103,7 @@ impl AppService {
         codec: Session,
         protocol: &'static ProtocolDescriptor,
     ) -> Result<StreamBinding, Error> {
+        self.require_idle_csv(expected.device_id)?;
         let stream = self.checked_stream(expected)?;
         if !is_line(stream.protocol.id) || !is_line(protocol.id) {
             stream.partial = false;

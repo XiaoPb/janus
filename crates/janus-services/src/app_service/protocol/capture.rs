@@ -1,0 +1,94 @@
+use super::*;
+use crate::{
+    ProtocolCsvStatus,
+    protocol_csv::{Monitor, Sink},
+};
+use janus_protocols::profile::{self, Profile};
+use std::path::Path;
+
+impl AppService {
+    pub fn bind_profile(
+        &mut self,
+        expected: StreamBinding,
+        yaml: &str,
+    ) -> Result<StreamBinding, Error> {
+        self.checked_stream(expected)?;
+        let profile = profile::parse(yaml).map_err(Error::InvalidConfiguration)?;
+        let next = self.bind_protocol(expected, profile.protocol, 1, None)?;
+        self.checked_stream(next)?.history.profile = Some(Arc::new(profile));
+        Ok(next)
+    }
+    pub fn bound_profile(&self, binding: StreamBinding) -> Result<Arc<Profile>, Error> {
+        let history = self.protocol_history(binding)?;
+        if let Some(p) = &history.profile {
+            return Ok(p.clone());
+        }
+        type Cache = std::sync::OnceLock<Result<Arc<Profile>, String>>;
+        static U: Cache = Cache::new();
+        static RPC: Cache = Cache::new();
+        let cache = match binding.protocol.id {
+            "gh-uprotocol" => &U,
+            "gh-rpc" => &RPC,
+            _ => return Err(Error::InvalidConfiguration("no profile for stream".into())),
+        };
+        cache
+            .get_or_init(|| profile::builtin(binding.protocol.id).map(Arc::new))
+            .clone()
+            .map_err(Error::InvalidConfiguration)
+    }
+    pub fn start_protocol_csv(
+        &mut self,
+        binding: StreamBinding,
+        root: &Path,
+        functions: &[u8],
+    ) -> Result<(), Error> {
+        self.require_idle_csv(binding.device_id)?;
+        let profile = self.bound_profile(binding)?;
+        if !self
+            .session_key(binding.device_id)
+            .and_then(|k| self.live_session(k))
+            .is_some_and(|s| s.state == crate::TransportState::Open)
+        {
+            return Err(Error::Disconnected(binding.device_id));
+        }
+        let (sink, monitor) = Sink::start(root, binding, profile, functions)
+            .map_err(|e| Error::Operation(format!("CSV start failed: {:?}", e.kind())))?;
+        self.checked_stream(binding)?.history.csv = Some(sink);
+        self.csv_monitors
+            .retain(|_, m| !m.finished() || self.connections.contains_key(&m.binding.device_id));
+        self.csv_monitors.insert(binding.device_id, monitor);
+        Ok(())
+    }
+    pub fn stop_protocol_csv(&mut self, binding: StreamBinding) -> Result<(), Error> {
+        let stream = self.checked_stream(binding)?;
+        if let Some(mut sink) = stream.history.csv.take() {
+            sink.stop(None)
+        }
+        Ok(())
+    }
+    pub fn protocol_csv_status(&self, binding: StreamBinding) -> Option<ProtocolCsvStatus> {
+        self.csv_monitors
+            .get(&binding.device_id)
+            .filter(|m| m.binding == binding)
+            .map(Monitor::status)
+    }
+    pub(in crate::app_service) fn require_idle_csv(&self, id: DeviceId) -> Result<(), Error> {
+        if self.csv_monitors.get(&id).is_some_and(|m| !m.finished()) {
+            return Err(Error::Operation(
+                "Stop CSV recording and wait for final sync".into(),
+            ));
+        }
+        Ok(())
+    }
+    pub(in crate::app_service) fn drain_csv(&mut self) {
+        for connection in self.connections.values_mut() {
+            if let Connection::Hardware { stream, .. } = connection {
+                stream.history.csv.take();
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && self.csv_monitors.values().any(|m| !m.finished()) {
+            thread::sleep(Duration::from_millis(5))
+        }
+    }
+}

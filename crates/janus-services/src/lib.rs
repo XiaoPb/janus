@@ -63,3 +63,7 @@ pub use mqtt_workspace::{
 
 mod protocol_profiles;
 pub use protocol_profiles::{list_protocol_profiles, load_protocol_profile, save_protocol_profile};
+
+pub mod protocol_csv;
+pub use janus_protocols::profile;
+pub use protocol_csv::ProtocolCsvStatus;
