@@ -581,6 +581,59 @@ fn sample_row(t: Tokens, frame: &FrameCheck) -> Div {
     r
 }
 
+// The same tracks serve both headings and records. Only the byte preview
+// expands, so longer data or translated status text cannot shift the columns.
+fn rx_history_row(t: Tokens, cells: [&str; 5], valid: Option<bool>) -> Div {
+    let [number, time, direction, prefix, status] = cells;
+    let mut r = row().px_1();
+    let mut state = plain(status.to_owned()).w(px(92.)).flex_shrink_0();
+    if let Some(ok) = valid {
+        state = state.text_color(rgb(if ok { t.ok } else { t.danger }));
+    } else {
+        r = r
+            .py_1()
+            .rounded_md()
+            .bg(rgb(t.surface_hover))
+            .text_color(rgb(t.ink_muted));
+    }
+    r.child(plain(number.to_owned()).w(px(34.)).flex_shrink_0())
+        .child(plain(time.to_owned()).w(px(120.)).flex_shrink_0())
+        .child(plain(direction.to_owned()).w(px(60.)).flex_shrink_0())
+        .child(hint(prefix.to_owned(), t).flex_1().min_w_0().truncate())
+        .child(state)
+}
+
+fn rx_record(number: usize, line: &str, lang: Language) -> ([String; 5], bool) {
+    let frame = check_frame(line);
+    let ok = frame.values.is_ok();
+    let mut prefix = line
+        .bytes()
+        .take(12)
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if line.len() > 12 {
+        prefix.push_str(" …");
+    }
+    let status = if ok {
+        wf(lang, "通过", "Passed")
+    } else {
+        wf(lang, "字段异常", "Invalid field")
+    };
+    (
+        [
+            format!("{number:02}"),
+            frame
+                .timestamp
+                .map_or_else(|| "—".to_owned(), |v| v.to_string()),
+            "RX".to_owned(),
+            prefix,
+            status.to_owned(),
+        ],
+        ok,
+    )
+}
+
 // A matching caption is not a binding: the JSON sheet never publishes a source.
 fn uart_demo(sources: &[LiveSource]) -> Option<&LiveSource> {
     let uart = TARGETS.iter().find(|t| t.id == "uart")?;
@@ -852,43 +905,36 @@ pub(super) fn example(
                     )
                     .outline(),
                 );
-            let mut history = panel(t).gap_1().child(
-                row()
-                    .flex_wrap()
-                    .justify_between()
-                    .child(heading(w("固定样本 · S-041", "Fixed sample · S-041")))
-                    .child(hint(mock_status(uart_demo(&sources), lang), t)),
-            );
-            for (i, line) in [BAD, SECOND].into_iter().enumerate() {
-                let frame = check_frame(line);
-                let ok = frame.values.is_ok();
-                let prefix = line
-                    .bytes()
-                    .take(12)
-                    .map(|b| format!("{b:02X}"))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let time = frame
-                    .timestamp
-                    .map_or_else(|| "—".to_owned(), |v| v.to_string());
-                history = history.child(
+            let mut history = panel(t)
+                .gap_1()
+                .child(
                     row()
                         .flex_wrap()
-                        .child(plain(format!("#{:02}   {time} ms   RX", i + 1)))
-                        .child(hint(format!("HEX  {prefix} …"), t))
-                        .child(
-                            plain(if ok {
-                                w("通过", "Passed")
-                            } else {
-                                w("字段异常", "Invalid field")
-                            })
-                            .text_color(rgb(if ok {
-                                t.ok
-                            } else {
-                                t.danger
-                            })),
-                        ),
-                );
+                        .justify_between()
+                        .child(heading(w(
+                            "接收记录 · 固定样本 S-041",
+                            "RX history · Fixed sample S-041",
+                        )))
+                        .child(hint(mock_status(uart_demo(&sources), lang), t)),
+                )
+                .child(rx_history_row(
+                    t,
+                    [
+                        w("序号", "No."),
+                        w("设备时间 · ms", "Device time · ms"),
+                        w("方向", "Direction"),
+                        w("字节前缀 · HEX", "Byte prefix · HEX"),
+                        w("解析状态", "Decode status"),
+                    ],
+                    None,
+                ));
+            for (i, line) in [BAD, SECOND].into_iter().enumerate() {
+                let (cells, ok) = rx_record(i + 1, line, lang);
+                history = history.child(rx_history_row(
+                    t,
+                    cells.each_ref().map(String::as_str),
+                    Some(ok),
+                ));
             }
             body = body.child(history);
             let raw = format!("{BAD}\n");
@@ -1080,6 +1126,30 @@ mod tests {
         assert_eq!(uart_demo(&sources), Some(&uart));
         sources.push(uart);
         assert!(uart_demo(&sources).is_none());
+    }
+    #[test]
+    fn raw_history_keeps_device_time_and_decode_result_in_separate_columns() {
+        let (first, valid) = rx_record(1, BAD, Language::English);
+        assert!(!valid);
+        assert_eq!(
+            first,
+            [
+                "01",
+                "1797143538170",
+                "RX",
+                "7B 22 74 73 22 3A 31 37 39 37 31 34 …",
+                "Invalid field"
+            ]
+        );
+        let (second, valid) = rx_record(2, SECOND, Language::English);
+        assert!(valid);
+        assert_eq!(second[0], "02");
+        assert_eq!(second[1], "1797143538210");
+        assert_eq!(second[4], "Passed");
+        let (short, valid) = rx_record(3, "{}", Language::English);
+        assert!(!valid);
+        assert_eq!(short[1], "—");
+        assert_eq!(short[3], "7B 7D");
     }
     #[test]
     fn raw_status_uses_applied_metadata_not_the_fixture() {
