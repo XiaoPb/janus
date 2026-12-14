@@ -236,3 +236,46 @@ pub fn preview_protocol(config: ProtocolConfig, bytes: &[u8]) -> Result<Protocol
         0,
     )
 }
+
+/// Stream endpoints exposed for protocol editing. Topic-oriented MQTT actors
+/// need an explicit concrete topic and must not masquerade as byte streams.
+impl AppService {
+    pub fn protocol_bindings(&self) -> Vec<StreamBinding> {
+        let mut streams: Vec<_> = self
+            .connections
+            .keys()
+            .filter_map(|&id| {
+                let session = self.live_session(self.session_key(id)?)?;
+                (session.state == crate::TransportState::Open)
+                    .then(|| self.stream_binding(id).ok())
+                    .flatten()
+            })
+            .collect();
+        streams.sort_by_key(|b| b.device_id);
+        streams
+    }
+    pub fn protocol_catalog(&self) -> &'static [janus_protocols::ProtocolDescriptor] {
+        SessionRegistry::DESCRIPTORS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn text_bytes_can_evict_history_long_before_the_record_limit() {
+        let mut history = History::default();
+        for i in 0..24 {
+            history.record(
+                "serial/rx",
+                i,
+                vec![],
+                vec![("s".into(), "x".repeat(65536))],
+            );
+        }
+        assert!(history.used <= 1 << 20);
+        assert!(history.rows.len() < 16);
+        assert_eq!(history.rows.back().unwrap().seq, 24);
+        assert_eq!(history.stats.dropped + history.rows.len() as u64, 24);
+    }
+}

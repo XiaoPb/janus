@@ -63,6 +63,12 @@ fn tcp_commands_and_two_bindings_are_isolated() {
     let two = app
         .bind_protocol_config(app.stream_binding(b).unwrap(), comma())
         .unwrap();
+    assert_eq!(app.protocol_bindings(), [one, two]);
+    assert!(
+        app.protocol_catalog()
+            .iter()
+            .any(|p| p.id == "gh-uprotocol")
+    );
     let mut bad = comma();
     bad.version = 10;
     assert!(app.bind_protocol_config(one, bad).is_err());
@@ -117,4 +123,26 @@ fn tcp_commands_and_two_bindings_are_isolated() {
     app.disconnect(a).unwrap();
     assert!(app.send_command(version).is_err());
     app.disconnect(b).unwrap();
+}
+
+#[test]
+fn named_regex_keeps_the_same_row_and_rejects_invalid_configuration() {
+    let config = |pattern: &str| ProtocolConfig {
+        id: "line-regex".into(),
+        version: 1,
+        line: Some(LineRule::Regex {
+            pattern: pattern.into(),
+            fields: vec![LineField {
+                source: LineSource::Name("t".into()),
+                alias: "temperature".into(),
+                kind: LineKind::Number,
+            }],
+        }),
+    };
+    let snapshot =
+        preview_protocol(config("^T=(?<t>-?[0-9.]+)$"), b"ignored\nT=-10.5\r\nT=4\n").unwrap();
+    assert_eq!(snapshot.unmatched, 1);
+    assert_eq!(snapshot.records[0].fields, [("temperature".into(), -10.5)]);
+    assert_eq!(snapshot.records[1].fields, [("temperature".into(), 4.)]);
+    assert!(preview_protocol(config("^("), b"").is_err());
 }
