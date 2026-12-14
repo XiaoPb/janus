@@ -59,6 +59,7 @@ fn rpc_integer_round_trip_layout_and_crash_tail_salvage() {
     sink.stop(None);
     let result = finish(&m);
     assert_eq!((result.files.len(), result.synced), (2, 2));
+    assert_eq!(result.missing_function, 1);
     let original = fs::read_to_string(&result.files[0]).unwrap();
     let cells = original
         .lines()
@@ -133,4 +134,42 @@ fn missing_directory_after_start_reports_failure_without_publish() {
     assert!(result.error.is_some());
     assert!(result.files.is_empty());
     assert_eq!(result.first_gap, Some(1));
+}
+#[test]
+fn absolute_delta_and_fragment_flags_do_not_change_layout() {
+    let absolute = layout_3220(3, 7, 3);
+    assert_eq!(absolute, layout_3220(3, 7, 1));
+    assert_eq!(absolute, layout_3220(3, 7, 1 | 0x38));
+    assert_ne!(absolute, layout_3220(3, 7, 5));
+    assert_ne!(absolute, layout_3220(3, 3, 1));
+    assert_ne!(absolute, layout_3220(5, 7, 1));
+}
+
+#[test]
+fn late_collision_is_publication_failure_not_an_invented_gap() {
+    let dir = temp("publish");
+    let (mut sink, m) = Sink::start(&dir, binding(), profile(), &[1]).unwrap();
+    sink.offer(&row(5), 0);
+    let start = Instant::now();
+    while m.status().written == 0 {
+        assert!(start.elapsed() < Duration::from_secs(3));
+        thread::yield_now()
+    }
+    let partial = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    let final_path = partial.with_extension("");
+    File::create_new(&final_path)
+        .unwrap()
+        .write_all(b"prior")
+        .unwrap();
+    sink.stop(None);
+    let status = finish(&m);
+    assert_eq!(status.synced, 1);
+    assert!(status.publish_failed);
+    assert!(status.error.is_some());
+    assert_eq!(status.first_gap, None);
+    assert_eq!(fs::read(&final_path).unwrap(), b"prior");
+    assert_eq!(fs::read_to_string(&partial).unwrap().lines().count(), 3);
+    fs::remove_file(final_path).unwrap();
+    fs::remove_file(partial).unwrap();
+    fs::remove_dir(dir).unwrap();
 }

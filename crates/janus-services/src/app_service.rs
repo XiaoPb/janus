@@ -752,7 +752,7 @@ impl AppService {
                 }
                 stream.reset();
                 if let Some(mut sink) = stream.history.csv.take() {
-                    sink.stop(Some("Transport gap"));
+                    sink.transport_gap();
                 }
                 stream.history.transactions.cancel();
                 stream.history.gap();

@@ -34,7 +34,11 @@ pub struct ProtocolCsvStatus {
     pub written: u64,
     pub synced: u64,
     pub unmapped: u64,
+    /// No ID: never silently group as ADT. No file is created.
+    pub missing_function: u64,
+    /// Earliest selected row not known durable. None for a publication-only failure.
     pub first_gap: Option<u64>,
+    pub publish_failed: bool,
     pub error: Option<String>,
     pub files: Vec<PathBuf>,
     pub by_function: BTreeMap<u8, u64>,
@@ -180,6 +184,14 @@ impl Sink {
             s.error.get_or_insert_with(|| reason.into());
         }
     }
+    pub fn transport_gap(&mut self) {
+        self.stop(None);
+        self.state
+            .lock()
+            .unwrap()
+            .error
+            .get_or_insert_with(|| "Transport gap; loss unknown".into());
+    }
     pub fn offer(&mut self, event: &StructuredEvent, ms: u64) {
         if self.tx.is_none() {
             return;
@@ -187,12 +199,17 @@ impl Sink {
         let (id, layout) = match event {
             StructuredEvent::GhSample(s) => (
                 s.function_id,
-                u64::from(s.header.channel_mask)|(u64::from(s.header.data_type)<<32)
-             // Splice sequence and final-fragment bits are not layout changes.
-             |(u64::from(s.header.package_type & !0x38)<<40),
+                layout_3220(
+                    s.header.channel_mask,
+                    s.header.data_type,
+                    s.header.package_type,
+                ),
             ),
             StructuredEvent::RpcSample(s) => {
-                let Some(id) = s.id else { return };
+                let Some(id) = s.id else {
+                    self.state.lock().unwrap().missing_function += 1;
+                    return;
+                };
                 (
                     id,
                     u64::from_le_bytes([
@@ -246,6 +263,10 @@ impl Drop for Sink {
         self.stop(None)
     }
 }
+// Exclude absolute/delta, splice sequence and final-fragment flags.
+fn layout_3220(mask: u32, data_type: u8, package_type: u8) -> u64 {
+    u64::from(mask) | (u64::from(data_type) << 32) | (u64::from(package_type & !0x3a) << 40)
+}
 fn header_for(p: &janus_protocols::csv_projection::ColumnPlan) -> io::Result<String> {
     if !(1..=512).contains(&p.columns.len()) || !(1..=1024).contains(&p.data_start_row) {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -286,18 +307,23 @@ struct Segment {
     segment: u32,
     size: u64,
     pending: u64,
+    first_pending: Option<u64>,
 }
 impl Segment {
     fn flush(&mut self, state: &Shared) -> io::Result<()> {
         self.writer.flush()?;
         self.writer.get_ref().sync_all()?;
         state.lock().unwrap().synced += std::mem::take(&mut self.pending);
+        self.first_pending = None;
         Ok(())
     }
-    fn publish(mut self, state: &Shared) -> io::Result<()> {
-        self.flush(state)?;
+    fn publish(self, state: &Shared) -> io::Result<()> {
+        debug_assert_eq!(self.pending, 0);
         drop(self.writer);
-        naming::publish(&self.partial, &self.final_path)?;
+        if let Err(error) = naming::publish(&self.partial, &self.final_path) {
+            state.lock().unwrap().publish_failed = true;
+            return Err(error);
+        }
         state.lock().unwrap().files.push(self.final_path);
         Ok(())
     }
@@ -311,6 +337,12 @@ struct Worker {
     open: BTreeMap<u8, Segment>,
 }
 impl Worker {
+    fn close(&mut self, id: u8) -> io::Result<()> {
+        // Keep the segment registered until sync succeeds: interleaved streams
+        // can make the lowest non-durable row smaller than synced+1.
+        self.open.get_mut(&id).unwrap().flush(&self.state)?;
+        self.open.remove(&id).unwrap().publish(&self.state)
+    }
     fn write(&mut self, row: Row) -> io::Result<()> {
         let mut line = String::new();
         for (i, v) in row.cells.iter().enumerate() {
@@ -328,12 +360,12 @@ impl Worker {
             .is_none_or(|s| s.layout != row.layout || s.size + line.len() as u64 > ROTATE)
         {
             let mut next = 1;
-            if let Some(old) = self.open.remove(&row.id) {
+            if let Some(old) = self.open.get(&row.id) {
                 next = old
                     .segment
                     .checked_add(1)
                     .ok_or_else(|| io::Error::other("CSV segment exhausted"))?;
-                old.publish(&self.state)?;
+                self.close(row.id)?;
             }
             if self.state.lock().unwrap().files.len() + self.open.len() >= MAX_FILES {
                 return Err(io::Error::other("segment limit"));
@@ -360,6 +392,7 @@ impl Worker {
                     segment: r.segment,
                     size: header.len() as u64,
                     pending: 0,
+                    first_pending: None,
                 },
             );
         }
@@ -369,6 +402,7 @@ impl Worker {
         file.pending += 1;
         let mut s = self.state.lock().unwrap();
         s.written += 1;
+        file.first_pending.get_or_insert(s.written);
         *s.by_function.entry(row.id).or_default() += 1;
         Ok(())
     }
@@ -389,8 +423,8 @@ impl Worker {
                 deadline = Instant::now() + Duration::from_secs(1);
             }
         }
-        for file in std::mem::take(&mut self.open).into_values() {
-            file.publish(&self.state)?;
+        while let Some(&id) = self.open.keys().next() {
+            self.close(id)?;
         }
         Ok(())
     }
@@ -399,8 +433,19 @@ impl Worker {
         let mut s = self.state.lock().unwrap();
         s.active = false;
         if let Err(e) = result {
-            s.error = Some(format!("CSV I/O: {:?}", e.kind()));
-            s.first_gap = Some(s.synced + 1);
+            let stage = if s.publish_failed {
+                "publication"
+            } else {
+                "I/O"
+            };
+            s.error = Some(format!("CSV {stage}: {:?}", e.kind()));
+            s.first_gap = self
+                .open
+                .values()
+                .filter_map(|file| file.first_pending)
+                .chain(s.first_gap)
+                .chain((s.written < s.queued).then_some(s.written + 1))
+                .min();
         }
         s.finished = true;
     }
