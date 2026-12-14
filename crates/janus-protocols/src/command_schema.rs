@@ -61,6 +61,7 @@ pub enum RowState {
     Query,
     Preview,
     Register,
+    Sampling,
     Unavailable,
     Receive,
     Local,
@@ -273,6 +274,55 @@ impl WorkspaceSchema {
                     .count();
                 if row.state == RowState::Receive && buttons != 0 {
                     return Err(fail("Receive-only rows cannot declare a button"));
+                }
+                if row.state == RowState::Sampling {
+                    let fields = &row.controls;
+                    let valid = match (
+                        chip,
+                        row.id.as_str(),
+                        row.capability.as_deref(),
+                        fields.as_slice(),
+                    ) {
+                        (
+                            Chip::Gh3220,
+                            "start",
+                            Some("gh3220.start"),
+                            [label, slots, func, action],
+                        ) => {
+                            label.widget == Widget::Label
+                                && slots.widget == Widget::Combobox
+                                && slots.id == "slot_en"
+                                && slots.bind.as_deref() == Some("slot_en")
+                                && slots.options.iter().map(|o| o.value).eq(0..8)
+                                && func.id == "func_mask"
+                                && func.options_from.as_deref() == Some("protocol_functions")
+                                && action.widget == Widget::Button
+                        }
+                        (Chip::Gh3220, "stop", Some("gh3220.stop"), [label, func, action]) => {
+                            label.widget == Widget::Label
+                                && func.widget == Widget::ReadOnly
+                                && func.id == "func_mask"
+                                && func.source.is_none()
+                                && action.widget == Widget::Button
+                        }
+                        (
+                            Chip::Gh3220,
+                            "work_mode",
+                            Some("gh3220.work_mode"),
+                            [mode, func, action],
+                        ) => {
+                            mode.widget == Widget::Combobox
+                                && mode.id == "mode"
+                                && mode.options.iter().map(|o| o.value).eq(0..7)
+                                && func.id == "func_mask"
+                                && func.options_from.as_deref() == Some("protocol_functions")
+                                && action.widget == Widget::Button
+                        }
+                        _ => false,
+                    };
+                    if !valid {
+                        return Err(fail("Unexpected sampling action or control layout"));
+                    }
                 }
                 if row.state == RowState::Register {
                     let read = match (chip, row.id.as_str(), row.capability.as_deref()) {

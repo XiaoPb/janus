@@ -6,6 +6,8 @@ use gpui_kit::{Anchor, component::popover::Popover};
 mod function_picker;
 #[path = "register_form.rs"]
 mod register_form;
+#[path = "sampling_form.rs"]
+mod sampling_form;
 use janus_services::command_schema::{self, CommandRow, Control, Page, RowState, Widget};
 
 fn tr(en: bool, zh: &str, english: &str) -> String {
@@ -190,7 +192,10 @@ fn activate(
     let Some(command) = r.capability.as_deref() else {
         return;
     };
-    let register = register_form::allowed(r, &profile, app.service.can_prepare_gh3220(b));
+    let gate = app.service.can_prepare_gh3220(b);
+    let started = app.service.gh3220_started_mask(b);
+    let register = register_form::allowed(r, &profile, gate)
+        || sampling_form::allowed(r, &profile, gate, started);
     let en = app.language == Language::English;
     let Some(tab) = app.protocol_panel.live.desk.lookup(id) else {
         return;
@@ -203,7 +208,14 @@ fn activate(
         q.reset();
         q.focus = Some(&r.id);
         let prepared = if register {
-            register_form::draft(q, r, en, cx).and_then(|cmd| {
+            let draft = if r.state == RowState::Sampling {
+                sampling_form::draft(q, r, en, started, |ids| {
+                    app.service.protocol_function_mask(b, ids).ok()
+                })
+            } else {
+                register_form::draft(q, r, en, cx)
+            };
+            draft.and_then(|cmd| {
                 app.service
                     .prepare_gh3220(b, &cmd)
                     .map_err(|e| e.to_string())
@@ -246,6 +258,7 @@ struct Form<'a> {
     t: Tokens,
     blocked: bool,
     register_allowed: bool,
+    started: Option<u32>,
 }
 impl Form<'_> {
     fn control(
@@ -261,7 +274,10 @@ impl Form<'_> {
         let label = tr(self.en, &c.label, &c.label_en);
         let field = div().flex_1().min_w(px(132.));
         let ident = format!("schema-{id}-{}-{k}", binding.generation);
-        if c.widget == Widget::Combobox && c.options_from.as_deref() == Some("protocol_functions") {
+        if c.widget == Widget::Combobox
+            && (c.options_from.as_deref() == Some("protocol_functions")
+                || (r.state == RowState::Sampling && c.id == "slot_en"))
+        {
             return field.child(function_picker::picker(self.tab, r, c, self.en, cx));
         }
         match c.widget {
@@ -324,8 +340,13 @@ impl Form<'_> {
                     ),
             ),
             Widget::ReadOnly => {
-                if let Some(value) = readout(q, r, c, self.last.as_ref(), self.p.protocol, self.en)
-                {
+                let value = if r.state == RowState::Sampling && r.id == "stop" {
+                    self.started
+                        .map(|mask| function_picker::summary(self.p.protocol, mask, self.en))
+                } else {
+                    readout(q, r, c, self.last.as_ref(), self.p.protocol, self.en)
+                };
+                if let Some(value) = value {
                     let text = format!("{label} · {value}");
                     field.child(
                         Button::new(ident)
@@ -361,11 +382,18 @@ impl Form<'_> {
         let id = self.tab.id;
         let binding = self.tab.lease.binding;
         let q = &self.tab.queries;
-        let register = register_form::allowed(r, self.p, self.register_allowed);
+        let register = register_form::allowed(r, self.p, self.register_allowed)
+            || sampling_form::allowed(r, self.p, self.register_allowed, self.started);
         let enabled = register || q.eligible(r, self.p);
         let mut middle = row().flex_1().flex_wrap().min_w(px(144.));
         let mut actions = row().flex_wrap().justify_end();
-        let note = if !enabled && r.state == RowState::Register {
+        let note = if !enabled && r.state == RowState::Sampling {
+            Some(tr(
+                self.en,
+                "请检查当前连接、采样状态和可用功能",
+                "Check connection, sampling state and available functions.",
+            ))
+        } else if !enabled && r.state == RowState::Register {
             Some(tr(
                 self.en,
                 "此连接或配置不允许寄存器操作",
@@ -541,6 +569,7 @@ pub(in crate::pages::protocols::live::workspace) fn render(
         t,
         blocked,
         register_allowed: app.service.can_prepare_gh3220(binding),
+        started: app.service.gh3220_started_mask(binding),
     };
     if let Some(page) = schema.pages.get(tab.queries.page) {
         for r in &page.rows {

@@ -74,12 +74,13 @@ pub(super) struct Picker {
     binding: StreamBinding,
     app: WeakEntity<JanusApp>,
     selected: Vec<u8>,
+    slots: Option<&'static [command_schema::Choice]>,
     en: bool,
 }
 pub(super) fn picker(
     tab: &Tab,
     r: &CommandRow,
-    c: &Control,
+    c: &'static Control,
     en: bool,
     cx: &mut Context<JanusApp>,
 ) -> Picker {
@@ -92,6 +93,7 @@ pub(super) fn picker(
         .unwrap_or_default();
     Picker {
         id: tab.id,
+        slots: (r.state == RowState::Sampling && c.id == "slot_en").then_some(c.options.as_slice()),
         field,
         page: tab.queries.page,
         binding: tab.lease.binding,
@@ -109,6 +111,7 @@ impl RenderOnce for Picker {
             binding,
             app,
             selected,
+            slots,
             en,
         } = self;
         let catalog = function_mask::choices(binding.protocol.id);
@@ -119,7 +122,14 @@ impl RenderOnce for Picker {
             ),
             cx,
             move |w, cx: &mut Context<Local>| {
-                let items = SearchableVec::new(
+                let items = SearchableVec::new(if let Some(opts) = slots {
+                    opts.iter()
+                        .map(|o| Item {
+                            id: o.value as u8,
+                            title: tr(en, &o.label, &o.label_en).into(),
+                        })
+                        .collect::<Vec<_>>()
+                } else {
                     catalog
                         .iter()
                         .map(|o| {
@@ -133,8 +143,8 @@ impl RenderOnce for Picker {
                                 },
                             }
                         })
-                        .collect::<Vec<_>>(),
-                );
+                        .collect::<Vec<_>>()
+                });
                 let state = cx.new(|cx| {
                     ComboboxState::new(items, vec![], w, cx)
                         .multiple(true)
@@ -156,10 +166,15 @@ impl RenderOnce for Picker {
                             }) else {
                                 return;
                             };
-                            let result =
-                                app.service.protocol_function_mask(tab.lease.binding, &ids);
+                            let valid = if slots.is_some() {
+                                ids.iter().all(|id| *id < 8)
+                            } else {
+                                app.service
+                                    .protocol_function_mask(tab.lease.binding, &ids)
+                                    .is_ok()
+                            };
                             if let Some(tab) = app.protocol_panel.live.desk.lookup(id) {
-                                if result.is_ok() {
+                                if valid {
                                     tab.queries.replace_functions(field.clone(), ids);
                                 } else {
                                     tab.queries.reset();
@@ -183,8 +198,16 @@ impl RenderOnce for Picker {
                 .cleanable(true)
                 .highlight_matches(true)
                 .disabled(catalog.is_empty())
-                .placeholder(tr(en, "可选协议功能", "Protocol functions"))
-                .search_placeholder(tr(en, "搜索协议功能", "Search protocol functions"))
+                .placeholder(if slots.is_some() {
+                    tr(en, "默认槽位", "Default slots")
+                } else {
+                    tr(en, "可选协议功能", "Protocol functions")
+                })
+                .search_placeholder(if slots.is_some() {
+                    tr(en, "搜索槽位", "Search slots")
+                } else {
+                    tr(en, "搜索协议功能", "Search protocol functions")
+                })
                 .menu_width(px(290.))
                 .menu_max_h(px(258.))
                 .w_full()
