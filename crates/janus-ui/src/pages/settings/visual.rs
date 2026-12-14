@@ -41,16 +41,32 @@ pub(super) fn rail_width(viewport: Pixels) -> Pixels {
         px(208.)
     }
 }
+fn category_target(index: usize, key: &str) -> Option<usize> {
+    let last = SECTIONS.len() - 1;
+    match key {
+        "up" => Some(index.saturating_sub(1)),
+        "down" => Some((index + 1).min(last)),
+        "home" => Some(0),
+        "end" => Some(last),
+        _ => None,
+    }
+}
 #[inline(never)]
 pub(super) fn rail(
     locale: &'static str,
     t: Tokens,
-    state: &Drafts,
+    prefs: &Preferences,
     viewport_width: Pixels,
     cx: &mut Cx<'_>,
 ) -> Div {
     use gpui_kit::component::tooltip::Tooltip;
     let compact = compact_rail(viewport_width);
+    let state = &prefs.state;
+    // Keep the same handles after reflow. The whole list is one Tab stop;
+    // navigation keys are local to these items, never the settings editors.
+    let handles = prefs
+        .category_focus
+        .get_or_init(|| std::array::from_fn(|_| cx.focus_handle()));
     let mut nav = div()
         .flex()
         .flex_col()
@@ -84,13 +100,26 @@ pub(super) fn rail(
             .role(Role::Tab)
             .aria_selected(selected)
             .aria_label(title)
+            .track_focus(&handles[i])
             .tab_index(0)
+            .tab_stop(selected)
             .cursor_pointer()
             .hover(move |s| s.bg(rgb(t.surface_hover)))
             .focus_visible(move |s| s.border_color(rgb(t.focus_ring())))
             .on_click(cx.listener(move |app, _, _, cx| select(app, section, cx)))
-            .on_key_down(cx.listener(move |app, event: &KeyDownEvent, _, cx| {
-                if active_key(event) {
+            .on_key_down(cx.listener(move |app, event: &KeyDownEvent, window, cx| {
+                if app.searching || event.keystroke.modifiers != Modifiers::default() {
+                    return;
+                }
+                if let Some(to) = category_target(i, &event.keystroke.key) {
+                    if to != i {
+                        select(app, SECTIONS[to], cx);
+                        if let Some(handles) = app.preferences.category_focus.get() {
+                            handles[to].focus(window, cx);
+                        }
+                    }
+                    cx.stop_propagation();
+                } else if active_key(event) {
                     select(app, section, cx);
                     cx.stop_propagation()
                 }
@@ -1450,7 +1479,20 @@ mod material_tests {
 
 #[cfg(test)]
 mod rail_tests {
-    use super::{px, rail_width};
+    use super::{SECTIONS, category_target, px, rail_width};
+    #[test]
+    fn categories_clamp_and_do_not_consume_editor_keys() {
+        let last = SECTIONS.len() - 1;
+        assert_eq!(category_target(0, "up"), Some(0));
+        assert_eq!(category_target(last, "down"), Some(last));
+        assert_eq!(category_target(1, "home"), Some(0));
+        assert_eq!(category_target(1, "end"), Some(last));
+        assert_eq!(category_target(1, "down"), Some(2));
+        assert_eq!(category_target(2, "up"), Some(1));
+        for key in ["tab", "left", "right", "escape", "a"] {
+            assert_eq!(category_target(1, key), None);
+        }
+    }
 
     #[test]
     fn settings_rail_uses_logical_window_breakpoint_in_both_directions() {

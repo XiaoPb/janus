@@ -166,6 +166,36 @@ pub(crate) fn exercise(app: &Entity<JanusApp>, window: &mut Window, cx: &mut App
                 cx.notify();
             });
             draw(window, cx);
+            if route == Route::Settings {
+                app.update(cx, |m, cx| {
+                    assert!(m.preferences.smoke_select_category(0));
+                    cx.notify();
+                });
+                draw(window, cx);
+                app.read(cx)
+                    .preferences
+                    .smoke_category_focus(0)
+                    .focus(window, cx);
+                draw(window, cx);
+                for (key, expected) in [
+                    ("up", 0),
+                    ("down", 1),
+                    ("end", 7),
+                    ("down", 7),
+                    ("up", 6),
+                    ("home", 0),
+                ] {
+                    press(window, cx, key);
+                    let m = app.read(cx);
+                    assert_eq!(m.route, route);
+                    assert!(
+                        m.preferences
+                            .smoke_category_focus(expected)
+                            .is_focused(window)
+                    );
+                }
+                eprintln!("JANUS_SETTINGS_KEYS focus=ok bounds=ok outer_compact={compact}");
+            }
             app.read(cx).input.tab.clone().focus(window, cx);
             draw(window, cx);
             let tabs = app.read(cx).tabs();

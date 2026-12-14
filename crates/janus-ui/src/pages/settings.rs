@@ -47,6 +47,7 @@ pub struct Preferences {
     version_copied: bool,
     summary: bool,
     about_scroll: ScrollHandle,
+    category_focus: std::cell::OnceCell<[FocusHandle; SECTIONS.len()]>,
     diagnostic_focus: std::cell::OnceCell<FocusHandle>,
     transfer: Option<&'static str>,
     license: bool,
@@ -225,6 +226,10 @@ impl Preferences {
     }
     pub fn applied(&self) -> &Values {
         &self.state.applied
+    }
+    pub(crate) fn smoke_category_focus(&self, index: usize) -> FocusHandle {
+        assert_eq!(self.state.section, SECTIONS[index]);
+        self.category_focus.get().expect("settings rendered")[index].clone()
     }
     pub(crate) fn smoke_select_category(&mut self, index: usize) -> bool {
         let Some(section) = SECTIONS.get(index) else {
@@ -463,7 +468,7 @@ pub fn render(
     let v = &state.draft;
     let section = state.section;
     // The page receives applied tokens; never blend draft opacity twice.
-    let nav = visual::rail(locale, *t, state, viewport_width, cx);
+    let nav = visual::rail(locale, *t, prefs, viewport_width, cx);
     let mut body = if matches!(section, Terminal | Connection | Plot | Storage) {
         visual::group(t)
     } else {
