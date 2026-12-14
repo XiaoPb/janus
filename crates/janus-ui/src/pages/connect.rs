@@ -17,7 +17,7 @@ mod models;
 pub(super) use models::BAUD_RATES;
 
 use gpui_kit::{
-    AnyElement, IntoElement, ParentElement, Styled, component::button::Button,
+    AnyElement, InteractiveElement, IntoElement, ParentElement, Styled, component::button::Button,
     component::label::Label, div, rgb,
 };
 use janus_services::{ConnectParams, SerialPortInfo};
@@ -245,6 +245,7 @@ fn port_row(
     // 用这一行右侧的「连接」按钮承担：按钮先 `select_port` 再 `connect_port`，
     // 效果等价于选中该端口并连接。选中态由左侧强调色描边与底色表示。
     div()
+        .id(format!("live-uart-port-{port_name}"))
         .flex()
         .items_center()
         .gap_3()
@@ -355,6 +356,7 @@ fn recent_card(
         let target = apply_recent(&current, &entry);
         list = list.child(
             div()
+                .id(("live-uart-recent", index))
                 .flex()
                 .items_center()
                 .justify_between()

@@ -30,6 +30,14 @@ pub struct Labels {
     pub stop_bits: String,
 }
 
+// GPUI Label defaults to a call-site ID. These rows share one render site.
+const FRAME_IDS: [&str; 4] = [
+    "connect-baud-rate",
+    "connect-data-bits",
+    "connect-parity",
+    "connect-stop-bits",
+];
+
 /// One labelled row of segmented choices.
 struct OptionRow {
     id: &'static str,
@@ -60,7 +68,7 @@ impl OptionRow {
                 .w(px(76.))
                 .text_sm()
                 .text_color(rgb(tokens.ink_muted))
-                .child(Label::new(self.label)),
+                .child(Label::new(self.label).id(self.id)),
         );
         for (index, (text, on_pick)) in self.choices.into_iter().enumerate() {
             let button = Button::new(ElementId::Name(format!("{}-{index}", self.id).into()))
@@ -103,7 +111,7 @@ pub fn frame_rows(
 ) -> Vec<Div> {
     let bauds = BAUD_RATES.iter().fold(
         OptionRow::new(
-            "connect-baud-rate",
+            FRAME_IDS[0],
             labels.baud_rate.clone(),
             index_of(&BAUD_RATES, params.baud_rate),
         ),
@@ -114,7 +122,7 @@ pub fn frame_rows(
     );
     let widths = DATA_BIT_OPTIONS.iter().fold(
         OptionRow::new(
-            "connect-data-bits",
+            FRAME_IDS[1],
             labels.data_bits.clone(),
             index_of(&DATA_BIT_OPTIONS, params.data_bits),
         ),
@@ -125,7 +133,7 @@ pub fn frame_rows(
     );
     let parities = PARITY_OPTIONS.iter().fold(
         OptionRow::new(
-            "connect-parity",
+            FRAME_IDS[2],
             labels.parity.clone(),
             index_of(&PARITY_OPTIONS, params.parity),
         ),
@@ -139,7 +147,7 @@ pub fn frame_rows(
     );
     let stops = STOP_BIT_OPTIONS.iter().fold(
         OptionRow::new(
-            "connect-stop-bits",
+            FRAME_IDS[3],
             labels.stop_bits.clone(),
             index_of(&STOP_BIT_OPTIONS, params.stop_bits),
         ),
@@ -169,6 +177,22 @@ pub enum FrameField {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_accessibility_ids_do_not_collide_with_other_rows_or_choices() {
+        let mut ids = std::collections::HashSet::new();
+        for (id, count) in FRAME_IDS.into_iter().zip([
+            BAUD_RATES.len(),
+            DATA_BIT_OPTIONS.len(),
+            PARITY_OPTIONS.len(),
+            STOP_BIT_OPTIONS.len(),
+        ]) {
+            assert!(ids.insert(id.to_owned()));
+            for i in 0..count {
+                assert!(ids.insert(format!("{id}-{i}")));
+            }
+        }
+    }
 
     #[test]
     fn frame_fields_carry_their_own_value() {

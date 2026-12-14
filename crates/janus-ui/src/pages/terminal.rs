@@ -695,6 +695,7 @@ fn line_row(line: &TerminalLine, tokens: &Tokens) -> AnyElement {
         }
     };
     div()
+        .id(("live-uart-line", line.seq))
         .flex()
         .items_start()
         .gap_2()
