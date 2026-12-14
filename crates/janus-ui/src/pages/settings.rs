@@ -158,6 +158,18 @@ impl Preferences {
         }
     }
 
+    pub(crate) fn stage_material(&mut self, index: usize, high: bool, legacy: bool) -> bool {
+        if !self.memory_only || !self.stage_scene("settings") {
+            return false;
+        }
+        for v in [&mut self.state.applied, &mut self.state.draft] {
+            v.material = index;
+            v.contrast = high;
+            v.native_acrylic = !legacy && index == 2;
+        }
+        true
+    }
+
     pub fn stage_scene(&mut self, scene: &str) -> bool {
         self.state.section = match scene {
             "settings" | "settings-custom" => Appearance,

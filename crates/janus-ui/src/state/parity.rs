@@ -14,6 +14,7 @@ enum Fixture {
     Tool,
     RecordSessions,
     Setting(usize),
+    Material(usize, bool, bool),
 }
 
 fn fixture(id: &str) -> Option<Fixture> {
@@ -57,7 +58,15 @@ fn fixture(id: &str) -> Option<Fixture> {
         "settings-shortcuts" => Setting(6),
         "settings-about" => Setting(7),
         "settings-custom" => Setting(0),
-        _ => return None,
+        "settings-material-acrylic-legacy" => Material(2, false, true),
+        _ => {
+            let slug = id.strip_prefix("settings-material-")?;
+            let name = slug.strip_suffix("-hc").unwrap_or(slug);
+            let index = ["solid", "mica", "acrylic", "mica-alt", "glass"]
+                .iter()
+                .position(|&item| item == name)?;
+            Material(index, slug != name, false)
+        }
     })
 }
 
@@ -132,6 +141,25 @@ pub(crate) fn stage(
             app.goto(Route::Tools);
             app.toolbox.stage_scene(id, window, cx)
         }
+        Fixture::Material(index, high, legacy) => {
+            app.goto(Route::Settings);
+            let ready = app.preferences.stage_material(index, high, legacy);
+            let view = cx.entity().downgrade();
+            window.on_next_frame(move |window, cx| {
+                let _ = view.update(cx, |model, _| {
+                    let prefs = &model.preferences;
+                    let values = prefs.appearance_for(model.route);
+                    let resolution = prefs.backdrop.current(values.material, values.contrast);
+                    let size = window.viewport_size();
+                    eprintln!(
+                        "JANUS_MATERIAL mode={:?} high={} native_acrylic={} width={} height={} dpi_scale={} {resolution:?}",
+                        model.theme, values.contrast, values.native_acrylic, f32::from(size.width),
+                        f32::from(size.height), window.scale_factor()
+                    );
+                });
+            });
+            ready
+        }
         Fixture::Setting(_) => {
             app.goto(Route::Settings);
             app.preferences.stage_scene(id)
@@ -144,6 +172,27 @@ pub(crate) fn stage(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn material_matrix_matches_stable_picker_order() {
+        for (index, material) in crate::theme::material::PICKER.iter().enumerate() {
+            let slug = format!("{material:?}")
+                .replace("Alt", "-alt")
+                .to_ascii_lowercase();
+            let id = format!("settings-material-{slug}");
+            assert_eq!(fixture(&id), Some(Fixture::Material(index, false, false)));
+            assert_eq!(
+                fixture(&format!("{id}-hc")),
+                Some(Fixture::Material(index, true, false))
+            );
+        }
+        assert_eq!(
+            fixture("settings-material-acrylic-legacy"),
+            Some(Fixture::Material(2, false, true))
+        );
+        assert!(!supported("settings-material-mica-hc-hc"));
+        assert!(!supported("settings-material-unknown"));
+    }
+
     #[test]
     fn supports_only_exact_fixture_ids() {
         assert_eq!(
