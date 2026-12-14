@@ -109,3 +109,4 @@
 - Windows 调试构建通过，janus-ui 332 项库测试通过，严格 Clippy 通过。运行 python scripts/tests/mqtt_tls_loopback.py --port 0 --seconds 600；仅取其第一行提供的端口与临时 CA 路径，分别赋给 JANUS_LOCAL_MQTT_PORT 和 JANUS_LOCAL_MQTT_CA。在独立 LOCALAPPDATA 运行 janus-ui.exe --smoke-mqtt-local（仅 debug、hardware 模式）；入口固定 127.0.0.1。JanusRx 先订阅 janus/test，确认 SUBACK 后 JanusTx 发送 37 字节合成 JSON；双客户端正式服务 TX、RX 事件逐项核对主题及原字节相同，输出 JANUS_MQTT_LOCAL_OK。此调试入口保留窗口供检查，结束后仅关闭测试窗口，在临时 CA 同目录建 STOP 终止 Broker。
 - 实窗首轮发现消息行未铺满导致列错位，修复后复拍；独立截图复核覆盖中文浅色约 1027×721，连接列表和表单、收发 Tab、订阅栏、QoS/大小/负载列与状态栏。隔离配置经显式保存、重新启动后显示。最终去掉旧重复订阅列表、将空消息确认绑定到主题后再跑上述 37 B 链路通过。截图不证明全部控件和协议能力。
 - **尚缺验证**：880×560、125/150% 缩放、中英及深色交叉组合、外部 Broker、真实凭据、长时间压力和全量故障注入均未验收。M1–M4 后续细节包括分组折叠、完整日志及详情展开、导出、多尺寸输入区预算与快捷键覆盖。当前日志为会话和订阅摘要，配置分组为直接文本，发布沿用终端 4096 字节输入限制。M5/M6 的取消订阅、通配/批量、账号或 OAuth、高 QoS、保留发布、自动重连、遗嘱、MQTT 5、变量与预设等均不是本次交付能力。公网历史记录不能替代此版实测。
+- 整合回归：cargo fmt 通过，workspace --all-features 共 480 项通过，10 项专项默认跳过，工作区全目标严格 Clippy 通过。
