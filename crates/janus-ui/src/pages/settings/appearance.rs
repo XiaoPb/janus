@@ -25,11 +25,27 @@ impl Values {
             .custom_background
             .filter(|&bg| bg <= 0xffffff && !self.contrast)
         {
+            // Prefer the requested RGB verbatim. For saturated or midtone
+            // colors, tint toward a readable surface instead of silently
+            // rejecting the whole color when just one channel is out of range.
+            let dark = t.ink == Tokens::DARK.ink;
             let channels = [bg >> 16, (bg >> 8) & 255, bg & 255];
-            if (t.ink == Tokens::DARK.ink && channels.iter().all(|&c| c <= 64))
-                || (t.ink == Tokens::LIGHT.ink && channels.iter().all(|&c| c >= 220))
-            {
-                t.set_window_background(bg);
+            let opposite = if dark {
+                channels.iter().all(|&c| c >= 220)
+            } else {
+                channels.iter().all(|&c| c <= 64)
+            };
+            if !opposite {
+                for weight in (0..=100).step_by(5) {
+                    let candidate = crate::ui::mix_rgb(bg, t.surface, weight);
+                    if [t.ink, t.ink_muted, t.accent]
+                        .iter()
+                        .all(|&ink| crate::ui::contrast(ink, candidate) >= 4.5)
+                    {
+                        t.set_window_background(candidate);
+                        break;
+                    }
+                }
             }
         }
         if self.opacity < 100 && !self.contrast {
@@ -219,6 +235,20 @@ mod tests {
         assert!(v.validate(Appearance).is_err());
     }
 
+    #[test]
+    fn saturated_background_keeps_a_visible_tint_and_readable_text() {
+        let mut v = Values::default();
+        v.edit(2, "#ff00a0").unwrap();
+        for base in [Tokens::LIGHT, Tokens::DARK] {
+            let t = v.appearance_tokens(base);
+            assert_ne!(t.background, base.background);
+            assert_ne!(t.background, base.surface);
+            for ink in [t.ink, t.ink_muted, t.accent] {
+                assert!(crate::ui::contrast(ink, t.background) >= 4.5);
+            }
+        }
+        assert_eq!(v.custom_background, Some(0xff00a0));
+    }
     #[test]
     fn opacity_roundtrips_and_blends_only_window_background() {
         let mut old = serde_json::to_value(Values::default()).unwrap();
