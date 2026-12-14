@@ -49,6 +49,7 @@ fn crc(bytes: &[u8]) -> u8 {
 
 pub mod data;
 mod labels;
+mod projection;
 pub use labels::field_label;
 
 pub fn encode_command(command: u8, payload: &[u8]) -> Result<Vec<u8>, crate::CodecError> {

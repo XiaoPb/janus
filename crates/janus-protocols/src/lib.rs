@@ -8,10 +8,9 @@ pub mod plain_text;
 pub use plain_text::PlainTextProtocol;
 
 mod codec;
-pub use codec::{
-    Codec, CodecError, DecodeEvent, PLAIN_TEXT_V1, ProtocolDescriptor, Registry, TextCodec,
-    decode_plain_line, parse_key_value,
-};
+pub use codec::{Codec, CodecError, DecodeEvent, ProtocolDescriptor, Registry};
+pub use plain_text::codec::{PLAIN_TEXT_V1, TextCodec, decode_plain_line, parse_key_value};
+
 pub mod gh3220;
 pub mod gh_rpc;
 pub mod json_lines;

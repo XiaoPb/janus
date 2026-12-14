@@ -1,5 +1,5 @@
 //! CSV shape and exact integer projection, no file access or timestamp inference.
-use crate::{gh_rpc, gh3220, profile::Chip};
+use crate::profile::Chip;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,7 +18,7 @@ pub struct ColumnPlan {
     pub(crate) chip: Chip,
 }
 impl ColumnPlan {
-    fn row(
+    pub(crate) fn row(
         &self,
         mut values: BTreeMap<String, i128>,
         host: u64,
@@ -42,81 +42,6 @@ impl ColumnPlan {
             cells,
             unmapped: values.len() + extra,
         })
-    }
-    pub fn project_3220(
-        &self,
-        s: &gh3220::Sample,
-        host_rx_ms: u64,
-    ) -> Result<ProjectedRow, String> {
-        if self.chip != Chip::Gh3220 {
-            return Err("wrong chip".into());
-        }
-        let mut values = BTreeMap::from([("frame_id".into(), s.frame_id as i128)]);
-        for (i, v) in s.flags.iter().enumerate() {
-            if s.flags_present & (1 << i) != 0 {
-                values.insert(format!("flags[{i}]"), *v as i128);
-            }
-        }
-        let mut extra = 0;
-        let prefix = format!("f{}.", s.function_id);
-        for (k, v) in &s.fields {
-            let Some(key) = k.strip_prefix(&prefix) else {
-                return Err("wrong function".into());
-            };
-            if key == "fifo_id[0]" {
-                continue;
-            }
-            if !v.is_finite() || v.fract() != 0. || *v < i32::MIN as f64 || *v > u32::MAX as f64 {
-                return Err("invalid wire integer".into());
-            }
-            if values.contains_key(key) {
-                extra += 1;
-            } else {
-                values.insert(key.into(), *v as i128);
-            }
-        }
-        self.row(values, host_rx_ms, extra)
-    }
-    pub fn project_3036(
-        &self,
-        s: &gh_rpc::Sample,
-        host_rx_ms: u64,
-    ) -> Result<ProjectedRow, String> {
-        if self.chip != Chip::Gh3036 || s.id.is_none() {
-            return Err("wrong chip or missing function".into());
-        }
-        let mut values = BTreeMap::from([("frame_id".into(), s.frame_cnt as i128)]);
-        if let Some(ts) = s.timestamp {
-            values.insert("timestamp".into(), ts as i128);
-        }
-        for (k, items) in [("raw", &s.rawdata), ("ipd", &s.ipd_pa), ("algo", &s.algo)] {
-            for (i, v) in items.iter().enumerate() {
-                values.insert(format!("{k}[{i}]"), *v as i128);
-            }
-        }
-        for (i, v) in s.flags.iter().enumerate() {
-            values.insert(format!("flags[{i}]"), *v as i128);
-        }
-        for (axis, v) in ["x", "y", "z"].iter().zip(&s.gs) {
-            values.insert(format!("gs[{axis}]"), (*v as i16) as i128);
-        }
-        // gh-rpc/types.rs::GhAgcInfo::from_bytes, frame_decoder.rs
-        // (first channel FS) and gh3036/types.rs::from_func_frame.
-        // Device word pairs must be repacked once for the legacy CSV.
-        if let Some(&(first, _)) = s.agc_info.first() {
-            let fs = (first >> 16) & 255;
-            let tenths = |code: u32| 10 * (code & 255) * fs / 255;
-            for (i, &(word0, word1)) in s.agc_info.iter().enumerate() {
-                let a = tenths(word0 >> 24);
-                let b = tenths(word1);
-                values.insert(
-                    format!("agc[{i}]"),
-                    i128::from((word0 & 65535) | ((a + b) << 16)),
-                );
-                values.insert(format!("led[{i}]"), i128::from(a | (b << 12)));
-            }
-        }
-        self.row(values, host_rx_ms, s.gs.len().saturating_sub(3))
     }
 }
 

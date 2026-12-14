@@ -3,7 +3,6 @@
 // client/protocol 2eda9f4). Janus: strict lengths, splice and delta guards.
 //! 0x0B 数据包解析：8 字节包头 + 若干条帧记录（非压缩 / 4bit 差分 / 拼接）
 
-#[path = "zip.rs"]
 mod zip;
 
 #[derive(Debug)]

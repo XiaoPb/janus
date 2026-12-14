@@ -7,6 +7,8 @@
 //! internal buffer is bounded so a device streaming garbage without newlines
 //! cannot exhaust memory.
 
+pub(crate) mod codec;
+
 /// Stable protocol identifier used by the UI and by device bindings.
 pub const PROTOCOL_ID: &str = "plain-text";
 

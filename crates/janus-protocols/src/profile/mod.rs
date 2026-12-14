@@ -34,8 +34,8 @@ impl Chip {
     }
     fn template(self) -> &'static str {
         match self {
-            Self::Gh3220 => include_str!("profile/gh3220.yaml"),
-            Self::Gh3036 => include_str!("profile/gh3036.yaml"),
+            Self::Gh3220 => include_str!("../gh3220/gh3220.yaml"),
+            Self::Gh3036 => include_str!("../gh_rpc/gh3036.yaml"),
         }
     }
     fn function(self, id: u8) -> Option<&'static str> {

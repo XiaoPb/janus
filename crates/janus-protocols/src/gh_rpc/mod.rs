@@ -2,6 +2,7 @@
 //! An invoke ID is a correlation hint, not authentication or proof of reply.
 use crate::rpc::{FrameError, RpcDecoder, RpcFrame};
 use std::time::{Duration, Instant};
+mod projection;
 mod samples;
 pub use samples::Sample;
 #[cfg(test)]
