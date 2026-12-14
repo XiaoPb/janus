@@ -12,7 +12,7 @@ fn storage_path() -> Option<std::path::PathBuf> {
 
 fn editor_values(config: &ProtocolConfig) -> Option<(String, String)> {
     let Some(line) = config.line.as_ref() else {
-        return Some((",".into(), "1:value".into()));
+        return Some(defaults(&config.id));
     };
     let (pattern, fields) = match line {
         LineRule::Delimited { delimiter, fields } => (

@@ -2,6 +2,8 @@
 use super::*;
 #[path = "commands.rs"]
 mod commands;
+#[path = "simple.rs"]
+pub(super) mod simple;
 use crate::state::navigation::Tabs;
 use gpui_kit::component::checkbox::Checkbox;
 use janus_services::SessionKey;
@@ -38,6 +40,7 @@ pub(super) struct Tab {
     title: String,
     queries: commands::Queries,
     capture: Capture,
+    simple: Option<simple::Draft>,
 }
 #[derive(Default)]
 pub(super) struct Desk {
@@ -77,6 +80,7 @@ impl Desk {
             title,
             queries: Default::default(),
             capture: Capture::default(),
+            simple: None,
         });
     }
     /// An explicit rebind replaces this session's old view, not another device
@@ -93,6 +97,7 @@ impl Desk {
                 tab.title = title;
                 tab.queries = Default::default();
                 tab.capture = Capture::default();
+                tab.simple = None;
             }
             self.active = Some(tab.id);
         } else {
@@ -146,10 +151,17 @@ pub(super) fn open_after_binding(
         .into_iter()
         .find_map(|(b, name)| (b == binding).then_some(name))
         .unwrap_or_else(|| format!("#{}", binding.device_id));
+    let applied = app
+        .protocol_panel
+        .live
+        .applied
+        .get(&binding.device_id)
+        .cloned();
     let desk = &mut app.protocol_panel.live.desk;
     desk.rebound(lease, title);
     if let Some(tab) = desk.active.and_then(|id| desk.lookup(id)) {
         commands::initialize(tab, window, cx);
+        simple::initialize(tab, applied, window, cx);
     }
 }
 
@@ -196,9 +208,12 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
                                 .live
                                 .desk
                                 .open(lease.clone(), display.clone());
+                            let applied =
+                                app.protocol_panel.live.applied.get(&b.device_id).cloned();
                             let desk = &mut app.protocol_panel.live.desk;
                             if let Some(tab) = desk.active.and_then(|id| desk.lookup(id)) {
                                 commands::initialize(tab, window, cx);
+                                simple::initialize(tab, applied, window, cx);
                             }
                             cx.notify();
                         }
@@ -324,8 +339,12 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
                 .child(app.function_buttons(b, app.language == Language::English, cx)),
         );
     }
-    if let Some(profile) = declared {
-        root = root.child(capture(app, tab, &profile, t, cx));
+    if let Some(form) = simple_schema::builtin(b.protocol.id) {
+        root = root
+            .child(simple::render(app, tab, form, t, cx))
+            .child(capture(app, tab, None, t, cx));
+    } else if let Some(profile) = declared {
+        root = root.child(capture(app, tab, Some(&profile), t, cx));
     }
     if let Ok(s) = app.service.protocol_summary(b) {
         root = root.child(
@@ -373,7 +392,7 @@ fn capture_root(
 fn capture(
     app: &JanusApp,
     tab: &Tab,
-    profile: &janus_services::profile::Profile,
+    profile: Option<&janus_services::profile::Profile>,
     t: Tokens,
     cx: &mut Context<JanusApp>,
 ) -> Div {
@@ -383,9 +402,10 @@ fn capture(
     let state = app.service.protocol_csv_status(b);
     let busy = state.as_ref().is_some_and(|s| !s.finished);
     let active = state.as_ref().is_some_and(|s| s.active && !s.finished);
+    let simple = simple_schema::builtin(b.protocol.id);
     let groups = app.service.gh_groups(b).unwrap_or_default();
     let mut list = row().flex_wrap();
-    for f in &profile.functions {
+    for f in profile.into_iter().flat_map(|p| &p.functions) {
         let code = f.id;
         let samples = groups
             .iter()
@@ -431,7 +451,10 @@ fn capture(
             Button::new("csv-start")
                 .primary()
                 .label(w("开始录制", "Start recording"))
-                .disabled(busy || root.is_none() || tab.capture.functions.is_empty())
+                .disabled(
+                    busy || root.is_none()
+                        || (simple.is_none() && tab.capture.functions.is_empty()),
+                )
                 .on_click(cx.listener(move |app, _, _, cx| {
                     if !app.binding_open(b) {
                         return;
@@ -444,11 +467,13 @@ fn capture(
                     {
                         let ids = tab.capture.functions.iter().copied().collect::<Vec<_>>();
                         let name = app.devices_ui.recording_name(tab.lease.session);
-                        tab.capture.feedback = app
-                            .service
-                            .start_named_protocol_csv(b, &path, &ids, name)
-                            .err()
-                            .map(|e| e.to_string());
+                        tab.capture.feedback = if simple.is_some() {
+                            app.service.start_simple_protocol_csv(b, &path, name)
+                        } else {
+                            app.service.start_named_protocol_csv(b, &path, &ids, name)
+                        }
+                        .err()
+                        .map(|e| e.to_string());
                         cx.notify();
                     }
                 })),
@@ -471,13 +496,17 @@ fn capture(
         .child(hint(csv_text(state.as_ref(), app.language), t));
     let mut card = panel(t)
         .gap_2()
-        .child(heading(w("功能与 CSV 录制", "Functions and CSV recording")))
+        .child(heading(if simple.is_some() {
+            w("CSV 录制", "CSV recording")
+        } else {
+            w("功能与 CSV 录制", "Functions and CSV recording")
+        }))
         .child(list)
         .child(actions);
     let mut paths = stack().gap_1();
     if let Some(path) = root {
         let mut count = 0;
-        for f in &profile.functions {
+        for f in profile.into_iter().flat_map(|p| &p.functions) {
             let selected = if busy {
                 state.as_ref().is_some_and(|s| s.selected.contains(&f.id))
             } else {
@@ -498,7 +527,23 @@ fn capture(
                 ));
             }
         }
-        if count == 0 {
+        if let Some(form) = simple {
+            paths = paths
+                .child(hint(
+                    path.join(&form.function)
+                        .join("*.csv")
+                        .display()
+                        .to_string(),
+                    t,
+                ))
+                .child(hint(
+                    w(
+                        "每个字段一行 · 接收时间（毫秒）、字段、数值、文本",
+                        "One row per field · TimeMs, Field, Value, Text",
+                    ),
+                    t,
+                ));
+        } else if count == 0 {
             paths = paths.child(hint(
                 format!("{} · {}", w("保存目录", "Recording folder"), path.display()),
                 t,

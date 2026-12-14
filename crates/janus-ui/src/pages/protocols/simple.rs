@@ -1,0 +1,277 @@
+//! Per-binding drafts; preview never reads from or writes to a device.
+use super::*;
+pub(super) struct Draft {
+    pattern: Entity<InputState>,
+    mapping: Entity<InputState>,
+    sample: Entity<InputState>,
+    result: Vec<String>,
+    field: Option<(String, String)>,
+}
+pub(super) fn initialize(
+    tab: &mut Tab,
+    applied: Option<(StreamBinding, String, String)>,
+    win: &mut Window,
+    cx: &mut Context<JanusApp>,
+) {
+    let b = tab.lease.binding;
+    if tab.simple.is_some() || simple_schema::builtin(b.protocol.id).is_none() {
+        return;
+    }
+    let id = tab.id;
+    let (p, m) = applied
+        .filter(|(old, _, _)| *old == b)
+        .map(|(_, p, m)| (p, m))
+        .unwrap_or_else(|| defaults(b.protocol.id));
+    let mut input = |value: String| {
+        let state = cx.new(|cx| InputState::new(win, cx).default_value(value));
+        cx.subscribe_in(&state, win, move |app, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change)
+                && let Some(d) = draft(app, id, b)
+            {
+                d.result.clear();
+                cx.notify();
+            }
+        })
+        .detach();
+        state
+    };
+    tab.simple = Some(Draft {
+        pattern: input(p),
+        mapping: input(m),
+        sample: input(String::new()),
+        result: vec![],
+        field: None,
+    });
+}
+fn draft(app: &mut JanusApp, id: u64, b: StreamBinding) -> Option<&mut Draft> {
+    let tab = app.protocol_panel.live.desk.current()?;
+    if app.route != Route::Protocols
+        || tab.id != id
+        || tab.lease.binding != b
+        || !tab.lease.valid(app)
+    {
+        return None;
+    }
+    app.protocol_panel.live.desk.lookup(id)?.simple.as_mut()
+}
+pub(in crate::pages::protocols::live) fn fields(
+    form: &'static simple_schema::Form,
+    pattern: &Entity<InputState>,
+    mapping: &Entity<InputState>,
+    lang: Language,
+    t: Tokens,
+) -> Div {
+    let w = |z, e| wf(lang, z, e);
+    let mut controls = row().flex_wrap();
+    for field in &form.fields {
+        let label = if lang == Language::English {
+            field.label_en.as_str()
+        } else {
+            field.label.as_str()
+        };
+        let state = if field.id == "pattern" {
+            pattern
+        } else {
+            mapping
+        };
+        controls = controls.child(labeled(label, Input::new(state).aria_label(label), t));
+    }
+    let note = match form.id.as_str() {
+        "line-delimited" => w(
+            r"列从 1 开始，如 1:temp,2:name:text · 制表符用 \t",
+            r"Columns start at 1, e.g. 1:temp,2:name:text · use \t for tab",
+        ),
+        "line-regex" => w(
+            "按组号或组名映射，如 1:temp,name:label:text",
+            "Map by group number or name, e.g. 1:temp,name:label:text",
+        ),
+        "json-lines" => w(
+            "每行一个 JSON 对象，指针指向数值，如 /sample/value",
+            "One JSON value per line · numeric pointer, e.g. /sample/value",
+        ),
+        _ => w("按行读取 UTF-8 文本 · LF / CRLF", "UTF-8 text · LF / CRLF"),
+    };
+    stack().child(controls).child(hint(note, t))
+}
+fn apply(
+    app: &mut JanusApp,
+    id: u64,
+    b: StreamBinding,
+    win: &mut Window,
+    cx: &mut Context<JanusApp>,
+) {
+    if app
+        .service
+        .protocol_csv_status(b)
+        .is_some_and(|s| !s.finished)
+    {
+        return;
+    }
+    let Some(d) = draft(app, id, b) else { return };
+    let p = d.pattern.read(cx).value().to_string();
+    let m = d.mapping.read(cx).value().to_string();
+    match bind_simple(&mut app.service, b, b.protocol.id, &p, &m) {
+        Err(err) => {
+            if let Some(d) = draft(app, id, b) {
+                d.result = vec![err]
+            }
+        }
+        Ok(next) => {
+            let e = &mut app.protocol_panel.live;
+            e.applied.insert(b.device_id, (next, p, m));
+            if e.target == Some(b) {
+                e.target = Some(next);
+                e.invalidate();
+                e.field = None;
+                if e.id == next.protocol.id {
+                    e.choose(next.protocol.id, win, cx);
+                }
+            }
+            if let Some(v) = app.views.get_mut(&b.device_id) {
+                v.plot_generation = next.generation;
+                v.channels.clear();
+                v.latest_plot = None;
+                v.plot_samples = 0;
+                v.plot_points.clear();
+            }
+            open_after_binding(app, next, win, cx);
+        }
+    }
+    cx.notify();
+}
+pub(super) fn render(
+    app: &JanusApp,
+    tab: &Tab,
+    form: &'static simple_schema::Form,
+    t: Tokens,
+    cx: &mut Context<JanusApp>,
+) -> Div {
+    let lang = app.language;
+    let w = |z, e| wf(lang, z, e);
+    let b = tab.lease.binding;
+    let id = tab.id;
+    let Some(d) = &tab.simple else { return stack() };
+    let mut card = panel(t)
+        .gap_2()
+        .child(heading(if lang == Language::English {
+            form.title_en.as_str()
+        } else {
+            form.title.as_str()
+        }))
+        .child(fields(form, &d.pattern, &d.mapping, lang, t));
+    let sample = w("样本行", "Sample line");
+    let mut actions = row()
+        .flex_wrap()
+        .child(labeled(sample, Input::new(&d.sample).aria_label(sample), t))
+        .child(
+            Button::new("simple-preview")
+                .label(w("试解", "Decode"))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if let Some(d) = draft(app, id, b) {
+                        d.result = preview_line(
+                            b.protocol.id,
+                            &d.pattern.read(cx).value(),
+                            &d.mapping.read(cx).value(),
+                            &d.sample.read(cx).value(),
+                        )
+                        .map(|s| preview_lines(&s, lang))
+                        .unwrap_or_else(|e| vec![e]);
+                        cx.notify();
+                    }
+                })),
+        );
+    if !form.fields.is_empty() {
+        let busy = app
+            .service
+            .protocol_csv_status(b)
+            .is_some_and(|s| !s.finished);
+        actions = actions.child(
+            Button::new("simple-apply")
+                .primary()
+                .label(if busy {
+                    w("请先停止录制", "Stop recording first")
+                } else {
+                    w("应用规则", "Apply rule")
+                })
+                .disabled(busy)
+                .on_click(cx.listener(move |app, _, win, cx| apply(app, id, b, win, cx))),
+        );
+    }
+    card = card.child(actions);
+    for line in &d.result {
+        card = card.child(plain(line.clone()));
+    }
+    if let Ok(s) = app.service.protocol_snapshot(b, 0) {
+        let fields = route_fields(&s);
+        let selected = d.field.clone().filter(|f| fields.contains(f));
+        let name = tab.title.clone();
+        if !fields.is_empty() {
+            let chooser = select(
+                "simple-field",
+                w("绘图字段", "Plot field"),
+                w("选择数值字段", "Select numeric field"),
+                selected.clone(),
+                fields
+                    .into_iter()
+                    .map(|f| {
+                        let name = f.1.clone();
+                        (f, name)
+                    })
+                    .collect(),
+                move |app, f, _, _| {
+                    if let Some(d) = draft(app, id, b) {
+                        d.field = Some(f);
+                    }
+                },
+                cx,
+            );
+            card = card.child(
+                row().child(div().flex_1().min_w_0().child(chooser)).child(
+                    Button::new("simple-plot")
+                        .label(w("打开绘图", "Open plot"))
+                        .disabled(selected.is_none())
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            if let Some((route, field)) = selected.clone()
+                                && draft(app, id, b).is_some()
+                            {
+                                app.open_protocol_plot(b, name.clone(), route, field);
+                                cx.notify();
+                            }
+                        })),
+                ),
+            );
+        }
+    }
+    card
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn defaults_preview_all_registered_forms() {
+        for (id, sample) in [
+            ("plain-text", "abc"),
+            ("line-delimited", "42"),
+            ("line-regex", "42"),
+            ("json-lines", r#"{"value":42}"#),
+        ] {
+            let (p, m) = defaults(id);
+            let snap = preview_line(id, &p, &m, sample).unwrap();
+            assert_eq!(snap.records.len(), 1, "{id}");
+            if id != "plain-text" {
+                assert_eq!(snap.records[0].fields[0].1, 42.);
+            }
+        }
+    }
+    #[test]
+    fn pointer_and_channel_are_applied() {
+        let snap = preview_line(
+            "json-lines",
+            "/a/b",
+            "speed",
+            r#"{"a":{"b":3},"note":"\n"}"#,
+        )
+        .unwrap();
+        assert_eq!(snap.records[0].fields, vec![("speed".to_owned(), 3.)]);
+    }
+}

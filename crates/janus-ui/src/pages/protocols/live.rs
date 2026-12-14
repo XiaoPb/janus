@@ -5,75 +5,93 @@ use crate::{Route, pages::choice::select};
 use janus_services::{
     CommandPreview, ProtocolCommand, ProtocolConfig, ProtocolSnapshot, StreamBinding,
     TransportState,
-    line_rules::{LineField, LineKind, LineRule, LineSource},
+    line_rules::{LineKind, LineRule, LineSource},
+    simple_schema::{self, Rule},
 };
 
 #[cfg(test)]
 #[path = "live_tests.rs"]
 mod tests;
 
+fn defaults(id: &str) -> (String, String) {
+    let Some(form) = simple_schema::builtin(id) else {
+        return Default::default();
+    };
+    let [pattern, mapping] = form.fields.as_slice() else {
+        return Default::default();
+    };
+    (pattern.default.clone(), mapping.default.clone())
+}
+fn bind_simple(
+    service: &mut janus_services::AppService,
+    b: StreamBinding,
+    id: &str,
+    pattern: &str,
+    mapping: &str,
+) -> Result<StreamBinding, String> {
+    let rule = simple_schema::parse(id, pattern, mapping).map_err(|err| err.to_string())?;
+    match rule {
+        Rule::Json { pointer, channel } => service.bind_protocol(
+            b,
+            id,
+            1,
+            Some(janus_services::NumericMapping {
+                pointer: &pointer,
+                channel: &channel,
+            }),
+        ),
+        Rule::Plain => service.bind_protocol(b, id, 1, None),
+        Rule::Line(line) => service.bind_protocol_config(
+            b,
+            ProtocolConfig {
+                id: id.into(),
+                version: 1,
+                line: Some(line),
+            },
+        ),
+    }
+    .map_err(|err| err.to_string())
+}
+fn preview_line(
+    id: &str,
+    pattern: &str,
+    mapping: &str,
+    sample: &str,
+) -> Result<ProtocolSnapshot, String> {
+    if sample.is_empty() || sample.len() > MAX_PREVIEW_TEXT {
+        return Err("1–4096 B".into());
+    }
+    let mut bytes = if id == "json-lines" {
+        sample.as_bytes().to_vec()
+    } else {
+        expand_input(sample)
+    };
+    if bytes.last() != Some(&b'\n') {
+        bytes.push(b'\n');
+    }
+    if id == "json-lines" {
+        let Rule::Json { pointer, channel } =
+            simple_schema::parse(id, pattern, mapping).map_err(|err| err.to_string())?
+        else {
+            return Err("Invalid JSON mapping".into());
+        };
+        janus_services::preview_json_lines(&pointer, &channel, &bytes)
+            .map_err(|err| err.to_string())
+    } else {
+        janus_services::preview_protocol(config(id, pattern, mapping)?, &bytes)
+            .map_err(|err| err.to_string())
+    }
+}
 fn config(id: &str, pattern: &str, mapping: &str) -> Result<ProtocolConfig, String> {
     let line = if matches!(id, "line-delimited" | "line-regex") {
-        let regex = id == "line-regex";
-        if mapping.len() > 4096 || pattern.len() > 4096 {
-            return Err("4096 B".into());
-        }
-        let mut fields = Vec::new();
-        for (i, item) in mapping.split(',').enumerate() {
-            let err = || {
-                format!(
-                    "{} #{}: {}",
-                    "字段 / Field",
-                    i + 1,
-                    "source:alias[:text|number]"
-                )
-            };
-            let mut parts = item.split(':').map(str::trim);
-            let key = parts.next().filter(|s| !s.is_empty()).ok_or_else(err)?;
-            let alias = parts
-                .next()
-                .filter(|s| !s.is_empty())
-                .ok_or_else(err)?
-                .to_owned();
-            let kind = match parts.next() {
-                None | Some("number") => LineKind::Number,
-                Some("text") => LineKind::Text,
-                _ => return Err(err()),
-            };
-            if parts.next().is_some() || i >= 32 {
-                return Err(err());
-            }
-            let source = if regex && !key.bytes().all(|b| b.is_ascii_digit()) {
-                LineSource::Name(key.into())
-            } else {
-                let n = key
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|n| *n > 0)
-                    .ok_or_else(err)?;
-                if regex {
-                    LineSource::Group(n)
-                } else {
-                    LineSource::Column(n - 1)
-                }
-            };
-            fields.push(LineField {
-                source,
-                alias,
-                kind,
-            });
-        }
-        Some(if regex {
-            LineRule::Regex {
-                pattern: pattern.into(),
-                fields,
-            }
-        } else {
-            LineRule::Delimited {
-                delimiter: if pattern == r"\t" { "\t" } else { pattern }.into(),
-                fields,
-            }
-        })
+        let Rule::Line(rule) =
+            simple_schema::parse(id, pattern, mapping).map_err(|err| err.to_string())?
+        else {
+            return Err("Invalid field mapping".into());
+        };
+        Some(rule)
+    } else if id == "json-lines" {
+        return Err("JSON Lines requires an explicit pointer and channel".into());
     } else {
         None
     };
@@ -137,8 +155,8 @@ impl Editor {
             busy: false,
             target: None,
             id: "plain-text",
-            pattern: input(","),
-            mapping: input("1:value"),
+            pattern: input(""),
+            mapping: input(""),
             sample: input(""),
             command: input(""),
             params: input(""),
@@ -169,11 +187,7 @@ impl Editor {
         self.show_declaration = false;
         self.id = id;
         self.invalidate();
-        let (mut pattern, mut mapping) = if id == "line-regex" {
-            (r"^(.+)$".to_owned(), "1:value".to_owned())
-        } else {
-            (",".into(), "1:value".into())
-        };
+        let (mut pattern, mut mapping) = defaults(id);
         if let Some(b) = self.target
             && id == b.protocol.id
             && let Some((old, p, m)) = self.applied.get(&b.device_id)
@@ -197,24 +211,18 @@ impl Editor {
         if input.is_empty() || input.len() > MAX_PREVIEW_TEXT {
             return Err("1–4096 B".into());
         }
-        let data = if binary(self.id) {
-            decode_hex(&input).map_err(|e| e.to_string())?
+        let snap = if binary(self.id) {
+            let data = decode_hex(&input).map_err(|e| e.to_string())?;
+            janus_services::preview_protocol(self.draft(cx)?, &data).map_err(|e| e.to_string())?
         } else {
-            let mut b = expand_input(&input);
-            if b.last() != Some(&b'\n') {
-                b.push(b'\n');
-            }
-            b
+            preview_line(
+                self.id,
+                &self.pattern.read(cx).value(),
+                &self.mapping.read(cx).value(),
+                &input,
+            )?
         };
-        let snap =
-            janus_services::preview_protocol(self.draft(cx)?, &data).map_err(|e| e.to_string())?;
-        let mut lines = vec![summary(&snap, lang)];
-        for r in snap.records.iter().take(8) {
-            let mut parts: Vec<_> = r.fields.iter().map(|(k, v)| format!("{k} = {v}")).collect();
-            parts.extend(r.text.iter().map(|(k, v)| format!("{k} = {v}")));
-            lines.push(parts.join(" · ").chars().take(256).collect());
-        }
-        Ok(lines)
+        Ok(preview_lines(&snap, lang))
     }
     fn command(&self, cx: &Context<JanusApp>) -> Result<ProtocolCommand, String> {
         let key = self.command.read(cx).value().to_string();
@@ -252,6 +260,15 @@ impl ProtocolPanel {
 }
 fn binary(id: &str) -> bool {
     matches!(id, "rpc" | "gh-rpc" | "gh-uprotocol")
+}
+fn preview_lines(snap: &ProtocolSnapshot, lang: Language) -> Vec<String> {
+    let mut lines = vec![summary(snap, lang)];
+    for r in snap.records.iter().take(8) {
+        let mut parts: Vec<_> = r.fields.iter().map(|(k, v)| format!("{k} = {v}")).collect();
+        parts.extend(r.text.iter().map(|(k, v)| format!("{k} = {v}")));
+        lines.push(parts.join(" · ").chars().take(256).collect());
+    }
+    lines
 }
 fn summary(s: &ProtocolSnapshot, l: Language) -> String {
     let w = |zh, en| wf(l, zh, en);
@@ -296,26 +313,38 @@ impl JanusApp {
         } else {
             e.draft(cx)
         };
-        match cfg.and_then(|cfg| {
-            if !reset && let Some(d) = &e.declaration {
-                if d.profile.protocol != cfg.id {
-                    return Err("Protocol mismatch".into());
+        let result = if !reset && simple_schema::builtin(e.id).is_some() {
+            bind_simple(
+                &mut self.service,
+                b,
+                e.id,
+                &e.pattern.read(cx).value(),
+                &e.mapping.read(cx).value(),
+            )
+        } else {
+            cfg.and_then(|cfg| {
+                if !reset && let Some(d) = &e.declaration {
+                    if d.profile.protocol != cfg.id {
+                        return Err("Protocol mismatch".into());
+                    }
+                    self.service
+                        .bind_profile(b, &d.profile.declaration)
+                        .map_err(|err| err.to_string())
+                } else {
+                    self.service
+                        .bind_protocol_config(b, cfg)
+                        .map_err(|e| e.to_string())
                 }
-                self.service
-                    .bind_profile(b, &d.profile.declaration)
-                    .map_err(|err| err.to_string())
-            } else {
-                self.service
-                    .bind_protocol_config(b, cfg)
-                    .map_err(|e| e.to_string())
-            }
-        }) {
+            })
+        };
+        match result {
             Err(err) => e.feedback = Some(err),
             Ok(next) => {
                 e.desk.disconnect(b.device_id);
                 e.target = Some(next);
                 e.id = next.protocol.id;
                 if reset {
+                    e.choose(next.protocol.id, window, cx);
                     e.declaration = None;
                     e.show_declaration = false;
                 }
@@ -435,6 +464,7 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
             ("plain-text", w("纯文本", "Plain text")),
             ("line-delimited", w("分隔符", "Delimited")),
             ("line-regex", w("正则表达式", "Regular expression")),
+            ("json-lines", "JSON Lines"),
             ("gh-uprotocol", "GH µProtocol"),
             ("gh-rpc", "GH RPC"),
             ("rpc", "RPC"),
@@ -473,7 +503,7 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
                         Button::new(id)
                             .ghost()
                             .label(label)
-                            .disabled(e.busy)
+                            .disabled(e.busy || (save && e.id == "json-lines"))
                             .on_click(cx.listener(move |app, _, w, cx| {
                                 app.protocol_profile(b, save, w, cx)
                             })),
@@ -509,25 +539,10 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
             t,
         ));
     }
-    if matches!(e.id, "line-delimited" | "line-regex") {
-        let regex = e.id == "line-regex";
-        let pattern = if regex {
-            w("正则表达式", "Pattern")
-        } else {
-            w(r"分隔符（制表符用 \t）", r"Delimiter (\t for Tab)")
-        };
-        let mapping = if regex {
-            w(
-                "捕获组名称或序号:字段名[:text]",
-                "Capture name or index:alias[:text]",
-            )
-        } else {
-            w("列号:字段名[:text]", "Column:alias[:text]")
-        };
-        card=card.child(row().flex_wrap()
-            .child(labeled(pattern,Input::new(&e.pattern).aria_label(pattern),t))
-            .child(labeled(mapping,Input::new(&e.mapping).aria_label(mapping),t)))
-            .child(hint(w("从 1 开始，多个字段用逗号分隔；默认数值，文本加 :text。","Use 1-based indices and comma-separated mappings. Append :text for nonnumeric fields."),t));
+    if let Some(form) = simple_schema::builtin(e.id) {
+        card = card.child(workspace::simple::fields(
+            form, &e.pattern, &e.mapping, lang, t,
+        ));
     }
     let mut actions = row().flex_wrap();
     for (id, label, reset) in [
@@ -705,7 +720,10 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
     root = root.child(preview);
     if let Some(b) = active
         && b.protocol.id == e.id
-        && !matches!(b.protocol.id, "raw" | "gh-uprotocol" | "gh-rpc")
+        && !matches!(
+            b.protocol.id,
+            "raw" | "gh-uprotocol" | "gh-rpc" | "json-lines"
+        )
         && app.service.capabilities(b.device_id).is_some()
     {
         let mut cmd = panel(t).child(heading(w("发送命令", "Send command")));
