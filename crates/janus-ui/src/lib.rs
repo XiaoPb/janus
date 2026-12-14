@@ -71,6 +71,7 @@ pub struct JanusApp {
     language: Language,
     theme: ThemeMode,
     system_theme: ThemeMode,
+    kit_style: Option<(ThemeMode, ui::Tokens, u8)>,
     views: HashMap<DeviceId, DeviceView>,
     plot_paused: bool,
     last_error: Option<String>,
@@ -234,6 +235,7 @@ impl JanusApp {
             language,
             theme,
             system_theme,
+            kit_style: None,
             views: HashMap::new(),
             plot_paused: false,
             last_error: None,
@@ -617,16 +619,28 @@ impl JanusApp {
     }
 
     fn refresh_effective_theme(&mut self, cx: &mut Context<Self>) {
-        let resolved = resolve_theme(self.service.settings().theme_mode(), self.system_theme);
-        // A preset, accent, contrast or font can change without a mode change.
-        self.theme = resolved;
-        theme::legacy::apply_resolved(
-            cx,
-            resolved,
-            self.ui_tokens(),
-            self.preferences.applied().size,
-        );
+        self.sync_visual_theme(cx);
         cx.notify();
+    }
+
+    fn visual_font_size(&self) -> u8 {
+        let size = self.preferences.appearance_for(self.route).size;
+        if size == self.preferences.applied().size {
+            self.service.settings().font_size()
+        } else {
+            size
+        }
+    }
+
+    fn sync_visual_theme(&mut self, cx: &mut Context<Self>) {
+        let visual = self.preferences.appearance_for(self.route);
+        self.theme = resolve_theme(visual.theme_mode(), self.system_theme);
+        let style = (self.theme, self.ui_tokens(), self.visual_font_size());
+        // Applying a kit theme triggers a redraw. Never reapply an unchanged palette.
+        if self.kit_style != Some(style) {
+            self.kit_style = Some(style);
+            theme::legacy::apply_resolved(cx, style.0, style.1, style.2);
+        }
     }
 
     pub fn set_language_choice(&mut self, language: Language, cx: &mut Context<Self>) {
@@ -770,7 +784,7 @@ impl JanusApp {
     }
 
     pub(crate) fn ui_tokens(&self) -> ui::Tokens {
-        let appearance = self.preferences.applied();
+        let appearance = self.preferences.appearance_for(self.route);
         appearance.appearance_tokens(ui::Tokens::for_theme(self.theme))
     }
 
@@ -801,11 +815,9 @@ impl JanusApp {
 }
 impl Render for JanusApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.rail.measure(
-            self.language,
-            self.service.settings().font_size() as f32,
-            window,
-        );
+        self.sync_visual_theme(cx);
+        self.rail
+            .measure(self.language, self.visual_font_size() as f32, window);
         self.devices_ui.ensure_searches(self.language, window, cx);
         if self.route.is_device() {
             self.devices_ui
@@ -817,7 +829,7 @@ impl Render for JanusApp {
         }
         #[cfg(windows)]
         if theme::material::native_enabled() {
-            let prefs = self.preferences.applied();
+            let prefs = self.preferences.appearance_for(self.route);
             let (material, contrast, opacity) = (prefs.material, prefs.contrast, prefs.opacity);
             let tokens = prefs.tinted_shell(self.ui_tokens());
             self.preferences.backdrop.sync(

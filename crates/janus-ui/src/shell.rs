@@ -218,7 +218,7 @@ impl JanusApp {
             self.input.shell.focus(window, cx);
         }
         let t = self.ui_tokens();
-        let prefs = self.preferences.applied();
+        let prefs = self.preferences.appearance_for(self.route);
         let material = self
             .preferences
             .backdrop
@@ -260,7 +260,7 @@ impl JanusApp {
             .flex_col()
             .bg(material.backdrop(&coat, prefs.opacity))
             .text_color(rgb(t.ink))
-            .text_size(px(self.service.settings().font_size() as f32))
+            .text_size(px(self.visual_font_size() as f32))
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
                 if this.rail.resizing {
                     if e.pressed_button == Some(MouseButton::Left) {

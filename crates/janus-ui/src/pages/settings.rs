@@ -198,6 +198,17 @@ impl Preferences {
     pub(crate) fn smoke_date(&self) -> bool {
         self.state.draft.slash
     }
+    /// Rendering only. Device defaults, storage and service settings always use applied().
+    pub(crate) fn appearance_for(&self, route: Route) -> &Values {
+        if route == Route::Settings
+            && self.state.section == Appearance
+            && self.state.draft.validate(Appearance).is_ok()
+        {
+            &self.state.draft
+        } else {
+            self.applied()
+        }
+    }
     pub fn applied(&self) -> &Values {
         &self.state.applied
     }
@@ -926,6 +937,28 @@ mod localization_tests {
         p.state.draft.theme = 1;
         p.sync_theme_mode(super::ThemeMode::System);
         assert_eq!((p.state.draft.theme, p.state.applied.theme), (1, 0));
+    }
+
+    #[test]
+    fn live_appearance_is_scoped_validated_and_reversible() {
+        use super::{Appearance, Route, Terminal};
+        let mut p = super::Preferences::default();
+        let original = p.applied().clone();
+        p.state.section = Appearance;
+        p.state.draft.theme = 2;
+        p.state.draft.custom_accent = Some(0x733abc);
+        p.state.draft.opacity = 55;
+        assert_eq!(p.appearance_for(Route::Settings), &p.state.draft);
+        assert_eq!(p.applied(), &original);
+        assert_eq!(p.appearance_for(Route::Home), &original);
+        p.state.section = Terminal;
+        assert_eq!(p.appearance_for(Route::Settings), &original);
+        p.state.section = Appearance;
+        assert_eq!(p.appearance_for(Route::Settings).opacity, 55);
+        p.state.draft.accent = usize::MAX;
+        assert_eq!(p.appearance_for(Route::Settings), &original);
+        p.state.discard();
+        assert_eq!(p.appearance_for(Route::Settings), &original);
     }
 
     #[test]

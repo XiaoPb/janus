@@ -210,7 +210,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
         menu
     });
     let theme_view = cx.entity().downgrade();
-    let requested = app.service.settings().theme_mode();
+    let requested = app.preferences.appearance_for(app.route).theme_mode();
     let theme_menu = menu_button(
         "header-appearance",
         if requested == ThemeMode::System {
