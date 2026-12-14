@@ -39,7 +39,7 @@ mod protocol;
 pub use protocol::{
     GH_DEFAULT_FPS, GH_FRAME_ID, GhBatch, GhFrame, GhGroup, ProtocolConfig, ProtocolRecord,
     ProtocolSnapshot, ProtocolSummary, TypedPhase, TypedPreview, TypedStatus, gh_field_label,
-    preview_protocol,
+    preview_json_lines, preview_protocol,
 };
 fn is_line(id: &str) -> bool {
     matches!(
@@ -189,7 +189,6 @@ impl PlainStream {
         } else if packet.timestamp < self.boundary {
             return;
         }
-        let route = self.raw_channel(Direction::Rx);
         let time_ms = packet
             .timestamp
             .saturating_duration_since(self.started)
@@ -198,11 +197,38 @@ impl PlainStream {
         if *self.protocol == binding::RAW {
             return;
         }
+        let excluded = self.history.csv.as_mut().map_or(0, |sink| {
+            sink.simple_excluded_prefix(bytes, packet.timestamp)
+        });
+        let source = (device_id, generation);
+        if excluded > 0 {
+            self.decode_received(&bytes[..excluded], packet, source, bus, pipeline, false);
+        }
+        if excluded < bytes.len() {
+            self.decode_received(&bytes[excluded..], packet, source, bus, pipeline, true);
+        }
+    }
+
+    fn decode_received(
+        &mut self,
+        bytes: &[u8],
+        packet: &DataPacket,
+        (device_id, generation): (DeviceId, u64),
+        bus: &EventBus,
+        pipeline: &mut PlotPipeline,
+        offer: bool,
+    ) {
+        let time_ms = packet
+            .timestamp
+            .saturating_duration_since(self.started)
+            .as_millis() as u64;
+        let route = self.raw_channel(Direction::Rx);
         let codec = match &mut self.codec {
             Session::Structured(codec) => {
                 // Do not fan out high-rate data via the unbounded event bus.
                 codec.feed_into(bytes, |event| {
-                    if let Some(sink) = &mut self.history.csv
+                    if offer
+                        && let Some(sink) = &mut self.history.csv
                         && packet.timestamp >= sink.since
                     {
                         sink.offer(&event, time_ms);
@@ -234,11 +260,17 @@ impl PlainStream {
                     continue;
                 }
                 DecodeEvent::Text(text) => {
+                    if offer && let Some(sink) = &mut self.history.csv {
+                        sink.offer_text(time_ms, "text", &text);
+                    }
                     self.history
                         .record(&route, time_ms, vec![], vec![("text".into(), text)]);
                     continue;
                 }
             };
+            if offer && let Some(sink) = &mut self.history.csv {
+                sink.offer_numbers(time_ms, &channel, value);
+            }
             self.history
                 .record(&route, time_ms, vec![(channel.clone(), value)], vec![]);
             if self.key.as_ref().is_some_and(|key| key != &channel) {

@@ -105,8 +105,9 @@ fn saturated_channel_closes_at_first_gap_and_never_blocks() {
     let mut sink = Sink {
         tx: Some(tx),
         state: state.clone(),
-        profile: profile(),
+        profile: Some(profile()),
         selected: vec![1],
+        simple_skip_tail: false,
         since: Instant::now(),
     };
     for i in 0..3 {

@@ -62,10 +62,32 @@ struct Row {
     layout: u64,
     cells: Vec<Option<i128>>,
     bytes: usize,
+    simple: Option<SimpleCell>,
+}
+enum SimpleCell {
+    Numeric(u64, String, f64),
+    Text(u64, String, String),
 }
 impl Row {
     fn reserve(id: u8, layout: u64, cells: Vec<Option<i128>>) -> Option<Self> {
         let bytes = cells.capacity() * size_of::<Option<i128>>() + size_of::<Self>();
+        Self::reserve_inner(id, layout, cells, None, bytes)
+    }
+    fn simple(cell: SimpleCell) -> Option<Self> {
+        let bytes = size_of::<Self>()
+            + match &cell {
+                SimpleCell::Numeric(_, k, _) => k.capacity(),
+                SimpleCell::Text(_, k, value) => k.capacity() + value.capacity(),
+            };
+        Self::reserve_inner(0, 0, vec![], Some(cell), bytes)
+    }
+    fn reserve_inner(
+        id: u8,
+        layout: u64,
+        cells: Vec<Option<i128>>,
+        simple: Option<SimpleCell>,
+        bytes: usize,
+    ) -> Option<Self> {
         ROWS.try_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
             (n < MAX_ROWS).then_some(n + 1)
         })
@@ -84,6 +106,7 @@ impl Row {
             layout,
             cells,
             bytes,
+            simple,
         })
     }
 }
@@ -96,8 +119,9 @@ impl Drop for Row {
 pub(crate) struct Sink {
     tx: Option<flume::Sender<Row>>,
     state: Shared,
-    profile: Arc<Profile>,
+    profile: Option<Arc<Profile>>,
     selected: Vec<u8>,
+    simple_skip_tail: bool,
     pub since: Instant,
 }
 impl Sink {
@@ -130,6 +154,43 @@ impl Sink {
         if headers.len() != selected.len() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        Self::start_worker(
+            root,
+            binding,
+            Some(profile),
+            selected,
+            display_name,
+            headers,
+            false,
+        )
+    }
+
+    pub fn start_simple(
+        root: &Path,
+        binding: StreamBinding,
+        display_name: &str,
+        partial: bool,
+    ) -> io::Result<(Self, Monitor)> {
+        naming::validate_root(root)?;
+        let Some(form) = janus_protocols::simple_schema::builtin(binding.protocol.id) else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        let headers = BTreeMap::from([(
+            0,
+            (form.function.clone(), "TimeMs,Field,Value,Text\r\n".into()),
+        )]);
+        Self::start_worker(root, binding, None, &[], display_name, headers, partial)
+    }
+
+    fn start_worker(
+        root: &Path,
+        binding: StreamBinding,
+        profile: Option<Arc<Profile>>,
+        selected: &[u8],
+        display_name: &str,
+        headers: BTreeMap<u8, (String, String)>,
+        partial: bool,
+    ) -> io::Result<(Self, Monitor)> {
         let state = Arc::new(Mutex::new(ProtocolCsvStatus {
             root: root.into(),
             selected: selected.to_vec(),
@@ -162,6 +223,7 @@ impl Sink {
                 state,
                 profile,
                 selected: selected.to_vec(),
+                simple_skip_tail: partial,
                 since: Instant::now(),
             },
             monitor,
@@ -187,10 +249,60 @@ impl Sink {
             .error
             .get_or_insert_with(|| "Transport gap; loss unknown".into());
     }
+    pub fn simple_excluded_prefix(&mut self, bytes: &[u8], at: Instant) -> usize {
+        if self.profile.is_some() {
+            return 0;
+        }
+        if at < self.since {
+            self.simple_skip_tail = !bytes.ends_with(b"\n");
+            return bytes.len();
+        }
+        if self.simple_skip_tail {
+            let Some(lf) = bytes.iter().position(|b| *b == b'\n') else {
+                return bytes.len();
+            };
+            self.simple_skip_tail = false;
+            return lf + 1;
+        }
+        0
+    }
+
+    pub fn offer_numbers(&mut self, ms: u64, field: &str, value: f64) {
+        if self.profile.is_some() || self.tx.is_none() || !value.is_finite() {
+            return;
+        }
+        self.offer_simple(SimpleCell::Numeric(ms, field.into(), value));
+    }
+
+    pub fn offer_text(&mut self, ms: u64, field: &str, value: &str) {
+        if self.profile.is_some() || self.tx.is_none() {
+            return;
+        }
+        self.offer_simple(SimpleCell::Text(ms, field.into(), value.into()));
+    }
+
+    fn offer_simple(&mut self, cell: SimpleCell) {
+        let Some(row) = Row::simple(cell) else {
+            return self.stop(Some("CSV backlog limit"));
+        };
+        self.enqueue(row, 0);
+    }
+
     pub fn offer(&mut self, event: &StructuredEvent, ms: u64) {
         if self.tx.is_none() {
             return;
         }
+        let Some(profile) = &self.profile else {
+            if let StructuredEvent::Line { fields, text } = event {
+                for (k, v) in fields {
+                    self.offer_numbers(ms, k, *v);
+                }
+                for (k, v) in text {
+                    self.offer_text(ms, k, v);
+                }
+            }
+            return;
+        };
         let (id, layout) = match event {
             StructuredEvent::GhSample(s) => (
                 s.function_id,
@@ -224,7 +336,7 @@ impl Sink {
         if !self.selected.contains(&id) {
             return;
         }
-        let Some(spec) = self.profile.functions.iter().find(|s| s.id == id) else {
+        let Some(spec) = profile.functions.iter().find(|s| s.id == id) else {
             return;
         };
         let result = match event {
@@ -241,6 +353,9 @@ impl Sink {
         let Some(row) = Row::reserve(id, layout, projected.cells) else {
             return self.stop(Some("CSV backlog limit"));
         };
+        self.enqueue(row, projected.unmapped as u64);
+    }
+    fn enqueue(&mut self, row: Row, unmapped: u64) {
         let mut s = self.state.lock().unwrap();
         if !s.active {
             return;
@@ -250,7 +365,7 @@ impl Sink {
             return self.stop(Some("CSV queue unavailable"));
         }
         s.queued += 1;
-        s.unmapped += projected.unmapped as u64;
+        s.unmapped += unmapped;
     }
 }
 impl Drop for Sink {
@@ -293,6 +408,26 @@ fn escape(s: &str) -> io::Result<String> {
     } else {
         s.into()
     })
+}
+fn safe_text_cell(s: &str) -> String {
+    // Protect spreadsheet opens without allowing untrusted cells to create rows.
+    // Keep meaningful characters; render control separators explicitly.
+    let mut value = String::new();
+    for c in s.chars() {
+        if c.is_control() {
+            value.extend(c.escape_default());
+        } else {
+            value.push(c);
+        }
+    }
+    if value.trim_start().starts_with(['=', '+', '-', '@']) {
+        value.insert(0, char::from(39));
+    }
+    if value.contains([',', '"']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value
+    }
 }
 struct Segment {
     writer: BufWriter<File>,
@@ -340,7 +475,13 @@ impl Worker {
         self.open.remove(&id).unwrap().publish(&self.state)
     }
     fn write(&mut self, row: Row) -> io::Result<()> {
-        let mut line = String::new();
+        let mut line = match &row.simple {
+            Some(SimpleCell::Numeric(ms, k, v)) => format!("{ms},{},{v},", safe_text_cell(k)),
+            Some(SimpleCell::Text(ms, k, v)) => {
+                format!("{ms},{},0,{}", safe_text_cell(k), safe_text_cell(v))
+            }
+            None => String::new(),
+        };
         for (i, v) in row.cells.iter().enumerate() {
             if i != 0 {
                 line.push(',')

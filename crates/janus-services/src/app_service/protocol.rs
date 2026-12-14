@@ -270,10 +270,32 @@ impl AppService {
 
 /// Isolated preview. ID zero is never allocated by AppService.
 pub fn preview_protocol(config: ProtocolConfig, bytes: &[u8]) -> Result<ProtocolSnapshot, Error> {
+    let (codec, protocol) = config.open()?;
+    preview_with_codec(codec, protocol, bytes)
+}
+
+pub fn preview_json_lines(
+    pointer: &str,
+    channel: &str,
+    bytes: &[u8],
+) -> Result<ProtocolSnapshot, Error> {
+    let codec = SessionRegistry::open(
+        "json-lines",
+        1,
+        Some(janus_protocols::session::NumericMapping { pointer, channel }),
+    )
+    .map_err(|e| Error::InvalidConfiguration(e.to_string()))?;
+    preview_with_codec(codec, &janus_protocols::json_lines::JSON_LINES_V1, bytes)
+}
+
+fn preview_with_codec(
+    codec: Session,
+    protocol: &'static janus_protocols::ProtocolDescriptor,
+    bytes: &[u8],
+) -> Result<ProtocolSnapshot, Error> {
     if bytes.len() > 65536 {
         return Err(Error::InvalidConfiguration("preview exceeds 64 KiB".into()));
     }
-    let (codec, protocol) = config.open()?;
     let now = Instant::now();
     let mut stream = PlainStream::new("preview", now);
     stream.codec = codec;

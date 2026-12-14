@@ -17,7 +17,7 @@ pub use app_service::{
     NetworkTarget, PreparedNetwork, ProtocolCommand, ProtocolConfig, ProtocolRecord,
     ProtocolSnapshot, ProtocolSummary, RpcBatch, STUB_CHANNEL, ServiceMode, StreamBinding,
     TEXT_CHANNEL, TypedPhase, TypedPreview, TypedStatus, gh_field_label, parse_key_value,
-    preview_protocol, validate_params,
+    preview_json_lines, preview_protocol, validate_params,
 };
 pub use device_manager::{DeviceEvent, DeviceManager, LiveSession, SessionManager};
 pub use event_bus::{
@@ -67,5 +67,5 @@ mod protocol_profiles;
 pub use protocol_profiles::{list_protocol_profiles, load_protocol_profile, save_protocol_profile};
 
 pub mod protocol_csv;
-pub use janus_protocols::{command_schema, function_mask, profile};
+pub use janus_protocols::{command_schema, function_mask, profile, simple_schema};
 pub use protocol_csv::ProtocolCsvStatus;

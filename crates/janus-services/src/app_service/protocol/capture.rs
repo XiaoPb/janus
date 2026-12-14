@@ -84,6 +84,34 @@ impl AppService {
         self.csv_monitors.insert(binding.device_id, monitor);
         Ok(())
     }
+    /// The same bounded writer and publication path as device-protocol CSV.
+    /// Start is explicit and never replays rows already in the stream history.
+    pub fn start_simple_protocol_csv(
+        &mut self,
+        binding: StreamBinding,
+        root: &Path,
+        display_name: &str,
+    ) -> Result<(), Error> {
+        self.require_idle_csv(binding.device_id)?;
+        if !self
+            .session_key(binding.device_id)
+            .and_then(|k| self.live_session(k))
+            .is_some_and(|s| s.state == crate::TransportState::Open)
+        {
+            return Err(Error::Disconnected(binding.device_id));
+        }
+        let stream = self.checked_stream(binding)?;
+        // The binding already skips its previous partial line when needed.
+        let partial = stream.partial && !stream.skip_tail;
+        let (sink, monitor) = Sink::start_simple(root, binding, display_name, partial)
+            .map_err(|e| Error::Operation(format!("CSV start failed: {:?}", e.kind())))?;
+        self.checked_stream(binding)?.history.csv = Some(sink);
+        self.csv_monitors
+            .retain(|_, m| !m.finished() || self.connections.contains_key(&m.binding.device_id));
+        self.csv_monitors.insert(binding.device_id, monitor);
+        Ok(())
+    }
+
     pub fn stop_protocol_csv(&mut self, binding: StreamBinding) -> Result<(), Error> {
         let stream = self.checked_stream(binding)?;
         if let Some(mut sink) = stream.history.csv.take() {

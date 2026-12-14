@@ -277,13 +277,24 @@ pub(super) fn reserve_named(
         return Err(invalid("invalid CSV directory, stable key or segment"));
     }
     let stamp = timestamp(start_unix_ms)?;
-    let key = function_key.to_ascii_uppercase();
-    let directory = root.join(&key);
-    let protocol = match protocol.to_ascii_lowercase().as_str() {
-        "gh-uprotocol" => "GH-uProtocol",
-        "gh-rpc" => "GH-RPC",
-        _ => return Err(invalid("unknown CSV protocol")),
+    let (key, protocol) = match protocol.to_ascii_lowercase().as_str() {
+        "gh-uprotocol" => (function_key.to_ascii_uppercase(), "GH-uProtocol"),
+        "gh-rpc" => (function_key.to_ascii_uppercase(), "GH-RPC"),
+        id => {
+            let form = janus_protocols::simple_schema::builtin(id)
+                .filter(|form| form.function == function_key)
+                .ok_or_else(|| invalid("unknown CSV protocol or group"))?;
+            let label = match id {
+                "plain-text" => "Plain-text",
+                "line-delimited" => "Delimited",
+                "line-regex" => "Regex",
+                "json-lines" => "JSON-Lines",
+                _ => return Err(invalid("unknown CSV protocol")),
+            };
+            (form.function.clone(), label)
+        }
     };
+    let directory = root.join(&key);
     let prefix = format!("{key}-{}-{protocol}-{stamp}", device.0);
     let filename = |segment: u32| {
         if segment == 1 {
