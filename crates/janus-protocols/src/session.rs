@@ -96,7 +96,13 @@ impl StructuredDecoder {
 
     pub fn feed_into(&mut self, bytes: &[u8], mut emit: impl FnMut(StructuredEvent)) {
         use StructuredEvent::*;
-        for chunk in bytes.chunks(1024) {
+        // LineDecoder chunks internally and owns one output budget per call.
+        let chunk_size = if matches!(self, Self::Lines(_)) {
+            bytes.len().max(1)
+        } else {
+            1024
+        };
+        for chunk in bytes.chunks(chunk_size) {
             match self {
                 Self::Lines(d) => {
                     for row in d.feed_rows(chunk) {
@@ -356,6 +362,30 @@ mod structured_tests {
             );
             assert_eq!(d.finish(), None);
         }
+    }
+    #[test]
+    fn line_budget_spans_all_internal_chunks() {
+        let Session::Structured(mut d) =
+            SessionRegistry::open_config("line-delimited", 1, Some(rule())).unwrap()
+        else {
+            panic!()
+        };
+        let rows = d.feed(&b"1,2,test\n".repeat(5000));
+        // Three mapped fields per row, then a single overflow diagnostic.
+        assert_eq!(rows.len(), 4096 / 3 + 1);
+        assert!(
+            rows[..rows.len() - 1]
+                .iter()
+                .all(|event| matches!(event, StructuredEvent::Line { .. }))
+        );
+        assert_eq!(
+            rows.last(),
+            Some(&StructuredEvent::Diagnostic(CodecError::FrameTooLong))
+        );
+        assert!(matches!(
+            d.feed(b"3,4,next\n").as_slice(),
+            [StructuredEvent::Line { .. }]
+        ));
     }
     #[test]
     fn streaming_chunks_preserve_all_rows() {
