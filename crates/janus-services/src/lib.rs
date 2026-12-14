@@ -44,9 +44,11 @@ mod recorder;
 pub use recorder::RecordingStatus;
 
 #[cfg(feature = "ble-native")]
-pub use ble_scan::{ScanDevice, scan_ble};
+pub use ble_scan::{GhStats, ScanDevice, gh3220_target, scan_ble};
 #[cfg(feature = "ble-native")]
 pub use device_manager::PreparedBle;
+#[cfg(feature = "ble-native")]
+pub use janus_protocols::gh3220::version_query as gh3220_version_query;
 #[cfg(feature = "ble-native")]
 pub use janus_transports::ble;
 pub mod raw_replay;

@@ -6,6 +6,7 @@ use std::{collections::HashMap, time::Duration};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanDevice {
     pub id: String,
+    native_id: crate::ble::NativeDeviceId,
     pub name: Option<String>,
     pub rssi: Option<i16>,
 }
@@ -39,6 +40,7 @@ pub fn scan_ble(
                             let id = format!("{:?}", advertisement.id);
                             let entry = devices.entry(id.clone()).or_insert(ScanDevice {
                                 id,
+                                native_id: advertisement.id,
                                 name: None,
                                 rssi: None,
                             });
@@ -79,4 +81,133 @@ fn native_scan_through_service() {
         devices.iter().filter(|d| d.rssi.is_some()).count()
     );
     assert!(!devices.is_empty());
+}
+
+const TARGET: &str = "GH3220_Nordic";
+const RX: u128 = 0x00000003_0000_1000_8000_00805f9b34fb;
+const TX: u128 = 0x00000004_0000_1000_8000_00805f9b34fb;
+fn resolve(
+    ch: &[crate::ble::Channel],
+) -> Result<(crate::ble::Path, crate::ble::Path, bool), String> {
+    let [rx] = ch
+        .iter()
+        .filter(|c| c.path.characteristic == RX && c.notify)
+        .collect::<Vec<_>>()[..]
+    else {
+        return Err("Missing or ambiguous GH3220 Notify".into());
+    };
+    let [tx] = ch
+        .iter()
+        .filter(|c| {
+            c.path.characteristic == TX
+                && (c.write || c.write_without_response)
+                && c.path.service == rx.path.service
+        })
+        .collect::<Vec<_>>()[..]
+    else {
+        return Err("Missing or ambiguous GH3220 Write".into());
+    };
+    Ok((rx.path, tx.path, !tx.write))
+}
+/// Resolves a unique target from the latest complete scan. Call open on a worker.
+pub fn gh3220_target(devices: &[ScanDevice]) -> Option<ScanDevice> {
+    let mut hits = devices.iter().filter(|d| d.name.as_deref() == Some(TARGET));
+    let d = hits.next()?;
+    hits.next().is_none().then(|| d.clone())
+}
+impl ScanDevice {
+    pub fn open_gh3220(self) -> Result<crate::PreparedBle, String> {
+        if self.name.as_deref() != Some(TARGET) {
+            return Err("Not GH3220_Nordic".into());
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let (backend, ch) = runtime.block_on(async {
+            let b = crate::ble::NativeBle::new()
+                .await
+                .map_err(|e| e.to_string())?;
+            let ch = crate::ble::discover(&b, &self.native_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>((b, ch))
+        })?;
+        let (rx, tx, without_response) = resolve(&ch)?;
+        crate::PreparedBle::open(
+            backend,
+            crate::ble::BleConfig {
+                id: self.native_id,
+                rx,
+                tx,
+                without_response,
+            },
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+#[test]
+fn reject_ambiguous_or_wrong_service() {
+    use crate::ble::{Channel, Path};
+    let rx = Channel {
+        path: Path {
+            service: 1,
+            characteristic: RX,
+        },
+        notify: true,
+        write: false,
+        write_without_response: false,
+    };
+    let mut tx = Channel {
+        path: Path {
+            service: 1,
+            characteristic: TX,
+        },
+        notify: false,
+        write: false,
+        write_without_response: true,
+    };
+    assert!(resolve(&[rx, tx]).unwrap().2);
+    assert!(resolve(&[rx, rx, tx]).is_err());
+    tx.path.service = 2;
+    assert!(resolve(&[rx, tx]).is_err());
+}
+
+#[derive(Default)]
+pub struct GhStats {
+    decoder: janus_protocols::gh3220::Decoder,
+    pub notifications: u64,
+    pub frames: u64,
+    pub data: u64,
+    pub versions: u64,
+    pub crc: u64,
+}
+impl std::fmt::Debug for GhStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "notify={} frames={} data={} fw_versions={} crc_errors={} bad_lengths={}",
+            self.notifications,
+            self.frames,
+            self.data,
+            self.versions,
+            self.crc,
+            self.decoder.bad_lengths
+        )
+    }
+}
+impl GhStats {
+    pub fn observe(&mut self, payload: &[u8]) {
+        use janus_protocols::gh3220::FrameKind;
+        self.notifications += 1;
+        for frame in self.decoder.push(payload) {
+            self.frames += 1;
+            match frame {
+                FrameKind::Version { kind: 1, .. } => self.versions += 1,
+                FrameKind::Data => self.data += 1,
+                _ => {}
+            }
+        }
+        self.crc = self.decoder.crc_errors;
+    }
 }
