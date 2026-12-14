@@ -88,6 +88,7 @@ fn rpc_integer_round_trip_layout_and_crash_tail_salvage() {
     for file in result.files {
         fs::remove_file(file).unwrap();
     }
+    fs::remove_dir(dir.join("HR")).unwrap();
     fs::remove_dir(dir).unwrap();
 }
 #[test]
@@ -124,16 +125,19 @@ fn saturated_channel_closes_at_first_gap_and_never_blocks() {
     );
 }
 #[test]
-fn missing_directory_after_start_reports_failure_without_publish() {
+fn file_in_place_of_root_reports_failure_without_publish() {
     let dir = temp("failed");
     let (mut sink, m) = Sink::start(&dir, binding(), profile(), &[1]).unwrap();
-    fs::remove_dir(dir).unwrap();
+    fs::remove_dir(&dir).unwrap();
+    File::create_new(&dir).unwrap();
     sink.offer(&row(7), 0);
     sink.stop(None);
     let result = finish(&m);
     assert!(result.error.is_some());
     assert!(result.files.is_empty());
     assert_eq!(result.first_gap, Some(1));
+    assert_eq!(fs::metadata(&dir).unwrap().len(), 0);
+    fs::remove_file(dir).unwrap();
 }
 #[test]
 fn absolute_delta_and_fragment_flags_do_not_change_layout() {
@@ -155,7 +159,12 @@ fn late_collision_is_publication_failure_not_an_invented_gap() {
         assert!(start.elapsed() < Duration::from_secs(3));
         thread::yield_now()
     }
-    let partial = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    let partial = fs::read_dir(dir.join("HR"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
     let final_path = partial.with_extension("");
     File::create_new(&final_path)
         .unwrap()
@@ -171,5 +180,54 @@ fn late_collision_is_publication_failure_not_an_invented_gap() {
     assert_eq!(fs::read_to_string(&partial).unwrap().lines().count(), 3);
     fs::remove_file(final_path).unwrap();
     fs::remove_file(partial).unwrap();
+    fs::remove_dir(dir.join("HR")).unwrap();
     fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn settings_and_function_directories_are_lazy() {
+    let parent = temp("settings");
+    let root = parent.join("Documents").join("Janus");
+    let (mut sink, m) = Sink::start(&root, binding(), profile(), &[1, 2]).unwrap();
+    assert_eq!(m.status().root, root);
+    assert!(!root.exists());
+    sink.offer(&StructuredEvent::RpcSample(Sample::default()), 0);
+    assert!(!root.exists());
+    sink.offer(&row(1), 0);
+    sink.stop(None);
+    let result = finish(&m);
+    assert_eq!(result.error, None);
+    assert_eq!(result.files.len(), 1);
+    assert_eq!(result.files[0].parent(), Some(root.join("HR").as_path()));
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    fs::remove_file(&result.files[0]).unwrap();
+    fs::remove_dir(root.join("HR")).unwrap();
+    fs::remove_dir(root).unwrap();
+    fs::remove_dir(parent.join("Documents")).unwrap();
+    fs::remove_dir(parent).unwrap();
+}
+
+#[test]
+#[cfg(any(windows, unix))]
+fn function_directory_must_not_be_a_link() {
+    let root = temp("linked");
+    let target = temp("target");
+    let hr = root.join("HR");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &hr).unwrap();
+    #[cfg(windows)]
+    if let Err(e) = std::os::windows::fs::symlink_dir(&target, &hr) {
+        fs::remove_dir(root).unwrap();
+        fs::remove_dir(target).unwrap();
+        assert_eq!(e.raw_os_error(), Some(1314));
+        return;
+    }
+    assert!(naming::reserve(&root, 0, 1, "gh-uprotocol", 1, "HR", 1).is_err());
+    assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+    #[cfg(windows)]
+    fs::remove_dir(hr).unwrap();
+    #[cfg(unix)]
+    fs::remove_file(hr).unwrap();
+    fs::remove_dir(root).unwrap();
+    fs::remove_dir(target).unwrap();
 }

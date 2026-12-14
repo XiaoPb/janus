@@ -15,6 +15,7 @@ pub fn recover_complete_rows(
     plan: &ColumnPlan,
 ) -> io::Result<u64> {
     let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    let _handles = naming::checked_directory(source.parent().ok_or_else(invalid)?)?;
     if !source.is_absolute()
         || source.parent() != destination.parent()
         || !source

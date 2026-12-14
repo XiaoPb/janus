@@ -26,6 +26,7 @@ static ROWS: AtomicUsize = AtomicUsize::new(0);
 static BYTES: AtomicUsize = AtomicUsize::new(0);
 #[derive(Clone, Debug, Default)]
 pub struct ProtocolCsvStatus {
+    pub root: PathBuf,
     pub selected: Vec<u8>,
     pub active: bool,
     pub finished: bool,
@@ -106,17 +107,8 @@ impl Sink {
         profile: Arc<Profile>,
         selected: &[u8],
     ) -> io::Result<(Self, Monitor)> {
-        #[cfg(windows)]
-        if !matches!(root.components().next(),Some(std::path::Component::Prefix(p)) if matches!(p.kind(),std::path::Prefix::Disk(_)))
-        {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        if !root.is_absolute()
-            || root
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-            || !root.is_dir()
-            || selected.is_empty()
+        naming::validate_root(root)?;
+        if selected.is_empty()
             || selected.len() > 256
             || selected
                 .iter()
@@ -138,6 +130,7 @@ impl Sink {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let state = Arc::new(Mutex::new(ProtocolCsvStatus {
+            root: root.into(),
             selected: selected.to_vec(),
             active: true,
             ..Default::default()

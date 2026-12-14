@@ -736,13 +736,17 @@ fn protocol_csv_real_files_per_session_function_and_layout_without_a_plot() {
     }
     frames.sort();
     assert_eq!(frames, [0, 2, 3, 7, 255]);
-    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 6);
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+    assert_eq!(std::fs::read_dir(root.join("HR")).unwrap().count(), 5);
+    assert_eq!(std::fs::read_dir(root.join("HRV")).unwrap().count(), 1);
     let raw = app.unbind_protocol(a).unwrap();
     assert!(app.start_protocol_csv(a, &root, &[1]).is_err());
     assert_eq!(raw.protocol.id, "raw");
     for path in sa.files.into_iter().chain(sb.files) {
         std::fs::remove_file(path).unwrap()
     }
+    std::fs::remove_dir(root.join("HR")).unwrap();
+    std::fs::remove_dir(root.join("HRV")).unwrap();
     std::fs::remove_dir(root).unwrap();
     app.disconnect(a.device_id).unwrap();
 }

@@ -1,4 +1,4 @@
-//! Flat, non-identifying names under an existing user-selected directory.
+//! One stable function directory under a local settings root, created on first sample.
 //! Only the writer owns the reservation; never resume or truncate stale partials.
 use std::{
     fs::{self, File},
@@ -97,6 +97,103 @@ fn occupied(path: &Path) -> io::Result<bool> {
     }
 }
 
+#[cfg(windows)]
+fn local_drive(path: &Path) -> io::Result<()> {
+    use std::path::Prefix;
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return Err(invalid("missing drive"));
+    };
+    let Prefix::Disk(letter) = prefix.kind() else {
+        return Err(invalid("CSV requires a local drive path"));
+    };
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
+    let drive = [u16::from(letter), 58, 92, 0];
+    // SAFETY: this stack buffer is a complete, terminated UTF-16 drive root.
+    if !matches!(unsafe { GetDriveTypeW(drive.as_ptr()) }, 2 | 3 | 6) {
+        return Err(invalid("CSV requires a local disk"));
+    }
+    Ok(())
+}
+fn regular(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return false;
+        }
+    }
+    !metadata.file_type().is_symlink()
+}
+
+pub(super) fn validate_root(dir: &Path) -> io::Result<()> {
+    if !dir.is_absolute()
+        || dir.components().any(|c| match c {
+            Component::ParentDir => true,
+            Component::Normal(v) => {
+                let text = v.to_string_lossy();
+                text.contains(':') || text.ends_with([' ', '.'])
+            }
+            _ => false,
+        })
+    {
+        return Err(invalid("invalid CSV root"));
+    }
+    #[cfg(windows)]
+    local_drive(dir)?;
+    Ok(())
+}
+pub(super) fn checked_directory(dir: &Path) -> io::Result<Vec<File>> {
+    walk(dir, false)
+}
+/// On Windows hold every component without FILE_SHARE_DELETE while creating
+/// and publishing. Do not traverse junctions or other reparse points.
+fn walk(dir: &Path, create: bool) -> io::Result<Vec<File>> {
+    validate_root(dir)?;
+    let mut path = PathBuf::new();
+    #[cfg(windows)]
+    let mut held = vec![];
+    #[cfg(not(windows))]
+    let held = vec![];
+    for part in dir.components() {
+        path.push(part);
+        if matches!(part, Component::Prefix(_)) {
+            continue;
+        }
+        if create
+            && matches!(part, Component::Normal(_))
+            && matches!(fs::symlink_metadata(&path),Err(e) if e.kind()==io::ErrorKind::NotFound)
+        {
+            match fs::create_dir(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        #[cfg(windows)]
+        let meta = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+            let h = File::options()
+                .access_mode(0)
+                .share_mode(3)
+                .custom_flags(0x0220_0000)
+                .open(&path)?;
+            let m = h.metadata()?;
+            held.push(h);
+            m
+        };
+        #[cfg(not(windows))]
+        let meta = fs::symlink_metadata(&path)?;
+        if !meta.is_dir() || !regular(&meta) {
+            return Err(invalid("not a plain local CSV directory"));
+        }
+    }
+    Ok(held)
+}
+
 /// Use a local opaque device ordinal and trusted protocol/function keys,
 /// not a transport address, display name, user-provided label or path.
 pub fn reserve(
@@ -116,17 +213,23 @@ pub fn reserve(
     {
         return Err(invalid("invalid CSV directory, stable key or segment"));
     }
-    #[cfg(windows)]
-    if !matches!(root.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_)))
-    {
-        return Err(invalid("CSV requires a local drive path"));
-    }
     let stamp = timestamp(start_unix_ms)?;
     let key = function_key.to_ascii_uppercase();
+    let directory = root.join(&key);
     let protocol = protocol.to_ascii_lowercase();
     let prefix = format!("{stamp}_dev{device_id:02}_{protocol}_f{function_id:02}-{key}");
+    if directory
+        .join(format!("{prefix}_s{first_segment:04}.csv.partial"))
+        .to_string_lossy()
+        .encode_utf16()
+        .count()
+        > 259
+    {
+        return Err(invalid("CSV path exceeds Windows path budget"));
+    }
+    let _handles = walk(&directory, true)?;
     for segment in first_segment..=first_segment.saturating_add(999) {
-        let final_path = root.join(format!("{prefix}_s{segment:04}.csv"));
+        let final_path = directory.join(format!("{prefix}_s{segment:04}.csv"));
         let partial_path = final_path.with_extension("csv.partial");
         if partial_path.to_string_lossy().encode_utf16().count() > 259 {
             return Err(invalid("CSV path exceeds Windows path budget"));
@@ -162,10 +265,20 @@ pub fn reserve(
 /// no-replace operation. No rename/copy fallback on unsupported filesystems.
 /// A cleanup failure leaves both names pointing to the same complete bytes.
 pub fn publish(partial_path: &Path, final_path: &Path) -> io::Result<()> {
+    if partial_path.parent() != final_path.parent() {
+        return Err(invalid("invalid CSV publication directory"));
+    }
+    let _handles = checked_directory(
+        final_path
+            .parent()
+            .ok_or_else(|| invalid("invalid CSV parent"))?,
+    )?;
+    let meta = fs::symlink_metadata(partial_path)?;
     if !final_path.is_absolute()
         || final_path.extension().is_none_or(|e| e != "csv")
         || partial_path != final_path.with_extension("csv.partial")
-        || !fs::symlink_metadata(partial_path)?.is_file()
+        || !meta.is_file()
+        || !regular(&meta)
     {
         return Err(invalid("invalid CSV publication pair"));
     }
@@ -210,7 +323,15 @@ mod tests {
     impl Drop for Temp {
         fn drop(&mut self) {
             for entry in fs::read_dir(&self.0).unwrap() {
-                fs::remove_file(entry.unwrap().path()).unwrap();
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    for child in fs::read_dir(entry.path()).unwrap() {
+                        fs::remove_file(child.unwrap().path()).unwrap();
+                    }
+                    fs::remove_dir(entry.path()).unwrap();
+                } else {
+                    fs::remove_file(entry.path()).unwrap();
+                }
             }
             fs::remove_dir(&self.0).unwrap();
         }
@@ -258,6 +379,7 @@ mod tests {
     fn stable_name_and_no_reuse_of_published_or_stale_files() {
         let dir = Temp::new();
         let mut a = dir.allocate();
+        assert_eq!(a.final_path.parent().unwrap(), dir.0.join("HR"));
         assert!(
             a.final_path
                 .ends_with("19700101T000000000Z_dev03_gh-uprotocol_f01-HR_s0001.csv")
@@ -278,6 +400,7 @@ mod tests {
     fn late_collision_retains_both_files() {
         let dir = Temp::new();
         let mut a = dir.allocate();
+        assert_eq!(a.final_path.parent().unwrap(), dir.0.join("HR"));
         a.file.write_all(b"new").unwrap();
         drop(a.file);
         fs::write(&a.final_path, b"old").unwrap();
