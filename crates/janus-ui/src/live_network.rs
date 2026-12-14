@@ -638,7 +638,9 @@ impl JanusApp {
                         } else {
                             String::new()
                         };
-                        let label = if k == "mqtt" {
+                        let label = if echo && crate::workspace_probe_enabled() {
+                            "Local fixture".to_owned()
+                        } else if k == "mqtt" {
                             profile_name.unwrap_or_else(|| format!("{} · {}", p.client, endpoint))
                         } else {
                             endpoint

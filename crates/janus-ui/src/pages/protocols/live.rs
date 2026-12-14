@@ -84,6 +84,9 @@ fn config(id: &str, pattern: &str, mapping: &str) -> Result<ProtocolConfig, Stri
     })
 }
 
+#[cfg(debug_assertions)]
+#[path = "fixture.rs"]
+mod fixture;
 #[path = "profile.rs"]
 mod profile;
 #[path = "workspace.rs"]

@@ -132,7 +132,7 @@ impl JanusApp {
         fixture_mode: bool,
     ) -> Self {
         let offline = service.mode() == ServiceMode::Mock;
-        let preferences = if fixture_mode {
+        let preferences = if fixture_mode || workspace_probe_enabled() {
             pages::settings::Preferences::fixture()
         } else {
             pages::settings::Preferences::load_local()
@@ -265,15 +265,19 @@ impl JanusApp {
 
         // Enumerate once for the explicit hardware landing page. Never open an endpoint.
         // Offline previews and fixtures still perform no discovery on startup.
-        let (available_ports, scan_error) =
-            if offline || protocol_probe_enabled() || synthetic_gh_plot() || real_gh_plot() {
-                (Vec::new(), None)
-            } else {
-                match service.scan_serial_checked() {
-                    Ok(ports) => (ports, None),
-                    Err(error) => (Vec::new(), Some(error.to_string())),
-                }
-            };
+        let (available_ports, scan_error) = if offline
+            || protocol_probe_enabled()
+            || synthetic_gh_plot()
+            || workspace_probe_enabled()
+            || real_gh_plot()
+        {
+            (Vec::new(), None)
+        } else {
+            match service.scan_serial_checked() {
+                Ok(ports) => (ports, None),
+                Err(error) => (Vec::new(), Some(error.to_string())),
+            }
+        };
         let active_port = available_ports
             .first()
             .map(|p| p.port_name.clone())
@@ -1123,7 +1127,31 @@ fn real_gh_plot() -> bool {
 fn protocol_probe_enabled() -> bool {
     cfg!(debug_assertions) && std::env::args().any(|a| a == "--smoke-protocol-local")
 }
+#[cfg(debug_assertions)]
+#[derive(Default)]
+struct WorkspaceProbe {
+    started: bool,
+    binding: Option<StreamBinding>,
+    frame: u8,
+    reported: bool,
+}
+
+fn workspace_probe_enabled() -> bool {
+    cfg!(debug_assertions) && std::env::args().any(|a| a == "--smoke-protocol-workspace-local")
+}
+
 pub fn run() {
+    if std::env::args().any(|a| a == "--smoke-protocol-workspace-local")
+        && (!workspace_probe_enabled()
+            || std::env::args()
+                .filter(|a| a.starts_with("--smoke") || a.starts_with("--parity"))
+                .count()
+                != 1
+            || std::env::var("JANUS_BACKEND").is_ok_and(|mode| mode != "hardware"))
+    {
+        eprintln!("Unavailable or conflicting protocol workspace diagnostics");
+        std::process::exit(2);
+    }
     if std::env::args().any(|a| a == "--smoke-gh3220-plot" || a == "--smoke-gh-plot-local")
         && ((!real_gh_plot() && !synthetic_gh_plot())
             || std::env::args()
@@ -1182,7 +1210,7 @@ pub fn run() {
             // The app draws its own title bar: the window keeps a transparent
             // client-side decoration so dragging, resizing and the window controls
             // stay native, while the look is fully ours.
-            let (width,height)=state::layout::initial_size(fixture_mode || protocol_probe_enabled() || synthetic_gh_plot(),std::env::var("JANUS_SMOKE_SIZE").ok().as_deref());
+            let (width,height)=state::layout::initial_size(fixture_mode || protocol_probe_enabled() || synthetic_gh_plot() || workspace_probe_enabled(),std::env::var("JANUS_SMOKE_SIZE").ok().as_deref());
             let options = WindowOptions {
                 show: !smoke && !live_smoke,
                 focus: !smoke && !live_smoke,
@@ -1237,6 +1265,20 @@ pub fn run() {
                         }).is_err()){break}
                     }
                     cx.update(|cx|cx.quit());
+                    return;
+                }
+                #[cfg(debug_assertions)]
+                if workspace_probe_enabled() && !live_smoke && !fixture_mode && mode == ServiceMode::Hardware {
+                    let mut probe = WorkspaceProbe::default();
+                    if let Ok(Some((language,theme))) = smoke_variant(std::env::var("JANUS_SMOKE_VARIANT").ok().as_deref()) {
+                        cx.update(|cx| app.update(cx, |a,cx| { a.set_language_choice(language,cx); a.set_theme_mode(theme,cx); }));
+                    }
+                    for _ in 0..1200 {
+                        cx.background_executor().timer(Duration::from_millis(250)).await;
+                        if !cx.update(|cx| app.update(cx, |model,cx| model.workspace_probe_tick(&mut probe,cx))) {
+                            break;
+                        }
+                    }
                     return;
                 }
                 #[cfg(debug_assertions)]
