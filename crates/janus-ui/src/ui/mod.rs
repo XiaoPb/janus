@@ -213,7 +213,7 @@ fn luminance(rgb: u32) -> f64 {
     0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
 }
 
-fn contrast(a: u32, b: u32) -> f64 {
+pub(crate) fn contrast(a: u32, b: u32) -> f64 {
     let (a, b) = (luminance(a), luminance(b));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
@@ -226,7 +226,7 @@ fn contrasting_ink(background: u32) -> u32 {
     }
 }
 
-fn mix_rgb(a: u32, b: u32, weight: u32) -> u32 {
+pub(crate) fn mix_rgb(a: u32, b: u32, weight: u32) -> u32 {
     let channel = |shift: u32| -> u32 {
         let (a, b) = ((a >> shift) & 255_u32, (b >> shift) & 255_u32);
         ((a * (100 - weight) + b * weight + 50_u32) / 100_u32) << shift

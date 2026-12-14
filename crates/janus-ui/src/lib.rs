@@ -143,7 +143,12 @@ impl JanusApp {
         settings.set_language(language);
         settings.set_font_size(startup.size);
         settings.set_data_path(startup.path.clone());
-        theme::apply(cx, theme);
+        theme::legacy::apply_resolved(
+            cx,
+            theme,
+            startup.appearance_tokens(ui::Tokens::for_theme(theme)),
+            startup.size,
+        );
         let search = cx.new(|cx| InputState::new(window, cx));
         cx.subscribe_in(
             &search,
@@ -598,6 +603,7 @@ impl JanusApp {
     }
 
     pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        self.preferences.sync_theme_mode(mode);
         self.service.settings_mut().set_theme_mode(mode);
         self.refresh_effective_theme(cx);
         cx.notify();
@@ -605,11 +611,15 @@ impl JanusApp {
 
     fn refresh_effective_theme(&mut self, cx: &mut Context<Self>) {
         let resolved = resolve_theme(self.service.settings().theme_mode(), self.system_theme);
-        if self.theme != resolved {
-            self.theme = resolved;
-            theme::apply(cx, resolved);
-            cx.notify();
-        }
+        // A preset, accent, contrast or font can change without a mode change.
+        self.theme = resolved;
+        theme::legacy::apply_resolved(
+            cx,
+            resolved,
+            self.ui_tokens(),
+            self.preferences.applied().size,
+        );
+        cx.notify();
     }
 
     pub fn set_language_choice(&mut self, language: Language, cx: &mut Context<Self>) {

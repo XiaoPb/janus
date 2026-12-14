@@ -3,6 +3,7 @@
 //! This module provides compatibility with the old theme system while
 //! gradually transitioning to the new enhanced theme system.
 
+use crate::ui::{Tokens, mix_rgb};
 use std::rc::Rc;
 
 use gpui_kit::{
@@ -21,10 +22,82 @@ pub fn init(cx: &mut App) {
 
 /// Apply a theme mode (Light/Dark/System)
 pub fn apply(cx: &mut App, mode: JanusThemeMode) {
+    apply_resolved(cx, mode, Tokens::for_theme(mode), 14);
+}
+
+pub(crate) fn apply_resolved(cx: &mut App, mode: JanusThemeMode, t: Tokens, size: u8) {
+    let config = component_config(mode, t, size);
+    Theme::update(cx, |theme| theme.apply_config(&Rc::new(config)));
+}
+
+fn component_config(mode: JanusThemeMode, t: Tokens, size: u8) -> ThemeConfig {
     let json = match mode {
         JanusThemeMode::Dark => DARK,
         JanusThemeMode::System | JanusThemeMode::Light => LIGHT,
     };
-    let config: ThemeConfig = serde_json::from_str(json).expect("invalid bundled Janus theme");
-    Theme::update(cx, |theme| theme.apply_config(&Rc::new(config)));
+    let mut config: ThemeConfig = serde_json::from_str(json).expect("invalid bundled Janus theme");
+    config.font_size = Some(size.into());
+    let c = &mut config.colors;
+    macro_rules! paint {
+        ($color:expr => $($slot:ident),+) => {{
+            let code=format!("#{:06x}",$color);
+            $(c.$slot=Some(code.clone().into());)+
+        }};
+    }
+    paint!(t.background => background);
+    paint!(t.ink_muted => muted_foreground, tab_foreground, table_head_foreground);
+    paint!(t.line => border, sidebar_border, title_bar_border, status_bar_border, table_row_border, chart_grid);
+    paint!(t.control_border() => input);
+    paint!(t.accent => primary, button_primary, accent_foreground, ring, caret, link, tab_active_foreground, sidebar_accent_foreground, sidebar_primary, list_active_border, table_active_border);
+    paint!(t.accent_ink => primary_foreground, button_primary_foreground, sidebar_primary_foreground);
+    paint!(t.accent_soft => accent, button_active, secondary_hover, selection, tab_active, list_active, table_active, sidebar_accent);
+    // Keep the foreground readable through the whole interaction.
+    let anchor = if t.accent_ink == 0xffffff {
+        0
+    } else {
+        0xffffff
+    };
+    paint!(mix_rgb(t.accent,anchor,10) => primary_hover, button_primary_hover, link_hover);
+    paint!(mix_rgb(t.accent,anchor,20) => primary_active, button_primary_active, link_active);
+    config
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_mode_appearance_changes_reach_component_controls() {
+        for mode in [JanusThemeMode::Light, JanusThemeMode::Dark] {
+            let base = Tokens::for_theme(mode);
+            for hc in [false, true] {
+                let mut t = base.with_appearance(0x7248c7, hc);
+                if !hc {
+                    t.set_window_background(base.surface);
+                }
+                assert_ne!(base.accent, t.accent);
+                let config = component_config(mode, t, 17);
+                assert_eq!(config.font_size, Some(17.));
+                let mut theme = Theme::default();
+                theme.apply_config(&Rc::new(config));
+                let cfg = serde_json::to_value(if theme.mode.is_dark() {
+                    &*theme.dark_theme
+                } else {
+                    &*theme.light_theme
+                })
+                .unwrap();
+                for (slot, color) in [
+                    ("background", t.background),
+                    ("border", t.line),
+                    ("primary.background", t.accent),
+                    ("primary.foreground", t.accent_ink),
+                    ("ring", t.accent),
+                    ("list.active.background", t.accent_soft),
+                    ("muted.foreground", t.ink_muted),
+                ] {
+                    assert_eq!(cfg["colors"][slot], format!("#{color:06x}"), "{slot}");
+                }
+            }
+        }
+    }
 }

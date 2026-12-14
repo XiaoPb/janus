@@ -69,6 +69,20 @@ impl Values {
 const ABOUT_FEEDBACK: usize = 1;
 
 impl Preferences {
+    /// A header selection is an in-memory apply. Preserve an explicitly edited
+    /// settings draft, but never let a stale mode undo the header on save.
+    pub(crate) fn sync_theme_mode(&mut self, mode: ThemeMode) {
+        let index = match mode {
+            ThemeMode::System => 0,
+            ThemeMode::Light => 1,
+            ThemeMode::Dark => 2,
+        };
+        if self.state.draft.theme == self.state.applied.theme {
+            self.state.draft.theme = index;
+        }
+        self.state.applied.theme = index;
+    }
+
     fn toggle_diagnostics(&mut self) {
         self.summary = !self.summary;
         self.transfer = None;
@@ -364,7 +378,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
     let state = &prefs.state;
     let v = &state.draft;
     let section = state.section;
-    let t = &v.appearance_tokens(*t);
+    // The page receives applied tokens; never blend draft opacity twice.
     let nav = visual::rail(locale, *t, state, cx);
     let mut body = if matches!(section, Terminal | Connection | Plot | Storage) {
         visual::group(t)
@@ -852,6 +866,19 @@ mod localization_tests {
         assert_eq!(prefs.state.section, super::About);
         assert_eq!(prefs.state.draft, before);
     }
+    #[test]
+    fn header_theme_tracks_applied_but_preserves_other_drafts() {
+        let mut p = super::Preferences::default();
+        p.state.draft.opacity = 57;
+        p.sync_theme_mode(super::ThemeMode::Dark);
+        assert_eq!((p.state.draft.theme, p.state.applied.theme), (2, 2));
+        assert_eq!(p.state.draft.opacity, 57);
+        assert_eq!(p.state.applied.opacity, 100);
+        p.state.draft.theme = 1;
+        p.sync_theme_mode(super::ThemeMode::System);
+        assert_eq!((p.state.draft.theme, p.state.applied.theme), (1, 0));
+    }
+
     #[test]
     fn capture_routes_include_preset_editor() {
         let mut prefs = super::Preferences::default();
