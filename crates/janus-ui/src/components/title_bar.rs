@@ -316,6 +316,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
     };
     // Keep tab and close as sibling hit targets inside one painted tile.
     // Reserving the close slot avoids relayout when another tab is hovered.
+    let tab_width = module_tab_width(en);
     let tile = |id, title: String, glyph| {
         let selected = tabs.selected == id;
         let key = id.map_or_else(|| "pinned".to_owned(), |id| format!("tab-{id}"));
@@ -356,6 +357,8 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
         div()
             .id(group.clone())
             .group(group.clone())
+            .flex_shrink_0()
+            .w(px(tab_width))
             .flex()
             .items_center()
             .h(px(TAB_HEIGHT))
@@ -410,10 +413,19 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             route.icon()
         },
     )
-    .ml(px(FRAME_INSET))
-    .flex_shrink_0()
-    .w(px(if en { 160. } else { 132. }));
+    .ml(px(FRAME_INSET));
     let list = div()
+        .when(app.layout_probe.is_some(), |s| {
+            s.on_children_prepainted(move |children, window, _| {
+                for bounds in children {
+                    let delta = f32::from(bounds.size.width) - tab_width;
+                    assert!(
+                        delta.abs() * window.scale_factor() <= 1.01,
+                        "instance tab must retain pinned width, including on overflow"
+                    );
+                }
+            })
+        })
         .id("instance-strip")
         .track_scroll(&app.input.instance_list)
         .flex_1()
@@ -422,11 +434,11 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
         .flex()
         .gap(px(4.))
         .overflow_x_scroll()
-        .children(tabs.items.iter().map(|(id, title)| {
-            tile(Some(*id), tabs.label(*id, title), route.icon())
-                .w(px(200.))
-                .min_w(px(120.))
-        }));
+        .children(
+            tabs.items
+                .iter()
+                .map(|(id, title)| tile(Some(*id), tabs.label(*id, title), route.icon())),
+        );
     let mut body = div()
         .w_full()
         .flex_shrink_0()
@@ -472,4 +484,19 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             .child(div().absolute().inset_0().occlude());
     }
     body.into_any_element()
+}
+
+fn module_tab_width(english: bool) -> f32 {
+    if english { 160. } else { 132. }
+}
+
+#[cfg(test)]
+mod tab_width_tests {
+    use super::module_tab_width;
+
+    #[test]
+    fn module_tab_width_keeps_the_original_pinned_sizes() {
+        assert_eq!(module_tab_width(false), 132.);
+        assert_eq!(module_tab_width(true), 160.);
+    }
 }
