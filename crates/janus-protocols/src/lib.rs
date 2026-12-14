@@ -16,3 +16,4 @@ pub mod gh3220;
 pub mod json_lines;
 pub mod rpc;
 pub mod session;
+pub mod line_rules;
