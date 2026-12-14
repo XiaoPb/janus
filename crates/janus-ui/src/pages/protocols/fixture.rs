@@ -26,16 +26,20 @@ impl JanusApp {
         probe: &mut WorkspaceProbe,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !probe.started {
+        if probe.stage == 0 {
             self.goto(Route::Tcp);
-            self.connect_network(Route::Tcp, true, cx);
-            probe.started = true;
+            probe.stage = 1;
             cx.notify();
             return true;
         }
         if probe.binding.is_none() {
             if self.route != Route::Tcp {
                 return false;
+            }
+            if probe.stage == 1 {
+                self.connect_network(Route::Tcp, true, cx);
+                probe.stage = 2;
+                return true;
             }
             let Some(id) = self.devices_ui.active_tab("tcp") else {
                 return true;

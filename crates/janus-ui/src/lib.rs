@@ -231,6 +231,7 @@ impl JanusApp {
                 match this.update(cx, |view, cx| {
                     let second = view.terminal_clock.elapsed().as_secs();
                     let show_clock = (view.route.is_device()
+                        || (view.route == Route::Protocols && !view.is_mock())
                         || view.preferences.backdrop.polling())
                         && second != view.status_second;
                     if second != view.status_second
@@ -1130,7 +1131,7 @@ fn protocol_probe_enabled() -> bool {
 #[cfg(debug_assertions)]
 #[derive(Default)]
 struct WorkspaceProbe {
-    started: bool,
+    stage: u8,
     binding: Option<janus_services::StreamBinding>,
     frame: u8,
     reported: bool,
