@@ -1285,9 +1285,8 @@ fn landing(
         && !(k == "uart" && l.empty)
     {
         page = page.child(
-            Input::new(e)
+            profile_form::parameter_input(e)
                 .aria_label(tr(en, "搜索名称、端口或地址"))
-                .h(px(34.))
                 .disabled(busy)
                 .cleanable(true),
         )
@@ -1518,11 +1517,9 @@ fn landing(
                 }
                 fields = fields.child(
                     field.child(text(caption, t.ink_muted)).child(
-                        Input::new(e)
+                        profile_form::parameter_input(e)
                             .aria_label(caption)
-                            .disabled(busy)
-                            .w_full()
-                            .h(px(34.)),
+                            .disabled(busy),
                     ),
                 );
             }
@@ -1854,6 +1851,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
             .child(section(format!("{service}   UART Service")))
             .child(
                 profile_form::row()
+                    .items_end()
                     .child(profile_form::field(
                         &format!("{rx}   RX"),
                         selector(s, Field::Rx, en, cx),
@@ -2171,7 +2169,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
         );
         let serial = s.kind == "uart" || (s.kind == "ble" && !s.native_ble());
         if !serial {
-            body = body.child(Input::new(&f.config).aria_label(field).w_full().h(px(34.)));
+            body = body.child(profile_form::parameter_input(&f.config).aria_label(field));
         }
         if serial || (f.tools.advanced && !s.native_ble()) {
             body = body.child(profile_form::session_controls(s, f, en, cx));

@@ -42,6 +42,12 @@ pub(super) fn session_controls(s: &Session, f: &Fields, en: bool, cx: &mut Cx<'_
     }
     .render(&s.staged, cx)
 }
+// Input::h sets the multiline editor height only. Style the actual
+// single-line frame, without changing the theme's text metrics.
+pub(super) fn parameter_input(state: &Entity<InputState>) -> Input {
+    Styled::h(Input::new(state), px(34.)).w_full()
+}
+
 // Wrap pairs independently: a wide card never produces a third column,
 // and a lone field (or a narrow window) gets the entire row.
 pub(super) fn field(label: &str, control: impl IntoElement) -> Div {
@@ -54,7 +60,7 @@ pub(super) fn field(label: &str, control: impl IntoElement) -> Div {
         .child(control)
 }
 pub(super) fn row() -> Div {
-    div().flex().flex_wrap().w_full().gap(px(14.)).items_end()
+    div().flex().flex_wrap().w_full().gap(px(14.)).items_start()
 }
 
 fn ordered_options(p: &Profile, kind: &str, index: usize, advanced: bool) -> Vec<OptionKey> {
@@ -144,10 +150,8 @@ impl Form {
             let label = tr("波特率", "Baud rate");
             fields.push(field(
                 label,
-                Input::new(&self.field)
+                parameter_input(&self.field)
                     .aria_label(label)
-                    .w_full()
-                    .h(px(34.))
                     .disabled(self.busy),
             ));
             let presets = tr("常用波特率", "Baud presets");
