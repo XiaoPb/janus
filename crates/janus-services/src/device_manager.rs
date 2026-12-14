@@ -24,7 +24,7 @@ pub enum DeviceEvent {
     Transport(SessionKey, u64, Event),
 }
 
-struct DeviceHandle {
+pub(crate) struct DeviceHandle {
     key: SessionKey,
     session: Session,
     events: flume::Receiver<Event>,
@@ -128,7 +128,7 @@ impl SessionManager {
         Ok(())
     }
 
-    fn register_opened(&mut self, key: SessionKey, mut ready: DeviceHandle) {
+    pub(crate) fn register_opened(&mut self, key: SessionKey, mut ready: DeviceHandle) {
         ready.key = key;
         ready.session.notify_on_event(self.wake_tx.clone());
         self.devices.insert(key.session_id, ready);
@@ -315,7 +315,7 @@ fn transport_io(error: janus_transports::TransportError) -> io::Error {
 }
 
 impl DeviceHandle {
-    fn open(mut session: Session) -> io::Result<Self> {
+    pub(crate) fn open(mut session: Session) -> io::Result<Self> {
         let events = session.take_events().map_err(transport_io)?;
         session.open().map_err(transport_io)?;
         let mut startup = VecDeque::new();

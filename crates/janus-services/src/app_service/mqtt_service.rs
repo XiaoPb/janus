@@ -122,6 +122,10 @@ impl AppService {
     }
 
     pub(super) fn handle_mqtt_event(&mut self, key: SessionKey, event: &TransportEvent) {
+        if let TransportEvent::Data { packet, .. } = event {
+            self.message(key, packet);
+        }
+        // Only the legacy request/reply API needs an inbox.
         let Ok(a) = self.mqtt_actor(key) else { return };
         let mut completion = None;
         match event {
@@ -140,7 +144,6 @@ impl AppService {
                         });
                     }
                 }
-                self.message(key, packet);
             }
             TransportEvent::CommandCompleted { request_id, result } => {
                 completion = Some((

@@ -1,6 +1,6 @@
 # L0 传输会话
 
-串口、回环 TCP、BLE Native、回环 MQTT 3.1.1 共用 `janus_transports::session::Transport`。该 trait 也以 `janus_transports::SessionTransport` 导出。应用通过 `janus_services` 使用会话，UI 无需直接依赖 L0。
+串口、回环 TCP、BLE Native、MQTT 3.1.1（回环或 TLS） 共用 `janus_transports::session::Transport`。该 trait 也以 `janus_transports::SessionTransport` 导出。应用通过 `janus_services` 使用会话，UI 无需直接依赖 L0。
 
 ## 创建和发送
 
@@ -9,7 +9,12 @@
 | 串口 | `Session::from(SerialTransport::new(config))` | `SendRequest::bytes(data)` | Stream |
 | TCP | `Session::from(TcpTransport::new(addr)?)` | `SendRequest::bytes(data)` | Stream |
 | BLE Native | `Session::from(BleTransport::new(backend, cfg))` | 默认使用配置中的 TX 特征值 | Notification |
-| MQTT | `mqtt::session(addr, client_id, timeout)` | `SendRequest::topic(topic, data)` | Message |
+| MQTT 回环 | `mqtt::session(addr, client_id, timeout)` | `SendRequest::topic(topic, data)` | Message |
+| MQTT TLS | `mqtt::tls_session(host, port, client_id, ca, timeout)` | `SendRequest::topic(topic, data)` | Message |
+
+在 GPUI 中，TCP 和 MQTT TLS 使用后台执行器调用 `NetworkTarget::open()` 完成握手，再由 `AppService::attach_network()` 注册。使用 `request_disconnect(key)` 异步关闭。重新连接创建新的会话并需要重新订阅。TLS 只信任选定的 CA，并校验服务器名称。默认不会自动连接公共服务。
+
+BLE 扫描使用 `janus_services::scan_ble(duration)`，异步返回按设备 ID 去重的广播结果。该路径与已有的 GATT 收发能力独立。
 
 BLE 需要启用 `ble-native`。RX 和 TX 分别携带 GATT 路径，写入响应方式沿用连接配置。MQTT 只支持精确 Topic 和 QoS 0，发布请求可以设置 `retain`。不支持的路由和选项会被拒绝。
 
@@ -51,3 +56,25 @@ while let Ok(AppEvent::Transport { session, sequence, event }) = raw.recv() {
 每个会话最多有 32 个待完成请求，另为关闭预留位置。L0 的 128 项事件队列满时对生产者施加背压。持续消费这一队列，业务广播由 EventBus 完成。原始 `subscribe` 使用无界队列，慢速视图宜使用 `subscribe_bounded`，收到 `Lagged` 后重新获取快照。
 
 录制仍使用独立有界写入线程。单包上限为 64 KiB，超过限制或录制队列满时状态变为 `Failed`。MQTT 录制在原有文件旁增加 `mqtt.tsv`，按消息写入毫秒、方向、字节数、retain 和转义后的 Topic，包括空消息。原始 v1 回放仍按字节索引读取，不会自动恢复 Topic。停止录制后等待 `RecordingStatus::Finished` 再读取文件。
+
+## 2026-12-14 本机验证
+
+以下记录来自 Windows 上的实际运行，测试基线为 `d0c7fa6` 加本次改动。BLE 的设备数量随广播时间、距离和广播地址变化。
+
+| 路径 | 结果 |
+|---|---|
+| COM9 ↔ COM10 | 虚拟串口对两轮打开、收发及关闭成功，COM9 累计发 62 B、收 70 B，COM10 累计发 70 B、收 62 B。服务层串口收发与录制测试通过。 |
+| BLE 扫描 | 服务层扫描 10 秒得到 18 个去重 ID，其中 12 个有名称，18 个有 RSSI。另一次底层扫描收到 250 次广播、15 个去重 ID。未连接外设。 |
+| TCP | 应用服务本机回显返回相同的 8 字节载荷。隐藏窗口调用实际 TCP 页面连接及发送逻辑，通过日志核对 RX。 |
+| MQTT | 使用指定 PEM 连接 broker.emqx.io:8883，订阅收到 SUBACK，发布后核对独立 RX 的 Topic、8 字节随机载荷和 retain=false。原生 TLS 传输测试也独立核对了 RX。 |
+
+全工作区完成格式检查、严格 Clippy 和编译。常规测试 464 项通过，默认忽略的 10 项另行执行并全部通过。隐藏窗口的 `--smoke-hardware` 绘制四个通信页面，其中仅 TCP 执行了页面收发。其他通道的实测经过服务层或传输层。
+
+复测时需确保串口对可独占使用、蓝牙开启且附近有广播设备，并允许向公共 Broker 发布随机测试数据。以下命令会访问上述设备和网络。
+
+```powershell
+$env:JANUS_TEST_PAIR = "COM9:COM10"
+$env:JANUS_EMQX_CA = "F:\Downloads\broker.emqx.io-ca.crt"
+$env:JANUS_TEST_EMQX = "1"
+cargo test --locked -p janus-transports -p janus-services --all-features -- --ignored --test-threads=1 --nocapture
+```

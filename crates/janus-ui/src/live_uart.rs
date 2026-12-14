@@ -122,6 +122,9 @@ impl JanusApp {
         }
     }
     pub(super) fn live_status(&self) -> String {
+        if matches!(self.route, Route::Ble | Route::Tcp | Route::Mqtt) {
+            return self.network.status(self.route);
+        }
         if matches!(self.route, Route::Uart | Route::Plot)
             && let Some(id) = self.live_tab
             && let Some(params) = self.live_configs.get(&id)
@@ -154,11 +157,12 @@ impl JanusApp {
                 )
             }),
             Route::Plot => return self.render_uart_plot(cx),
+            Route::Ble | Route::Tcp | Route::Mqtt => self.render_network(cx),
             _ => div()
                 .child(if self.language == Language::English {
-                    "Hardware mode: only UART, live plot and settings are available."
+                    "This module has no live data source."
                 } else {
-                    "硬件模式目前仅开放串口、实时绘图和设置。"
+                    "该模块暂无实时数据源。"
                 })
                 .into_any_element(),
         };

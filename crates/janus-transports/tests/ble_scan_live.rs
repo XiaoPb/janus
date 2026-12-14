@@ -1,7 +1,7 @@
 #![cfg(feature = "ble-native")]
 
 use janus_transports::ble::{NativeBle, ScanEnd, scan};
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashMap, time::Duration};
 use tokio::sync::oneshot;
 
 #[tokio::test(flavor = "current_thread")]
@@ -12,15 +12,20 @@ async fn native_scan_receives_advertisements() {
         .expect("adapter initialization timed out")
         .expect("BLE adapter unavailable");
     let (_stop, rx) = oneshot::channel();
-    let mut devices = HashSet::new();
+    let mut devices = HashMap::new();
     let mut events = 0u64;
     let end = scan(&backend, Duration::from_secs(10), rx, |ad| {
         events += 1;
-        devices.insert(ad.id);
+        devices.insert(ad.id, (ad.name, ad.rssi));
     })
     .await
     .expect("native scan failed");
-    println!("BLE events={events} distinct_ids={}", devices.len());
+    let named = devices.values().filter(|(name, _)| name.is_some()).count();
+    let with_rssi = devices.values().filter(|(_, rssi)| rssi.is_some()).count();
+    println!(
+        "BLE events={events} distinct_ids={} named={named} with_rssi={with_rssi}",
+        devices.len()
+    );
     assert_eq!(end, ScanEnd::TimedOut);
     assert!(
         !devices.is_empty(),

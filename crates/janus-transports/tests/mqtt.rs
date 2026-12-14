@@ -1,4 +1,7 @@
+use janus_transports::mqtt::tls_session;
 use janus_transports::mqtt::{Mqtt311Client, Publication};
+use janus_transports::session::{Event, SendRequest, Transport};
+use std::time::SystemTime;
 use std::{
     io::{ErrorKind, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
@@ -34,6 +37,75 @@ fn fixture(
 }
 const ACK: &[u8] = &[0x20, 2, 0, 0];
 const SUB: &[u8] = &[0x82, 6, 0, 1, 0, 1, b'a', 0];
+
+#[test]
+#[ignore = "connects to public broker.emqx.io; run explicitly to test real TLS MQTT"]
+fn emqx_native_tls_session_roundtrip() {
+    let ca = std::path::PathBuf::from(
+        std::env::var_os("JANUS_EMQX_CA").expect("set JANUS_EMQX_CA to the trusted PEM file"),
+    );
+    assert!(
+        ca.is_file(),
+        "trusted CA bundle not found: {}",
+        ca.display()
+    );
+    let nonce = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let topic = format!("janus/tls/{nonce:x}");
+    let id = format!("j{:x}", nonce as u64);
+    let id = &id[..id.len().min(23)];
+    let mut session = tls_session("broker.emqx.io", 8883, id, &ca, Duration::from_secs(15));
+    let events = session.take_events().unwrap();
+    session.open().unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    let mut sub = None;
+    let mut subscribed = false;
+    while std::time::Instant::now() < until {
+        match events.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Event::Opened => {
+                sub = Some(
+                    session
+                        .execute(janus_transports::session::Control::Subscribe(topic.clone()))
+                        .unwrap(),
+                )
+            }
+            Event::CommandCompleted { request_id, result } if Some(request_id) == sub => {
+                result.unwrap();
+                subscribed = true;
+                break;
+            }
+            Event::Error(e) => panic!("TLS session failed: {e}"),
+            _ => (),
+        }
+    }
+    assert!(subscribed);
+    let payload = nonce.to_be_bytes();
+    session
+        .send(SendRequest::topic(topic.clone(), payload.to_vec()))
+        .unwrap();
+    let mut got = false;
+    while std::time::Instant::now() < until {
+        match events.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Event::Data {
+                packet,
+                request_id: None,
+            } if packet.direction == janus_core::Direction::Rx
+                && packet.route == janus_transports::session::Route::Topic(topic.clone()) =>
+            {
+                assert_eq!(&*packet.payload, payload);
+                assert!(!packet.retain);
+                got = true;
+                break;
+            }
+            Event::Error(e) => panic!("TLS session failed: {e}"),
+            _ => (),
+        }
+    }
+    assert!(got, "broker did not echo the unique-topic publication");
+    session.close().unwrap();
+}
 
 #[test]
 fn mqtt_clean_reconnect_and_binary_exchange() {

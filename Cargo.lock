@@ -3794,6 +3794,7 @@ dependencies = [
  "janus-core",
  "janus-protocols",
  "janus-transports",
+ "tokio",
 ]
 
 [[package]]
@@ -3809,9 +3810,12 @@ dependencies = [
  "futures-util",
  "janus-core",
  "parking_lot",
+ "rustls",
+ "rustls-pemfile",
  "serialport",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

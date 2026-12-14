@@ -3,6 +3,8 @@
 //! [`AppService`] owns live state. [`AppFacade`] exposes isolated protocol previews.
 
 mod app_service;
+#[cfg(feature = "ble-native")]
+mod ble_scan;
 mod device_manager;
 mod event_bus;
 mod facade;
@@ -11,8 +13,8 @@ mod plot_pipeline;
 mod settings;
 
 pub use app_service::{
-    AppService, RpcBatch, STUB_CHANNEL, ServiceMode, StreamBinding, TEXT_CHANNEL, parse_key_value,
-    validate_params,
+    AppService, NetworkTarget, PreparedNetwork, RpcBatch, STUB_CHANNEL, ServiceMode, StreamBinding,
+    TEXT_CHANNEL, parse_key_value, validate_params,
 };
 pub use device_manager::{DeviceEvent, DeviceManager, SessionManager};
 pub use event_bus::{
@@ -41,6 +43,8 @@ pub mod recording;
 mod recorder;
 pub use recorder::RecordingStatus;
 
+#[cfg(feature = "ble-native")]
+pub use ble_scan::{ScanDevice, scan_ble};
 #[cfg(feature = "ble-native")]
 pub use device_manager::PreparedBle;
 #[cfg(feature = "ble-native")]

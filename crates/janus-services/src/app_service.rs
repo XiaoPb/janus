@@ -209,6 +209,8 @@ impl PlainStream {
 }
 
 pub(crate) mod mqtt_service;
+mod network;
+pub use network::{NetworkTarget, PreparedNetwork};
 
 /// Coordinates devices, the event bus, settings and the plot cache.
 pub struct AppService {

@@ -6,6 +6,7 @@
 //! [`janus_services::AppService`]; pages never touch transports or protocols.
 
 pub mod components;
+mod live_network;
 mod live_uart;
 pub mod pages;
 pub mod state;
@@ -63,6 +64,7 @@ pub struct DeviceView {
 
 pub struct JanusApp {
     service: AppService,
+    network: live_network::Network,
     events: mpsc::Receiver<AppEvent>,
     devices: Vec<DeviceTab>,
     live_tab: Option<DeviceId>,
@@ -116,9 +118,9 @@ pub struct JanusApp {
 /// A smoke launch must never fall back to the system serial adapter.
 fn startup_mode(setting: Option<&str>, smoke: bool) -> Result<ServiceMode, &'static str> {
     match (setting, smoke) {
-        (Some("mock"), _) | (None, false) => Ok(ServiceMode::Mock),
-        (Some("hardware"), false) => Ok(ServiceMode::Hardware),
-        _ => Err("Unsupported JANUS_BACKEND; --smoke-mock requires JANUS_BACKEND=mock"),
+        (Some("mock"), true) => Ok(ServiceMode::Mock),
+        (Some("hardware") | None, false) => Ok(ServiceMode::Hardware),
+        _ => Err("Use hardware for normal startup. Mock is restricted to explicit test fixtures."),
     }
 }
 
@@ -285,6 +287,7 @@ impl JanusApp {
         let terminal_input = Self::new_terminal_input(language, window, cx);
         Self {
             service,
+            network: live_network::Network::new(window, cx),
             events,
             devices: vec![DeviceTab {
                 device_id: 0,
@@ -901,7 +904,10 @@ impl JanusApp {
                         );
                     }
                 }
-                AppEvent::Transport { .. } | AppEvent::Status { .. } => {}
+                AppEvent::Transport { session, event, .. } => {
+                    changed |= self.network.observe(session, event);
+                }
+                AppEvent::Status { .. } => {}
             }
         }
         if changed && hardware {
@@ -1102,6 +1108,7 @@ fn smoke_variant(value: Option<&str>) -> Result<Option<(Language, ThemeMode)>, &
 }
 
 pub fn run() {
+    let live_smoke = std::env::args().any(|arg| arg == "--smoke-hardware");
     let smoke = std::env::args().any(|arg| arg == "--smoke-mock");
     let parity = std::env::args().find_map(|arg| arg.strip_prefix("--parity=").map(str::to_owned));
     if parity
@@ -1112,6 +1119,10 @@ pub fn run() {
         std::process::exit(2);
     }
     let fixture_mode = smoke || parity.is_some() || theme::material::probe_enabled();
+    if live_smoke && fixture_mode {
+        eprintln!("Hardware smoke cannot run with fixtures");
+        std::process::exit(2);
+    }
     let mode = startup_mode(std::env::var("JANUS_BACKEND").ok().as_deref(), fixture_mode)
         .unwrap_or_else(|err| {
             eprintln!("{err}");
@@ -1144,8 +1155,8 @@ pub fn run() {
             // stay native, while the look is fully ours.
             let (width,height)=state::layout::initial_size(fixture_mode,std::env::var("JANUS_SMOKE_SIZE").ok().as_deref());
             let options = WindowOptions {
-                show: !smoke,
-                focus: !smoke,
+                show: !smoke && !live_smoke,
+                focus: !smoke && !live_smoke,
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
                     size(px(width),px(height)),
@@ -1182,6 +1193,39 @@ pub fn run() {
                             }
                         })
                     }).expect("failed to configure the Janus window root");
+                }
+                if live_smoke {
+                    cx.update(|cx| {
+                        assert!(!app.read(cx).is_mock());
+                        for route in [Route::Uart, Route::Ble, Route::Mqtt, Route::Tcp] {
+                            app.update(cx, |model, cx| { model.goto(route); cx.notify(); });
+                            handle.update(cx, |_,window,cx| {
+                                window.refresh();
+                                window.draw(cx).clear(cx);
+                            }).expect("draw hardware page");
+                            eprintln!("JANUS_HARDWARE_VIEW {route:?}");
+                        }
+                        app.update(cx, |model,cx| model.connect_network(Route::Tcp,true,cx));
+                    });
+                    let deadline=Instant::now()+Duration::from_secs(10);
+                    let mut sent=false;
+                    loop {
+                        cx.background_executor().timer(Duration::from_millis(25)).await;
+                        let done=cx.update(|cx| {
+                            handle.update(cx,|_,window,cx|{
+                                window.refresh();
+                                window.draw(cx).clear(cx);
+                                app.update(cx,|model,cx|model.check_echo(&mut sent,window,cx))
+                            }).expect("live echo view")
+                        });
+                        if done { break; }
+                        assert!(Instant::now()<deadline,"TCP echo timed out");
+                    }
+                    cx.update(|cx| {
+                        eprintln!("JANUS_HARDWARE_OK four views and TCP echo");
+                        cx.quit();
+                    });
+                    return;
                 }
                 if let Some(id) = parity {
                     let ok = cx.update(|cx| {
@@ -1352,7 +1396,7 @@ pub fn run() {
                 }
             })
             .detach();
-            if !smoke {
+            if !smoke && !live_smoke {
                 cx.activate(true);
             }
         });
@@ -1397,7 +1441,8 @@ pub mod tests {
         );
         assert!(startup_mode(None, true).is_err());
         assert!(startup_mode(Some("unknown"), false).is_err());
-        assert_eq!(startup_mode(None, false), Ok(ServiceMode::Mock));
+        assert_eq!(startup_mode(None, false), Ok(ServiceMode::Hardware));
+        assert!(startup_mode(Some("mock"), false).is_err());
     }
 
     #[test]
