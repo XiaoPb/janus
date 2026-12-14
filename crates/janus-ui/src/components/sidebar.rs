@@ -3,6 +3,33 @@ use crate::state::shell_input::module_target;
 use crate::{JanusApp, Route, components::app_icon::Icon, state::navigation::*, ui::Tokens};
 use gpui_kit::{component::tooltip::Tooltip, *};
 
+/// Share one borderless selection paint across rail and tab strip.
+/// Keyboard focus belongs to the focusable target, not to its selection.
+pub(super) fn navigation_tile(
+    id: impl Into<ElementId>,
+    selected: bool,
+    t: Tokens,
+) -> Stateful<Div> {
+    let tile = div().id(id).bg(t.shell_item_fill(selected));
+    if selected {
+        tile
+    } else {
+        tile.hover(move |s| s.bg(t.shell_item_hover()).text_color(rgb(t.ink)))
+    }
+}
+
+#[::core::prelude::v1::test]
+fn navigation_selection_has_no_resting_outline() {
+    for selected in [false, true] {
+        let mut tile = navigation_tile("navigation", selected, Tokens::LIGHT);
+        let style = tile.style();
+        assert!(style.border_color.is_none());
+        let widths = &style.border_widths;
+        assert!(widths.left.is_none() && widths.right.is_none());
+        assert!(widths.top.is_none() && widths.bottom.is_none());
+    }
+}
+
 pub fn item(
     route: Route,
     app: &JanusApp,
@@ -18,8 +45,7 @@ pub fn item(
         Route::Mqtt | Route::Protocols | Route::Tools => t.rail_violet,
         _ => t.accent,
     };
-    let mut el = div()
-        .id(route.key())
+    let mut el = navigation_tile(route.key(), active, t)
         .w_full()
         .relative()
         .h(px(if route == Route::Home && !compact {
@@ -35,16 +61,14 @@ pub fn item(
         .text_size(px(app.rail.label_size()))
         .font_weight(FontWeight::NORMAL)
         .whitespace_nowrap()
-        .bg(t.shell_item_fill(active))
-        .text_color(rgb(if active { t.accent } else { t.ink }))
+        .text_color(rgb(t.ink))
         .role(Role::Tab)
         .aria_selected(active)
         .aria_label(name.clone())
         .track_focus(app.input.module(route))
         .tab_index(0)
         .tab_stop(!app.shell_locked())
-        .hover(move |s| s.bg(rgb(t.surface_hover)))
-        .focus(move |s| s.border_2().border_color(rgb(t.accent)))
+        .focus_visible(move |s| s.border_2().border_color(rgb(t.focus_ring())))
         .on_click(cx.listener(move |this, _, _, cx| {
             if !this.shell_locked() {
                 this.goto(route);

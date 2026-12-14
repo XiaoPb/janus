@@ -354,8 +354,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             .child(Icon::new(glyph).size(px(16.)))
             .child(div().min_w_0().flex_1().truncate().child(title.clone()))
             .tooltip(move |w, cx| Tooltip::new(title.clone()).build(w, cx));
-        div()
-            .id(group.clone())
+        sidebar::navigation_tile(group.clone(), selected, t)
             .group(group.clone())
             .flex_shrink_0()
             .w(px(tab_width))
@@ -363,13 +362,9 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             .items_center()
             .h(px(TAB_HEIGHT))
             .rounded(px(8.))
-            .border_1()
-            .border_color(if selected { rgb(t.line) } else { rgba(0) })
+            // Preserve the former outline inset without painting a frame.
+            .p(px(1.))
             .text_color(rgb(if selected { t.ink } else { t.ink_muted }))
-            .when(selected, |s| s.bg(rgb(t.overlay())))
-            .when(!selected, |s| {
-                s.hover(move |s| s.bg(rgba((t.ink << 8) | 0x0d)).text_color(rgb(t.ink)))
-            })
             .child(label)
             .when_some(id, |s, id| {
                 s.child(
@@ -392,7 +387,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                         .when(!selected, |s| {
                             s.opacity(0.).group_hover(group, |s| s.opacity(1.))
                         })
-                        .hover(move |s| s.bg(rgb(t.surface_hover)).text_color(rgb(t.ink)))
+                        .hover(move |s| s.bg(t.shell_item_hover()).text_color(rgb(t.ink)))
                         .focus_visible(move |s| s.opacity(1.).border_color(rgb(t.focus_ring())))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.close_tab(id);

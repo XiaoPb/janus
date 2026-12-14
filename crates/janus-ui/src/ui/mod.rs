@@ -167,10 +167,20 @@ impl Tokens {
     /// Chrome controls are transparent at rest: the root owns their background.
     pub(crate) fn shell_item_fill(&self, selected: bool) -> gpui_kit::Rgba {
         if selected {
-            rgb(self.surface)
+            // Arke's neutral ink wash: keep the material and its tint visible.
+            let alpha = match self.surface {
+                v if v == Self::DARK.surface => 28,
+                v if v == Self::DARK_GRAY.surface => 33,
+                _ => 26,
+            };
+            gpui_kit::rgba((self.ink << 8) | alpha)
         } else {
             gpui_kit::rgba(0)
         }
+    }
+
+    pub(crate) fn shell_item_hover(&self) -> gpui_kit::Rgba {
+        gpui_kit::rgba((self.ink << 8) | 13)
     }
 
     /// Fallback for GPUI component slots, not a separate shell paint layer.
@@ -438,10 +448,26 @@ mod tests {
     }
 
     #[test]
+    fn shell_selection_transmits_material_and_outweighs_hover() {
+        for base in [Tokens::LIGHT, Tokens::DARK_GRAY, Tokens::DARK] {
+            let active = base.shell_item_fill(true);
+            let hover = base.shell_item_hover();
+            assert!(hover.a > 0. && active.a >= 2. * hover.a && active.a < 0.14);
+            for paint in [hover, active] {
+                assert_eq!(gpui_kit::Rgba { a: 1., ..paint }, rgb(base.ink));
+                for bg in base.shell_stops {
+                    let over = mix_rgb(bg, base.ink, (paint.a * 100.).round() as u32);
+                    assert!(contrast(base.ink, over) >= 7.);
+                    assert!(contrast(base.accent, over) >= 3.);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn continuous_shell_uses_transparent_idle_controls_and_readable_color_stops() {
         for base in [Tokens::LIGHT, Tokens::DARK] {
             assert_eq!(base.shell_item_fill(false).a, 0.);
-            assert_eq!(base.shell_item_fill(true), rgb(base.surface));
             let [start, end] = base.shell_stops;
             assert_ne!(start, end);
             for accent in [0x1265d7, 0x059669, 0x7248c7, 0xffffff, 0] {
