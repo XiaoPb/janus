@@ -1954,7 +1954,7 @@ fn measurement(d: &Document, c: &Chart, line: &Line, range: (i64, i64), en: bool
     let axis = &d.data.axis;
     let dx = axis.display(range.1 - range.0);
     let dy = cursor_delta(&d.data, line, range)
-        .map(|value| concise(value))
+        .map(concise)
         .unwrap_or_else(|| "—".into());
     let name = &d.data.names[line.col];
     let (label, unit) = name
