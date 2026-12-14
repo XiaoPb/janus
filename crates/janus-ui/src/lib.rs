@@ -796,6 +796,11 @@ impl JanusApp {
 }
 impl Render for JanusApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.rail.measure(
+            self.language,
+            self.service.settings().font_size() as f32,
+            window,
+        );
         self.devices_ui.ensure_searches(self.language, window, cx);
         if self.route.is_device() {
             self.devices_ui
@@ -1053,7 +1058,7 @@ pub fn run() {
                                 handle.update(cx, |_, window, cx| {
                                     window.refresh();
                                     window.draw(cx).clear(cx);
-                                    probe.report(window,route,compact);
+                                    probe.report(window,route,compact,app.read(cx).rail.width());
                                 }).expect("draw hidden Mock route");
                                 draws += 1;
                                 eprintln!("JANUS_SMOKE_ROUTE {route:?} compact={compact} entry");

@@ -19,7 +19,7 @@ VARIANTS = {"zh-light": "zh-CN Light", "zh-dark": "zh-CN Dark",
             "en-light": "en Light", "en-dark": "en Dark"}
 TARGET_SCALE = dict(zip(SIZES, (1., 1.25, 1.5)))
 PAIRS = {(r, c) for r in ROUTES for c in ("false", "true")}
-FIELDS = {"rail", "width", "height", "slot_y", "pin_y", "slot_h", "pin_h",
+FIELDS = {"rail_target", "rail", "width", "height", "slot_y", "pin_y", "slot_h", "pin_h",
           "split_y", "frame_x", "frame_y", "frame_w", "frame_h", "body_bottom",
           "status_x", "status_y", "status_w", "status_h", "status_inner_h",
           "dpi_scale", "viewport_w", "viewport_h"}
@@ -41,7 +41,8 @@ def geometry(line, size):
     require(all(map(math.isfinite, data.values())) and scale > 0, "invalid layout values")
     require(min(data["viewport_w"], data["viewport_h"]) > 0, "invalid viewport")
     w, h = map(int, size.split("x"))
-    rail = 56 if key[1] == "true" else 220
+    rail = data["rail_target"]
+    require(rail == 56 if key[1] == "true" else 105 <= rail < 180, "unexpected default rail width")
     # R5.4 uses a 10 px radius frame inset 8 px from the rail, right and
     # bottom. Its 32 px status band includes the shared 1 px bottom border.
     expected = dict(width=w, height=h, rail=rail,
@@ -130,6 +131,7 @@ def check_trace(trace, size, required=(), variant=None, require_keyboard=False):
                 return sorted(re.sub(r"^document=\d+$", "document", s) for s in items)
             require(normalize(seen) == normalize(cases[route, "false"]), f"{route}: rail mismatch")
     if size:
+        require(len({v["rail_target"] for (_, compact), v in layout.items() if compact == "false"}) == 1, "route changes rail width")
         require(layout.keys() == PAIRS, "expected measured entry bounds for all 18 route/rail pairs")
     if require_keyboard or keyboard or focus_modes:
         require(keyboard == PAIRS, "expected app keyboard exercises for all 18 route/rail pairs")

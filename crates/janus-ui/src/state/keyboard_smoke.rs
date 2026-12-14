@@ -40,14 +40,15 @@ pub(crate) fn exercise(app: &Entity<JanusApp>, window: &mut Window, cx: &mut App
 
     // Exercise a single live window across the header's responsive breakpoint,
     // including collapse and restore after resizing to a non-default width.
+    let fitted = app.read(cx).rail.intrinsic_width();
     for (width, expected) in [
-        (Some(180.), 180.),
-        (Some(220.), 220.),
-        (Some(320.), 320.),
-        (Some(267.), 267.),
+        (Some(0.), fitted),
+        (Some(fitted * 2.), fitted * 2.),
+        (Some(999.), fitted * 2.),
+        (Some(fitted + 32.), fitted + 32.),
         (None, 56.),
-        (None, 267.),
-        (Some(220.), 220.),
+        (None, fitted + 32.),
+        (Some(0.), fitted),
     ] {
         app.update(cx, |m, cx| {
             if let Some(width) = width {

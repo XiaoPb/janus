@@ -6,10 +6,10 @@ from native_ui_gate import DEVICES, ROUTES, check_trace
 def trace():
     out = []
     count = 0
-    for compact, rail in (("true", 56), ("false", 220)):
+    for compact, rail in (("true", 56), ("false", 140)):
         for route in ROUTES:
             out.append(f"JANUS_LAYOUT route={route} compact={compact} width=1024 height=720 "
-                       f"rail={rail} pin_y=55 pin_h=34 slot_y=55 slot_h=34 status_h=32 "
+                       f"rail={rail} rail_target={rail} pin_y=55 pin_h=34 slot_y=55 slot_h=34 status_h=32 "
                        f"frame_x={rail+8} frame_y=96 frame_w={1008-rail} frame_h=616 "
                        f"body_bottom=680 status_x={rail+9} status_y=680 status_w={1006-rail} "
                        "status_inner_h=31 dpi_scale=1.25 split_y=96 viewport_w=1024 viewport_h=720")
@@ -46,9 +46,9 @@ class Gate(unittest.TestCase):
                 check_trace(trace().replace(old, new, 1), "1024x720")
 
     def test_invalid_geometry_and_missing_probes_fail(self):
-        for old, new in [("rail=56", "rail=220"), ("status_x=229", "status_x=0"),
+        for old, new in [("rail=56", "rail=220"), ("rail_target=140", "rail_target=220"), ("status_x=149", "status_x=0"),
                          ("frame_x=64", "frame_x=56"), ("frame_h=616", "frame_h=624"),
-                         ("frame_w=788", "frame_w=804"), ("status_x=65", "status_x=56"),
+                         ("frame_w=868", "frame_w=804"), ("status_x=65", "status_x=56"),
                          ("status_y=680", "status_y=688"), ("status_inner_h=31", "status_inner_h=32"),
                          ("body_bottom=680", "body_bottom=684"), ("status_w=950", "status_w=968"),
                          ("slot_h=34", "slot_h=35"), ("split_y=96", "split_y=NaN"),

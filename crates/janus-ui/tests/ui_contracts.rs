@@ -65,8 +65,13 @@ fn stale_selection_and_duplicate_names_do_not_alias_the_pinned_entry() {
 #[test]
 fn collapsed_rail_ignores_drag_and_preserves_custom_width() {
     let mut rail = Rail::default();
-    assert_eq!(rail.width(), 220.);
-    for (drag, expected) in [(0., 180.), (257., 257.), (990., 320.)] {
+    let fitted = rail.intrinsic_width();
+    assert_eq!(rail.width(), fitted);
+    for (drag, expected) in [
+        (0., fitted),
+        (fitted * 1.5, fitted * 1.5),
+        (990., fitted * 2.),
+    ] {
         rail.resize(drag);
         rail.resizing = true;
         rail.toggle();

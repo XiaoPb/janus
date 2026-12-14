@@ -1,8 +1,6 @@
 //! The rail, the expanded Home slot and the fixed entry share one route action.
 use crate::state::shell_input::module_target;
-use crate::{
-    JanusApp, Route, components::app_icon::Icon, state::navigation::TAB_HEIGHT, ui::Tokens,
-};
+use crate::{JanusApp, Route, components::app_icon::Icon, state::navigation::*, ui::Tokens};
 use gpui_kit::*;
 
 pub fn item(
@@ -32,9 +30,11 @@ pub fn item(
         .flex_shrink_0()
         .flex()
         .items_center()
-        .gap_3()
+        .gap(px(RAIL_PAD))
         .rounded_md()
-        .text_sm()
+        .text_size(px(app.rail.label_size()))
+        .font_weight(FontWeight::NORMAL)
+        .whitespace_nowrap()
         .bg(t.shell_item_fill(active))
         .text_color(rgb(if active { t.accent } else { t.ink }))
         .role(Role::Tab)
@@ -80,7 +80,7 @@ pub fn item(
         }))
         .child(
             Icon::new(route.icon())
-                .size(px(18.))
+                .size(px(RAIL_ICON))
                 .text_color(rgb(if active { t.accent } else { tint })),
         );
     if active {
@@ -98,7 +98,7 @@ pub fn item(
     if compact {
         el = el.justify_center();
     } else {
-        el = el.px_3().child(name);
+        el = el.px(px(RAIL_PAD)).child(name);
     }
     el.into_any_element()
 }
@@ -121,7 +121,7 @@ pub fn render(app: &JanusApp, t: Tokens, cx: &Context<JanusApp>) -> AnyElement {
                 .flex()
                 .flex_col()
                 .py_1()
-                .px(px(if compact { 4. } else { 10. }))
+                .px(px(if compact { 4. } else { RAIL_GUTTER }))
                 .gap_1()
                 .child(
                     div()
@@ -154,7 +154,8 @@ pub fn render(app: &JanusApp, t: Tokens, cx: &Context<JanusApp>) -> AnyElement {
         pane = pane.child(
             div()
                 .id("rail-resize")
-                .w(px(4.))
+                .w(px(RAIL_HANDLE))
+                .flex_shrink_0()
                 .h_full()
                 .cursor_col_resize()
                 .hover(move |s| s.bg(rgb(t.accent)))

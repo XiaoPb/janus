@@ -76,7 +76,6 @@ fn control(
 pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>) -> AnyElement {
     let compact = app.rail.compact;
     let rail_width = app.rail.width();
-    const RAIL_GUTTER: f32 = 10.;
     let en = app.language == Language::English;
     let word = move |cn: &'static str, eng: &'static str| if en { eng } else { cn };
     let locked = app.shell_locked();
@@ -150,9 +149,9 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
         .flex()
         .items_center()
         .justify_center()
-        .gap_2()
+        .gap(px(BRAND_GAP))
         .when(!compact, |column| {
-            column.pl(px(12.)).pr(px(RAIL_GUTTER + TAB_HEIGHT + 8.))
+            column.pl(px(BRAND_LEFT)).pr(px(BRAND_RIGHT))
         })
         .child({
             static LOGO: std::sync::LazyLock<std::sync::Arc<Image>> =
@@ -162,7 +161,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                         include_bytes!("../../../../assets/icons/app_icon_64.png").to_vec(),
                     ))
                 });
-            img(LOGO.clone()).size(px(24.)).flex_shrink_0()
+            img(LOGO.clone()).size(px(BRAND_LOGO)).flex_shrink_0()
         });
     if !compact {
         brand = observed(app.layout_probe.as_ref(), brand, 2, Part::Toggle)
@@ -172,7 +171,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                     .min_w_0()
                     .truncate()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_lg()
+                    .text_size(px(app.rail.brand_size()))
                     .child("Janus"),
             )
             .child(toggle());

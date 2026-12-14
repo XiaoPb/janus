@@ -73,8 +73,8 @@ impl LayoutProbe {
             .y
             .into()
     }
-    pub fn report(&self, window: &Window, route: Route, compact: bool) {
-        self.check_toggle(window, if compact { 56. } else { 220. }, compact);
+    pub fn report(&self, window: &Window, route: Route, compact: bool, expected: f32) {
+        self.check_toggle(window, expected, compact);
         let [slot, pin, rail, frame, body, status, shell, ..] = self.0.take();
         let [slot, pin, rail, frame, body, status, shell] =
             [slot, pin, rail, frame, body, status, shell]
@@ -103,7 +103,7 @@ impl LayoutProbe {
         let status_inner_h = px(status.size.height);
         let status_h = frame_y + frame_h - status_y;
         eprintln!(
-            "JANUS_LAYOUT route={route:?} compact={compact} width={width} height={height} rail={rail_w} pin_y={pin_y} pin_h={pin_h} slot_y={slot_y} slot_h={slot_h} frame_x={frame_x} frame_y={frame_y} frame_w={frame_w} frame_h={frame_h} body_bottom={body_bottom} status_h={status_h} status_x={status_x} status_y={status_y} status_w={status_w} status_inner_h={status_inner_h} dpi_scale={scale} split_y={split} viewport_w={viewport_w} viewport_h={viewport_h}"
+            "JANUS_LAYOUT route={route:?} compact={compact} width={width} height={height} rail={rail_w} rail_target={expected} pin_y={pin_y} pin_h={pin_h} slot_y={slot_y} slot_h={slot_h} frame_x={frame_x} frame_y={frame_y} frame_w={frame_w} frame_h={frame_h} body_bottom={body_bottom} status_h={status_h} status_x={status_x} status_y={status_y} status_w={status_w} status_inner_h={status_inner_h} dpi_scale={scale} split_y={split} viewport_w={viewport_w} viewport_h={viewport_h}"
         );
         for (actual, expected) in [
             (width, self.1.0),
@@ -114,7 +114,7 @@ impl LayoutProbe {
             (slot_y, 55.),
             (pin_y, 55.),
             (status_h, 32.),
-            (rail_w, if compact { 56. } else { 220. }),
+            (rail_w, expected),
             (frame_x, rail_w + 8.),
             (frame_y, split),
             (frame_x + frame_w, width - 8.),

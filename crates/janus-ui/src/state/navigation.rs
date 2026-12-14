@@ -1,38 +1,109 @@
 //! Navigation is a projection. Owners of sessions and datasets retain instance
 //! order, selection and drafts; this module never creates a device or dataset.
-pub const HOME_WIDTH: f32 = 220.;
+use crate::Route;
+use gpui_kit::{Font, FontWeight, Window, px};
+use janus_services::Language;
+
+pub const RAIL_GUTTER: f32 = 10.;
+pub const RAIL_PAD: f32 = 10.;
+pub const RAIL_ICON: f32 = 18.;
+pub const RAIL_HANDLE: f32 = 4.;
+pub const BRAND_LEFT: f32 = 10.;
+pub const BRAND_LOGO: f32 = 24.;
+pub const BRAND_GAP: f32 = 6.;
+pub const BRAND_RIGHT: f32 = RAIL_GUTTER + TAB_HEIGHT + 6.;
+
+fn fitted_width(label: f32, brand: f32) -> f32 {
+    // Two horizontal insets and the icon gap, plus a 2px focus border per side.
+    let row = 2. * RAIL_GUTTER + RAIL_HANDLE + 3. * RAIL_PAD + RAIL_ICON + label + 4.;
+    let caption = BRAND_LEFT + BRAND_LOGO + BRAND_GAP + brand + BRAND_RIGHT;
+    (row.max(caption) + 2.).ceil()
+}
 pub const COMPACT_WIDTH: f32 = 56.;
 pub const TITLE_ROW: f32 = 48.;
 pub const TAB_HEIGHT: f32 = 34.;
-// R5.4 workspace-frame: (228,96)..(1272,792) at 1280x800; the
-// compact reference is translated by -164 in its 1116x800 viewport.
+// The workspace follows the measured rail in both modes.
 pub const FRAME_INSET: f32 = 8.;
 pub const FRAME_RADIUS: f32 = 10.;
 pub const FRAME_STROKE: f32 = 1.;
 /// Includes the shared frame's bottom stroke, as in workspace-status.
 pub const STATUS_HEIGHT: f32 = 32.;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Rail {
     pub compact: bool,
     pub resizing: bool,
-    expanded: f32,
+    fitted: f32,
+    manual: Option<f32>,
+    measured: Option<(Language, Font, f32)>,
 }
 impl Default for Rail {
     fn default() -> Self {
         Self {
             compact: false,
             resizing: false,
-            expanded: HOME_WIDTH,
+            fitted: fitted_width(56., 42.),
+            manual: None,
+            measured: None,
         }
     }
 }
 impl Rail {
-    pub fn width(self) -> f32 {
+    pub fn measure(&mut self, language: Language, size: f32, window: &Window) {
+        let mut style = window.text_style();
+        style.font_weight = FontWeight::NORMAL;
+        let key = (language, style.font(), size);
+        if self.measured.as_ref() == Some(&key) {
+            return;
+        }
+        self.measured = Some(key);
+        let mut measure = |label: &str, size: f32, weight| {
+            style.font_weight = weight;
+            f32::from(
+                window
+                    .text_system()
+                    .shape_line(
+                        label.to_owned().into(),
+                        px(size),
+                        &[style.to_run(label.len())],
+                        None,
+                    )
+                    .width,
+            )
+        };
+        // Measure both states, including Home and Settings, so selection never shifts the workspace.
+        let widest = Route::ALL
+            .into_iter()
+            .map(|route| {
+                let label = route.title(language);
+                measure(&label, size, FontWeight::NORMAL).max(measure(
+                    &label,
+                    size,
+                    FontWeight::SEMIBOLD,
+                ))
+            })
+            .fold(0., f32::max);
+        self.fitted = fitted_width(
+            widest,
+            measure("Janus", self.brand_size(), FontWeight::SEMIBOLD),
+        );
+    }
+    pub fn label_size(&self) -> f32 {
+        self.measured.as_ref().map_or(14., |key| key.2)
+    }
+    pub fn brand_size(&self) -> f32 {
+        self.label_size() + 2.
+    }
+    pub fn intrinsic_width(&self) -> f32 {
+        self.fitted
+    }
+    pub fn width(&self) -> f32 {
         if self.compact {
             COMPACT_WIDTH
         } else {
-            self.expanded
+            self.manual
+                .unwrap_or_default()
+                .clamp(self.fitted, self.fitted * 2.)
         }
     }
     pub fn toggle(&mut self) {
@@ -41,7 +112,7 @@ impl Rail {
     }
     pub fn resize(&mut self, width: f32) {
         if !self.compact && width.is_finite() {
-            self.expanded = width.clamp(180., 320.);
+            self.manual = (width > self.fitted).then_some(width.min(self.fitted * 2.));
         }
     }
 }
@@ -84,11 +155,11 @@ mod tests {
     #[test]
     fn rail_recovers_width_and_maintains_alignment() {
         let mut r = Rail::default();
-        assert_eq!(r.width(), 220.);
+        assert_eq!(r.width(), r.intrinsic_width());
         r.resize(359.);
-        assert_eq!(r.width(), 320.);
+        assert_eq!(r.width(), r.intrinsic_width() * 2.);
         r.resize(100.);
-        assert_eq!(r.width(), 180.);
+        assert_eq!(r.width(), r.intrinsic_width());
         r.resize(242.);
         r.toggle();
         r.resize(201.);
@@ -97,6 +168,25 @@ mod tests {
         assert_eq!(r.width(), 242.);
         assert_eq!((TITLE_ROW - TAB_HEIGHT) / 2., 7.);
         assert_eq!(TITLE_ROW * 1.5, 72.);
+    }
+    #[test]
+    fn rail_fits_caption_and_labels_across_font_changes() {
+        assert_eq!(fitted_width(56., 42.), 134.);
+        assert_eq!(fitted_width(104.5, 70.), 183.);
+        let mut rail = Rail::default();
+        rail.resize(155.);
+        rail.fitted = 183.;
+        assert_eq!(rail.width(), 183.);
+        rail.fitted = 134.;
+        assert_eq!(rail.width(), 155.);
+        rail.fitted = 183.;
+        rail.resize(500.);
+        assert_eq!(rail.width(), 366.);
+        rail.fitted = 126.;
+        assert_eq!(rail.width(), 252.);
+        rail.resize(0.);
+        rail.fitted = 126.;
+        assert_eq!(rail.width(), 126.);
     }
     #[test]
     fn cycle_stays_in_group_and_includes_fixed_entry() {
