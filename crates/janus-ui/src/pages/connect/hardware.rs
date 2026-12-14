@@ -256,6 +256,11 @@ impl JanusApp {
                     .child(
                         div().flex_1().min_w_0().child(
                             Select::new(picker)
+                                .search_placeholder(if en {
+                                    "Search ports"
+                                } else {
+                                    "搜索串口"
+                                })
                                 .id("hardware-port")
                                 .accessibility_label(label)
                                 .placeholder(if en { "Select a port" } else { "选择串口" })
