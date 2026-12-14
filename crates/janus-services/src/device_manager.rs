@@ -21,7 +21,9 @@ fn subscribe_and_start(transport: &mut impl Transport) -> Result<Subscriptions, 
 
 use janus_core::{ConnectParams, DeviceId, Direction, Error, SerialPortInfo};
 use janus_protocols::PlainTextProtocol;
-use janus_transports::{DataPacket, SerialConfig, SerialTransport, Transport, TransportEvent};
+use janus_transports::{
+    DataPacket, SerialConfig, SerialTransport, TcpTransport, Transport, TransportEvent,
+};
 
 /// Result produced by a device while it is connected.
 #[derive(Clone, Debug, PartialEq)]
@@ -32,9 +34,23 @@ pub enum DeviceEvent {
     Error(Error),
 }
 
+trait ManagedTransport: Transport + Send {
+    fn counters(&self) -> (u64, u64);
+}
+impl ManagedTransport for SerialTransport {
+    fn counters(&self) -> (u64, u64) {
+        self.stats()
+    }
+}
+impl ManagedTransport for TcpTransport {
+    fn counters(&self) -> (u64, u64) {
+        self.stats()
+    }
+}
+
 /// State of one connected device.
 struct DeviceHandle {
-    transport: SerialTransport,
+    transport: Box<dyn ManagedTransport>,
     protocol: PlainTextProtocol,
     packets: std::sync::mpsc::Receiver<DataPacket>,
     transport_events: Receiver<TransportEvent>,
@@ -70,22 +86,41 @@ impl DeviceManager {
 
     /// Opens a real serial port and decodes its bytes as text lines.
     pub fn connect(&mut self, device_id: DeviceId, params: &ConnectParams) -> Result<(), Error> {
-        if self.devices.contains_key(&device_id) {
-            return Err(Error::AlreadyConnected(device_id));
-        }
-
-        let mut transport = SerialTransport::new(SerialConfig {
+        let transport = SerialTransport::new(SerialConfig {
             port_name: params.port_name.clone(),
             baud_rate: params.baud_rate,
             data_bits: params.data_bits,
             parity: params.parity,
             stop_bits: params.stop_bits,
         });
+        self.start(device_id, transport)
+    }
+
+    /// Initial TCP preview accepts explicit loopback endpoints only.
+    pub fn connect_tcp(
+        &mut self,
+        device_id: DeviceId,
+        addr: std::net::SocketAddr,
+    ) -> Result<(), Error> {
+        let transport =
+            TcpTransport::new(addr).map_err(|e| Error::InvalidConfiguration(e.to_string()))?;
+        self.start(device_id, transport)
+    }
+
+    fn start(
+        &mut self,
+        device_id: DeviceId,
+        mut transport: impl ManagedTransport + 'static,
+    ) -> Result<(), Error> {
+        if self.devices.contains_key(&device_id) {
+            return Err(Error::AlreadyConnected(device_id));
+        }
+
         let (packets, transport_events) = subscribe_and_start(&mut transport)?;
         self.devices.insert(
             device_id,
             DeviceHandle {
-                transport,
+                transport: Box::new(transport),
                 protocol: PlainTextProtocol::default(),
                 packets,
                 transport_events,
@@ -211,7 +246,7 @@ impl DeviceManager {
         let (mut events, _) = Self::drain_packets(&mut handle);
         if handle.packets.try_recv().is_ok() {
             events.push(DeviceEvent::Error(Error::Operation(
-                "serial close: pending packets discarded after 32-packet budget".into(),
+                "device close: pending packets discarded after 32-packet budget".into(),
             )));
         } else {
             Self::flush(&mut handle, &mut events);
@@ -237,7 +272,7 @@ impl DeviceManager {
     pub fn stats(&self, device_id: DeviceId) -> Option<(u64, u64)> {
         self.devices
             .get(&device_id)
-            .map(|handle| handle.transport.stats())
+            .map(|handle| handle.transport.counters())
     }
 }
 
@@ -297,7 +332,7 @@ mod tests {
         manager.devices.insert(
             1,
             DeviceHandle {
-                transport: SerialTransport::new(SerialConfig::default()),
+                transport: Box::new(SerialTransport::new(SerialConfig::default())),
                 packets,
                 transport_events,
                 protocol: PlainTextProtocol::default(),

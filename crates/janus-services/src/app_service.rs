@@ -5,7 +5,7 @@
 //!
 //! - [`ServiceMode::Mock`]: virtual COM1/COM2 devices and a synthetic signal,
 //!   used by tests and by demos on machines without hardware.
-//! - [`ServiceMode::Hardware`]: real serial ports through
+//! - [`ServiceMode::Hardware`]: real serial ports and loopback TCP through
 //!   [`DeviceManager`](crate::DeviceManager), decoded with the plain text
 //!   protocol.
 //!
@@ -44,14 +44,14 @@ pub const TEXT_CHANNEL: &str = "text-value";
 /// Backend used by [`AppService`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ServiceMode {
-    /// Real serial ports (default).
+    /// Real serial ports and loopback TCP (default).
     #[default]
     Hardware,
     /// Virtual COM1/COM2 devices with synthetic data.
     Mock,
 }
 
-/// Wires one device: a mock generator thread or a real serial transport.
+/// Wires one device: a mock generator thread or a real byte stream.
 enum Connection {
     Mock {
         stop: Arc<AtomicBool>,
@@ -60,7 +60,7 @@ enum Connection {
     },
     Hardware {
         generation: Arc<AtomicU64>,
-        stream: SerialStream,
+        stream: PlainStream,
     },
 }
 
@@ -75,7 +75,8 @@ impl Connection {
 }
 
 /// One decoder per connection, never shared with the lossy display decoder.
-struct SerialStream {
+struct PlainStream {
+    source: &'static str,
     started: Instant,
     boundary: Instant,
     codec: TextCodec,
@@ -85,9 +86,10 @@ struct SerialStream {
     last_ts: f64,
 }
 
-impl SerialStream {
-    fn new(started: Instant) -> Self {
+impl PlainStream {
+    fn new(source: &'static str, started: Instant) -> Self {
         Self {
+            source,
             started,
             boundary: started,
             codec: TextCodec::default(),
@@ -143,7 +145,13 @@ impl SerialStream {
                 .as_secs_f64()
                 .max(self.last_ts.next_up());
             self.last_ts = ts;
-            pipeline.push_serial(device_id, generation, &channel, PlotSample { ts, value });
+            pipeline.push_stream(
+                self.source,
+                device_id,
+                generation,
+                &channel,
+                PlotSample { ts, value },
+            );
             bus.publish(AppEvent::PlotPoint {
                 device_id,
                 channel,
@@ -173,7 +181,7 @@ impl Default for AppService {
 }
 
 impl AppService {
-    /// Creates the production service (real serial ports).
+    /// Creates the production service (real serial ports and loopback TCP).
     pub fn new() -> Self {
         Self::with_mode(ServiceMode::Hardware)
     }
@@ -256,7 +264,7 @@ impl AppService {
             },
             ServiceMode::Hardware => Connection::Hardware {
                 generation,
-                stream: SerialStream::new(started),
+                stream: PlainStream::new("serial", started),
             },
         };
         self.connections.insert(device_id, connection);
@@ -266,15 +274,41 @@ impl AppService {
         }
 
         self.settings.remember_connection(params);
+        self.publish_connected(device_id, TransportType::Serial);
+        Ok(device_id)
+    }
+
+    /// Open a loopback client explicitly, without changing saved serial settings.
+    pub fn connect_tcp(&mut self, addr: std::net::SocketAddr) -> Result<DeviceId, Error> {
+        if self.mode != ServiceMode::Hardware {
+            return Err(Error::InvalidConfiguration(
+                "TCP requires hardware mode".into(),
+            ));
+        }
+        let device_id = self.next_device_id;
+        let stream = PlainStream::new("tcp", Instant::now());
+        self.devices.connect_tcp(device_id, addr)?;
+        self.next_device_id += 1;
+        self.connections.insert(
+            device_id,
+            Connection::Hardware {
+                generation: Arc::new(AtomicU64::new(0)),
+                stream,
+            },
+        );
+        self.publish_connected(device_id, TransportType::Tcp);
+        Ok(device_id)
+    }
+
+    fn publish_connected(&self, device_id: DeviceId, transport: TransportType) {
         self.event_bus.publish(AppEvent::Connected {
             device_id,
-            transport: TransportType::Serial,
+            transport,
         });
         self.event_bus.publish(AppEvent::Status {
             device_id,
             status: DeviceStatus::Connected,
         });
-        Ok(device_id)
     }
 
     fn start_stub(&mut self, device_id: DeviceId, port_name: &str) -> Result<(), Error> {
@@ -396,7 +430,7 @@ impl AppService {
             .ok_or(Error::DeviceNotFound(device_id))?;
         let Connection::Hardware { stream, .. } = connection else {
             return Err(Error::InvalidConfiguration(
-                "requires a serial stream".into(),
+                "requires a hardware stream".into(),
             ));
         };
         stream.key = Some(key.to_owned());
@@ -410,7 +444,7 @@ impl AppService {
             .ok_or(Error::DeviceNotFound(device_id))?;
         if let Connection::Hardware { stream, .. } = connection {
             stream.reset();
-            self.pipeline.remove_serial(device_id);
+            self.pipeline.remove_stream(stream.source, device_id);
         }
         Ok(connection.generation().fetch_add(1, Ordering::AcqRel) + 1)
     }
@@ -451,11 +485,14 @@ impl AppService {
                     frame: janus_core::Frame {
                         device_id,
                         timestamp: packet.timestamp,
-                        channel: match packet.direction {
-                            Direction::Rx => "serial/rx",
-                            Direction::Tx => "serial/tx",
-                        }
-                        .into(),
+                        channel: format!(
+                            "{}/{}",
+                            stream.source,
+                            match packet.direction {
+                                Direction::Rx => "rx",
+                                Direction::Tx => "tx",
+                            }
+                        ),
                         value: None,
                         raw: packet.payload,
                         direction: packet.direction,
@@ -470,8 +507,8 @@ impl AppService {
                 });
             }
             DeviceEvent::Disconnected { reason } => {
+                self.pipeline.remove_stream(stream.source, device_id);
                 self.connections.remove(&device_id);
-                self.pipeline.remove_serial(device_id);
                 self.event_bus
                     .publish(AppEvent::Disconnected { device_id, reason });
                 self.event_bus.publish(AppEvent::Status {
@@ -784,7 +821,7 @@ mod serial_tests {
         app.connections.insert(
             id,
             Connection::Hardware {
-                stream: SerialStream::new(Instant::now()),
+                stream: PlainStream::new("serial", Instant::now()),
                 generation: Arc::new(AtomicU64::new(0)),
             },
         );
