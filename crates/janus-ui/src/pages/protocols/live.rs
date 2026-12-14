@@ -86,9 +86,12 @@ fn config(id: &str, pattern: &str, mapping: &str) -> Result<ProtocolConfig, Stri
 
 #[path = "profile.rs"]
 mod profile;
+#[path = "workspace.rs"]
+mod workspace;
 
 pub(super) struct Editor {
     revision: u64,
+    desk: workspace::Desk,
     by_function: bool,
     busy: bool,
     target: Option<StreamBinding>,
@@ -120,6 +123,7 @@ impl Editor {
         };
         Self {
             revision: 0,
+            desk: workspace::Desk::default(),
             by_function: false,
             busy: false,
             target: None,
@@ -334,6 +338,9 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
     let lang = app.language;
     let w = |zh, en| wf(lang, zh, en);
     let e = &app.protocol_panel.live;
+    if let Some(tab) = e.desk.current() {
+        return workspace::render(app, tab, t, cx);
+    }
     let options = targets(app);
     let active = e
         .target
@@ -368,7 +375,15 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
             let e = &mut app.protocol_panel.live;
             e.target = Some(b);
             e.field = None;
-            e.choose(b.protocol.id, w, cx);
+            e.choose(
+                if b.protocol.id == "raw" {
+                    "plain-text"
+                } else {
+                    b.protocol.id
+                },
+                w,
+                cx,
+            );
         },
         cx,
     );
@@ -569,7 +584,7 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
         }
         root = root.child(functions);
     }
-    if let Some(b) = active.filter(|b| b.protocol.id != "gh-uprotocol")
+    if let Some(b) = active.filter(|b| !matches!(b.protocol.id, "gh-uprotocol" | "raw"))
         && let Ok(s) = app.service.protocol_snapshot(b, 0)
     {
         let fields = route_fields(&s);
@@ -648,6 +663,7 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
     root = root.child(preview);
     if let Some(b) = active
         && b.protocol.id == e.id
+        && b.protocol.id != "raw"
         && app.service.capabilities(b.device_id).is_some()
     {
         let mut cmd = panel(t).child(heading(w("发送命令", "Send command")));
@@ -733,7 +749,7 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
         }
         root = root.child(cmd);
     }
-    root
+    root.child(workspace::list(app, t, cx))
 }
 
 fn route_fields(s: &ProtocolSnapshot) -> Vec<(String, String)> {

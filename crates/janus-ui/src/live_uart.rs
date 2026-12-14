@@ -77,6 +77,9 @@ impl JanusApp {
     }
 
     pub(super) fn live_tabs(&self) -> Tabs {
+        if self.route == Route::Protocols {
+            return self.protocol_panel.protocol_tabs();
+        }
         if self.route == Route::Plot {
             return self.uart_plot_tabs();
         }
@@ -87,6 +90,10 @@ impl JanusApp {
         }
     }
     pub(super) fn select_live(&mut self, id: Option<DeviceId>) {
+        if self.route == Route::Protocols {
+            self.protocol_panel.select_protocol(id);
+            return;
+        }
         if self.route == Route::Plot {
             self.plot_workspace
                 .select_tab(id.unwrap_or_default() as usize);
@@ -106,6 +113,10 @@ impl JanusApp {
         self.terminal_scroll.scroll_to_bottom();
     }
     pub(super) fn close_live(&mut self, id: DeviceId) {
+        if self.route == Route::Protocols {
+            self.protocol_panel.close_protocol(id);
+            return;
+        }
         if self.route == Route::Plot {
             self.plot_workspace.close_tab(id as usize);
             return;
