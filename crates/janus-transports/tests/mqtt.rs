@@ -94,12 +94,7 @@ fn mqtt_invalid_connack_and_suback() {
         assert!(Mqtt311Client::connect(addr, "j1", WAIT).is_err());
         server.join().unwrap();
     }
-    for bad in [
-        [0x90, 3, 0, 2, 0],
-        [0x90, 3, 0, 1, 1],
-        [0x90, 3, 0, 1, 128],
-        [0x91, 3, 0, 1, 0],
-    ] {
+    for bad in [[0x90, 3, 0, 2, 0], [0x90, 3, 0, 1, 1], [0x91, 3, 0, 1, 0]] {
         let (addr, server) = fixture(1, move |s, _| {
             s.write_all(ACK).unwrap();
             expect(s, SUB);
@@ -151,5 +146,33 @@ fn mqtt_idle_then_partial_timeout_is_fatal() {
         ErrorKind::WouldBlock | ErrorKind::TimedOut
     ));
     assert_eq!(c.receive().unwrap_err().kind(), ErrorKind::NotConnected);
+    server.join().unwrap();
+}
+
+#[test]
+fn mqtt_denied_topic_keeps_previous_subscription_and_queue() {
+    let (addr, server) = fixture(1, |s, _| {
+        s.write_all(ACK).unwrap();
+        expect(s, SUB);
+        s.write_all(&[0x90, 3, 0, 1, 0]).unwrap();
+        expect(s, &[0x82, 6, 0, 1, 0, 1, b'b', 0]);
+        s.write_all(&[0x30, 4, 0, 1, b'a', 1, 0x90, 3, 0, 1, 0x80])
+            .unwrap();
+        expect(s, &[0x30, 4, 0, 1, b'a', 2]);
+        s.write_all(&[0x30, 4, 0, 1, b'a', 2]).unwrap();
+        expect(s, &[0xe0, 0]);
+    });
+    let mut c = Mqtt311Client::connect(addr, "j1", WAIT).unwrap();
+    c.subscribe("a").unwrap();
+    assert_eq!(
+        c.subscribe("b").unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
+    let queued = c.receive().unwrap().unwrap();
+    assert_eq!((queued.topic.as_str(), queued.payload), ("a", vec![1]));
+    c.publish("a", &[2], false).unwrap();
+    let next = c.receive().unwrap().unwrap();
+    assert_eq!((next.topic.as_str(), next.payload), ("a", vec![2]));
+    c.disconnect().unwrap();
     server.join().unwrap();
 }

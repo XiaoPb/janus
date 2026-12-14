@@ -62,8 +62,7 @@ impl Mqtt311Client {
         self.stream = None;
         self.pending.clear();
         let mut socket = TcpStream::connect_timeout(&self.addr, self.timeout)?;
-        socket.set_write_timeout(Some(self.timeout))?;
-        send(&mut socket, 0x10, &self.hello)?;
+        send(&mut socket, 0x10, &self.hello, self.timeout)?;
         match frame(&mut socket, Instant::now() + self.timeout)? {
             None => Err(ErrorKind::TimedOut.into()),
             Some((0x20, body)) if body == [0, 0] => {
@@ -97,18 +96,15 @@ impl Mqtt311Client {
         body.extend_from_slice(&field(topic)?);
         body.push(0);
         let timeout = self.timeout;
-        self.exchange(|socket, pending| {
-            send(socket, 0x82, &body)?;
+        let accepted = self.exchange(|socket, pending| {
+            send(socket, 0x82, &body, timeout)?;
             let deadline = Instant::now() + timeout;
             loop {
                 let (header, bytes) = frame(socket, deadline)?.ok_or(ErrorKind::TimedOut)?;
                 if header == 0x90 {
                     return match bytes.as_slice() {
-                        [0, 1, 0] => Ok(()),
-                        [0, 1, 128] => Err(Error::new(
-                            ErrorKind::PermissionDenied,
-                            "subscription denied",
-                        )),
+                        [0, 1, 0] => Ok(true),
+                        [0, 1, 128] => Ok(false),
                         _ => Err(Error::new(INVALID, "unexpected SUBACK")),
                     };
                 }
@@ -118,7 +114,15 @@ impl Mqtt311Client {
                 }
                 pending.push_back(decode(header, bytes)?);
             }
-        })
+        })?;
+        // A negative SUBACK completes the exchange without ending the session.
+        if !accepted {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "subscription denied",
+            ));
+        }
+        Ok(())
     }
 
     pub fn publish(&mut self, topic: &str, payload: &[u8], retain: bool) -> io::Result<()> {
@@ -127,7 +131,8 @@ impl Mqtt311Client {
             return Err(INPUT.into());
         }
         body.extend_from_slice(payload);
-        self.exchange(|socket, _| send(socket, 0x30 | u8::from(retain), &body))
+        let timeout = self.timeout;
+        self.exchange(|socket, _| send(socket, 0x30 | u8::from(retain), &body, timeout))
     }
 
     /// None means idle. A partial frame timeout or wire error closes the session.
@@ -146,7 +151,7 @@ impl Mqtt311Client {
     pub fn disconnect(&mut self) -> io::Result<()> {
         self.pending.clear();
         if let Some(mut socket) = self.stream.take() {
-            send(&mut socket, 0xe0, &[])?
+            send(&mut socket, 0xe0, &[], self.timeout)?
         }
         Ok(())
     }
@@ -181,7 +186,7 @@ fn decode(header: u8, body: Vec<u8>) -> io::Result<Publication> {
     })
 }
 
-fn send(socket: &mut TcpStream, header: u8, body: &[u8]) -> io::Result<()> {
+fn send(socket: &mut TcpStream, header: u8, body: &[u8], timeout: Duration) -> io::Result<()> {
     let mut packet = vec![header];
     let mut n = body.len();
     loop {
@@ -193,7 +198,22 @@ fn send(socket: &mut TcpStream, header: u8, body: &[u8]) -> io::Result<()> {
         }
     }
     packet.extend_from_slice(body);
-    socket.write_all(&packet)
+    let deadline = Instant::now() + timeout;
+    let mut rest = packet.as_slice();
+    while !rest.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        socket.set_write_timeout(Some(left))?;
+        match socket.write(rest) {
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(n) => rest = &rest[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 fn read(socket: &mut TcpStream, deadline: Instant, mut dst: &mut [u8]) -> io::Result<()> {
