@@ -1,5 +1,13 @@
 # Implementation Plan: Janus GPUI UI-First Refactor
 
+## 当前执行顺序（2026-12-14）
+
+剩余底层功能优先。按 L0 传输、L1 协议、L2 服务分类提交与验收，再接 L3；录制按钮的实窗复核和其他 UI 截图不阻塞底层。早期阶段编号与“UI 优先”条目保留作为历史，不代表当前依赖。
+
+- 实际串口、录制文件和 TCP 本机回环的验收见 [串口与 TCP 执行记录](../docs/21-uart-backend-execution.md)。
+- 下一轮 L0/L1/L2 边界与验收顺序见 [底层实现与验收](../docs/22-backend-implementation.md)。
+- 默认继续使用 Mock；要启动真实 UART，需明确指定 `JANUS_BACKEND=hardware`。
+
 ## Overview
 
 把旧 Tauri/React 项目 `E:\Code\CPP\combridge-rust` 重构成 GPUI + Rust 原生应用 **Janus**。

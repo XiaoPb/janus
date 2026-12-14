@@ -26,6 +26,7 @@
 | 17 | [17-theme-system-execution.md](17-theme-system-execution.md) | JSON 主题、五种材质、可访问性和逐主题实窗矩阵 | 全部适用原型验收后 |
 | 20 | [20-gpui-kit-component-audit.md](20-gpui-kit-component-audit.md) | 全局原生组件、复用边界、连接单选与验收 | UI 实现与审查 |
 | 21 | [21-uart-backend-execution.md](21-uart-backend-execution.md) | 真实串口首轮接入、COM9/COM10 复测和后续边界 | 后端迁移与验收 |
+| 22 | [22-backend-implementation.md](22-backend-implementation.md) | BLE、MQTT、CSV、RPC 和事件订阅的底层边界与验证 | 底层接入及服务集成 |
 
 ---
 
