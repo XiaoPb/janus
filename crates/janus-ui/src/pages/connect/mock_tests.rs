@@ -571,3 +571,33 @@ fn at_scan_replies_are_distinct_and_events_stop_after_end_or_disconnect() {
     s.tick(24);
     assert_eq!(s.lines.len(), n + 1);
 }
+
+#[test]
+fn misrouted_completion_cannot_consume_another_devices_profile() {
+    use super::profiles::Profile;
+
+    let mut mock = Mock::default();
+    let first = mock.begin("uart").unwrap();
+    mock.complete("uart", first);
+    mock.land.get_mut("uart").unwrap().selected = 1;
+    let mut second_profile = Profile::sample("uart", 1);
+    second_profile.baud = "38400".into();
+    let second = mock.begin_profile("uart", &second_profile).unwrap();
+    let tcp = mock.begin("tcp").unwrap();
+
+    mock.complete("tcp", second);
+    assert_eq!(mock.released, 1);
+    assert_eq!(mock.land["tcp"].pending, Some((tcp, 0)));
+    mock.complete("tcp", tcp);
+    mock.complete("uart", second);
+    assert_eq!(mock.sessions[&second].profile, second_profile);
+    let peer = mock.sessions.get_mut(&first).unwrap();
+    let old_epoch = peer.epoch;
+    peer.disconnect();
+    peer.reconnect();
+    assert!(peer.apply("9600").is_err());
+    assert!(peer.send(old_epoch, "stale", 1).is_err());
+    assert_eq!(mock.sessions[&second].profile, second_profile);
+    assert_eq!(mock.land["uart"].active, Some(second));
+    assert!(mock.open_profiles.is_empty());
+}

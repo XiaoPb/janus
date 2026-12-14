@@ -684,6 +684,14 @@ impl Mock {
         Some(self.next)
     }
     pub fn complete(&mut self, k: &'static str, id: u64) {
+        // A completion arriving on the wrong route must not steal the
+        // owner's pending draft. Canceled requests can still be reclaimed.
+        if self.land.iter().any(|(kind, landing)| {
+            kind != k && landing.pending.is_some_and(|(request, _)| request == id)
+        }) {
+            self.released += 1;
+            return;
+        }
         let land = self.land.entry(k.into()).or_default();
         let config = self.open_profiles.remove(&id);
         let Some((request, target)) = land.pending else {
