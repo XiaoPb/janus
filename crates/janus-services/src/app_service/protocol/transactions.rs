@@ -38,6 +38,9 @@ pub struct TypedPreview {
     request: TypedRequest,
 }
 impl TypedPreview {
+    pub fn is_expired(&self) -> bool {
+        self.issued.elapsed() > Duration::from_secs(30)
+    }
     pub fn bytes(&self) -> &[u8] {
         &self.request.bytes
     }
@@ -238,7 +241,7 @@ impl AppService {
             || profile.revision != ticket.revision
             || self.session_key(b.device_id) != Some(ticket.session)
             || self.protocol_route(b)? != ticket.route
-            || ticket.issued.elapsed() > Duration::from_secs(30)
+            || ticket.is_expired()
             || !self
                 .live_session(ticket.session)
                 .is_some_and(|v| v.state == TransportState::Open)
