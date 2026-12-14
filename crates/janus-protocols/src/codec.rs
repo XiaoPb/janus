@@ -1,4 +1,4 @@
-//! Pure line codec used for offline protocol previews. No I/O or global state.
+//! Pure line codec for live sessions and offline protocol previews. No I/O or global state.
 use crate::PlainTextProtocol;
 use crate::plain_text::{MAX_PENDING_BYTES, PROTOCOL_ID};
 use std::fmt;
@@ -37,7 +37,7 @@ impl fmt::Display for CodecError {
         f.write_str(match self {
             Self::InvalidUtf8 => "Invalid UTF-8",
             Self::InvalidNumber => "Expected a finite number",
-            Self::InvalidField => "Missing field name",
+            Self::InvalidField => "Expected a single line and valid field name",
             Self::FrameTooLong => "Frame exceeds byte limit",
             Self::IncompleteFrame => "Missing line terminator (LF)",
             Self::EmptyCommand => "Empty command",
@@ -121,23 +121,60 @@ impl Registry {
     }
 }
 
-fn interpret(bytes: &[u8]) -> DecodeEvent {
-    let Ok(line) = std::str::from_utf8(bytes) else {
+/// Decode exactly one transport-framed line, with or without its LF/CRLF.
+/// The caller retains the unmodified bytes for logging. For arbitrary chunks
+/// use a per-session [TextCodec] instead; an unfinished chunk is not a line.
+pub fn decode_plain_line(bytes: &[u8]) -> DecodeEvent {
+    let body = bytes
+        .strip_suffix(b"\r\n")
+        .or_else(|| bytes.strip_suffix(b"\n"))
+        .unwrap_or(bytes);
+    decode_body(body)
+}
+
+fn decode_body(body: &[u8]) -> DecodeEvent {
+    if body.len() > MAX_PENDING_BYTES {
+        return DecodeEvent::Diagnostic(CodecError::FrameTooLong);
+    }
+    let Ok(line) = std::str::from_utf8(body) else {
         return DecodeEvent::Diagnostic(CodecError::InvalidUtf8);
     };
-    let Some((key, number)) = line.split_once('=') else {
-        return DecodeEvent::Text(line.to_owned());
-    };
-    let key = key.trim();
-    if key.is_empty() {
-        return DecodeEvent::Diagnostic(CodecError::InvalidField);
-    }
-    match number.trim().parse::<f64>() {
-        Ok(value) if value.is_finite() => DecodeEvent::Sample {
+    match parse_body(line) {
+        Ok(Some((key, value))) => DecodeEvent::Sample {
             channel: key.to_owned(),
             value,
         },
-        _ => DecodeEvent::Diagnostic(CodecError::InvalidNumber),
+        Ok(None) => DecodeEvent::Text(line.to_owned()),
+        Err(error) => DecodeEvent::Diagnostic(error),
+    }
+}
+
+/// Borrow the channel name from one complete line without allocating.
+pub fn parse_key_value(line: &str) -> Option<(&str, f64)> {
+    let body = line
+        .strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(line);
+    if body.len() > MAX_PENDING_BYTES {
+        return None;
+    }
+    parse_body(body).ok().flatten()
+}
+
+fn parse_body(line: &str) -> Result<Option<(&str, f64)>, CodecError> {
+    if line.contains(['\r', '\n']) {
+        return Err(CodecError::InvalidField);
+    }
+    let Some((key, number)) = line.split_once('=') else {
+        return Ok(None);
+    };
+    let key = key.trim();
+    if key.is_empty() || key.chars().any(char::is_control) {
+        return Err(CodecError::InvalidField);
+    }
+    match number.trim().parse::<f64>() {
+        Ok(value) if value.is_finite() => Ok(Some((key, value))),
+        _ => Err(CodecError::InvalidNumber),
     }
 }
 
@@ -158,7 +195,7 @@ impl Codec for TextCodec {
                 }
             } else if byte == b'\n' {
                 let data = self.pending.strip_suffix(b"\r").unwrap_or(&self.pending);
-                events.push(interpret(data));
+                events.push(decode_body(data));
                 self.pending.clear();
             } else if self.pending.len() < MAX_PENDING_BYTES
                 || (self.pending.len() == MAX_PENDING_BYTES && byte == b'\r')

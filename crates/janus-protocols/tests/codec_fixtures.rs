@@ -107,3 +107,50 @@ fn encoding_accepts_one_line_only() {
         Err(FrameTooLong)
     );
 }
+
+#[test]
+fn preframed_and_streamed_samples_agree_without_losing_channel_identity() {
+    use janus_protocols::{decode_plain_line, parse_key_value};
+    let raw = b" temp = 23.5\r\nhumidity=42\n";
+    let expected = vec![sample("temp", 23.5), sample("humidity", 42.)];
+    assert_eq!(TextCodec::default().feed(raw), expected);
+    assert_eq!(
+        raw.split_inclusive(|&b| b == b'\n')
+            .map(decode_plain_line)
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(decode_plain_line(b" temp = 23.5"), expected[0]);
+    assert_eq!(parse_key_value(" temp = 23.5\r\n"), Some(("temp", 23.5)));
+    assert_eq!(
+        decode_plain_line(b"boot ready\r\n"),
+        Text("boot ready".into())
+    );
+}
+
+#[test]
+fn malformed_preframed_input_never_injects_channels() {
+    use janus_protocols::{decode_plain_line, parse_key_value};
+    for line in [
+        "temp=NaN",
+        "temp=inf",
+        "temp=1e900",
+        "bad\ntemp=1",
+        "temp=2\r\r\n",
+        "=1",
+        "bad\0key=3",
+    ] {
+        assert!(matches!(decode_plain_line(line.as_bytes()), Diagnostic(_)));
+        assert_eq!(parse_key_value(line), None);
+    }
+    assert_eq!(decode_plain_line(b"\xff=3"), Diagnostic(InvalidUtf8));
+    let limit = PLAIN_TEXT_V1.max_frame_bytes;
+    let full = format!("{}=1\r\n", "a".repeat(limit - 2));
+    assert_eq!(parse_key_value(&full).unwrap().0.len(), limit - 2);
+    let oversized = format!("a{full}");
+    assert_eq!(
+        decode_plain_line(oversized.as_bytes()),
+        Diagnostic(FrameTooLong)
+    );
+    assert_eq!(parse_key_value(&oversized), None);
+}

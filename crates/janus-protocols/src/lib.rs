@@ -10,4 +10,5 @@ pub use plain_text::PlainTextProtocol;
 mod codec;
 pub use codec::{
     Codec, CodecError, DecodeEvent, PLAIN_TEXT_V1, ProtocolDescriptor, Registry, TextCodec,
+    decode_plain_line, parse_key_value,
 };
