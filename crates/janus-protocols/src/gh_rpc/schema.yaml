@@ -27,7 +27,7 @@ pages:
               {value: 9, label: "蓝牙", label_en: "BLE"},
               {value: 10, label: "演示程序", label_en: "Demo"}
             ]}
-          - {id: "version_value", widget: "read_only", label: "返回版本", label_en: "Version reply", bind: "version", format: "bytes"}
+          - {id: "version_value", widget: "read_only", label: "返回版本", label_en: "Version reply", bind: "version", format: "bytes", source: {offset: 0, encoding: utf8_or_hex}}
           - {id: "action", widget: "button", label: "预览", label_en: "Preview"}
       - id: "algorithm_versions"
         label: "算法版本"

@@ -22,7 +22,7 @@ pages:
             bind: kind
             options:
               - {value: 1, label: 固件, label_en: Firmware}
-          - {id: value, widget: read_only, label: 版本, label_en: Version, bind: value, format: text}
+          - {id: value, widget: read_only, label: 版本, label_en: Version, bind: value, format: text, source: {offset: 0, encoding: utf8_or_hex}}
           - {id: request, widget: button, label: 查询, label_en: Query}
 "#;
 
@@ -102,6 +102,10 @@ fn version_limits_and_yaml_features_are_checked_before_loading() {
         MINI.replace("id: query", "id: ../query"),
         MINI.replace("id: request", "id: value"),
         MINI.replace("format: text", "format: command"),
+        MINI.replace("offset: 0", "offset: 4096"),
+        MINI.replace("encoding: utf8_or_hex", "length: 0, encoding: hex"),
+        MINI.replace("encoding: utf8_or_hex", "length: 2, encoding: be_u32"),
+        MINI.replace("widget: read_only", "widget: label"),
     ] {
         assert!(parse(&edited).is_err());
     }

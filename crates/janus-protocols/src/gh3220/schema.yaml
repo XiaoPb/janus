@@ -24,7 +24,7 @@ pages:
               {value: 17, label: "芯片", label_en: "Chip"},
               {value: 18, label: "算法", label_en: "Algorithm"},
             ]}
-          - {id: "version", widget: "read_only", label: "版本值", label_en: "Version", bind: "version", format: "text"}
+          - {id: "version", widget: "read_only", label: "版本值", label_en: "Version", bind: "version", format: "text", source: {offset: 0, encoding: utf8_or_hex}}
           - {id: "action", widget: "button", label: "查询", label_en: "Query"}
       - id: "max_len"
         label: "最大包长"
@@ -33,7 +33,7 @@ pages:
         wire: "A0"
         state: "query"
         controls:
-          - {id: "max_len", widget: "read_only", label: "字节数", label_en: "Bytes", bind: "max_len", format: "u8"}
+          - {id: "max_len", widget: "read_only", label: "字节数", label_en: "Bytes", bind: "max_len", format: "u8", source: {offset: 0, length: 1, encoding: u8}}
           - {id: "action", widget: "button", label: "查询", label_en: "Query"}
       - id: "opened_func"
         label: "已开启功能"
@@ -42,8 +42,8 @@ pages:
         wire: "25"
         state: "query"
         controls:
-          - {id: "max_len", widget: "read_only", label: "最大长度", label_en: "Maximum length", bind: "max_len", format: "u8"}
-          - {id: "func_mask", widget: "read_only", label: "功能掩码", label_en: "Function mask", bind: "func_mask", format: "hex32"}
+          - {id: "max_len", widget: "read_only", label: "最大长度", label_en: "Maximum length", bind: "max_len", format: "u8", source: {offset: 0, length: 1, encoding: u8}}
+          - {id: "func_mask", widget: "read_only", label: "功能掩码", label_en: "Function mask", bind: "func_mask", format: "hex32", source: {offset: 1, length: 4, encoding: be_u32}}
           - {id: "action", widget: "button", label: "查询", label_en: "Query"}
       - id: "debug_status"
         label: "调试状态"
@@ -60,7 +60,7 @@ pages:
               {value: 4, label: "连接", label_en: "Connection"},
               {value: 16, label: "芯片状态", label_en: "Chip status"},
             ]}
-          - {id: "data", widget: "read_only", label: "状态字节", label_en: "Status bytes", bind: "data", format: "bytes"}
+          - {id: "data", widget: "read_only", label: "状态字节", label_en: "Status bytes", bind: "data", format: "bytes", source: {offset: 0, encoding: hex}}
           - {id: "action", widget: "button", label: "查询", label_en: "Query"}
       - id: "conn_status"
         label: "连接状态"

@@ -56,8 +56,39 @@ pub struct Control {
     pub label_en: String,
     pub bind: Option<String>,
     pub format: Option<String>,
+    pub source: Option<OutputSource>,
     #[serde(default)]
     pub options: Vec<Choice>,
+}
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OutputSource {
+    /// Offset in the already matched, typed response value, not its wire frame.
+    pub offset: usize,
+    pub length: Option<usize>,
+    pub encoding: OutputEncoding,
+}
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputEncoding {
+    U8,
+    BeU32,
+    Utf8OrHex,
+    Hex,
+}
+impl OutputSource {
+    fn valid(&self) -> bool {
+        const MAX_END: usize = 4096;
+        self.offset < MAX_END
+            && self.length.is_none_or(|n| {
+                n != 0 && self.offset.checked_add(n).is_some_and(|end| end <= MAX_END)
+            })
+            && match self.encoding {
+                OutputEncoding::U8 => self.length == Some(1),
+                OutputEncoding::BeU32 => self.length == Some(4),
+                OutputEncoding::Utf8OrHex | OutputEncoding::Hex => true,
+            }
+    }
 }
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -180,6 +211,9 @@ impl WorkspaceSchema {
                         || !text(&c.label_en, 128)
                         || c.bind.as_ref().is_some_and(|s| !valid_identifier(s))
                         || c.format.as_deref().is_some_and(|f| !FORMATS.contains(&f))
+                        || c.source
+                            .as_ref()
+                            .is_some_and(|source| c.widget != Widget::ReadOnly || !source.valid())
                         || c.options.len() > 256
                         || (!c.options.is_empty()
                             && !matches!(c.widget, Widget::Select | Widget::Combobox))
