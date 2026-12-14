@@ -78,7 +78,11 @@ pub fn render(context: &PageContext<'_>, cx: &mut gpui_kit::Context<JanusApp>) -
     }
 
     page = page.child(recent_card(context, &tokens, cx));
-    page = page.child(status_card(context, &tokens, cx));
+    if mock {
+        page = page.child(status_card(context, &tokens, cx));
+    } else if let Some(error) = context.last_error {
+        page = page.child(div().text_color(rgb(tokens.danger)).child(error.to_owned()));
+    }
     page.into_any_element()
 }
 
@@ -483,3 +487,4 @@ fn status_card(
 
     card(tokens, None, body.into_any_element()).into_any_element()
 }
+pub(crate) use models::frame_summary as live_frame;

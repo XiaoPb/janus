@@ -129,6 +129,9 @@ impl JanusApp {
         cx.notify();
     }
     pub(crate) fn tabs(&self) -> Tabs {
+        if !self.is_mock() {
+            return self.live_tabs();
+        }
         let kind = self.route.key();
         if self.route.is_device() {
             return Tabs::from_items(
@@ -147,6 +150,10 @@ impl JanusApp {
     }
     pub(crate) fn select_tab(&mut self, id: Option<u64>) {
         self.dismiss_search_for_navigation();
+        if !self.is_mock() {
+            self.select_live(id);
+            return;
+        }
         if self.route == Route::Plot {
             self.plot_workspace
                 .select_tab(id.unwrap_or_default() as usize);
@@ -157,6 +164,10 @@ impl JanusApp {
     }
     pub(crate) fn close_tab(&mut self, id: u64) {
         self.dismiss_search_for_navigation();
+        if !self.is_mock() {
+            self.close_live(id);
+            return;
+        }
         if self.route == Route::Plot {
             self.plot_workspace.close_tab(id as usize);
         }
@@ -165,6 +176,9 @@ impl JanusApp {
         }
     }
     fn workspace(&self, t: ui::Tokens, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        if !self.is_mock() && self.route != Route::Settings {
+            return self.live_workspace(cx);
+        }
         let content = match self.route {
             Route::Home => return pages::home::render(self, window, cx),
             Route::Uart | Route::Ble | Route::Tcp | Route::Mqtt => {
@@ -227,7 +241,9 @@ impl JanusApp {
         let material = material.with_tint(prefs.tinted_material(), prefs.opacity);
         let coat = prefs.tinted_shell(t);
         let shell = material.shell_tokens(coat);
-        let status = if self.route.is_device() {
+        let status = if !self.is_mock() {
+            self.live_status()
+        } else if self.route.is_device() {
             self.devices_ui.status(self.route.key(), self.language)
         } else {
             self.route.title(self.language)
@@ -253,7 +269,7 @@ impl JanusApp {
         let mode = if self.is_mock() {
             "Mock"
         } else {
-            "Hardware / UI preview"
+            "Hardware · UART"
         };
         div()
             .id("janus-shell")

@@ -6,6 +6,7 @@
 //! [`janus_services::AppService`]; pages never touch transports or protocols.
 
 pub mod components;
+mod live_uart;
 pub mod pages;
 pub mod state;
 pub mod theme;
@@ -64,6 +65,10 @@ pub struct JanusApp {
     service: AppService,
     events: mpsc::Receiver<AppEvent>,
     devices: Vec<DeviceTab>,
+    live_tab: Option<DeviceId>,
+    live_editor: Option<DeviceId>,
+    live_drafts: HashMap<DeviceId, live_uart::Draft>,
+    live_configs: HashMap<DeviceId, ConnectParams>,
     active_port: String,
     available_ports: Vec<SerialPortInfo>,
     scan_error: Option<String>,
@@ -111,9 +116,7 @@ pub struct JanusApp {
 fn startup_mode(setting: Option<&str>, smoke: bool) -> Result<ServiceMode, &'static str> {
     match (setting, smoke) {
         (Some("mock"), _) | (None, false) => Ok(ServiceMode::Mock),
-        (Some("hardware"), false) => {
-            Err("The R6 UI preview is offline only. Use JANUS_BACKEND=mock.")
-        }
+        (Some("hardware"), false) => Ok(ServiceMode::Hardware),
         _ => Err("Unsupported JANUS_BACKEND; --smoke-mock requires JANUS_BACKEND=mock"),
     }
 }
@@ -125,6 +128,7 @@ impl JanusApp {
         mut service: AppService,
         fixture_mode: bool,
     ) -> Self {
+        let offline = service.mode() == ServiceMode::Mock;
         let preferences = if fixture_mode {
             pages::settings::Preferences::fixture()
         } else {
@@ -211,10 +215,11 @@ impl JanusApp {
                     }
                     view.status_second = second;
                     if view.drain_events()
-                        | view.devices_ui.tick(
-                            (!view.searching && !view.record_picker).then(|| view.route.key()),
-                            cx,
-                        )
+                        | (view.is_mock()
+                            && view.devices_ui.tick(
+                                (!view.searching && !view.record_picker).then(|| view.route.key()),
+                                cx,
+                            ))
                         | show_clock
                     {
                         cx.notify();
@@ -237,22 +242,7 @@ impl JanusApp {
             .map(|port| port.port_name.clone())
             .unwrap_or_else(|| "COM1".to_owned());
 
-        let placeholder =
-            t!("terminal_input_placeholder", locale = locale_id(language)).to_string();
-        let terminal_input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-        cx.subscribe_in(
-            &terminal_input,
-            window,
-            |this, _input, event: &InputEvent, window, cx| {
-                if is_submit_enter(event) {
-                    let device_id = this.active_device().device_id;
-                    this.submit_terminal_input(device_id, window, cx);
-                    cx.notify();
-                }
-            },
-        )
-        .detach();
-
+        let terminal_input = Self::new_terminal_input(language, window, cx);
         Self {
             service,
             events,
@@ -261,10 +251,14 @@ impl JanusApp {
                 port_name: active_port.clone(),
                 connected: false,
             }],
+            live_tab: None,
+            live_editor: None,
+            live_drafts: HashMap::new(),
+            live_configs: HashMap::new(),
             active_port: active_port.clone(),
             available_ports,
             scan_error: None,
-            route: Route::Home,
+            route: if offline { Route::Home } else { Route::Uart },
             language,
             theme,
             system_theme,
@@ -345,6 +339,10 @@ impl JanusApp {
                 device.device_id = 0;
                 device.connected = false;
             }
+            self.live_configs.remove(&device_id);
+            if self.live_tab == Some(device_id) {
+                self.live_tab = None;
+            }
             self.views.remove(&device_id);
             self.terminal_log.remove(&device_id);
         } else {
@@ -388,7 +386,12 @@ impl JanusApp {
             port_name: port_name.clone(),
             ..self.serial_params.clone()
         };
-        let result = self.service.connect(params).map(|device_id| {
+        let result = self.service.connect(params.clone()).map(|device_id| {
+            if !self.is_mock() {
+                self.live_configs.insert(device_id, params);
+                self.live_tab = Some(device_id);
+                self.active_port = port_name.clone();
+            }
             if let Some(device) = self
                 .devices
                 .iter_mut()
@@ -456,12 +459,14 @@ impl JanusApp {
                     .iter()
                     .any(|port| port.port_name == device.port_name)
         });
-        if self.devices.is_empty()
-            && let Some(port) = self.available_ports.first()
-        {
+        if self.devices.is_empty() {
             self.devices.push(DeviceTab {
                 device_id: 0,
-                port_name: port.port_name.clone(),
+                port_name: self
+                    .available_ports
+                    .first()
+                    .map(|p| p.port_name.clone())
+                    .unwrap_or_default(),
                 connected: false,
             });
         }
@@ -515,6 +520,14 @@ impl JanusApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.is_mock()
+            && (self.live_editor != Some(device_id)
+                || self.route != Route::Uart
+                || self.live_tab != Some(device_id)
+                || !self.live_configs.contains_key(&device_id))
+        {
+            return;
+        }
         let raw = self.terminal_input.read(cx).value().to_string();
         let locale = locale_id(self.language);
         match pages::terminal::parse_payload(&raw, self.terminal_format) {
@@ -750,6 +763,14 @@ impl JanusApp {
                         device.device_id = 0;
                         device.connected = false;
                     }
+                    if self.live_configs.remove(&device_id).is_none()
+                        && self.service.mode() == ServiceMode::Hardware
+                    {
+                        continue;
+                    }
+                    if self.live_tab == Some(device_id) {
+                        self.live_tab = None;
+                    }
                     self.views.remove(&device_id);
                     self.terminal_log.remove(&device_id);
                     self.last_error = Some(reason);
@@ -856,6 +877,9 @@ impl JanusApp {
 }
 impl Render for JanusApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.is_mock() {
+            self.sync_live_editor(window, cx);
+        }
         self.sync_visual_theme(cx);
         self.rail.measure(
             self.language,
@@ -863,8 +887,10 @@ impl Render for JanusApp {
             self.preferences.interface_family(self.route),
             window,
         );
-        self.devices_ui.ensure_searches(self.language, window, cx);
-        if self.route.is_device() {
+        if self.is_mock() {
+            self.devices_ui.ensure_searches(self.language, window, cx);
+        }
+        if self.is_mock() && self.route.is_device() {
             self.devices_ui
                 .sync_log(self.route.key(), &self.preferences, window, cx);
             let tabs = self.tabs();
@@ -1294,7 +1320,10 @@ pub mod tests {
     fn smoke_requires_explicit_mock() {
         assert_eq!(startup_mode(Some("mock"), true), Ok(ServiceMode::Mock));
         assert!(startup_mode(Some("hardware"), true).is_err());
-        assert!(startup_mode(Some("hardware"), false).is_err());
+        assert_eq!(
+            startup_mode(Some("hardware"), false),
+            Ok(ServiceMode::Hardware)
+        );
         assert!(startup_mode(None, true).is_err());
         assert!(startup_mode(Some("unknown"), false).is_err());
         assert_eq!(startup_mode(None, false), Ok(ServiceMode::Mock));
