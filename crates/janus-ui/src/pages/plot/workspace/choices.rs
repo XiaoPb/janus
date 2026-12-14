@@ -62,7 +62,7 @@ pub(super) fn single(
     })
 }
 
-fn single_in(
+pub(super) fn single_in(
     mut button: Button,
     options: Vec<(String, bool, bool)>,
     cx: &mut Cx<'_>,

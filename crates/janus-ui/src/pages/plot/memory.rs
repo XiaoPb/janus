@@ -815,7 +815,8 @@ pub(super) struct Document {
     pub original_file: Option<Import>,
     pub playback_tools: bool,
     pub seconds: u32,
-    queued: Option<Dataset>,
+    pub uart: bool,
+    pub(super) queued: Option<Dataset>,
     pub output: Option<String>,
     pub saving: bool,
     pub notice: Option<String>,
@@ -850,6 +851,7 @@ impl Document {
             original_file: None,
             playback_tools: false,
             seconds: 10,
+            uart: false,
             queued: None,
             output: None,
             saving: false,
@@ -992,7 +994,7 @@ impl Document {
             chart.scale = 1.;
             chart.cursor = None;
         }
-        if self.source.is_some() && !self.paused {
+        if (self.source.is_some() || self.uart) && !self.paused {
             self.latest();
         }
     }
@@ -1110,7 +1112,7 @@ impl Document {
         true
     }
     pub fn toggle_live_pause(&mut self) {
-        if self.source.is_none() || self.stale {
+        if (self.source.is_none() && !self.uart) || self.stale {
             return;
         }
         if self.paused {
@@ -1130,7 +1132,15 @@ impl Document {
         self.follow = true;
         let (base, end) = self.data.extent();
         for chart in &mut self.charts {
-            chart.range = (base.max(end - i64::from(self.seconds) * 10), end);
+            let ticks = if matches!(self.data.axis, Axis::Time { .. }) {
+                1_000_000_000
+            } else {
+                10
+            };
+            chart.range = (
+                base.max(end.saturating_sub(i64::from(self.seconds) * ticks)),
+                end,
+            );
         }
     }
     pub fn navigate(&mut self, index: usize, start: i64, end: i64) {

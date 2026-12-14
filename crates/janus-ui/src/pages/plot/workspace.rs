@@ -26,6 +26,7 @@ mod add_chart;
 mod choices;
 mod first_frame;
 mod fixed;
+mod hardware;
 mod parity;
 mod protocol_source;
 type Cx<'a> = Context<'a, JanusApp>;
@@ -153,6 +154,7 @@ pub struct PlotWorkspace {
     active: usize,
     csv: CsvTabs,
     live: Option<Document>,
+    uart: Option<hardware::Binding>,
     file: Import,
     title: String,
     preview: Preview,
@@ -240,6 +242,7 @@ impl PlotWorkspace {
             last_document: None,
             csv: CsvTabs::default(),
             live: None,
+            uart: None,
             file,
             title: "Demo · Optical.csv".into(),
             preview: Preview::default(),
@@ -330,7 +333,11 @@ impl PlotWorkspace {
             .map(|(id, (name, _))| (*id as u64, name.clone()))
             .collect();
         if let Some(doc) = &self.live {
-            items.push(stream_tab(doc, en));
+            if let Some(u) = &self.uart {
+                items.push((LIVE_TAB as u64, format!("{} · {}", u.port, u.name)));
+            } else {
+                items.push(stream_tab(doc, en));
+            }
         }
         items
     }
@@ -368,6 +375,9 @@ impl PlotWorkspace {
         }
         let same = self.active == index;
         let next = if index == LIVE_TAB {
+            if let Some(u) = &mut self.uart {
+                u.closed = true;
+            }
             self.live = None;
             self.csv.documents.keys().next_back().copied()
         } else if self.csv.documents.contains_key(&index) {
@@ -3123,28 +3133,46 @@ pub fn render(
     let Some(d) = w.current() else {
         return root.child(source_page(w, t, en, cx)).into_any_element();
     };
-    let source_actions = action_group()
-        .child(button(
-            "switch-source",
-            if en { "Sources" } else { "切换数据源" },
-            cx,
-            |w, _, _| {
-                w.entry = SourcePage::Choose;
-                w.select_tab(0)
-            },
-        ))
-        .child(button(
-            "open-file",
-            if en { "Open file" } else { "打开文件" },
-            cx,
-            |w, window, cx| w.choose_csv(window, cx),
-        ));
+    let source_actions = if let Some(u) = &w.uart {
+        action_group().child(hardware::selector(u, en, cx))
+    } else {
+        action_group()
+            .child(button(
+                "switch-source",
+                if en { "Sources" } else { "切换数据源" },
+                cx,
+                |w, _, _| {
+                    w.entry = SourcePage::Choose;
+                    w.select_tab(0)
+                },
+            ))
+            .child(button(
+                "open-file",
+                if en { "Open file" } else { "打开文件" },
+                cx,
+                |w, window, cx| w.choose_csv(window, cx),
+            ))
+    };
     let mut header = toolbar()
         .pb_2()
         .border_b_1()
         .border_color(rgb(t.line))
         .child(source_actions);
     let mut details = toolbar().text_size(px(11.)).text_color(rgb(t.ink_muted));
+    if let Some(u) = &w.uart {
+        details = details.child(format!(
+            "{} · PlainText · {}   {} {}",
+            u.port,
+            u.name,
+            if en { "Latest" } else { "最新" },
+            d.data.values[0]
+                .last()
+                .copied()
+                .flatten()
+                .map(concise)
+                .unwrap_or_default()
+        ));
+    }
     if let Some((title, _)) = w.csv.documents.get(&w.active) {
         header = header.child(
             div()

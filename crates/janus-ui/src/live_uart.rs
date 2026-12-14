@@ -77,6 +77,9 @@ impl JanusApp {
     }
 
     pub(super) fn live_tabs(&self) -> Tabs {
+        if self.route == Route::Plot {
+            return self.uart_plot_tabs();
+        }
         if self.route == Route::Uart {
             session_tabs(&self.devices, self.live_tab)
         } else {
@@ -84,6 +87,11 @@ impl JanusApp {
         }
     }
     pub(super) fn select_live(&mut self, id: Option<DeviceId>) {
+        if self.route == Route::Plot {
+            self.plot_workspace
+                .select_tab(id.unwrap_or_default() as usize);
+            return;
+        }
         if self.route != Route::Uart {
             return;
         }
@@ -98,6 +106,10 @@ impl JanusApp {
         self.terminal_scroll.scroll_to_bottom();
     }
     pub(super) fn close_live(&mut self, id: DeviceId) {
+        if self.route == Route::Plot {
+            self.plot_workspace.close_tab(id as usize);
+            return;
+        }
         if self.route != Route::Uart || !self.live_configs.contains_key(&id) {
             return;
         }
@@ -141,7 +153,7 @@ impl JanusApp {
                     cx,
                 )
             }),
-            Route::Plot => self.live_plot(),
+            Route::Plot => return self.render_uart_plot(cx),
             _ => div()
                 .child(if self.language == Language::English {
                     "Hardware mode: only UART, live plot and settings are available."
@@ -157,69 +169,6 @@ impl JanusApp {
             .p_3()
             .child(content)
             .into_any_element()
-    }
-    fn live_plot(&self) -> AnyElement {
-        let mut page = div().flex().flex_col().gap_3();
-        let channels = self
-            .live_tab
-            .and_then(|id| self.views.get(&id))
-            .map(|v| v.channels.channels())
-            .unwrap_or_default();
-        if channels.is_empty() {
-            return page
-                .child(if self.language == Language::English {
-                    "Select a UART tab and receive key=value lines."
-                } else {
-                    "请先选择串口设备标签，并接收 key=value 格式的行。"
-                })
-                .into_any_element();
-        }
-        for (name, series) in channels {
-            let Some((min, max)) = series.value_extent() else {
-                continue;
-            };
-            let samples: Vec<_> = series.points().iter().map(|(_, v)| *v).collect();
-            let color = pages::plot::channel_color(&self.ui_tokens(), series.color());
-            page = page
-                .child(format!(
-                    "{} · {}    min {}    max {}",
-                    name,
-                    series.latest_value().unwrap_or_default(),
-                    min,
-                    max
-                ))
-                .child(
-                    canvas(
-                        |_, _, _| (),
-                        move |bounds, _, win, _| {
-                            let mut line = PathBuilder::stroke(px(1.6));
-                            for (i, value) in samples.iter().enumerate() {
-                                let x = i as f32 / samples.len().saturating_sub(1).max(1) as f32;
-                                let y = if max > min {
-                                    ((max - value) / (max - min)) as f32
-                                } else {
-                                    0.5
-                                };
-                                let p = point(
-                                    bounds.origin.x + bounds.size.width * x,
-                                    bounds.origin.y + bounds.size.height * (0.05 + 0.9 * y),
-                                );
-                                if i == 0 {
-                                    line.move_to(p);
-                                } else {
-                                    line.line_to(p);
-                                }
-                            }
-                            if let Ok(path) = line.build() {
-                                win.paint_path(path, rgb(color));
-                            }
-                        },
-                    )
-                    .w_full()
-                    .h(px(155.)),
-                );
-        }
-        page.into_any_element()
     }
 }
 
