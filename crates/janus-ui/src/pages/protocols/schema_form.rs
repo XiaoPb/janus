@@ -6,6 +6,8 @@ use gpui_kit::{Anchor, component::popover::Popover};
 mod device_form;
 #[path = "function_picker.rs"]
 mod function_picker;
+#[path = "local_readout.rs"]
+mod local_readout;
 #[path = "register_form.rs"]
 mod register_form;
 #[path = "sampling_form.rs"]
@@ -263,6 +265,7 @@ fn activate(
     cx.notify();
 }
 struct Form<'a> {
+    app: &'a JanusApp,
     tab: &'a Tab,
     p: &'a Profile,
     last: Option<TypedStatus>,
@@ -353,7 +356,9 @@ impl Form<'_> {
                     ),
             ),
             Widget::ReadOnly => {
-                let value = if r.state == RowState::Sampling && r.id == "stop" {
+                let value = if r.state == RowState::Local {
+                    local_readout::value(self.app, self.tab, r, self.en)
+                } else if r.state == RowState::Sampling && r.id == "stop" {
                     self.started
                         .map(|mask| function_picker::summary(self.p.protocol, mask, self.en))
                 } else {
@@ -401,7 +406,9 @@ impl Form<'_> {
         let enabled = register || q.eligible(r, self.p);
         let mut middle = row().flex_1().flex_wrap().min_w(px(144.));
         let mut actions = row().flex_wrap().justify_end();
-        let note = if !enabled && r.state == RowState::DeviceAction {
+        let note = if local_readout::supported(binding.protocol.id, r) {
+            None
+        } else if !enabled && r.state == RowState::DeviceAction {
             Some(tr(
                 self.en,
                 "当前连接、采样状态或配置不允许此操作",
@@ -582,6 +589,7 @@ pub(in crate::pages::protocols::live::workspace) fn render(
             .as_ref()
             .is_some_and(|s| matches!(s.phase, TypedPhase::Queued | TypedPhase::Transmitted));
     let form = Form {
+        app,
         tab,
         p,
         last,
