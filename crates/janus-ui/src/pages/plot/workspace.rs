@@ -1950,28 +1950,36 @@ fn cursor_delta(data: &Dataset, line: &Line, (left, right): (i64, i64)) -> Optio
     dy.is_finite().then_some(dy)
 }
 
-fn measurement(d: &Document, c: &Chart, line: &Line, range: (i64, i64), en: bool) -> String {
-    let axis = &d.data.axis;
+fn selection_caption(axis: &Axis, range: (i64, i64), en: bool) -> String {
     let dx = axis.display(range.1 - range.0);
+    format!(
+        "{} · ΔX {}",
+        if en { "Selection" } else { "选区" },
+        dx.trim_start_matches("UTC ")
+    )
+}
+
+fn legend_stats(d: &Document, c: &Chart, line: &Line) -> Option<Stats> {
+    (line.visible && d.show_stats).then(|| {
+        d.data
+            .window(line.col, c.selection.unwrap_or(c.range), line.delta)
+            .stats
+    })
+}
+
+fn measurement(d: &Document, c: &Chart, line: &Line, range: (i64, i64)) -> String {
     let dy = cursor_delta(&d.data, line, range)
         .map(concise)
         .unwrap_or_else(|| "—".into());
     let name = &d.data.names[line.col];
-    let (label, unit) = name
+    let (_, unit) = name
         .strip_suffix(']')
         .and_then(|n| n.rsplit_once('['))
         .filter(|(n, u)| !n.trim().is_empty() && !u.trim().is_empty())
         .map(|(n, u)| (n.trim(), Some(u.trim())))
         .unwrap_or_else(|| (name.as_str(), axis_unit(d, c)));
     let suffix = unit.map(|unit| format!(" {unit}")).unwrap_or_default();
-    format!(
-        "{} · {} ΔX {}   ΔY {}{}",
-        label,
-        if en { "Selection" } else { "选区" },
-        dx.trim_start_matches("UTC "),
-        dy,
-        suffix
-    )
+    format!("ΔY {dy}{suffix}")
 }
 
 fn concise(v: f64) -> String {
@@ -2600,7 +2608,15 @@ fn render_chart(
         ("next", "→"),
         ("undo", if en { "Undo" } else { "撤销" }),
         ("fit", if en { "Fit" } else { "适配" }),
-        ("select", if en { "Measure center" } else { "测量中段" }),
+        (
+            "select",
+            match (c.selection.is_some(), en) {
+                (true, true) => "Clear selection",
+                (true, false) => "清除选区",
+                (false, true) => "Measure center",
+                (false, false) => "测量中段",
+            },
+        ),
     ] {
         actions = actions.child(button(
             &format!("{prefix}-{slug}"),
@@ -2731,28 +2747,39 @@ fn render_chart(
     );
     let grid = MetricGrid::new(d.data.x.len());
     let mut details = grid;
+    if let Some(range) = c.selection {
+        legend = legend.child(
+            div()
+                .w_full()
+                .line_height(px(18.))
+                .text_color(rgb(t.accent))
+                .child(selection_caption(axis, range, en)),
+        );
+    }
     let traces = c
         .lines
         .iter()
         .map(|line| {
-            let read = |range| d.data.window(line.col, range, line.delta).stats;
-            let stats = (line.visible && d.show_stats).then(|| read(c.range));
-            let tools = stats
-                .filter(|_| c.tools && !c.configure)
-                .map(|s| details.detail(s, en));
-            let selected = c
-                .selection
-                .filter(|_| line.visible)
-                .map(|r| (r, details.detail(read(r), en)));
-            (line, stats, tools, selected)
+            let stats = legend_stats(d, c, line);
+            let tools = (c.tools && !c.configure && line.visible && d.show_stats).then(|| {
+                let viewport = if c.selection.is_some() {
+                    d.data.window(line.col, c.range, line.delta).stats
+                } else {
+                    stats.unwrap()
+                };
+                details.detail(viewport, en)
+            });
+            (line, stats, tools)
         })
         .collect::<Vec<_>>();
-    for (line, stats, tools, selected) in traces {
+    for (line, stats, tools) in traces {
         let col = line.col;
         let tag = format!("{prefix}-{col}");
         let name = &d.data.names[col];
         let color = channel_color(&t, line.color);
-        let mut metric = if d.show_stats {
+        let mut metric = if c.selection.is_some() {
+            metric_row().gap(px(4.))
+        } else if d.show_stats {
             metric_row()
         } else {
             div()
@@ -2787,6 +2814,17 @@ fn render_chart(
                 .text_color(rgb(if line.visible { color } else { t.ink_muted })),
             ),
         );
+        if let Some(range) = c.selection.filter(|_| line.visible) {
+            metric = metric.child(
+                div()
+                    .flex_none()
+                    .min_w(px(115.))
+                    .line_height(px(18.))
+                    .whitespace_nowrap()
+                    .text_color(rgb(t.accent))
+                    .child(measurement(d, c, line, range)),
+            );
+        }
         if let Some(stats) = stats {
             metric = grid.append(metric, metric_cells(stats, en), t.ink_muted);
         }
@@ -2856,26 +2894,16 @@ fn render_chart(
             body = body.child(bar);
         }
         if let Some(cells) = tools {
+            let viewport = if c.selection.is_some() {
+                metric_row().child(if en { "Viewport" } else { "视窗" })
+            } else {
+                metric_row()
+            };
             body = body.child(
                 details
-                    .append(metric_row(), cells, t.ink_muted)
+                    .append(viewport, cells, t.ink_muted)
                     .id(SharedString::from(format!("{tag}-tools-stats")))
                     .overflow_x_scroll(),
-            );
-        }
-        if let Some((selection, cells)) = selected {
-            body = body.child(
-                div()
-                    .text_color(rgb(t.accent))
-                    .child(label(measurement(d, c, line, selection, en)))
-                    .w_full()
-                    .min_w_0()
-                    .child(
-                        details
-                            .append(metric_row(), cells, t.ink_muted)
-                            .id(SharedString::from(format!("{tag}-selected-stats")))
-                            .overflow_x_scroll(),
-                    ),
             );
         }
         if c.offsets {
@@ -3759,6 +3787,27 @@ mod csv_tab_tests {
         assert_eq!(doc.reveal_chart.get(), Some(1));
     }
     #[test]
+    fn legend_switches_scope_per_chart_and_respects_statistics_toggle() {
+        let mut doc = Document::build(Import::sample().parse().unwrap());
+        doc.show_stats = true;
+        doc.charts[0].edit(&doc.data.axis, 0, "8").unwrap();
+        doc.charts[0].selection = Some((100, 102));
+        let read = |d: &Document, i: usize| legend_stats(d, &d.charts[i], &d.charts[i].lines[0]);
+        let col = doc.charts[0].lines[0].col;
+        doc.data.values[col][92..95].copy_from_slice(&[Some(7.), Some(110.), Some(3.)]);
+        let stats = read(&doc, 0).unwrap();
+        assert_eq!((stats.n, stats.min, stats.max), (2, 7., 110.));
+        assert!(read(&doc, 1).unwrap().n > 2);
+        doc.show_stats = false;
+        assert!(read(&doc, 0).is_none());
+        doc.show_stats = true;
+        doc.charts[0].selection = None;
+        assert!(read(&doc, 0).unwrap().n > 2);
+        doc.charts[0].lines[0].visible = false;
+        assert!(read(&doc, 0).is_none());
+    }
+
+    #[test]
     fn cursor_measurement_is_signed_offset_aware_and_not_peak_to_peak() {
         let mut doc = Document::build(Import::sample().parse().unwrap());
         doc.is_example = true;
@@ -3768,13 +3817,13 @@ mod csv_tab_tests {
         let values = &mut doc.data.values[line.col];
         values[92..95].copy_from_slice(&[Some(7.), Some(110.), Some(3.)]);
         assert_eq!(cursor_delta(&doc.data, line, (100, 102)), Some(-4.));
-        assert!(measurement(&doc, c, line, (100, 102), true).ends_with("ΔY -4 ADC"));
+        assert!(measurement(&doc, c, line, (100, 102)).ends_with("ΔY -4 ADC"));
         assert_eq!(cursor_delta(&doc.data, line, (0, 102)), None);
         let second = &doc.charts[1];
-        assert!(measurement(&doc, second, &second.lines[0], (100, 102), false).ends_with(" g"));
+        assert!(measurement(&doc, second, &second.lines[0], (100, 102)).ends_with(" g"));
         doc.data.names[line.col] = "Probe [mV]".into();
-        let mixed = measurement(&doc, c, line, (100, 102), true);
-        assert!(mixed.starts_with("Probe ·") && mixed.ends_with("ΔY -4 mV"));
+        let mixed = measurement(&doc, c, line, (100, 102));
+        assert!(mixed == "ΔY -4 mV");
         doc.data.values[line.col][94] = None;
         assert_eq!(cursor_delta(&doc.data, line, (100, 102)), None);
         doc.data.values[line.col][92] = Some(-f64::MAX);
