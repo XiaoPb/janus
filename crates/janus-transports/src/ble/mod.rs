@@ -126,8 +126,26 @@ fn validate<I>(channels: &[Channel], cfg: &BleConfig<I>) -> Result<()> {
     Ok(())
 }
 
-type Write = (Vec<u8>, mpsc::Sender<Result<()>>);
+// Keep draining notifications while a write is pending. Downstream Subscribers
+// still uses unbounded queues; bounding those requires a shared loss policy.
+struct Write {
+    bytes: Vec<u8>,
+    ack: Option<mpsc::Sender<Result<()>>>,
+}
+impl Write {
+    fn complete(&mut self, result: Result<()>) {
+        if let Some(tx) = self.ack.take() {
+            let _ = tx.send(result);
+        }
+    }
+}
+impl Drop for Write {
+    fn drop(&mut self) {
+        self.complete(Err(Error::NotOpen));
+    }
+}
 struct Worker {
+    cancel: oneshot::Sender<()>,
     commands: channel::Sender<Write>,
     task: thread::JoinHandle<Result<()>>,
 }
@@ -149,30 +167,50 @@ async fn run<B: BleBackend>(
     backend: &B,
     cfg: BleConfig<B::Id>,
     mut commands: channel::Receiver<Write>,
+    cancel: oneshot::Receiver<()>,
     ready: &mut Option<mpsc::Sender<Result<()>>>,
     out: &Output,
 ) -> Result<()> {
     let mut conn = bounded(backend.connect(&cfg.id)).await?;
-    let result=async {
-        validate(&bounded(conn.discover()).await?,&cfg)?;
-        let rx=bounded(conn.subscribe(cfg.rx)).await?;
+    let result = async {
+        validate(&bounded(conn.discover()).await?, &cfg)?;
+        let rx = bounded(conn.subscribe(cfg.rx)).await?;
         tokio::pin!(rx);
         out.events.publish(&TransportEvent::Open);
-        ready.take().unwrap().send(Ok(())).map_err(|_|Error::NotOpen)?;
+        ready
+            .take()
+            .unwrap()
+            .send(Ok(()))
+            .map_err(|_| Error::NotOpen)?;
+        // Preserve a single write future across all incoming notifications.
+        // Dropping this future cancels the pending acknowledgement exactly once.
+        let writer = async {
+            while let Some(mut req) = commands.recv().await {
+                let result = bounded(conn.write(cfg.tx, &req.bytes, cfg.without_response)).await;
+                if result.is_ok() {
+                    out.packet(Direction::Tx, std::mem::take(&mut req.bytes));
+                }
+                req.complete(result.clone());
+                result?;
+                tokio::task::yield_now().await;
+            }
+            Ok(())
+        };
+        tokio::pin!(writer);
+        tokio::pin!(cancel);
         loop {
             tokio::select! {
                 biased;
-                req=commands.recv()=>{
-                    let Some((bytes,ack))=req else{return Ok(())};
-                    let result=bounded(conn.write(cfg.tx,&bytes,cfg.without_response)).await;
-                    if result.is_ok(){out.packet(Direction::Tx,bytes);}
-                    let _=ack.send(result.clone());
-                    result?;
+                _ = &mut cancel => return Ok(()),
+                result = &mut writer => return result,
+                packet = rx.next() => {
+                    let bytes = packet.ok_or_else(|| Error::Operation("BLE disconnected".into()))??;
+                    out.packet(Direction::Rx, bytes);
                 }
-                packet=rx.next()=>out.packet(Direction::Rx,packet.ok_or_else(||Error::Operation("BLE disconnected".into()))??),
             }
         }
-    }.await;
+    }
+    .await;
     result.and(bounded(conn.disconnect()).await)
 }
 pub struct BleTransport<B: BleBackend = NativeBle> {
@@ -191,6 +229,27 @@ impl<B: BleBackend> BleTransport<B> {
         }
     }
 }
+impl<B: BleBackend> BleTransport<B> {
+    /// Queue a write without blocking the caller. At most one write is active
+    /// and one queued. Closing cancels outstanding acknowledgements; a native
+    /// write already submitted to the OS cannot be recalled.
+    pub fn begin_send(&self, data: &[u8]) -> Result<mpsc::Receiver<Result<()>>> {
+        let w = self.worker.as_ref().ok_or(Error::NotOpen)?;
+        let (tx, rx) = mpsc::channel();
+        w.commands
+            .try_send(Write {
+                bytes: data.to_vec(),
+                ack: Some(tx),
+            })
+            .map_err(|e| match e {
+                channel::error::TrySendError::Full(_) => {
+                    Error::Operation("BLE write queue full".into())
+                }
+                channel::error::TrySendError::Closed(_) => Error::NotOpen,
+            })?;
+        Ok(rx)
+    }
+}
 impl<B: BleBackend> Transport for BleTransport<B> {
     fn open(&mut self) -> Result<()> {
         if let Some(w) = &self.worker {
@@ -200,6 +259,7 @@ impl<B: BleBackend> Transport for BleTransport<B> {
             let _ = self.close();
         }
         let (commands, rx) = channel::channel(1);
+        let (cancel, stop) = oneshot::channel();
         let (tx, ready) = mpsc::channel();
         let backend = self.backend.clone();
         let cfg = self.cfg.clone();
@@ -212,7 +272,7 @@ impl<B: BleBackend> Transport for BleTransport<B> {
                     .enable_all()
                     .build()
                     .map_err(|e| Error::OpenFailed(e.to_string()))
-                    .and_then(|rt| rt.block_on(run(&*backend, cfg, rx, &mut signal, &out)));
+                    .and_then(|rt| rt.block_on(run(&*backend, cfg, rx, stop, &mut signal, &out)));
                 if let Some(tx) = signal {
                     let _ = tx.send(result.clone());
                 } else {
@@ -230,7 +290,11 @@ impl<B: BleBackend> Transport for BleTransport<B> {
                 result
             })
             .map_err(|e| Error::OpenFailed(e.to_string()))?;
-        self.worker = Some(Worker { commands, task });
+        self.worker = Some(Worker {
+            commands,
+            task,
+            cancel,
+        });
         let result = ready
             .recv()
             .unwrap_or_else(|_| Err(Error::OpenFailed("BLE worker exited".into())));
@@ -240,15 +304,17 @@ impl<B: BleBackend> Transport for BleTransport<B> {
         result
     }
     fn send(&mut self, data: &[u8]) -> Result<()> {
-        let w = self.worker.as_ref().ok_or(Error::NotOpen)?;
-        let (tx, rx) = mpsc::channel();
-        w.commands
-            .try_send((data.to_vec(), tx))
-            .map_err(|_| Error::NotOpen)?;
+        let rx = self.begin_send(data)?;
         rx.recv().map_err(|_| Error::NotOpen)?
     }
     fn close(&mut self) -> Result<()> {
-        if let Some(Worker { commands, task }) = self.worker.take() {
+        if let Some(Worker {
+            commands,
+            task,
+            cancel,
+        }) = self.worker.take()
+        {
+            let _ = cancel.send(());
             drop(commands);
             task.join()
                 .map_err(|_| Error::Operation("BLE worker panicked".into()))??;

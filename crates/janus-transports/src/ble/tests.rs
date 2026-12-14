@@ -21,6 +21,12 @@ fn config() -> BleConfig<u8> {
 struct Fake {
     calls: Arc<Mutex<Vec<&'static str>>>,
     ends: bool,
+    burst: Option<Arc<Burst>>,
+}
+struct Burst {
+    notifications: Mutex<Option<channel::Receiver<u8>>>,
+    started: mpsc::Sender<()>,
+    release: tokio::sync::Notify,
 }
 impl Fake {
     fn log(&self, event: &'static str) {
@@ -83,18 +89,31 @@ impl Gatt for Fake {
         } else {
             stream::pending().right_stream()
         };
+        if let Some(burst) = &self.burst {
+            let rx = burst.notifications.lock().unwrap().take().unwrap();
+            return Ok(stream::unfold((rx, lease), |(mut rx, lease)| async move {
+                let value = rx.recv().await?;
+                Some((Ok(vec![value]), (rx, lease)))
+            })
+            .left_stream());
+        }
         Ok(stream::iter([Ok(vec![0, 255])])
             .chain(tail)
             .map(move |data| {
                 let _ = &lease;
                 data
-            }))
+            })
+            .right_stream())
     }
     async fn write(&self, path: Path, data: &[u8], without: bool) -> Result<()> {
         assert_eq!(path, TX);
         assert_eq!(data, [1, 2]);
         assert!(without);
         self.log("write");
+        if let Some(burst) = &self.burst {
+            burst.started.send(()).unwrap();
+            burst.release.notified().await;
+        }
         Ok(())
     }
     async fn disconnect(self) -> Result<()> {
@@ -215,5 +234,64 @@ fn remote_end_reports_failure_and_releases_lease() {
     assert_eq!(
         *b.calls.lock().unwrap(),
         ["connect", "discover", "subscribe", "release", "disconnect"]
+    );
+}
+
+#[test]
+fn slow_write_keeps_draining_bounded_notifications_and_close_cancels() {
+    let (tx, rx) = channel::channel(16);
+    let (started, start) = mpsc::channel();
+    let burst = Arc::new(Burst {
+        notifications: Mutex::new(Some(rx)),
+        started,
+        release: tokio::sync::Notify::new(),
+    });
+    let b = Fake {
+        burst: Some(burst.clone()),
+        ..Default::default()
+    };
+    let mut t = BleTransport::new(b.clone(), config());
+    let packets = t.subscribe();
+    let wait = Duration::from_secs(2);
+    t.open().unwrap();
+    let ack = t.begin_send(&[1, 2]).unwrap();
+    start.recv_timeout(wait).unwrap();
+    for base in [0, 16, 32, 48] {
+        for i in base..base + 16 {
+            tx.try_send(i).unwrap();
+        }
+        for i in base..base + 16 {
+            let p = packets.recv_timeout(wait).unwrap();
+            assert_eq!((p.direction, p.payload), (Direction::Rx, vec![i]));
+        }
+    }
+    assert_eq!(ack.try_recv(), Err(mpsc::TryRecvError::Empty));
+    burst.release.notify_one();
+    assert_eq!(ack.recv_timeout(wait).unwrap(), Ok(()));
+    assert_eq!(ack.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    assert_eq!(packets.recv_timeout(wait).unwrap().direction, Direction::Tx);
+    let pending = t.begin_send(&[1, 2]).unwrap();
+    start.recv_timeout(wait).unwrap();
+    let queued = t.begin_send(&[1, 2]).unwrap();
+    assert!(t.begin_send(&[1, 2]).is_err());
+    let now = Instant::now();
+    t.close().unwrap();
+    assert!(now.elapsed() < wait);
+    for reply in [pending, queued] {
+        assert_eq!(reply.recv_timeout(wait).unwrap(), Err(Error::NotOpen));
+        assert_eq!(reply.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+    assert!(packets.try_recv().is_err());
+    assert_eq!(
+        *b.calls.lock().unwrap(),
+        [
+            "connect",
+            "discover",
+            "subscribe",
+            "write",
+            "write",
+            "release",
+            "disconnect"
+        ]
     );
 }
