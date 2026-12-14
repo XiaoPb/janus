@@ -181,7 +181,7 @@ impl Link {
         if let Some(gh) = &self.gh {
             page = page.child(terminal_row().child(text(
                 format!(
-                    "GH3220 · Notify 0003 / Write 0004 · RX {} · Frames {} · CRC {}",
+                    "RX {} · Frames {} · CRC errors {}",
                     gh.notifications, gh.frames, gh.crc
                 ),
                 t.ink_muted,
@@ -290,10 +290,8 @@ impl JanusApp {
         };
         format!(
             "{} · {state}{}    RX {} B    TX {} B",
-            if !s.online {
+            if !s.online || k == "ble" {
                 s.name()
-            } else if k == "ble" {
-                "GH3220_Nordic"
             } else if k == "mqtt" {
                 &s.profile.client
             } else {
@@ -890,6 +888,16 @@ impl JanusApp {
         true
     }
 }
+fn ble_hint(selected: bool, can_connect: bool, en: bool) -> Option<&'static str> {
+    match (selected, can_connect, en) {
+        (false, _, true) => Some("Select a device"),
+        (false, _, false) => Some("请选择设备"),
+        (true, false, true) => Some("Connection unavailable for this device"),
+        (true, false, false) => Some("此设备暂不可连接"),
+        (true, true, _) => None,
+    }
+}
+
 impl Network {
     fn selected_gh(&self) -> Option<ScanDevice> {
         let devices = self.scan.result.as_ref()?.as_ref().ok()?;
@@ -979,13 +987,13 @@ impl Network {
                     );
                 }
             }
-            details = details.child(text(
-                w(
-                    "请选择唯一的 GH3220_Nordic · 连接后订阅通知",
-                    "Select unique GH3220_Nordic · connect and subscribe",
-                ),
-                t.ink_muted,
-            ));
+            if let Some(hint) = ble_hint(
+                self.scan.selected.is_some(),
+                self.selected_gh().is_some(),
+                en,
+            ) {
+                details = details.child(text(hint, t.ink_muted));
+            }
         } else {
             let profiles = ui
                 .mock
@@ -1079,6 +1087,16 @@ impl Network {
 mod tests {
     use super::*;
     use janus_services::{Boundary, Packet};
+
+    #[test]
+    fn ble_details_prompt_only_for_missing_or_unavailable_selection() {
+        assert_eq!(ble_hint(false, false, false), Some("请选择设备"));
+        assert_eq!(ble_hint(false, false, true), Some("Select a device"));
+        for en in [false, true] {
+            assert_eq!(ble_hint(true, true, en), None);
+            assert!(ble_hint(true, false, en).is_some());
+        }
+    }
 
     fn fixture(ui: &mut DeviceWorkspace, id: u64, k: &'static str) -> SessionKey {
         let key = SessionKey {
