@@ -221,7 +221,7 @@ fn copy(t: &Tokens, id: IconId, title: &'static str, desc: &'static str) -> Div 
                 .flex_col()
                 .gap_1()
                 .child(caption(title))
-                .child(help(t, desc)),
+                .when(!desc.is_empty(), |text| text.child(help(t, desc))),
         )
 }
 #[inline(never)]
@@ -683,11 +683,7 @@ fn palette(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
                     &t,
                     IconId::Palette,
                     word(en, "强调色", "Accent color"),
-                    word(
-                        en,
-                        "用于选中项、主按钮与焦点边框。",
-                        "For selection, primary actions and focus.",
-                    ),
+                    "",
                 ))
                 .child(help(&t, current.label(en)))
                 .when(current != Swatch(0), |row| {
@@ -851,15 +847,7 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
         strip = strip.child(preview(i, name, v, t, cx));
     }
     let dark_label = w("深色样式", "Dark style");
-    let mut shade = div().flex().flex_col().flex_1().min_w_0().child(dark_label);
-    if v.theme == 1 {
-        shade = shade.child(
-            div()
-                .text_sm()
-                .text_color(rgb(t.ink_muted))
-                .child(w("选择深色或跟随系统时应用", "Used with Dark and System")),
-        );
-    }
+    let shade = div().flex_1().min_w_0().child(dark_label);
     let theme = group(&t).child(strip).child(
         div()
             .flex()
@@ -905,41 +893,26 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
             .cloned();
     });
     let font = group(&t)
-        .child(field(
-            &t,
-            IconId::Terminal,
-            label,
-            w(
-                "仅用于界面，不改变终端字体。",
-                "Leaves the terminal font unchanged.",
-            ),
-            picker,
-        ))
+        .child(field(&t, IconId::Terminal, label, "", picker))
         .child(field(
             &t,
             IconId::Terminal,
             l("prefs_interface_font_size_px"),
-            w(
-                "独立于终端字号，范围 10–24。",
-                "Separate from the terminal font, 10–24 px.",
-            ),
+            "",
             size,
         ))
         .child(field(
             &t,
             IconId::Density,
             w("列表密度", "List density"),
-            w(
-                "紧凑布局可同时查看更多内容。",
-                "Compact spacing fits more content.",
-            ),
+            "",
             appearance::picker(false, p, en, cx),
         ))
         .child(field(
             &t,
             IconId::Time,
             l("prefs_reduce_motion"),
-            w("减少界面动画的偏好。", "Prefer fewer animations."),
+            "",
             switch(
                 l("prefs_reduce_motion"),
                 v.reduce,
@@ -1390,23 +1363,24 @@ fn custom_colors(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
             ),
     );
     let contrast_label = w("高对比度", "High contrast");
-    let opacity_help = w(
-        "色调仅影响外框，不改变工作区。高对比模式停用色调。",
-        "Tint affects only the frame, not the workspace. High contrast disables tint.",
-    );
     group(&t)
         .child(palette(p, en, t, cx))
         .child(material_field(p, t, en, cx))
         .child(colors)
-        .child(help(&t, opacity_help))
+        .when(v.contrast, |el| {
+            el.child(help(
+                &t,
+                w(
+                    "高对比度下停用外框色调。",
+                    "Frame tint is disabled in high contrast.",
+                ),
+            ))
+        })
         .child(field(
             &t,
             IconId::Contrast,
             contrast_label,
-            w(
-                "增强文字与边框对比度。",
-                "Increase text and border contrast.",
-            ),
+            "",
             switch(
                 contrast_label,
                 v.contrast,
