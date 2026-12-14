@@ -146,3 +146,9 @@
 - `39cc107` 以实际运行时令牌检查 11,700 个设置组合，并额外检查 120 个便携 JSON 主题 RGB 投影。测量范围内最小值：普通文字 4.52:1，高对比文字 7.02:1，所选非文本功能边框/曲线 3.78:1；不是全界面像素级 WCAG 认证，不代表便携主题已可以导入或导出。
 - `a69f6a4` 实拍：同台 Windows 11 build 26300，逻辑 1024×720 / 实际 100%，中文浅色与英文深色各 5 材质；不启用探针。Mica / Mica Alt / Acrylic 的稳定渲染帧为 SystemRequested(179)，Solid 为 Opaque，Glass 为 AppGlass。高对比实拍（浅色 Acrylic、深色 Mica）确认为 Solid，旧 Acrylic 显式提示重选。与同模式纯色相比，原生三种和 Glass 的 13,188 个空白侧栏样点全部变化，4,875 个阅读区空白样点不变。这是单台主机实际合成颜色的证据，不证明更换壁纸后随动，不等于更旧 Windows、macOS、Wayland 或全部 DPI 通过。
 - 专用进程禁用 DirectComposition 后，Mica/Mica Alt/Acrylic 三个请求都保留但实际为 Opaque/Solid，原因 Renderer；真实窗口显示对应提示。未改系统设置。格式、严格 Clippy、55 个 Tabler 资源、373 项全工作区测试（2 项硬件忽略）和中英文各 78 个隐藏 Mock 视图均通过；独立 6.3 Astra 复核实拍与请求/读回边界。
+
+### 透明框架与 GPUI Kit 选项的最终映射
+
+- `f177c05`、`2f0d1de`、`ab9f8e3`：追加「透明」材料索引 5，不重排旧偏好。显式选择后用预乘 alpha 透明框架，公开 DWM 背景设为 NONE，不使用 GPUI Windows 旧的 Transparent / Blurred AccentPolicy 调用。桌面 Acrylic 仍需显式启用，诊断模式不绕过。内层、状态栏和弹层不是全窗口透明；焦点及不透明数据阅读面优先。Mica Alt 仍是正常首启默认。非 Windows 按各平台实现能力处理，不在本次 Windows 结果中假报 Vibrancy 或 Wayland blur。
+- 最终候选 `ab9f8e3`，SHA256 `42EAB9A638EA066588BED37509E5D2D31F0A34C701964B47B848A7C19FC4D339`：1024×720 / 100% 明暗实窗均为 DirectAlpha(179)。同一暗窗的受控背景「暗→亮→暗」中，13,188 个侧栏样点平均 RGB 变化约 +64、回切逐像素复原；4,875 个内容区样点完全不变。高对比及关闭 DirectComposition 各降为 Solid。真实正常启动（无诊断旗标）通过页面选择、应用和退出，退出码 0；个别批量取景窗口在获取可访问树后关闭触发上游 AccessKit 无效 HWND，Mica（包括其高对比降级）和透明都观察到，不能判定关闭时连带的辅助功能回归已经消除，继续单列复查，而不是禁用可访问性。
+- 最终全工作区测试 373 项通过，2 项硬件忽略；格式、严格 Clippy、55 个 Tabler 图标及中英文各 78 个隐藏 Mock 通过。均为该版本且使用隔离偏好；合成效果不改用户壁纸、配色或透明设置。
