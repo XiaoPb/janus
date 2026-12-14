@@ -148,10 +148,36 @@ struct Group {
     indices: Vec<u8>,
     started: Instant,
 }
+// Legacy FrameBuilder uses wrapping_add and full intermediate frames.
+// 512 accommodates 64 KiB even at the 31-byte key TX budget, while
+// bounding metadata independently of payload length (including empty pieces).
+const MAX_INDEXED_FRAGMENTS: usize = 512;
+const MAX_BLOCKED: usize = 64;
+type Route = (Vec<u8>, Option<u8>);
+
+// FIN has no index: an orphaned tail and a new standalone message have
+// identical wire format. Sacrifice the next matching FIN unless index 0
+// starts a fresh group. Never evict a poisoned route to accept an ambiguous
+// tail; after saturation require a stream boundary (finish/rebind).
+#[derive(Default)]
+struct Blocked {
+    routes: std::collections::HashSet<Route>,
+    saturated: bool,
+}
+impl Blocked {
+    fn mark(&mut self, route: Route) {
+        if self.routes.len() == MAX_BLOCKED {
+            self.saturated |= !self.routes.contains(&route);
+        } else {
+            self.routes.insert(route);
+        }
+    }
+}
 #[derive(Default)]
 pub struct GhRpcDecoder {
     wire: RpcDecoder,
     groups: Vec<Group>,
+    blocked: Blocked,
 }
 impl std::fmt::Debug for GhRpcDecoder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -166,10 +192,10 @@ impl GhRpcDecoder {
     }
     fn feed_at(&mut self, bytes: &[u8], now: Instant) -> Vec<Result<GhRpcMessage, GhRpcError>> {
         let mut events = Vec::new();
-        let mut expired = vec![];
+
         self.groups.retain(|g| {
             if now.saturating_duration_since(g.started) >= Duration::from_secs(5) {
-                expired.push((g.first.key.clone(), g.first.invoke));
+                self.blocked.mark((g.first.key.clone(), g.first.invoke));
                 events.push(Err(Expired));
                 false
             } else {
@@ -180,17 +206,27 @@ impl GhRpcDecoder {
             let mut frame = match item {
                 Ok(f) => f,
                 Err(e) => {
-                    self.groups.clear();
+                    for g in self.groups.drain(..) {
+                        self.blocked.mark((g.first.key, g.first.invoke));
+                    }
                     events.push(Err(Frame(e)));
                     continue;
                 }
             };
             let route = (frame.key.clone(), frame.invoke);
-            if expired.contains(&route) && frame.index.is_none() {
-                expired.retain(|r| *r != route);
+            if self.blocked.saturated {
+                events.push(Err(Limit));
                 continue;
             }
-            expired.retain(|r| *r != route);
+            if self.blocked.routes.contains(&route) {
+                if matches!(frame.index, None | Some(0)) {
+                    self.blocked.routes.remove(&route);
+                }
+                if frame.index != Some(0) {
+                    events.push(Err(FragmentOrder));
+                    continue;
+                }
+            }
             let group = self
                 .groups
                 .iter()
@@ -199,10 +235,16 @@ impl GhRpcDecoder {
             let mut indices = vec![];
             if let Some(mut g) = group {
                 if g.first.type_key & 127 != frame.type_key & 127 {
+                    if frame.index.is_some() {
+                        self.blocked.mark(route);
+                    }
                     events.push(Err(FragmentOrder));
                     continue;
                 }
                 if g.first.params.len() + frame.params.len() > 65536 {
+                    if frame.index.is_some() {
+                        self.blocked.mark(route);
+                    }
                     events.push(Err(Limit));
                     continue;
                 }
@@ -210,7 +252,10 @@ impl GhRpcDecoder {
                 frame.params = g.first.params;
                 indices = g.indices;
                 if let Some(i) = frame.index {
-                    if i != indices.len() as u8 {
+                    if indices.len() >= MAX_INDEXED_FRAGMENTS
+                        || i != indices.last().copied().unwrap_or(255).wrapping_add(1)
+                    {
+                        self.blocked.mark(route);
                         events.push(Err(FragmentOrder));
                         continue;
                     }
@@ -224,10 +269,12 @@ impl GhRpcDecoder {
                 }
             } else if let Some(i) = frame.index {
                 if i != 0 {
+                    self.blocked.mark(route);
                     events.push(Err(FragmentOrder));
                     continue;
                 }
                 if self.groups.len() >= 16 {
+                    self.blocked.mark(route);
                     events.push(Err(Limit));
                     continue;
                 }
@@ -243,8 +290,9 @@ impl GhRpcDecoder {
         events
     }
     pub fn finish(&mut self) -> Result<(), GhRpcError> {
-        let truncated = !self.groups.is_empty();
+        let truncated = !self.groups.is_empty() || self.blocked.saturated;
         self.groups.clear();
+        self.blocked = Blocked::default();
         self.wire.finish().map_err(Frame)?;
         if truncated {
             Err(Frame(FrameError::Truncated))

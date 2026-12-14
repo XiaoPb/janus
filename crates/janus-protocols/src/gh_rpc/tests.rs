@@ -108,3 +108,56 @@ fn validation() {
     let s = samples::decode(&[2, 2, 20, 0, 2, 2, 3, 2]).unwrap();
     assert_eq!(s[1].rawdata, [8]);
 }
+
+#[test]
+fn indexed_chain_wraps_but_is_bounded() {
+    let mut d = GhRpcDecoder::default();
+    let t = Instant::now();
+    for i in (0..=255).cycle().take(MAX_INDEXED_FRAGMENTS) {
+        assert!(d.feed_at(&wire(1, Some(i), &[]), t).is_empty());
+    }
+    assert_eq!(d.feed_at(&wire(1, Some(0), &[]), t), [Err(FragmentOrder)]);
+    assert_eq!(d.feed_at(&wire(1, None, &[]), t), [Err(FragmentOrder)]);
+    assert!(d.feed_at(&wire(1, None, &[]), t)[0].is_ok());
+}
+
+#[test]
+fn orphan_tail_blocked_across_chunks() {
+    let tail = wire(1, None, &[93, 1, 42]);
+    for cause in 0..3 {
+        for cut in 0..=tail.len() {
+            let mut d = GhRpcDecoder::default();
+            let mut t = Instant::now();
+            assert!(d.feed_at(&wire(1, Some(0), &[]), t).is_empty());
+            match cause {
+                0 => {
+                    t += Duration::from_secs(5);
+                    assert_eq!(d.feed_at(&[], t), [Err(Expired)]);
+                }
+                1 => assert_eq!(d.feed_at(&wire(1, Some(2), &[]), t), [Err(FragmentOrder)]),
+                _ => {
+                    let mut bad = wire(1, Some(1), &[]);
+                    *bad.last_mut().unwrap() ^= 1;
+                    assert_eq!(d.feed_at(&bad, t), [Err(Frame(FrameError::BadChecksum))]);
+                }
+            }
+            assert!(d.feed_at(&wire(2, None, &[]), t)[0].is_ok());
+            let mut got = d.feed_at(&tail[..cut], t);
+            assert!(d.feed_at(&[], t).is_empty());
+            got.extend(d.feed_at(&tail[cut..], t));
+            assert_eq!(got, [Err(FragmentOrder)]);
+            assert!(d.feed_at(&tail, t)[0].is_ok());
+        }
+    }
+}
+#[test]
+fn poisoned_routes_bounded_and_reset() {
+    let mut d = GhRpcDecoder::default();
+    for id in 0..=MAX_BLOCKED as u8 {
+        assert_eq!(d.feed(&wire(id, Some(1), &[])), [Err(FragmentOrder)]);
+    }
+    assert_eq!(d.blocked.routes.len(), MAX_BLOCKED);
+    assert_eq!(d.feed(&wire(0, None, &[])), [Err(Limit)]);
+    assert!(d.finish().is_err());
+    assert!(d.feed(&wire(0, None, &[]))[0].is_ok());
+}
