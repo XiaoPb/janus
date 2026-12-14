@@ -86,6 +86,9 @@ pub struct Values {
     pub interface_font: Option<String>,
     pub size: u8,
     pub material: usize,
+    // Older snapshots stored only a request, not permission for desktop Acrylic.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_acrylic: bool,
     #[serde(default = "opaque")]
     pub opacity: u8,
     pub reduce: bool,
@@ -149,6 +152,7 @@ impl Default for Values {
             interface_font: None,
             size: 14,
             material: crate::theme::material::DEFAULT_INDEX,
+            native_acrylic: false,
             opacity: opaque(),
             reduce: false,
             dark_gray: false,
@@ -224,6 +228,7 @@ impl Values {
                 interface_font,
                 size,
                 material,
+                native_acrylic,
                 opacity,
                 reduce,
                 dark_gray,

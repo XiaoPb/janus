@@ -1,6 +1,6 @@
 //! Windows material provider. The locked renderer binds its premultiplied swap chain
 //! or fails creation. A style bit alone is not proof of compositor output.
-use super::{Backdrop, Material, Provider, Resolution, resolve};
+use super::{Backdrop, Fallback, Material, Provider, Resolution, resolve};
 use crate::ui::{Tokens, contrast, mix_rgb};
 use gpui_kit::{Window, WindowBackgroundAppearance as Appearance};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -10,7 +10,10 @@ use windows::{
     Win32::{
         Foundation::HWND,
         Graphics::Dwm::*,
-        UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongPtrW, WS_EX_NOREDIRECTIONBITMAP},
+        UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetSystemMetrics, GetWindowLongPtrW, SM_REMOTESESSION,
+            WS_EX_NOREDIRECTIONBITMAP,
+        },
     },
 };
 
@@ -27,6 +30,7 @@ pub(super) struct State {
 struct Key {
     hwnd: isize,
     target: i32,
+    active: bool,
     dark: bool,
     alpha: u8,
 }
@@ -35,22 +39,33 @@ struct Key {
 struct Capabilities {
     ex_style: u32,
     composition: bool,
+    remote: bool,
     high_contrast: Option<bool>,
     effects: Option<bool>,
 }
 
 impl Capabilities {
-    fn allowed(self) -> bool {
-        self.ex_style & WS_EX_NOREDIRECTIONBITMAP.0 != 0
-            && self.composition
-            && self.high_contrast == Some(false)
-            && self.effects == Some(true)
+    fn check(self) -> Result<(), Fallback> {
+        if self.high_contrast == Some(true) {
+            return Err(Fallback::HighContrast);
+        }
+        if self.remote {
+            return Err(Fallback::Remote);
+        }
+        if self.high_contrast.is_none() || self.effects != Some(true) {
+            return Err(Fallback::Effects);
+        }
+        if self.ex_style & WS_EX_NOREDIRECTIONBITMAP.0 == 0 || !self.composition {
+            return Err(Fallback::Renderer);
+        }
+        Ok(())
     }
     fn read(hwnd: HWND) -> Self {
         // SAFETY: a live, borrowed GPUI window, never looked up by process name or foreground focus.
         unsafe {
             Self {
                 ex_style: GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32,
+                remote: GetSystemMetrics(SM_REMOTESESSION) != 0,
                 composition: DwmIsCompositionEnabled().is_ok_and(|v| v.as_bool()),
                 high_contrast: AccessibilitySettings::new()
                     .and_then(|a| a.HighContrast())
@@ -63,8 +78,8 @@ impl Capabilities {
     }
 }
 
-fn allowed_target(material: Material, high: bool, probe: bool) -> Option<i32> {
-    if high || (!probe && material != Material::MicaAlt) {
+fn allowed_target(material: Material, high: bool, acrylic: bool) -> Option<i32> {
+    if high || (!acrylic && material == Material::Acrylic) {
         return None;
     }
     target(material)
@@ -79,30 +94,11 @@ fn target(material: Material) -> Option<i32> {
     }
 }
 
-// Bound the shell tint against black and white, not just a sample wallpaper.
-// Both the lightest and darkest possible backgrounds must stay on the same
-// side of each text color. No budget means an opaque application backdrop.
-fn alpha(t: &Tokens, opacity: u8) -> Option<u8> {
-    let budget = 8 + (100 - u32::from(opacity.min(100))) / 5;
-    for amount in (1..=budget).rev() {
-        let low = mix_rgb(t.background, 0, amount);
-        let high = mix_rgb(t.background, 0xffffff, amount);
-        if [t.ink, t.ink_muted, t.accent].iter().all(|&fg| {
-            (contrast(fg, 0) < contrast(low, 0) || contrast(fg, 0) > contrast(high, 0))
-                && contrast(fg, low) >= 4.5
-                && contrast(fg, high) >= 4.5
-        }) {
-            return Some(255 - (255 * amount / 100) as u8);
-        }
-    }
-    None
-}
-
-// Mica Alt is already tinted by Windows. A second 92-95% application
+// Each system backdrop is already tinted by Windows. A second 92-95% application
 // coat used to erase almost all of its remaining spatial colour variation.
 // Preserve the main ink, including the translucent tab hover, and adapt
 // only the secondary shell colours rather than sacrificing the whole layer.
-fn mica_alt_alpha(t: &Tokens, opacity: u8) -> Option<u8> {
+fn alpha(t: &Tokens, opacity: u8) -> Option<u8> {
     let budget = 30 + (100 - u32::from(opacity.min(100))) / 10;
     for amount in (1..=budget).rev() {
         let a = 255 - (255 * amount / 100) as u8;
@@ -183,10 +179,10 @@ impl State {
         }
     }
 
-    fn request(&mut self, window: &Window, hwnd: HWND, key: Key, caps: Capabilities) -> bool {
+    fn request(&mut self, window: &Window, hwnd: HWND, key: Key) -> bool {
         let current = get(hwnd, DWMWA_SYSTEMBACKDROP_TYPE);
         let dark = get(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE);
-        if !caps.allowed() || current.is_none() || dark.is_none() {
+        if current.is_none() || dark.is_none() {
             return false;
         }
         if self.alpha_clear && current == Some(key.target) && dark == Some(key.dark.into()) {
@@ -214,18 +210,16 @@ impl Backdrop {
     pub(crate) fn sync(
         &mut self,
         window: &Window,
-        index: usize,
+        (index, acrylic): (usize, bool),
         high: bool,
         opacity: u8,
         t: &Tokens,
         dark: bool,
     ) {
-        let base = resolve(index, high);
-        let desired = allowed_target(base.requested, high, super::probe_enabled());
-        if desired.is_none() && !self.native.pending_clear {
-            self.resolved = None;
-            self.native.checked = None;
-            return;
+        let mut base = resolve(index, high);
+        let desired = allowed_target(base.requested, high, acrylic || super::probe_enabled());
+        if !high && base.requested == Material::Acrylic && desired.is_none() {
+            base.fallback = Some(Fallback::ConfirmAcrylic);
         }
         let Ok(handle) = HasWindowHandle::window_handle(window) else {
             self.resolved = Some(base);
@@ -249,13 +243,18 @@ impl Backdrop {
             hwnd: raw.hwnd.get(),
             target: desired.unwrap_or(DWMSBT_NONE.0),
             dark,
-            alpha: if desired == Some(DWMSBT_TABBEDWINDOW.0) {
-                mica_alt_alpha(t, opacity)
-            } else {
-                alpha(t, opacity)
-            }
-            .unwrap_or(255),
+            active: window.is_window_active(),
+            alpha: desired.and_then(|_| alpha(t, opacity)).unwrap_or(255),
         };
+        if desired.is_none() && !self.native.pending_clear {
+            // A fresh Solid/Glass window must not inherit Windows AUTO decoration.
+            if self.native.checked.is_none() && get(hwnd, DWMWA_SYSTEMBACKDROP_TYPE).is_some() {
+                set(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE.0);
+            }
+            self.native.checked = Some((Instant::now(), key));
+            self.resolved = (base.fallback == Some(Fallback::ConfirmAcrylic)).then_some(base);
+            return;
+        }
         if self.native.checked.is_some_and(|(at, previous)| {
             key == previous && at.elapsed() < Duration::from_millis(800)
         }) {
@@ -263,8 +262,21 @@ impl Backdrop {
         }
         self.native.checked = Some((Instant::now(), key));
         let caps = Capabilities::read(hwnd);
-        let accepted =
-            desired.is_some() && key.alpha < 255 && self.native.request(window, hwnd, key, caps);
+        let accepted = if desired.is_none() {
+            false
+        } else {
+            let result = caps.check().and_then(|_| {
+                if key.alpha == 255 {
+                    Err(Fallback::Readability)
+                } else if self.native.request(window, hwnd, key) {
+                    Ok(())
+                } else {
+                    Err(Fallback::Attribute)
+                }
+            });
+            base.fallback = result.err();
+            result.is_ok()
+        };
         if !accepted {
             self.native.clear(window, hwnd);
         }
@@ -292,16 +304,16 @@ impl Backdrop {
 mod tests {
     use super::*;
     #[test]
-    fn only_mica_alt_can_leave_probe_mode() {
-        for probe in [false, true] {
+    fn only_acrylic_requires_explicit_confirmation() {
+        for consent in [false, true] {
             assert_eq!(
-                super::super::PICKER.map(|m| allowed_target(m, true, probe)),
+                super::super::PICKER.map(|m| allowed_target(m, true, consent)),
                 [None; 5]
             );
         }
         assert_eq!(
             super::super::PICKER.map(|m| allowed_target(m, false, false)),
-            [None, None, None, Some(4), None]
+            [None, Some(2), None, Some(4), None]
         );
         assert_eq!(
             super::super::PICKER.map(|m| allowed_target(m, false, true)),
@@ -314,10 +326,15 @@ mod tests {
         let ok = Capabilities {
             ex_style: WS_EX_NOREDIRECTIONBITMAP.0,
             composition: true,
+            remote: false,
             high_contrast: Some(false),
             effects: Some(true),
         };
-        assert!(ok.allowed());
+        assert_eq!(ok.check(), Ok(()));
+        assert_eq!(
+            Capabilities { remote: true, ..ok }.check(),
+            Err(Fallback::Remote)
+        );
         for blocked in [
             Capabilities { ex_style: 0, ..ok },
             Capabilities {
@@ -341,14 +358,14 @@ mod tests {
                 ..ok
             },
         ] {
-            assert!(!blocked.allowed());
+            assert!(blocked.check().is_err());
         }
     }
     #[test]
-    fn mica_alt_preserves_visible_system_contribution_and_safe_ink() {
+    fn system_materials_preserve_visible_contribution_and_safe_ink() {
         for t in [Tokens::LIGHT, Tokens::DARK] {
             for opacity in [0, 50, 100] {
-                let a = mica_alt_alpha(&t, opacity).unwrap();
+                let a = alpha(&t, opacity).unwrap();
                 assert!((153..=179).contains(&a), "{a}");
                 let shell = shell_tokens(t, a);
                 let [lo, hi] = extremes(t.background, a);
@@ -367,7 +384,7 @@ mod tests {
             }
             let mut invalid = t;
             invalid.background = t.ink;
-            assert_eq!(mica_alt_alpha(&invalid, 100), None);
+            assert_eq!(alpha(&invalid, 100), None);
         }
     }
 
@@ -379,7 +396,7 @@ mod tests {
         );
         for mut t in [Tokens::LIGHT, Tokens::DARK] {
             for opacity in [0, 50, 100] {
-                assert!(matches!(alpha(&t, opacity), Some(180..=254)));
+                assert!(matches!(alpha(&t, opacity), Some(153..=179)));
             }
             t.background = t.ink;
             assert_eq!(alpha(&t, 100), None);

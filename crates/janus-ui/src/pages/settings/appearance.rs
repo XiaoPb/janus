@@ -298,6 +298,8 @@ pub(super) fn picker(
     choice(id, title, names, idx, cx, move |p, i| {
         if material {
             p.state.draft.material = i;
+            p.state.draft.native_acrylic = crate::theme::material::PICKER.get(i)
+                == Some(&crate::theme::material::Material::Acrylic);
         } else {
             if let Some(density) = crate::ui::ListDensity::ALL.get(i) {
                 p.state.draft.density = *density;
@@ -553,6 +555,22 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn old_acrylic_requests_need_confirmation_before_desktop_blur() {
+        let mut v = Values {
+            material: 2,
+            ..Values::default()
+        };
+        for consent in [false, true] {
+            v.native_acrylic = consent;
+            let json = serde_json::to_string(&v).unwrap();
+            assert_eq!(json.contains("native_acrylic"), consent);
+            let restored: Values = serde_json::from_str(&json).unwrap();
+            assert_eq!(restored.material, 2);
+            assert_eq!(restored.native_acrylic, consent);
+        }
+    }
+
     #[test]
     fn material_roundtrip_preserves_requested_index() {
         let mut v = Values::default();

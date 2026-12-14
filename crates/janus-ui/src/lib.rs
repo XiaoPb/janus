@@ -873,11 +873,16 @@ impl Render for JanusApp {
         #[cfg(windows)]
         if theme::material::native_enabled() {
             let prefs = self.preferences.appearance_for(self.route);
-            let (material, contrast, opacity) = (prefs.material, prefs.contrast, prefs.opacity);
+            let (material, contrast, opacity, acrylic) = (
+                prefs.material,
+                prefs.contrast,
+                prefs.opacity,
+                prefs.native_acrylic,
+            );
             let tokens = prefs.tinted_shell(self.ui_tokens());
             self.preferences.backdrop.sync(
                 window,
-                material,
+                (material, acrylic),
                 contrast,
                 opacity,
                 &tokens,

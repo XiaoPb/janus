@@ -123,6 +123,18 @@ enum Provider {
 enum Fallback {
     HighContrast,
     CompositionUnverified,
+    #[cfg(windows)]
+    Attribute,
+    #[cfg(windows)]
+    Readability,
+    #[cfg(windows)]
+    Renderer,
+    #[cfg(windows)]
+    Effects,
+    #[cfg(windows)]
+    Remote,
+    #[cfg(windows)]
+    ConfirmAcrylic,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,8 +172,7 @@ pub(crate) fn resolve(index: usize, high_contrast: bool) -> Resolution {
     }
 }
 
-// Only the verification build (and, after approval, the default Windows
-// build) opts into Mica Alt. Never turn a normal process into a fixture:
+// The default Windows build opts into Mica Alt. Never turn a normal process into a fixture:
 // probe mode deliberately bypasses both loading and saving preferences.
 pub(crate) const DEFAULT_INDEX: usize = if cfg!(all(windows, feature = "windows-mica-alt")) {
     3
@@ -206,10 +217,7 @@ impl Resolution {
     /// contrast floor computed for the actual shell in the native provider.
     pub(crate) fn with_tint(self, active: bool, opacity: u8) -> Self {
         #[cfg(windows)]
-        if active
-            && self.effective == Material::MicaAlt
-            && let Provider::SystemRequested(alpha) = self.provider
-        {
+        if active && let Provider::SystemRequested(alpha) = self.provider {
             let coat = 179 + opacity.min(100) / 5;
             return Self {
                 provider: Provider::SystemRequested(alpha.max(coat)),
@@ -225,6 +233,32 @@ impl Resolution {
         match (self.fallback, self.provider, en) {
             (Some(Fallback::HighContrast), _, false) => "高对比度下使用纯色，保留材质选择。",
             (Some(Fallback::HighContrast), _, true) => "High contrast uses Solid. Choice retained.",
+            #[cfg(windows)]
+            (Some(Fallback::ConfirmAcrylic), _, false) => "请重新选择亚克力以启用桌面模糊",
+            #[cfg(windows)]
+            (Some(Fallback::ConfirmAcrylic), _, true) => "Reselect Acrylic to enable desktop blur.",
+            #[cfg(windows)]
+            (Some(Fallback::Remote), _, false) => "远程会话使用纯色",
+            #[cfg(windows)]
+            (Some(Fallback::Remote), _, true) => "Remote session: using Solid.",
+            #[cfg(windows)]
+            (Some(Fallback::Effects), _, false) => "系统透明效果不可用，已使用纯色",
+            #[cfg(windows)]
+            (Some(Fallback::Effects), _, true) => "System transparency unavailable. Using Solid.",
+            #[cfg(windows)]
+            (Some(Fallback::Renderer), _, false) => "透明合成不可用，已使用纯色",
+            #[cfg(windows)]
+            (Some(Fallback::Renderer), _, true) => "Transparent renderer unavailable. Using Solid.",
+            #[cfg(windows)]
+            (Some(Fallback::Readability), _, false) => "对比度不足，已使用纯色",
+            #[cfg(windows)]
+            (Some(Fallback::Readability), _, true) => "Insufficient contrast. Using Solid.",
+            #[cfg(windows)]
+            (Some(Fallback::Attribute), _, false) => "系统不支持或未确认材质，已使用纯色",
+            #[cfg(windows)]
+            (Some(Fallback::Attribute), _, true) => {
+                "Backdrop unsupported or rejected. Using Solid."
+            }
             (Some(Fallback::CompositionUnverified), _, false) => {
                 "无法确认窗口透明合成，使用纯色并保留选择。"
             }
@@ -252,9 +286,7 @@ impl Resolution {
     // Keep all workspace, overlay and status tokens exactly as configured.
     pub(crate) fn shell_tokens(self, t: crate::ui::Tokens) -> crate::ui::Tokens {
         #[cfg(windows)]
-        if let Provider::SystemRequested(alpha) = self.provider
-            && self.effective == Material::MicaAlt
-        {
+        if let Provider::SystemRequested(alpha) = self.provider {
             return native::shell_tokens(t, alpha);
         }
         t
@@ -269,7 +301,7 @@ impl Resolution {
         if let Provider::SystemRequested(alpha) = self.provider {
             // Diagnostics only. Compare the exact same RGB against the unmodified
             // system material, rather than comparing two unrelated gradients.
-            let alpha = if self.effective == Material::MicaAlt && probe_enabled() {
+            let alpha = if probe_enabled() {
                 match std::env::var("JANUS_MICA_ALT_REFERENCE").as_deref() {
                     Ok("opaque") => 255,
                     Ok("native") => 0,
