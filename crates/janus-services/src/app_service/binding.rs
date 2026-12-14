@@ -31,7 +31,18 @@ impl RpcBatch {
     }
 }
 
+pub(super) const RAW: ProtocolDescriptor = ProtocolDescriptor {
+    id: "raw",
+    version: 1,
+    name: "Raw",
+    max_frame_bytes: 0,
+};
 impl AppService {
+    /// Receive bytes only. No attempt is made to decode or replay earlier data.
+    pub fn unbind_protocol(&mut self, expected: StreamBinding) -> Result<StreamBinding, Error> {
+        self.replace_binding(expected, Session::Lines(Box::<TextCodec>::default()), &RAW)
+    }
+
     pub fn stream_binding(&self, device_id: DeviceId) -> Result<StreamBinding, Error> {
         let Some(Connection::Hardware { stream, generation }) = self.connections.get(&device_id)
         else {

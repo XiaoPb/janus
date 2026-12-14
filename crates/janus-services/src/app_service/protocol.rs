@@ -59,6 +59,8 @@ impl ProtocolRecord {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProtocolSummary {
+    /// Elapsed host milliseconds since this transport opened.
+    pub last_rx_ms: Option<u64>,
     pub records: u64,
     /// Finite signal fields only; excludes GH control metadata.
     pub numeric_fields: u64,
@@ -94,6 +96,9 @@ pub(super) struct History {
     stats: ProtocolSummary,
 }
 impl History {
+    pub(super) fn observed(&mut self, ms: u64) {
+        self.stats.last_rx_ms = Some(ms);
+    }
     pub(super) fn clear(&mut self) {
         *self = Self {
             last_command: self.last_command,
@@ -156,6 +161,9 @@ impl History {
     pub(super) fn event(&mut self, route: &str, time_ms: u64, event: StructuredEvent) {
         match event {
             StructuredEvent::GhSample(sample) => self.gh_sample(route, time_ms, sample),
+            StructuredEvent::RpcSample(sample) => {
+                self.record(route, time_ms, sample.fields(), vec![])
+            }
             StructuredEvent::Record(fields) => self.record(route, time_ms, fields, vec![]),
             StructuredEvent::Line { fields, text } => self.record(route, time_ms, fields, text),
             StructuredEvent::Reply(_) => self.stats.replies += 1,
@@ -222,6 +230,13 @@ impl AppService {
         match self.connections.get(&expected.device_id) {
             Some(Connection::Hardware { stream, .. }) => Ok(&stream.history),
             _ => Err(Error::DeviceNotFound(expected.device_id)),
+        }
+    }
+    pub fn protocol_route(&self, binding: StreamBinding) -> Result<String, Error> {
+        self.protocol_history(binding)?;
+        match self.connections.get(&binding.device_id) {
+            Some(Connection::Hardware { stream, .. }) => Ok(stream.raw_channel(Direction::Rx)),
+            _ => Err(Error::DeviceNotFound(binding.device_id)),
         }
     }
     pub fn protocol_summary(&self, expected: StreamBinding) -> Result<ProtocolSummary, Error> {

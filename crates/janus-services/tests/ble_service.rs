@@ -102,7 +102,7 @@ fn service_routes_notifications_and_confirmed_writes_then_drains_close() {
     );
     app.send(id, b"go").unwrap();
     let (mut rx, mut sent, mut plot) = (false, false, false);
-    while !(rx && sent && plot) {
+    while !(rx && sent) {
         assert!(Instant::now() < end);
         app.pump();
         for e in events.try_iter() {
@@ -131,6 +131,12 @@ fn service_routes_notifications_and_confirmed_writes_then_drains_close() {
         }
         thread::yield_now();
     }
+    assert!(!plot);
+    let raw = app.stream_binding(id).unwrap();
+    assert_eq!(raw.protocol.id, "raw");
+    let stats = app.protocol_summary(raw).unwrap();
+    assert_eq!((stats.records, stats.errors), (0, 0));
+    assert!(stats.last_rx_ms.is_some());
     assert_eq!(app.devices_stats(id), Some((7, 2)));
     app.disconnect(id).unwrap();
     assert!(app.send(id, b"go").is_err());

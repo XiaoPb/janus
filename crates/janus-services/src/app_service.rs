@@ -193,6 +193,10 @@ impl PlainStream {
             .timestamp
             .saturating_duration_since(self.started)
             .as_millis() as u64;
+        self.history.observed(time_ms);
+        if *self.protocol == binding::RAW {
+            return;
+        }
         let codec = match &mut self.codec {
             Session::Structured(codec) => {
                 // Do not fan out high-rate data via the unbounded event bus.
@@ -687,6 +691,9 @@ impl AppService {
                 });
             }
             DeviceEvent::Text { line, direction } => {
+                if *stream.protocol == binding::RAW {
+                    return;
+                }
                 self.event_bus.publish(AppEvent::TextLine {
                     device_id,
                     line,

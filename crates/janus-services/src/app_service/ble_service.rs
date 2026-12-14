@@ -37,6 +37,7 @@ impl AppService {
         let id = self.next_device_id;
         let mut stream = PlainStream::new("ble", ready.started);
         stream.paths = Some(ready.paths);
+        stream.protocol = &binding::RAW;
         self.devices.attach_ble(id, ready)?;
         self.next_device_id += 1;
         self.connections.insert(
