@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "slate",
+  "label": {
+    "zh-CN": "深灰",
+    "en": "Slate"
+  },
+  "material": "mica_alt",
+  "variants": {
+    "light": {
+      "base": "snow",
+      "accent": "#475569",
+      "background": "#E8ECF2"
+    },
+    "dark": {
+      "base": "ink",
+      "accent": "#CBD5E1",
+      "background": "#31363E"
+    }
+  }
+}

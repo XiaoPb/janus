@@ -1,0 +1,3966 @@
+//! Native transport workspace. Every callback captures its own session identity.
+use super::device_mock::{Mock, Panel, Session, matches_query, should_send, targets};
+use super::presentation::{stamp, tr};
+use super::profiles::{OptionKey, Profile};
+use super::recording::Phase;
+use crate::components::app_icon::{Icon, IconId};
+use crate::{JanusApp, ui::Tokens};
+use gpui_kit::{
+    AnyElement, AppContext, Context, Div, Entity, FocusHandle, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, StatefulInteractiveElement, Styled, Window,
+    base::input::{InputEvent, InputState, TextareaState},
+    component::{
+        Disableable, Sizable,
+        button::{Button, ButtonVariant, ButtonVariants},
+        checkbox::Checkbox,
+        input::{Input, Textarea},
+    },
+    div, px, rgb,
+};
+use janus_services::{Language, ThemeMode};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+
+#[path = "capture.rs"]
+mod capture;
+#[path = "hardware.rs"]
+mod hardware;
+#[path = "profile_form.rs"]
+mod profile_form;
+#[path = "repeat.rs"]
+mod repeat;
+#[path = "scenes.rs"]
+mod scenes;
+#[path = "uart_picker.rs"]
+mod uart_picker;
+struct Editor {
+    defaults: Option<Profile>,
+    opts: Profile,
+    values: Vec<(&'static str, Entity<InputState>)>,
+}
+impl Editor {
+    fn new(k: &str, target: usize, p: Profile, w: &mut Window, cx: &mut Cx<'_>) -> Self {
+        let mut fields = vec![];
+        let mut push = |title: &'static str, v: &String| {
+            fields.push((
+                title,
+                cx.new(|cx| InputState::new(w, cx).default_value(v.clone())),
+            ));
+        };
+        match (k, target) {
+            ("uart", _) | ("ble", 3) => push("波特率", &p.baud),
+            ("ble", _) => push("超时 (s)", &p.seconds),
+            ("tcp", _) => {
+                push(
+                    if target == 1 {
+                        "绑定地址"
+                    } else {
+                        "主机"
+                    },
+                    &p.host,
+                );
+                push("端口", &p.port);
+                push("超时 (s)", &p.seconds)
+            }
+            _ => {
+                push("代理", &p.host);
+                push("端口", &p.port);
+                push("客户端 ID", &p.client);
+                push("心跳 (s)", &p.seconds)
+            }
+        }
+        Self {
+            defaults: None,
+            opts: p,
+            values: fields,
+        }
+    }
+    fn snapshot(&self, cx: &Cx<'_>) -> Profile {
+        let mut p = self.opts.clone();
+        for (label, input) in &self.values {
+            let value = input.read(cx).value().to_string();
+            match *label {
+                "波特率" => p.baud = value,
+                "端口" => p.port = value,
+                "客户端 ID" => p.client = value,
+                "心跳 (s)" | "超时 (s)" => p.seconds = value,
+                _ => p.host = value,
+            }
+        }
+        p
+    }
+}
+
+#[derive(Default)]
+struct LogTools {
+    editing: Option<usize>,
+    advanced: bool,
+    ack_pending: Option<u64>,
+    ack_done: Option<u64>,
+    read_battery: bool,
+    command: bool,
+    indicate: bool,
+    history: bool,
+    finding: bool,
+    snapshot: Option<(usize, String)>,
+}
+struct Fields {
+    capture: Option<capture::Capture>,
+    repeat_open: bool,
+    interval: Entity<InputState>,
+    repeat: Option<repeat::Run>,
+    log: live_log::LiveLog,
+    tools: LogTools,
+    query: Entity<InputState>,
+    modal_focus: FocusHandle,
+    draft: Entity<TextareaState>,
+    composer_limit: std::rc::Rc<std::cell::Cell<usize>>,
+    filter: Entity<InputState>,
+
+    config: Entity<InputState>,
+    folder: Entity<InputState>,
+}
+struct MockDefaults {
+    profile: Option<Profile>,
+    scroll: bool,
+    wrap: bool,
+    lines: u32,
+    mib: u32,
+    folder: String,
+    raw: bool,
+    text: bool,
+    stamp: bool,
+    rx_only: bool,
+    hex: bool,
+    eol: usize,
+}
+impl MockDefaults {
+    fn apply(&self, session: &mut Session) {
+        // The settings default "Documents/Janus" is an alias. This simulated
+        // Windows recorder uses its example drive until a concrete path is chosen.
+        if self.folder.as_bytes().get(1) == Some(&b':') {
+            session.recording.folder.clone_from(&self.folder);
+        }
+        session.recording.sinks[0].selected = self.raw;
+        session.recording.sinks[1].selected = self.text;
+        session.stamp = self.stamp;
+        session.rx_only = self.rx_only;
+        session.display_hex = self.hex;
+        session.eol = self.eol;
+        session.scroll = self.scroll;
+        session.wrap = self.wrap;
+        session.max_lines = self.lines.max(1) as usize;
+        session.max_bytes = (self.mib.max(1) as usize).saturating_mul(1024 * 1024);
+        if let Some(p) = &self.profile {
+            session.configure(p.clone())
+        }
+    }
+}
+#[derive(Default)]
+pub struct DeviceWorkspace {
+    mock: Mock,
+    hardware_port: Option<String>,
+    detached: BTreeMap<u64, capture::Capture>,
+    editors: BTreeMap<(&'static str, usize), Editor>,
+    wide_ports: bool,
+    port_picker: Option<uart_picker::Picker>,
+    search_language: Option<Language>,
+    expanded_examples: BTreeMap<&'static str, bool>,
+    searches: BTreeMap<&'static str, Entity<InputState>>,
+    fields: BTreeMap<u64, Fields>,
+    requests: BTreeMap<&'static str, (u64, Instant, MockDefaults)>,
+    last: Option<Instant>,
+    composer_probe: Option<ComposerProbe>,
+}
+impl DeviceWorkspace {
+    // A landing is a draft, never an open request. Only replace an untouched
+    // draft when applied defaults change. Recent profiles and edits stay per target.
+    fn sync_landing_editor(
+        &mut self,
+        kind: &'static str,
+        prefs: &crate::pages::settings::Preferences,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
+    ) {
+        let land = self.mock.land.entry(kind.into()).or_default();
+        let i = land.selected;
+        if land.pending.is_some() || (land.empty && kind != "uart") {
+            return;
+        }
+        let profile = configured_profile(kind, i, prefs);
+        if let Some(editor) = self.editors.get(&(kind, i)) {
+            let Some(previous) = editor.defaults.as_ref() else {
+                return;
+            };
+            if previous == &profile || editor.snapshot(cx) != *previous {
+                return;
+            }
+        }
+        let mut editor = Editor::new(kind, i, profile.clone(), w, cx);
+        editor.defaults = Some(profile);
+        self.editors.insert((kind, i), editor);
+    }
+    pub fn ensure_searches(
+        &mut self,
+        language: Language,
+        window: &mut Window,
+        cx: &mut Context<JanusApp>,
+    ) {
+        let language_changed = self.search_language.replace(language) != Some(language);
+        let placeholder = tr(language == Language::English, "搜索名称、端口或地址");
+        self.wide_ports = window.viewport_size().width >= px(1160.);
+        uart_picker::sync(self, window, cx);
+        for k in ["ble", "tcp", "mqtt"] {
+            if let Some(input) = self.searches.get(k) {
+                if language_changed {
+                    input.update(cx, |state, cx| {
+                        state.set_placeholder(placeholder, window, cx)
+                    });
+                }
+                continue;
+            }
+            let e = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+            cx.subscribe(&e, move |app, entity, event: &InputEvent, cx| {
+                if !matches!(event, InputEvent::Change) {
+                    return;
+                }
+                let l = app.devices_ui.mock.land.entry(k.into()).or_default();
+                l.filter_targets(k, entity.read(cx).value().to_string());
+                cx.notify()
+            })
+            .detach();
+
+            self.searches.insert(k, e);
+        }
+    }
+    pub fn is_modal(&self, kind: &str) -> bool {
+        self.active_tab(kind)
+            .and_then(|id| self.mock.sessions.get(&id))
+            .is_some_and(|s| s.panel.is_some())
+    }
+    // A delayed backdrop click must never close another panel or confirm a discard.
+    fn can_dismiss_backdrop(&self, id: u64, epoch: u64) -> bool {
+        self.mock.sessions.get(&id).is_some_and(|s| {
+            self.active_tab(s.kind) == Some(id)
+                && s.epoch == epoch
+                && s.panel == Some(Panel::Config)
+                && !s.discard
+        })
+    }
+    pub fn escape_modal(
+        &mut self,
+        kind: &str,
+        window: &mut Window,
+        cx: &mut Context<JanusApp>,
+    ) -> bool {
+        let Some(id) = self.active_tab(kind) else {
+            return false;
+        };
+        let Some(s) = self.mock.sessions.get(&id).filter(|s| s.panel.is_some()) else {
+            return false;
+        };
+        self.action(id, s.epoch, Action::Dismiss, window, cx);
+        cx.notify();
+        true
+    }
+    pub fn prefill(&mut self, kind: &str, target: &str) -> bool {
+        let Some(i) = targets(kind)
+            .iter()
+            .position(|t| t.name.eq_ignore_ascii_case(target.trim()))
+        else {
+            return false;
+        };
+        let l = self.mock.land.entry(kind.into()).or_default();
+        if l.pending.is_some() {
+            return false;
+        }
+        if kind == "ble" && l.empty {
+            l.set_ble_empty(false);
+        }
+        l.selected = i;
+        l.active = None;
+        l.message = "";
+        l.empty = false;
+        l.query.clear();
+        self.searches.remove(kind);
+        true
+    }
+
+    fn inspect_certificate(&mut self, id: u64, epoch: u64) -> bool {
+        if self.active_tab("mqtt") != Some(id) {
+            return false;
+        }
+        let Some(s) = self.mock.sessions.get_mut(&id) else {
+            return false;
+        };
+        if s.epoch != epoch || s.panel.is_some() || s.mqtt_tls_failure().is_none() {
+            return false;
+        }
+        s.panel = Some(Panel::Certificate);
+        true
+    }
+
+    fn check_uart_port(&mut self, id: u64, epoch: u64) -> bool {
+        let Some(session) = self.mock.sessions.get(&id) else {
+            return false;
+        };
+        if self.active_tab("uart") != Some(id)
+            || session.epoch != epoch
+            || session.panel.is_some()
+            || session.uart_open_failure().is_none()
+        {
+            return false;
+        }
+        // Only open the pinned port list; do not connect or resend.
+        self.prefill("uart", session.name())
+    }
+    pub fn tabs(&self, kind: &str, language: Language) -> Vec<(u64, String)> {
+        self.mock
+            .sessions
+            .values()
+            .filter(|s| s.kind == kind)
+            .map(|s| {
+                // Only the built-in TCP listener is a UI label, not an endpoint identifier.
+                let label = tr(s.listener() && language == Language::English, s.name());
+                (s.id, label.to_owned())
+            })
+            .collect()
+    }
+    pub fn active_tab(&self, kind: &str) -> Option<u64> {
+        self.mock.land.get(kind)?.active
+    }
+    pub fn select_tab(&mut self, kind: &str, id: Option<u64>) {
+        if id.is_none_or(|id| self.mock.sessions.get(&id).is_some_and(|s| s.kind == kind)) {
+            if self.active_tab(kind) != id {
+                self.stop_repeats();
+            }
+            self.mock.land.entry(kind.into()).or_default().active = id
+        }
+    }
+    pub fn close_tab(&mut self, kind: &str, id: u64) {
+        if self.mock.close(kind, id) {
+            self.fields.remove(&id);
+        }
+    }
+    pub(crate) fn smoke_open_session(
+        &mut self,
+        kind: &'static str,
+        window: &mut Window,
+        cx: &mut Context<JanusApp>,
+    ) -> bool {
+        if let Some(id) = self
+            .mock
+            .sessions
+            .values()
+            .find(|s| s.kind == kind)
+            .map(|s| s.id)
+        {
+            self.select_tab(kind, Some(id));
+            if let Some(s) = self.mock.sessions.get_mut(&id) {
+                s.panel = None;
+            }
+        } else {
+            self.begin(
+                kind,
+                MockDefaults {
+                    profile: None,
+                    scroll: true,
+                    wrap: true,
+                    lines: 2000,
+                    mib: 64,
+                    folder: r"D:\Janus\Fixture".into(),
+                    raw: true,
+                    text: false,
+                    stamp: true,
+                    rx_only: false,
+                    hex: false,
+                    eol: 1,
+                },
+                window,
+                cx,
+            );
+            let Some((id, _, defaults)) = self.requests.remove(kind) else {
+                return false;
+            };
+            self.mock.complete(kind, id);
+            if let Some(session) = self.mock.sessions.get_mut(&id) {
+                defaults.apply(session);
+            }
+        }
+        self.active_tab(kind).is_some()
+    }
+    /// A menu can outlive its session. Never open another active tab by fallback.
+    pub(crate) fn open_record_target(&mut self, kind: &str, id: u64) -> bool {
+        if self.mock.sessions.get(&id).is_none_or(|s| s.kind != kind) {
+            return false;
+        }
+        self.select_tab(kind, Some(id));
+        self.open_record_panel(kind);
+        true
+    }
+
+    pub fn open_record_panel(&mut self, kind: &str) {
+        if let Some(s) = self
+            .active_tab(kind)
+            .and_then(|id| self.mock.sessions.get_mut(&id))
+            && s.panel.is_none()
+        {
+            s.panel = Some(Panel::Recorder)
+        }
+    }
+    pub fn status(&self, kind: &str, language: Language) -> String {
+        let en = language == Language::English;
+        let Some(s) = self
+            .active_tab(kind)
+            .and_then(|id| self.mock.sessions.get(&id))
+        else {
+            return tr(en, "离线演示 · 未访问设备或网络").into();
+        };
+        format!(
+            "{} · {}{}{}    RX {} B    TX {} B    {}",
+            tr(en, s.name()),
+            tr(
+                en,
+                if s.uart_open_failure().is_some() {
+                    "打开失败"
+                } else if s.mqtt_tls_failure().is_some() {
+                    "连接失败"
+                } else if !s.online {
+                    "已断开"
+                } else if s.listener() {
+                    "监听中"
+                } else {
+                    "已连接"
+                }
+            ),
+            peer_summary(s, en),
+            status_config::summary(s, en),
+            s.rx,
+            s.tx,
+            s.recording.summary(en)
+        )
+    }
+    pub(crate) fn tick(&mut self, visible: Option<&str>, cx: &Cx<'_>) -> bool {
+        let now = Instant::now();
+        let mut changed = false;
+        self.requests.retain(|&kind, (id, due, defaults)| {
+            if now < *due {
+                return true;
+            }
+            self.mock.complete(kind, *id);
+            if let Some(session) = self.mock.sessions.get_mut(id) {
+                defaults.apply(session);
+            } else {
+                self.fields.remove(id);
+            }
+            changed = true;
+            false
+        });
+        if self
+            .last
+            .is_none_or(|v| now.duration_since(v) >= Duration::from_millis(750))
+        {
+            self.last = Some(now);
+            self.mock.time += 750;
+            if let Some(land) = self.mock.land.get_mut("ble") {
+                changed |= land.discovered(land.scan_gen)
+            }
+            for s in self.mock.sessions.values_mut() {
+                let before = (s.seq, s.recording.phase);
+                s.tick(self.mock.time);
+                changed |= before != (s.seq, s.recording.phase)
+            }
+        }
+        changed | self.poll_repeats(visible, now, cx)
+    }
+    fn begin(
+        &mut self,
+        k: &'static str,
+        defaults: MockDefaults,
+        w: &mut Window,
+        cx: &mut Context<JanusApp>,
+    ) {
+        let idx = self.mock.land.get(k).map_or(0, |l| l.selected);
+        let mut defaults = defaults;
+        if let Some(editor) = self.editors.get(&(k, idx)) {
+            defaults.profile = Some(editor.snapshot(cx))
+        }
+        let p = defaults
+            .profile
+            .clone()
+            .unwrap_or_else(|| Profile::sample(k, idx));
+        let Some(id) = self.mock.begin_profile(k, &p) else {
+            return;
+        };
+        let mut fixture = Session::new(id, k, self.mock.land[k].selected);
+        defaults.apply(&mut fixture);
+        self.create_fields(&fixture, w, cx);
+        self.requests.insert(
+            k,
+            (id, Instant::now() + Duration::from_millis(550), defaults),
+        );
+    }
+    fn create_fields(&mut self, fixture: &Session, w: &mut Window, cx: &mut Cx<'_>) {
+        let (id, k, idx) = (fixture.id, fixture.kind, fixture.target);
+        let draft = cx.new(|cx| {
+            TextareaState::new(w, cx)
+                .auto_grow(1, COMPOSER_MAX_ROWS)
+                .soft_wrap(true)
+                .submit_on_enter(true)
+                .placeholder("输入发送内容")
+        });
+        let filter = cx.new(|cx| {
+            InputState::new(w, cx).default_value(if idx == 1 { "qa/+/temp" } else { "lab/+/temp" })
+        });
+        let config = cx.new(|cx| InputState::new(w, cx).default_value(fixture.applied.clone()));
+        let folder =
+            cx.new(|cx| InputState::new(w, cx).default_value(fixture.recording.folder.clone()));
+        cx.subscribe_in(
+            &draft,
+            w,
+            move |this, input, event: &InputEvent, window, cx| {
+                let ui = &mut this.devices_ui;
+                if matches!(event, InputEvent::Change) && ui.active_tab(k) == Some(id) {
+                    if let Some(f) = ui.fields.get_mut(&id) {
+                        f.repeat = None;
+                    }
+                    cx.notify();
+                }
+                if let InputEvent::PressEnter { shift, .. } = event
+                    && ui.active_tab(k) == Some(id)
+                    && let Some(s) = ui.mock.sessions.get(&id).filter(|s| {
+                        s.panel.is_none() && should_send(*shift, input.read(cx).is_composing())
+                    })
+                {
+                    if s.send_hex && s.hex_error(input.read(cx).value().as_ref()).is_some() {
+                        return;
+                    }
+                    let epoch = s.epoch;
+                    this.console_action(id, epoch, Action::Send, window, cx);
+                    cx.notify()
+                }
+            },
+        )
+        .detach();
+        let query = cx.new(|cx| InputState::new(w, cx).placeholder("查找 · TX / RX / 文本 / HEX"));
+        cx.subscribe(&query, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify()
+            }
+        })
+        .detach();
+        let interval = cx.new(|cx| InputState::new(w, cx).default_value("1000"));
+        cx.subscribe(&interval, |_, _, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::Change) {
+                cx.notify()
+            }
+        })
+        .detach();
+        self.fields.insert(
+            id,
+            Fields {
+                capture: None,
+                repeat_open: false,
+                interval,
+                repeat: None,
+                query,
+                tools: LogTools::default(),
+                log: live_log::LiveLog::new(id, w, cx),
+                modal_focus: cx.focus_handle(),
+                draft,
+                composer_limit: std::rc::Rc::new(std::cell::Cell::new(COMPOSER_MAX_ROWS)),
+                filter,
+                config,
+                folder,
+            },
+        );
+    }
+    fn action(
+        &mut self,
+        id: u64,
+        epoch: u64,
+        act: Action,
+        w: &mut Window,
+        cx: &mut Context<JanusApp>,
+    ) {
+        let Some(s) = self.mock.sessions.get_mut(&id) else {
+            return;
+        };
+        let Some(f) = self.fields.get_mut(&id) else {
+            return;
+        };
+        if epoch != s.epoch {
+            return;
+        }
+        if s.panel == Some(Panel::Certificate) {
+            if matches!(act, Action::Dismiss) {
+                s.panel = None;
+            }
+            return;
+        }
+        let panel_action = match s.panel {
+            Some(Panel::Gatt) => matches!(
+                act,
+                Action::SetRx(_)
+                    | Action::SetWrite(_)
+                    | Action::Instance(_)
+                    | Action::Read
+                    | Action::Notify
+            ),
+            Some(Panel::Subscriptions) => matches!(
+                act,
+                Action::EditFilter(_)
+                    | Action::ConfirmSub(_)
+                    | Action::CancelEdit
+                    | Action::Subscribe
+                    | Action::Denied
+                    | Action::Remove(_)
+                    | Action::RequestQos(_)
+                    | Action::QueuePublish
+                    | Action::Acknowledge
+            ),
+            Some(Panel::Config) => matches!(
+                act,
+                Action::Advanced | Action::StageCommand(_) | Action::StageIndicate(_)
+            ),
+            _ => false,
+        };
+        if s.panel.is_some()
+            && !panel_action
+            && !matches!(
+                act,
+                Action::Dismiss
+                    | Action::Apply
+                    | Action::Choose(_)
+                    | Action::Record
+                    | Action::Fault(_)
+                    | Action::Preflight
+                    | Action::SaveFail
+            )
+        {
+            return;
+        }
+        let set = |field: &Entity<InputState>,
+                   text: String,
+                   w: &mut Window,
+                   cx: &mut Context<JanusApp>| {
+            field.update(cx, |input, cx| input.set_value(text, w, cx));
+        };
+        match act {
+            Action::Pause => s.pause(),
+            Action::Clear => s.clear(),
+            Action::Extra => s.extras = !s.extras,
+            Action::Display(hex) => s.display_hex = hex,
+            Action::Stamp => s.stamp = !s.stamp,
+            Action::Scope => {
+                s.rx_only = !s.rx_only;
+                f.tools.snapshot = None;
+            }
+            Action::Wrap => s.wrap = !s.wrap,
+            Action::Follow => {
+                s.scroll = !s.scroll;
+                if s.scroll {
+                    f.log.latest = true
+                }
+            }
+            Action::Latest => f.log.latest = true,
+            Action::Find => {
+                f.tools.finding = !f.tools.finding;
+                f.tools.snapshot = None;
+            }
+            Action::ClosePreview => f.tools.snapshot = None,
+            Action::Preview => {
+                f.tools.snapshot = if f.tools.snapshot.is_some() {
+                    None
+                } else {
+                    let query = f.query.read(cx).value();
+                    Some(export_sample(
+                        s,
+                        if f.tools.finding { query.as_ref() } else { "" },
+                    ))
+                };
+            }
+            Action::Format(hex) => {
+                s.send_hex = hex;
+            }
+            Action::Eol(n) => {
+                if !s.send_hex && n < 4 {
+                    s.eol = n;
+                }
+            }
+            Action::StopRepeat => f.repeat = None,
+            Action::Repeat => {
+                if f.repeat.take().is_none() {
+                    f.repeat_open = !f.repeat_open;
+                }
+            }
+            Action::StartRepeat => {
+                if f.repeat_open
+                    && f.repeat.is_none()
+                    && self.mock.land.get(s.kind).and_then(|l| l.active) == Some(id)
+                {
+                    f.repeat = repeat::Run::start(
+                        s,
+                        &f.draft.read(cx).value(),
+                        &f.interval.read(cx).value(),
+                        Instant::now(),
+                    );
+                    if f.repeat.is_some() {
+                        f.repeat_open = false;
+                    }
+                }
+            }
+            Action::Send => {
+                f.repeat = None;
+                let text = f.draft.read(cx).value().to_string();
+                if s.hex_error(&text).is_some() {
+                    return;
+                }
+                match s.send(epoch, &text, self.mock.time) {
+                    Ok(()) => {
+                        f.draft
+                            .update(cx, |input, cx| input.set_value(String::new(), w, cx));
+                    }
+                    Err(e) => s.error = e,
+                }
+            }
+            Action::HistoryList => f.tools.history = !f.tools.history,
+            Action::Recall(i) => {
+                if let Some(entry) = s.history.get(i).cloned() {
+                    if s.history_idx.is_none() {
+                        s.saved_draft = f.draft.read(cx).value().to_string();
+                    }
+                    s.history_idx = Some(i);
+                    f.draft
+                        .update(cx, |input, cx| input.set_value(entry, w, cx));
+                    f.tools.history = false;
+                }
+            }
+            Action::History | Action::Forward => {
+                if let Some(entry) = s.recall(
+                    matches!(act, Action::History),
+                    f.draft.read(cx).value().to_string(),
+                ) {
+                    f.draft
+                        .update(cx, |input, cx| input.set_value(entry, w, cx));
+                }
+            }
+            Action::SetRx(indicate) => s.select_rx(indicate),
+            Action::SetWrite(command) => s.select_write(s.route, command),
+            Action::Instance(route) => s.select_write(route, s.command),
+            Action::Read => {
+                f.tools.read_battery = true;
+                // Reading battery level must not replace the active write target.
+                s.ingest(
+                    epoch,
+                    false,
+                    vec![87],
+                    self.mock.time,
+                    "180F / 2A19 · 87%".into(),
+                )
+            }
+            Action::Timeout => s.simulate_timeout = !s.simulate_timeout,
+            Action::PeerGone => s.close_selected_peer(),
+            Action::EditFilter(i) => {
+                if let Some(r) = s.subscriptions.get(i) {
+                    f.tools.editing = Some(i);
+                    s.request_qos = r.requested;
+                    set(&f.filter, r.filter.clone(), w, cx);
+                }
+            }
+            Action::CancelEdit => f.tools.editing = None,
+            Action::ConfirmSub(i) => s.error = s.suback(i, self.mock.time).err().unwrap_or(""),
+            Action::Subscribe => {
+                let value = f.filter.read(cx).value();
+                if s.panel == Some(Panel::Subscriptions) {
+                    match s.request_filter(&value, f.tools.editing) {
+                        Ok(_) => {
+                            s.error = "";
+                            f.tools.editing = None;
+                        }
+                        Err(e) => s.error = e,
+                    }
+                } else {
+                    s.error = s
+                        .subscribe_filter(&value, self.mock.time)
+                        .err()
+                        .unwrap_or("");
+                }
+            }
+            Action::Denied => {
+                s.error = s
+                    .subscribe_filter("test/#", self.mock.time)
+                    .err()
+                    .unwrap_or("")
+            }
+            Action::Remove(i) => {
+                if i < s.subscriptions.len() {
+                    s.subscriptions.remove(i);
+                    f.tools.editing = None;
+                    s.notify = s.subscriptions.iter().any(|r| r.granted.is_some());
+                    s.error = ""
+                }
+            }
+
+            Action::Peer(route) => s.select_peer(route),
+            Action::Notify => s.toggle_notifications(),
+            Action::RequestQos(q) => s.request_qos = q,
+            Action::PublishQos(q) => s.publish_qos = q,
+            Action::Retain => s.retain = !s.retain,
+            Action::Lost => {
+                f.tools.ack_done = None;
+                f.tools.ack_pending = None;
+                f.tools.read_battery = false;
+                s.lost()
+            }
+            Action::Connection => {
+                if s.online {
+                    f.tools.ack_done = None;
+                    f.tools.ack_pending = None;
+                    f.tools.read_battery = false;
+                    s.disconnect()
+                } else {
+                    s.reconnect()
+                }
+            }
+            Action::Advanced => f.tools.advanced = !f.tools.advanced,
+            Action::StageCommand(command) => f.tools.command = command,
+            Action::StageIndicate(indicate) => f.tools.indicate = indicate,
+            Action::Gatt | Action::Subscriptions => {
+                let handle = f.modal_focus.clone();
+                w.on_next_frame(move |window, cx| window.focus(&handle, cx));
+                s.panel = Some(if matches!(act, Action::Gatt) {
+                    Panel::Gatt
+                } else {
+                    Panel::Subscriptions
+                });
+            }
+            Action::QueuePublish => {
+                if s.online && f.tools.ack_pending.is_none() {
+                    s.ingest(
+                        s.epoch,
+                        true,
+                        b"status".to_vec(),
+                        self.mock.time,
+                        format!("{} · QoS 1", s.applied),
+                    );
+                    f.tools.ack_pending = Some(s.seq);
+                }
+            }
+            Action::Acknowledge => {
+                if let Some(seq) = f.tools.ack_pending.take() {
+                    f.tools.ack_done = Some(seq);
+                    s.receipt = "代理已确认 · 非业务应答";
+                }
+            }
+            Action::CheckCertificate => {
+                self.inspect_certificate(id, epoch);
+                return;
+            }
+            Action::CheckPort => {
+                self.check_uart_port(id, epoch);
+                return;
+            }
+            Action::Config => {
+                f.tools.advanced = false;
+                f.tools.command = s.command;
+                f.tools.indicate = s.indicate;
+                let handle = f.modal_focus.clone();
+                w.on_next_frame(move |window, cx| window.focus(&handle, cx));
+                s.panel = Some(Panel::Config);
+                s.config_epoch = s.epoch;
+                s.staged = s.profile.clone();
+                s.discard = false;
+                s.config_error = "";
+                set(&f.config, s.applied.clone(), w, cx)
+            }
+            Action::Dismiss => {
+                f.tools.editing = None;
+                if s.panel == Some(Panel::Config)
+                    && !s.discard
+                    && (f.config.read(cx).value() != s.applied
+                        || s.staged != s.profile
+                        || (s.native_ble()
+                            && (f.tools.command != s.command || f.tools.indicate != s.indicate)))
+                {
+                    s.discard = true;
+                    s.config_error = "放弃未应用的参数修改？";
+                    return;
+                }
+                if s.panel == Some(Panel::Config) {
+                    s.discard = false;
+                    s.config_error = "";
+                } else {
+                    s.error = "";
+                }
+                s.panel = None;
+                s.recording.close_requested = false;
+                set(&f.folder, s.recording.folder.clone(), w, cx)
+            }
+            Action::Apply => {
+                let v = f.config.read(cx).value().to_string();
+                let mut p = s.staged.clone();
+                match s.kind {
+                    "uart" => p.baud = v.clone(),
+                    "tcp" => p.port = v.clone(),
+                    "ble" if s.native_ble() => p.seconds = v.clone(),
+                    "ble" => p.baud = v.clone(),
+                    _ => {}
+                }
+                if let Err(e) = p.verify(s.kind, s.target).and_then(|()| s.apply(&v)) {
+                    s.discard = false;
+                    s.config_error = e
+                } else {
+                    if s.native_ble() {
+                        s.command = f.tools.command;
+                        s.select_rx(f.tools.indicate);
+                    }
+                    s.configure(p)
+                }
+            }
+            Action::Recorder => {
+                let handle = f.modal_focus.clone();
+                w.on_next_frame(move |window, cx| window.focus(&handle, cx));
+                s.panel = Some(Panel::Recorder);
+                s.error = ""
+            }
+            Action::Choose(i) => {
+                if !s.recording.locked() {
+                    let out = &mut s.recording.sinks[i];
+                    out.selected = !out.selected
+                }
+            }
+            Action::Record => {
+                if s.recording.locked() {
+                    s.recording.stop()
+                } else {
+                    let old = s.recording.folder.clone();
+                    s.recording.folder = f.folder.read(cx).value().to_string();
+                    if let Err(e) = s.recording.start(s.online) {
+                        s.recording.folder = old;
+                        s.error = e
+                    } else {
+                        s.error = ""
+                    }
+                }
+            }
+            Action::Fault(i) => s.recording.fail(
+                i,
+                match i {
+                    Some(0) => "写入失败",
+                    Some(_) => "队列过载",
+                    None => "磁盘满",
+                },
+            ),
+            Action::Preflight => {
+                if !s.recording.locked() {
+                    s.recording.preflight = (s.recording.preflight + 1) % 4;
+                    s.error = ""
+                }
+            }
+            Action::SaveFail => {
+                s.recording.stop();
+                s.recording.flush(false)
+            }
+        }
+        if f.repeat
+            .as_ref()
+            .is_some_and(|r| !r.matches(s, &f.draft.read(cx).value()))
+        {
+            f.repeat = None;
+        }
+    }
+}
+#[derive(Clone, Copy, Debug)]
+enum Action {
+    Repeat,
+    StartRepeat,
+    StopRepeat,
+    Pause,
+    Clear,
+    Extra,
+    Display(bool),
+    Stamp,
+    Scope,
+    Wrap,
+    Follow,
+    Latest,
+    Find,
+    Preview,
+    ClosePreview,
+    Format(bool),
+    Eol(usize),
+    Send,
+    History,
+    HistoryList,
+    Recall(usize),
+    Forward,
+    SetRx(bool),
+    SetWrite(bool),
+    Instance(usize),
+    Read,
+    Timeout,
+    PeerGone,
+    Subscribe,
+    EditFilter(usize),
+    ConfirmSub(usize),
+    CancelEdit,
+    Denied,
+    Remove(usize),
+    Peer(usize),
+    Notify,
+    RequestQos(u8),
+    PublishQos(u8),
+    Retain,
+    Lost,
+    Connection,
+    Config,
+    CheckPort,
+    CheckCertificate,
+    Advanced,
+    Gatt,
+    Subscriptions,
+    QueuePublish,
+    Acknowledge,
+    StageCommand(bool),
+    StageIndicate(bool),
+    Dismiss,
+    Apply,
+    Recorder,
+    Choose(usize),
+    Record,
+    Fault(Option<usize>),
+    Preflight,
+    SaveFail,
+}
+type Cx<'a> = Context<'a, JanusApp>;
+fn line() -> Div {
+    div().flex().items_center().gap_2().flex_wrap()
+}
+fn col() -> Div {
+    div().flex().flex_col().gap_2().w_full()
+}
+fn text(v: impl Into<String>, color: u32) -> Div {
+    div()
+        .text_sm()
+        .text_color(rgb(color))
+        .child(Into::<String>::into(v))
+}
+fn configured_profile(
+    k: &str,
+    selected: usize,
+    preferences: &crate::pages::settings::Preferences,
+) -> Profile {
+    let prefs = preferences.applied();
+    let mut profile = Profile::sample(k, selected);
+    profile.baud = prefs.baud.to_string();
+    profile.bits = prefs.data_bits;
+    profile.parity = prefs.parity;
+    profile.stop = prefs.stop;
+    profile.flow = prefs.flow.min(2);
+    profile.seconds = match k {
+        "ble" => prefs.ble,
+        "tcp" => prefs.tcp,
+        _ => prefs.mqtt,
+    }
+    .to_string();
+
+    profile
+}
+fn pick(k: &'static str, n: usize, label: &str, disabled: bool, cx: &mut Cx<'_>) -> Button {
+    Button::new(format!("discover-{k}-{n}"))
+        .label(label.to_owned())
+        .disabled(disabled)
+        .on_click(cx.listener(move |app, _, window, cx| {
+            let prefs = app.preferences.applied();
+            let selected = app.devices_ui.mock.land.get(k).map_or(0, |l| l.selected);
+            let profile = configured_profile(k, selected, &app.preferences);
+            let defaults = MockDefaults {
+                profile: Some(profile),
+                scroll: prefs.scroll,
+                wrap: prefs.wrap,
+                lines: prefs.lines,
+                mib: prefs.mib,
+                folder: prefs.path.clone(),
+                raw: prefs.raw,
+                text: prefs.text,
+                stamp: prefs.timestamp,
+                rx_only: prefs.rx_only,
+                hex: prefs.hex,
+                eol: prefs.session_ending(),
+            };
+            let ui = &mut app.devices_ui;
+            let land = ui.mock.land.entry(k.into()).or_default();
+            if land.pending.is_some() && n != 101 {
+                return;
+            }
+            match n {
+                100 => ui.begin(k, defaults, window, cx),
+                101 => {
+                    if let Some((id, _)) = land.pending.take() {
+                        ui.requests.remove(k);
+                        ui.mock.open_profiles.remove(&id);
+                        ui.fields.remove(&id);
+                        land.message = "已取消"
+                    }
+                }
+                102 => {
+                    if k == "ble" {
+                        land.toggle_scan();
+                        cx.notify();
+                        return;
+                    }
+                    if k == "uart" && land.empty {
+                        land.query.clear();
+                        ui.searches.remove(k);
+                    }
+                    land.empty = false;
+                    land.message = if k == "uart" { "已刷新" } else { "" };
+                }
+                103 => {
+                    ui.expanded_examples
+                        .insert(k, !ui.expanded_examples.get(k).copied().unwrap_or(false));
+                }
+                105 => {
+                    let idx = land.selected;
+                    // Reset only this draft. The next render immediately refills it.
+                    ui.editors.remove(&(k, idx));
+                    if land.message.is_empty() || !land.empty && targets(k)[idx].failure.is_none() {
+                        land.message = "";
+                    }
+                }
+                108 if k == "mqtt" && land.target_failure(k) => {
+                    land.show_tls_check = !land.show_tls_check;
+                }
+                106 => {
+                    land.empty = true;
+                    land.message = "扫描失败，请刷新端口并检查访问权限"
+                }
+                107 => {
+                    land.message = "所选设备已消失，请重新枚举";
+                    land.empty = true;
+                }
+                110..=114 => {
+                    if let Some((idx, profile)) = land.recent.get(n - 110).cloned() {
+                        land.selected = idx;
+                        land.empty = false;
+                        land.query.clear();
+                        ui.searches.remove(k);
+                        ui.editors
+                            .insert((k, idx), Editor::new(k, idx, profile, window, cx));
+                        land.message = "已回填，尚未连接"
+                    }
+                }
+                104 if k == "ble" => land.set_ble_empty(!land.empty),
+                104 => {
+                    land.empty = !land.empty;
+                    land.selected = 0;
+                    if k == "uart" {
+                        land.message = if land.empty {
+                            "未发现可用串口，请检查数据线和驱动后重新扫描。"
+                        } else {
+                            ""
+                        };
+                        land.query.clear();
+                        ui.searches.remove(k);
+                    }
+                }
+                _ => {
+                    land.show_tls_check = false;
+                    land.selected = n;
+                    land.message = ""
+                }
+            }
+            cx.notify()
+        }))
+}
+fn result_count(count: usize) -> String {
+    if count == 1 {
+        "1 result".into()
+    } else {
+        format!("{count} results")
+    }
+}
+
+fn target_identity(detail: &str) -> &str {
+    // A port's sample settings are not the user's next-open profile.
+    detail
+        .rsplit_once(" · ")
+        .filter(|(_, v)| v.contains(" / "))
+        .map_or(detail, |(id, _)| id)
+}
+
+// Preserve Editor::new's tab order. The shared profile controls pair the editable
+// baud rate with its preset selector, even in the offline serial draft.
+fn landing_field_rows(kind: &str, target: usize) -> &'static [usize] {
+    match (kind, target) {
+        ("uart", _) | ("ble", 3) => &[],
+        ("ble", _) => &[1],    // timeout
+        ("tcp", _) => &[1, 2], // full address, then port / timeout
+        _ => &[2, 2],          // broker / port, client ID / keep alive
+    }
+}
+
+fn landing(
+    ui: &DeviceWorkspace,
+    k: &'static str,
+    t: &Tokens,
+    en: bool,
+    cx: &mut Cx<'_>,
+) -> AnyElement {
+    let pick = |k: &'static str, n: usize, label: &str, disabled: bool, cx: &mut Cx<'_>| {
+        pick(k, n, tr(en, label), disabled, cx)
+    };
+    let default = Default::default();
+    let l = ui.mock.land.get(k).unwrap_or(&default);
+    let busy = l.pending.is_some();
+    let title = match k {
+        "uart" => "连接串口",
+        "ble" => "扫描与连接",
+        "tcp" => "新建连接",
+        "mqtt" => "连接代理",
+        _ => "设备",
+    };
+    let (icon, list, summary) = match k {
+        "uart" => (
+            IconId::Uart,
+            ["本机端口", "Local ports"],
+            ["端口参数", "Port settings"],
+        ),
+        "ble" => (
+            IconId::Ble,
+            ["附近设备", "Nearby devices"],
+            ["设备详情", "Device details"],
+        ),
+        "tcp" => (
+            IconId::Tcp,
+            ["连接配置", "Profiles"],
+            ["端点设置", "Endpoint"],
+        ),
+        _ => (
+            IconId::Mqtt,
+            ["代理配置", "Broker profiles"],
+            ["代理详情", "Broker details"],
+        ),
+    };
+    let heading = |label: &str, icon| {
+        line()
+            .flex_shrink_0()
+            .child(Icon::new(icon).size(px(17.)).text_color(rgb(t.accent)))
+            .child(text(label, t.ink).font_weight(gpui_kit::FontWeight::SEMIBOLD))
+    };
+    let card = || {
+        col()
+            .border_1()
+            .border_color(rgb(t.line))
+            .bg(rgb(t.surface))
+            .rounded_lg()
+            .gap(px(14.))
+            .p(px(16.))
+            .min_w_0()
+    };
+    let compact = !ui.wide_ports;
+    let root = div()
+        .id(format!("device-discovery-{k}"))
+        .flex()
+        .flex_col()
+        .size_full()
+        .overflow_y_scroll()
+        .p_3()
+        .children(
+            (!compact && !matches!(k, "uart" | "ble"))
+                .then(|| heading(tr(en, title), icon).mb_3().flex_shrink_0()),
+        );
+    let mut bar = heading(list[en as usize], icon)
+        .gap(px(12.))
+        .child(div().flex_1());
+    if k == "uart" && !l.empty {
+        bar = uart_picker::picker(ui, en, busy, t, l.selected);
+    }
+    if matches!(k, "uart" | "ble") {
+        bar = bar.child(
+            pick(
+                k,
+                102,
+                if k == "uart" {
+                    if l.empty {
+                        "重新扫描"
+                    } else {
+                        "刷新端口"
+                    }
+                } else if l.scan {
+                    if en { "Pause scan" } else { "暂停扫描" }
+                } else if l.scan_paused() {
+                    if en { "Resume scan" } else { "继续扫描" }
+                } else {
+                    "扫描设备"
+                },
+                busy,
+                cx,
+            )
+            .h(px(34.)),
+        );
+    }
+    let more = ui.expanded_examples.get(k).copied().unwrap_or(false);
+    let mut examples = line().child(pick(
+        k,
+        104,
+        if l.empty {
+            "恢复列表"
+        } else if k == "ble" {
+            ["模拟零发现", "Simulate zero devices"][en as usize]
+        } else {
+            "模拟空列表"
+        },
+        busy,
+        cx,
+    ));
+    if k == "uart" {
+        examples = examples
+            .child(pick(k, 106, "扫描错误", busy, cx))
+            .child(pick(k, 107, "模拟移除", busy, cx));
+    }
+    let mut page = card().flex_1().min_w(px(332.)).child(bar);
+    if compact {
+        page = page.gap(px(12.));
+    }
+    if k == "ble" && l.scan_gen > 0 {
+        page = page.child(text(l.scan_label(en), t.ink_muted));
+    }
+    // Keep the denial and its recovery action together above the fold.
+    let target_failure = l.target_failure(k);
+    if (k == "uart" && l.empty) || target_failure {
+        let mut alert = line()
+            .flex_shrink_0()
+            .px_2()
+            .py_1()
+            .child(Icon::new(icon).size(px(16.)).text_color(rgb(t.danger)))
+            .child(text(tr(en, l.message), t.danger).flex_1().min_w_0());
+        if k == "mqtt" {
+            alert = alert.child(pick(
+                k,
+                108,
+                if l.show_tls_check {
+                    "收起检查"
+                } else {
+                    "检查证书"
+                },
+                false,
+                cx,
+            ));
+        }
+        page = page.child(alert);
+        if k == "mqtt" && l.show_tls_check {
+            // Read-only guidance for the rejected fixture, not a network inspection.
+            page = page.child(
+                col()
+                    .flex_shrink_0()
+                    .bg(rgb(t.background))
+                    .rounded_md()
+                    .p_2()
+                    .child(text(tr(en, "检查证书 · 只读模拟"), t.ink))
+                    .child(text(
+                        tr(
+                            en,
+                            "请核对代理地址和证书中的主机名。未建立连接，未发送凭据。",
+                        ),
+                        t.ink_muted,
+                    )),
+            );
+        }
+    }
+    if let Some(e) = ui.searches.get(k)
+        && k != "uart"
+    {
+        page = page.child(
+            profile_form::parameter_input(e)
+                .aria_label(tr(en, "搜索名称、端口或地址"))
+                .disabled(busy)
+                .cleanable(true),
+        )
+    }
+    let visible = |i: usize| k != "ble" || l.scan_gen == 0 || i < l.results;
+    let count = if l.empty {
+        0
+    } else {
+        targets(k)
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| visible(*i) && matches_query(t, &l.query))
+            .count()
+    };
+    let toggle = pick(
+        k,
+        103,
+        match (more, en) {
+            (true, true) => "Hide scenarios",
+            (true, false) => "收起示例",
+            (false, true) => "Scenarios",
+            (false, false) => "模拟示例",
+        },
+        busy,
+        cx,
+    )
+    .ghost()
+    .small();
+    let mut footer = line()
+        .flex_shrink_0()
+        .pt_2()
+        .border_t_1()
+        .border_color(rgb(t.line))
+        .child(text(
+            if en {
+                result_count(count)
+            } else {
+                format!("{count} 项")
+            },
+            t.ink_muted,
+        ))
+        .child(div().flex_1())
+        .child(toggle);
+    if more || (l.empty && !matches!(k, "uart" | "ble")) {
+        footer = footer.child(examples);
+    }
+    if !busy && count == 0 {
+        if k == "uart" && l.empty {
+            page = page.child(line().child(pick(
+                k,
+                105,
+                if en { "Reset defaults" } else { "恢复默认" },
+                false,
+                cx,
+            )));
+            if let Some(editor) = ui.editors.get(&(k, l.selected)) {
+                page = page.child(text(
+                    tr(en, "未选择串口 · 离线参数草稿 · 不建立连接"),
+                    t.ink,
+                ));
+                page = page.child(profile_form::editor_controls(
+                    editor, k, l.selected, busy, en, cx,
+                ));
+            }
+            return root
+                .child(page.flex_none().w_full().child(footer))
+                .into_any_element();
+        }
+        return root
+            .child(
+                page.w_full()
+                    .child(footer)
+                    .children((l.empty && !l.message.is_empty()).then(|| text(tr(en, l.message), t.danger)))
+                    .child(text(
+                        if k == "ble" && l.empty {
+                            [
+                                "模拟扫描未发现设备。请重新扫描或恢复示例列表。",
+                                "No devices found in this mock scan. Scan again or restore the demo list.",
+                            ][en as usize]
+                        } else if k == "ble" && l.scan {
+                            [
+                                "正在查找附近的匹配设备…",
+                                "Looking for matching devices nearby…",
+                            ][en as usize]
+                        } else if k == "ble" && l.scan_paused() && l.results == 0 {
+                            [
+                                "继续扫描以查找附近设备。",
+                                "Resume scanning to find nearby devices.",
+                            ][en as usize]
+                        } else if k == "ble" {
+                            [
+                                "未发现匹配设备，请重新扫描或清除筛选。",
+                                "No matching devices. Scan again or clear the filter.",
+                            ][en as usize]
+                        } else {
+                            tr(en, "未发现匹配目标，请刷新或重置筛选。")
+                        },
+                        t.ink_muted,
+                    )),
+            )
+            .into_any_element();
+    }
+    let spacing = if compact {
+        col().gap_1()
+    } else {
+        col().gap_3()
+    };
+    let mut rows = spacing.flex_shrink_0();
+    if k != "uart" {
+        rows = rows.child(
+            line()
+                .bg(rgb(t.background))
+                .rounded_md()
+                .px_2()
+                .py_1()
+                .child(text(
+                    if en {
+                        "Target / Device"
+                    } else {
+                        "目标 / 设备"
+                    },
+                    t.ink_muted,
+                ))
+                .child(div().flex_1())
+                .child(text(if en { "Status" } else { "状态" }, t.ink_muted).w(px(70.))),
+        );
+        for (i, target) in targets(k).iter().enumerate() {
+            if !visible(i) || !matches_query(target, &l.query) {
+                continue;
+            }
+            let identity = if compact {
+                div().flex().items_center().gap_2()
+            } else {
+                col().gap_1().items_start()
+            };
+            rows = rows.child(
+                line()
+                    .px_2()
+                    .py(px(t.density.padding(if compact { 2. } else { 8. })))
+                    .rounded_md()
+                    .bg(rgb(if l.selected == i {
+                        t.accent_soft
+                    } else {
+                        t.surface
+                    }))
+                    .child(Icon::new(icon).size(px(16.)).text_color(rgb(t.accent)))
+                    .child(
+                        identity
+                            .min_w_0()
+                            .flex_1()
+                            .child(pick(k, i, target.name, busy, cx).ghost().flex_shrink_0())
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(t.ink_muted))
+                                    .child(tr(en, target.detail)),
+                            ),
+                    )
+                    .child(
+                        text(
+                            if target.failure.is_some() {
+                                ["状态未知", "Unknown"][en as usize]
+                            } else {
+                                ["可用", "Available"][en as usize]
+                            },
+                            if target.failure.is_some() {
+                                t.warn
+                            } else {
+                                t.ok
+                            },
+                        )
+                        .w(px(70.)),
+                    ),
+            )
+        }
+    }
+    let target = &targets(k)[l.selected];
+    let mut details = if k == "uart" {
+        col().gap_3().flex_shrink_0()
+    } else {
+        card()
+            .w(px(394.))
+            .flex_shrink_0()
+            .child(
+                heading(summary[en as usize], IconId::Settings)
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(rgb(t.line)),
+            )
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(rgb(t.ink))
+                    .child(tr(en, target.name)),
+            )
+            .child(text(tr(en, target.detail), t.ink_muted))
+    };
+    let editor = ui.editors.get(&(k, l.selected));
+    if let Some(editor) = editor {
+        let mut remaining = editor.values.iter();
+        for &count in landing_field_rows(k, l.selected) {
+            let row = remaining.by_ref().take(count);
+            let mut fields = div().flex().w_full().gap(px(14.)).flex_shrink_0();
+            for (column, (label, e)) in row.enumerate() {
+                let caption = tr(en, label);
+                let mut field = col().min_w_0().flex_1().gap(px(6.));
+                if k == "mqtt" && column == 1 {
+                    field = field.flex_none().w(px(126.));
+                }
+                fields = fields.child(
+                    field.child(text(caption, t.ink_muted)).child(
+                        profile_form::parameter_input(e)
+                            .aria_label(caption)
+                            .disabled(busy),
+                    ),
+                );
+            }
+            details = details.child(fields);
+        }
+        if k != "ble" || l.selected == 3 {
+            details = details.child(profile_form::editor_controls(
+                editor, k, l.selected, busy, en, cx,
+            ));
+        }
+    }
+    if !l.recent.is_empty() {
+        let mut recent = line().child(text(tr(en, "最近 · 点击回填"), t.ink_muted));
+        for (i, (index, p)) in l.recent.iter().take(3).enumerate() {
+            let brief = match k {
+                "uart" => format!(
+                    "{} · {} / {}",
+                    targets(k)[*index].name,
+                    p.baud,
+                    p.frame_shorthand()
+                ),
+                "ble" => targets(k)[*index].name.to_owned(),
+                _ => format!("{}:{}", p.host, p.port),
+            };
+            recent = recent.child(pick(k, 110 + i, &brief, false, cx));
+        }
+        rows = rows.child(recent)
+    }
+    let msg = if busy {
+        "正在模拟连接…"
+    } else {
+        l.message
+    };
+    let action = if busy {
+        pick(k, 101, "取消连接", false, cx)
+    } else {
+        pick(
+            k,
+            100,
+            match (k, l.selected) {
+                ("tcp", 1) => "模拟开始监听",
+                ("mqtt" | "tcp", _) if target_failure => "模拟重试",
+                ("uart", _) => "模拟打开串口",
+                _ => "模拟连接",
+            },
+            !visible(l.selected) || !matches_query(target, &l.query),
+            cx,
+        )
+        .with_variant(ButtonVariant::Primary)
+    };
+    let action = action.h(px(34.));
+    let reset = pick(
+        k,
+        105,
+        if en { "Reset defaults" } else { "恢复默认" },
+        busy,
+        cx,
+    )
+    .h(px(34.));
+    let notice = (!target_failure && !msg.is_empty()).then(|| {
+        text(
+            tr(en, msg),
+            if busy || matches!(msg, "已刷新" | "已取消" | "已回填，尚未连接") {
+                t.ink_muted
+            } else {
+                t.danger
+            },
+        )
+    });
+    // The action row never scrolls with a tall editor or the discovery list.
+    let content = if k == "uart" {
+        page = page.flex_none().w_full().children(notice).child(details);
+        if !l.recent.is_empty() {
+            page = page.child(rows);
+        }
+        root.child(page.child(footer))
+    } else if compact {
+        root.child(
+            page.flex_none()
+                .w_full()
+                .children(notice)
+                .child(details.w_full())
+                .child(rows)
+                .child(footer),
+        )
+    } else {
+        root.child(
+            div()
+                .flex_grow(1.)
+                .flex_shrink_0()
+                .flex()
+                .flex_wrap()
+                .gap_3()
+                .w_full()
+                .child(page.child(rows).child(div().flex_1()).child(footer))
+                .child(details.children(notice)),
+        )
+    };
+    col()
+        .size_full()
+        .gap_0()
+        .child(content.flex_1().min_h_0())
+        .child(
+            line()
+                .flex_shrink_0()
+                .px_3()
+                .py_2()
+                .border_t_1()
+                .border_color(rgb(t.line))
+                .child(reset)
+                .child(div().flex_1())
+                .child(action),
+        )
+        .into_any_element()
+}
+fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) -> Button {
+    let (id, epoch) = (s.id, s.epoch);
+    let disabled =
+        disabled || (s.hardware && matches!(a, Action::Config | Action::Repeat | Action::Preview));
+    let button = Button::new(format!("terminal-{id}-{a:?}")).small();
+    let icon = match a {
+        Action::Pause => Some(if s.paused.is_some() {
+            IconId::Resume
+        } else {
+            IconId::Pause
+        }),
+        Action::Clear => Some(IconId::Clear),
+        Action::Find => Some(IconId::Search),
+        Action::Preview => Some(IconId::Export),
+        Action::Config => Some(IconId::Settings),
+        Action::Recorder => Some(IconId::Record),
+        Action::Send => Some(IconId::Send),
+        Action::HistoryList => Some(IconId::History),
+        Action::Repeat => Some(IconId::Loopback),
+        Action::Extra => Some(IconId::More),
+        Action::Connection if !s.online => Some(IconId::Retry),
+        _ => None,
+    };
+    let button = match icon {
+        Some(i) => {
+            let b = button
+                .accessibility_label(label.to_owned())
+                .tooltip(label.to_owned())
+                .child(Icon::new(i).size(px(15.)));
+            if matches!(a, Action::HistoryList | Action::Repeat) {
+                b.ghost().w(px(30.))
+            } else {
+                b.child(label.to_owned())
+            }
+        }
+        None => button.label(label.to_owned()),
+    };
+    button
+        .disabled(disabled)
+        .on_click(cx.listener(move |app, _, w, cx| {
+            app.console_action(id, epoch, a, w, cx);
+            cx.notify()
+        }))
+}
+fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
+    let mut content = col()
+        .p_4()
+        .bg(rgb(t.surface))
+        .border_1()
+        .border_color(rgb(t.line))
+        .rounded_lg()
+        .max_w(px(610.));
+    let b = |act, n: &str, off, cx: &mut Cx<'_>| action(s, act, tr(en, n), off, cx);
+    if s.panel == Some(Panel::Certificate) {
+        content = content
+            .child(text(tr(en, "检查证书 · 只读模拟"), t.ink))
+            .child(text(
+                format!("{}:{} · TLS", s.profile.host, s.profile.port),
+                t.ink,
+            ))
+            .child(text(tr(en, s.mqtt_tls_failure().unwrap_or("")), t.danger))
+            .child(text(
+                tr(
+                    en,
+                    "请核对代理地址和证书中的主机名。未建立连接，未发送凭据。",
+                ),
+                t.ink_muted,
+            ))
+            .child(b(Action::Dismiss, "返回收发", false, cx));
+    } else if s.panel == Some(Panel::Gatt) {
+        let (service, rx, tx) = if s.target == 1 {
+            ("FFE0", "FFE1", "FFE2")
+        } else {
+            ("FFF0", "FFF1", "FFF2")
+        };
+        let section = |title: String| {
+            text(title, t.ink)
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .px_2()
+                .py_1()
+                .bg(rgb(t.background))
+                .rounded_md()
+        };
+        content = content
+            .gap(px(14.))
+            .max_w(px(490.))
+            .child(text(
+                format!(
+                    "GATT · {} · MTU {} · {}",
+                    s.name(),
+                    s.mtu(),
+                    tr(en, "仅当前设备")
+                ),
+                t.ink,
+            ))
+            .child(section("180F   Battery Service".into()))
+            .child(
+                line()
+                    .child(text("2A19   Battery Level · Read only", t.ink))
+                    .child(div().flex_1())
+                    .child(text(
+                        if f.tools.read_battery {
+                            "0x57 · 87%"
+                        } else {
+                            tr(en, "未读取")
+                        },
+                        t.ok,
+                    ))
+                    .child(b(Action::Read, "读取", !s.online, cx)),
+            )
+            .child(section(format!("{service}   UART Service")))
+            .child(
+                profile_form::row()
+                    .items_end()
+                    .child(profile_form::field(
+                        &format!("{rx}   RX"),
+                        panel_selector(s, Field::Rx, en, cx),
+                    ))
+                    .child(
+                        b(
+                            Action::Notify,
+                            if s.notify {
+                                "取消订阅"
+                            } else {
+                                "订阅通知"
+                            },
+                            !s.online,
+                            cx,
+                        )
+                        .h(px(34.)),
+                    ),
+            )
+            .child(
+                profile_form::row()
+                    .child(profile_form::field(
+                        &format!("{tx}   TX"),
+                        panel_selector(s, Field::Route, en, cx),
+                    ))
+                    .child(profile_form::field(
+                        if en { "Write mode" } else { "写入方式" },
+                        panel_selector(s, Field::Write, en, cx),
+                    )),
+            )
+            .child(text(
+                format!(
+                    "{} · {} {} B",
+                    route_caption(s, en),
+                    tr(en, "单次最多"),
+                    s.mtu() - 3
+                ),
+                t.accent,
+            ))
+            .child(text(
+                tr(en, "Indicate 确认不代表业务应答。切换实例不发送数据。"),
+                t.ink_muted,
+            ))
+            .child(b(Action::Dismiss, "返回收发", false, cx));
+    } else if s.panel == Some(Panel::Subscriptions) {
+        let frame = content.max_h_full().min_h_0().child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    text(
+                        format!(
+                            "{} · {}",
+                            if en {
+                                "Subscriptions"
+                            } else {
+                                "订阅与确认"
+                            },
+                            s.name()
+                        ),
+                        t.ink,
+                    )
+                    .flex_1()
+                    .min_w_0()
+                    .truncate(),
+                )
+                .child(b(
+                    Action::Dismiss,
+                    if en {
+                        "Back to terminal"
+                    } else {
+                        "返回收发"
+                    },
+                    false,
+                    cx,
+                )),
+        );
+        let mut content_body = col()
+            .flex_shrink_0()
+            .child(Input::new(&f.filter).aria_label(tr(en, "订阅过滤器")))
+            .child(
+                line()
+                    .child(panel_selector(s, Field::Request, en, cx))
+                    .child(b(
+                        Action::Subscribe,
+                        if f.tools.editing.is_some() {
+                            "提交修改"
+                        } else {
+                            "订阅"
+                        },
+                        !s.online,
+                        cx,
+                    ))
+                    .children(
+                        f.tools
+                            .editing
+                            .map(|_| b(Action::CancelEdit, "取消修改", false, cx)),
+                    )
+                    .child(b(Action::Denied, "模拟未授权", !s.online, cx)),
+            );
+        content_body = content_body.child(text(
+            tr(en, "+ 独占一层，# 仅可独占末层；发布主题不能含 + 或 #。"),
+            t.ink_muted,
+        ));
+        let columns = |name: String, requested: String, granted: String, state: &str, color| {
+            line()
+                .child(
+                    div()
+                        .w(px(if en { 116. } else { 152. }))
+                        .truncate()
+                        .text_sm()
+                        .child(name),
+                )
+                .child(text(requested, t.ink_muted).w(px(62.)))
+                .child(text(granted, t.ink_muted).w(px(62.)))
+                .child(text(state, color).w(px(98.)))
+        };
+        content_body = content_body.child(
+            columns(
+                tr(en, "过滤器").into(),
+                tr(en, "请求").into(),
+                tr(en, "授予").into(),
+                "SUBACK",
+                t.ink_muted,
+            )
+            .bg(rgb(t.background)),
+        );
+        for (i, r) in s.subscriptions.iter().enumerate() {
+            let row = columns(
+                r.filter.clone(),
+                format!("QoS {}", r.requested),
+                r.granted.map_or("—".into(), |n| format!("QoS {n}")),
+                tr(en, r.status()),
+                if r.pending {
+                    t.warn
+                } else if r.granted.is_some() {
+                    t.ok
+                } else {
+                    t.danger
+                },
+            );
+            content_body = content_body.child(if r.pending {
+                row.child(b(Action::ConfirmSub(i), "模拟 SUBACK", !s.online, cx))
+            } else {
+                row.child(b(Action::EditFilter(i), "修改", !s.online, cx))
+                    .child(b(
+                        Action::Remove(i),
+                        if r.granted.is_some() {
+                            "退订"
+                        } else {
+                            "移除"
+                        },
+                        false,
+                        cx,
+                    ))
+            });
+        }
+        content_body = content_body
+            .child(text(tr(en, s.error), t.danger))
+            .child(text(
+                format!("{} · {} · QoS 1", tr(en, "在途消息"), s.applied),
+                t.ink,
+            ));
+        if let Some(id) = f.tools.ack_done {
+            content_body =
+                content_body.child(text(format!("#{id} {}", tr(en, "已收到 PUBACK")), t.ok));
+        }
+        if let Some(id) = f.tools.ack_pending {
+            content_body =
+                content_body.child(text(format!("#{id} {}", tr(en, "等待 PUBACK")), t.warn));
+        }
+        content_body = content_body
+            .child(
+                line()
+                    .child(b(
+                        Action::QueuePublish,
+                        "模拟发布 status",
+                        !s.online || f.tools.ack_pending.is_some(),
+                        cx,
+                    ))
+                    .child(b(
+                        Action::Acknowledge,
+                        "模拟 PUBACK",
+                        f.tools.ack_pending.is_none(),
+                        cx,
+                    )),
+            )
+            .child(text(
+                tr(en, "代理确认不代表应用已处理。QoS 0 不等待 PUBACK。"),
+                t.ink_muted,
+            ));
+        // Scroll one intrinsic-height column, not the header or the individual rows.
+        content = frame.child(
+            div()
+                .id(("mqtt-subscription-body", s.id))
+                .w_full()
+                .min_h_0()
+                .overflow_y_scroll()
+                .py_1()
+                .child(content_body),
+        );
+    } else if s.panel == Some(Panel::Config) {
+        use gpui_kit::component::{scroll::ScrollableElement, tooltip::Tooltip};
+        let serial = s.kind == "uart" || (s.kind == "ble" && !s.native_ble());
+        // Protect the entire card (padding included), not its full-width centering
+        // wrapper. Wheel events still reach the viewport on short windows.
+        content = content
+            .max_w(px(590.))
+            .px(px(16.))
+            .py(px(12.))
+            .gap(px(10.))
+            .max_h_full()
+            .min_h_0()
+            .block_mouse_except_scroll();
+        let (field, note) = match s.kind {
+            "uart" => (
+                "波特率 · 1–4000000",
+                "1.5 停止位仅支持 5 数据位 · 硬件流控接管 RTS",
+            ),
+            "ble" if s.native_ble() => (
+                "连接超时 · 1–120 秒",
+                "GATT · 按服务与特征实例选择读写，重连后重新发现",
+            ),
+            "ble" => ("控制串口波特率", "AT 命令 · CRLF · 异步事件独立显示"),
+            "tcp" => ("端口 · 1–65535", "分帧仅影响接收显示 · 不自动补发"),
+            _ => (
+                "发布主题 · 不允许通配符",
+                "TLS 证书与主机名校验 · 身份凭据 ••••••",
+            ),
+        };
+        let field = tr(en, field);
+        let mut hint = tr(en, note).to_string();
+        if serial {
+            hint = format!(
+                "{field} · {}{} / {}\n{hint}\n{}",
+                tr(en, "当前："),
+                s.applied,
+                s.profile.frame_shorthand(),
+                tr(en, "流控与分帧 · LF 最大 4096 B · 切换分帧清除半帧")
+            );
+        }
+        content = content.child(
+            line()
+                .justify_between()
+                .flex_shrink_0()
+                .gap(px(14.))
+                .child(
+                    text(
+                        format!(
+                            "{}  /  {}  ·  {}",
+                            tr(en, "参数"),
+                            s.kind.to_uppercase(),
+                            tr(en, s.name())
+                        ),
+                        t.ink,
+                    )
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .id(("parameter-summary", s.id))
+                    .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx)),
+                )
+                .child(
+                    b(
+                        Action::Advanced,
+                        if f.tools.advanced {
+                            "返回基础参数"
+                        } else {
+                            "高级参数"
+                        },
+                        false,
+                        cx,
+                    )
+                    .ghost()
+                    .h(px(34.)),
+                ),
+        );
+        let mut body = col().flex_none().gap(px(12.));
+        if !serial {
+            body = body.child(
+                col()
+                    .gap(px(4.))
+                    .child(text(
+                        if targets(s.kind)[s.target].failure.is_some() {
+                            tr(en, "配置草稿 · 未建立连接")
+                        } else {
+                            tr(en, targets(s.kind)[s.target].detail)
+                        },
+                        t.ink_muted,
+                    ))
+                    .child(text(
+                        match s.kind {
+                            "tcp" => format!(
+                                "{}:{} · {} {} s · {}",
+                                s.profile.host,
+                                s.profile.port,
+                                tr(en, "超时"),
+                                s.profile.seconds,
+                                tr(en, &s.profile.caption(OptionKey::Keepalive))
+                            ),
+                            "mqtt" => format!(
+                                "{}:{} · {} · {} {} s · {}",
+                                s.profile.host,
+                                s.profile.port,
+                                s.profile.client,
+                                tr(en, "心跳"),
+                                s.profile.seconds,
+                                tr(en, &s.profile.caption(OptionKey::Tls))
+                            ),
+                            _ => tr(en, note).to_owned(),
+                        },
+                        t.ink_muted,
+                    ))
+                    .child(text(
+                        format!("{field}    {}{}", tr(en, "当前："), s.applied),
+                        t.ink,
+                    )),
+            );
+            body = body.child(profile_form::parameter_input(&f.config).aria_label(field));
+        }
+        if serial || (f.tools.advanced && !s.native_ble()) {
+            body = body.child(profile_form::session_controls(s, f, en, cx));
+        }
+        if f.tools.advanced && !serial {
+            let section = col()
+                .gap(px(10.))
+                .border_t_1()
+                .border_color(rgb(t.line))
+                .pt(px(12.));
+            body = body.child(match s.kind {
+                "ble" if s.native_ble() => section
+                    .child(text(
+                        format!(
+                            "{} · MTU {} · {} {} B · {}",
+                            tr(en, "写入与通知"),
+                            s.mtu(),
+                            tr(en, "单次上限"),
+                            s.mtu() - 3,
+                            tr(en, "PHY 由系统管理")
+                        ),
+                        t.accent,
+                    ))
+                    .child(
+                        profile_form::row()
+                            .child(profile_form::field(
+                                if en { "Write mode" } else { "写入方式" },
+                                panel_selector(s, Field::StageWrite(f.tools.command), en, cx),
+                            ))
+                            .child(profile_form::field(
+                                if en {
+                                    "Notification mode"
+                                } else {
+                                    "通知方式"
+                                },
+                                panel_selector(s, Field::StageRx(f.tools.indicate), en, cx),
+                            )),
+                    ),
+                "mqtt" => section
+                    .child(text(
+                        tr(en, "身份与 TLS · 系统凭据引用 · 不记录密码或私钥"),
+                        t.accent,
+                    ))
+                    .child(text(
+                        if s.staged.tls {
+                            tr(en, "证书链与主机名校验 · 系统信任库")
+                        } else {
+                            tr(en, "明文模式不可携带身份凭据")
+                        },
+                        t.warn,
+                    )),
+                "tcp" => section
+                    .child(text(
+                        tr(en, "超时与分帧 · LF 最大 4096 B · 原始块保留读取边界"),
+                        t.accent,
+                    ))
+                    .child(text(
+                        tr(en, "TCP 读取边界不是消息边界，断线不补发。"),
+                        t.ink_muted,
+                    )),
+                _ => section,
+            });
+        }
+        content = content.child(
+            div()
+                .id(("parameter-body", s.id))
+                .min_h_0()
+                .w_full()
+                .py_1()
+                .child(body)
+                .overflow_y_scrollbar(),
+        );
+        if let Some(notice) = s.config_notice() {
+            content = content.child(text(tr(en, notice), t.danger));
+        }
+        content = content.child(
+            line()
+                .justify_end()
+                .flex_shrink_0()
+                .gap(px(14.))
+                .border_t_1()
+                .border_color(rgb(t.line))
+                .pt(px(8.))
+                .child(
+                    b(
+                        Action::Dismiss,
+                        if s.discard { "确认放弃" } else { "取消" },
+                        false,
+                        cx,
+                    )
+                    .h(px(34.)),
+                )
+                .child(
+                    b(Action::Apply, "应用模拟参数", !s.online, cx)
+                        .h(px(34.))
+                        .with_variant(ButtonVariant::Primary),
+                ),
+        );
+    } else if let Some(capture) = &f.capture {
+        content = content.child(capture.panel(s, t, en, cx));
+    } else {
+        let r = &s.recording;
+        content = content
+            .child(text(
+                format!(
+                    "{}  /  {} · RX + TX",
+                    if en { "Live recording" } else { "实时记录" },
+                    s.name()
+                ),
+                t.ink,
+            ))
+            .child(text(
+                tr(en, "仅模拟，不写磁盘。原始数据和文本可能包含敏感内容。").to_owned(),
+                t.warn,
+            ));
+        for (i, sink) in r.sinks.iter().enumerate() {
+            let format = if i == 0 {
+                "原始（二进制） .bin + .idx"
+            } else {
+                "字符串（UTF-8） .txt"
+            };
+            content = content.child(
+                line()
+                    .child({
+                        let id = s.id;
+                        let epoch = s.epoch;
+                        Checkbox::new(format!("rec-{id}-{i}"))
+                            .label(tr(en, format))
+                            .checked(sink.selected)
+                            .disabled(r.locked())
+                            .on_change(cx.listener(move |app, _, w, cx| {
+                                app.devices_ui.action(id, epoch, Action::Choose(i), w, cx);
+                                cx.notify();
+                            }))
+                    })
+                    .child(text(
+                        format!(
+                            "{:.2} KiB · 段 {} · 确认 #{}",
+                            sink.bytes as f64 / 1024.,
+                            sink.segment,
+                            sink.synced
+                        ),
+                        t.ink_muted,
+                    )),
+            );
+            if let Some(err) = sink.failure {
+                content = content.child(text(format!("{format}：{err}，存在缺口"), t.danger))
+            }
+        }
+        content = content.child(text(
+            tr(en, "目标目录 · 运行时锁定").to_owned(),
+            t.ink_muted,
+        ));
+        if r.locked() {
+            content = content.child(text(r.folder.clone(), t.ink))
+        } else {
+            content = content.child(Input::new(&f.folder).aria_label("目标目录"))
+        }
+        if !r.locked() {
+            content = content.child(
+                line()
+                    .child(b(Action::Preflight, r.preflight_label(), false, cx))
+                    .child(text(
+                        if r.preflight > 0 {
+                            "未创建任何输出"
+                        } else {
+                            "仅模拟预检"
+                        },
+                        t.ink_muted,
+                    )),
+            );
+        }
+        if r.phase == Phase::Live {
+            content = content.child(
+                line()
+                    .child(b(
+                        Action::Fault(Some(0)),
+                        "BIN 故障",
+                        !r.sinks[0].selected,
+                        cx,
+                    ))
+                    .child(b(
+                        Action::Fault(Some(1)),
+                        "TXT 过载",
+                        !r.sinks[1].selected,
+                        cx,
+                    ))
+                    .child(b(Action::Fault(None), "磁盘满", false, cx))
+                    .child(b(Action::SaveFail, "同步失败", false, cx)),
+            )
+        }
+        if r.close_requested {
+            content = content.child(text(
+                "停止并完成收尾后，请再次关闭会话。取消不会停止记录。",
+                t.warn,
+            ))
+        }
+        content = content
+            .child(text(
+                r.summary(en),
+                if r.sync_fault { t.danger } else { t.ink },
+            ))
+            .child(text(s.error, t.danger))
+            .child(
+                line()
+                    .child(b(
+                        Action::Dismiss,
+                        if r.close_requested {
+                            "取消关闭"
+                        } else {
+                            "返回会话"
+                        },
+                        false,
+                        cx,
+                    ))
+                    .child(
+                        b(
+                            Action::Record,
+                            if r.sync_fault {
+                                "重试同步"
+                            } else if r.locked() {
+                                "停止记录"
+                            } else {
+                                "开始记录"
+                            },
+                            r.phase == Phase::Draining
+                                || (!r.locked()
+                                    && (!s.online || !r.sinks.iter().any(|o| o.selected))),
+                            cx,
+                        )
+                        .with_variant(ButtonVariant::Primary),
+                    ),
+            );
+    }
+    let modal = f.modal_focus.clone();
+    let dialog = div()
+        .track_focus(&f.modal_focus)
+        .tab_group()
+        .capture_key_down(move |e, window, cx| {
+            if e.keystroke.key == "tab" {
+                cx.stop_propagation();
+                for _ in 0..96 {
+                    if e.keystroke.modifiers.shift {
+                        window.focus_prev(cx)
+                    } else {
+                        window.focus_next(cx)
+                    }
+                    if modal.contains_focused(window, cx) {
+                        return;
+                    }
+                }
+                window.focus(&modal, cx)
+            }
+        })
+        .w_full()
+        .flex()
+        .justify_center()
+        .pt_3()
+        .child(content);
+    if matches!(s.panel, Some(Panel::Subscriptions | Panel::Config)) {
+        dialog.h_full().items_start()
+    } else {
+        dialog
+    }
+    .into_any_element()
+}
+
+fn current_row(s: &Session, i: usize) -> Option<&super::device_mock::Line> {
+    match &s.paused {
+        Some(v) => v.get(i),
+        None => s.lines.get(i),
+    }
+}
+fn log_filter(s: &Session, query: &str) -> Option<Vec<usize>> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() && !s.rx_only {
+        return None;
+    }
+    let count = s.paused.as_ref().map_or(s.lines.len(), Vec::len);
+    let compact = q.replace(' ', "");
+    let bytes = if compact.len() >= 2
+        && compact.len().is_multiple_of(2)
+        && compact.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        (0..compact.len())
+            .step_by(2)
+            .filter_map(|i| u8::from_str_radix(&compact[i..i + 2], 16).ok())
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    Some(
+        (0..count)
+            .filter(|&i| {
+                current_row(s, i).is_some_and(|r| {
+                    if s.rx_only && r.tx {
+                        return false;
+                    }
+                    if q == "tx" || q == "rx" {
+                        return r.tx == (q == "tx");
+                    }
+                    q.is_empty()
+                        || r.route.to_ascii_lowercase().contains(&q)
+                        || r.data
+                            .windows(q.len())
+                            .any(|chunk| chunk.eq_ignore_ascii_case(q.as_bytes()))
+                        || (!bytes.is_empty()
+                            && r.data.windows(bytes.len()).any(|chunk| chunk == bytes))
+                })
+            })
+            .collect(),
+    )
+}
+// Only a bounded preview is retained: no file picker, disk writes or clipboard.
+fn export_sample(s: &Session, query: &str) -> (usize, String) {
+    let rows = log_filter(s, query);
+    let count = rows.as_ref().map_or_else(
+        || s.paused.as_ref().map_or(s.lines.len(), Vec::len),
+        Vec::len,
+    );
+    let sample = if count == 0 {
+        String::new()
+    } else {
+        let index = rows.as_ref().map_or(0, |rows| rows[0]);
+        current_row(s, index)
+            .map(|row| {
+                let hex = row
+                    .data
+                    .iter()
+                    .take(12)
+                    .map(|v| format!("{v:02X}"))
+                    .collect::<String>();
+                format!(
+                    "seq,ms,dir,hex  ·  {},{},{},{}{}",
+                    row.seq,
+                    row.time,
+                    if row.tx { "TX" } else { "RX" },
+                    hex,
+                    if row.data.len() > 12 { "…" } else { "" }
+                )
+            })
+            .unwrap_or_default()
+    };
+    (count, sample)
+}
+/// Use the same session and epoch guard as toolbar actions.
+// gpui-kit Small textarea: 2 px inset and 1 px border on each side.
+// Keep the editor on its intrinsic auto-grow path, never pin its current height.
+const COMPOSER_MAX_ROWS: usize = 6;
+/// Typography follows applied settings for open tabs without replacing the editors.
+struct TerminalType {
+    family: gpui_kit::SharedString,
+    size: f32,
+    line: f32,
+}
+fn selected_mono(index: usize) -> Option<&'static str> {
+    match index {
+        0 => Some("Cascadia Mono"),
+        1 => Some("Consolas"),
+        _ => None,
+    }
+}
+fn terminal_line(size: u8) -> f32 {
+    (f32::from(size) * 1.4).ceil().max(24.)
+}
+impl TerminalType {
+    fn applied(prefs: &crate::pages::settings::Preferences, cx: &Cx<'_>) -> Self {
+        use gpui_kit::component::theme::ActiveTheme;
+        let v = prefs.applied();
+        // Follow gpui-component's missing-family fallback probe, not a localized name list.
+        let family = selected_mono(v.font)
+            .filter(|name| {
+                let ts = cx.text_system();
+                ts.resolve_font(&gpui_kit::font(*name))
+                    != ts.resolve_font(&gpui_kit::font("__JanusMissingMono__"))
+            })
+            .map(gpui_kit::SharedString::from)
+            .unwrap_or_else(|| cx.theme().mono_font_family.clone());
+        Self {
+            family,
+            size: v.terminal_size.into(),
+            line: terminal_line(v.terminal_size),
+        }
+    }
+}
+
+const LOG_VIEWPORT_MIN: f32 = 96.;
+
+fn composer_limit(lh: f32, log_height: f32, input_height: f32) -> usize {
+    let room = (log_height + input_height - LOG_VIEWPORT_MIN - composer_height(lh, 1)).max(0.);
+    (1 + (room / lh).floor() as usize).min(COMPOSER_MAX_ROWS)
+}
+
+const fn composer_height(lh: f32, rows: usize) -> f32 {
+    let visible = if rows == 0 {
+        1
+    } else if rows > COMPOSER_MAX_ROWS {
+        COMPOSER_MAX_ROWS
+    } else {
+        rows
+    };
+    lh * visible as f32 + 2. * (2. + 1.)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Field {
+    Route,
+    Write,
+    Rx,
+    StageWrite(bool),
+    StageRx(bool),
+    Display,
+    Request,
+    Publish,
+}
+
+// The covered terminal and its dialog may contain the same field. Keep
+// separate state and require the originating surface to still be active.
+fn selector(s: &Session, field: Field, en: bool, cx: &mut Cx<'_>) -> AnyElement {
+    session_choice(s, field, None, en, cx)
+}
+fn panel_selector(s: &Session, field: Field, en: bool, cx: &mut Cx<'_>) -> AnyElement {
+    session_choice(s, field, s.panel, en, cx)
+}
+fn session_choice(
+    s: &Session,
+    field: Field,
+    panel: Option<Panel>,
+    en: bool,
+    cx: &mut Cx<'_>,
+) -> AnyElement {
+    let (key, label, value, blocked, options): (_, _, String, _, Vec<(String, Action)>) =
+        match field {
+            Field::Route => (
+                "route",
+                if s.listener() {
+                    if en { "Peer" } else { "对端" }
+                } else {
+                    if en { "Write target" } else { "写入目标" }
+                },
+                route_caption(s, en),
+                !s.online || (s.listener() && s.peer_count() == 0),
+                (1..=2)
+                    .filter(|&i| !s.listener() || s.peer_connected(i))
+                    .map(|i| {
+                        (
+                            s.route_option(i),
+                            if s.listener() {
+                                Action::Peer(i)
+                            } else {
+                                Action::Instance(i)
+                            },
+                        )
+                    })
+                    .collect(),
+            ),
+            Field::Write | Field::StageWrite(_) => {
+                let (command, action): (_, fn(bool) -> Action) = match field {
+                    Field::StageWrite(v) => (v, Action::StageCommand),
+                    _ => (s.command, Action::SetWrite),
+                };
+                (
+                    "write",
+                    if en { "Write mode" } else { "写入方式" },
+                    if command { "Command" } else { "Request" }.into(),
+                    !s.online || !matches!(s.route, 1 | 2),
+                    vec![
+                        ("Request".into(), action(false)),
+                        ("Command".into(), action(true)),
+                    ],
+                )
+            }
+            Field::Rx | Field::StageRx(_) => {
+                let (indicate, action): (_, fn(bool) -> Action) = match field {
+                    Field::StageRx(v) => (v, Action::StageIndicate),
+                    _ => (s.indicate, Action::SetRx),
+                };
+                (
+                    "rx",
+                    if s.notify {
+                        if en {
+                            "Unsubscribe before changing mode"
+                        } else {
+                            "请先取消订阅再更改模式"
+                        }
+                    } else if en {
+                        "Notification mode"
+                    } else {
+                        "通知方式"
+                    },
+                    if indicate { "Indicate" } else { "Notify" }.into(),
+                    !s.online || s.notify,
+                    vec![
+                        ("Notify".into(), action(false)),
+                        ("Indicate".into(), action(true)),
+                    ],
+                )
+            }
+            Field::Display => {
+                let plain = if en { "Text" } else { "文本" };
+                (
+                    "display",
+                    if en { "Display" } else { "显示格式" },
+                    if s.display_hex { "HEX" } else { plain }.into(),
+                    false,
+                    vec![
+                        (plain.into(), Action::Display(false)),
+                        ("HEX".into(), Action::Display(true)),
+                    ],
+                )
+            }
+            Field::Request | Field::Publish => {
+                let request = matches!(field, Field::Request);
+                let label = match (request, en) {
+                    (true, true) => "Sub QoS",
+                    (true, false) => "请求 QoS",
+                    (false, true) => "Pub QoS",
+                    (false, false) => "发布 QoS",
+                };
+                let level = if request {
+                    s.request_qos
+                } else {
+                    s.publish_qos
+                };
+                (
+                    if request { "request" } else { "publish" },
+                    label,
+                    format!("{label} {level}"),
+                    !s.online,
+                    (0..=2)
+                        .map(|q| {
+                            (
+                                format!("{label} {q}"),
+                                if request {
+                                    Action::RequestQos(q)
+                                } else {
+                                    Action::PublishQos(q)
+                                },
+                            )
+                        })
+                        .collect(),
+                )
+            }
+        };
+    let compact = match (panel, field) {
+        (Some(Panel::Gatt | Panel::Config), _) => None,
+        (_, Field::Route) => Some((180., 28.)),
+        (_, Field::Display) => Some((82., 28.)),
+        _ => Some((118., 28.)),
+    };
+    profile_form::session_select(
+        s, panel, key, label, value, options, blocked, en, compact, cx,
+    )
+}
+
+fn send_selector(s: &Session, lh: f32, endings: bool, en: bool, cx: &mut Cx<'_>) -> AnyElement {
+    let (key, label, values, current) = if endings {
+        (
+            "ending",
+            if en {
+                "Send line ending"
+            } else {
+                "发送行尾"
+            },
+            vec![if en { "None" } else { "无" }, "LF", "CR", "CRLF"],
+            s.eol,
+        )
+    } else {
+        (
+            "format",
+            if en { "Send format" } else { "发送格式" },
+            vec![if en { "Text" } else { "文本" }, "HEX"],
+            usize::from(s.send_hex),
+        )
+    };
+    // HEX temporarily suppresses EOL without mutating the remembered text choice.
+    let blocked = endings && s.send_hex;
+    let label = if blocked {
+        if en {
+            "HEX sends exact bytes without a line ending"
+        } else {
+            "HEX 按字节发送，不追加行尾"
+        }
+    } else {
+        label
+    };
+    let value = values[if blocked { 0 } else { current }].to_string();
+    let options = values
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| {
+            (
+                name.to_owned(),
+                if endings {
+                    Action::Eol(i)
+                } else {
+                    Action::Format(i == 1)
+                },
+            )
+        })
+        .collect();
+    let width = if endings { 86. } else { 78. };
+    profile_form::session_select(
+        s,
+        None,
+        key,
+        label,
+        value,
+        options,
+        blocked,
+        en,
+        Some((width, composer_height(lh, 1))),
+        cx,
+    )
+}
+#[path = "live_log.rs"]
+mod live_log;
+#[cfg(test)]
+use live_log::log_text;
+// Every optional row shares the header inset. Wrap groups before splitting
+// related controls, and let the session scroll rather than squeezing the log.
+fn terminal_row() -> Div {
+    line().px_3().pb_2().gap_x_3().gap_y_2().flex_shrink_0()
+}
+
+fn control_group() -> Div {
+    line().flex_shrink_0().max_w_full()
+}
+
+fn route_caption(s: &Session, en: bool) -> String {
+    if s.listener() && !s.peer_connected(s.route) {
+        return match (s.peer_count() > 0, en) {
+            (true, true) => "Select peer",
+            (true, false) => "选择对端",
+            (false, true) => "No peer",
+            (false, false) => "无对端",
+        }
+        .into();
+    }
+    let label = s.route_label();
+    if !en {
+        return label;
+    }
+    match label.as_str() {
+        "等待 GATT" => "Waiting for GATT".into(),
+        "180F / 2A19 · 只读" => "180F / 2A19 · Read only".into(),
+        _ => label,
+    }
+}
+
+fn connection_action(s: &Session) -> &'static str {
+    match (s.listener(), s.online) {
+        (true, true) => "停止监听",
+        (true, false) => "重新监听",
+        (false, true) => "断开",
+        (false, false) => "重连",
+    }
+}
+
+#[path = "status_config.rs"]
+mod status_config;
+
+fn peer_summary(s: &Session, en: bool) -> String {
+    if !s.listener() || !s.online {
+        return String::new();
+    }
+    let count = s.peer_count();
+    if en {
+        format!(" · {count} {}", if count == 1 { "peer" } else { "peers" })
+    } else {
+        format!(" · {count} 个对端")
+    }
+}
+
+type NativeBox = gpui_kit::Bounds<gpui_kit::Pixels>;
+type ComposerProbe = std::rc::Rc<std::cell::Cell<Option<(NativeBox, NativeBox)>>>;
+
+fn terminal(
+    typography: TerminalType,
+    s: &Session,
+    f: &Fields,
+    t: &Tokens,
+    en: bool,
+    probe: Option<&ComposerProbe>,
+    cx: &mut Cx<'_>,
+) -> AnyElement {
+    let b = |act, n: &str, off, cx: &mut Cx<'_>| action(s, act, tr(en, n), off, cx);
+    let tool = |act, n: &str, off, cx: &mut Cx<'_>| b(act, n, off, cx).h(px(28.));
+    let bar = terminal_row()
+        .pt_2()
+        .child(
+            control_group()
+                .child(
+                    Icon::new(IconId::Terminal)
+                        .size(px(16.))
+                        .text_color(rgb(t.accent)),
+                )
+                .child(
+                    text(
+                        if s.paused.is_some() && s.online {
+                            tr(en, "显示暂停 · 仍在接收").to_owned()
+                        } else if s.kind == "ble" && !s.native_ble() {
+                            let state = match (s.online, en) {
+                                (true, true) => "Open",
+                                (false, true) => "Closed",
+                                (true, false) => "已打开",
+                                (false, false) => "已关闭",
+                            };
+                            format!(
+                                "AT · {state} · {} {}",
+                                s.applied,
+                                s.profile.frame_shorthand()
+                            )
+                        } else {
+                            tr(en, "收发记录").to_owned()
+                        },
+                        t.ink,
+                    )
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD),
+                ),
+        )
+        .child(div().flex_1())
+        .child(
+            control_group()
+                .child(tool(
+                    Action::Recorder,
+                    f.capture.as_ref().map_or("记录", |r| r.label(en)),
+                    false,
+                    cx,
+                ))
+                .child(
+                    tool(
+                        Action::Pause,
+                        if s.paused.is_some() {
+                            "继续显示"
+                        } else {
+                            "暂停显示"
+                        },
+                        false,
+                        cx,
+                    )
+                    .ghost(),
+                )
+                .child(tool(Action::Clear, "清屏", false, cx).ghost()),
+        )
+        .child(
+            control_group()
+                .child(
+                    tool(
+                        Action::Find,
+                        match (en, f.tools.finding) {
+                            (true, false) => "Find",
+                            (true, true) => "Close find",
+                            (false, true) => "收起查找",
+                            _ => "查找",
+                        },
+                        false,
+                        cx,
+                    )
+                    .ghost(),
+                )
+                .child(
+                    tool(
+                        Action::Preview,
+                        if en { "Export" } else { "导出" },
+                        false,
+                        cx,
+                    )
+                    .ghost(),
+                )
+                .child(
+                    tool(
+                        Action::Extra,
+                        if s.extras {
+                            "收起选项"
+                        } else {
+                            "显示选项"
+                        },
+                        false,
+                        cx,
+                    )
+                    .ghost(),
+                ),
+        )
+        .child(
+            control_group()
+                .gap_x(px(12.))
+                .child(tool(Action::Config, "参数", false, cx))
+                .child(tool(
+                    Action::Connection,
+                    connection_action(s),
+                    s.disconnect_after_flush,
+                    cx,
+                )),
+        );
+    let card = || {
+        col()
+            .gap_0()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(t.line))
+            .bg(rgb(t.surface))
+    };
+    // Budget the composer before the log. A zero flex basis keeps intrinsic
+    // Textarea measurements from forcing the send row outside the shell.
+    let mut page = card().flex_1().min_h_0().child(bar);
+    if f.tools.finding {
+        let count = f.log.matches;
+        page = page.child(
+            terminal_row()
+                .child(
+                    div().flex_1().child(
+                        Input::new(&f.query)
+                            .aria_label("查找收发记录")
+                            .cleanable(true),
+                    ),
+                )
+                .child(text(
+                    if en {
+                        result_count(count)
+                    } else {
+                        format!("{count} 条匹配")
+                    },
+                    t.ink_muted,
+                )),
+        );
+    }
+    if let Some((n, sample)) = &f.tools.snapshot {
+        page = page.child(
+            terminal_row()
+                .child(text(
+                    if en {
+                        format!("CSV preview · {n} rows · No file written")
+                    } else {
+                        format!("CSV 快照预览 · {n} 条 · 未写文件")
+                    },
+                    t.accent,
+                ))
+                .child(div().flex_1().text_xs().truncate().child(sample.clone()))
+                .child(
+                    tool(
+                        Action::ClosePreview,
+                        if en { "Close" } else { "关闭" },
+                        false,
+                        cx,
+                    )
+                    .ghost(),
+                ),
+        );
+    }
+    if s.extras {
+        let (id, epoch) = (s.id, s.epoch);
+        let toggle = |act: Action, label: &'static str, checked: bool, cx: &mut Cx<'_>| {
+            Checkbox::new(format!("log-{id}-{act:?}"))
+                .label(tr(en, label))
+                .checked(checked)
+                .on_change(cx.listener(move |app, _, w, cx| {
+                    app.devices_ui.action(id, epoch, act, w, cx);
+                    cx.notify();
+                }))
+        };
+        page = page.child(
+            terminal_row()
+                .child(
+                    control_group()
+                        .child(tool(Action::Latest, "最新", false, cx).ghost())
+                        .child(selector(s, Field::Display, en, cx)),
+                )
+                .child(
+                    control_group()
+                        .child(toggle(Action::Stamp, "显示时间", s.stamp, cx))
+                        .child(toggle(Action::Scope, "仅接收", s.rx_only, cx)),
+                )
+                .child(
+                    control_group()
+                        .child(tool(
+                            Action::Wrap,
+                            if s.wrap {
+                                "换行：开"
+                            } else {
+                                "换行：关"
+                            },
+                            false,
+                            cx,
+                        ))
+                        .child(tool(
+                            Action::Follow,
+                            if s.scroll {
+                                "跟随：开"
+                            } else {
+                                "跟随：关"
+                            },
+                            false,
+                            cx,
+                        )),
+                )
+                .children((!s.hardware).then(|| {
+                    control_group()
+                        .child(tool(
+                            Action::Timeout,
+                            if s.simulate_timeout {
+                                "取消模拟超时"
+                            } else {
+                                "模拟发送超时"
+                            },
+                            !s.online,
+                            cx,
+                        ))
+                        .child(tool(Action::Lost, "模拟掉线", !s.online, cx))
+                })),
+        );
+    }
+    if s.native_ble() || s.listener() {
+        let mut routes =
+            terminal_row().child(control_group().child(selector(s, Field::Route, en, cx)));
+        if s.native_ble() {
+            let unready = s.route == 0 || !s.online;
+            routes = routes
+                .child(
+                    control_group()
+                        .child(tool(Action::Gatt, "GATT", !s.online, cx))
+                        .child(tool(Action::Read, "读 2A19", unready, cx))
+                        .child(selector(s, Field::Write, en, cx)),
+                )
+                .child(
+                    control_group()
+                        .child(selector(s, Field::Rx, en, cx))
+                        .child(tool(
+                            Action::Notify,
+                            if s.notify {
+                                "取消订阅"
+                            } else {
+                                "订阅通知"
+                            },
+                            !s.online,
+                            cx,
+                        )),
+                )
+                .child(text(
+                    format!(
+                        "MTU {} · PHY {}",
+                        s.mtu(),
+                        if en { "unknown" } else { "未知" }
+                    ),
+                    t.ink_muted,
+                ));
+        } else {
+            routes = routes.child(tool(
+                Action::PeerGone,
+                "模拟对端断开",
+                !s.peer_connected(s.route),
+                cx,
+            ))
+        }
+        page = page.child(routes);
+    } else if s.kind == "mqtt" {
+        page =
+            page.child(
+                terminal_row()
+                    .child(
+                        control_group()
+                            .child(text(if en { "Filter" } else { "过滤器" }, t.ink_muted))
+                            .child(div().w(px(190.)).children(
+                                s.panel.is_none().then(|| {
+                                    Input::new(&f.filter).aria_label(tr(en, "订阅过滤器"))
+                                }),
+                            )),
+                    )
+                    .child(
+                        control_group()
+                            .child(tool(
+                                Action::Subscriptions,
+                                if en {
+                                    "Subscriptions"
+                                } else {
+                                    "订阅与确认"
+                                },
+                                !s.online,
+                                cx,
+                            ))
+                            .child(selector(s, Field::Request, en, cx))
+                            .child(tool(Action::Subscribe, "订阅", !s.online, cx))
+                            .child(tool(Action::Denied, "拒绝示例", !s.online, cx)),
+                    )
+                    .child(
+                        control_group()
+                            .child(selector(s, Field::Publish, en, cx))
+                            .child(tool(
+                                Action::Retain,
+                                if s.retain {
+                                    "保留：开"
+                                } else {
+                                    "保留：关"
+                                },
+                                false,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        text(
+                            format!("{}{}", if en { "Publish: " } else { "发布：" }, s.applied),
+                            t.ink,
+                        )
+                        .min_w_0()
+                        .truncate(),
+                    ),
+            );
+        let mut results = terminal_row();
+        for (i, r) in s.subscriptions.iter().enumerate() {
+            let filter = &r.filter;
+            let state = tr(en, r.status());
+            results = results.child(tool(
+                Action::Remove(i),
+                &format!(
+                    "{} · SUBACK {} ×",
+                    filter.chars().take(20).collect::<String>(),
+                    state
+                ),
+                false,
+                cx,
+            ));
+        }
+        if !s.subscriptions.is_empty() {
+            page = page.child(
+                div()
+                    .id(("subscription-results", s.id))
+                    .flex_shrink_0()
+                    .max_h(px(72.))
+                    .overflow_y_scroll()
+                    .child(results),
+            )
+        }
+    }
+
+    let id = s.id;
+
+    let epoch = s.epoch;
+    let keyboard = cx.listener(move |app, e: &KeyDownEvent, window, cx| {
+        let key = e.keystroke.key.as_str();
+        if e.is_held && key == "enter" {
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
+        if !matches!(key, "up" | "down") || e.keystroke.modifiers != Default::default() || e.is_held
+        {
+            return;
+        }
+        let ui = &mut app.devices_ui;
+        let Some(fields) = ui.fields.get(&id) else {
+            return;
+        };
+        let draft = fields.draft.read(cx);
+        if draft.is_composing()
+            || !draft.selected_range().is_empty()
+            || !draft.has_selection_focus(window, cx)
+        {
+            return;
+        }
+        // Arrow keys navigate wrapped lines first, including the hidden rows of
+        // a long draft. Never replace it with history at an ambiguous wrap edge.
+        let map = draft.display_map();
+        let line = map.offset_to_display_row(draft.cursor(), key == "down");
+        let Some(s) = ui.mock.sessions.get(&id) else {
+            return;
+        };
+        if !history_boundary(key, line, map.display_row_count())
+            || s.history.is_empty()
+            || (key == "down" && s.history_idx.is_none())
+        {
+            return;
+        }
+        cx.stop_propagation();
+        window.prevent_default();
+        ui.action(
+            id,
+            epoch,
+            if key == "up" {
+                Action::History
+            } else {
+                Action::Forward
+            },
+            window,
+            cx,
+        );
+        cx.notify();
+    });
+
+    page = page.child(f.log.view(s.id, &typography, en, t, cx).min_h(px(
+        if f.composer_limit.get() == 1 {
+            LOG_VIEWPORT_MIN + 26.
+        } else {
+            40.
+        },
+    )));
+    if s.dropped > 0 {
+        page = page.child(text(format!("较早记录已淘汰 {} 行", s.dropped), t.warn))
+    }
+    if let Some(reason) = s.uart_open_failure() {
+        page = page.child(
+            terminal_row()
+                .child(text(tr(en, reason), t.danger))
+                .child(tool(Action::CheckPort, "检查端口", false, cx)),
+        );
+    } else if let Some(reason) = s.mqtt_tls_failure() {
+        page = page.child(
+            terminal_row()
+                .child(text(tr(en, reason), t.danger))
+                .child(tool(Action::CheckCertificate, "检查证书", false, cx)),
+        );
+    } else if !s.online {
+        page = page.child(
+            text(
+                tr(en, "已断开 · 保留日志与发送草稿，重连不自动补发。").to_owned(),
+                t.danger,
+            )
+            .px_3(),
+        )
+    }
+    if !s.receipt.is_empty() {
+        let notice = text(
+            tr(en, s.receipt),
+            if s.receipt.contains("超时") {
+                t.warn
+            } else {
+                t.ink_muted
+            },
+        );
+        page = page.child(if s.kind == "mqtt" {
+            notice.px_3()
+        } else {
+            notice
+        })
+    }
+    let hex_error = if s.send_hex {
+        let value = f.draft.read(cx).value();
+        let error = s.hex_error(value.as_ref());
+        if !value.is_empty()
+            && let Some(reason) = error
+        {
+            page = page.child(text(tr(en, reason), t.danger).px_3());
+        }
+        error
+    } else {
+        None
+    };
+    if !s.error.is_empty()
+        && s.uart_open_failure() != Some(s.error)
+        && s.mqtt_tls_failure() != Some(s.error)
+    {
+        page = page.child(if s.listener() && s.error == Session::PEER_CLOSED {
+            text(tr(en, Session::PEER_CLOSED).to_owned(), t.warn).px_3()
+        } else {
+            text(tr(en, s.error), t.danger).px_3()
+        })
+    }
+    // Normally the read-only editor is the only scroll owner. If the
+    // optional toolbars alone fill the upper pane, scroll it, not Send.
+    let mut upper = div()
+        .id(("session-upper", s.id))
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .overflow_y_scroll()
+        .child(page);
+    if f.tools.history {
+        let mut menu = card().p_2().flex_shrink_0().gap_1().child(text(
+            if en { "Send history" } else { "发送历史" },
+            t.ink_muted,
+        ));
+        for (i, value) in s.history.iter().enumerate().rev().take(5) {
+            menu = menu.child(
+                line()
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_sm()
+                            .child(value.chars().take(100).collect::<String>()),
+                    )
+                    .child(
+                        b(
+                            Action::Recall(i),
+                            if en { "Recall" } else { "回填" },
+                            false,
+                            cx,
+                        )
+                        .ghost(),
+                    ),
+            );
+        }
+        upper = upper.child(menu);
+    }
+    let lh = typography.line;
+    let compose_button =
+        |act, n: &str, off, cx: &mut Cx<'_>| b(act, n, off, cx).h(px(composer_height(lh, 1)));
+    let probe = probe.cloned();
+    let limit = f.composer_limit.clone();
+    let draft = f.draft.clone();
+    let editor = f.log.editor.clone();
+    let composer = line().on_children_prepainted(move |children, window, cx| {
+        let Some(input) = children.get(2) else { return };
+        if let Some(probe) = &probe {
+            probe.set(children.get(2).copied().zip(children.last().copied()));
+        }
+        // Both panes have settled here. Their combined budget automatically
+        // reflects wrapping controls, locale, sidebar, DPI and window height.
+        let actual = f32::from(editor.read(cx).input_bounds().size.height);
+        let cap = composer_limit(lh, actual, f32::from(input.size.height));
+        if limit.replace(cap) != cap {
+            draft.update(cx, |state, cx| state.set_auto_grow(1, cap, cx));
+            window.refresh();
+        }
+    });
+    let terminal = div()
+        .size_full()
+        .p_2()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(upper)
+        .children(repeat::controls(s, f, t, en, cx))
+        .child(
+            composer
+                .items_end()
+                .flex_shrink_0()
+                .p_2()
+                .bg(rgb(t.surface))
+                .border_1()
+                .border_color(rgb(t.line))
+                .rounded_lg()
+                .child(send_selector(s, lh, false, en, cx))
+                .child(send_selector(s, lh, true, en, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(126.))
+                        .capture_key_down(keyboard)
+                        .child(
+                            Textarea::new(&f.draft)
+                                .small()
+                                .font_family(typography.family)
+                                .text_size(px(typography.size))
+                                .line_height(px(lh))
+                                .min_h(px(composer_height(lh, 1)))
+                                .max_h(px(composer_height(lh, COMPOSER_MAX_ROWS)))
+                                .aria_label(if en {
+                                    "Message: Enter to send, Shift+Enter for a new line"
+                                } else {
+                                    "发送草稿：Enter 发送，Shift+Enter 换行"
+                                }),
+                        ),
+                )
+                .child(compose_button(
+                    Action::Repeat,
+                    match (en, f.repeat.is_some()) {
+                        (true, true) => "Stop repeating",
+                        (true, false) => "Repeat send",
+                        (false, true) => "停止循环发送",
+                        (false, false) => "循环发送",
+                    },
+                    false,
+                    cx,
+                ))
+                .child(compose_button(
+                    Action::HistoryList,
+                    if en { "Send history" } else { "发送历史" },
+                    s.history.is_empty(),
+                    cx,
+                ))
+                .children(
+                    s.history_idx
+                        .map(|_| compose_button(Action::Forward, "下条", false, cx)),
+                )
+                .child(
+                    compose_button(
+                        Action::Send,
+                        if s.hardware {
+                            if en { "Send" } else { "发送" }
+                        } else if s.kind == "mqtt" {
+                            "模拟发布"
+                        } else {
+                            "模拟发送"
+                        },
+                        !s.can_send() || hex_error.is_some(),
+                        cx,
+                    )
+                    .with_variant(ButtonVariant::Primary),
+                ),
+        )
+        .into_any_element();
+    let mut root = div().relative().size_full().child(terminal);
+    if s.panel.is_some() {
+        let viewport = div().id("device-panel").size_full().p_3();
+        let dialog = panel(s, f, t, en, cx);
+        let viewport = if matches!(s.panel, Some(Panel::Subscriptions | Panel::Config)) {
+            viewport.child(dialog)
+        } else {
+            viewport
+                .overflow_y_scroll()
+                .child(div().flex().justify_center().child(dialog))
+        };
+        let scrim = div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(gpui_kit::rgba(0x13243b66))
+            .child(viewport);
+        root = if s.panel == Some(Panel::Config) {
+            let (id, epoch) = (s.id, s.epoch);
+            root.child(scrim.id(("config-backdrop", id)).on_click(cx.listener(
+                move |app, _, window, cx| {
+                    cx.stop_propagation();
+                    if app.devices_ui.can_dismiss_backdrop(id, epoch) {
+                        app.devices_ui
+                            .action(id, epoch, Action::Dismiss, window, cx);
+                        cx.notify();
+                    }
+                },
+            )))
+        } else {
+            root.child(scrim)
+        };
+    }
+    root.into_any_element()
+}
+
+pub fn render_workspace(
+    ui: &DeviceWorkspace,
+    kind: &str,
+    theme: ThemeMode,
+    language: Language,
+    cx: &mut Cx<'_>,
+) -> AnyElement {
+    render_workspace_with_tokens(
+        ui,
+        kind,
+        Tokens::for_theme(theme),
+        language,
+        &crate::pages::settings::Preferences::default(),
+        cx,
+    )
+}
+pub fn render_workspace_with_tokens(
+    ui: &DeviceWorkspace,
+    kind: &str,
+    t: Tokens,
+    language: Language,
+    preferences: &crate::pages::settings::Preferences,
+    cx: &mut Cx<'_>,
+) -> AnyElement {
+    let k = match kind {
+        "uart" => "uart",
+        "ble" => "ble",
+        "tcp" => "tcp",
+        "mqtt" => "mqtt",
+        _ => return text("未知介质", t.danger).into_any_element(),
+    };
+    if let Some(id) = ui.active_tab(k)
+        && let (Some(s), Some(fields)) = (ui.mock.sessions.get(&id), ui.fields.get(&id))
+    {
+        return terminal(
+            TerminalType::applied(preferences, cx),
+            s,
+            fields,
+            &t,
+            language == Language::English,
+            ui.composer_probe.as_ref(),
+            cx,
+        );
+    }
+    landing(ui, k, &t, language == Language::English, cx)
+}
+
+fn history_boundary(key: &str, line: usize, rows: usize) -> bool {
+    match key {
+        "up" => line == 0,
+        "down" => line + 1 == rows,
+        _ => false,
+    }
+}
+#[cfg(test)]
+mod defaults_tests {
+    use super::*;
+
+    #[test]
+    fn backdrop_only_cancels_the_active_device_config_and_never_confirms_discard() {
+        for (kind, target) in [("uart", 0), ("ble", 0), ("ble", 3), ("tcp", 0), ("mqtt", 0)] {
+            let mut ui = DeviceWorkspace::default();
+            let mut s = Session::new(7, kind, target);
+            let epoch = s.epoch;
+            s.panel = Some(Panel::Config);
+            ui.mock.sessions.insert(7, s);
+            assert!(!ui.can_dismiss_backdrop(7, epoch));
+            ui.select_tab(kind, Some(7));
+            assert!(ui.can_dismiss_backdrop(7, epoch));
+            assert!(!ui.can_dismiss_backdrop(7, epoch + 1));
+            ui.mock.sessions.get_mut(&7).unwrap().discard = true;
+            assert!(!ui.can_dismiss_backdrop(7, epoch));
+            let s = ui.mock.sessions.get_mut(&7).unwrap();
+            s.discard = false;
+            s.panel = Some(Panel::Recorder);
+            assert!(!ui.can_dismiss_backdrop(7, epoch));
+        }
+    }
+
+    #[test]
+    fn rejected_network_target_has_no_tab_and_clears_inspection_on_retarget() {
+        for (k, idx, filter) in [("mqtt", 2, "qa.example.org"), ("tcp", 3, "127.0.0.1")] {
+            let mut mock = Mock::default();
+            mock.land.entry(k.into()).or_default().selected = idx;
+            let request = mock.begin(k).unwrap();
+            assert!(!mock.land[k].target_failure(k));
+            mock.complete(k, request);
+            assert!(mock.sessions.is_empty());
+            let land = mock.land.get_mut(k).unwrap();
+            assert!(land.target_failure(k));
+            assert!(land.active.is_none());
+            land.show_tls_check = k == "mqtt";
+            land.filter_targets(k, filter.into());
+            assert!(!land.show_tls_check && !land.target_failure(k));
+            assert!(land.message.is_empty());
+            assert_eq!(land.selected, 1);
+        }
+        assert!(tr(true, targets("mqtt")[2].failure.unwrap()).contains("No credentials sent"));
+    }
+
+    #[test]
+    fn landing_defaults_are_valid_for_every_target_without_connecting_or_scanning() {
+        let prefs = crate::pages::settings::Preferences::default();
+        let mut ui = DeviceWorkspace::default();
+        for k in ["uart", "ble", "tcp", "mqtt"] {
+            for i in 0..targets(k).len() {
+                let p = configured_profile(k, i, &prefs);
+                assert!(p.verify(k, i).is_ok(), "{k}/{i}");
+                assert_eq!(p.baud, prefs.applied().baud.to_string());
+                assert_eq!(p.host, Profile::sample(k, i).host);
+                let land = ui.mock.land.entry(k.into()).or_default();
+                land.selected = i;
+                assert!(!land.scan && land.pending.is_none());
+            }
+        }
+        assert!(ui.mock.sessions.is_empty() && ui.requests.is_empty());
+    }
+
+    #[test]
+    fn connection_fields_keep_the_endpoint_and_numeric_fields_grouped() {
+        assert_eq!(landing_field_rows("tcp", 0), &[1, 2]);
+        assert_eq!(landing_field_rows("tcp", 1), &[1, 2]);
+        assert_eq!(landing_field_rows("mqtt", 0), &[2, 2]);
+        assert_eq!(landing_field_rows("ble", 0), &[1]);
+        assert!(landing_field_rows("ble", 3).is_empty());
+        assert!(landing_field_rows("uart", 0).is_empty());
+    }
+
+    #[test]
+    fn discovery_counts_and_device_identity_do_not_imply_sample_settings() {
+        assert_eq!(result_count(0), "0 results");
+        assert_eq!(result_count(1), "1 result");
+        assert_eq!(result_count(4), "4 results");
+        assert_eq!(
+            target_identity(targets("uart")[1].detail),
+            "CP210x · 10C4:EA60"
+        );
+        assert_eq!(
+            target_identity(targets("uart")[2].detail),
+            "CH340 · 1A86:7523"
+        );
+    }
+
+    #[test]
+    fn record_target_checks_route_and_id_and_never_starts_capture() {
+        let mut ui = DeviceWorkspace::default();
+        let first = ui.mock.begin("uart").unwrap();
+        ui.mock.complete("uart", first);
+        ui.mock.land.get_mut("uart").unwrap().selected = 1;
+        let second = ui.mock.begin("uart").unwrap();
+        ui.mock.complete("uart", second);
+        let ble = ui.mock.begin("ble").unwrap();
+        ui.mock.complete("ble", ble);
+        assert!(!ui.open_record_target("uart", ble));
+        assert_eq!(ui.active_tab("uart"), Some(second));
+        assert!(ui.open_record_target("uart", first));
+        assert_eq!(ui.active_tab("uart"), Some(first));
+        assert_eq!(ui.mock.sessions[&first].panel, Some(Panel::Recorder));
+        assert_eq!(ui.mock.sessions[&first].recording.phase, Phase::Idle);
+        assert!(ui.mock.sessions[&second].panel.is_none());
+        assert!(ui.mock.sessions[&ble].panel.is_none());
+        ui.close_tab("uart", first);
+        assert!(!ui.open_record_target("uart", first));
+        assert_eq!(ui.active_tab("uart"), Some(second));
+        assert!(ui.mock.sessions[&second].panel.is_none());
+        assert!(ui.open_record_target("ble", ble));
+        assert_eq!(ui.mock.sessions[&ble].panel, Some(Panel::Recorder));
+        for s in ui.mock.sessions.values() {
+            assert_eq!(s.recording.phase, Phase::Idle);
+            assert_eq!(s.recording.serial, 0);
+        }
+    }
+
+    #[test]
+    fn compact_terminal_wraps_groups_without_losing_insets_or_row_height() {
+        let mut row = terminal_row();
+        let mut group = control_group();
+        let mut reference = div().px_3().pb_2().gap_x_3().gap_y_2().flex_wrap();
+        let expected = reference.style();
+        let actual = row.style();
+        assert_eq!(actual.padding.left, expected.padding.left);
+        assert_eq!(actual.padding.right, expected.padding.right);
+        assert_eq!(actual.padding.bottom, expected.padding.bottom);
+        assert_eq!(actual.gap.width, expected.gap.width);
+        assert_eq!(actual.gap.height, expected.gap.height);
+        assert_eq!(actual.flex_shrink, Some(0.));
+        assert_eq!(actual.flex_wrap, expected.flex_wrap);
+        assert_eq!(group.style().flex_wrap, expected.flex_wrap);
+        assert_eq!(group.style().gap.width, expected.gap.height);
+        assert_eq!(group.style().flex_shrink, Some(0.));
+    }
+
+    #[test]
+    fn listener_tab_is_localized_without_renaming_other_session_identifiers() {
+        let mut ui = DeviceWorkspace::default();
+        ui.mock.sessions.insert(1, Session::new(1, "tcp", 0));
+        ui.mock.sessions.insert(2, Session::new(2, "tcp", 1));
+        let zh = ui.tabs("tcp", Language::SimplifiedChinese);
+        let en = ui.tabs("tcp", Language::English);
+        assert_eq!(zh[0], en[0]);
+        assert_eq!(zh[1].1, "本地监听");
+        assert_eq!(en[1].1, "Local listener");
+        assert_eq!(ui.mock.sessions[&2].name(), zh[1].1);
+    }
+
+    #[test]
+    fn localized_route_captions_preserve_device_identifiers() {
+        let mut ble = Session::new(1, "ble", 0);
+        ble.route = 0;
+        assert_eq!(route_caption(&ble, true), "Waiting for GATT");
+        assert_eq!(route_caption(&ble, false), ble.route_label());
+        ble.route = 3;
+        assert_eq!(route_caption(&ble, true), "180F / 2A19 · Read only");
+        let mut tcp = Session::new(2, "tcp", 1);
+        tcp.route = 0;
+        assert_eq!(route_caption(&tcp, true), "Select peer");
+        tcp.route = 1;
+        assert_eq!(route_caption(&tcp, true), tcp.route_label());
+    }
+
+    #[test]
+    fn mock_listener_reports_only_live_peers_and_never_falls_back_to_another_destination() {
+        let mut s = Session::new(1, "tcp", 1);
+        assert_eq!(tr(true, connection_action(&s)), "Stop listening");
+        assert_eq!(peer_summary(&s, true), " · 2 peers");
+        assert_eq!(peer_summary(&s, false), " · 2 个对端");
+        s.select_peer(2);
+        s.close_selected_peer();
+        assert!(s.online && !s.can_send() && s.route == 0);
+        assert!(s.peer_connected(1) && !s.peer_connected(2));
+        assert_eq!(peer_summary(&s, true), " · 1 peer");
+        assert_eq!(route_caption(&s, true), "Select peer");
+        assert_eq!(route_caption(&s, false), "选择对端");
+        s.select_peer(2);
+        assert_eq!(s.route, 0);
+        assert!(s.send(s.epoch, "GET TEMP", 1).is_err());
+        s.select_peer(1);
+        assert!(s.can_send());
+        s.close_selected_peer();
+        assert_eq!(peer_summary(&s, true), " · 0 peers");
+        assert_eq!(route_caption(&s, true), "No peer");
+        assert_eq!(route_caption(&s, false), "无对端");
+        assert!(!s.can_send());
+        assert_eq!(s.tx, 0);
+        s.disconnect();
+        assert_eq!(tr(true, connection_action(&s)), "Restart listening");
+        assert_eq!(route_caption(&s, true), "No peer");
+        assert!(peer_summary(&s, true).is_empty());
+        assert_ne!(s.error, Session::PEER_CLOSED);
+        s.reconnect();
+        assert_eq!(s.peer_count(), 2);
+        assert_eq!(route_caption(&s, true), "Select peer");
+        assert!(!s.can_send());
+        assert_eq!(s.tx, 0);
+        let client = Session::new(2, "tcp", 0);
+        assert_eq!(tr(true, connection_action(&client)), "Disconnect");
+        assert!(peer_summary(&client, true).is_empty());
+    }
+
+    #[test]
+    fn find_and_preview_follow_the_frozen_session_without_writing() {
+        let mut s = Session::new(1, "uart", 0);
+        s.lines.clear();
+        s.ingest(s.epoch, false, b"TeMp".to_vec(), 12, "flow".into());
+        s.ingest(s.epoch, true, vec![0xff, 0x41], 14, "test".into());
+        assert_eq!(log_filter(&s, "temp"), Some(vec![0]));
+        assert_eq!(log_filter(&s, "FF 41"), Some(vec![1]));
+        assert_eq!(log_filter(&s, "tx"), Some(vec![1]));
+        assert_eq!(log_filter(&s, " "), None);
+        let old = export_sample(&s, "rx");
+        assert!(old.1.contains("54654D70"));
+        s.paused = Some(s.lines.iter().cloned().collect());
+        s.lines.clear();
+        assert_eq!(export_sample(&s, "rx"), old);
+        assert_eq!(export_sample(&s, "none"), (0, String::new()));
+        s.paused = None;
+        assert_eq!(export_sample(&s, "rx").0, 0);
+    }
+    #[test]
+    fn mixed_log_and_rx_only_share_full_selectable_text_without_touching_transport() {
+        for kind in ["uart", "tcp", "ble", "mqtt"] {
+            let mut s = Session::new(1, kind, 0);
+            s.stamp = false;
+            s.ingest(1, true, b"outgoing".to_vec(), 0, "a".into());
+            s.rx_only = true;
+            assert_eq!(log_text(&s, "", false, |_| unreachable!()).text, "");
+            s.ingest(
+                1,
+                false,
+                "中🙂\r\n世界\r\n".as_bytes().to_vec(),
+                1,
+                "b".into(),
+            );
+            let before = (s.rx, s.tx, s.seq, s.lines.len());
+            let rx = log_text(&s, "", false, |_| unreachable!()).text;
+            assert!(rx.ends_with("中🙂\n世界"));
+            assert!(!rx.contains("TX") && !rx.contains("RX") && !rx.contains("outgoing"));
+            assert_eq!(export_sample(&s, "tx").0, 0);
+            assert_eq!(export_sample(&s, "").0, 1);
+            s.rx_only = false;
+            s.stamp = true;
+            let mixed = log_text(&s, "", false, |t| format!("clock{t}")).text;
+            assert!(mixed.starts_with("clock0  TX  "));
+            assert!(mixed.contains("outgoing\nclock1  RX  "));
+            assert_eq!(before, (s.rx, s.tx, s.seq, s.lines.len()));
+            s.display_hex = true;
+            s.ingest(1, false, vec![0xab; 256], 2, "stream".into());
+            assert_eq!(
+                log_text(&s, "rx", false, |_| String::new())
+                    .text
+                    .matches("AB")
+                    .count(),
+                256
+            );
+        }
+    }
+    #[test]
+    fn only_boundary_arrows_recall_history() {
+        for rows in [1, 2, 3, 6, 7, 200] {
+            for line in 0..rows {
+                assert_eq!(history_boundary("up", line, rows), line == 0);
+                assert_eq!(history_boundary("down", line, rows), line + 1 == rows);
+            }
+        }
+    }
+    #[test]
+    fn terminal_type_follows_preferences_and_keeps_log_visible() {
+        assert_eq!(selected_mono(0), Some("Cascadia Mono"));
+        assert_eq!(selected_mono(1), Some("Consolas"));
+        assert_eq!(selected_mono(2), None);
+        for size in 10..=24 {
+            let h = terminal_line(size);
+            assert!(h >= f32::from(size) * 1.4);
+            assert_eq!(
+                composer_limit(h, LOG_VIEWPORT_MIN, composer_height(h, 1)),
+                1
+            );
+            assert_eq!(
+                composer_limit(h, LOG_VIEWPORT_MIN + h, composer_height(h, 1)),
+                2
+            );
+        }
+    }
+    #[test]
+    fn composer_reserves_visible_log_before_it_uses_another_row() {
+        for allowed in 1..=6 {
+            for visible in 1..=allowed {
+                let log = LOG_VIEWPORT_MIN + terminal_line(14) * (allowed - visible) as f32;
+                let input = composer_height(terminal_line(14), visible);
+                assert_eq!(composer_limit(terminal_line(14), log, input), allowed);
+                assert_eq!(
+                    composer_limit(terminal_line(14), log - 1., input),
+                    (allowed - 1).max(1)
+                );
+            }
+        }
+        assert_eq!(composer_limit(terminal_line(14), 0., 30.), 1);
+        assert_eq!(composer_limit(terminal_line(14), 900., 30.), 6);
+    }
+    #[test]
+    fn composer_uses_one_to_six_visible_rows_even_after_reflow() {
+        assert_eq!(composer_height(terminal_line(14), 0), 30.);
+        for rows in 1..=6 {
+            assert_eq!(
+                composer_height(terminal_line(14), rows),
+                30. + (rows - 1) as f32 * 24.
+            );
+        }
+        for rows in [7, 8, usize::MAX, 6, 2, 1] {
+            assert_eq!(
+                composer_height(terminal_line(14), rows),
+                6. + rows.min(6) as f32 * 24.
+            );
+        }
+    }
+    #[test]
+    fn rejected_uart_survives_modal_cleanup_and_check_preserves_instance() {
+        let mut ui = DeviceWorkspace::default();
+        let mut failed = Session::new(11, "uart", 2);
+        failed.lost();
+        failed.saved_draft = "pending".into();
+        failed.history.push_back("earlier".into());
+        failed.reconnect();
+        failed.error = ""; // Cancel clears transient validation.
+        let epoch = failed.epoch;
+        assert!(failed.uart_open_failure().unwrap().contains("访问被拒绝"));
+        ui.mock.sessions.insert(11, failed);
+        ui.select_tab("uart", Some(11));
+        assert!(ui.status("uart", Language::English).contains("Open failed"));
+        assert!(!ui.check_uart_port(11, epoch + 1));
+        ui.mock.sessions.get_mut(&11).unwrap().panel = Some(Panel::Config);
+        assert!(!ui.check_uart_port(11, epoch));
+        ui.mock.sessions.get_mut(&11).unwrap().panel = None;
+        assert!(ui.check_uart_port(11, epoch));
+        assert_eq!(ui.active_tab("uart"), None);
+        assert_eq!(ui.mock.land["uart"].selected, 2);
+        assert!(ui.mock.land["uart"].pending.is_none() && ui.requests.is_empty());
+        let s = &ui.mock.sessions[&11];
+        assert!(!s.online && s.tx == 0 && s.lines.is_empty());
+        assert_eq!(s.saved_draft, "pending");
+        assert_eq!(s.history[0], "earlier");
+        assert!(!ui.check_uart_port(11, epoch));
+        ui.select_tab("uart", Some(11));
+        assert!(
+            ui.status("uart", Language::SimplifiedChinese)
+                .contains("打开失败")
+        );
+    }
+    #[test]
+    fn rejected_mqtt_certificate_inspection_is_scoped_and_read_only() {
+        let mut ui = DeviceWorkspace::default();
+        let mut session = Session::new(15, "mqtt", 2);
+        let mut p = Profile::sample("mqtt", 2);
+        p.host = "broker.example.org".into();
+        session.configure(p.clone());
+        session.lost();
+        session.saved_draft = "keep me".into();
+        session.reconnect();
+        assert_eq!(session.error, session.mqtt_tls_failure().unwrap());
+        session.error = "";
+        let epoch = session.epoch;
+        ui.mock.sessions.insert(15, session);
+        assert!(!ui.inspect_certificate(15, epoch));
+        ui.select_tab("mqtt", Some(15));
+        assert!(
+            ui.status("mqtt", Language::English)
+                .contains("Connection failed")
+        );
+        assert!(!ui.inspect_certificate(15, epoch + 1));
+        ui.mock.sessions.get_mut(&15).unwrap().panel = Some(Panel::Config);
+        assert!(!ui.inspect_certificate(15, epoch));
+        ui.mock.sessions.get_mut(&15).unwrap().panel = None;
+        assert!(ui.inspect_certificate(15, epoch));
+        let s = &ui.mock.sessions[&15];
+        assert_eq!(s.panel, Some(Panel::Certificate));
+        assert_eq!(s.profile, p);
+        assert_eq!(s.saved_draft, "keep me");
+        assert!(!s.online && s.tx == 0 && s.rx == 0 && ui.requests.is_empty());
+        assert!(s.mqtt_tls_failure().unwrap().contains("未发送凭据"));
+        let mut ordinary = Session::new(17, "mqtt", 0);
+        ordinary.disconnect();
+        assert!(ordinary.mqtt_tls_failure().is_none());
+    }
+    #[test]
+    fn ordinary_disconnect_is_not_an_open_failure() {
+        let mut ui = DeviceWorkspace::default();
+        let mut session = Session::new(12, "uart", 0);
+        session.disconnect();
+        let epoch = session.epoch;
+        ui.mock.sessions.insert(12, session);
+        ui.select_tab("uart", Some(12));
+        assert!(
+            ui.status("uart", Language::English)
+                .contains("Disconnected")
+        );
+        assert!(!ui.check_uart_port(12, epoch));
+        assert_eq!(ui.active_tab("uart"), Some(12));
+    }
+    #[test]
+    fn recent_link_only_prefills_a_valid_target() {
+        let mut ui = DeviceWorkspace::default();
+        assert!(ui.prefill("uart", "com7"));
+        assert_eq!(ui.mock.land["uart"].selected, 1);
+        assert!(!ui.prefill("uart", "missing"));
+        assert!(ui.tabs("uart", Language::English).is_empty());
+        assert!(!ui.is_modal("uart"));
+        assert!(ui.requests.is_empty());
+    }
+    #[test]
+    fn new_mock_session_copies_recording_and_display_defaults_without_touching_other_sessions() {
+        let existing = Session::new(1, "uart", 0);
+        let mut next = Session::new(2, "uart", 1);
+        MockDefaults {
+            profile: None,
+            scroll: true,
+            wrap: true,
+            lines: 2000,
+            mib: 64,
+            folder: r"E:\Janus\Fixtures".into(),
+            raw: false,
+            text: true,
+            stamp: false,
+            rx_only: true,
+            hex: true,
+            eol: 3,
+        }
+        .apply(&mut next);
+        assert!(existing.recording.sinks[0].selected);
+        assert!(!existing.recording.sinks[1].selected);
+        assert!(existing.stamp && !existing.display_hex);
+        assert_eq!(next.recording.folder, r"E:\Janus\Fixtures");
+        assert!(!next.recording.sinks[0].selected && next.recording.sinks[1].selected);
+        assert!(!next.stamp && next.display_hex && next.rx_only && !existing.rx_only);
+        assert_eq!(next.eol, 3);
+    }
+}

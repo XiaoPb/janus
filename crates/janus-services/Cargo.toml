@@ -9,3 +9,10 @@ license.workspace = true
 janus-core.workspace = true
 janus-transports.workspace = true
 janus-protocols.workspace = true
+
+[features]
+ble-native = ["janus-transports/ble-native","dep:futures-util"]
+
+[dependencies.futures-util]
+version = "0.3"
+optional = true

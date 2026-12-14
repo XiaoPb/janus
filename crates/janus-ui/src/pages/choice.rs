@@ -1,0 +1,206 @@
+//! The page draft is authoritative. GPUI Kit owns the trigger, focus,
+//! keyboard navigation, popup position/width, scrolling and dismissal.
+//! https://gpui-kit.com/zh-CN/component/select/
+use crate::JanusApp;
+use gpui_kit::{
+    component::{
+        IndexPath,
+        select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
+    },
+    *,
+};
+
+#[derive(Clone, PartialEq, Eq)]
+struct Item<T> {
+    key: T,
+    text: SharedString,
+    disabled: bool,
+}
+
+impl<T: Clone + Eq> SelectItem for Item<T> {
+    type Value = T;
+    fn value(&self) -> &T {
+        &self.key
+    }
+    fn title(&self) -> SharedString {
+        self.text.clone()
+    }
+    fn disabled(&self) -> bool {
+        self.disabled
+    }
+}
+
+type Items<T> = SearchableVec<Item<T>>;
+type Change<T> = Box<dyn Fn(T, &mut Window, &mut App)>;
+struct Binding<T: Clone + Eq + 'static> {
+    state: Entity<SelectState<Items<T>>>,
+    items: Vec<Item<T>>,
+    change: Option<Change<T>>,
+    _subscription: Subscription,
+}
+
+#[derive(IntoElement)]
+struct Field(BuildField);
+type BuildField = Box<dyn FnOnce(&mut Window, &mut App) -> AnyElement>;
+impl RenderOnce for Field {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        (self.0)(window, cx)
+    }
+}
+
+pub(crate) fn select<T: Clone + Eq + 'static>(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    placeholder: impl Into<SharedString>,
+    selected: Option<T>,
+    options: Vec<(T, String)>,
+    change: impl Fn(&mut JanusApp, T, &mut Window, &mut Context<JanusApp>) + 'static,
+    cx: &mut Context<JanusApp>,
+) -> Div {
+    select_with_disabled(
+        id,
+        label,
+        placeholder,
+        selected,
+        options
+            .into_iter()
+            .map(|(value, text)| (value, text, false))
+            .collect(),
+        change,
+        cx,
+    )
+}
+
+pub(crate) fn select_with_disabled<T: Clone + Eq + 'static>(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    placeholder: impl Into<SharedString>,
+    selected: Option<T>,
+    options: Vec<(T, String, bool)>,
+    change: impl Fn(&mut JanusApp, T, &mut Window, &mut Context<JanusApp>) + 'static,
+    cx: &mut Context<JanusApp>,
+) -> Div {
+    let id = id.into();
+    let label = label.into();
+    let placeholder = placeholder.into();
+    let view = cx.weak_entity();
+    let items: Vec<_> = options
+        .into_iter()
+        .map(|(key, text, disabled)| Item {
+            key,
+            text: text.into(),
+            disabled,
+        })
+        .collect();
+    div()
+        .w_full()
+        .min_w_0()
+        .h(px(34.))
+        .child(Field(Box::new(move |window, cx| {
+            let index = items
+                .iter()
+                .position(|i| Some(&i.key) == selected.as_ref())
+                .map(IndexPath::new);
+            let blocked = items.iter().all(|i| i.disabled);
+            let binding = window.use_keyed_state(
+                format!("janus-select:{}:{id}", std::any::type_name::<T>()),
+                cx,
+                |window, cx: &mut Context<Binding<T>>| {
+                    let state = cx.new(|cx| {
+                        SelectState::new(Items::new(items.clone()), index, window, cx)
+                            .searchable(items.len() > 12)
+                    });
+                    let subscription = cx.subscribe_in(
+                        &state,
+                        window,
+                        |this, _, event: &SelectEvent<Items<T>>, window, cx| {
+                            if let SelectEvent::Confirm(Some(key)) = event
+                                && this.items.iter().any(|i| i.key == *key && !i.disabled)
+                                && let Some(change) = &this.change
+                            {
+                                change(key.clone(), window, cx);
+                            }
+                        },
+                    );
+                    Binding {
+                        state,
+                        items: items.clone(),
+                        change: None,
+                        _subscription: subscription,
+                    }
+                },
+            );
+            let state = binding.update(cx, |binding, cx| {
+                // Do not reset keyboard hover, search or scroll on ordinary repaints.
+                if binding.items != items {
+                    binding.state.update(cx, |state, cx| {
+                        state.set_items(Items::new(items.clone()), window, cx)
+                    });
+                    binding.items = items;
+                }
+                let expected = index.map(|i| &binding.items[i.row].key);
+                if binding.state.read(cx).selected_value() != expected {
+                    binding
+                        .state
+                        .update(cx, |state, cx| state.set_selected_index(index, window, cx));
+                }
+                // Always use the current render's version guard and destination.
+                binding.change = Some(Box::new(move |key, window, cx| {
+                    if Some(&key) != selected.as_ref() {
+                        let _ = view.update(cx, |app, cx| {
+                            change(app, key, window, cx);
+                            cx.notify();
+                        });
+                    }
+                }));
+                binding.state.clone()
+            });
+            crate::state::keyboard_smoke::select_trigger(&id, &state, cx);
+            Select::new(&state)
+                .id(id)
+                .placeholder(placeholder)
+                .accessibility_label(label)
+                .disabled(blocked)
+                .menu_max_h(px(240.))
+                .h(px(34.))
+                .w_full()
+                .into_any_element()
+        })))
+}
+
+pub(super) fn choice<T: Copy + Eq + 'static>(
+    id: &'static str,
+    label: &'static str,
+    selected: Option<T>,
+    options: Vec<(T, String)>,
+    change: impl Fn(&mut JanusApp, T) + Copy + 'static,
+    cx: &mut Context<JanusApp>,
+) -> Div {
+    choice_with_placeholder(id, label, "…", selected, options, change, cx)
+}
+
+pub(super) fn choice_with_placeholder<T: Copy + Eq + 'static>(
+    id: &'static str,
+    label: &'static str,
+    placeholder: &'static str,
+    selected: Option<T>,
+    options: Vec<(T, String)>,
+    change: impl Fn(&mut JanusApp, T) + Copy + 'static,
+    cx: &mut Context<JanusApp>,
+) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .child(label)
+        .child(div().w(px(248.)).max_w_full().min_w_0().child(select(
+            id,
+            label,
+            placeholder,
+            selected,
+            options,
+            move |app, value, _, _| change(app, value),
+            cx,
+        )))
+}

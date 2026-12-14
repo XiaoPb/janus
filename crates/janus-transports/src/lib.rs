@@ -1,14 +1,21 @@
 //! L0 transport layer for Janus.
 //!
 //! The transport layer owns one thing: bytes. It exposes a byte-level
-//! [`Transport`] abstraction plus a serial port implementation, and it never
+//! [`Transport`] abstraction with serial and loopback TCP implementations, and it never
 //! interprets protocols or touches the GPUI UI.
 
+pub mod mqtt;
 mod serial;
+mod tcp;
+pub use tcp::TcpTransport;
 
 pub use serial::{SerialConfig, SerialError, SerialPortInfo, SerialTransport, list_serial_ports};
 
-use std::{sync::mpsc, time::Instant};
+use parking_lot::Mutex;
+use std::{
+    sync::{Arc, mpsc},
+    time::Instant,
+};
 
 use janus_core::Direction;
 use thiserror::Error;
@@ -66,3 +73,33 @@ pub trait Transport {
     /// Subscribes to lifecycle events. Only the latest subscription is kept.
     fn subscribe_events(&self) -> mpsc::Receiver<TransportEvent>;
 }
+/// Receivers that receive every byte observed by the transport.
+#[derive(Clone)]
+struct Subscribers<T: Clone + Send + 'static> {
+    inner: Arc<Mutex<Vec<mpsc::Sender<T>>>>,
+}
+
+impl<T: Clone + Send + 'static> Default for Subscribers<T> {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl<T: Clone + Send + 'static> Subscribers<T> {
+    fn subscribe(&self) -> mpsc::Receiver<T> {
+        let (sender, receiver) = mpsc::channel();
+        self.inner.lock().push(sender);
+        receiver
+    }
+
+    fn publish(&self, value: &T) {
+        self.inner
+            .lock()
+            .retain(|sender| sender.send(value.clone()).is_ok());
+    }
+}
+
+#[cfg(feature = "ble-native")]
+pub mod ble;

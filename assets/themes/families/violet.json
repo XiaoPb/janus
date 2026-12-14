@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "violet",
+  "label": {
+    "zh-CN": "紫罗兰",
+    "en": "Violet"
+  },
+  "material": "mica",
+  "variants": {
+    "light": {
+      "base": "snow",
+      "accent": "#6735BC",
+      "background": "#EDE7FF"
+    },
+    "dark": {
+      "base": "ink",
+      "accent": "#CCB4FF",
+      "background": "#261F36"
+    }
+  }
+}

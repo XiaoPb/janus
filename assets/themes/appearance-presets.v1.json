@@ -1,0 +1,77 @@
+{
+  "version": 1,
+  "presets": [
+    {
+      "id": "light",
+      "zh": "初雪",
+      "en": "Snow",
+      "mode": 1,
+      "swatch": 0,
+      "background": "#f2f5fa"
+    },
+    {
+      "id": "dark",
+      "zh": "墨夜",
+      "en": "Ink",
+      "mode": 2,
+      "swatch": 0,
+      "background": "#182331"
+    },
+    {
+      "id": "slate",
+      "zh": "深灰",
+      "en": "Slate",
+      "mode": 2,
+      "swatch": 9,
+      "background": "#31363e"
+    },
+    {
+      "id": "azure",
+      "zh": "蓝色",
+      "en": "Blue",
+      "mode": 1,
+      "swatch": 0,
+      "background": "#dfeeff"
+    },
+    {
+      "id": "jade",
+      "zh": "绿色",
+      "en": "Green",
+      "mode": 1,
+      "swatch": 1,
+      "background": "#e1f4e9"
+    },
+    {
+      "id": "violet",
+      "zh": "紫色",
+      "en": "Purple",
+      "mode": 1,
+      "swatch": 2,
+      "background": "#ede7ff"
+    },
+    {
+      "id": "amber",
+      "zh": "琥珀",
+      "en": "Amber",
+      "mode": 1,
+      "swatch": 7,
+      "background": "#fdf0dc"
+    },
+    {
+      "id": "custom",
+      "zh": "自定义",
+      "en": "Custom",
+      "mode": 0,
+      "swatch": 0,
+      "background": null
+    },
+    {
+      "id": "high-contrast",
+      "zh": "高对比",
+      "en": "High contrast",
+      "mode": 2,
+      "swatch": 0,
+      "background": null
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "amber",
+  "label": {
+    "zh-CN": "琥珀",
+    "en": "Amber"
+  },
+  "material": "mica",
+  "variants": {
+    "light": {
+      "base": "snow",
+      "accent": "#924500",
+      "background": "#FDF0DC"
+    },
+    "dark": {
+      "base": "ink",
+      "accent": "#FFBF66",
+      "background": "#322315"
+    }
+  }
+}

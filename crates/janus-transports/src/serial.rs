@@ -128,33 +128,7 @@ pub fn list_serial_ports() -> Result<Vec<SerialPortInfo>, SerialError> {
     Ok(infos)
 }
 
-/// Receivers that receive every byte read from the port.
-#[derive(Clone)]
-struct Subscribers<T: Clone + Send + 'static> {
-    inner: Arc<Mutex<Vec<mpsc::Sender<T>>>>,
-}
-
-impl<T: Clone + Send + 'static> Default for Subscribers<T> {
-    fn default() -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(Vec::new())),
-        }
-    }
-}
-
-impl<T: Clone + Send + 'static> Subscribers<T> {
-    fn subscribe(&self) -> mpsc::Receiver<T> {
-        let (sender, receiver) = mpsc::channel();
-        self.inner.lock().push(sender);
-        receiver
-    }
-
-    fn publish(&self, value: &T) {
-        self.inner
-            .lock()
-            .retain(|sender| sender.send(value.clone()).is_ok());
-    }
-}
+use crate::Subscribers;
 
 /// Serial transport owning the port handle, a reader thread and statistics.
 pub struct SerialTransport {
@@ -320,14 +294,10 @@ impl Transport for SerialTransport {
         }
         self.tx_bytes
             .fetch_add(data.len() as u64, Ordering::Relaxed);
-        let _ = self.subscribers.inner.lock().iter().all(|sender| {
-            sender
-                .send(DataPacket {
-                    timestamp: Instant::now(),
-                    direction: Direction::Tx,
-                    payload: data.to_vec(),
-                })
-                .is_ok()
+        self.subscribers.publish(&DataPacket {
+            timestamp: Instant::now(),
+            direction: Direction::Tx,
+            payload: data.to_vec(),
         });
         Ok(())
     }
@@ -387,6 +357,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "enumerates host serial devices; run explicitly in an approved environment"]
     fn listing_ports_never_panics_on_the_host() {
         let result = list_serial_ports();
 
@@ -494,5 +465,71 @@ mod tests {
         assert_eq!(first.try_recv(), Ok(packet.clone()));
         assert_eq!(second.try_recv(), Ok(packet));
         assert_eq!(subscribers.inner.lock().len(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an explicitly confirmed COM9:COM10 virtual pair"]
+    fn virtual_pair() {
+        assert_eq!(
+            std::env::var("JANUS_TEST_PAIR").as_deref(),
+            Ok("COM9:COM10")
+        );
+        let [mut a, mut b] = ["COM9", "COM10"].map(|name| {
+            SerialTransport::new(SerialConfig {
+                port_name: name.into(),
+                ..Default::default()
+            })
+        });
+        drop(a.subscribe()); // a stale listener must not swallow later TX notifications
+        let (left, right) = (a.subscribe(), b.subscribe());
+        let (ea, eb) = (a.subscribe_events(), b.subscribe_events());
+        let mut totals = (0, 0);
+        for round in 1..=2 {
+            a.open().unwrap();
+            b.open().unwrap();
+            for events in [&ea, &eb] {
+                assert_eq!(events.try_recv(), Ok(TransportEvent::Open));
+            }
+            let marker = format!("janus test {}-{round}\r\ntemp=23.5\r\n", std::process::id());
+            let mut raw = marker.as_bytes().to_vec();
+            raw.extend_from_slice(&[0, 255, 128, 10]);
+            for (sender, tx, rx, data) in [
+                (&mut a, &left, &right, marker.as_bytes()),
+                (&mut b, &right, &left, raw.as_slice()),
+            ] {
+                sender.send(data).unwrap();
+                let mut bytes = Vec::new();
+                let deadline = Instant::now() + std::time::Duration::from_secs(3);
+                while bytes.len() < data.len() {
+                    let packet = rx
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .unwrap();
+                    assert_eq!(packet.direction, Direction::Rx);
+                    bytes.extend(packet.payload);
+                }
+                assert_eq!(bytes, data);
+                let sent = tx.try_recv().expect("missing TX after stale subscriber");
+                assert_eq!(sent.direction, Direction::Tx);
+                assert_eq!(sent.payload, data);
+            }
+            a.close().unwrap();
+            b.close().unwrap();
+            for events in [&ea, &eb] {
+                assert!(matches!(
+                    events.try_recv(),
+                    Ok(TransportEvent::Disconnected { .. })
+                ));
+            }
+            totals.0 += raw.len() as u64;
+            totals.1 += marker.len() as u64;
+            assert_eq!(a.stats(), totals);
+            assert_eq!(b.stats(), (totals.1, totals.0));
+            eprintln!(
+                "round {round} cumulative (RX,TX): COM9 {:?}, COM10 {:?}",
+                a.stats(),
+                b.stats()
+            );
+        }
     }
 }

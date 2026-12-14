@@ -69,7 +69,7 @@ impl ThemePresets {
             name: "light".to_string(),
             display_name: "Light".to_string(),
             is_dark: false,
-            accent: "#0078d4".to_string(),
+            accent: format!("#{:06x}", crate::ui::Tokens::LIGHT.accent),
             material: Material::Solid,
             material_config: None,
             icon: "☀️".to_string(),
@@ -82,7 +82,7 @@ impl ThemePresets {
             name: "dark".to_string(),
             display_name: "Dark".to_string(),
             is_dark: true,
-            accent: "#4cc2ff".to_string(),
+            accent: format!("#{:06x}", crate::ui::Tokens::DARK.accent),
             material: Material::Solid,
             material_config: None,
             icon: "🌙".to_string(),
@@ -225,8 +225,8 @@ impl ThemeManager {
 
     /// Load theme from JSON string
     pub fn load_from_json(&mut self, json: &str) -> Result<()> {
-        let preset: ThemePreset = serde_json::from_str(json)
-            .context("Failed to parse theme JSON")?;
+        let preset: ThemePreset =
+            serde_json::from_str(json).context("Failed to parse theme JSON")?;
 
         self.switch_to_theme(preset)
     }
@@ -244,8 +244,7 @@ impl ThemeManager {
             icon: String::new(), // Icon is not stored in tokens
         };
 
-        serde_json::to_string_pretty(&preset)
-            .context("Failed to serialize theme to JSON")
+        serde_json::to_string_pretty(&preset).context("Failed to serialize theme to JSON")
     }
 }
 

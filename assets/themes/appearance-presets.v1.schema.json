@@ -1,0 +1,162 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Janus bundled appearance recipes v1 (not user preferences)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "presets"
+  ],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "presets": {
+      "type": "array",
+      "minItems": 9,
+      "maxItems": 9,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "zh",
+          "en",
+          "mode",
+          "swatch",
+          "background"
+        ],
+        "properties": {
+          "id": {
+            "enum": [
+              "light",
+              "dark",
+              "slate",
+              "azure",
+              "jade",
+              "violet",
+              "amber",
+              "custom",
+              "high-contrast"
+            ]
+          },
+          "zh": {
+            "type": "string",
+            "pattern": "\\S",
+            "not": {
+              "pattern": "[\\u0000-\\u001F\\u007F]"
+            }
+          },
+          "en": {
+            "type": "string",
+            "pattern": "\\S",
+            "not": {
+              "pattern": "[\\u0000-\\u001F\\u007F]"
+            }
+          },
+          "mode": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2
+          },
+          "swatch": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9
+          },
+          "background": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^#[a-fA-F0-9]{6}$",
+            "maxLength": 7
+          }
+        }
+      },
+      "allOf": [
+        {
+          "contains": {
+            "properties": {
+              "id": {
+                "const": "light"
+              }
+            }
+          }
+        },
+        {
+          "contains": {
+            "properties": {
+              "id": {
+                "const": "dark"
+              }
+            }
+          }
+        },
+        {
+          "contains": {
+            "properties": {
+              "id": {
+                "const": "slate"
+              }
+            }
+          }
+        },
+        {
+          "contains": {
+            "properties": {
+              "id": {
+                "const": "azure"
+              }
+            }
+          }
+        },
+        {
+          "contains": {
+            "properties": {
+              "id": {
+                "const": "jade"
+              }
+            }
+          }
+        },
+        {
+          "contains": {
+            "properties": {
+              "id": {
+                "const": "violet"
+              }
+            }
+          }
+        },
+        {
+          "contains": {
+            "properties": {
+              "id": {
+                "const": "amber"
+              }
+            }
+          }
+        },
+        {
+          "contains": {
+            "properties": {
+              "id": {
+                "const": "custom"
+              }
+            }
+          }
+        },
+        {
+          "contains": {
+            "properties": {
+              "id": {
+                "const": "high-contrast"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

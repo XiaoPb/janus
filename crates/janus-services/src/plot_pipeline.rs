@@ -116,7 +116,7 @@ impl PlotPipeline {
         self.capacity
     }
 
-    /// Samples received for an unknown or cleared (older generation) channel.
+    /// Samples rejected due to non-finite values or the stream field limit.
     pub fn dropped(&self) -> u64 {
         self.dropped
     }
@@ -137,6 +137,47 @@ impl PlotPipeline {
 
     pub fn total_samples(&self) -> usize {
         self.channels.values().map(PlotChannel::len).sum()
+    }
+
+    /// Decoded session keys include the generation to isolate rebinding.
+    /// Refuse extra names instead of evicting an active stream. This is a
+    /// retention limit only: L2 still publishes every valid decoded sample.
+    pub(crate) fn push_stream(
+        &mut self,
+        source: &str,
+        protocol: janus_protocols::ProtocolDescriptor,
+        id: janus_core::DeviceId,
+        generation: u64,
+        field: &str,
+        sample: PlotSample,
+    ) {
+        const MAX_FIELDS: usize = 64;
+        let prefix = if protocol == janus_protocols::PLAIN_TEXT_V1 {
+            format!("{source}/{id}/plain/{generation}/")
+        } else {
+            format!(
+                "{source}/{id}/{}/v{}/{generation}/",
+                protocol.id, protocol.version
+            )
+        };
+        let key = format!("{prefix}{field}");
+        if !self.channels.contains_key(&key)
+            && self
+                .channels
+                .keys()
+                .filter(|k| k.starts_with(&prefix))
+                .count()
+                >= MAX_FIELDS
+        {
+            self.dropped = self.dropped.saturating_add(1);
+            return;
+        }
+        self.push(&key, sample);
+    }
+
+    pub(crate) fn remove_stream(&mut self, source: &str, id: janus_core::DeviceId) {
+        let prefix = format!("{source}/{id}/");
+        self.retain(|name| !name.starts_with(&prefix));
     }
 
     /// Appends a sample. Returns `false` when the value is not finite, in which

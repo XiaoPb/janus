@@ -1,0 +1,741 @@
+//! The GPUI Kit 0.13 Textarea is backed by gpui-base and supports readonly
+//! selection. Only this bounded presentation is transformed; the transport,
+//! recording sinks and paused source own their original bytes.
+use super::*;
+use std::fmt::Write as _;
+
+// Avoid turning a large binary ring into an unbounded, 3x-expanded editable
+// document. Keep complete newest records and surface the cap explicitly.
+const VIEW_BYTES: usize = 1024 * 1024;
+
+#[derive(PartialEq, Eq)]
+struct Format {
+    english: bool,
+    query: String,
+    rx_only: bool,
+    hex: bool,
+    clock: Option<(bool, bool, bool, bool)>,
+}
+
+#[derive(PartialEq, Eq)]
+struct Key {
+    format: Format,
+    first: Option<u64>,
+    last: Option<u64>,
+    wrap: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Projection {
+    pub(super) text: String,
+    first: Option<u64>,
+    matches: usize,
+    limited: bool,
+}
+
+pub(super) fn log_text(
+    s: &Session,
+    query: &str,
+    english: bool,
+    clock: impl Fn(u64) -> String,
+) -> Projection {
+    let rows = log_filter(s, query);
+    let matches = rows.as_ref().map_or_else(
+        || s.paused.as_ref().map_or(s.lines.len(), Vec::len),
+        Vec::len,
+    );
+    let mut result = Projection {
+        matches,
+        ..Default::default()
+    };
+    let mut tail = Vec::new();
+    let mut used = 0;
+    let mut line = String::new();
+    for i in (0..matches).rev() {
+        let idx = rows.as_ref().map_or(i, |v| v[i]);
+        let Some(row) = current_row(s, idx) else {
+            continue;
+        };
+        line.clear();
+        if s.stamp {
+            let _ = write!(line, "{}  ", clock(row.time));
+        }
+        if !s.rx_only {
+            line.push_str(if row.tx { "TX  " } else { "RX  " });
+        }
+        if matches!(s.kind, "ble" | "mqtt") {
+            // Translate only the synthetic RX suffix, never topic names, TX or payload bytes.
+            let suffix = (english && s.kind == "mqtt" && !row.tx)
+                .then(|| row.route.rsplit_once(" · "))
+                .flatten();
+            match suffix {
+                Some((topic, "新消息")) => {
+                    let _ = write!(line, "{topic} · New message  ");
+                }
+                Some((topic, "保留消息")) => {
+                    let _ = write!(line, "{topic} · Retained  ");
+                }
+                _ => {
+                    let _ = write!(line, "{}  ", row.route);
+                }
+            }
+        }
+        if s.display_hex {
+            for (j, b) in row.data.iter().take(VIEW_BYTES / 3 + 1).enumerate() {
+                if j != 0 {
+                    line.push(' ');
+                }
+                let _ = write!(line, "{b:02X}");
+            }
+        } else {
+            let bytes = &row.data[..row.data.len().min(VIEW_BYTES)];
+            let content = String::from_utf8_lossy(bytes);
+            let content = content
+                .strip_suffix("\r\n")
+                .or_else(|| content.strip_suffix(['\r', '\n']))
+                .unwrap_or(&content);
+            if content.contains('\r') {
+                line.push_str(&content.replace("\r\n", "\n").replace('\r', "\n"));
+            } else {
+                line.push_str(content);
+            }
+        }
+        used += line.len() + usize::from(!tail.is_empty());
+        if used > VIEW_BYTES || row.data.len() > VIEW_BYTES {
+            result.limited = true;
+            if !tail.is_empty() {
+                break;
+            }
+            line.truncate(line.floor_char_boundary(VIEW_BYTES - 3));
+            line.push('…');
+        }
+        result.first = Some(row.seq);
+        tail.push(std::mem::take(&mut line));
+        if result.limited {
+            break;
+        }
+    }
+    tail.reverse();
+    result.text = tail.join("\n");
+    result
+}
+
+pub(super) struct LiveLog {
+    pub(super) editor: Entity<TextareaState>,
+    key: Option<Key>,
+    first: Option<u64>,
+    holding: bool,
+    // Pressing the mouse can temporarily collapse the old selection before
+    // the new drag starts. Only resume on release (including outside).
+    pressed: bool,
+    resume_on_clear: bool,
+    limited: bool,
+    pub(super) matches: usize,
+    pub(super) latest: bool,
+}
+
+// Only the composer needs the 24 px floor for button alignment.
+// Limit extra leading in small log fonts without changing large rows.
+fn log_line_height(typography: &TerminalType) -> f32 {
+    typography.line.min((typography.size * 1.5).ceil())
+}
+
+fn at_bottom(state: &TextareaState) -> bool {
+    state.content_height_f64() + state.scroll_y_f64()
+        <= f64::from(f32::from(state.input_bounds().size.height)) + 2.
+}
+fn has_selection(state: &TextareaState) -> bool {
+    state.selections().iter().any(|(r, _)| !r.is_empty())
+}
+
+impl LiveLog {
+    pub(super) fn new(id: u64, window: &mut Window, cx: &mut Cx<'_>) -> Self {
+        let editor = cx.new(|cx| TextareaState::new(window, cx).rows(1));
+        // Selection changes do not change the projection key. In particular,
+        // clearing one must wake a quiet session without waiting for more I/O.
+        cx.observe(&editor, move |app, editor, cx| {
+            let Some(f) = app.devices_ui.fields.get_mut(&id) else {
+                return;
+            };
+            let state = editor.read(cx);
+            if has_selection(state) {
+                f.log.resume_on_clear |= at_bottom(state);
+            } else if !f.log.pressed && (f.log.holding || f.log.resume_on_clear) {
+                cx.notify();
+            }
+        })
+        .detach();
+        Self {
+            editor,
+            key: None,
+            first: None,
+            holding: false,
+            pressed: false,
+            resume_on_clear: false,
+            limited: false,
+            matches: 0,
+            latest: false,
+        }
+    }
+
+    pub(super) fn view(
+        &self,
+        id: u64,
+        typography: &TerminalType,
+        en: bool,
+        t: &Tokens,
+        cx: &mut Cx<'_>,
+    ) -> Div {
+        use gpui_kit::MouseButton;
+        let release = move |app: &mut JanusApp,
+                            _: &gpui_kit::MouseUpEvent,
+                            _: &mut Window,
+                            cx: &mut Cx<'_>| {
+            if let Some(f) = app.devices_ui.fields.get_mut(&id)
+                && std::mem::take(&mut f.log.pressed)
+            {
+                cx.notify();
+            }
+        };
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
+            .px_2()
+            .pb_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .capture_any_mouse_down(cx.listener(
+                        move |app, event: &gpui_kit::MouseDownEvent, _, cx| {
+                            if event.button == MouseButton::Left
+                                && let Some(f) = app.devices_ui.fields.get_mut(&id)
+                            {
+                                let state = f.log.editor.read(cx);
+                                if state.input_bounds().contains(&event.position) {
+                                    f.log.pressed = true;
+                                    f.log.resume_on_clear |= at_bottom(state);
+                                }
+                            }
+                        },
+                    ))
+                    .on_mouse_up(MouseButton::Left, cx.listener(release))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(release))
+                    .child(
+                        Textarea::new(&self.editor)
+                            .readonly(true)
+                            .aria_label(if en {
+                                "Receive and transmit log"
+                            } else {
+                                "收发记录"
+                            })
+                            .font_family(typography.family.clone())
+                            .text_size(px(typography.size))
+                            .line_height(px(log_line_height(typography)))
+                            .h(gpui_kit::relative(1.)),
+                    ),
+            )
+            .children(self.limited.then(|| {
+                text(
+                    if en {
+                        "Showing the latest 1 MiB of display text"
+                    } else {
+                        "当前仅展示最近 1 MiB 的显示文本"
+                    },
+                    t.warn,
+                )
+            }))
+            .children(self.holding.then(|| {
+                text(
+                    if en {
+                        "Selection held during rollover; click in the log to resume"
+                    } else {
+                        "滚动缓冲已更新，单击日志取消选区后恢复显示"
+                    },
+                    t.ink_muted,
+                )
+            }))
+    }
+}
+
+impl DeviceWorkspace {
+    pub(crate) fn sync_log(
+        &mut self,
+        kind: &'static str,
+        prefs: &crate::pages::settings::Preferences,
+        window: &mut Window,
+        cx: &mut Cx<'_>,
+    ) {
+        let Some(id) = self.active_tab(kind) else {
+            self.sync_landing_editor(kind, prefs, window, cx);
+            return;
+        };
+        let (Some(s), Some(f)) = (self.mock.sessions.get(&id), self.fields.get_mut(&id)) else {
+            return;
+        };
+        let p = prefs.applied();
+        // Match the shell locale, including screenshot overrides and live changes.
+        let english = self.search_language == Some(Language::English);
+        if f.log
+            .key
+            .as_ref()
+            .is_none_or(|k| k.format.english != english)
+        {
+            f.draft.update(cx, |state, cx| {
+                state.set_placeholder(tr(english, "输入发送内容"), window, cx)
+            });
+            f.query.update(cx, |state, cx| {
+                state.set_placeholder(tr(english, "查找 · TX / RX / 文本 / HEX"), window, cx)
+            });
+        }
+        let query = if f.tools.finding {
+            f.query.read(cx).value().trim().to_owned()
+        } else {
+            String::new()
+        };
+        let n = s.paused.as_ref().map_or(s.lines.len(), Vec::len);
+        let key = Key {
+            format: Format {
+                english,
+                query,
+                rx_only: s.rx_only,
+                hex: s.display_hex,
+                clock: s.stamp.then_some((p.utc, p.slash, p.twelve, p.millis)),
+            },
+            first: current_row(s, 0).map(|r| r.seq),
+            last: current_row(s, n.saturating_sub(1)).map(|r| r.seq),
+            wrap: s.wrap,
+        };
+        let log = &mut f.log;
+        let latest = std::mem::take(&mut log.latest);
+        let state = log.editor.read(cx);
+        let selections = state.selections();
+        let selecting = selections.iter().any(|(r, _)| !r.is_empty());
+        if !s.scroll || s.paused.is_some() || latest {
+            log.resume_on_clear = false;
+        } else if selecting && at_bottom(state) {
+            log.resume_on_clear = true;
+        }
+        if log.pressed && !latest && !selecting {
+            // Do not replace the document under the anchor between press
+            // and the first drag event. Release always schedules a refresh.
+            return;
+        }
+        let resume = !log.pressed && !selecting && std::mem::take(&mut log.resume_on_clear);
+        if log.key.as_ref() == Some(&key) && !latest && !log.holding {
+            if resume {
+                log.editor
+                    .update(cx, |state, cx| state.set_scroll_y_f64(-1e9, cx));
+            }
+            return;
+        }
+        let same_format = log.key.as_ref().is_some_and(|k| k.format == key.format);
+        let wrap_changed = log.key.as_ref().is_none_or(|k| k.wrap != key.wrap);
+        let selected = same_format && selecting && !latest && n != 0;
+        if selected && log.holding {
+            return;
+        }
+        let projection = log_text(s, &key.format.query, english, |time| {
+            if s.hardware {
+                return super::super::presentation::hardware_clock(time, p.utc, p.twelve, p.millis);
+            }
+            let full = stamp(time, p.utc, p.slash, p.twelve, p.millis);
+            full.split_once(' ')
+                .and_then(|(_, time)| time.rsplit_once(' '))
+                .map(|(clock, _)| clock.to_string())
+                .unwrap_or(full)
+        });
+        if selected && projection.first != log.first {
+            log.holding = true;
+            return;
+        }
+        let placeholder = match (english, key.format.query.is_empty(), s.rx_only) {
+            (true, false, _) => "No matching records",
+            (false, false, _) => "无匹配记录",
+            (true, true, true) => "Waiting for received data",
+            (false, true, true) => "等待接收数据",
+            (true, true, false) => "Waiting for data",
+            (false, true, false) => "等待收发数据",
+        };
+        let changed =
+            log.first != projection.first || log.matches != projection.matches || !same_format;
+        let pinned = at_bottom(state);
+        let follow = latest
+            || resume
+            || (s.scroll
+                && s.paused.is_none()
+                && !selected
+                && (pinned || !same_format || log.first.is_none()));
+        let offset = state.scroll_offset();
+
+        log.holding = false;
+        log.matches = projection.matches;
+        log.first = projection.first;
+        log.limited = projection.limited;
+        let placeholder_changed = !same_format;
+        log.key = Some(key);
+        if !changed && !wrap_changed && !latest && !resume && !placeholder_changed {
+            return;
+        }
+        log.editor.update(cx, |state, cx| {
+            if placeholder_changed {
+                state.set_placeholder(placeholder, window, cx);
+            }
+            if wrap_changed {
+                state.set_soft_wrap(s.wrap, window, cx);
+            }
+            if changed {
+                // gpui-base set_value resets the selection, scroll and undo
+                // stack. Restore UTF-8 byte anchors and viewport atomically.
+                state.set_value(projection.text, window, cx);
+                if selected {
+                    state.set_selections(selections, cx);
+                }
+                if same_format && !follow {
+                    state.set_scroll_offset(offset, cx);
+                }
+            }
+            if latest && selecting {
+                let end = state.text().len();
+                state.set_selected_range(end..end, cx);
+            }
+            if follow {
+                state.set_scroll_y_f64(-1e9, cx);
+            }
+        });
+    }
+}
+
+impl DeviceWorkspace {
+    /// Draw the complete BLE shell. In particular, compare actual child bounds
+    /// against the status bar, not the editor's requested height.
+    pub(crate) fn smoke_composer(
+        app: &Entity<JanusApp>,
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+    ) {
+        assert!(app.read(cx).is_mock());
+        let probe: ComposerProbe = Default::default();
+        let (editor, draft) = app.update(cx, |m, cx| {
+            m.rail.compact = false;
+            m.set_language_choice(Language::English, cx);
+            m.goto(crate::Route::Ble);
+            assert!(m.devices_ui.stage_scene("ble-second", window, cx));
+            let ui = &mut m.devices_ui;
+            ui.composer_probe = Some(probe.clone());
+            let f = &ui.fields[&ui.active_tab("ble").unwrap()];
+            (f.log.editor.clone(), f.draft.clone())
+        });
+        let lh = terminal_line(app.read(cx).preferences.applied().terminal_size);
+        for expanded in [false, true] {
+            app.update(cx, |m, cx| {
+                let ui = &mut m.devices_ui;
+                let id = ui.active_tab("ble").unwrap();
+                ui.mock.sessions.get_mut(&id).unwrap().extras = expanded;
+                cx.notify();
+            });
+            let mut data = Vec::new();
+            for rows in [1, 3, 6, 8, 1] {
+                draft.update(cx, |state, cx| {
+                    state.set_value(vec!["READ"; rows].join("\n"), window, cx);
+                });
+                for _ in 0..5 {
+                    probe.set(None);
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                }
+                let (input, send) = probe.take().expect("composer drawn");
+                let status = app.read(cx).layout_probe.as_ref().unwrap().status_top();
+                let bottom = f32::from(input.bottom());
+                let send_bottom = f32::from(send.bottom());
+                let height = f32::from(input.size.height);
+                let log = f32::from(editor.read(cx).input_bounds().size.height);
+                eprintln!(
+                    "JANUS_COMPOSER expanded={expanded} rows={rows} log_h={log} height={height} bottom={bottom} send_bottom={send_bottom} status_top={status}"
+                );
+                assert!(bottom < status && (bottom - send_bottom).abs() <= 1.);
+                assert!(height <= composer_height(lh, rows) + 1. && height >= 29.);
+                assert!((f32::from(send.size.height) - composer_height(lh, 1)).abs() <= 1.);
+                assert!(log >= LOG_VIEWPORT_MIN - 1.);
+                // A short editor must not waste enough space for another row.
+                if height + 1. < composer_height(lh, rows) {
+                    assert!(log < LOG_VIEWPORT_MIN + lh + 1.);
+                }
+                if rows == 8 {
+                    draft.update(cx, |state, cx| state.set_scroll_y_f64(-1e9, cx));
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    assert!(draft.read(cx).scroll_y_f64() < 0.);
+                    assert_eq!(draft.read(cx).value().lines().count(), rows);
+                }
+                data.push((log, bottom));
+            }
+            let [(one, bottom), (three, _), (six, _), (eight, _), (reset, _)] = data[..] else {
+                unreachable!()
+            };
+            assert!(
+                one + 1. >= three
+                    && three + 1. >= six
+                    && (six - eight).abs() <= 1.
+                    && (one - reset).abs() <= 1.
+            );
+            assert!(data.iter().all(|(_, b)| (b - bottom).abs() <= 1.));
+        }
+        app.update(cx, |m, _| m.devices_ui.composer_probe = None);
+    }
+
+    /// Hidden GPUI smoke only. Send no system events; leave clipboard untouched.
+    pub(crate) fn smoke_live_log(
+        app: &Entity<JanusApp>,
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+    ) {
+        assert!(app.read(cx).is_mock());
+        let draw = |window: &mut Window, cx: &mut gpui_kit::App| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        };
+        let (id, editor) = app.update(cx, |m, cx| {
+            m.goto(crate::Route::Uart);
+            assert!(m.devices_ui.stage_scene("uart", window, cx));
+            let ui = &mut m.devices_ui;
+            let id = ui.active_tab("uart").unwrap();
+            let s = ui.mock.sessions.get_mut(&id).unwrap();
+            s.clear();
+            s.stamp = false;
+            for i in 0..80 {
+                s.ingest(
+                    s.epoch,
+                    i % 2 == 1,
+                    format!("序号🙂{i}").into_bytes(),
+                    i,
+                    String::new(),
+                );
+            }
+            (id, ui.fields[&id].log.editor.clone())
+        });
+        draw(window, cx);
+        editor.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.set_selected_range_with_direction(4.."RX  序号🙂0\nTX  序号".len(), true, cx);
+            state.set_scroll_y_f64(-100., cx);
+        });
+        draw(window, cx);
+        let selected = editor.read(cx).selected_value();
+        let offset = editor.read(cx).scroll_y_f64();
+        assert_eq!(selected.as_ref(), "序号🙂0\nTX  序号");
+        assert!(offset < 0.);
+        let append = |max_lines, cx: &mut gpui_kit::App| {
+            app.update(cx, |m, cx| {
+                let s = m.devices_ui.mock.sessions.get_mut(&id).unwrap();
+                s.max_lines = max_lines;
+                s.ingest(s.epoch, false, b"append".to_vec(), 81, String::new());
+                cx.notify();
+            });
+        };
+        append(90, cx);
+        draw(window, cx);
+        assert!(editor.read(cx).value().ends_with("append"));
+        assert_eq!(editor.read(cx).selected_value(), selected);
+        assert!(editor.read(cx).is_selection_reversed());
+        assert!((editor.read(cx).scroll_y_f64() - offset).abs() < 1.);
+
+        // Dispatch to this hidden GPUI window only. No operating-system events.
+        let pointer = |down: bool, window: &mut Window, cx: &mut gpui_kit::App| {
+            use gpui_kit::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+            let position = editor.read(cx).input_bounds().center();
+            let event = if down {
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                })
+            } else {
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                })
+            };
+            window.dispatch_event(event, cx);
+            draw(window, cx);
+        };
+        let at_tail = |cx: &gpui_kit::App| {
+            let state = editor.read(cx);
+            state.content_height_f64() + state.scroll_y_f64()
+                <= f64::from(f32::from(state.input_bounds().size.height)) + 2.
+        };
+        assert!(!at_tail(cx));
+        pointer(true, window, cx);
+        assert!(editor.read(cx).selected_range().is_empty());
+        assert!(!at_tail(cx), "mouse-down could start a drag");
+        pointer(false, window, cx);
+        assert!(
+            at_tail(cx),
+            "clearing a selection must resume before another packet"
+        );
+        append(90, cx);
+        draw(window, cx);
+        assert!(
+            at_tail(cx),
+            "follow must remain pinned after the next append"
+        );
+        pointer(true, window, cx);
+        append(90, cx);
+        draw(window, cx);
+        pointer(false, window, cx);
+        assert!(
+            at_tail(cx),
+            "a gesture with an empty selection resumes follow"
+        );
+        let select = |window: &mut Window, cx: &mut gpui_kit::App| {
+            editor.update(cx, |state, cx| {
+                state.set_selected_range_with_direction(4.."RX  序号🙂0\nTX  序号".len(), true, cx);
+                state.set_scroll_y_f64(-100., cx);
+            });
+            draw(window, cx);
+        };
+        // No sequence or format change throughout this selection gesture:
+        // repainting the same projection must still consume the release.
+        pointer(true, window, cx);
+        select(window, cx);
+        pointer(false, window, cx);
+        assert_eq!(editor.read(cx).selected_value(), selected);
+        assert!(!at_tail(cx));
+        pointer(true, window, cx);
+        pointer(false, window, cx);
+        assert!(
+            at_tail(cx),
+            "quiet selection release resumes with no new packet"
+        );
+        for pause in [false, true] {
+            app.update(cx, |m, cx| {
+                let s = m.devices_ui.mock.sessions.get_mut(&id).unwrap();
+                s.scroll = pause;
+                if pause {
+                    s.pause();
+                }
+                cx.notify();
+            });
+            select(window, cx);
+            append(90, cx);
+            draw(window, cx);
+            pointer(true, window, cx);
+            pointer(false, window, cx);
+            assert!(!at_tail(cx), "disabled or paused follow must not resume");
+            let model = &app.read(cx).devices_ui.mock.sessions[&id];
+            assert_eq!(model.paused.is_some(), pause);
+            assert_eq!(model.scroll, pause);
+        }
+        app.update(cx, |m, cx| {
+            m.devices_ui.mock.sessions.get_mut(&id).unwrap().pause();
+            cx.notify();
+        });
+        draw(window, cx);
+        editor.update(cx, |state, cx| state.set_scroll_y_f64(-100., cx));
+        draw(window, cx);
+        append(90, cx);
+        draw(window, cx);
+        assert!(!at_tail(cx), "manual history browsing stays put");
+        app.update(cx, |m, cx| {
+            let ui = &mut m.devices_ui;
+            let epoch = ui.mock.sessions[&id].epoch;
+            ui.action(id, epoch, Action::Latest, window, cx);
+            cx.notify();
+        });
+        draw(window, cx);
+        assert!(
+            at_tail(cx),
+            "explicit latest still works after browsing history"
+        );
+        select(window, cx);
+        assert_eq!(editor.read(cx).selected_value(), selected);
+        append(1, cx);
+        draw(window, cx);
+        assert_eq!(editor.read(cx).selected_value(), selected);
+        assert!(app.read(cx).devices_ui.fields[&id].log.holding);
+        editor.update(cx, |state, cx| state.set_selected_range(0..0, cx));
+        draw(window, cx);
+        assert_eq!(editor.read(cx).value().as_ref(), "RX  append");
+        for key in ["ctrl-a", "backspace"] {
+            window.dispatch_keystroke(gpui_kit::Keystroke::parse(key).unwrap(), cx);
+            draw(window, cx);
+            assert_eq!(editor.read(cx).value().as_ref(), "RX  append");
+            if key == "ctrl-a" {
+                assert_eq!(editor.read(cx).selected_value().as_ref(), "RX  append");
+            }
+        }
+        eprintln!(
+            "JANUS_LIVE_LOG append=ok viewport=ok resume=ok quiet=ok disabled=ok pause=ok history=ok rollover=ok select_all=ok readonly=ok"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_leading_tracks_small_fonts_without_changing_large_rows() {
+        for size in 10..=24 {
+            let ty = TerminalType {
+                family: "Consolas".into(),
+                size: size.into(),
+                line: terminal_line(size),
+            };
+            let line = log_line_height(&ty);
+            assert!((ty.size * 1.4..=(ty.size * 1.5).ceil()).contains(&line));
+            if size >= 16 {
+                assert_eq!(line, ty.line);
+            }
+        }
+    }
+
+    #[test]
+    fn mqtt_locale_changes_only_the_mock_rx_annotation() {
+        let mut s = Session::new(1, "mqtt", 0);
+        s.stamp = false;
+        for tx in [false, true] {
+            s.ingest(
+                s.epoch,
+                tx,
+                "新消息".as_bytes().to_vec(),
+                0,
+                "设备 · 新消息".into(),
+            );
+        }
+        let en = log_text(&s, "", true, |_| unreachable!()).text;
+        assert!(en.contains("RX  设备 · New message  新消息"));
+        assert!(en.contains("TX  设备 · 新消息  新消息"));
+        assert!(
+            !log_text(&s, "", false, |_| unreachable!())
+                .text
+                .contains("New message")
+        );
+    }
+
+    #[test]
+    fn bounded_tail_keeps_newest_complete_records_and_marks_truncation() {
+        let mut s = Session::new(1, "uart", 0);
+        s.stamp = false;
+        s.rx_only = true;
+        let huge = "🙂".repeat(VIEW_BYTES / 4 + 3);
+        s.ingest(s.epoch, false, huge.into_bytes(), 0, "".into());
+        let giant = log_text(&s, "", false, |_| unreachable!());
+        assert!(giant.limited && giant.text.len() <= VIEW_BYTES && giant.text.ends_with('…'));
+        s.ingest(s.epoch, false, b"recent".to_vec(), 0, "".into());
+        let tail = log_text(&s, "", false, |_| unreachable!());
+        assert_eq!(tail.text, "recent");
+        assert!(tail.limited);
+        assert_eq!(tail.matches, 2);
+        assert_eq!(s.lines.len(), 2);
+    }
+}

@@ -1,318 +1,497 @@
-//! Janus TitleBar - Custom two-row layout with material effects.
-//!
-//! **Layout Structure:**
-//! ```
-//! Row 1 (48px): [Icon] [Name] [☰] [...flex...] [Search] [Lang▾] [Theme▾] [−][□][×]
-//! Row 2 (48px): [Sidebar items...] | [Tab1] [Tab2] [+] [...workspace...]
-//!               └─ when collapsed: [☰] on top left
-//! ```
-//!
-//! **Hamburger Menu Logic:**
-//! - Expanded sidebar (220px): hamburger in Row 1, right after app name
-//! - Collapsed sidebar (56px): hamburger in Row 2, top-left of sidebar column
-//!
-//! **Material Effects:**
-//! - Solid, Acrylic, Mica, MicaAlt (Windows 11 style)
-
-use gpui_kit::{
-    AnyElement, InteractiveElement as _, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement as _, Styled, Window, WindowControlArea, div, px, rgb,
+//! The entire first row is a native caption except for its controls.
+use crate::state::layout::{Part, observed};
+use crate::{
+    JanusApp, Route,
+    components::{
+        app_icon::{Icon, IconId},
+        sidebar,
+    },
+    state::navigation::*,
+    ui::Tokens,
 };
-use gpui_kit::component::{Icon, IconName};
-use janus_services::Language;
+use gpui_kit::{
+    base::Disableable,
+    component::{
+        button::{Button, ButtonVariants},
+        menu::{DropdownMenu, PopupMenuItem},
+        tooltip::Tooltip,
+    },
+    prelude::FluentBuilder,
+    *,
+};
+use janus_services::{Language, ThemeMode};
 
-use crate::ui::Tokens;
-
-/// Height of each title bar row
-pub const TITLE_ROW_HEIGHT: f32 = 48.0;
-
-/// Width of one window control button
-const CONTROL_WIDTH: f32 = 46.0;
-
-/// App icon size
-const ICON_SIZE: f32 = 24.0;
-
-/// Sidebar width when expanded
-pub const SIDEBAR_WIDTH_EXPANDED: f32 = 220.0;
-
-/// Sidebar width when collapsed
-pub const SIDEBAR_WIDTH_COLLAPSED: f32 = 56.0;
-
-/// Hamburger menu button size
-const HAMBURGER_SIZE: f32 = 28.0;
-
-/// TitleBar state
-#[derive(Clone, Debug)]
-pub struct TitleBarState {
-    pub sidebar_collapsed: bool,
-    pub maximized: bool,
-}
-
-impl TitleBarState {
-    pub fn from_window(window: &Window, sidebar_collapsed: bool) -> Self {
-        Self {
-            sidebar_collapsed,
-            maximized: window.is_maximized(),
-        }
-    }
-
-    pub fn sidebar_width(&self) -> f32 {
-        if self.sidebar_collapsed {
-            SIDEBAR_WIDTH_COLLAPSED
-        } else {
-            SIDEBAR_WIDTH_EXPANDED
-        }
-    }
-
-    pub fn maximize_glyph(&self) -> &'static str {
-        if self.maximized { "❐" } else { "□" }
-    }
-
-    pub fn maximize_label(&self, locale_strings: &LocaleStrings) -> SharedString {
-        if self.maximized {
-            SharedString::from(locale_strings.title_bar_restore.clone())
-        } else {
-            SharedString::from(locale_strings.title_bar_maximize.clone())
-        }
-    }
-}
-
-/// Locale strings for TitleBar
-#[derive(Clone, Debug)]
-pub struct LocaleStrings {
-    pub title_bar_minimize: String,
-    pub title_bar_maximize: String,
-    pub title_bar_restore: String,
-    pub title_bar_close: String,
-}
-
-/// Renders the app icon
-fn app_icon(tokens: &Tokens) -> AnyElement {
-    div()
-        .w(px(ICON_SIZE))
-        .h(px(ICON_SIZE))
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .rounded(px(4.0))
-        .bg(rgb(tokens.accent))
-        .text_color(rgb(tokens.accent_ink))
-        .font_weight(gpui_kit::FontWeight::BOLD)
-        .text_sm()
-        .child("J")
-        .into_any_element()
-}
-
-/// Renders the hamburger menu button
-fn hamburger_button(
-    tokens: &Tokens,
-    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+pub fn action(
+    id: impl Into<ElementId>,
+    name: String,
+    glyph: IconId,
+    show_text: bool,
+    selected: bool,
+    t: Tokens,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    div()
-        .id("hamburger-menu")
-        .w(px(HAMBURGER_SIZE))
-        .h(px(HAMBURGER_SIZE))
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .rounded(px(4.0))
-        .text_color(rgb(tokens.ink))
-        .hover(|style| style.bg(rgb(tokens.surface_hover)))
-        .on_click(on_click)
-        .child(Icon::new(IconName::Menu))
-        .into_any_element()
+    control(id, name, glyph, show_text, selected, t, click).into_any_element()
 }
 
-/// Renders a window control button
-fn window_control(
-    id: &'static str,
-    area: WindowControlArea,
-    label: SharedString,
-    icon_name: IconName,
-    tokens: &Tokens,
-    hover_is_close: bool,
-) -> AnyElement {
-    let hover_bg = if hover_is_close {
-        tokens.danger
-    } else {
-        tokens.surface_hover
-    };
-    let hover_fg = if hover_is_close { 0xffffff } else { tokens.ink };
-    div()
+fn control(
+    id: impl Into<ElementId>,
+    name: String,
+    glyph: IconId,
+    show_text: bool,
+    selected: bool,
+    t: Tokens,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let mut e = div()
         .id(id)
+        .h(px(TAB_HEIGHT))
+        .flex_shrink_0()
         .flex()
         .items_center()
         .justify_center()
-        .w(px(CONTROL_WIDTH))
-        .h_full()
-        .flex_shrink_0()
-        .text_sm()
-        .text_color(rgb(tokens.ink_muted))
-        .aria_label(label)
-        .window_control_area(area)
-        .hover(move |style| style.bg(rgb(hover_bg)).text_color(rgb(hover_fg)))
-        .child(Icon::new(icon_name))
-        .into_any_element()
-}
-
-/// Renders the first title bar row
-pub fn render_row_1(
-    tokens: &Tokens,
-    state: &TitleBarState,
-    _language: Language,
-    locale_strings: &LocaleStrings,
-    on_hamburger_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
-) -> AnyElement {
-    let icon = app_icon(tokens);
-
-    // Drag area: app icon + app name + (hamburger when expanded)
-    let mut drag = div()
-        .id("title-bar-drag")
-        .flex()
-        .items_center()
+        .px_2()
         .gap_2()
-        .px_4()
-        .h_full()
-        .window_control_area(WindowControlArea::Drag)
-        .on_click(|_, window, _| window.zoom_window())
-        .child(icon)
-        .child(
-            div()
-                .text_sm()
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .child("Janus")
-        );
-
-    // Hamburger menu: only show in Row 1 when sidebar is expanded
-    if !state.sidebar_collapsed {
-        drag = drag.child(hamburger_button(tokens, on_hamburger_click));
+        .rounded_md()
+        .text_sm()
+        .tab_index(0)
+        .role(Role::Button)
+        .aria_label(name.clone())
+        .cursor_pointer()
+        .text_color(rgb(if selected { t.accent } else { t.ink }))
+        .bg(t.shell_item_fill(selected))
+        .hover(move |s| s.bg(rgb(t.surface_hover)))
+        .focus(move |s| s.border_2().border_color(rgb(t.accent)))
+        .on_click(click)
+        .child(Icon::new(glyph).size(px(17.)));
+    if show_text {
+        e = e
+            .child(div().truncate().child(name.clone()))
+            .tooltip(move |w, cx| Tooltip::new(name.clone()).build(w, cx))
+    } else {
+        e = e.tooltip(move |w, cx| Tooltip::new(name.clone()).build(w, cx))
     }
-
-    // Global search placeholder
-    let search = div()
-        .flex_1()
-        .mx_4()
-        .h(px(32.0))
-        .px_3()
-        .rounded(px(6.0))
-        .bg(rgb(tokens.surface))
-        .border_1()
-        .border_color(rgb(tokens.line))
-        .flex()
-        .items_center()
-        .gap_2()
-        .text_sm()
-        .text_color(rgb(tokens.ink_muted))
-        .child(Icon::new(IconName::Search))
-        .child("Search...");
-
-    // Language and theme switches (placeholders)
-    let lang_switch = div()
-        .px_2()
-        .h(px(32.0))
-        .flex()
-        .items_center()
-        .gap_1()
-        .text_sm()
-        .child(Icon::new(IconName::Globe))
-        .child(Icon::new(IconName::ChevronDown));
-
-    let theme_switch = div()
-        .px_2()
-        .h(px(32.0))
-        .flex()
-        .items_center()
-        .gap_1()
-        .text_sm()
-        .child(Icon::new(IconName::Sun))
-        .child(Icon::new(IconName::ChevronDown));
-
-    // Window controls
-    let minimize = window_control(
-        "title-bar-minimize",
-        WindowControlArea::Min,
-        SharedString::from(locale_strings.title_bar_minimize.clone()),
-        IconName::Minus,
-        tokens,
-        false,
-    );
-    let maximize = window_control(
-        "title-bar-maximize",
-        WindowControlArea::Max,
-        state.maximize_label(locale_strings),
-        if state.maximized { IconName::Minimize } else { IconName::Square },
-        tokens,
-        false,
-    );
-    let close = window_control(
-        "title-bar-close",
-        WindowControlArea::Close,
-        SharedString::from(locale_strings.title_bar_close.clone()),
-        IconName::CircleX,
-        tokens,
-        true,
-    );
-
-    div()
-        .h(px(TITLE_ROW_HEIGHT))
-        .w_full()
-        .flex()
-        .items_center()
-        .bg(rgb(tokens.surface))
-        .border_b_1()
-        .border_color(rgb(tokens.line))
-        .child(drag)
-        .child(search)
-        .child(lang_switch)
-        .child(theme_switch)
-        .child(
-            div()
-                .flex()
-                .h_full()
-                .items_center()
-                .child(minimize)
-                .child(maximize)
-                .child(close),
-        )
-        .into_any_element()
+    e
 }
 
-/// Renders the two-row title bar
-pub fn render(
-    tokens: &Tokens,
-    state: &TitleBarState,
-    language: Language,
-    locale_strings: &LocaleStrings,
-    on_hamburger_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
-) -> AnyElement {
-    div()
+pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>) -> AnyElement {
+    let compact = app.rail.compact;
+    let rail_width = app.rail.width();
+    let caption_width = caption_width(rail_width, compact);
+    let en = app.language == Language::English;
+    let word = move |cn: &'static str, eng: &'static str| if en { eng } else { cn };
+    let locked = app.shell_locked();
+    let detailed = !compact
+        && app
+            .layout_probe
+            .as_ref()
+            .map_or_else(|| f32::from(window.viewport_size().width), |p| p.1.0)
+            - caption_width
+            > 670.;
+    let toggle = || {
+        control(
+            "rail-toggle",
+            if compact {
+                word("展开侧栏", "Expand sidebar")
+            } else {
+                word("收起侧栏", "Collapse sidebar")
+            }
+            .into(),
+            if compact {
+                IconId::ExpandSidebar
+            } else {
+                IconId::ToggleSidebar
+            },
+            false,
+            false,
+            t,
+            cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)),
+        )
+        .occlude()
+        .track_focus(&app.input.toggle)
+        .tab_stop(!locked)
+        .aria_expanded(!compact)
+        .w(px(TAB_HEIGHT))
+        .when(!compact, |button| {
+            button
+                .absolute()
+                .right(px(RAIL_TOGGLE_GUTTER))
+                .top(px((TITLE_ROW - TAB_HEIGHT) / 2.))
+        })
+        .into_any_element()
+    };
+    let controls = |id: &'static str, name: &'static str, glyph, area| {
+        div()
+            .id(id)
+            .aria_label(name)
+            .occlude()
+            .window_control_area(area)
+            .w(px(46.))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(move |s| {
+                if id == "window-close" {
+                    s.bg(rgb(t.danger)).text_color(rgb(t.on_danger()))
+                } else {
+                    s.bg(rgb(t.surface_hover))
+                }
+            })
+            .child(Icon::new(glyph).size(px(16.)))
+    };
+    let maximized = window.is_maximized();
+    // Own the whole toggle in row one, including its half beyond the seam.
+    // Row two still follows the actual rail width.
+    let mut brand = div()
+        .relative()
+        .flex_shrink_0()
+        .w(px(caption_width))
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(BRAND_GAP))
+        .when(!compact, |column| {
+            column.pl(px(BRAND_LEFT)).pr(px(BRAND_RIGHT))
+        })
+        .child({
+            static LOGO: std::sync::LazyLock<std::sync::Arc<Image>> =
+                std::sync::LazyLock::new(|| {
+                    std::sync::Arc::new(Image::from_bytes(
+                        ImageFormat::Png,
+                        include_bytes!("../../../../assets/icons/app_icon_64.png").to_vec(),
+                    ))
+                });
+            img(LOGO.clone()).size(px(BRAND_LOGO)).flex_shrink_0()
+        });
+    if !compact {
+        brand = observed(app.layout_probe.as_ref(), brand, 2, Part::Toggle)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(app.rail.brand_size()))
+                    .child("Janus"),
+            )
+            .child(toggle());
+    }
+    let spacer = || div().flex_1().h_full();
+    let menu_button = |id: &'static str, label: String, glyph| {
+        Button::new(id)
+            .ghost()
+            .accessibility_label(label.clone())
+            .tooltip(label.clone())
+            .disabled(locked)
+            .child(Icon::new(glyph).size(px(17.)))
+            .children(detailed.then(|| div().child(label)))
+            .children(detailed.then(|| Icon::new(IconId::Expand).size(px(13.))))
+    };
+    let lang_view = cx.entity().downgrade();
+    let lang_menu = menu_button(
+        "header-language",
+        word("简体中文", "English").into(),
+        IconId::Language,
+    )
+    .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+        for (label, chosen) in [
+            ("简体中文", Language::SimplifiedChinese),
+            ("English", Language::English),
+        ] {
+            let view = lang_view.clone();
+            menu = menu.item(
+                PopupMenuItem::new(label)
+                    .checked((chosen == Language::English) == en)
+                    .on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |app, cx| app.set_language_choice(chosen, cx));
+                    }),
+            );
+        }
+        menu
+    });
+    let theme_view = cx.entity().downgrade();
+    let requested = app.preferences.appearance_for(app.route).theme_mode();
+    let theme_menu = menu_button(
+        "header-appearance",
+        if requested == ThemeMode::System {
+            word("跟随系统", "System").into()
+        } else {
+            crate::theme_name(app.theme, crate::locale_id(app.language))
+        },
+        IconId::Theme,
+    )
+    .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+        for (label, chosen) in [
+            (word("跟随系统", "System"), ThemeMode::System),
+            (word("浅色", "Light"), ThemeMode::Light),
+            (word("深色", "Dark"), ThemeMode::Dark),
+        ] {
+            let view = theme_view.clone();
+            menu = menu.item(
+                PopupMenuItem::new(label)
+                    .checked(chosen == requested)
+                    .on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |app, cx| app.set_theme_mode(chosen, cx));
+                    }),
+            );
+        }
+        menu
+    });
+    // GPUI picks the first registered control in the mouse hit chain. Occlude
+    // the caption under each button (including menu triggers), not under the
+    // brand or spacers. A closing modal must not expose a drag target either.
+    let row = observed(app.layout_probe.as_ref(), div(), 2, Part::Search)
+        .w_full()
+        .h(px(TITLE_ROW))
+        .flex()
+        .items_center()
+        .when(!locked, |row| {
+            row.window_control_area(WindowControlArea::Drag)
+        })
+        .child(brand)
+        .child(spacer())
+        .child(
+            control(
+                "search",
+                word("搜索页面", "Find module").into(),
+                IconId::Search,
+                detailed,
+                app.searching,
+                t,
+                cx.listener(|this, _, window, cx| this.toggle_search(window, cx)),
+            )
+            .tab_stop(!locked)
+            .occlude()
+            .bg(rgb(t.background))
+            .text_color(rgb(t.ink_muted))
+            .w(px(if detailed { 268. } else { 38. }))
+            .children(detailed.then(|| div().flex_1()))
+            .children(detailed.then(|| {
+                div()
+                    .rounded_md()
+                    .bg(rgb(t.surface))
+                    .text_xs()
+                    .px_2()
+                    .child("Ctrl + K")
+            }))
+            .aria_keyshortcuts("Control+K"),
+        )
+        .children(detailed.then(spacer))
+        .child(div().occlude().child(lang_menu))
+        .child(div().occlude().child(theme_menu))
+        .child(controls(
+            "window-min",
+            word("最小化", "Minimize"),
+            IconId::WindowMinimize,
+            WindowControlArea::Min,
+        ))
+        .child(controls(
+            "window-max",
+            if maximized {
+                word("还原", "Restore")
+            } else {
+                word("最大化", "Maximize")
+            },
+            if maximized {
+                IconId::WindowRestore
+            } else {
+                IconId::WindowMaximize
+            },
+            WindowControlArea::Max,
+        ))
+        .child(controls(
+            "window-close",
+            word("关闭", "Close"),
+            IconId::Close,
+            WindowControlArea::Close,
+        ));
+
+    let tabs = app.tabs();
+    let route = app.route;
+    let home = if compact {
+        toggle()
+    } else {
+        sidebar::item(Route::Home, app, false, t, cx)
+    };
+    // Keep tab and close as sibling hit targets inside one painted tile.
+    // Reserving the close slot avoids relayout when another tab is hovered.
+    let tab_width = module_tab_width(en);
+    let tile = |id, title: String, glyph| {
+        let selected = tabs.selected == id;
+        let key = id.map_or_else(|| "pinned".to_owned(), |id| format!("tab-{id}"));
+        let group = SharedString::from(format!("tile-{key}"));
+        let close_label = format!("{} {}", word("关闭", "Close"), title);
+        let label = div()
+            .id(key)
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .pl(px(6.))
+            .pr(px(4.))
+            .gap(px(8.))
+            .rounded(px(7.))
+            .border_2()
+            .border_color(rgba(0))
+            .text_sm()
+            .tab_index(0)
+            .role(Role::Tab)
+            .aria_label(title.clone())
+            .aria_selected(selected)
+            .when(selected, |s| {
+                s.track_focus(&app.input.tab)
+                    .font_weight(FontWeight::MEDIUM)
+            })
+            .tab_stop(!locked && selected)
+            .cursor_pointer()
+            .focus_visible(move |s| s.border_color(rgb(t.focus_ring())))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.focus_tab(id, window, cx);
+                cx.notify()
+            }))
+            .child(Icon::new(glyph).size(px(16.)))
+            .child(div().min_w_0().flex_1().truncate().child(title.clone()))
+            .tooltip(move |w, cx| Tooltip::new(title.clone()).build(w, cx));
+        sidebar::navigation_tile(group.clone(), selected, t)
+            .group(group.clone())
+            .flex_shrink_0()
+            .w(px(tab_width))
+            .flex()
+            .items_center()
+            .h(px(TAB_HEIGHT))
+            .rounded(px(8.))
+            // Preserve the former outline inset without painting a frame.
+            .p(px(1.))
+            .text_color(rgb(if selected { t.ink } else { t.ink_muted }))
+            .child(label)
+            .when_some(id, |s, id| {
+                s.child(
+                    div()
+                        .id(format!("close-{id}"))
+                        .size(px(24.))
+                        .mr(px(4.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.))
+                        .border_2()
+                        .border_color(rgba(0))
+                        .tab_index(0)
+                        .tab_stop(!locked)
+                        .role(Role::Button)
+                        .aria_label(close_label.clone())
+                        .cursor_pointer()
+                        .when(!selected, |s| {
+                            s.opacity(0.).group_hover(group, |s| s.opacity(1.))
+                        })
+                        .hover(move |s| s.bg(t.shell_item_hover()).text_color(rgb(t.ink)))
+                        .focus_visible(move |s| s.opacity(1.).border_color(rgb(t.focus_ring())))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.close_tab(id);
+                            this.input.tab.focus(window, cx);
+                            cx.notify()
+                        }))
+                        .child(Icon::new(IconId::Close).size(px(14.)))
+                        .tooltip(move |w, cx| Tooltip::new(close_label.clone()).build(w, cx)),
+                )
+            })
+    };
+    let entry = tile(
+        None,
+        route.pinned(app.language),
+        if route == Route::Plot {
+            IconId::OpenFolder
+        } else {
+            route.icon()
+        },
+    )
+    .ml(px(FRAME_INSET));
+    let list = div()
+        .when(app.layout_probe.is_some(), |s| {
+            s.on_children_prepainted(move |children, window, _| {
+                for bounds in children {
+                    let delta = f32::from(bounds.size.width) - tab_width;
+                    assert!(
+                        delta.abs() * window.scale_factor() <= 1.01,
+                        "instance tab must retain pinned width, including on overflow"
+                    );
+                }
+            })
+        })
+        .id("instance-strip")
+        .track_scroll(&app.input.instance_list)
+        .flex_1()
+        .min_w_0()
+        .h(px(TAB_HEIGHT))
+        .flex()
+        .gap(px(4.))
+        .overflow_x_scroll()
+        .children(
+            tabs.items
+                .iter()
+                .map(|(id, title)| tile(Some(*id), tabs.label(*id, title), route.icon())),
+        );
+    let mut body = div()
+        .w_full()
+        .flex_shrink_0()
         .flex()
         .flex_col()
-        .child(render_row_1(tokens, state, language, locale_strings, on_hamburger_click))
-        .into_any_element()
+        .child(row)
+        .child(
+            observed(app.layout_probe.as_ref(), div(), 1, Part::Pinned)
+                .id("module-tabs")
+                .role(Role::TabList)
+                .aria_label(route.title(app.language))
+                .w_full()
+                .h(px(TITLE_ROW))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .relative()
+                .child(
+                    observed(app.layout_probe.as_ref(), div(), 0, Part::Slot)
+                        .flex_shrink_0()
+                        .w(px(rail_width))
+                        .px(px(if compact { 4. } else { RAIL_GUTTER }))
+                        .flex()
+                        .justify_center()
+                        .child(home),
+                )
+                .child(entry)
+                .child(list)
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(RAIL_GUTTER))
+                        .bottom_0()
+                        .h(px(1.))
+                        .w(px(rail_width - 2. * RAIL_GUTTER))
+                        .bg(rgb(t.line)),
+                ),
+        );
+    if locked {
+        body = body
+            .relative()
+            .opacity(0.85)
+            .child(div().absolute().inset_0().occlude());
+    }
+    body.into_any_element()
+}
+
+fn module_tab_width(english: bool) -> f32 {
+    if english { 160. } else { 132. }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod tab_width_tests {
+    use super::module_tab_width;
 
     #[test]
-    fn sidebar_width_follows_collapsed_state() {
-        let expanded = TitleBarState { sidebar_collapsed: false, maximized: false };
-        let collapsed = TitleBarState { sidebar_collapsed: true, maximized: false };
-
-        assert_eq!(expanded.sidebar_width(), SIDEBAR_WIDTH_EXPANDED);
-        assert_eq!(collapsed.sidebar_width(), SIDEBAR_WIDTH_COLLAPSED);
-    }
-
-    #[test]
-    fn maximize_glyph_follows_window_state() {
-        let restored = TitleBarState { sidebar_collapsed: false, maximized: false };
-        let maximized = TitleBarState { sidebar_collapsed: false, maximized: true };
-
-        assert_eq!(restored.maximize_glyph(), "□");
-        assert_eq!(maximized.maximize_glyph(), "❐");
+    fn module_tab_width_keeps_the_original_pinned_sizes() {
+        assert_eq!(module_tab_width(false), 132.);
+        assert_eq!(module_tab_width(true), 160.);
     }
 }

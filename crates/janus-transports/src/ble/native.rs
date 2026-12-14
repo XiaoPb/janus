@@ -1,0 +1,114 @@
+use super::*;
+use bluest::{Adapter, Characteristic, ConnectionEvent, Device, DeviceId};
+use futures_util::stream;
+
+fn error(e: bluest::Error) -> Error {
+    Error::Operation(e.to_string())
+}
+
+#[derive(Clone)]
+pub struct NativeBle(Adapter);
+impl NativeBle {
+    pub async fn new() -> Result<Self> {
+        bounded(async { Adapter::default().await.map(Self).map_err(error) }).await
+    }
+}
+pub struct Connection {
+    adapter: Adapter,
+    device: Device,
+    chars: Vec<(Path, Characteristic)>,
+}
+impl Connection {
+    fn get(&self, path: Path) -> Result<&Characteristic> {
+        self.chars
+            .iter()
+            .find(|(p, _)| *p == path)
+            .map(|(_, c)| c)
+            .ok_or_else(|| Error::InvalidConfiguration("unknown characteristic".into()))
+    }
+}
+impl BleBackend for NativeBle {
+    type Id = DeviceId;
+    type Connection = Connection;
+    async fn advertisements(&self) -> Result<impl Stream<Item = Advertisement<DeviceId>> + '_> {
+        Ok(self
+            .0
+            .scan(&[])
+            .await
+            .map_err(error)?
+            .map(|ad| Advertisement {
+                id: ad.device.id(),
+                name: ad.adv_data.local_name,
+                rssi: ad.rssi,
+            }))
+    }
+    async fn connect(&self, id: &DeviceId) -> Result<Connection> {
+        let device = self.0.open_device(id).await.map_err(error)?;
+        self.0.connect_device(&device).await.map_err(error)?;
+        Ok(Connection {
+            adapter: self.0.clone(),
+            device,
+            chars: Vec::new(),
+        })
+    }
+}
+impl Gatt for Connection {
+    async fn discover(&mut self) -> Result<Vec<Channel>> {
+        self.chars.clear();
+        let mut channels = Vec::new();
+        for svc in self.device.discover_services().await.map_err(error)? {
+            let service = svc.uuid_async().await.map_err(error)?.as_u128();
+            for c in svc.discover_characteristics().await.map_err(error)? {
+                let path = Path {
+                    service,
+                    characteristic: c.uuid_async().await.map_err(error)?.as_u128(),
+                };
+                let props = c.properties().await.map_err(error)?;
+                channels.push(Channel {
+                    path,
+                    notify: props.notify || props.indicate,
+                    write: props.write,
+                    write_without_response: props.write_without_response,
+                });
+                self.chars.push((path, c));
+            }
+        }
+        Ok(channels)
+    }
+    async fn subscribe(&self, rx: Path) -> Result<impl Stream<Item = Result<Vec<u8>>> + '_> {
+        let events = self
+            .adapter
+            .device_connection_events(&self.device)
+            .await
+            .map_err(error)?;
+        let notifications = self.get(rx)?.notify().await.map_err(error)?;
+        let disconnected = events.filter_map(|e| {
+            std::future::ready(
+                matches!(e, ConnectionEvent::Disconnected)
+                    .then_some(Err(Error::Operation("BLE disconnected".into()))),
+            )
+        });
+        let bytes = notifications
+            .map(|v| v.map_err(error))
+            .chain(stream::once(async {
+                Err(Error::Operation("BLE notifications ended".into()))
+            }));
+        Ok(stream::select(bytes, disconnected))
+    }
+    async fn write(&self, tx: Path, data: &[u8], without_response: bool) -> Result<()> {
+        let c = self.get(tx)?;
+        if without_response {
+            c.write_without_response(data).await
+        } else {
+            c.write(data).await
+        }
+        .map_err(error)
+    }
+    async fn disconnect(mut self) -> Result<()> {
+        self.chars.clear();
+        self.adapter
+            .disconnect_device(&self.device)
+            .await
+            .map_err(error)
+    }
+}

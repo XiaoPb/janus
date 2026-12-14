@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "azure",
+  "label": {
+    "zh-CN": "海蓝",
+    "en": "Azure"
+  },
+  "material": "mica_alt",
+  "variants": {
+    "light": {
+      "base": "snow",
+      "accent": "#1265D7",
+      "background": "#DFEEFF"
+    },
+    "dark": {
+      "base": "ink",
+      "accent": "#85BDFF",
+      "background": "#152434"
+    }
+  }
+}

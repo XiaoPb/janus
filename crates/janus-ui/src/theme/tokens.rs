@@ -1,4 +1,5 @@
-use gpui_kit::Hsla;
+use crate::ui::Tokens;
+use gpui_kit::{Hsla, hsla, rgb};
 use serde::{Deserialize, Serialize};
 
 use super::material::{Material, MaterialConfig};
@@ -148,7 +149,7 @@ impl ThemeTokens {
             name: "light".to_string(),
             display_name: "Light".to_string(),
             is_dark: false,
-            accent_hex: "#0078d4".to_string(),
+            accent_hex: format!("#{:06x}", Tokens::LIGHT.accent),
             material: Material::Solid,
             material_config: Material::Solid.default_config(),
             colors: ColorTokens::light(),
@@ -162,7 +163,7 @@ impl ThemeTokens {
             name: "dark".to_string(),
             display_name: "Dark".to_string(),
             is_dark: true,
-            accent_hex: "#4cc2ff".to_string(),
+            accent_hex: format!("#{:06x}", Tokens::DARK.accent),
             material: Material::Solid,
             material_config: Material::Solid.default_config(),
             colors: ColorTokens::dark(),
@@ -172,185 +173,96 @@ impl ThemeTokens {
 }
 
 impl ColorTokens {
-    /// Light theme colors
     pub fn light() -> Self {
-        Self {
-            background: hex_to_hsla("#f3f3f3"),
-            foreground: hex_to_hsla("#1b1b1b"),
-
-            surface: hex_to_hsla("#fbfbfb"),
-            surface_elevated: hex_to_hsla("#ffffff"),
-            surface_hover: hex_to_hsla("#f5f5f5"),
-
-            ink: hex_to_hsla("#1b1b1b"),
-            ink_muted: hex_to_hsla("#626262"),
-            ink_subtle: hex_to_hsla("#9e9e9e"),
-
-            line: hex_to_hsla("#dedede"),
-            line_subtle: hex_to_hsla("#ebebeb"),
-
-            accent: hex_to_hsla("#0078d4"),
-            accent_hover: hex_to_hsla("#106ebe"),
-            accent_pressed: hex_to_hsla("#005a9e"),
-            accent_soft: hex_to_hsla("#e5f1fb"),
-
-            success: hex_to_hsla("#10893e"),
-            success_soft: hex_to_hsla("#dff6dd"),
-            warning: hex_to_hsla("#b8860b"),
-            warning_soft: hex_to_hsla("#fff4ce"),
-            danger: hex_to_hsla("#c4314b"),
-            danger_soft: hex_to_hsla("#fde7ea"),
-            info: hex_to_hsla("#0078d4"),
-            info_soft: hex_to_hsla("#e5f1fb"),
-
-            disabled: hex_to_hsla("#f5f5f5"),
-            disabled_foreground: hex_to_hsla("#c8c8c8"),
-
-            input_background: hex_to_hsla("#ffffff"),
-            input_foreground: hex_to_hsla("#1b1b1b"),
-            input_border: hex_to_hsla("#dedede"),
-            input_border_focus: hex_to_hsla("#0078d4"),
-
-            selection: hex_to_hsla("#b3d7ff"),
-
-            shadow: hsla(0.0, 0.0, 0.0, 0.08),
-
-            code_background: hex_to_hsla("#f5f5f5"),
-            code_foreground: hex_to_hsla("#1b1b1b"),
-
-            hover_overlay: hsla(0.0, 0.0, 0.0, 0.05),
-            pressed_overlay: hsla(0.0, 0.0, 0.0, 0.10),
-            focus_ring: hex_to_hsla("#0078d4"),
-        }
+        Self::from_base(Tokens::LIGHT, false)
     }
 
-    /// Dark theme colors
     pub fn dark() -> Self {
+        Self::from_base(Tokens::DARK, true)
+    }
+
+    /// The preset editor and live UI share base colors. Only the extra
+    /// translucent overlays and state washes are specific to this adapter.
+    fn from_base(t: Tokens, dark: bool) -> Self {
+        let color = |v| Hsla::from(rgb(v));
+        let variant = |light, dark_value| color(if dark { dark_value } else { light });
         Self {
-            background: hex_to_hsla("#1b1b1b"),
-            foreground: hex_to_hsla("#ffffff"),
-
-            surface: hex_to_hsla("#2b2b2b"),
-            surface_elevated: hex_to_hsla("#3b3b3b"),
-            surface_hover: hex_to_hsla("#353535"),
-
-            ink: hex_to_hsla("#ffffff"),
-            ink_muted: hex_to_hsla("#c8c8c8"),
-            ink_subtle: hex_to_hsla("#9e9e9e"),
-
-            line: hex_to_hsla("#3f3f3f"),
-            line_subtle: hex_to_hsla("#2f2f2f"),
-
-            accent: hex_to_hsla("#4cc2ff"),
-            accent_hover: hex_to_hsla("#6dd3ff"),
-            accent_pressed: hex_to_hsla("#2bb0ed"),
-            accent_soft: hex_to_hsla("#1a3a4a"),
-
-            success: hex_to_hsla("#3fb950"),
-            success_soft: hex_to_hsla("#1a2e1a"),
-            warning: hex_to_hsla("#d99c00"),
-            warning_soft: hex_to_hsla("#3a2f1a"),
-            danger: hex_to_hsla("#f85149"),
-            danger_soft: hex_to_hsla("#3a1a1a"),
-            info: hex_to_hsla("#4cc2ff"),
-            info_soft: hex_to_hsla("#1a3a4a"),
-
-            disabled: hex_to_hsla("#2b2b2b"),
-            disabled_foreground: hex_to_hsla("#626262"),
-
-            input_background: hex_to_hsla("#2b2b2b"),
-            input_foreground: hex_to_hsla("#ffffff"),
-            input_border: hex_to_hsla("#3f3f3f"),
-            input_border_focus: hex_to_hsla("#4cc2ff"),
-
-            selection: hex_to_hsla("#264f78"),
-
-            shadow: hsla(0.0, 0.0, 0.0, 0.3),
-
-            code_background: hex_to_hsla("#1e1e1e"),
-            code_foreground: hex_to_hsla("#d4d4d4"),
-
-            hover_overlay: hsla(0.0, 0.0, 1.0, 0.08),
-            pressed_overlay: hsla(0.0, 0.0, 1.0, 0.16),
-            focus_ring: hex_to_hsla("#4cc2ff"),
+            background: color(t.background),
+            foreground: color(t.ink),
+            surface: color(t.surface),
+            surface_elevated: color(t.overlay()),
+            surface_hover: color(t.surface_hover),
+            ink: color(t.ink),
+            ink_muted: color(t.ink_muted),
+            ink_subtle: color(t.ink_muted),
+            line: color(t.line),
+            line_subtle: color(t.surface_hover),
+            accent: color(t.accent),
+            accent_hover: variant(0x104993, 0xa7ceff),
+            accent_pressed: variant(0x0b3b7e, 0x70adf8),
+            accent_soft: color(t.accent_soft),
+            success: color(t.ok),
+            success_soft: variant(0xe1f5eb, 0x17372e),
+            warning: color(t.warn),
+            warning_soft: variant(0xfff2d7, 0x372d20),
+            danger: color(t.danger),
+            danger_soft: variant(0xfde7ec, 0x3d222e),
+            info: color(t.accent),
+            info_soft: color(t.accent_soft),
+            disabled: color(t.surface_hover),
+            disabled_foreground: color(t.ink_muted),
+            input_background: color(t.surface),
+            input_foreground: color(t.ink),
+            input_border: color(t.control_border()),
+            input_border_focus: color(t.focus_ring()),
+            selection: color(t.accent_soft),
+            shadow: hsla(0., 0., 0., if dark { 0.3 } else { 0.08 }),
+            code_background: color(t.background),
+            code_foreground: color(t.ink),
+            hover_overlay: if dark {
+                hsla(0., 0., 1., 0.08)
+            } else {
+                hsla(0., 0., 0., 0.05)
+            },
+            pressed_overlay: if dark {
+                hsla(0., 0., 1., 0.16)
+            } else {
+                hsla(0., 0., 0., 0.10)
+            },
+            focus_ring: color(t.focus_ring()),
         }
     }
 }
 
 impl ChartColors {
-    /// Default light theme chart colors
     pub fn default_light() -> Self {
-        Self {
-            channel_1: hex_to_hsla("#0078d4"), // Blue
-            channel_2: hex_to_hsla("#10893e"), // Green
-            channel_3: hex_to_hsla("#d98b00"), // Orange
-            channel_4: hex_to_hsla("#b45cd6"), // Purple
-            channel_5: hex_to_hsla("#ff6b6b"), // Red
-            channel_6: hex_to_hsla("#2bb3a3"), // Teal
-            channel_7: hex_to_hsla("#f59e0b"), // Amber
-            channel_8: hex_to_hsla("#8b5cf6"), // Violet
-        }
+        Self::from_base(Tokens::LIGHT)
     }
-
-    /// Default dark theme chart colors
     pub fn default_dark() -> Self {
-        Self {
-            channel_1: hex_to_hsla("#4cc2ff"), // Blue
-            channel_2: hex_to_hsla("#3fb950"), // Green
-            channel_3: hex_to_hsla("#f9a825"), // Orange
-            channel_4: hex_to_hsla("#c77dff"), // Purple
-            channel_5: hex_to_hsla("#ff8787"), // Red
-            channel_6: hex_to_hsla("#4ecdc4"), // Teal
-            channel_7: hex_to_hsla("#fbbf24"), // Amber
-            channel_8: hex_to_hsla("#a78bfa"), // Violet
-        }
+        Self::from_base(Tokens::DARK)
     }
-}
 
-/// Helper function to convert hex color to Hsla
-fn hex_to_hsla(hex: &str) -> Hsla {
-    let hex = hex.trim_start_matches('#');
-    let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(0) as f32 / 255.0;
-    let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(0) as f32 / 255.0;
-    let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(0) as f32 / 255.0;
-
-    rgb_to_hsla(r, g, b, 1.0)
-}
-
-/// Helper function to create Hsla directly
-fn hsla(h: f32, s: f32, l: f32, a: f32) -> Hsla {
-    Hsla { h, s, l, a }
-}
-
-/// Convert RGB to HSLA
-fn rgb_to_hsla(r: f32, g: f32, b: f32, a: f32) -> Hsla {
-    let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
-    let delta = max - min;
-
-    let l = (max + min) / 2.0;
-
-    let s = if delta == 0.0 {
-        0.0
-    } else {
-        delta / (1.0 - (2.0 * l - 1.0).abs())
-    };
-
-    let h = if delta == 0.0 {
-        0.0
-    } else if max == r {
-        60.0 * (((g - b) / delta) % 6.0)
-    } else if max == g {
-        60.0 * (((b - r) / delta) + 2.0)
-    } else {
-        60.0 * (((r - g) / delta) + 4.0)
-    };
-
-    Hsla {
-        h: h / 360.0,
-        s,
-        l,
-        a,
+    fn from_base(t: Tokens) -> Self {
+        let [
+            channel_1,
+            channel_2,
+            channel_3,
+            channel_4,
+            channel_5,
+            channel_6,
+            channel_7,
+            channel_8,
+        ] = t.chart_colors().map(|c| Hsla::from(rgb(c)));
+        Self {
+            channel_1,
+            channel_2,
+            channel_3,
+            channel_4,
+            channel_5,
+            channel_6,
+            channel_7,
+            channel_8,
+        }
     }
 }
 
@@ -359,12 +271,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_hex_to_hsla() {
-        let blue = hex_to_hsla("#0078d4");
-        assert!(blue.h >= 0.0 && blue.h <= 1.0);
-        assert!(blue.s >= 0.0 && blue.s <= 1.0);
-        assert!(blue.l >= 0.0 && blue.l <= 1.0);
-        assert_eq!(blue.a, 1.0);
+    fn preset_and_live_tokens_use_the_same_palette() {
+        for (t, theme, preset) in [
+            (
+                Tokens::LIGHT,
+                ThemeTokens::light(),
+                crate::theme::ThemePresets::light(),
+            ),
+            (
+                Tokens::DARK,
+                ThemeTokens::dark(),
+                crate::theme::ThemePresets::dark(),
+            ),
+        ] {
+            assert_eq!(theme.accent_hex, preset.accent);
+            assert_eq!(theme.colors.accent, Hsla::from(rgb(t.accent)));
+            assert_eq!(theme.colors.surface, Hsla::from(rgb(t.surface)));
+            assert_eq!(
+                theme.colors.input_border,
+                Hsla::from(rgb(t.control_border()))
+            );
+            for (index, expected) in t.chart_colors().into_iter().enumerate() {
+                let actual = theme.chart_colors.get(index);
+                assert_eq!(actual, Hsla::from(rgb(expected)));
+                assert!((0.0..=1.0).contains(&actual.h));
+                assert_eq!(actual.a, 1.0);
+            }
+        }
     }
 
     #[test]

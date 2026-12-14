@@ -6,7 +6,7 @@ Janus 是用 Rust 与 GPUI Kit 构建的桌面调试工具。面向 Windows。v3
 
 | 想了解什么 | 文档 |
 |---|---|
-| 产品目标、页面原型和分阶段验收 | [产品需求文档（PRD）](docs/PRD.md) · [v3 · R5.4 原型图谱（R6 PRD 基线）](docs/prototypes/janus-v3.html) |
+| 产品目标、页面原型和分阶段验收 | [产品需求文档（PRD）](docs/prd/PRD.md) · [v3 · R5.4 原型图谱（R6 PRD 基线）](docs/prd/prototypes/janus-v3.html) |
 | 当前阻塞、开发顺序、哪些功能后做 | [实施计划](tasks/plan.md) · [分工、顺序与测试](tasks/execution/01-execution.md) |
 | 接下来改什么、怎样算通过 | [验收清单](tasks/todo.md) |
 | 主页、紧凑侧栏、调试会话和功能页 | [UI 布局](docs/design_prototype/ui.md) · [视觉与语言](docs/design_prototype/visual-system.md) |
@@ -18,7 +18,7 @@ Janus 是用 Rust 与 GPUI Kit 构建的桌面调试工具。面向 Windows。v3
 
 ## 本地验证
 
-当前工作区存在缺失的演示清单和 UI 入口语法错误，先按[U0](tasks/plan.md)排除阻塞，再执行以下命令。
+需求、原型和执行文档包含历史基线记录；本地 PRD、设计和执行资料被 Git 忽略，不随仓库检出。集成记录见[实施进度](tasks/execution/implementation-progress.md)。
 
 使用 Visual Studio 2022 的 C++ 桌面开发工具、Windows SDK 和可用的图形驱动。Rust 版本由 [rust-toolchain.toml](rust-toolchain.toml) 固定，依赖见 [Cargo.toml](Cargo.toml)。在仓库根目录用 Developer PowerShell 运行：
 

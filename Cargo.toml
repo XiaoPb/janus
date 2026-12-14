@@ -6,7 +6,7 @@ members = [
     "crates/janus-protocols",
     "crates/janus-services",
     "crates/janus-tools",
-    "crates/janus-ui", "icon-demo-standalone",
+    "crates/janus-ui",
 ]
 default-members = ["crates/janus-ui"]
 

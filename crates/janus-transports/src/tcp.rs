@@ -1,0 +1,321 @@
+use std::{
+    io::{self, Read, Write},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream},
+    sync::{Arc, mpsc},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use janus_core::Direction;
+use parking_lot::Mutex;
+
+use crate::{DataPacket, Subscribers, Transport, TransportError, TransportEvent};
+
+const IO_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct State {
+    writer: Option<TcpStream>,
+    events: Option<mpsc::Sender<TransportEvent>>,
+    packets: Subscribers<DataPacket>,
+    rx: u64,
+    tx: u64,
+}
+
+impl State {
+    fn emit(&self, event: TransportEvent) {
+        if let Some(sender) = &self.events {
+            let _ = sender.send(event);
+        }
+    }
+
+    fn disconnect(&mut self, reason: &str, error: Option<TransportError>) {
+        if let Some(stream) = self.writer.take() {
+            let _ = stream.shutdown(Shutdown::Both);
+            if let Some(err) = error {
+                self.emit(TransportEvent::Error(err));
+            }
+            self.emit(TransportEvent::Disconnected {
+                reason: reason.into(),
+            });
+        }
+    }
+
+    fn packet(&mut self, direction: Direction, bytes: &[u8]) {
+        match direction {
+            Direction::Rx => self.rx += bytes.len() as u64,
+            Direction::Tx => self.tx += bytes.len() as u64,
+        }
+        self.packets.publish(&DataPacket {
+            direction,
+            timestamp: Instant::now(),
+            payload: bytes.to_vec(),
+        });
+    }
+}
+
+/// Numeric loopback-only TCP client. RX boundaries are arbitrary stream chunks,
+/// not messages. An idle socket remains connected until EOF, failure or close.
+pub struct TcpTransport {
+    addr: SocketAddr,
+    state: Arc<Mutex<State>>,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl TcpTransport {
+    pub fn new(addr: SocketAddr) -> Result<Self, TransportError> {
+        if addr.port() == 0
+            || !matches!(
+                addr.ip(),
+                IpAddr::V4(Ipv4Addr::LOCALHOST) | IpAddr::V6(Ipv6Addr::LOCALHOST)
+            )
+        {
+            return Err(TransportError::InvalidConfiguration(
+                "TCP requires 127.0.0.1 or ::1 and a nonzero port".into(),
+            ));
+        }
+        Ok(Self {
+            addr,
+            state: Arc::default(),
+            reader: None,
+        })
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.state.lock().writer.is_some()
+    }
+
+    /// Cumulative RX and TX bytes, including previous connections.
+    pub fn stats(&self) -> (u64, u64) {
+        let state = self.state.lock();
+        (state.rx, state.tx)
+    }
+
+    fn read_loop(mut stream: TcpStream, shared: Arc<Mutex<State>>) {
+        let mut buf = [0; 4096];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => {
+                    shared.lock().disconnect("TCP peer closed", None);
+                    return;
+                }
+                Ok(n) => {
+                    let mut state = shared.lock();
+                    if state.writer.is_none() {
+                        return;
+                    }
+                    state.packet(Direction::Rx, &buf[..n]);
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::Interrupted
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if shared.lock().writer.is_none() {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let reason = format!("TCP read failed: {e}");
+                    shared
+                        .lock()
+                        .disconnect(&reason, Some(TransportError::Operation(reason.clone())));
+                    return;
+                }
+            }
+        }
+    }
+}
+
+impl Transport for TcpTransport {
+    fn open(&mut self) -> Result<(), TransportError> {
+        if self.is_open() {
+            return Err(TransportError::AlreadyOpen);
+        }
+        self.close()?; // Join a prior EOF reader before publishing a new session.
+        let fail = |e: io::Error| TransportError::OpenFailed(format!("TCP {}: {e}", self.addr));
+        let writer = TcpStream::connect_timeout(&self.addr, IO_TIMEOUT).map_err(fail)?;
+        writer.set_nodelay(true).map_err(fail)?;
+        writer.set_write_timeout(Some(IO_TIMEOUT)).map_err(fail)?;
+        writer.set_read_timeout(Some(IO_TIMEOUT)).map_err(fail)?;
+        let reader = writer.try_clone().map_err(fail)?;
+        let shared = self.state.clone();
+        // Serialize Open before any RX or immediate peer EOF.
+        let mut state = self.state.lock();
+        self.reader = Some(
+            thread::Builder::new()
+                .name("janus-tcp-rx".into())
+                .spawn(move || Self::read_loop(reader, shared))
+                .map_err(fail)?,
+        );
+        state.writer = Some(writer);
+        state.emit(TransportEvent::Open);
+        Ok(())
+    }
+
+    fn send(&mut self, data: &[u8]) -> Result<(), TransportError> {
+        let mut state = self.state.lock();
+        let writer = state.writer.as_mut().ok_or(TransportError::NotOpen)?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        if let Err(e) = writer.write_all(data) {
+            let reason = format!("TCP write failed: {e}");
+            let err = TransportError::Operation(reason.clone());
+            state.disconnect(&reason, Some(err.clone()));
+            return Err(err);
+        }
+        state.packet(Direction::Tx, data);
+        Ok(())
+    }
+
+    fn close(&mut self) -> Result<(), TransportError> {
+        self.state.lock().disconnect("TCP closed locally", None);
+        if let Some(reader) = self.reader.take() {
+            reader
+                .join()
+                .map_err(|_| TransportError::Operation("TCP reader panicked".into()))?;
+        }
+        Ok(())
+    }
+
+    fn subscribe(&self) -> mpsc::Receiver<DataPacket> {
+        self.state.lock().packets.subscribe()
+    }
+
+    fn subscribe_events(&self) -> mpsc::Receiver<TransportEvent> {
+        let (tx, rx) = mpsc::channel();
+        self.state.lock().events = Some(tx);
+        rx
+    }
+}
+
+impl Drop for TcpTransport {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn listener() -> Option<TcpListener> {
+        match TcpListener::bind((Ipv4Addr::LOCALHOST, 0)) {
+            Ok(server) => Some(server),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::AddrNotAvailable
+                        | io::ErrorKind::Unsupported
+                ) =>
+            {
+                eprintln!("loopback unavailable: {e}");
+                None
+            }
+            Err(e) => panic!("loopback bind failed: {e}"),
+        }
+    }
+
+    #[test]
+    fn restrict_preview_before_connect() {
+        for addr in [
+            "127.0.0.2:1234",
+            "0.0.0.0:80",
+            "[::]:80",
+            "[::ffff:127.0.0.1]:80",
+            "[::1]:0",
+            "127.0.0.1:0",
+        ] {
+            assert!(matches!(
+                TcpTransport::new(addr.parse().unwrap()),
+                Err(TransportError::InvalidConfiguration(_))
+            ));
+        }
+        let mut tcp = TcpTransport::new("[::1]:5000".parse().unwrap()).unwrap();
+        assert_eq!(tcp.send(b"x"), Err(TransportError::NotOpen));
+        tcp.close().unwrap();
+    }
+
+    #[test]
+    fn stream_fanout_idle_timeout_eof_and_reopen() {
+        let Some(server) = listener() else { return };
+        let mut tcp = TcpTransport::new(server.local_addr().unwrap()).unwrap();
+        let old = tcp.subscribe_events();
+        let events = tcp.subscribe_events();
+        assert_eq!(old.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        let listeners = [tcp.subscribe(), tcp.subscribe()];
+        drop(tcp.subscribe());
+        tcp.open().unwrap();
+        assert_eq!(tcp.open(), Err(TransportError::AlreadyOpen));
+        let (mut peer, _) = server.accept().unwrap();
+        peer.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        assert_eq!(
+            events.recv_timeout(IO_TIMEOUT).unwrap(),
+            TransportEvent::Open
+        );
+        // Idle past one OS read timeout; an idle stream is not EOF.
+        assert_eq!(
+            events.recv_timeout(IO_TIMEOUT + Duration::from_millis(250)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        tcp.send(&[0, 255, 42]).unwrap();
+        let mut bytes = [0; 3];
+        peer.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, [0, 255, 42]);
+        let data = (0..=255).cycle().take(9091).collect::<Vec<u8>>();
+        peer.write_all(&data).unwrap();
+        peer.shutdown(Shutdown::Write).unwrap();
+        assert!(matches!(
+            events.recv_timeout(IO_TIMEOUT),
+            Ok(TransportEvent::Disconnected { .. })
+        ));
+        assert!(!tcp.is_open());
+        assert_eq!(tcp.stats(), (9091, 3));
+        for rx in listeners {
+            let sent = rx.try_recv().unwrap();
+            assert_eq!(sent.direction, Direction::Tx);
+            assert_eq!(sent.payload, bytes);
+            let received = rx
+                .try_iter()
+                .flat_map(|p| {
+                    assert_eq!(p.direction, Direction::Rx);
+                    p.payload
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(received, data);
+        }
+        assert_eq!(tcp.send(b"x"), Err(TransportError::NotOpen));
+        tcp.open().unwrap();
+        let (mut peer, _) = server.accept().unwrap();
+        peer.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        assert_eq!(
+            events.recv_timeout(IO_TIMEOUT).unwrap(),
+            TransportEvent::Open
+        );
+        tcp.close().unwrap();
+        tcp.close().unwrap();
+        assert_eq!(peer.read(&mut bytes).unwrap(), 0);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(TransportEvent::Disconnected { .. })
+        ));
+        assert_eq!(events.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+
+    #[test]
+    fn drop_releases_idle_connection() {
+        let Some(server) = listener() else { return };
+        let mut tcp = TcpTransport::new(server.local_addr().unwrap()).unwrap();
+        tcp.open().unwrap();
+        let (mut peer, _) = server.accept().unwrap();
+        peer.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        drop(tcp);
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
+}

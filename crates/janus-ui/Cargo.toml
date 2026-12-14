@@ -5,9 +5,17 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# Windows selects Mica Alt with an opaque fallback; other platforms remain Solid.
+default = ["windows-mica-alt"]
+windows-mica-alt = []
+
 [dependencies]
 janus-services.workspace = true
 gpui-kit.workspace = true
+jiff = "0.2.46"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+png = "0.18.1"
 serde_json.workspace = true
 serde.workspace = true
 anyhow.workspace = true
@@ -15,3 +23,7 @@ rust-i18n.workspace = true
 
 [build-dependencies]
 embed-resource.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "=0.6.2"
+windows = { version = "=0.62.2", features = ["UI_ViewManagement", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging"] }

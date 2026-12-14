@@ -1,6 +1,6 @@
-use gpui_kit::*;
 use gpui_kit::assets::Assets;
 use gpui_kit::component::{Icon, IconName};
+use gpui_kit::*;
 
 struct IconDemo;
 
@@ -17,7 +17,7 @@ impl Render for IconDemo {
                 div()
                     .text_xl()
                     .font_weight(FontWeight::BOLD)
-                    .child("Janus UI Icons Demo")
+                    .child("Janus UI Icons Demo"),
             )
             // Sidebar icons
             .child(
@@ -30,7 +30,7 @@ impl Render for IconDemo {
                     .child(icon_row("SquareTerminal", IconName::SquareTerminal))
                     .child(icon_row("ChartPie (Plot)", IconName::ChartPie))
                     .child(icon_row("Settings2 (Tools)", IconName::Settings2))
-                    .child(icon_row("Settings", IconName::Settings))
+                    .child(icon_row("Settings", IconName::Settings)),
             )
             // Title bar icons
             .child(
@@ -48,7 +48,7 @@ impl Render for IconDemo {
                     .child(icon_row("Minus", IconName::Minus))
                     .child(icon_row("Maximize", IconName::Maximize))
                     .child(icon_row("Minimize", IconName::Minimize))
-                    .child(icon_row("CircleX", IconName::CircleX))
+                    .child(icon_row("CircleX", IconName::CircleX)),
             )
     }
 }
@@ -69,9 +69,9 @@ fn icon_row(label: &str, icon: IconName) -> Div {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(Icon::new(icon))
+                .child(Icon::new(icon)),
         )
-        .child(div().child(label))
+        .child(div().child(label.to_owned()))
 }
 
 fn main() {
@@ -91,7 +91,7 @@ fn main() {
                 ..Default::default()
             },
             cx,
-            |_, cx| cx.new(|_| IconDemo)
+            |_, cx| cx.new(|_| IconDemo),
         )
         .detach_and_log_err(cx);
     });

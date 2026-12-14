@@ -4,11 +4,21 @@
 //! `JanusApp`（选端口 / 连接 / 断开 / 重扫 / 改串口参数）。纯逻辑放在
 //! [`models`]，串口参数控件放在 [`form`]，两者都不碰窗口状态，可直接单测。
 
+mod device_mock;
+#[cfg(test)]
+mod mock_tests;
+mod presentation;
+pub(crate) use presentation::{hardware_clock, wire_time};
+mod profiles;
+mod recording;
+mod workspace;
+pub use workspace::{DeviceWorkspace, render_workspace, render_workspace_with_tokens};
 mod form;
 mod models;
+pub(super) use models::BAUD_RATES;
 
 use gpui_kit::{
-    AnyElement, IntoElement, ParentElement, Styled, component::button::Button,
+    AnyElement, InteractiveElement, IntoElement, ParentElement, Styled, component::button::Button,
     component::label::Label, div, rgb,
 };
 use janus_services::{ConnectParams, SerialPortInfo};
@@ -34,7 +44,7 @@ struct PortRow<'a> {
 
 /// Renders the connect page.
 pub fn render(context: &PageContext<'_>, cx: &mut gpui_kit::Context<JanusApp>) -> AnyElement {
-    let tokens = Tokens::for_theme(context.theme);
+    let tokens = context.tokens;
     let locale = context.locale();
     let mock = context.mock();
 
@@ -69,7 +79,11 @@ pub fn render(context: &PageContext<'_>, cx: &mut gpui_kit::Context<JanusApp>) -
     }
 
     page = page.child(recent_card(context, &tokens, cx));
-    page = page.child(status_card(context, &tokens, cx));
+    if mock {
+        page = page.child(status_card(context, &tokens, cx));
+    } else if let Some(error) = context.last_error {
+        page = page.child(div().text_color(rgb(tokens.danger)).child(error.to_owned()));
+    }
     page.into_any_element()
 }
 
@@ -232,6 +246,7 @@ fn port_row(
     // 用这一行右侧的「连接」按钮承担：按钮先 `select_port` 再 `connect_port`，
     // 效果等价于选中该端口并连接。选中态由左侧强调色描边与底色表示。
     div()
+        .id(format!("live-uart-port-{port_name}"))
         .flex()
         .items_center()
         .gap_3()
@@ -307,11 +322,7 @@ fn frame_body(
         .child(kv_row(
             tokens,
             t!("current_frame", locale = locale).to_string(),
-            format!(
-                "{} · {}",
-                frame_summary(params, locale),
-                frame_shorthand(params)
-            ),
+            frame_summary(params, locale),
         ))
         .into_any_element()
 }
@@ -342,6 +353,7 @@ fn recent_card(
         let target = apply_recent(&current, &entry);
         list = list.child(
             div()
+                .id(("live-uart-recent", index))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -474,3 +486,4 @@ fn status_card(
 
     card(tokens, None, body.into_any_element()).into_any_element()
 }
+pub(crate) use models::frame_summary as live_frame;

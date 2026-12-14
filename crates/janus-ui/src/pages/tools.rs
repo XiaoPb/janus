@@ -1,386 +1,716 @@
-//! 工具箱页：OTA / 产测 / 回环 / 缓冲 / 批量命令的入口卡片。
-//!
-//! 每张卡片用 [`crate::ui`] 的语义 token 上色：左侧是彩色圆角方块里的首字母，
-//! 中间是标题与无障碍描述，右侧是状态徽标，下面是一句说明。「即将上线」的卡片
-//! 不挂点击回调，只在卡内写清迁移计划；卡片通过 `tab_index` 进入 Tab 顺序，键盘
-//! 可以逐张走查。
-//!
-//! 布局用 flex 行模拟网格：每行按列数铺卡片并补齐空槽，宽度一致；窗口变窄时
-//! 退回单列，最后一行不会被拉伸。
-
-use gpui_kit::{
-    AnyElement, Div, InteractiveElement, IntoElement, ParentElement, Styled,
-    component::label::Label, div, px, rgb,
-};
-use janus_services::Language;
-use rust_i18n::t;
-
+//! Single-tab tools directory; mock jobs and replay never own transport handles.
+mod baud;
+mod catalog;
+mod jobs;
+mod labels;
+mod local;
+mod measurements;
+mod results;
+mod simulation;
 use super::PageContext;
-use crate::locale_id;
-use crate::ui::{BadgeTone, Tokens, badge, card, section_label, tint_block};
-
-/// 1024px 窗口下三列仍放得下的卡片最小宽度。
-const CARD_MIN_WIDTH: f32 = 236.;
-/// 卡片间距，同时用于列间距与行间距。
-const GRID_GAP: f32 = 12.;
-/// 最多三列，再宽也不铺第四列。
-const MAX_COLUMNS: usize = 3;
-/// 侧边栏（220px）+ 工作区左右内边距（48px）+ 余量，用来从窗口宽度推算网格宽度。
-const CHROME_WIDTH: f32 = 296.;
-/// 标题取不到首字符时的占位字形。
-const INITIAL_FALLBACK: char = '?';
-
-/// 工具卡片的可用状态。
-///
-/// `Open` 给后续已实现工具预留：卡片带成功徽标与「打开」入口；
-/// `ComingSoon` 只读，不挂点击回调，卡内直接写清迁移计划。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ToolStatus {
-    /// 已实现，可点击。
-    ///
-    /// 目前没有工具走这个分支，唯一构造入口 [`ToolEntry::open`] 只在单测里用，
-    /// 所以显式允许它暂时处于「未构造」状态。
-    #[allow(dead_code)]
-    Open,
-    /// 迁移中，禁用点击。
-    ComingSoon,
+use crate::{
+    JanusApp,
+    ui::{Tokens, card, kv_row},
+};
+use gpui_kit::{
+    base::{
+        Disableable,
+        input::{InputEvent, InputState},
+    },
+    component::{
+        Sizable,
+        button::{Button, ButtonVariants},
+        checkbox::Checkbox,
+        input::Input,
+        menu::{DropdownMenu, PopupMenuItem},
+    },
+    *,
+};
+use jobs::{JobApi, MockJobs, Segment};
+use local::{Operation, Operation::*, Stopwatch, calculate};
+use std::time::{Duration, Instant};
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Tool {
+    #[default]
+    Catalog,
+    DeviceCatalog,
+    Hex,
+    Crc,
+    Rate,
+    Timer,
+    Codec,
+    Record,
+    Queue,
+    Ota,
+    Factory,
+    Loopback,
+    Batch,
 }
-
-impl ToolStatus {
-    /// 状态徽标文本。
-    fn label(self, language: Language) -> String {
-        let locale = locale_id(language);
+use Tool::*;
+const CATALOG: [(Tool, &str, &str); 11] = [
+    (Hex, "HEX 转换", "UTF-8 文本与十六进制互转"),
+    (Crc, "CRC 校验", "CRC-16/MODBUS · 低字节先发"),
+    (Rate, "波特率计算", "时钟、有效分频与目标偏差"),
+    (Timer, "计时器", "单调时钟 · 暂停不计时"),
+    (Codec, "文本编解码", "UTF-8 ↔ Base64 · HEX 与二进制预览"),
+    (Record, "记录与回放", "会话记录入口 · 只读虚拟源"),
+    (Queue, "任务队列", "模拟进度、日志与安全取消"),
+    (Ota, "固件升级", "模拟预检 · 未接入"),
+    (Factory, "产测", "分项结果示例 · 未接入"),
+    (Loopback, "回环测试", "RTT 与丢包示例 · 未接入"),
+    (Batch, "批量命令", "有限循环预览 · 未接入"),
+];
+impl Tool {
+    fn modes(self) -> &'static [(Operation, &'static str, &'static str)] {
         match self {
-            Self::Open => t!("tool_open", locale = locale).to_string(),
-            Self::ComingSoon => t!("tool_status_coming", locale = locale).to_string(),
-        }
-    }
-
-    /// 状态徽标色调。
-    fn tone(self) -> BadgeTone {
-        match self {
-            Self::Open => BadgeTone::Ok,
-            Self::ComingSoon => BadgeTone::Warn,
-        }
-    }
-}
-
-/// 工具箱里的一个入口。
-pub struct ToolEntry {
-    /// 标题的 i18n key，同时决定卡片的无障碍文案。
-    title_key: &'static str,
-    /// 一句描述。
-    description: String,
-    /// 当前状态。
-    status: ToolStatus,
-    /// 图标底色在 [`Tokens::channel_palette`] 里的索引。
-    palette_index: usize,
-    /// 计划版本，仅在 `ComingSoon` 时显示在卡片底部。
-    planned_version: &'static str,
-}
-
-impl ToolEntry {
-    /// 迁移中工具的构造入口：没有点击入口，只带计划版本。
-    pub fn coming_soon(
-        title_key: &'static str,
-        description: impl Into<String>,
-        palette_index: usize,
-        planned_version: &'static str,
-    ) -> Self {
-        Self {
-            title_key,
-            description: description.into(),
-            status: ToolStatus::ComingSoon,
-            palette_index,
-            planned_version,
-        }
-    }
-
-    /// 已实现工具的构造入口：卡片底部会出现「打开」按钮。
-    ///
-    /// 五个工具目前都还在迁移中，所以现在只有测试用它；`render` 的卡片列表换成
-    /// 这个分支即可启用一个工具，渲染逻辑不用改。
-    #[cfg(test)]
-    pub fn open(
-        title_key: &'static str,
-        description: impl Into<String>,
-        palette_index: usize,
-    ) -> Self {
-        Self {
-            title_key,
-            description: description.into(),
-            status: ToolStatus::Open,
-            palette_index,
-            planned_version: "",
+            Hex => &[
+                (HexToText, "HEX → 文本", "48 69"),
+                (TextToHex, "文本 → HEX", "Hi"),
+            ],
+            Crc => &[
+                (CrcAscii, "ASCII", "123456789"),
+                (CrcHex, "HEX", "31 32 33 34 35 36 37 38 39"),
+            ],
+            Codec => &[
+                (Base64, "文本 → Base64", "Hi"),
+                (FromBase64, "Base64 → 文本", "SGk="),
+            ],
+            _ => &[],
         }
     }
 }
 
-/// 按可用宽度算出自适应列数，至少一列。
-fn column_count(viewport_width: Option<f32>) -> usize {
-    let Some(width) = viewport_width else {
-        return MAX_COLUMNS;
-    };
-    let usable = (width - CHROME_WIDTH).max(CARD_MIN_WIDTH);
-    let columns = ((usable + GRID_GAP) / (CARD_MIN_WIDTH + GRID_GAP)).floor() as usize;
-    columns.clamp(1, MAX_COLUMNS)
+#[derive(Default)]
+pub struct Toolbox {
+    active: Tool,
+    mode: usize,
+    inputs: std::collections::HashMap<(usize, usize), Entity<InputState>>,
+    baud: Option<[Entity<InputState>; 4]>,
+    clock: Stopwatch,
+    tick: Option<Task<()>>,
+    jobs: MockJobs,
+    sim: simulation::Sim,
+    segment: Option<Segment>,
+    frame: Option<usize>,
 }
-
-/// 把 `items` 按 `columns` 切成若干行，最后一行可能不足一列。
-fn chunk_rows<T>(columns: usize, items: Vec<T>) -> Vec<Vec<T>> {
-    let columns = columns.max(1);
-    let mut rows = Vec::with_capacity(items.len().div_ceil(columns));
-    let mut remaining = items;
-    while !remaining.is_empty() {
-        let split_at = columns.min(remaining.len());
-        rows.push(remaining.drain(..split_at).collect());
+impl Toolbox {
+    fn select_sample(&mut self, segment: Segment) {
+        if self.segment != Some(segment) {
+            self.segment = Some(segment);
+            self.frame = None;
+        }
     }
-    rows
-}
 
-/// 标题首字符大写，作为彩色方块里的字形。
-fn initial_of(title: &str) -> String {
-    title.chars().next().map_or_else(
-        || INITIAL_FALLBACK.to_string(),
-        |first| first.to_uppercase().collect(),
+    /// Navigate to a real tool; do not enqueue or simulate a successful job.
+    pub fn stage_scene(
+        &mut self,
+        scene: &str,
+        window: &mut Window,
+        cx: &mut Context<JanusApp>,
+    ) -> bool {
+        let tool = match scene {
+            "tools" => Catalog,
+            "tools-device" => DeviceCatalog,
+            "tools-hex" => Hex,
+            "tools-crc" => Crc,
+            "tools-baud" => Rate,
+            "tools-timer" => Timer,
+            "tools-codec" => Codec,
+            "tools-record" => Record,
+            "tools-queue" => Queue,
+            "tools-ota" => Ota,
+            "tools-factory" => Factory,
+            "tools-loopback" => Loopback,
+            "tools-batch" => Batch,
+            _ => return false,
+        };
+        self.open(tool, 0, window, cx);
+        true
+    }
+    pub(crate) fn smoke_select_tool(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<JanusApp>,
+    ) -> bool {
+        let Some(&(tool, _, _)) = CATALOG.get(index) else {
+            return false;
+        };
+        self.open(tool, 0, window, cx);
+        true
+    }
+
+    fn open(&mut self, tool: Tool, mode: usize, window: &mut Window, cx: &mut Context<JanusApp>) {
+        self.active = tool;
+        self.mode = mode;
+        if tool == Rate {
+            self.baud.get_or_insert_with(|| baud::fields(window, cx));
+        }
+        if let Some((_, _, sample)) = tool.modes().get(mode) {
+            self.inputs.entry((tool as usize, mode)).or_insert_with(|| {
+                let e = cx.new(|cx| InputState::new(window, cx).default_value(*sample));
+                cx.subscribe_in(&e, window, |_, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify()
+                    }
+                })
+                .detach();
+                e
+            });
+        }
+        cx.notify();
+    }
+    fn toggle(&mut self, cx: &mut Context<JanusApp>) {
+        self.clock.toggle(Instant::now());
+        self.tick = self.clock.running().then(|| {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(100))
+                        .await;
+                    if this
+                        .update(cx, |this, cx| {
+                            if this.toolbox.active == Timer && this.route == crate::Route::Tools {
+                                cx.notify()
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        });
+        cx.notify();
+    }
+}
+fn go(
+    id: &'static str,
+    i: usize,
+    tool: Tool,
+    label: &'static str,
+    cx: &mut Context<JanusApp>,
+) -> Button {
+    Button::new((id, i))
+        .label(label)
+        .outline()
+        .on_click(cx.listener(move |this, _, window, cx| this.toolbox.open(tool, 0, window, cx)))
+}
+#[inline(never)]
+fn record_picker(en: bool, cx: &mut Context<JanusApp>) -> Div {
+    use crate::components::app_icon::{Icon, IconId};
+    let view = cx.entity().downgrade();
+    div().flex().child(
+        Button::new("record-target")
+            .outline()
+            .label(labels::label(en, "前往会话记录"))
+            .child(Icon::new(IconId::Expand).size(px(14.)))
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, cx| {
+                let Some(app) = view.upgrade() else {
+                    return menu;
+                };
+                let app = app.read(cx);
+                menu = menu.max_h(px(216.)).max_w(px(320.)).scrollable(true);
+                let mut empty = true;
+                for route in crate::Route::ALL.into_iter().filter(|r| r.is_device()) {
+                    for (id, label) in app.devices_ui.tabs(route.key(), app.language) {
+                        empty = false;
+                        let view = view.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(format!(
+                                "{} · #{id} · {label}",
+                                route.title(app.language)
+                            ))
+                            .on_click(move |_, _, cx| {
+                                let _ = view.update(cx, |app, cx| {
+                                    let kind = route.key();
+                                    if app.devices_ui.open_record_target(kind, id) {
+                                        app.goto(route);
+                                        cx.notify();
+                                    } else {
+                                        app.open_record_panel(cx);
+                                    }
+                                });
+                            }),
+                        );
+                    }
+                }
+                if empty {
+                    let view = view.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(if en {
+                            "No sessions · Open picker"
+                        } else {
+                            "暂无会话 · 打开选择器"
+                        })
+                        .on_click(move |_, _, cx| {
+                            let _ = view.update(cx, |app, cx| app.open_record_panel(cx));
+                        }),
+                    );
+                }
+                menu
+            }),
     )
 }
-
-/// 卡片外框：外层按列数决定宽度，内层负责底色、描边、hover 与焦点环。
-fn tool_card_frame(tokens: &Tokens, columns: usize) -> Div {
-    let tokens = *tokens;
-    let outer = if columns > 1 {
-        div().flex_1()
-    } else {
-        div().w_full()
-    };
-    outer.flex().child(
+#[inline(never)]
+fn simulation_controls(en: bool, tb: &Toolbox, t: &Tokens, cx: &mut Context<JanusApp>) -> Div {
+    let tr = |s| labels::label(en, s);
+    let tool = tb.active;
+    let mut panel = div().flex().flex_col().gap_2().child(note(
+        t,
+        tr("独立模拟 · 仅在此窗口推演，不发送命令或生成文件。"),
+    ));
+    if tool == Ota {
+        let mut checks = div().flex().flex_wrap().gap_2();
+        for (i, title) in [
+            tr("文件有效"),
+            tr("型号匹配"),
+            tr("协议支持"),
+            tr("供电正常"),
+            tr("MTU 达标"),
+            tr("可恢复"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            checks = checks.child(
+                Checkbox::new(("preflight", i))
+                    .label(title)
+                    .checked(tb.sim.checks[i])
+                    .on_change(cx.listener(move |app, checked: &bool, _, cx| {
+                        app.toolbox.sim.checks[i] = *checked;
+                        app.toolbox.sim.status = None;
+                        cx.notify();
+                    })),
+            );
+        }
+        panel = panel.child(checks);
+    }
+    if tool == Batch {
+        panel = panel.child(super::choice::choice(
+            "rounds",
+            if en {
+                "Simulated rounds"
+            } else {
+                "模拟轮数"
+            },
+            Some(tb.sim.rounds),
+            (0..3).map(|i| (i, (i + 1).to_string())).collect(),
+            |app, i| {
+                app.toolbox.sim.rounds = i;
+                app.toolbox.sim.status = None;
+            },
+            cx,
+        ));
+    }
+    if let Some(msg) = tb.sim.status {
+        panel = panel.child(note(t, tr(msg)));
+    }
+    panel.child(
         div()
-            .flex_1()
             .flex()
-            .flex_col()
-            .gap_3()
-            .p_4()
-            .rounded_lg()
-            .border_1()
-            .border_color(rgb(tokens.line))
-            .bg(rgb(tokens.surface))
-            // `tab_index` 来自 InteractiveElement，同时把卡片设为可聚焦。
-            .tab_index(0)
-            .hover(move |style| style.bg(rgb(tokens.surface_hover)))
-            .focus_visible(move |style| style.border_color(rgb(tokens.accent))),
+            .gap_2()
+            .child(
+                Button::new("run-demo")
+                    .label(tr("创建模拟任务"))
+                    .primary()
+                    .disabled(!tb.sim.eligible(tool))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        let tb = &mut app.toolbox;
+                        match tb.sim.stage(tool, &mut tb.jobs) {
+                            Ok(()) => {
+                                tb.active = Queue;
+                                tb.sim.status = None
+                            }
+                            Err(e) => tb.sim.status = Some(e),
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(go("job-list", 0, Queue, tr("查看模拟队列"), cx)),
     )
 }
-
-/// 一张工具卡片：hover 高亮、进入 Tab 顺序、带无障碍描述。
-fn tool_card(tokens: &Tokens, language: Language, columns: usize, entry: ToolEntry) -> AnyElement {
-    let locale = locale_id(language);
-    let title = t!(entry.title_key, locale = locale).to_string();
-    let status_text = entry.status.label(language);
-    let palette = tokens.channel_palette();
-    let accent = palette[entry.palette_index % palette.len()].0;
-    let accessible_name = t!(
-        "tool_accessibility",
-        locale = locale,
-        name = title.clone(),
-        status = status_text.clone()
-    )
-    .to_string();
-    let planned = (entry.status == ToolStatus::ComingSoon).then(|| {
-        format!(
-            "{} · {}",
-            t!(
-                "tool_planned_version",
-                locale = locale,
-                version = entry.planned_version
-            ),
-            t!("tool_coming_hint", locale = locale)
-        )
-    });
-    let tokens = *tokens;
-    let initial = initial_of(&title);
-
-    let mut body = div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .child(tint_block(&initial, accent))
+#[inline(never)]
+fn progress(en: bool, i: usize, cx: &mut Context<JanusApp>) -> Div {
+    let tr = |s| labels::label(en, s);
+    let mut row = div().flex().flex_wrap().gap_1();
+    for (action, label) in [tr("下一步"), tr("模拟故障"), tr("模拟断线")]
+        .into_iter()
+        .enumerate()
+    {
+        row = row.child(
+            Button::new(("job-action", i * 3 + action))
+                .label(label)
+                .small()
+                .outline()
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    let tb = &mut app.toolbox;
+                    let result = if action == 0 {
+                        tb.jobs.advance(i)
+                    } else {
+                        tb.jobs.interrupt(i, action == 1)
+                    };
+                    tb.sim.status = result.err();
+                    cx.notify()
+                })),
+        );
+    }
+    row
+}
+fn note(t: &Tokens, msg: &'static str) -> Div {
+    div().text_sm().text_color(rgb(t.ink_muted)).child(msg)
+}
+pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) -> AnyElement {
+    let en = context.language == janus_services::Language::English;
+    let tr = |s| labels::label(en, s);
+    let appearance = context.preferences.applied();
+    let t = &context
+        .tokens
+        .with_appearance(appearance.accent_rgb(), appearance.contrast);
+    let tb = context.toolbox;
+    let mut page = div().flex().flex_col().gap_3();
+    if matches!(tb.active, Catalog | DeviceCatalog) {
+        return catalog::directory(
+            tb.active == DeviceCatalog,
+            en,
+            *t,
+            area,
+            context.service.settings().font_size(),
+            cx,
+        );
+    }
+    let Some(&(_, title, desc)) = CATALOG.iter().find(|entry| entry.0 == tb.active) else {
+        return page.into_any_element();
+    };
+    page = page.child(
+        div()
+            .flex()
+            .gap_3()
+            .flex_wrap()
+            .items_center()
+            .child(
+                if matches!(tb.active, Ota | Factory | Loopback | Record | Queue | Batch) {
+                    go(
+                        "back-tools",
+                        0,
+                        DeviceCatalog,
+                        if en {
+                            "‹ Device jobs"
+                        } else {
+                            "‹ 设备任务"
+                        },
+                        cx,
+                    )
+                } else {
+                    go("back-tools", 0, Catalog, tr("‹ 工具目录"), cx)
+                },
+            )
+            .child(div().text_xl().child(tr(title))),
+    );
+    if tb.active != Queue {
+        page = page.child(note(t, tr(desc)));
+    }
+    let mut body = div().flex().flex_col().gap_3();
+    match tb.active {
+        Rate => {
+            if let Some(fields) = &tb.baud {
+                body = baud::view(fields, t, en, cx);
+            }
+        }
+        Hex | Crc | Codec => {
+            let modes = tb.active.modes();
+            let tool = tb.active;
+            let mut actions = div().flex().flex_wrap().gap_2();
+            for (i, &(_, label, _)) in modes.iter().enumerate() {
+                let b =
+                    Button::new(("conversion", i))
+                        .label(tr(label))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.toolbox.open(tool, i, window, cx)
+                        }));
+                actions = actions.child(if i == tb.mode {
+                    b.primary()
+                } else {
+                    b.outline()
+                });
+            }
+            body = body.child(actions);
+            if let Some(input) = tb.inputs.get(&(tool as usize, tb.mode)) {
+                body = body.child(Input::new(input).aria_label(tr("本地工具输入")));
+                let value = input.read(cx).value().to_string();
+                body = body.child(results::view(modes[tb.mode].0, &value, *t, en));
+            }
+            if tool == Crc {
+                body = body.child(note(
+                    t,
+                    tr("CRC-16/MODBUS · 初值 FFFF · 反射多项式 A001 · 异或输出 0000"),
+                ));
+            }
+        }
+        Timer => {
+            let ms = tb.clock.elapsed(Instant::now()).as_millis();
+            body = body
+                .child(div().text_2xl().child(format!(
+                    "{:02}:{:02}:{:02}.{:03}",
+                    ms / 3600000,
+                    ms / 60000 % 60,
+                    ms / 1000 % 60,
+                    ms % 1000
+                )))
                 .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(tokens.ink_muted))
-                                .child(Label::new(accessible_name)),
-                        )
-                        .child(Label::new(title)),
+                    Button::new("clock-start")
+                        .label(if tb.clock.running() {
+                            tr("暂停")
+                        } else if ms == 0 {
+                            tr("开始")
+                        } else {
+                            tr("继续")
+                        })
+                        .primary()
+                        .on_click(cx.listener(|this, _, _, cx| this.toolbox.toggle(cx))),
                 )
-                .child(badge(&tokens, entry.status.tone(), status_text)),
-        )
-        .child(
-            div()
-                .text_sm()
-                .text_color(rgb(tokens.ink_muted))
-                .child(Label::new(entry.description)),
-        );
-
-    if let Some(planned) = planned {
-        body = body.child(
-            div()
-                .text_xs()
-                .text_color(rgb(tokens.ink_muted))
-                .child(Label::new(planned)),
-        );
-    }
-
-    tool_card_frame(&tokens, columns)
-        .child(body)
-        .into_any_element()
-}
-
-/// 渲染工具箱页。
-pub fn render(context: &PageContext<'_>) -> gpui_kit::AnyElement {
-    let locale = context.locale();
-    let tokens = Tokens::for_theme(context.theme);
-    let columns = column_count(None);
-
-    let entries = vec![
-        ToolEntry::coming_soon(
-            "tool_ota",
-            t!("tool_ota_desc", locale = locale).to_string(),
-            0,
-            "1.2",
-        ),
-        ToolEntry::coming_soon(
-            "tool_factory",
-            t!("tool_factory_desc", locale = locale).to_string(),
-            1,
-            "1.2",
-        ),
-        ToolEntry::coming_soon(
-            "tool_loopback",
-            t!("tool_loopback_desc", locale = locale).to_string(),
-            2,
-            "1.3",
-        ),
-        ToolEntry::coming_soon(
-            "tool_buffer",
-            t!("tool_buffer_desc", locale = locale).to_string(),
-            3,
-            "1.3",
-        ),
-        ToolEntry::coming_soon(
-            "tool_batch",
-            t!("tool_batch_desc", locale = locale).to_string(),
-            4,
-            "1.4",
-        ),
-    ];
-
-    let mut grid = div().flex().flex_col().gap(px(GRID_GAP));
-    for row_entries in chunk_rows(columns, entries) {
-        let filled = row_entries.len();
-        let mut row = div().flex().items_stretch().gap(px(GRID_GAP));
-        for entry in row_entries {
-            row = row.child(tool_card(&tokens, context.language, columns, entry));
+                .child(
+                    Button::new("clock-reset")
+                        .label(tr("归零"))
+                        .outline()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toolbox.tick = None;
+                            this.toolbox.clock = Stopwatch::default();
+                            cx.notify()
+                        })),
+                );
         }
-        // 补齐空槽，避免最后一张卡片吃掉整行宽度。
-        for _ in filled..columns {
-            row = row.child(div().flex_1());
+        Queue => {
+            body = body.child(note(
+                t,
+                tr("模拟队列 · 写任务独占目标。仅安全点可取消，中断后不自动重发。"),
+            ));
+            if let Some(msg) = tb.sim.status {
+                body = body.child(note(t, tr(msg)));
+            }
+            body = body.gap_1();
+            for (i, j) in tb.jobs.jobs().iter().enumerate().rev() {
+                use jobs::Phase::*;
+                let color = match j.state {
+                    Running => t.accent,
+                    Completed => t.ok,
+                    Failed => t.danger,
+                    Interrupted => t.warn,
+                    Queued | Cancelled => t.ink_muted,
+                };
+                let mut heading = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(tr(j.target)))
+                    .child(tr(j.name))
+                    .child(div().flex_1())
+                    .child(div().text_sm().text_color(rgb(color)).child(tr(j.status())));
+                if matches!(j.state, Queued | Running) {
+                    heading = heading.child(
+                        Button::new(("cancel-job", i))
+                            .label(tr("模拟取消"))
+                            .small()
+                            .outline()
+                            .disabled(!j.cancellable())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toolbox.sim.status = this.toolbox.jobs.cancel(i).err();
+                                cx.notify()
+                            })),
+                    );
+                }
+                // Show the latest real mock result, never a fabricated event history.
+                let mut entry = div()
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .border_t_1()
+                    .border_color(rgb(t.line))
+                    .pt_1()
+                    .child(heading)
+                    .child(note(t, tr(j.log)));
+                if j.state == Running && j.step != jobs::Step::Idle {
+                    entry = entry.child(progress(en, i, cx))
+                }
+                body = body.child(entry);
+            }
+            // Let the workspace own scrolling, including the final result at capacity.
+            return page
+                .flex_shrink_0()
+                .pb_3()
+                .child(
+                    card(t, None, body.flex_shrink_0().into_any_element())
+                        .p_2()
+                        .flex_shrink_0(),
+                )
+                .into_any_element();
         }
-        grid = grid.child(row);
+        Record => {
+            body = body
+                .child(record_picker(en, cx))
+                .child(note(
+                    t,
+                    tr("只打开目标记录面板或选择目标，不自动启动录制。"),
+                ))
+                .child(div().text_lg().child(tr("离线回放 · 固定测试段")))
+                .child(note(
+                    t,
+                    tr("虚拟源只读，不发送历史 TX；数值样本仍须经协议解码。真实文件校验未接入。"),
+                ));
+            let samples = [
+                (Segment::VerifiedFixture, tr("原始 · 校验通过")),
+                (Segment::TextOnly, tr("文本")),
+                (Segment::Incomplete, tr("缺索引")),
+                (Segment::OrphanIndex, tr("仅索引")),
+                (Segment::Corrupt, tr("尾部损坏")),
+                (Segment::UnknownVersion, tr("未知版本")),
+            ]
+            .into_iter()
+            .map(|(seg, label)| (seg, label.to_owned()))
+            .collect();
+            body = body.child(super::choice::choice_with_placeholder(
+                "fixture",
+                tr("回放样本"),
+                tr("选择样本"),
+                tb.segment,
+                samples,
+                |app, seg| app.toolbox.select_sample(seg),
+                cx,
+            ));
+            if let Some(seg) = tb.segment {
+                match seg.replay() {
+                    Err(err) => body = body.child(note(t, tr(err))),
+                    Ok(source) => {
+                        if source.partial() {
+                            body = body.child(note(
+                                t,
+                                tr("第 3 条索引越界，仅保留前 2 条可信记录。原段未改动。"),
+                            ));
+                        }
+                        if let Some(n) = tb.frame
+                            && let Some(bytes) = source.frame(n)
+                        {
+                            body = body.child(kv_row(t, tr("帧"), bytes));
+                        }
+                        let next = tb.frame.map_or(0, |i| i + 1);
+                        let done = source.frame(next).is_none();
+                        body = body.child(
+                            Button::new("step")
+                                .label(if done {
+                                    tr("重新查看")
+                                } else if next == 0 {
+                                    tr("只读回放")
+                                } else {
+                                    tr("下一帧")
+                                })
+                                .outline()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toolbox.frame = Some(if done { 0 } else { next });
+                                    cx.notify()
+                                })),
+                        );
+                    }
+                }
+            }
+        }
+        Factory | Loopback => {
+            body = if tb.active == Factory {
+                measurements::factory(t, en)
+            } else {
+                measurements::loopback(t, en)
+            }
+            .child(simulation_controls(en, tb, t, cx));
+        }
+        Batch => {
+            body = measurements::batch(t, en).child(simulation_controls(en, tb, t, cx));
+        }
+        Ota => {
+            let entries: &[(&str, &str)] = &[
+                (tr("目标"), tr("模拟板 01")),
+                (tr("样本固件"), tr("demo.bin · 测试板 A")),
+                (tr("模拟协议 / MTU"), tr("示例通道 · 247")),
+                (tr("模拟供电 / 恢复"), tr("USB · 支持回退")),
+                (
+                    tr("预检"),
+                    if tb.sim.eligible(Ota) {
+                        tr("通过 · 仅允许模拟")
+                    } else {
+                        tr("请逐项确认下方条件")
+                    },
+                ),
+            ];
+            for &(k, v) in entries {
+                body = body.child(kv_row(t, k, v));
+            }
+            body = body.child(simulation_controls(en, tb, t, cx));
+        }
+        Catalog | DeviceCatalog => {}
     }
-
-    card(
-        &tokens,
-        Some(t!("tools_cards_title", locale = locale).to_string().into()),
+    let content = page
+        .min_w_0()
+        .flex_1()
+        .child(card(t, None, body.into_any_element()));
+    if matches!(tb.active, Timer | Crc | Hex | Rate | Codec) {
         div()
             .flex()
-            .flex_col()
             .gap_3()
-            .child(section_label(
-                &tokens,
-                t!("tools_subtitle", locale = locale).to_string(),
-            ))
-            .child(grid)
-            .into_any_element(),
-    )
-    .child(
-        div()
-            .text_xs()
-            .text_color(rgb(tokens.ink_muted))
-            .child(Label::new(
-                t!("tools_migrating", locale = locale).to_string(),
-            )),
-    )
-    .into_any_element()
+            .child(catalog::local_navigation(tb.active, en, *t, cx))
+            .child(content)
+            .into_any_element()
+    } else {
+        content.into_any_element()
+    }
 }
 
 #[cfg(test)]
-pub(crate) fn open_entry_is_clickable(entry: &ToolEntry) -> bool {
-    entry.status == ToolStatus::Open
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
+mod selection_tests {
+    use super::{Segment, Toolbox};
     #[test]
-    fn layout_falls_back_to_one_column_on_narrow_windows() {
-        assert_eq!(column_count(Some(640.)), 1);
-        assert_eq!(column_count(Some(1280.)), 3);
-        assert_eq!(column_count(Some(1920.)), 3);
-        assert_eq!(column_count(None), MAX_COLUMNS);
+    fn replay_starts_unselected_and_requires_explicit_playback() {
+        let mut tb = Toolbox::default();
+        assert_eq!(tb.segment, None);
+        assert_eq!(tb.frame, None);
+        assert_eq!(super::labels::label(true, "选择样本"), "Select sample");
+        assert_eq!(super::labels::label(false, "选择样本"), "选择样本");
+        for (sample, hint) in [
+            (Segment::Incomplete, ".idx"),
+            (Segment::OrphanIndex, ".bin"),
+            (Segment::UnknownVersion, "1"),
+        ] {
+            tb.select_sample(sample);
+            let message = sample.replay().unwrap_err();
+            assert_ne!(super::labels::label(true, message), message);
+            for en in [false, true] {
+                assert!(super::labels::label(en, message).contains(hint));
+            }
+            assert_eq!(tb.frame, None);
+        }
+        tb.select_sample(Segment::VerifiedFixture);
+        assert_eq!(tb.frame, None);
     }
 
     #[test]
-    fn rows_keep_the_last_partial_row_intact() {
-        let rows = chunk_rows(3, vec![0, 1, 2, 3, 4]);
-
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0], vec![0, 1, 2]);
-        assert_eq!(rows[1], vec![3, 4]);
-    }
-
-    #[test]
-    fn coming_soon_tools_use_the_warning_tone() {
-        assert_eq!(ToolStatus::ComingSoon.tone(), BadgeTone::Warn);
-        assert_eq!(ToolStatus::Open.tone(), BadgeTone::Ok);
-    }
-
-    #[test]
-    fn only_open_tools_are_clickable() {
-        let open = ToolEntry::open("tool_ota", "desc", 0);
-        let coming = ToolEntry::coming_soon("tool_ota", "desc", 0, "1.2");
-
-        assert!(open_entry_is_clickable(&open));
-        assert!(!open_entry_is_clickable(&coming));
-        assert!(coming.planned_version.starts_with('1'));
-    }
-
-    #[test]
-    fn status_labels_are_resolved_per_locale() {
-        let chinese = ToolStatus::ComingSoon.label(Language::SimplifiedChinese);
-        let english = ToolStatus::ComingSoon.label(Language::English);
-
-        // 翻译表还没写入时 `t!` 会回退成 key 本身，所以这里只保证两个 locale 都
-        // 能解析出非空文案；写入 locale 后这里自然变成真实的中英文对比。
-        assert!(!chinese.is_empty());
-        assert!(!english.is_empty());
-    }
-
-    #[test]
-    fn initial_tiles_take_the_first_uppercase_character() {
-        assert_eq!(initial_of("OTA 升级"), "O");
-        assert_eq!(initial_of("ota upgrade"), "O");
-        assert_eq!(initial_of(""), INITIAL_FALLBACK.to_string());
+    fn changing_sample_discards_frame_but_reselection_does_not() {
+        let mut tb = Toolbox {
+            segment: Some(Segment::VerifiedFixture),
+            frame: Some(1),
+            ..Default::default()
+        };
+        tb.select_sample(Segment::VerifiedFixture);
+        assert_eq!(tb.frame, Some(1));
+        for sample in [
+            Segment::TextOnly,
+            Segment::Incomplete,
+            Segment::OrphanIndex,
+            Segment::Corrupt,
+            Segment::UnknownVersion,
+            Segment::VerifiedFixture,
+        ] {
+            tb.frame = Some(1);
+            tb.select_sample(sample);
+            assert_eq!(tb.segment, Some(sample));
+            assert_eq!(tb.frame, None);
+        }
     }
 }

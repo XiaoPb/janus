@@ -5,9 +5,9 @@
 //!
 //! - [`ServiceMode::Mock`]: virtual COM1/COM2 devices and a synthetic signal,
 //!   used by tests and by demos on machines without hardware.
-//! - [`ServiceMode::Hardware`]: real serial ports through
-//!   [`DeviceManager`](crate::DeviceManager), decoded with the plain text
-//!   protocol.
+//! - [`ServiceMode::Hardware`]: real serial ports and loopback TCP through
+//!   [`DeviceManager`](crate::DeviceManager), decoded with a session-local
+//!   protocol (plain text by default).
 //!
 //! Both modes publish the same [`AppEvent`]s on the same [`EventBus`], so pages
 //! subscribing to `TextLine`/`PlotPoint` behave identically.
@@ -31,35 +31,38 @@ use crate::{
     AppEvent, DeviceEvent, DeviceManager, EventBus, EventFilter, PlotPipeline, PlotSample,
     SettingsStore,
 };
+use janus_protocols::{DecodeEvent, TextCodec, session::Session};
+mod binding;
+pub use binding::{RpcBatch, StreamBinding};
+use janus_transports::DataPacket;
 
 /// How often mock devices publish a sample.
 const STUB_INTERVAL: Duration = Duration::from_millis(100);
 /// Mock channel name shown on the plot page.
 pub const STUB_CHANNEL: &str = "stub-signal";
-/// Channel produced from `key=value` text lines in hardware mode.
+/// Legacy scalar name. Hardware PlotPoint now carries the actual field key.
 pub const TEXT_CHANNEL: &str = "text-value";
 
 /// Backend used by [`AppService`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ServiceMode {
-    /// Real serial ports (default).
+    /// Real serial ports and loopback TCP (default).
     #[default]
     Hardware,
     /// Virtual COM1/COM2 devices with synthetic data.
     Mock,
 }
 
-/// Wires one device: a mock generator thread or a real serial transport.
+/// Wires one device: a mock generator thread or a real byte stream.
 enum Connection {
     Mock {
         stop: Arc<AtomicBool>,
         generation: Arc<AtomicU64>,
-        started: Instant,
         worker: Option<JoinHandle<()>>,
     },
     Hardware {
         generation: Arc<AtomicU64>,
-        started: Instant,
+        stream: PlainStream,
     },
 }
 
@@ -71,18 +74,141 @@ impl Connection {
             }
         }
     }
+}
 
-    fn started(&self) -> Instant {
-        match self {
-            Self::Mock { started, .. } | Self::Hardware { started, .. } => *started,
+/// One decoder per connection, never shared with the lossy display decoder.
+struct PlainStream {
+    #[cfg(feature = "ble-native")]
+    paths: Option<[crate::ble::Path; 2]>,
+    source: &'static str,
+    started: Instant,
+    boundary: Instant,
+    codec: Session,
+    protocol: &'static janus_protocols::ProtocolDescriptor,
+    rpc: Option<Box<RpcBatch>>,
+    key: Option<String>,
+    partial: bool,
+    skip_tail: bool,
+    last_ts: f64,
+}
+
+impl PlainStream {
+    fn new(source: &'static str, started: Instant) -> Self {
+        Self {
+            #[cfg(feature = "ble-native")]
+            paths: None,
+            source,
+            started,
+            boundary: started,
+            codec: Session::Lines(Box::<TextCodec>::default()),
+            protocol: &janus_protocols::PLAIN_TEXT_V1,
+            rpc: None,
+            key: None,
+            partial: false,
+            skip_tail: false,
+            last_ts: 0.0,
         }
     }
 
-    /// Seconds since the connection was established.
-    fn elapsed_secs(&self) -> f64 {
-        self.started().elapsed().as_secs_f64()
+    fn raw_channel(&self, direction: Direction) -> String {
+        let label = match direction {
+            Direction::Rx => "rx",
+            Direction::Tx => "tx",
+        };
+        #[cfg(feature = "ble-native")]
+        if let Some([rx, tx]) = self.paths {
+            let path = match direction {
+                Direction::Rx => rx,
+                Direction::Tx => tx,
+            };
+            return format!(
+                "ble/{:032x}/{:032x}/{label}",
+                path.service, path.characteristic
+            );
+        }
+        format!("{}/{label}", self.source)
+    }
+    fn reset(&mut self) {
+        self.boundary = Instant::now();
+        match &mut self.codec {
+            Session::Lines(codec) => {
+                codec.finish();
+            }
+            Session::Rpc(codec) => {
+                let _ = codec.finish();
+            }
+        }
+        self.skip_tail = self.partial;
+    }
+
+    fn receive(
+        &mut self,
+        packet: &DataPacket,
+        device_id: DeviceId,
+        generation: u64,
+        bus: &EventBus,
+        pipeline: &mut PlotPipeline,
+    ) {
+        let mut bytes = packet.payload.as_slice();
+        if packet.direction != Direction::Rx || bytes.is_empty() {
+            return;
+        }
+        let codec = match &mut self.codec {
+            Session::Rpc(codec) => {
+                if packet.timestamp >= self.boundary {
+                    self.rpc.get_or_insert_default().append(codec.feed(bytes));
+                }
+                return;
+            }
+            Session::Lines(codec) => codec,
+        };
+        self.partial = !bytes.ends_with(b"\n");
+        if packet.timestamp < self.boundary {
+            // Queued before clear/rebind. Never turn a split suffix into a fresh key.
+            self.skip_tail = self.partial;
+            return;
+        }
+        if self.skip_tail {
+            let Some(end) = bytes.iter().position(|b| *b == b'\n') else {
+                return;
+            };
+            bytes = &bytes[end + 1..];
+            self.skip_tail = false;
+        }
+        for decoded in codec.feed(bytes) {
+            let DecodeEvent::Sample { channel, value } = decoded else {
+                continue;
+            };
+            if self.key.as_ref().is_some_and(|key| key != &channel) {
+                continue;
+            }
+            // One OS read can complete multiple frames at the same instant.
+            let ts = packet
+                .timestamp
+                .saturating_duration_since(self.started)
+                .as_secs_f64()
+                .max(self.last_ts.next_up());
+            self.last_ts = ts;
+            pipeline.push_stream(
+                self.source,
+                *self.protocol,
+                device_id,
+                generation,
+                &channel,
+                PlotSample { ts, value },
+            );
+            bus.publish(AppEvent::PlotPoint {
+                device_id,
+                channel,
+                ts,
+                value,
+                generation,
+            });
+        }
     }
 }
+
+pub(crate) mod mqtt_service;
 
 /// Coordinates devices, the event bus, settings and the plot cache.
 pub struct AppService {
@@ -92,6 +218,9 @@ pub struct AppService {
     devices: DeviceManager,
     connections: HashMap<DeviceId, Connection>,
     pipeline: PlotPipeline,
+    recordings: HashMap<DeviceId, crate::recorder::Recorder>,
+    recording_epoch: u64,
+    mqtt_sessions: HashMap<DeviceId, mqtt_service::Actor>,
     next_device_id: DeviceId,
 }
 
@@ -102,7 +231,7 @@ impl Default for AppService {
 }
 
 impl AppService {
-    /// Creates the production service (real serial ports).
+    /// Creates the production service (real serial ports and loopback TCP).
     pub fn new() -> Self {
         Self::with_mode(ServiceMode::Hardware)
     }
@@ -116,6 +245,9 @@ impl AppService {
             devices: DeviceManager::new(),
             connections: HashMap::new(),
             pipeline: PlotPipeline::default(),
+            recordings: HashMap::new(),
+            recording_epoch: 0,
+            mqtt_sessions: HashMap::new(),
             next_device_id: 1,
         }
     }
@@ -157,6 +289,7 @@ impl AppService {
     pub fn connect(&mut self, params: ConnectParams) -> Result<DeviceId, Error> {
         validate_params(&params)?;
 
+        let started = Instant::now();
         let device_id = self.next_device_id;
         match self.mode {
             ServiceMode::Mock => {
@@ -176,17 +309,15 @@ impl AppService {
 
         self.next_device_id += 1;
         let generation = Arc::new(AtomicU64::new(0));
-        let started = Instant::now();
         let connection = match self.mode {
             ServiceMode::Mock => Connection::Mock {
                 stop: Arc::new(AtomicBool::new(false)),
                 generation,
-                started,
                 worker: None,
             },
             ServiceMode::Hardware => Connection::Hardware {
                 generation,
-                started,
+                stream: PlainStream::new("serial", started),
             },
         };
         self.connections.insert(device_id, connection);
@@ -196,15 +327,41 @@ impl AppService {
         }
 
         self.settings.remember_connection(params);
+        self.publish_connected(device_id, TransportType::Serial);
+        Ok(device_id)
+    }
+
+    /// Open a loopback client explicitly, without changing saved serial settings.
+    pub fn connect_tcp(&mut self, addr: std::net::SocketAddr) -> Result<DeviceId, Error> {
+        if self.mode != ServiceMode::Hardware {
+            return Err(Error::InvalidConfiguration(
+                "TCP requires hardware mode".into(),
+            ));
+        }
+        let device_id = self.next_device_id;
+        let stream = PlainStream::new("tcp", Instant::now());
+        self.devices.connect_tcp(device_id, addr)?;
+        self.next_device_id += 1;
+        self.connections.insert(
+            device_id,
+            Connection::Hardware {
+                generation: Arc::new(AtomicU64::new(0)),
+                stream,
+            },
+        );
+        self.publish_connected(device_id, TransportType::Tcp);
+        Ok(device_id)
+    }
+
+    fn publish_connected(&self, device_id: DeviceId, transport: TransportType) {
         self.event_bus.publish(AppEvent::Connected {
             device_id,
-            transport: TransportType::Serial,
+            transport,
         });
         self.event_bus.publish(AppEvent::Status {
             device_id,
             status: DeviceStatus::Connected,
         });
-        Ok(device_id)
     }
 
     fn start_stub(&mut self, device_id: DeviceId, port_name: &str) -> Result<(), Error> {
@@ -253,6 +410,24 @@ impl AppService {
     }
 
     pub fn disconnect(&mut self, device_id: DeviceId) -> Result<(), Error> {
+        if self.mode == ServiceMode::Hardware {
+            // GATT cleanup runs on L0. Keep pumping until its terminal event.
+            if self.devices.request_stop(device_id) {
+                return Ok(());
+            }
+            let result = self.devices.close_with_tail(device_id).map(|events| {
+                for event in events {
+                    self.handle_device_event(device_id, event);
+                }
+            });
+            self.handle_device_event(
+                device_id,
+                DeviceEvent::Disconnected {
+                    reason: "disconnected by user".to_owned(),
+                },
+            );
+            return result;
+        }
         let connection = self
             .connections
             .remove(&device_id)
@@ -266,9 +441,6 @@ impl AppService {
             stop.store(true, Ordering::Release);
             let _ = worker.join();
         }
-        if self.mode == ServiceMode::Hardware {
-            self.devices.disconnect(device_id)?;
-        }
         self.event_bus.publish(AppEvent::Disconnected {
             device_id,
             reason: "disconnected by user".to_owned(),
@@ -280,6 +452,7 @@ impl AppService {
         Ok(())
     }
 
+    /// BLE success means queued, not acknowledged. Observe TX or terminal events.
     pub fn send(&mut self, device_id: DeviceId, data: &[u8]) -> Result<(), Error> {
         if !self.connections.contains_key(&device_id) {
             return Err(Error::Disconnected(device_id));
@@ -297,11 +470,46 @@ impl AppService {
         }
     }
 
+    /// Select one exact plain-text field. Until bound, every named field is
+    /// forwarded. Consumers must compare BOTH device ID and returned generation:
+    /// reconnect allocates a new device ID and starts at generation zero.
+    pub fn bind_plot_key(&mut self, device_id: DeviceId, key: &str) -> Result<u64, Error> {
+        let key = key.trim();
+        if key.is_empty()
+            || key.contains('=')
+            || key.chars().any(char::is_control)
+            || key.len() + 2 > janus_protocols::plain_text::MAX_PENDING_BYTES
+        {
+            return Err(Error::InvalidConfiguration("invalid plot field".into()));
+        }
+        let connection = self
+            .connections
+            .get_mut(&device_id)
+            .ok_or(Error::DeviceNotFound(device_id))?;
+        let Connection::Hardware { stream, .. } = connection else {
+            return Err(Error::InvalidConfiguration(
+                "requires a hardware stream".into(),
+            ));
+        };
+        if *stream.protocol != janus_protocols::PLAIN_TEXT_V1 {
+            return Err(Error::InvalidConfiguration(
+                "requires plain-text binding".into(),
+            ));
+        }
+        stream.key = Some(key.to_owned());
+        self.clear_plot(device_id)
+    }
+
     pub fn clear_plot(&mut self, device_id: DeviceId) -> Result<u64, Error> {
         let connection = self
             .connections
-            .get(&device_id)
+            .get_mut(&device_id)
             .ok_or(Error::DeviceNotFound(device_id))?;
+        if let Connection::Hardware { stream, .. } = connection {
+            stream.reset();
+            stream.rpc = None;
+            self.pipeline.remove_stream(stream.source, device_id);
+        }
         Ok(connection.generation().fetch_add(1, Ordering::AcqRel) + 1)
     }
 
@@ -316,56 +524,112 @@ impl AppService {
         let ids = self.devices.connected_ids();
         for device_id in ids {
             for event in self.devices.drain(device_id) {
-                match event {
-                    DeviceEvent::Text { line, direction } => {
-                        if direction == Direction::Rx {
-                            self.feed_plot_text(device_id, &line);
-                        }
-                        self.event_bus.publish(AppEvent::TextLine {
-                            device_id,
-                            line,
-                            direction,
-                        });
-                    }
-                    DeviceEvent::Disconnected { reason } => {
-                        self.connections.remove(&device_id);
-                        self.event_bus
-                            .publish(AppEvent::Disconnected { device_id, reason });
-                        self.event_bus.publish(AppEvent::Status {
-                            device_id,
-                            status: DeviceStatus::Disconnected,
-                        });
-                    }
-                    DeviceEvent::Error(error) => {
-                        self.event_bus.publish(AppEvent::Error { device_id, error });
-                    }
-                }
+                self.handle_device_event(device_id, event);
             }
         }
     }
 
-    /// Extracts `key=value` numbers from a received line and plots them.
-    ///
-    /// Plain text devices have no channel metadata, so this convention is the
-    /// cheapest way to drive the chart from real hardware without a bespoke
-    /// protocol. The sample is timestamped against the connection start so the
-    /// chart's x axis keeps growing like in mock mode.
-    fn feed_plot_text(&mut self, device_id: DeviceId, line: &str) {
-        let Some((_, value)) = parse_key_value(line) else {
+    fn handle_device_event(&mut self, device_id: DeviceId, event: DeviceEvent) {
+        let Some(Connection::Hardware { stream, generation }) =
+            self.connections.get_mut(&device_id)
+        else {
             return;
         };
-        let Some(connection) = self.connections.get(&device_id) else {
-            return;
+        match event {
+            DeviceEvent::Packet(packet) => {
+                if let Some(writer) = self.recordings.get_mut(&device_id) {
+                    writer.offer(&packet);
+                }
+                stream.receive(
+                    &packet,
+                    device_id,
+                    generation.load(Ordering::Acquire),
+                    &self.event_bus,
+                    &mut self.pipeline,
+                );
+                self.event_bus.publish(AppEvent::FrameReceived {
+                    device_id,
+                    frame: janus_core::Frame {
+                        device_id,
+                        timestamp: packet.timestamp,
+                        channel: stream.raw_channel(packet.direction),
+                        value: None,
+                        raw: packet.payload,
+                        direction: packet.direction,
+                    },
+                });
+            }
+            DeviceEvent::Text { line, direction } => {
+                self.event_bus.publish(AppEvent::TextLine {
+                    device_id,
+                    line,
+                    direction,
+                });
+            }
+            DeviceEvent::Disconnected { reason } => {
+                self.pipeline.remove_stream(stream.source, device_id);
+                let _ = self.stop_recording(device_id);
+                self.connections.remove(&device_id);
+                self.event_bus
+                    .publish(AppEvent::Disconnected { device_id, reason });
+                self.event_bus.publish(AppEvent::Status {
+                    device_id,
+                    status: DeviceStatus::Disconnected,
+                });
+            }
+            DeviceEvent::Error(error) => {
+                if let Some(writer) = self.recordings.get_mut(&device_id) {
+                    writer.interrupt(error.to_string());
+                }
+                stream.reset();
+                self.event_bus.publish(AppEvent::Error { device_id, error });
+            }
+        }
+    }
+
+    /// Capture packets delivered by pump from now until stop. Opening and
+    /// final sync run asynchronously: poll recording_status for the outcome.
+    pub fn start_recording(
+        &mut self,
+        id: DeviceId,
+        segment: &std::path::Path,
+        binary: bool,
+        text: bool,
+    ) -> std::io::Result<()> {
+        if !matches!(self.connections.get(&id), Some(Connection::Hardware { .. })) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "no hardware connection",
+            ));
+        }
+        if self.recordings.get(&id).is_some_and(|r| !r.done()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "previous recording still running",
+            ));
+        }
+        self.recording_epoch += 1;
+        let key = crate::SessionKey {
+            session_id: id,
+            epoch: self.recording_epoch,
         };
-        let generation = connection.generation().load(Ordering::Acquire);
-        let ts = connection.elapsed_secs();
-        self.event_bus.publish(AppEvent::PlotPoint {
-            device_id,
-            channel: TEXT_CHANNEL.to_owned(),
-            ts,
-            value,
-            generation,
-        });
+        let writer = crate::recorder::Recorder::start(segment, key, binary, text)?;
+        self.recordings.insert(id, writer);
+        Ok(())
+    }
+
+    /// Close the producer without waiting for disk I/O.
+    pub fn stop_recording(&mut self, id: DeviceId) -> std::io::Result<()> {
+        let writer = self
+            .recordings
+            .get_mut(&id)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no recording"))?;
+        writer.stop();
+        Ok(())
+    }
+
+    pub fn recording_status(&self, id: DeviceId) -> Option<crate::RecordingStatus> {
+        self.recordings.get(&id).map(|r| r.status())
     }
 
     pub fn subscribe(&self, filter: EventFilter) -> mpsc::Receiver<AppEvent> {
@@ -445,16 +709,7 @@ pub fn validate_params(params: &ConnectParams) -> Result<(), Error> {
     Ok(())
 }
 
-/// Parses `key=value` lines where `value` is a finite number.
-pub fn parse_key_value(line: &str) -> Option<(&str, f64)> {
-    let (key, value) = line.split_once('=')?;
-    let key = key.trim();
-    if key.is_empty() {
-        return None;
-    }
-    let value = value.trim().parse::<f64>().ok()?;
-    value.is_finite().then_some((key, value))
-}
+pub use janus_protocols::parse_key_value;
 
 #[cfg(test)]
 mod tests {
@@ -618,6 +873,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "accesses the host serial adapter; run explicitly in an approved environment"]
     fn hardware_mode_on_a_missing_port_reports_an_error() {
         let mut service = AppService::with_mode(ServiceMode::Hardware);
 
@@ -665,3 +921,427 @@ mod tests {
         assert_eq!(service.devices_stats(device_id), None);
     }
 }
+
+#[cfg(test)]
+mod serial_tests {
+    use super::*;
+    #[test]
+    fn same_field_on_different_transports_has_distinct_history() {
+        let mut app = AppService::new();
+        for (id, source, transport) in [
+            (1, "tcp", TransportType::Tcp),
+            (2, "ble", TransportType::BleNative),
+        ] {
+            app.connections.insert(
+                id,
+                Connection::Hardware {
+                    stream: PlainStream::new(source, Instant::now()),
+                    generation: Arc::new(AtomicU64::new(0)),
+                },
+            );
+            let binding = app.stream_binding(id).unwrap();
+            assert_eq!(binding.transport, transport);
+            app.bind_protocol(
+                binding,
+                "json-lines",
+                1,
+                Some(crate::NumericMapping {
+                    pointer: "/v",
+                    channel: "v",
+                }),
+            )
+            .unwrap();
+            app.handle_device_event(id, packet(b"{\"v\":"));
+        }
+        app.handle_device_event(2, packet(b"2}\n"));
+        app.handle_device_event(1, packet(b"1}\n"));
+        assert_eq!(
+            app.pipeline()
+                .latest("tcp/1/json-lines/v1/1/v")
+                .unwrap()
+                .value,
+            1.
+        );
+        assert_eq!(
+            app.pipeline()
+                .latest("ble/2/json-lines/v1/1/v")
+                .unwrap()
+                .value,
+            2.
+        );
+    }
+
+    #[test]
+    fn protocol_revision_is_atomic_per_device_and_preserves_raw_packets() {
+        let mut app = AppService::new();
+        attach(&mut app, 1);
+        attach(&mut app, 2);
+        let rx = app.subscribe(EventFilter::all());
+        let before = app.stream_binding(1).unwrap();
+        let map = || {
+            Some(crate::NumericMapping {
+                pointer: "/raw/x",
+                channel: "temperature",
+            })
+        };
+        assert!(
+            app.bind_protocol(
+                StreamBinding {
+                    transport: TransportType::Tcp,
+                    ..before
+                },
+                "json-lines",
+                1,
+                map()
+            )
+            .is_err()
+        );
+        let bound = app.bind_protocol(before, "json-lines", 1, map()).unwrap();
+        app.handle_device_event(1, packet(b"{\"raw\":"));
+        app.handle_device_event(2, packet(b"temperature=7\n"));
+        assert!(app.bind_protocol(before, "plain-text", 1, None).is_err());
+        assert!(app.bind_protocol(bound, "json-lines", 2, map()).is_err());
+        assert!(app.bind_protocol(bound, "json-lines", 1, None).is_err());
+        assert!(app.bind_plot_key(1, "other").is_err());
+        app.handle_device_event(1, packet(b"{\"x\":42}}\n\xff\nx=5\n{\"raw\":"));
+        assert_eq!(
+            app.pipeline()
+                .latest("serial/1/json-lines/v1/1/temperature")
+                .unwrap()
+                .value,
+            42.
+        );
+        let next = app.bind_protocol(bound, "plain-text", 1, None).unwrap();
+        assert_eq!(app.pipeline().channels(), ["serial/2/plain/0/temperature"]);
+        app.handle_device_event(1, packet(b"x=2\nx=3\n"));
+        let mut raw = Vec::new();
+        let mut points = Vec::new();
+        for event in rx.try_iter() {
+            match event {
+                AppEvent::FrameReceived {
+                    device_id: 1,
+                    frame,
+                } => raw.extend(frame.raw),
+                AppEvent::PlotPoint {
+                    device_id: 1,
+                    channel,
+                    generation,
+                    value,
+                    ..
+                } => points.push((channel, generation, value)),
+                _ => {}
+            }
+        }
+        assert_eq!(raw, b"{\"raw\":{\"x\":42}}\n\xff\nx=5\n{\"raw\":x=2\nx=3\n");
+        assert_eq!(
+            points,
+            [
+                ("temperature".into(), bound.generation, 42.),
+                ("x".into(), next.generation, 3.)
+            ]
+        );
+    }
+
+    #[test]
+    fn rpc_is_bounded_generation_scoped_and_never_plotted() {
+        use janus_protocols::rpc::RpcFrame;
+        let mut app = AppService::new();
+        attach(&mut app, 1);
+        let rpc = app
+            .bind_protocol(app.stream_binding(1).unwrap(), "rpc", 1, None)
+            .unwrap();
+        let frame = RpcFrame::command(b"k", None, None, b"\nx=3\n").unwrap();
+        let bytes = frame.encode().unwrap();
+        app.handle_device_event(1, packet(&bytes[..2]));
+        app.handle_device_event(1, packet(&bytes[2..]));
+        app.handle_device_event(1, packet(&bytes.repeat(256)));
+        let batch = app.drain_rpc(rpc).unwrap();
+        assert_eq!(batch.frames, vec![Ok(frame); 256]);
+        assert_eq!(batch.dropped, 1);
+        assert_eq!(app.pipeline().channel_count(), 0);
+        app.handle_device_event(1, packet(&bytes));
+        app.handle_device_event(1, packet(&bytes[..2]));
+        app.clear_plot(1).unwrap();
+        app.handle_device_event(1, packet(&bytes[2..]));
+        assert!(app.drain_rpc(rpc).is_err());
+        assert!(
+            app.drain_rpc(app.stream_binding(1).unwrap())
+                .unwrap()
+                .frames
+                .is_empty()
+        );
+    }
+
+    fn attach(app: &mut AppService, id: DeviceId) {
+        app.connections.insert(
+            id,
+            Connection::Hardware {
+                stream: PlainStream::new("serial", Instant::now()),
+                generation: Arc::new(AtomicU64::new(0)),
+            },
+        );
+    }
+
+    fn packet(payload: &[u8]) -> DeviceEvent {
+        DeviceEvent::Packet(DataPacket {
+            payload: payload.to_vec(),
+            timestamp: Instant::now(),
+            direction: Direction::Rx,
+        })
+    }
+
+    #[test]
+    fn independent_streams_filter_fields_and_preserve_raw_bytes() {
+        let mut app = AppService::with_mode(ServiceMode::Hardware);
+        attach(&mut app, 1);
+        attach(&mut app, 2);
+        let rx = app.subscribe(EventFilter::all());
+        assert!(app.bind_plot_key(1, "bad=key").is_err());
+        let generation = app.bind_plot_key(1, "temp").unwrap();
+        app.handle_device_event(1, packet(b"te"));
+        app.handle_device_event(2, packet(b"humidity=3\nfoo=5\n"));
+        app.handle_device_event(1, packet(b"mp=2\r\nhumidity=9\ntemp=NaN\n\xff=6\n"));
+        app.handle_device_event(
+            1,
+            DeviceEvent::Packet(DataPacket {
+                payload: b"temp=7\n".to_vec(),
+                timestamp: Instant::now(),
+                direction: Direction::Tx,
+            }),
+        );
+        let mut raw = Vec::new();
+        let mut points = Vec::new();
+        for event in rx.try_iter() {
+            match event {
+                AppEvent::FrameReceived {
+                    device_id: 1,
+                    frame,
+                } if frame.direction == Direction::Rx => raw.extend(frame.raw),
+                AppEvent::PlotPoint {
+                    device_id,
+                    channel,
+                    generation,
+                    ts,
+                    value,
+                } => points.push((device_id, channel, generation, value, ts)),
+                _ => {}
+            }
+        }
+        assert_eq!(raw, b"temp=2\r\nhumidity=9\ntemp=NaN\n\xff=6\n");
+        assert_eq!(points.len(), 3);
+        assert!(points[1].4 > points[0].4);
+        let values: Vec<_> = points
+            .into_iter()
+            .map(|(id, key, g, v, _)| (id, key, g, v))
+            .collect();
+        assert_eq!(
+            values,
+            [
+                (2, "humidity".into(), 0, 3.),
+                (2, "foo".into(), 0, 5.),
+                (1, "temp".into(), generation, 2.)
+            ]
+        );
+    }
+
+    #[test]
+    fn stale_and_partial_packets_cannot_cross_clear_error_or_reconnect() {
+        let mut app = AppService::with_mode(ServiceMode::Hardware);
+        attach(&mut app, 1);
+        let rx = app.subscribe(EventFilter::all());
+        let stale = DeviceEvent::Packet(DataPacket {
+            payload: b"temp=8\nold".to_vec(),
+            timestamp: Instant::now() - Duration::from_secs(1),
+            direction: Direction::Rx,
+        });
+        let gen1 = app.clear_plot(1).unwrap();
+        app.handle_device_event(1, stale);
+        app.handle_device_event(1, packet(b"temp=1\ntemp=2\nold"));
+        app.handle_device_event(1, DeviceEvent::Error(Error::Operation("gap".into())));
+        app.handle_device_event(1, packet(b"temp=3\nold"));
+        let gen2 = app.bind_plot_key(1, "temp").unwrap();
+        app.handle_device_event(1, packet(b"temp=4\ntemp=5\n"));
+        app.handle_device_event(
+            1,
+            DeviceEvent::Disconnected {
+                reason: "closed".into(),
+            },
+        );
+        attach(&mut app, 2);
+        app.handle_device_event(1, packet(b"temp=6\n"));
+        app.handle_device_event(2, packet(b"temp=7\n"));
+        assert!(app.bind_plot_key(1, "temp").is_err());
+        let points: Vec<_> = rx
+            .try_iter()
+            .filter_map(|event| match event {
+                AppEvent::PlotPoint {
+                    device_id,
+                    generation,
+                    value,
+                    ..
+                } => Some((device_id, generation, value)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(points, [(1, gen1, 2.), (1, gen2, 5.), (2, 0, 7.)]);
+    }
+
+    #[test]
+    fn serial_retention_is_session_keyed_bounded_and_cleared() {
+        let mut app = AppService::with_mode(ServiceMode::Hardware);
+        attach(&mut app, 1);
+        attach(&mut app, 10);
+        app.handle_device_event(10, packet(b"temp=100\n"));
+        app.handle_device_event(1, packet(b"temp=21\nhumidity=70\n"));
+        for i in 0..63 {
+            app.handle_device_event(1, packet(format!("key{i}=1\n").as_bytes()));
+        }
+        assert_eq!(app.pipeline().dropped(), 1);
+        assert_eq!(app.pipeline().channel_count(), 65);
+        assert_eq!(
+            app.pipeline()
+                .latest("serial/1/plain/0/temp")
+                .unwrap()
+                .value,
+            21.
+        );
+        assert_eq!(
+            app.pipeline()
+                .latest("serial/1/plain/0/humidity")
+                .unwrap()
+                .value,
+            70.
+        );
+        app.bind_plot_key(1, "temp").unwrap();
+        assert_eq!(app.pipeline().channel_count(), 1);
+        app.handle_device_event(1, packet(b"temp=22\nhumidity=71\n"));
+        assert_eq!(
+            app.pipeline()
+                .latest("serial/1/plain/1/temp")
+                .unwrap()
+                .value,
+            22.
+        );
+        app.handle_device_event(
+            1,
+            DeviceEvent::Disconnected {
+                reason: "end".into(),
+            },
+        );
+        app.handle_device_event(1, packet(b"temp=88\n"));
+        assert_eq!(app.pipeline().channels(), vec!["serial/10/plain/0/temp"]);
+    }
+
+    fn await_result(app: &AppService, id: DeviceId) -> crate::RecordingStatus {
+        let start = Instant::now();
+        loop {
+            let status = app.recording_status(id).unwrap();
+            if matches!(
+                status,
+                crate::RecordingStatus::Failed(_) | crate::RecordingStatus::Finished
+            ) {
+                return status;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "stalled: {status:?}"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn recording_taps_each_packet_once_and_drains_split_lines_on_disconnect() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!(
+            "janus-writer-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let a = root.join("nested").join("a");
+        let b = root.join("b");
+        let mut app = AppService::new();
+        assert!(app.start_recording(1, &a, true, true).is_err());
+        attach(&mut app, 1);
+        attach(&mut app, 2);
+        assert!(app.start_recording(1, &a, false, false).is_err());
+        // Even invalid JSON must be captured byte-for-byte, independent of parsing.
+        app.bind_protocol(
+            app.stream_binding(1).unwrap(),
+            "json-lines",
+            1,
+            Some(crate::NumericMapping {
+                pointer: "/x",
+                channel: "x",
+            }),
+        )
+        .unwrap();
+        app.start_recording(1, &a, true, true).unwrap();
+        assert!(app.start_recording(1, &b, true, true).is_err());
+        app.start_recording(2, &b, false, true).unwrap();
+        app.handle_device_event(1, packet(&[0xe4]));
+        app.handle_device_event(2, packet(b"other"));
+        app.handle_device_event(
+            1,
+            DeviceEvent::Text {
+                line: "display only".into(),
+                direction: Direction::Rx,
+            },
+        );
+        app.handle_device_event(1, packet(b"\xb8\xad\r\ntail"));
+        app.handle_device_event(
+            1,
+            DeviceEvent::Packet(DataPacket {
+                payload: b"go\r\nnext".to_vec(),
+                direction: Direction::Tx,
+                timestamp: Instant::now(),
+            }),
+        );
+        app.handle_device_event(
+            1,
+            DeviceEvent::Disconnected {
+                reason: "test".into(),
+            },
+        );
+        app.stop_recording(2).unwrap();
+        app.handle_device_event(2, packet(b"not captured"));
+        assert_eq!(await_result(&app, 1), crate::RecordingStatus::Finished);
+        assert_eq!(await_result(&app, 2), crate::RecordingStatus::Finished);
+        assert_eq!(
+            fs::read(a.join("capture.bin")).unwrap(),
+            "中\r\ntailgo\r\nnext".as_bytes()
+        );
+        assert_eq!(
+            fs::read_to_string(a.join("capture.idx"))
+                .unwrap()
+                .lines()
+                .count(),
+            4
+        );
+        let text = fs::read_to_string(a.join("capture.txt")).unwrap();
+        assert_eq!(
+            text.lines()
+                .map(|l| l.split_once('\t').unwrap().1)
+                .collect::<Vec<_>>(),
+            ["RX\t中", "TX\tgo", "TX\tnext", "RX\ttail"]
+        );
+        assert!(!b.join("capture.bin").exists());
+        let other = fs::read_to_string(b.join("capture.txt")).unwrap();
+        assert!(other.ends_with("\tRX\tother\n"));
+        app.start_recording(2, &b, true, true).unwrap();
+        assert!(matches!(
+            await_result(&app, 2),
+            crate::RecordingStatus::Failed(_)
+        ));
+        drop(app);
+        assert_eq!(fs::read_to_string(b.join("capture.txt")).unwrap(), other);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(feature = "ble-native")]
+mod ble_service;

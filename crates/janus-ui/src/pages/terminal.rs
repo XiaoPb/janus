@@ -438,6 +438,8 @@ pub enum HistoryStep {
 /// 通过 `cx.listener` 回到 `JanusApp` 的方法。
 #[derive(Default)]
 pub struct TerminalPageData<'a> {
+    /// Wire bytes (RX, TX), including framing; independent of clearing visible text.
+    pub wire: Option<(u64, u64)>,
     pub log: Option<&'a TerminalLineBuffer>,
     pub input: Option<&'a Entity<InputState>>,
     pub format: TerminalSendFormat,
@@ -454,7 +456,7 @@ pub fn render(
     cx: &mut gpui_kit::Context<crate::JanusApp>,
 ) -> AnyElement {
     let locale = context.locale();
-    let tokens = Tokens::for_theme(context.theme);
+    let tokens = context.tokens;
     let device_id = context.active.device_id;
 
     if !context.active.connected {
@@ -513,6 +515,20 @@ pub fn render(
 }
 
 /// 工具栏：清空、自动滚动开关、RX/TX 字节计数与行数。
+fn counter_labels(
+    wire: Option<(u64, u64)>,
+    log: &TerminalLineBuffer,
+    locale: &str,
+) -> (String, String) {
+    match wire {
+        Some((rx, tx)) => (format!("{rx} B"), format!("{tx} B")),
+        None => (
+            format_bytes(log.rx_bytes(), locale),
+            format_bytes(log.tx_bytes(), locale),
+        ),
+    }
+}
+
 fn toolbar_row(
     terminal: &TerminalPageData<'_>,
     log: &TerminalLineBuffer,
@@ -521,6 +537,7 @@ fn toolbar_row(
     locale: &str,
     cx: &mut gpui_kit::Context<crate::JanusApp>,
 ) -> AnyElement {
+    let (rx, tx) = counter_labels(terminal.wire, log, locale);
     let auto_scroll = terminal.auto_scroll;
     let items: Vec<AnyElement> = vec![
         Button::new("terminal-clear")
@@ -545,23 +562,13 @@ fn toolbar_row(
         badge(
             tokens,
             BadgeTone::Neutral,
-            t!(
-                "terminal_rx_count",
-                locale = locale,
-                count = format_bytes(log.rx_bytes(), locale)
-            )
-            .to_string(),
+            t!("terminal_rx_count", locale = locale, count = rx).to_string(),
         )
         .into_any_element(),
         badge(
             tokens,
             BadgeTone::Neutral,
-            t!(
-                "terminal_tx_count",
-                locale = locale,
-                count = format_bytes(log.tx_bytes(), locale)
-            )
-            .to_string(),
+            t!("terminal_tx_count", locale = locale, count = tx).to_string(),
         )
         .into_any_element(),
         badge(
@@ -695,6 +702,7 @@ fn line_row(line: &TerminalLine, tokens: &Tokens) -> AnyElement {
         }
     };
     div()
+        .id(("live-uart-line", line.seq))
         .flex()
         .items_start()
         .gap_2()
@@ -887,6 +895,22 @@ mod tests {
         assert_eq!(format_timestamp_ms(1), "00:00.001");
         assert_eq!(format_timestamp_ms(61_234), "01:01.234");
         assert_eq!(format_timestamp_ms(7_380_005), "123:00.005");
+    }
+
+    #[test]
+    fn live_wire_counts_include_delimiters_and_survive_log_clear() {
+        let mut log = TerminalLineBuffer::new();
+        for line in ["temp=12.34", "temp=23.45", "temp=123"] {
+            log.push(0, TerminalDirection::Rx, line);
+        }
+        let counts = Some((31, 2048));
+        assert_eq!(counter_labels(None, &log, "en").0, "28 B");
+        assert_eq!(
+            counter_labels(counts, &log, "en"),
+            ("31 B".into(), "2048 B".into())
+        );
+        log.clear();
+        assert_eq!(counter_labels(counts, &log, "zh-CN").0, "31 B");
     }
 
     #[test]

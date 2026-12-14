@@ -1,0 +1,175 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "rgb": {
+      "type": "string",
+      "pattern": "^#[0-9a-fA-F]{6}$"
+    },
+    "colors": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "surface": {
+          "$ref": "#/$defs/rgb"
+        },
+        "text": {
+          "$ref": "#/$defs/rgb"
+        },
+        "secondary": {
+          "$ref": "#/$defs/rgb"
+        },
+        "border": {
+          "$ref": "#/$defs/rgb"
+        },
+        "accentForeground": {
+          "$ref": "#/$defs/rgb"
+        },
+        "accentHover": {
+          "$ref": "#/$defs/rgb"
+        },
+        "accentPressed": {
+          "$ref": "#/$defs/rgb"
+        },
+        "selection": {
+          "$ref": "#/$defs/rgb"
+        },
+        "focus": {
+          "$ref": "#/$defs/rgb"
+        },
+        "success": {
+          "$ref": "#/$defs/rgb"
+        },
+        "warning": {
+          "$ref": "#/$defs/rgb"
+        },
+        "error": {
+          "$ref": "#/$defs/rgb"
+        }
+      },
+      "required": []
+    }
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,47}$"
+    },
+    "label": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "zh-CN": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^(?!.*[\\u0000-\\u001f\\u007f-\\u009f])(?=.*\\S).+$"
+        },
+        "en": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^(?!.*[\\u0000-\\u001f\\u007f-\\u009f])(?=.*\\S).+$"
+        }
+      },
+      "required": [
+        "zh-CN",
+        "en"
+      ]
+    },
+    "material": {
+      "enum": [
+        "solid",
+        "mica",
+        "mica_alt",
+        "transparent",
+        "acrylic",
+        "glass"
+      ]
+    },
+    "variants": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "light": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "base": {
+              "const": "snow"
+            },
+            "accent": {
+              "$ref": "#/$defs/rgb"
+            },
+            "background": {
+              "$ref": "#/$defs/rgb"
+            },
+            "colors": {
+              "$ref": "#/$defs/colors"
+            },
+            "chart": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/rgb"
+              },
+              "minItems": 8,
+              "maxItems": 8
+            }
+          },
+          "required": [
+            "base",
+            "accent",
+            "background"
+          ]
+        },
+        "dark": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "base": {
+              "const": "ink"
+            },
+            "accent": {
+              "$ref": "#/$defs/rgb"
+            },
+            "background": {
+              "$ref": "#/$defs/rgb"
+            },
+            "colors": {
+              "$ref": "#/$defs/colors"
+            },
+            "chart": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/rgb"
+              },
+              "minItems": 8,
+              "maxItems": 8
+            }
+          },
+          "required": [
+            "base",
+            "accent",
+            "background"
+          ]
+        }
+      },
+      "required": [
+        "light",
+        "dark"
+      ]
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "id",
+    "label",
+    "material",
+    "variants"
+  ]
+}

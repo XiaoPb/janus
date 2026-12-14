@@ -1,215 +1,212 @@
-//! Sidebar component with three-section layout.
-//!
-//! **Layout:**
-//! ```
-//! ┌─────────────────┐
-//! │ [☰] (collapsed) │ ← 48px TopArea (only when collapsed)
-//! ├─────────────────┤
-//! │ ⚡ 连接          │
-//! │ 📡 终端          │ ← flex_1 PageList
-//! │ 📊 绘图          │
-//! │ 🛠️ 工具箱        │
-//! ├─────────────────┤
-//! │ ⚙️ 设置          │ ← Fixed bottom
-//! └─────────────────┘
-//! ```
+//! The rail, the expanded Home slot and the fixed entry share one route action.
+use crate::state::shell_input::module_target;
+use crate::{JanusApp, Route, components::app_icon::Icon, state::navigation::*, ui::Tokens};
+use gpui_kit::{component::tooltip::Tooltip, *};
 
-use gpui_kit::{
-    AnyElement, IntoElement, InteractiveElement as _, ParentElement,
-    StatefulInteractiveElement as _, Styled, div, px, rgb,
-};
-use gpui_kit::component::{Icon, IconName};
-
-use crate::{ui::Tokens, Route};
-
-/// Sidebar page definition
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SidebarPage {
-    pub id: &'static str,
-    pub route: Route,
-    pub icon: fn() -> IconName,
-    pub label_key: &'static str,
-    pub is_settings: bool,
-}
-
-impl SidebarPage {
-    pub const PAGES: &'static [SidebarPage] = &[
-        SidebarPage {
-            id: "connect",
-            route: Route::Connect,
-            icon: || IconName::Network,
-            label_key: "connections",
-            is_settings: false,
-        },
-        SidebarPage {
-            id: "terminal",
-            route: Route::Terminal,
-            icon: || IconName::SquareTerminal,
-            label_key: "terminal",
-            is_settings: false,
-        },
-        SidebarPage {
-            id: "plot",
-            route: Route::Plot,
-            icon: || IconName::ChartPie,
-            label_key: "plot",
-            is_settings: false,
-        },
-        SidebarPage {
-            id: "tools",
-            route: Route::Tools,
-            icon: || IconName::Settings2,
-            label_key: "tools",
-            is_settings: false,
-        },
-        SidebarPage {
-            id: "settings",
-            route: Route::Settings,
-            icon: || IconName::Settings,
-            label_key: "settings",
-            is_settings: true,
-        },
-    ];
-}
-
-/// Renders a sidebar page item
-fn render_page_item(
-    page: &SidebarPage,
-    active_route: Route,
-    collapsed: bool,
-    tokens: &Tokens,
-    label: &str,
-    on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
-) -> AnyElement {
-    let is_active = page.route == active_route;
-    let bg = if is_active {
-        rgb(tokens.accent_soft)
+/// Share one borderless selection paint across rail and tab strip.
+/// Keyboard focus belongs to the focusable target, not to its selection.
+pub(super) fn navigation_tile(
+    id: impl Into<ElementId>,
+    selected: bool,
+    t: Tokens,
+) -> Stateful<Div> {
+    let tile = div().id(id).bg(t.shell_item_fill(selected));
+    if selected {
+        tile
     } else {
-        rgb(tokens.surface)
-    };
-
-    if collapsed {
-        // Collapsed: icon only, centered
-        div()
-            .id(page.id)
-            .h(px(48.0))
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(bg)
-            .hover(|style| style.bg(rgb(tokens.surface_hover)))
-            .on_click(on_click)
-            .child(Icon::new((page.icon)()))
-            .into_any_element()
-    } else {
-        // Expanded: icon + label
-        div()
-            .id(page.id)
-            .h(px(48.0))
-            .w_full()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .bg(bg)
-            .hover(|style| style.bg(rgb(tokens.surface_hover)))
-            .on_click(on_click)
-            .child(Icon::new((page.icon)()))
-            .child(label)
-            .into_any_element()
+        tile.hover(move |s| s.bg(t.shell_item_hover()).text_color(rgb(t.ink)))
     }
 }
 
-/// Renders the hamburger menu in the top area (collapsed sidebar only)
-fn render_collapsed_hamburger(
-    tokens: &Tokens,
-    on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
+#[::core::prelude::v1::test]
+fn navigation_selection_has_no_resting_outline() {
+    for selected in [false, true] {
+        let mut tile = navigation_tile("navigation", selected, Tokens::LIGHT);
+        let style = tile.style();
+        assert!(style.border_color.is_none());
+        let widths = &style.border_widths;
+        assert!(widths.left.is_none() && widths.right.is_none());
+        assert!(widths.top.is_none() && widths.bottom.is_none());
+    }
+}
+
+pub fn item(
+    route: Route,
+    app: &JanusApp,
+    compact: bool,
+    t: Tokens,
+    cx: &Context<JanusApp>,
 ) -> AnyElement {
-    div()
-        .id("sidebar-hamburger")
-        .h(px(48.0))
+    let name = route.title(app.language);
+    let active = route == app.route;
+    let tint = match route {
+        Route::Uart => t.ok,
+        Route::Tcp | Route::Settings => t.ink_muted,
+        Route::Mqtt | Route::Protocols | Route::Tools => t.rail_violet,
+        _ => t.accent,
+    };
+    let mut el = navigation_tile(route.key(), active, t)
         .w_full()
+        .relative()
+        .h(px(if route == Route::Home && !compact {
+            TAB_HEIGHT
+        } else {
+            42.
+        }))
+        .flex_shrink_0()
         .flex()
         .items_center()
-        .justify_center()
-        .hover(|style| style.bg(rgb(tokens.surface_hover)))
-        .on_click(on_click)
-        .child(Icon::new(IconName::Menu))
-        .into_any_element()
+        .gap(px(RAIL_PAD))
+        .rounded_md()
+        .text_size(px(app.rail.label_size()))
+        .font_weight(FontWeight::NORMAL)
+        .whitespace_nowrap()
+        .text_color(rgb(t.ink))
+        .role(Role::Tab)
+        .aria_selected(active)
+        .aria_label(name.clone())
+        .track_focus(app.input.module(route))
+        .tab_index(0)
+        .tab_stop(!app.shell_locked())
+        .focus_visible(move |s| s.border_2().border_color(rgb(t.focus_ring())))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if !this.shell_locked() {
+                this.goto(route);
+                cx.notify()
+            }
+        }))
+        .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
+            if this.shell_locked() || e.keystroke.modifiers != Modifiers::default() {
+                return;
+            }
+            if let Some(target) = module_target(route, &e.keystroke.key) {
+                this.input
+                    .focus_module(target, this.rail.compact, window, cx);
+                this.input.hint = Some(target);
+                cx.notify();
+                cx.stop_propagation();
+            } else if matches!(e.keystroke.key.as_str(), "enter" | "space") && !e.is_held {
+                this.goto(route);
+                cx.notify();
+                cx.stop_propagation();
+            }
+        }))
+        .on_hover(cx.listener(move |this, hover: &bool, _, cx| {
+            if !this.rail.compact || this.shell_locked() {
+                return;
+            }
+            if *hover {
+                this.input.hint = Some(route);
+            } else if this.input.hint == Some(route) {
+                this.input.hint = None;
+            }
+            cx.notify();
+        }))
+        .child(
+            Icon::new(route.icon())
+                .size(px(RAIL_ICON))
+                .text_color(rgb(if active { t.accent } else { tint })),
+        );
+    if active {
+        el = el.font_weight(FontWeight::SEMIBOLD).child(
+            div()
+                .absolute()
+                .left_0()
+                .top(px(9.))
+                .bottom(px(9.))
+                .w(px(2.))
+                .rounded_md()
+                .bg(rgb(t.accent)),
+        );
+    }
+    if compact {
+        el = el.justify_center();
+    } else {
+        el = el.px(px(RAIL_PAD)).child(name);
+    }
+    el.into_any_element()
 }
 
-/// Renders the sidebar
-pub fn render(
-    tokens: &Tokens,
-    width: f32,
-    collapsed: bool,
-    active_route: Route,
-    page_labels: &[(&str, String)],
-    on_hamburger_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static + Clone,
-    on_page_click: impl Fn(Route) -> Box<dyn Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App)> + 'static,
-) -> AnyElement {
-    let regular_pages = SidebarPage::PAGES
-        .iter()
-        .filter(|p| !p.is_settings)
-        .collect::<Vec<_>>();
-    let settings_page = SidebarPage::PAGES
-        .iter()
-        .find(|p| p.is_settings)
-        .expect("Settings page must exist");
-
-    // Create a label map for quick lookup
-    let label_map: std::collections::HashMap<&str, &str> = page_labels
-        .iter()
-        .map(|(key, label)| (*key, label.as_str()))
-        .collect();
-
-    let mut sidebar = div()
-        .w(px(width))
+pub fn render(app: &JanusApp, t: Tokens, cx: &Context<JanusApp>) -> AnyElement {
+    let compact = app.rail.compact;
+    let nav = |r| item(r, app, compact, t, cx);
+    let divider = || div().w_full().h(px(1.)).flex_shrink_0().bg(rgb(t.line));
+    let mut pane = div()
+        .id("module-navigation")
+        .role(Role::Navigation)
+        .w(px(app.rail.width()))
         .h_full()
+        .flex_shrink_0()
         .flex()
-        .flex_col()
-        .bg(rgb(tokens.surface))
-        .border_r_1()
-        .border_color(rgb(tokens.line));
-
-    // Top area: hamburger menu when collapsed
-    if collapsed {
-        sidebar = sidebar.child(render_collapsed_hamburger(tokens, on_hamburger_click));
-    } else {
-        // When expanded, top area is empty (hamburger is in Row 1)
-        sidebar = sidebar.child(div().h(px(48.0)));
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .py_1()
+                .px(px(if compact { 4. } else { RAIL_GUTTER }))
+                .gap_1()
+                .child(
+                    div()
+                        .id("modules")
+                        .track_scroll(&app.input.rail_list)
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(
+                            Route::ALL
+                                .into_iter()
+                                .filter(|r| *r != Route::Settings && (compact || *r != Route::Home))
+                                .flat_map(|r| {
+                                    let rule = if r == Route::Protocols {
+                                        Some(divider().into_any_element())
+                                    } else {
+                                        None
+                                    };
+                                    rule.into_iter().chain(std::iter::once(nav(r)))
+                                }),
+                        ),
+                )
+                .child(divider())
+                .child(nav(Route::Settings)),
+        );
+    if !compact {
+        let hint = if app.language == janus_services::Language::English {
+            "Drag to resize the sidebar. Double-click to fit labels."
+        } else {
+            "拖动调整侧栏宽度，双击恢复自动宽度"
+        };
+        pane = pane.child(
+            div()
+                .id("rail-resize")
+                .aria_label(hint)
+                .tooltip(move |w, cx| Tooltip::new(hint).build(w, cx))
+                .w(px(RAIL_HANDLE))
+                .flex_shrink_0()
+                .h_full()
+                .cursor_col_resize()
+                .hover(move |s| s.bg(rgb(t.accent)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                        if !this.shell_locked() {
+                            this.rail
+                                .start_resize(e.position.x.into(), e.click_count == 2);
+                            cx.notify();
+                        }
+                    }),
+                ),
+        );
     }
-
-    // Middle: regular pages (flex_1, scrollable if needed)
-    let page_list = div()
-        .flex_1()
-        .flex()
-        .flex_col()
-        .children(regular_pages.iter().map(|page| {
-            let label = label_map.get(page.label_key).copied().unwrap_or("?");
-            render_page_item(
-                page,
-                active_route,
-                collapsed,
-                tokens,
-                label,
-                on_page_click(page.route),
-            )
-        }));
-
-    sidebar = sidebar.child(page_list);
-
-    // Bottom: settings page (fixed)
-    let settings_label = label_map.get(settings_page.label_key).copied().unwrap_or("?");
-    sidebar = sidebar.child(render_page_item(
-        settings_page,
-        active_route,
-        collapsed,
-        tokens,
-        settings_label,
-        on_page_click(settings_page.route),
-    ));
-
-    sidebar.into_any_element()
+    if app.shell_locked() {
+        pane = pane
+            .relative()
+            .opacity(0.85)
+            .child(div().absolute().inset_0().occlude());
+    }
+    pane.into_any_element()
 }

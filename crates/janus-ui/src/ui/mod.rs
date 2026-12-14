@@ -11,12 +11,36 @@ pub mod imp;
 
 pub use imp::*;
 
-/// Semantic colors derived from the bundled Janus themes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListDensity {
+    Compact,
+    #[default]
+    Standard,
+    Comfortable,
+}
+
+impl ListDensity {
+    pub const ALL: [Self; 3] = [Self::Compact, Self::Standard, Self::Comfortable];
+
+    // Adjust whitespace, never text metrics or a control's hit area.
+    pub fn padding(self, standard: f32) -> f32 {
+        match self {
+            Self::Compact => standard * 0.5,
+            Self::Standard => standard,
+            Self::Comfortable => standard + 2.,
+        }
+    }
+}
+
+/// Neutral ground, paper and overlay follow Arke's three palettes. Resolve
+/// interactive accents against them, never the other way around.
 ///
 /// Values mirror `assets/themes/janus-light.json` and `janus-dark.json`; the unit
 /// tests below keep them in sync.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tokens {
+    pub density: ListDensity,
     pub background: u32,
     pub surface: u32,
     pub surface_hover: u32,
@@ -29,6 +53,12 @@ pub struct Tokens {
     pub danger: u32,
     pub warn: u32,
     pub ok: u32,
+    pub(crate) rail_violet: u32,
+    shell_stops: [u32; 2],
+    chrome: u32,
+    control: u32,
+    overlay: u32,
+    channels: [u32; 8],
 }
 
 impl Tokens {
@@ -40,46 +70,225 @@ impl Tokens {
     }
 
     pub const LIGHT: Self = Self {
+        density: ListDensity::Standard,
         background: 0xf3f3f3,
         surface: 0xfbfbfb,
-        surface_hover: 0xf0f0f0,
-        ink: 0x1b1b1b,
-        ink_muted: 0x626262,
+        surface_hover: 0xe9e9e9,
+        ink: 0x16273c,
+        ink_muted: 0x4c6077,
         line: 0xdedede,
-        accent: 0x0078d4,
+        accent: 0x1356b0,
         accent_ink: 0xffffff,
-        accent_soft: 0xe5f1fb,
-        danger: 0xc4314b,
-        warn: 0xb8860b,
-        ok: 0x10893e,
+        accent_soft: 0xe0ecff,
+        danger: 0xb32643,
+        warn: 0x8b4a05,
+        ok: 0x006946,
+        rail_violet: 0x7852ab,
+        // R5.4 full-window rail gradient, now continued behind both title rows.
+        shell_stops: [0xececec, 0xf3f3f3],
+        chrome: 0xf3f3f3,
+        control: 0x738298,
+        overlay: 0xffffff,
+        channels: [
+            0x1356b0, 0x006946, 0x9c4503, 0x7541aa, 0xb32655, 0x006876, 0x815b06, 0x4d4caf,
+        ],
     };
 
     pub const DARK: Self = Self {
-        background: 0x202020,
-        surface: 0x1a1a1a,
-        surface_hover: 0x262626,
-        ink: 0xececec,
-        ink_muted: 0xb4b4b4,
-        line: 0x383838,
-        accent: 0x4cc2ff,
-        accent_ink: 0x101010,
-        accent_soft: 0x173247,
-        danger: 0xf07a8c,
-        warn: 0xe0b24a,
-        ok: 0x54c06a,
+        density: ListDensity::Standard,
+        background: 0x101012,
+        surface: 0x18191b,
+        surface_hover: 0x252628,
+        ink: 0xe6edf7,
+        ink_muted: 0xadbed3,
+        line: 0x343537,
+        accent: 0x8abfff,
+        accent_ink: 0x0b1a2c,
+        accent_soft: 0x223e5e,
+        danger: 0xff99ac,
+        warn: 0xf6c36b,
+        ok: 0x72d7ad,
+        rail_violet: 0xc7afff,
+        shell_stops: [0x19191b, 0x101012],
+        chrome: 0x101012,
+        control: 0x8398b2,
+        overlay: 0x222326,
+        channels: [
+            0x8abfff, 0x72d7ad, 0xffb37c, 0xd0a6ff, 0xff93b4, 0x59d8e3, 0xf8d470, 0xb2b0ff,
+        ],
     };
 
-    /// Palette for plot channels: readable on both themes.
-    pub fn channel_palette(&self) -> [(u32, &'static str); 6] {
-        [
-            (self.accent, "accent"),
-            (self.ok, "ok"),
-            (0xd98b00, "amber"),
-            (0xb45cd6, "violet"),
-            (0xff6b6b, "coral"),
-            (0x2bb3a3, "teal"),
-        ]
+    /// Neutral raised surfaces, keeping the semantic dark ink and chart palette.
+    pub(crate) const DARK_GRAY: Self = Self {
+        background: 0x1c1c1c,
+        surface: 0x272727,
+        surface_hover: 0x3b3b3b,
+        line: 0x505050,
+        shell_stops: [0x222222, 0x1c1c1c],
+        chrome: 0x1c1c1c,
+        overlay: 0x353535,
+        control: 0xa0a0a0,
+        ..Self::DARK
+    };
+
+    /// A validated custom color replaces both ends of the shell gradient.
+    pub(crate) fn set_window_background(&mut self, bg: u32) {
+        self.background = bg;
+        self.shell_stops = [bg; 2];
     }
+
+    /// Existing in-app opacity: blend each endpoint against the same opaque
+    /// surface without changing the alpha of controls or the OS window.
+    pub(crate) fn blend_window_background(&mut self, opacity: u8) {
+        let weight = 100 - u32::from(opacity.min(100));
+        self.background = mix_rgb(self.background, self.surface, weight);
+        self.shell_stops = self.shell_stops.map(|bg| mix_rgb(bg, self.surface, weight));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shell_stops(&self) -> [u32; 2] {
+        self.shell_stops
+    }
+
+    /// The only exterior paint layer. Do not restart the gradient on either
+    /// title row, the navigation rail, or the gutters around the workspace.
+    pub(crate) fn shell_backdrop(&self) -> gpui_kit::Background {
+        let [from, to] = self.shell_stops;
+        if from == to {
+            return gpui_kit::solid_background(rgb(from));
+        }
+        gpui_kit::linear_gradient(
+            135.,
+            gpui_kit::linear_color_stop(rgb(from), 0.),
+            gpui_kit::linear_color_stop(rgb(to), 1.),
+        )
+    }
+
+    /// Chrome controls are transparent at rest: the root owns their background.
+    pub(crate) fn shell_item_fill(&self, selected: bool) -> gpui_kit::Rgba {
+        if selected {
+            // Arke's neutral ink wash: keep the material and its tint visible.
+            let alpha = match self.surface {
+                v if v == Self::DARK.surface => 28,
+                v if v == Self::DARK_GRAY.surface => 33,
+                _ => 26,
+            };
+            gpui_kit::rgba((self.ink << 8) | alpha)
+        } else {
+            gpui_kit::rgba(0)
+        }
+    }
+
+    pub(crate) fn shell_item_hover(&self) -> gpui_kit::Rgba {
+        gpui_kit::rgba((self.ink << 8) | 13)
+    }
+
+    /// Fallback for GPUI component slots, not a separate shell paint layer.
+    pub fn chrome(&self) -> u32 {
+        self.chrome
+    }
+    pub fn status_surface(&self) -> u32 {
+        self.chrome
+    }
+    pub fn control_border(&self) -> u32 {
+        self.control
+    }
+    pub fn overlay(&self) -> u32 {
+        self.overlay
+    }
+    pub fn focus_ring(&self) -> u32 {
+        self.accent
+    }
+    pub fn on_danger(&self) -> u32 {
+        contrasting_ink(self.danger)
+    }
+
+    /// Preferences use the same swatch identifier in light and dark mode.
+    /// Resolve it against every surface where selected-navigation text appears.
+    pub fn with_appearance(mut self, accent: u32, high_contrast: bool) -> Self {
+        const DEFAULT_BLUE: u32 = 0x1265d7;
+        let default = accent == DEFAULT_BLUE || accent == self.accent;
+        if high_contrast {
+            self.shell_stops = [self.background; 2];
+            self.ink_muted = self.ink;
+            self.line = self.ink;
+            self.control = self.ink;
+        }
+        if default && !high_contrast {
+            return self;
+        }
+        let input = if default { self.accent } else { accent };
+        let [shell_start, shell_end] = self.shell_stops;
+        let threshold = if high_contrast { 7.0 } else { 4.5 };
+        let anchor = contrasting_ink(self.surface);
+        for step in 0..=20 {
+            let candidate = mix_rgb(input, anchor, step * 5);
+            let selected = mix_rgb(self.surface, candidate, if high_contrast { 6 } else { 10 });
+            let surfaces = [
+                self.surface,
+                self.background,
+                self.chrome,
+                self.surface_hover,
+                self.overlay,
+                shell_start,
+                shell_end,
+                selected,
+            ];
+            if surfaces
+                .iter()
+                .all(|&bg| contrast(candidate, bg) >= threshold)
+            {
+                self.accent = candidate;
+                self.accent_ink = contrasting_ink(candidate);
+                self.accent_soft = selected;
+                break;
+            }
+        }
+        self
+    }
+
+    /// Plot colors remain stable when the user picks a different button accent.
+    pub fn channel_palette(&self) -> [(u32, &'static str); 6] {
+        let names = ["blue", "green", "amber", "violet", "rose", "teal"];
+        std::array::from_fn(|i| (self.channels[i], names[i]))
+    }
+    pub(crate) fn chart_colors(&self) -> [u32; 8] {
+        self.channels
+    }
+}
+// WCAG relative luminance for opaque sRGB token pairs. This does not claim
+// that every composited native control or antialiased glyph passes an audit.
+fn luminance(rgb: u32) -> f64 {
+    let linear = |shift| {
+        let n = f64::from((rgb >> shift) & 255_u32) / 255.0;
+        if n <= 0.04045 {
+            n / 12.92
+        } else {
+            ((n + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
+}
+
+pub(crate) fn contrast(a: u32, b: u32) -> f64 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+fn contrasting_ink(background: u32) -> u32 {
+    if contrast(0, background) >= contrast(0xffffff, background) {
+        0
+    } else {
+        0xffffff
+    }
+}
+
+pub(crate) fn mix_rgb(a: u32, b: u32, weight: u32) -> u32 {
+    let channel = |shift: u32| -> u32 {
+        let (a, b) = ((a >> shift) & 255_u32, (b >> shift) & 255_u32);
+        ((a * (100 - weight) + b * weight + 50_u32) / 100_u32) << shift
+    };
+    channel(16) | channel(8) | channel(0)
 }
 
 /// Tone of a status badge.
@@ -98,14 +307,14 @@ impl BadgeTone {
             Self::Ok => tokens.ok,
             Self::Warn => tokens.warn,
             Self::Danger => tokens.danger,
-            Self::Neutral => tokens.line,
+            Self::Neutral => tokens.surface_hover,
         }
     }
 
     /// Foreground color that stays legible on [`Self::background`].
     pub fn foreground(self, tokens: &Tokens) -> u32 {
         match self {
-            Self::Ok | Self::Warn | Self::Danger => 0xffffff,
+            Self::Ok | Self::Warn | Self::Danger => contrasting_ink(self.background(tokens)),
             Self::Neutral => tokens.ink,
         }
     }
@@ -124,7 +333,7 @@ pub fn tint_block(letter: &str, color: u32) -> impl IntoElement {
         .child(
             gpui_kit::component::label::Label::new(letter.to_uppercase())
                 .text_sm()
-                .text_color(rgb(0xffffff)),
+                .text_color(rgb(contrasting_ink(color))),
         )
 }
 
@@ -133,34 +342,165 @@ mod tests {
     use super::*;
 
     #[test]
-    fn light_tokens_match_bundled_theme() {
-        let json = include_str!("../../../../assets/themes/janus-light.json");
-        let config: serde_json::Value = serde_json::from_str(json).expect("valid theme json");
-        let colors = &config["colors"];
-
-        assert_eq!(
-            hex_of(colors["background"].as_str(), 0xf3f3f3),
-            Tokens::LIGHT.background
-        );
-        assert_eq!(hex_of(colors["surface"].as_str(), 0), Tokens::LIGHT.surface);
-        assert_eq!(hex_of(colors["foreground"].as_str(), 0), Tokens::LIGHT.ink);
-        assert_eq!(hex_of(colors["primary"].as_str(), 0), Tokens::LIGHT.accent);
-        assert_eq!(hex_of(colors["border"].as_str(), 0), Tokens::LIGHT.line);
+    fn semantic_colors_match_the_gpui_component_schema() {
+        for (t, json) in [
+            (
+                Tokens::LIGHT,
+                include_str!("../../../../assets/themes/janus-light.json"),
+            ),
+            (
+                Tokens::DARK,
+                include_str!("../../../../assets/themes/janus-dark.json"),
+            ),
+        ] {
+            // Deserialize through GPUI first: unknown keys such as "primary" are ignored
+            // by the component library and must not pass a raw JSON comparison.
+            let config: gpui_kit::component::theme::ThemeConfig =
+                serde_json::from_str(json).unwrap();
+            let config = serde_json::to_value(config).unwrap();
+            let colors = &config["colors"];
+            for (name, expected) in [
+                ("background", t.background),
+                ("foreground", t.ink),
+                ("button.background", t.surface),
+                ("muted.foreground", t.ink_muted),
+                ("border", t.line),
+                ("primary.background", t.accent),
+                ("primary.foreground", t.accent_ink),
+                ("accent.background", t.accent_soft),
+                ("input.border", t.control_border()),
+                ("ring", t.focus_ring()),
+                ("popover.background", t.overlay()),
+                ("title_bar.background", t.chrome()),
+                ("status_bar.background", t.status_surface()),
+                ("sidebar.background", t.chrome()),
+                ("danger.background", t.danger),
+                ("warning.background", t.warn),
+                ("success.background", t.ok),
+            ] {
+                assert_eq!(
+                    colors[name].as_str().unwrap_or("missing"),
+                    format!("#{expected:06x}"),
+                    "{name}"
+                );
+            }
+            for (index, color) in t.channels.iter().take(5).enumerate() {
+                assert_eq!(
+                    colors[format!("chart.{}", index + 1)],
+                    format!("#{color:06x}")
+                );
+            }
+        }
     }
 
     #[test]
-    fn dark_tokens_match_bundled_theme() {
-        let json = include_str!("../../../../assets/themes/janus-dark.json");
-        let config: serde_json::Value = serde_json::from_str(json).expect("valid theme json");
-        let colors = &config["colors"];
+    fn readable_titles_navigation_status_and_plot_on_each_surface() {
+        for base in [Tokens::LIGHT, Tokens::DARK] {
+            assert_eq!(base.with_appearance(0x1265d7, false), base);
+            for accent in [
+                0x1265d7,
+                0x00765f,
+                0x7248c7,
+                0xb34d06,
+                0,
+                0xffffff,
+                base.surface,
+            ] {
+                for high in [false, true] {
+                    let t = base.with_appearance(accent, high);
+                    assert_eq!(t.channel_palette(), base.channel_palette());
+                    for bg in [
+                        t.background,
+                        t.chrome(),
+                        t.surface,
+                        t.surface_hover,
+                        t.overlay(),
+                        t.accent_soft,
+                    ] {
+                        for fg in [t.ink, t.ink_muted, t.accent] {
+                            assert!(
+                                contrast(fg, bg) >= if high { 7.0 } else { 4.5 },
+                                "{fg:06x} on {bg:06x}"
+                            );
+                        }
+                    }
+                    for bg in [t.background, t.surface, t.status_surface()] {
+                        for fg in [t.ok, t.danger, t.warn] {
+                            assert!(contrast(fg, bg) >= 4.5, "status {fg:06x}");
+                        }
+                        for fg in t.channels {
+                            assert!(contrast(fg, bg) >= 4.5, "plot {fg:06x}");
+                        }
+                        assert!(contrast(t.control_border(), bg) >= 3.0);
+                    }
+                    assert!(contrast(t.on_danger(), t.danger) >= 4.5);
+                    for tone in [
+                        BadgeTone::Neutral,
+                        BadgeTone::Danger,
+                        BadgeTone::Warn,
+                        BadgeTone::Ok,
+                    ] {
+                        assert!(contrast(tone.foreground(&t), tone.background(&t)) >= 4.5);
+                    }
+                }
+            }
+        }
+    }
 
-        assert_eq!(
-            hex_of(colors["background"].as_str(), 0),
-            Tokens::DARK.background
-        );
-        assert_eq!(hex_of(colors["surface"].as_str(), 0), Tokens::DARK.surface);
-        assert_eq!(hex_of(colors["foreground"].as_str(), 0), Tokens::DARK.ink);
-        assert_eq!(hex_of(colors["primary"].as_str(), 0), Tokens::DARK.accent);
+    #[test]
+    fn shell_selection_transmits_material_and_outweighs_hover() {
+        for base in [Tokens::LIGHT, Tokens::DARK_GRAY, Tokens::DARK] {
+            let active = base.shell_item_fill(true);
+            let hover = base.shell_item_hover();
+            assert!(hover.a > 0. && active.a >= 2. * hover.a && active.a < 0.14);
+            for paint in [hover, active] {
+                assert_eq!(gpui_kit::Rgba { a: 1., ..paint }, rgb(base.ink));
+                for bg in base.shell_stops {
+                    let over = mix_rgb(bg, base.ink, (paint.a * 100.).round() as u32);
+                    assert!(contrast(base.ink, over) >= 7.);
+                    assert!(contrast(base.accent, over) >= 3.);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn continuous_shell_uses_transparent_idle_controls_and_readable_color_stops() {
+        for base in [Tokens::LIGHT, Tokens::DARK] {
+            assert_eq!(base.shell_item_fill(false).a, 0.);
+            let [start, end] = base.shell_stops;
+            assert_ne!(start, end);
+            for accent in [0x1265d7, 0x059669, 0x7248c7, 0xffffff, 0] {
+                let t = base.with_appearance(accent, false);
+                for step in 0..=100 {
+                    let bg = mix_rgb(start, end, step);
+                    for fg in [t.ink, t.ink_muted, t.accent] {
+                        assert!(contrast(fg, bg) >= 4.5, "{fg:06x} on {bg:06x}");
+                    }
+                }
+            }
+            assert_eq!(
+                base.with_appearance(base.accent, true).shell_backdrop(),
+                gpui_kit::solid_background(rgb(base.background))
+            );
+            let mut mixed = base;
+            mixed.blend_window_background(50);
+            assert_eq!(
+                mixed.shell_stops,
+                [start, end].map(|c| mix_rgb(c, base.surface, 50))
+            );
+            mixed.blend_window_background(0);
+            assert_eq!(
+                mixed.shell_backdrop(),
+                gpui_kit::solid_background(rgb(base.surface))
+            );
+            // A custom solid is still a solid if its RGB equals the default token.
+            mixed.set_window_background(base.background);
+            assert_eq!(
+                mixed.shell_backdrop(),
+                gpui_kit::solid_background(rgb(base.background))
+            );
+        }
     }
 
     #[test]
@@ -176,7 +516,7 @@ mod tests {
 
         assert_eq!(BadgeTone::Ok.background(&tokens), tokens.ok);
         assert_eq!(BadgeTone::Danger.background(&tokens), tokens.danger);
-        assert_eq!(BadgeTone::Neutral.background(&tokens), tokens.line);
+        assert_eq!(BadgeTone::Neutral.background(&tokens), tokens.surface_hover);
         assert_eq!(BadgeTone::Neutral.foreground(&tokens), tokens.ink);
         assert_ne!(
             BadgeTone::Ok.foreground(&tokens),
@@ -185,7 +525,7 @@ mod tests {
     }
 
     #[test]
-    fn channel_palette_has_seven_distinct_colors() {
+    fn channel_palette_has_six_distinct_colors() {
         let palette = Tokens::LIGHT.channel_palette();
 
         assert_eq!(palette.len(), 6);
@@ -195,8 +535,29 @@ mod tests {
         assert_eq!(unique.len(), palette.len());
     }
 
-    fn hex_of(value: Option<&str>, fallback: u32) -> u32 {
-        let Some(hex) = value else { return fallback };
-        u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap_or(fallback)
+    #[test]
+    fn settings_accent_and_status_labels_keep_opaque_text_readable() {
+        for base in [Tokens::LIGHT, Tokens::DARK] {
+            for accent in [base.accent, 0x7c3aed, 0x059669, 0xea580c, base.surface] {
+                for high in [false, true] {
+                    let t = base.with_appearance(accent, high);
+                    let threshold = if high { 7.0 } else { 4.5 };
+                    assert!(contrast(t.accent, t.surface) >= threshold);
+                    assert!(contrast(t.accent, t.background) >= threshold);
+                    assert!(contrast(t.accent_ink, t.accent) >= 4.5);
+                    if high {
+                        assert!(contrast(t.line, t.surface) >= 3.0);
+                    }
+                }
+            }
+            for tone in [
+                BadgeTone::Ok,
+                BadgeTone::Warn,
+                BadgeTone::Danger,
+                BadgeTone::Neutral,
+            ] {
+                assert!(contrast(tone.foreground(&base), tone.background(&base)) >= 4.5);
+            }
+        }
     }
 }

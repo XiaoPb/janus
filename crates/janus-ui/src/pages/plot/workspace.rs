@@ -1,0 +1,4097 @@
+//! GPUI adapter for bounded CSV previews and deterministic decoded mock samples.
+use super::export::{Snapshot, project};
+use super::{YRangeInputs, channel_color, memory::*};
+use crate::pages::PageContext;
+use crate::{
+    JanusApp,
+    components::app_icon::{Icon, IconId},
+    ui::Tokens,
+};
+use gpui_kit::{
+    AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement,
+    Styled, Window,
+    base::input::{InputEvent, InputState},
+    component::{
+        Sizable, Size,
+        button::{Button, ButtonVariants},
+        input::Input,
+        switch::Switch,
+    },
+    div, px, rgb,
+};
+use std::{cell::Cell, collections::BTreeMap, rc::Rc, time::Duration};
+
+mod add_chart;
+mod choices;
+mod first_frame;
+mod fixed;
+mod hardware;
+mod parity;
+mod protocol_source;
+type Cx<'a> = Context<'a, JanusApp>;
+use std::path::PathBuf;
+enum Export {
+    Csv(String),
+    Png(Snapshot),
+}
+type Field = Entity<InputState>;
+#[derive(Clone, Copy)]
+struct Editor {
+    chart: usize,
+    col: usize,
+    original: i64,
+}
+
+#[derive(Clone, Copy)]
+struct ChartDrag {
+    tab: usize,
+    chart: usize,
+    overview: bool,
+    origin: i64,
+    selection: bool,
+}
+
+fn chart_x(bounds: Bounds<Pixels>, position: Pixels, range: (i64, i64)) -> Option<i64> {
+    let width = f32::from(bounds.size.width);
+    if width <= 0. || range.1 <= range.0 {
+        return None;
+    }
+    let fraction = (f32::from(position - bounds.origin.x) / width).clamp(0., 1.);
+    Some(range.0.saturating_add(
+        (f64::from(fraction) * (range.1.saturating_sub(range.0)) as f64).round() as i64,
+    ))
+}
+
+const LIVE_TAB: usize = 2;
+
+fn stream_tab(doc: &Document, en: bool) -> (u64, String) {
+    let name = match (doc.stale, en) {
+        (true, true) => "Frozen · Mock",
+        (true, false) => "已冻结 · Mock",
+        (false, true) => "Live · Mock",
+        (false, false) => "实时 · Mock",
+    };
+    (LIVE_TAB as u64, name.into())
+}
+const MAX_CSV_TABS: usize = 8;
+
+struct CsvTabs {
+    next: usize,
+    documents: BTreeMap<usize, (String, Document)>,
+}
+
+impl Default for CsvTabs {
+    fn default() -> Self {
+        Self {
+            next: 3,
+            documents: BTreeMap::new(),
+        }
+    }
+}
+
+impl CsvTabs {
+    fn example(&mut self, defaults: Defaults) -> Result<usize, &'static str> {
+        if let Some((&id, _)) = self.documents.iter().find(|(_, (_, doc))| doc.is_example) {
+            return Ok(id);
+        }
+        let file = Import::sample();
+        let data = file.parse().expect("valid built-in example");
+        let id = self.insert("Optical · Demo.csv".into(), data)?;
+        let (_, doc) = self.documents.get_mut(&id).expect("just inserted");
+        defaults.apply(doc);
+        doc.is_example = true;
+        doc.import = Some((2, true));
+        doc.original_file = Some(file);
+        Ok(id)
+    }
+
+    fn insert(&mut self, label: String, data: Dataset) -> Result<usize, &'static str> {
+        if self.documents.len() >= MAX_CSV_TABS {
+            return Err("已达 8 个 CSV 标签上限，请先关闭一个标签");
+        }
+        let key = self.next;
+        self.next = self.next.checked_add(1).ok_or("CSV 标签编号已耗尽")?;
+        self.documents.insert(key, (label, Document::build(data)));
+        Ok(key)
+    }
+
+    fn close(&mut self, key: usize) -> Option<usize> {
+        self.documents.remove(&key);
+        self.documents
+            .range(key..)
+            .next()
+            .or_else(|| self.documents.iter().next_back())
+            .map(|(id, _)| *id)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Defaults {
+    skip: u32,
+    header: bool,
+    stats: bool,
+    linked: bool,
+    window: u32,
+}
+impl Defaults {
+    fn apply(self, doc: &mut Document) {
+        doc.show_stats = self.stats;
+        doc.linked = self.linked;
+        doc.seconds = self.window.clamp(1, 3600);
+    }
+}
+#[derive(Default, PartialEq, Eq, Copy, Clone)]
+enum SourcePage {
+    #[default]
+    Choose,
+    Csv,
+    Protocol,
+}
+pub struct PlotWorkspace {
+    entry: SourcePage,
+    last_document: Option<usize>,
+    active: usize,
+    csv: CsvTabs,
+    live: Option<Document>,
+    uart: Option<hardware::Binding>,
+    file: Import,
+    title: String,
+    preview: Preview,
+    suggested_skip: Option<usize>,
+    pending: bool,
+    skip: Field,
+    rate: Field,
+    columns: Field,
+    defaults: Defaults,
+    time: Field,
+    offset: Field,
+    editor: Option<Editor>,
+    fixed_editor: Option<fixed::Draft>,
+    drag: Option<ChartDrag>,
+    error: Option<String>,
+    // The demo clock never calls a device or legacy parse_key_value path.
+    origins: BTreeMap<usize, PathBuf>,
+    recent: Vec<PathBuf>,
+    draft_path: Option<PathBuf>,
+    first_frame: Option<first_frame::Pending>,
+    sources: Vec<Source>,
+    source_target: usize,
+    parity_sources: Option<Vec<Source>>,
+    handles: [gpui_kit::FocusHandle; 6],
+    clock: u64,
+    playback: u64,
+}
+impl PlotWorkspace {
+    fn options_fields(file: &Import, window: &mut Window, cx: &mut Cx<'_>) -> [Field; 4] {
+        let field = |value: String, w: &mut Window, c: &mut Cx<'_>| {
+            c.new(|cx| InputState::new(w, cx).default_value(value))
+        };
+        let skip = field(file.skip.clone(), window, cx);
+        let rate = field(file.rate.clone(), window, cx);
+        let time = field(
+            file.time_column
+                .map(|n| (n + 1).to_string())
+                .unwrap_or_default(),
+            window,
+            cx,
+        );
+
+        let columns = field(file.columns.clone(), window, cx);
+        for input in [&skip, &rate, &time, &columns] {
+            cx.subscribe_in(input, window, |app, _, evt: &InputEvent, _, cx| {
+                if matches!(evt, InputEvent::Change) {
+                    let w = &mut app.plot_workspace;
+                    w.invalidate();
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
+        [skip, rate, time, columns]
+    }
+    pub fn new(window: &mut Window, cx: &mut Cx<'_>) -> Self {
+        let file = Import::sample();
+        let field = |value: String, w: &mut Window, c: &mut Cx<'_>| {
+            c.new(|cx| InputState::new(w, cx).default_value(value))
+        };
+        let [skip, rate, time, columns] = Self::options_fields(&file, window, cx);
+        let offset = field("0".into(), window, cx);
+        cx.subscribe_in(&offset, window, |app, field, evt: &InputEvent, _, cx| {
+            let w = &mut app.plot_workspace;
+            if let Some(edit) = w.editor {
+                if matches!(evt, InputEvent::Change) {
+                    let s = field.read(cx).value().to_string();
+                    if let Some(doc) = w.current_mut() {
+                        w.error = doc.charts[edit.chart]
+                            .edit(&doc.data.axis, edit.col, &s)
+                            .err();
+                    }
+                    cx.notify();
+                }
+                if matches!(evt, InputEvent::PressEnter { .. }) && w.error.is_none() {
+                    w.editor = None;
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
+        Self {
+            active: 0,
+            entry: SourcePage::Choose,
+            last_document: None,
+            csv: CsvTabs::default(),
+            live: None,
+            uart: None,
+            file,
+            title: "Demo · Optical.csv".into(),
+            preview: Preview::default(),
+            suggested_skip: None,
+            pending: false,
+            skip,
+            rate,
+            columns,
+            defaults: Defaults {
+                skip: 0,
+                header: true,
+                stats: true,
+                linked: false,
+                window: 10,
+            },
+            time,
+            offset,
+            editor: None,
+            fixed_editor: None,
+            drag: None,
+            error: None,
+            origins: BTreeMap::new(),
+            recent: vec![],
+            draft_path: None,
+            first_frame: None,
+            sources: vec![],
+            source_target: 0,
+            parity_sources: None,
+            handles: std::array::from_fn(|_| cx.focus_handle()),
+            clock: 0,
+            playback: 0,
+        }
+    }
+    pub(crate) fn smoke_documents(&mut self) -> Vec<usize> {
+        if self.csv.documents.is_empty() {
+            for name in ["optical-demo.csv", "repeat-demo.csv"] {
+                let dataset = Import::sample().parse().expect("valid built-in smoke CSV");
+                let key = self
+                    .csv
+                    .insert(name.into(), dataset)
+                    .expect("room for two smoke tabs");
+                if let Some((_, doc)) = self.csv.documents.get_mut(&key) {
+                    doc.is_example = true;
+                    doc.import = Some((2, true));
+                    doc.original_file = Some(Import::sample());
+                    self.defaults.apply(doc);
+                }
+            }
+        }
+        if self.live.is_none() {
+            let source = self.sources.first().cloned().unwrap_or_else(Source::demo);
+            if let Some(field) = source.projection()
+                && let Some(mut live) = Document::live_for(source.clone())
+            {
+                self.defaults.apply(&mut live);
+                for i in 0..24 {
+                    live.receive_frame(&source, live.generation, &field.sample(i))
+                }
+                self.live = Some(live);
+            }
+        }
+        let mut ids: Vec<_> = self.csv.documents.keys().copied().collect();
+        if self.live.is_some() {
+            ids.push(LIVE_TAB);
+        }
+        ids
+    }
+
+    pub(crate) fn open_example(&mut self) {
+        match self.csv.example(self.defaults) {
+            Ok(id) => self.select_tab(id),
+            Err(e) => {
+                self.select_tab(0);
+                self.entry = SourcePage::Csv;
+                self.preview.error = Some(e.into());
+            }
+        }
+    }
+
+    pub fn active_tab(&self) -> usize {
+        self.active
+    }
+    pub fn tabs(&self, en: bool) -> Vec<(u64, String)> {
+        let mut items: Vec<_> = self
+            .csv
+            .documents
+            .iter()
+            .map(|(id, (name, _))| (*id as u64, name.clone()))
+            .collect();
+        if let Some(doc) = &self.live {
+            if let Some(u) = &self.uart {
+                items.push((LIVE_TAB as u64, format!("{} · {}", u.port, u.name)));
+            } else {
+                items.push(stream_tab(doc, en));
+            }
+        }
+        items
+    }
+    pub fn select_tab(&mut self, index: usize) {
+        if index == 0
+            || index == LIVE_TAB && self.live.is_some()
+            || self.csv.documents.contains_key(&index)
+        {
+            if index != 0 {
+                self.last_document = Some(index);
+            }
+            if let Some(doc) = self.current_mut() {
+                for chart in doc.charts.iter_mut().chain(doc.draft.iter_mut()) {
+                    chart.channel_draft = None;
+                }
+            }
+            self.fixed_editor = None;
+            self.active = index;
+            self.drag = None;
+            self.editor = None;
+            self.error = None;
+        }
+    }
+    pub fn close_tab(&mut self, index: usize) {
+        let saving = if index == LIVE_TAB {
+            self.live.as_ref().is_some_and(|d| d.saving)
+        } else {
+            self.csv
+                .documents
+                .get(&index)
+                .is_some_and(|(_, d)| d.saving)
+        };
+        if saving {
+            return;
+        }
+        let same = self.active == index;
+        let next = if index == LIVE_TAB {
+            if let Some(u) = &mut self.uart {
+                u.closed = true;
+            }
+            self.live = None;
+            self.csv.documents.keys().next_back().copied()
+        } else if self.csv.documents.contains_key(&index) {
+            self.origins.remove(&index);
+            self.csv.close(index)
+        } else {
+            return;
+        };
+        if self.last_document == Some(index) {
+            self.last_document = next.or(self.live.as_ref().map(|_| LIVE_TAB));
+        }
+        if same {
+            self.select_tab(next.or(self.live.as_ref().map(|_| LIVE_TAB)).unwrap_or(0));
+        }
+    }
+    fn current(&self) -> Option<&Document> {
+        if self.active == LIVE_TAB {
+            self.live.as_ref()
+        } else {
+            self.csv.documents.get(&self.active).map(|(_, doc)| doc)
+        }
+    }
+    fn current_mut(&mut self) -> Option<&mut Document> {
+        if self.active == LIVE_TAB {
+            self.live.as_mut()
+        } else {
+            self.csv.documents.get_mut(&self.active).map(|(_, doc)| doc)
+        }
+    }
+    fn invalidate(&mut self) {
+        self.preview.invalidate();
+        self.suggested_skip = None;
+        self.pending = false;
+    }
+    fn options(&self, cx: &Cx<'_>) -> Result<Import, String> {
+        let mut file = self.file.clone();
+        file.columns = self.columns.read(cx).value().to_string();
+        file.skip = self.skip.read(cx).value().to_string();
+        file.rate = self.rate.read(cx).value().to_string();
+        let text = self.time.read(cx).value().to_string();
+        file.time_column = if text.trim().is_empty() {
+            None
+        } else {
+            Some(
+                text.trim()
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| i.checked_sub(1))
+                    .ok_or("时间列从 1 开始，留空自动识别")?,
+            )
+        };
+        Ok(file)
+    }
+    pub fn set_new_document_defaults(
+        &mut self,
+        skip: u32,
+        header: bool,
+        stats: bool,
+        linked: bool,
+        window: u32,
+    ) {
+        self.defaults = Defaults {
+            skip,
+            header,
+            stats,
+            linked,
+            window,
+        };
+    }
+    pub fn recent_paths(&self) -> Vec<PathBuf> {
+        self.recent.clone()
+    }
+    // Re-open a fresh draft using the bytes and parser settings captured at commit.
+    // A file changed or deleted since import must not silently change the old document.
+    fn edit_draft(&mut self, control: usize, window: &mut Window, cx: &mut Cx<'_>) {
+        let Some((title, doc)) = self.csv.documents.get(&self.active) else {
+            return;
+        };
+        let Some(file) = doc.original_file.clone() else {
+            return;
+        };
+        self.title = title.clone();
+        self.draft_path = self.origins.get(&self.active).cloned();
+        self.file = file;
+        self.select_tab(0);
+        self.entry = SourcePage::Csv;
+        [self.skip, self.rate, self.time, self.columns] =
+            Self::options_fields(&self.file, window, cx);
+        if control == 2 {
+            self.file.header = !self.file.header;
+        }
+        self.preview(false, window, cx);
+        if control < 2 {
+            let target = if control == 1 {
+                &self.skip
+            } else if self.file.time_column.is_some() {
+                &self.time
+            } else {
+                &self.rate
+            };
+            target.update(cx, |field, cx| {
+                field.focus(window, cx);
+                field.select_all(window, cx);
+            });
+        }
+    }
+    pub fn reopen(&mut self, path: PathBuf, window: &Window, cx: &mut Cx<'_>) {
+        self.select_tab(0);
+        self.entry = SourcePage::Csv;
+        self.load(false, Some(path), window, cx)
+    }
+    pub(crate) fn choose_csv(&mut self, window: &Window, cx: &mut Cx<'_>) {
+        self.select_tab(0);
+        self.entry = SourcePage::Csv;
+        self.preview(true, window, cx);
+    }
+    fn preview(&mut self, pick: bool, window: &Window, cx: &mut Cx<'_>) {
+        self.load(pick, None, window, cx)
+    }
+    fn load(&mut self, pick: bool, recent: Option<PathBuf>, window: &Window, cx: &mut Cx<'_>) {
+        self.invalidate();
+        let token = self.preview.revision;
+        let mut request = match if pick || recent.is_some() {
+            let mut picked = Import::picked(String::new());
+            picked.header = self.defaults.header;
+            picked.skip = self.defaults.skip.to_string();
+            Ok(picked)
+        } else {
+            self.options(cx)
+        } {
+            Ok(value) => value,
+            Err(e) => {
+                self.preview.error = Some(CsvIssue::Message(e));
+                return;
+            }
+        };
+        let picker = pick.then(|| {
+            cx.prompt_for_paths(PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: None,
+            })
+        });
+        self.pending = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let selection = if let Some(receiver) = picker {
+                match receiver.await {
+                    Ok(Ok(Some(paths))) => paths.into_iter().next().ok_or("未选择 CSV"),
+                    Ok(Ok(None)) => Err("已取消，原图未更改"),
+                    _ => Err("无法打开文件选择器"),
+                }
+                .map(Some)
+            } else {
+                Ok(recent)
+            };
+            let task = cx.background_spawn(async move {
+                let mut loaded = None;
+                if let Some(path) = selection.map_err(String::from)? {
+                    request.raw = janus_services::read_csv_preview(&path)?;
+                    loaded = Some(path);
+                }
+                let result = parse_preview(&request);
+                Ok::<_, String>((request, loaded, result))
+            });
+            let result = task.await;
+            let _ = this.update_in(cx, move |app, window, cx| {
+                let w = &mut app.plot_workspace;
+                if w.preview.revision != token {
+                    return;
+                }
+                w.pending = false;
+                match result {
+                    Ok((file, title, (parsed, suggested_skip))) => {
+                        w.suggested_skip = suggested_skip;
+                        w.file = file;
+                        if let Some(title) = title {
+                            // Replace the draft fields together without emitting Change events that
+                            // would invalidate the newly calculated preview.
+                            [w.skip, w.rate, w.time, w.columns] =
+                                Self::options_fields(&w.file, window, cx);
+                            w.title = title
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned();
+                            w.draft_path = Some(title);
+                        }
+                        w.preview.resolve(token, parsed);
+                    }
+                    Err(err) => w.preview.resolve(token, Err(CsvIssue::Message(err))),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn save(&mut self, task: Export, cx: &mut Cx<'_>) {
+        let tab = self.active;
+        let (name, ext) = match &task {
+            Export::Csv(_) => ("selection.csv", "csv"),
+            Export::Png(_) => ("plot.png", "png"),
+        };
+        let Some(doc) = self.current_mut() else {
+            return;
+        };
+        if doc.saving {
+            return;
+        }
+        doc.saving = true;
+        doc.notice = Some("等待选择保存位置…".into());
+        let picker = cx.prompt_for_new_path(std::path::Path::new("."), Some(name));
+        cx.spawn(async move |this, cx| {
+            let outcome = match picker.await {
+                Ok(Ok(Some(path))) => {
+                    cx.background_spawn(async move {
+                        let bytes = match task {
+                            Export::Csv(text) => text.into_bytes(),
+                            Export::Png(frame) => frame.encode()?,
+                        };
+                        janus_services::write_plot_export(&path, &bytes, ext)?;
+                        Ok::<_, String>(format!(
+                            "已保存 {} · {} 字节",
+                            path.file_name().unwrap_or_default().to_string_lossy(),
+                            bytes.len()
+                        ))
+                    })
+                    .await
+                }
+                Ok(Ok(None)) => Err("已取消导出".into()),
+                _ => Err("无法打开保存对话框".into()),
+            };
+            let _ = this.update(cx, |app, cx| {
+                let w = &mut app.plot_workspace;
+                let doc = if tab == LIVE_TAB {
+                    w.live.as_mut()
+                } else {
+                    w.csv.documents.get_mut(&tab).map(|(_, doc)| doc)
+                };
+                if let Some(doc) = doc.filter(|d| d.saving) {
+                    doc.saving = false;
+                    doc.notice = Some(outcome.unwrap_or_else(|e| e));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+    fn play(&mut self, cx: &mut Cx<'_>) {
+        let id = self.active;
+        let Some((_, current)) = self.csv.documents.get(&id) else {
+            return;
+        };
+        let toggle_pause = current.running;
+        self.playback += 1;
+        let generation = self.playback;
+        for (_, doc) in self.csv.documents.values_mut() {
+            doc.running = false;
+        }
+        if toggle_pause {
+            return;
+        }
+        let Some((_, doc)) = self.csv.documents.get_mut(&id) else {
+            return;
+        };
+        let Some(rate) = doc.time_base() else { return };
+        let (a, b) = doc.data.extent();
+        if doc.elapsed >= (b - a) as f64 / rate {
+            doc.elapsed = 0.;
+        }
+        doc.running = true;
+        doc.tick(0.);
+        cx.spawn(async move |this, cx| {
+            let mut last = std::time::Instant::now();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                let now = std::time::Instant::now();
+                let keep = this.update(cx, |app, cx| {
+                    let w = &mut app.plot_workspace;
+                    if w.playback != generation {
+                        return false;
+                    }
+                    let Some((_, doc)) = w.csv.documents.get_mut(&id) else {
+                        return false;
+                    };
+                    if !doc.running {
+                        return false;
+                    }
+                    doc.tick((now - last).as_secs_f64());
+                    if w.active == id {
+                        cx.notify();
+                    }
+                    doc.running
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+                last = now;
+            }
+        })
+        .detach();
+    }
+    pub fn sync_sources(&mut self, sources: Vec<janus_services::LiveSource>) {
+        if let Some(overrides) = &self.parity_sources {
+            self.sources.clone_from(overrides);
+            return;
+        }
+        self.sources = sources
+            .into_iter()
+            .map(|src| Source {
+                endpoint: src.endpoint,
+                route: src.route,
+                channel: src.channel,
+                session: src.session.session_id,
+                epoch: src.session.epoch,
+                binding: src.binding_id,
+                revision: src.revision,
+            })
+            .collect();
+        if self
+            .first_frame
+            .as_ref()
+            .is_some_and(|p| !p.source.uniquely_published_by(&self.sources))
+        {
+            self.first_frame = None;
+        }
+        if self
+            .live
+            .as_mut()
+            .is_some_and(|live| live.retire_if_changed(&self.sources))
+        {
+            self.clock += 1;
+        }
+    }
+    fn start_live(&mut self, source: Source, cx: &mut Cx<'_>) {
+        if !source.uniquely_published_by(&self.sources) {
+            return;
+        }
+        if self.live.is_none() {
+            let Some(field) = source.projection() else {
+                return;
+            };
+            let Some(mut live) = Document::live_for(source.clone()) else {
+                return;
+            };
+            self.defaults.apply(&mut live);
+            self.live = Some(live);
+            self.clock += 1;
+            let session = self.clock;
+            cx.spawn(async move |this, cx| {
+                let mut tick = 0_u64;
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(100))
+                        .await;
+                    let active = this.update(cx, |app, cx| {
+                        let w = &mut app.plot_workspace;
+                        if w.clock != session {
+                            return false;
+                        }
+                        let Some(live) = &mut w.live else {
+                            return false;
+                        };
+                        tick += 1;
+                        live.receive_frame(&source, 0, &field.sample(tick));
+                        if w.active == 2 && !live.paused {
+                            cx.notify();
+                        }
+                        true
+                    });
+                    if !matches!(active, Ok(true)) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        self.select_tab(2);
+    }
+    fn begin_edit(&mut self, chart: usize, col: usize, window: &mut Window, cx: &mut Cx<'_>) {
+        let Some(doc) = self.current() else { return };
+        let Some(line) = doc.charts[chart].lines.iter().find(|line| line.col == col) else {
+            return;
+        };
+        let original = line.delta;
+        let s = doc.data.axis.amount(original);
+        self.editor = Some(Editor {
+            chart,
+            col,
+            original,
+        });
+        self.error = None;
+        self.offset.update(cx, |input, cx| {
+            input.set_value(s, window, cx);
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+    }
+    fn bump(&mut self, id: usize, col: usize, n: i64, win: &mut Window, cx: &mut Cx<'_>) {
+        let Some(doc) = self.current_mut() else {
+            return;
+        };
+        let Some(line) = doc.charts[id].lines.iter().find(|line| line.col == col) else {
+            return;
+        };
+        let Some(delta) = line.delta.checked_add(doc.data.axis.step() * n) else {
+            self.error = Some("偏移量超出范围".into());
+            return;
+        };
+        let s = doc.data.axis.amount(delta);
+        self.error = doc.charts[id].edit(&doc.data.axis, col, &s).err();
+        if self.error.is_none() && self.editor.is_some_and(|e| e.chart == id && e.col == col) {
+            self.offset
+                .update(cx, |input, cx| input.set_value(s, win, cx));
+        }
+    }
+}
+fn label(text: impl Into<SharedString>) -> SharedString {
+    text.into()
+}
+fn row() -> gpui_kit::Div {
+    div().flex().flex_row().items_center().flex_wrap().gap_2()
+}
+// Let the actual content box (after sidebar, card and scrollbar) break rows
+// between action groups. A group never shrinks or splits its controls.
+fn toolbar() -> gpui_kit::Div {
+    row().w_full().flex_none().gap(px(12.))
+}
+fn action_group() -> gpui_kit::Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_none()
+        .gap(px(8.))
+}
+fn card(t: Tokens) -> gpui_kit::Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .gap_2()
+        .w_full()
+        .p_3()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(t.line))
+        .bg(rgb(t.surface))
+}
+fn button(
+    id: &str,
+    title: impl Into<SharedString>,
+    cx: &mut Cx<'_>,
+    f: impl Fn(&mut PlotWorkspace, &mut Window, &mut Cx<'_>) + 'static,
+) -> Button {
+    let button = Button::new(SharedString::from(format!("analysis-{id}")))
+        .with_size(Size::Small)
+        .ghost()
+        .label(title.into())
+        .on_click(cx.listener(move |app, _, w, cx| {
+            f(&mut app.plot_workspace, w, cx);
+            cx.notify();
+        }));
+    let glyph = match id {
+        "open-file" | "picker" => IconId::OpenFolder,
+        "add-chart" => IconId::Add,
+        "workspace-reset" => IconId::Retry,
+        "workspace-zoom" => IconId::Zoom,
+        "save-csv" => IconId::Save,
+        "switch-source" => IconId::Right,
+        _ if id.ends_with("-remove") => IconId::Clear,
+        _ if id.ends_with("-channels") => IconId::Channels,
+        _ if id.ends_with("-png") => IconId::Export,
+        _ if id.ends_with("-zoom") => IconId::Zoom,
+        _ if id.starts_with("edit-csv-") => IconId::Settings,
+        _ => return button,
+    };
+    button.child(Icon::new(glyph).size(px(13.)))
+}
+fn field(name: &'static str, input: &Field, width: f32) -> gpui_kit::Div {
+    row()
+        .child(label(name))
+        .child(div().w(px(width)).child(Input::new(input).aria_label(name)))
+}
+fn unit(axis: &Axis, en: bool) -> &'static str {
+    if !en {
+        return axis.unit();
+    }
+    match axis {
+        Axis::Time { .. } => "ms",
+        Axis::Index => "rows",
+        Axis::Regular { .. } => "samples",
+    }
+}
+fn csv_status(issue: &CsvIssue, en: bool) -> String {
+    use CsvIssue::*;
+    match (issue, en) {
+        (Message(m), _) => status(m, en),
+        (Header(r, c), true) => format!("Row {r}, column {c}: empty or duplicate name"),
+        (Header(r, c), false) => format!("第 {r} 行第 {c} 列：列名为空或重复"),
+        (ReusedColumn(c), true) => format!("Column {c} is repeated or used for time"),
+        (ReusedColumn(c), false) => format!("第 {c} 列重复或已用作时间列"),
+        (
+            Width {
+                line,
+                expected,
+                actual,
+            },
+            true,
+        ) => format!("Row {line}: expected {expected} columns, found {actual}"),
+        (
+            Width {
+                line,
+                expected,
+                actual,
+            },
+            false,
+        ) => format!("第 {line} 行：需要 {expected} 列，实际 {actual} 列"),
+        (InvalidNumber(r, c), true) => format!("Row {r}, column {c}: invalid number"),
+        (InvalidNumber(r, c), false) => format!("第 {r} 行第 {c} 列：无效数值"),
+        (TimeOrder(r, c), true) => format!("Row {r}, column {c}: time went backwards"),
+        (TimeOrder(r, c), false) => format!("第 {r} 行第 {c} 列：时间倒序"),
+        (InvalidQuote(r), true) => format!("Row {r}: misplaced quote"),
+        (InvalidQuote(r), false) => format!("第 {r} 行：引号位置无效"),
+        (OpenQuote(r), true) => format!("Row {r}: unclosed quote"),
+        (OpenQuote(r), false) => format!("第 {r} 行：引号未闭合"),
+    }
+}
+fn status(message: &str, en: bool) -> String {
+    if !en {
+        return message.to_owned();
+    }
+    match message {
+        "最多六张分图" => "Maximum six charts",
+        "已取消导出" => "Export canceled",
+        "等待选择保存位置…" => "Choose a destination…",
+        "无法打开保存对话框" => "Save dialog unavailable",
+        "文件已存在，请另选新名称" => "File already exists. Choose a new name.",
+        "无法新建文件，检查目录权限" => {
+            "Cannot create file. Check folder permissions."
+        }
+        "已取消，原图未更改" => "Canceled. Existing plots unchanged.",
+        "当前视窗没有可见样本" | "选区没有有效原始样本" => {
+            "No valid samples in this range"
+        }
+        "共轴要求所有列名以相同 [单位] 结尾" => {
+            "All columns must end with the same [unit]."
+        }
+        "请输入有限数字，且 Y 下限小于上限" => {
+            "Use finite numbers with Y min below Y max."
+        }
+        "每图限 4 条。请先移除一条，或新建分图。" => {
+            "Four traces maximum. Remove one or add a chart."
+        }
+        "请输入有效毫秒数" => "Enter a valid offset in ms.",
+        "超出源时间精度" => "Offset exceeds the source precision.",
+        "偏移量超出范围" => "Offset out of range",
+        "采样率必须为正数；未知请留空" => {
+            "Enter a positive sample rate or leave it blank."
+        }
+        "预览仅接受 1 MiB 以内的 CSV 文本" => "CSV preview is limited to 1 MiB",
+        "跳过行数必须是非负整数" => "Skip rows must be a non-negative integer",
+        "预览最多 10000 个样本" => "Preview is limited to 10,000 samples",
+        "预览最多 64 列" => "Preview is limited to 64 columns",
+        "时间列超出范围" => "Time column out of range",
+        "时间列从 1 开始，留空自动识别" => {
+            "Time columns start at 1. Leave blank for auto-detection."
+        }
+        "数据列请填从 1 开始的列号，用逗号分隔" => {
+            "Enter comma-separated column numbers starting at 1"
+        }
+        "至少选择一列数值" => "Select at least one numeric column",
+        "缺少数据行" => "No data rows",
+        "时间跨度超出范围" => "Time span out of range",
+        "未选择 CSV" => "No CSV selected",
+        "无法打开文件选择器" => "File picker unavailable",
+        "已达 8 个 CSV 标签上限，请先关闭一个标签" => {
+            "Eight CSV tabs open. Close one first."
+        }
+        "CSV 标签编号已耗尽" => "No CSV tab IDs available",
+        "跳过行数过多" => "Too many skipped rows",
+        "缺少 CSV 数据" => "Missing CSV data",
+        m if m.starts_with("请输入 −1000") => "Enter an integer from −1000 to 1000.",
+        m if m.starts_with("已保存 ") => {
+            return format!(
+                "Saved {}",
+                m.trim_start_matches("已保存 ")
+                    .trim_end_matches(" 字节")
+                    .to_owned()
+                    + " bytes"
+            );
+        }
+        _ => message,
+    }
+    .to_owned()
+}
+fn source_header(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> gpui_kit::Div {
+    let title = match (w.entry, en) {
+        (SourcePage::Choose, false) => "绘图数据源",
+        (SourcePage::Choose, true) => "Plot sources",
+        (SourcePage::Csv, false) => "CSV 文件",
+        (SourcePage::Csv, true) => "CSV file",
+        (SourcePage::Protocol, false) => "已绑定的协议",
+        (SourcePage::Protocol, true) => "Bound protocols",
+    };
+    let mut bar = row().w_full().pb_2().border_b_1().border_color(rgb(t.line));
+    if w.entry != SourcePage::Choose {
+        bar = bar.child(
+            button(
+                "source-back",
+                if en { "← Sources" } else { "← 数据源" },
+                cx,
+                |w, _, _| {
+                    if w.pending {
+                        w.invalidate();
+                    }
+                    w.first_frame = None;
+                    w.entry = SourcePage::Choose;
+                },
+            )
+            .ghost(),
+        );
+    }
+    bar = bar
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+        .child(div().flex_1());
+    if let Some(id) = w.last_document {
+        bar = bar.child(
+            button(
+                "return-chart",
+                if en { "Back to plot" } else { "返回图表" },
+                cx,
+                move |w, _, _| w.select_tab(id),
+            )
+            .ghost(),
+        );
+    }
+    bar
+}
+fn choose_sources(t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
+    let mut cards = div().flex().w_full().gap_3();
+    for (i, icon, title, hint) in [
+        (
+            0,
+            IconId::OpenFolder,
+            if en { "Import CSV" } else { "导入 CSV" },
+            if en {
+                "Skip metadata, preview rows and select numeric channels."
+            } else {
+                "跳过元信息行，预览字段并选择通道。"
+            },
+        ),
+        (
+            1,
+            IconId::Protocols,
+            if en {
+                "Read protocol data"
+            } else {
+                "读取协议数据"
+            },
+            if en {
+                "Plot decoded fields from a bound endpoint."
+            } else {
+                "选择已绑定协议的端口，绘制解析后的字段。"
+            },
+        ),
+    ] {
+        let open = move |w: &mut PlotWorkspace| {
+            w.entry = if i == 0 {
+                SourcePage::Csv
+            } else {
+                w.source_target = protocol_source::initial_target(&w.sources);
+                SourcePage::Protocol
+            };
+        };
+        cards = cards.child(
+            div()
+                .id(format!("source-choice-{i}"))
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .p_4()
+                .gap_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(rgb(t.line))
+                .bg(rgb(t.surface))
+                .cursor_pointer()
+                .aria_label(title)
+                .tab_index(0)
+                .hover(move |a| a.bg(rgb(t.surface_hover)).border_color(rgb(t.accent)))
+                .focus(move |a| a.border_color(rgb(t.accent)))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    open(&mut app.plot_workspace);
+                    cx.notify()
+                }))
+                .on_key_down(cx.listener(move |app, e: &KeyDownEvent, _, cx| {
+                    if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                        open(&mut app.plot_workspace);
+                        cx.notify();
+                        cx.stop_propagation()
+                    }
+                }))
+                .child(Icon::new(icon).size(px(28.)).text_color(rgb(t.accent)))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(div().text_sm().text_color(rgb(t.ink_muted)).child(hint)),
+        );
+    }
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_4()
+        .mt(px(58.))
+        .mx_auto()
+        .w_full()
+        .max_w(px(730.))
+        .px_4()
+        .child(
+            div()
+                .text_lg()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(if en {
+                    "Choose a data source"
+                } else {
+                    "选择绘图数据源"
+                }),
+        )
+        .child(cards)
+        .child(
+            button(
+                "open-demo",
+                if en {
+                    "View example waveforms →"
+                } else {
+                    "查看示例波形 →"
+                },
+                cx,
+                |w, _, _| w.open_example(),
+            )
+            .ghost(),
+        )
+        .into_any_element()
+}
+
+fn preview_axis(axis: &Axis, en: bool) -> &'static str {
+    match (axis, en) {
+        (Axis::Index, true) => "Row index",
+        (Axis::Index, false) => "行号",
+        (Axis::Regular { .. }, true) => "Seconds (sample rate)",
+        (Axis::Regular { .. }, false) => "秒（采样率）",
+        (Axis::Time { unix: true, .. }, _) => "UTC",
+        (Axis::Time { .. }, true) => "Seconds (time column)",
+        (Axis::Time { .. }, false) => "秒（时间列）",
+    }
+}
+
+fn parse_preview(file: &Import) -> (Result<Dataset, CsvIssue>, Option<usize>) {
+    let result = file.parse();
+    let suggestion =
+        if result.is_err() && file.header && file.skip.trim() == "0" && file.raw.len() <= 1_048_576
+        {
+            metadata_skip(file)
+        } else {
+            None
+        };
+    (result, suggestion)
+}
+
+// Only the first comma-separated line can qualify. Never hunt past a malformed
+// record for a later header, or cross a quoted multiline record.
+fn metadata_skip(file: &Import) -> Option<usize> {
+    let rows = raw_preview(file);
+    let skip = rows.iter().position(|(_, line)| line.contains(','))?;
+    if skip == 0
+        || rows[..skip].iter().any(|(_, line)| {
+            line.contains(['"', ';', '\t'])
+                || !line.chars().any(char::is_alphabetic)
+                || line.trim().parse::<f64>().is_ok()
+        })
+    {
+        return None;
+    }
+    let mut names = std::collections::HashSet::new();
+    for name in rows[skip].1.split(',').map(str::trim) {
+        if name.contains('"')
+            || !name.starts_with(char::is_alphabetic)
+            || name.parse::<f64>().is_ok()
+            || !names.insert(name.to_lowercase())
+        {
+            return None;
+        }
+    }
+    for (_, line) in rows.get(skip + 1..skip + 3)? {
+        if line.split(',').count() != names.len()
+            || !line
+                .split(',')
+                .all(|v| v.trim().parse::<f64>().is_ok_and(f64::is_finite))
+        {
+            return None;
+        }
+    }
+    let mut candidate = file.clone();
+    candidate.skip = skip.to_string();
+    candidate.parse().ok().map(|_| skip)
+}
+
+// Keep physical line numbers even when the metadata exceeds the preview height.
+fn raw_preview(file: &Import) -> Vec<(usize, &str)> {
+    let skip = file.skip.trim().parse::<usize>().unwrap_or_default();
+    file.raw
+        .lines()
+        .enumerate()
+        .filter(|(i, _)| *i < 2 || *i >= skip.saturating_sub(1))
+        .take(8)
+        .map(|(i, s)| (i + 1, s))
+        .collect()
+}
+fn source_fields(file: &Import) -> Option<Vec<String>> {
+    let skip = file.skip.trim().parse::<usize>().ok()?;
+    let line = file.raw.trim_start_matches('\u{feff}').lines().nth(skip)?;
+    if line.contains('\r') {
+        return None;
+    }
+    records(line, 1).ok()?.pop().map(|(_, fields)| fields)
+}
+fn csv_location(issue: &CsvIssue) -> Option<(usize, usize)> {
+    match *issue {
+        CsvIssue::Header(row, col)
+        | CsvIssue::InvalidNumber(row, col)
+        | CsvIssue::TimeOrder(row, col) => Some((row, col)),
+        _ => None,
+    }
+}
+fn raw_table(
+    file: &Import,
+    t: Tokens,
+    en: bool,
+    location: Option<(usize, usize)>,
+    width: usize,
+) -> gpui_kit::Div {
+    let skip = file.skip.trim().parse::<usize>().unwrap_or_default();
+    let mut table = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .border_1()
+        .border_color(rgb(t.line))
+        .rounded_md()
+        .overflow_hidden();
+    let mut rows = raw_preview(file);
+    if let Some((bad, _)) = location
+        && rows.last().is_some_and(|(last, _)| bad > *last)
+        && let Some(line) = file.raw.lines().nth(bad - 1)
+    {
+        rows.pop();
+        rows.push((bad, line));
+    }
+    for (i, line) in rows {
+        if !file.header && i == skip.saturating_add(1) && width > 0 {
+            let mut mapping = div()
+                .flex()
+                .items_center()
+                .w_full()
+                .h(px(26.))
+                .px_2()
+                .text_sm()
+                .text_color(rgb(t.accent))
+                .bg(rgb(t.accent_soft))
+                .child(
+                    div()
+                        .w(px(113.))
+                        .child(if en { "Auto names" } else { "自动列名" }),
+                );
+            for col in 1..=width.min(8) {
+                mapping =
+                    mapping.child(div().flex_1().min_w_0().truncate().child(format!("C{col}")));
+            }
+            table = table.child(mapping);
+        }
+        let header = file.header && i == skip.saturating_add(1);
+        let kind = match (i <= skip, header, en) {
+            (true, _, false) => "跳过",
+            (true, _, true) => "Skipped",
+            (_, true, false) => "表头",
+            (_, true, true) => "Header",
+            _ => "",
+        };
+        let color = if i <= skip {
+            t.ink_muted
+        } else if header {
+            t.accent
+        } else {
+            t.ink
+        };
+        let mut cells = div()
+            .flex()
+            .items_center()
+            .w_full()
+            .h(px(26.))
+            .px_2()
+            .text_sm()
+            .text_color(rgb(color))
+            .bg(rgb(if header {
+                t.accent_soft
+            } else if i % 2 == 0 {
+                t.surface_hover
+            } else {
+                t.surface
+            }))
+            .child(div().w(px(48.)).child(i.to_string()))
+            .child(div().w(px(65.)).child(kind));
+        if i <= skip || line.contains('"') {
+            cells = cells.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(line.chars().take(120).collect::<String>()),
+            );
+        } else {
+            for (col, val) in line.split(',').take(8).enumerate() {
+                cells = cells.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgb(if location == Some((i, col + 1)) {
+                            t.danger
+                        } else {
+                            color
+                        }))
+                        .child(val.chars().take(48).collect::<String>()),
+                );
+            }
+        }
+        table = table.child(cells);
+    }
+    table
+}
+fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
+    let entry = div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .w_full()
+        .child(source_header(w, t, en, cx));
+    if w.entry == SourcePage::Choose {
+        return entry.child(choose_sources(t, en, cx)).into_any_element();
+    }
+    if w.entry == SourcePage::Csv {
+        let mut panel = card(t)
+            .child(
+                row()
+                    .child(label(if en {
+                        "CSV  ·  Offline analysis"
+                    } else {
+                        "CSV  ·  离线分析"
+                    }))
+                    .child(div().flex_1())
+                    .child(button(
+                        "sample",
+                        if en { "Load example" } else { "载入样例" },
+                        cx,
+                        |w, win, cx| {
+                            w.invalidate();
+                            w.file = Import::sample();
+                            w.draft_path = None;
+                            w.title = "Demo · Optical.csv".into();
+                            for (field, value) in [
+                                (&w.skip, "2"),
+                                (&w.rate, "100"),
+                                (&w.time, ""),
+                                (&w.columns, ""),
+                            ] {
+                                field.update(cx, |input, cx| input.set_value(value, win, cx));
+                            }
+                        },
+                    ))
+                    .child(button(
+                        "picker",
+                        if en { "Choose CSV…" } else { "选择 CSV…" },
+                        cx,
+                        |w, win, cx| w.choose_csv(win, cx),
+                    )),
+            )
+            .child(div().text_color(rgb(t.ink_muted)).child(label(format!(
+                "{}   ·   UTF-8   ·   ≤1 MiB / 10,000 {}",
+                w.title,
+                if en {
+                    "rows   ·   Row index without time or rate"
+                } else {
+                    "行   ·   无时间列且无采样率时使用行号"
+                }
+            ))))
+            .child(
+                row()
+                    .child(field(
+                        if en { "Skip rows" } else { "跳过行数" },
+                        &w.skip,
+                        68.,
+                    ))
+                    .child(field(
+                        if en { "Rate Hz" } else { "采样率 Hz" },
+                        &w.rate,
+                        84.,
+                    ))
+                    .child(field(if en { "Time #" } else { "时间列 #" }, &w.time, 62.))
+                    .child(field(
+                        if en {
+                            "Columns (2,3)"
+                        } else {
+                            "数据列 #（如 2,3）"
+                        },
+                        &w.columns,
+                        98.,
+                    ))
+                    .child(button(
+                        "head",
+                        if w.file.header {
+                            if en { "Header on" } else { "表头 · 开" }
+                        } else {
+                            if en { "Header off" } else { "表头 · 关" }
+                        },
+                        cx,
+                        |w, _, _| {
+                            w.file.header = !w.file.header;
+                            w.invalidate();
+                        },
+                    ))
+                    .child(button(
+                        "preview",
+                        if en {
+                            "Validate & preview"
+                        } else {
+                            "校验并预览"
+                        },
+                        cx,
+                        |w, win, cx| w.preview(false, win, cx),
+                    )),
+            );
+        if w.pending {
+            panel = panel.child(
+                row()
+                    .child(label(if en {
+                        "Selecting or reading…"
+                    } else {
+                        "等待选择或读取…"
+                    }))
+                    .child(button(
+                        "cancel",
+                        if en { "Cancel" } else { "取消" },
+                        cx,
+                        |w, _, _| w.invalidate(),
+                    )),
+            );
+        }
+        let fields = source_fields(&w.file).unwrap_or_default();
+        let location = w.preview.error.as_ref().and_then(csv_location);
+        if let Some(error) = &w.preview.error {
+            let mut status = csv_status(error, en);
+            if w.file.header
+                && let Some(name) = location
+                    .and_then(|(_, c)| fields.get(c - 1))
+                    .filter(|name| !name.trim().is_empty())
+            {
+                status.push_str(&format!(
+                    " · {}",
+                    name.trim().chars().take(32).collect::<String>()
+                ));
+            }
+            panel = panel.child(
+                row()
+                    .child(div().text_color(rgb(t.danger)).child(label(status)))
+                    .children(w.suggested_skip.map(|skip| {
+                        button(
+                            "skip-metadata",
+                            if en {
+                                format!("Skip {skip} rows and preview")
+                            } else {
+                                format!("跳过前 {skip} 行并预览")
+                            },
+                            cx,
+                            move |w, win, cx| {
+                                if w.suggested_skip != Some(skip) {
+                                    return;
+                                }
+                                w.file.skip = skip.to_string();
+                                [w.skip, w.rate, w.time, w.columns] =
+                                    PlotWorkspace::options_fields(&w.file, win, cx);
+                                w.preview(false, win, cx);
+                            },
+                        )
+                    })),
+            );
+        }
+        if !w.pending && (w.file.allow_na || w.preview.error.is_some()) {
+            panel = panel.child(
+                gpui_kit::component::checkbox::Checkbox::new("csv-allow-na")
+                    .label(if en {
+                        "Treat N/A in data columns as missing (keep sample positions)"
+                    } else {
+                        "将数据列中的 N/A 视为缺失值（保留采样位置）"
+                    })
+                    .checked(w.file.allow_na)
+                    .on_change(cx.listener(|app, _, window, cx| {
+                        let w = &mut app.plot_workspace;
+                        w.file.allow_na = !w.file.allow_na;
+                        w.preview(false, window, cx);
+                        cx.notify();
+                    })),
+            );
+        }
+        if let Some((_, data)) = &w.preview.ready {
+            if data.blank_cells + data.na_cells > 0 {
+                panel = panel.child(label(if en {
+                    format!(
+                        "Missing cells · Blank: {} · N/A: {}",
+                        data.blank_cells, data.na_cells
+                    )
+                } else {
+                    format!(
+                        "缺失单元格 · 空白：{} · N/A：{}",
+                        data.blank_cells, data.na_cells
+                    )
+                }));
+            }
+            panel = panel.child(
+                row()
+                    .child(label(format!(
+                        "{} {}  ·  {} {}  ·  X: {}",
+                        data.x.len(),
+                        if en { "rows" } else { "行" },
+                        data.names.len(),
+                        if en { "channels" } else { "通道" },
+                        preview_axis(&data.axis, en)
+                    )))
+                    .child(button(
+                        "commit",
+                        if en {
+                            "Open in new tab"
+                        } else {
+                            "打开为新 CSV 标签"
+                        },
+                        cx,
+                        |w, _, _| {
+                            if w.csv.documents.len() >= MAX_CSV_TABS {
+                                w.preview.error =
+                                    Some("已达 8 个 CSV 标签上限，请先关闭一个标签".into());
+                                return;
+                            }
+                            if let Some(data) = w.preview.take() {
+                                match w.csv.insert(w.title.clone(), data) {
+                                    Ok(id) => {
+                                        if let Some((_, doc)) = w.csv.documents.get_mut(&id) {
+                                            w.defaults.apply(doc);
+                                            doc.is_example = w.draft_path.is_none()
+                                                && w.file.header
+                                                && w.file.skip == "2"
+                                                && w.file.time_column.is_none();
+                                            doc.original_file = Some(w.file.clone());
+                                            doc.import = Some((
+                                                w.file.skip.trim().parse().unwrap_or(0),
+                                                w.file.header,
+                                            ));
+                                        }
+                                        if let Some(path) = w.draft_path.clone() {
+                                            w.origins.insert(id, path.clone());
+                                            w.recent.retain(|p| p != &path);
+                                            w.recent.insert(0, path);
+                                            w.recent.truncate(8);
+                                        }
+                                        w.select_tab(id)
+                                    }
+                                    Err(e) => w.preview.error = Some(e.into()),
+                                }
+                            }
+                        },
+                    ))
+                    .child(button(
+                        "discard",
+                        if en {
+                            "Discard preview"
+                        } else {
+                            "取消预览"
+                        },
+                        cx,
+                        |w, _, _| w.invalidate(),
+                    )),
+            );
+            panel = panel.child(div().text_sm().text_color(rgb(t.ink_muted)).child(format!(
+                "{}: {}",
+                if en { "Selected" } else { "已选通道" },
+                data.names.join(" · ")
+            )));
+        }
+        if !w.pending {
+            panel = panel
+                .child(div().font_weight(FontWeight::SEMIBOLD).child({
+                    let mut caption = String::from(if en {
+                        "Original rows · Up to 8 rows"
+                    } else {
+                        "原始行号 · 最多预览 8 行"
+                    });
+                    if !fields.is_empty() {
+                        caption.push_str(&if en {
+                            format!(
+                                " · First {} of {} columns",
+                                fields.len().min(8),
+                                fields.len()
+                            )
+                        } else {
+                            format!(" · 显示前 {} / {} 列", fields.len().min(8), fields.len())
+                        });
+                    }
+                    caption
+                }))
+                .child(raw_table(&w.file, t, en, location, fields.len()));
+        }
+        return entry.child(panel).into_any_element();
+    }
+    if let Some(wait) = &w.first_frame {
+        return entry
+            .child(first_frame::panel(wait, t, en, cx))
+            .into_any_element();
+    }
+    if w.live.is_none() {
+        return entry
+            .child(protocol_source::panel(w, t, en, cx))
+            .into_any_element();
+    }
+    let mut live = card(t).child(label(if en {
+        "Live sources · Published fields / Mock 10 Hz"
+    } else {
+        "实时窗口  ·  已发布协议字段 / Mock 10 Hz"
+    }));
+    if let Some(doc) = &w.live {
+        live = live
+            .child(label(if doc.stale {
+                if en {
+                    "Binding expired. Close the retained plot to choose another source."
+                } else {
+                    "原绑定已失效，关闭保留的实时图后可选择新来源"
+                }
+            } else {
+                if en {
+                    "Close the current live plot to change source."
+                } else {
+                    "关闭当前实时图后可切换来源"
+                }
+            }))
+            .child(button(
+                "active-live",
+                if en {
+                    "Show current plot"
+                } else {
+                    "查看当前图"
+                },
+                cx,
+                |w, _, _| w.select_tab(LIVE_TAB),
+            ));
+    }
+    entry.child(live).into_any_element()
+}
+
+use gpui_kit::{
+    Bounds, MouseButton, MouseDownEvent, MouseUpEvent, PathBuilder, Pixels, canvas, point,
+};
+fn chart_canvas(
+    doc: &Document,
+    c: &Chart,
+    id: usize,
+    t: Tokens,
+    overview: bool,
+    handle: &gpui_kit::FocusHandle,
+    cx: &mut Cx<'_>,
+) -> AnyElement {
+    let data = &doc.data;
+    let (a, b) = if overview { data.extent() } else { c.range };
+    let traces = project(data, c, t, overview);
+    let ticks = x_ticks(&data.axis, (a, b));
+    let range = c.range;
+    let selected = c.selection;
+    let cursor = c.cursor.filter(|&x| !overview && (a..b).contains(&x));
+    let bounds_ref = Rc::new(Cell::new(None::<Bounds<Pixels>>));
+    let prepaint_bounds = Rc::clone(&bounds_ref);
+    let down_bounds = Rc::clone(&bounds_ref);
+    let draw = canvas(
+        move |bounds, _, _| prepaint_bounds.set(Some(bounds)),
+        move |bounds, _, win, _| {
+            let pos = |x: f32, y: f32| {
+                point(
+                    bounds.origin.x + bounds.size.width * x,
+                    bounds.origin.y + bounds.size.height * y,
+                )
+            };
+            let project = |x: i64| ((x - a) as f64 / (b - a) as f64) as f32;
+            let mut grid = PathBuilder::stroke(px(1.));
+            for (_, f) in ticks {
+                grid.move_to(pos(f, 0.));
+                grid.line_to(pos(f, 1.));
+            }
+            for i in 0..=4 {
+                let f = i as f32 / 4.;
+                grid.move_to(pos(0., f));
+                grid.line_to(pos(1., f));
+            }
+            if let Ok(p) = grid.build() {
+                win.paint_path(p, rgb(t.line));
+            }
+            for trace in &traces {
+                let mut path = PathBuilder::stroke(px(if overview { 1. } else { 1.7 }));
+                for run in trace.runs().filter(|r| r.len() > 1) {
+                    path.move_to(pos(run[0].0, run[0].1));
+                    for &(x, y, _) in &run[1..] {
+                        path.line_to(pos(x, y));
+                    }
+                }
+                if let Ok(p) = path.build() {
+                    win.paint_path(p, rgb(trace.color));
+                }
+            }
+            // A move-only path paints nothing. Batch all isolated marks per trace,
+            // clipping at the edges without moving the actual sample coordinate.
+            let radius = px(if overview { 2. } else { 3.5 });
+            for trace in &traces {
+                let mut singles = trace.runs().filter(|r| r.len() == 1).peekable();
+                if singles.peek().is_none() {
+                    continue;
+                }
+                let mut marks = PathBuilder::stroke(px(if overview { 1.5 } else { 2. }));
+                for run in singles {
+                    let p = pos(run[0].0, run[0].1);
+                    marks.move_to(point((p.x - radius).max(bounds.origin.x), p.y));
+                    marks.line_to(point(
+                        (p.x + radius).min(bounds.origin.x + bounds.size.width),
+                        p.y,
+                    ));
+                    marks.move_to(point(p.x, (p.y - radius).max(bounds.origin.y)));
+                    marks.line_to(point(
+                        p.x,
+                        (p.y + radius).min(bounds.origin.y + bounds.size.height),
+                    ));
+                }
+                if let Ok(p) = marks.build() {
+                    win.paint_path(p, rgb(trace.color));
+                }
+            }
+            if let Some(x) = cursor {
+                let mut guide = PathBuilder::stroke(px(1.));
+                guide.move_to(pos(project(x), 0.));
+                guide.line_to(pos(project(x), 1.));
+                if let Ok(p) = guide.build() {
+                    win.paint_path(p, rgb(t.accent));
+                }
+            }
+            if let Some((l, r)) = if overview { Some(range) } else { selected } {
+                let mut boxline = PathBuilder::stroke(px(2.));
+                for x in [l, r] {
+                    boxline.move_to(pos(project(x), 0.));
+                    boxline.line_to(pos(project(x), 1.));
+                }
+                if let Ok(p) = boxline.build() {
+                    win.paint_path(p, rgb(t.accent));
+                }
+            }
+        },
+    )
+    .size_full();
+    let move_bounds = Rc::clone(&bounds_ref);
+    let wheel_bounds = Rc::clone(&bounds_ref);
+    let handle = handle.clone();
+    let pane = div().id(format!("plot-drag-{id}-{overview}"));
+    let pane = if overview {
+        pane
+    } else {
+        pane.track_focus(&handle)
+            .on_mouse_move(
+                cx.listener(move |app, event: &gpui_kit::MouseMoveEvent, _, cx| {
+                    let Some(x) = move_bounds
+                        .get()
+                        .and_then(|bounds| chart_x(bounds, event.position.x, (a, b)))
+                    else {
+                        return;
+                    };
+                    let x = x.min(b - 1);
+                    if let Some(doc) = app.plot_workspace.current_mut()
+                        && let Some(c) = doc.charts.get_mut(id)
+                        && c.cursor != Some(x)
+                    {
+                        c.cursor = Some(x);
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_hover(cx.listener(move |app, hovered: &bool, _, cx| {
+                if !*hovered
+                    && let Some(doc) = app.plot_workspace.current_mut()
+                    && let Some(c) = doc.charts.get_mut(id)
+                    && c.cursor.take().is_some()
+                {
+                    cx.notify();
+                }
+            }))
+            .focus(move |s| s.border_1().border_color(rgb(t.accent)))
+            .on_key_down(cx.listener(move |app, e: &KeyDownEvent, _, cx| {
+                if e.keystroke.modifiers.control
+                    && e.keystroke.key == "z"
+                    && let Some(doc) = app.plot_workspace.current_mut()
+                {
+                    doc.undo(id);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .on_scroll(
+                cx.listener(move |app, e: &gpui_kit::ScrollEvent, window, cx| {
+                    let dy = f32::from(e.delta.pixel_delta(px(16.)).y);
+                    let Some(anchor) = wheel_bounds
+                        .get()
+                        .and_then(|bounds| chart_x(bounds, e.position.x, (a, b)))
+                    else {
+                        return;
+                    };
+                    if dy != 0. {
+                        let w = &mut app.plot_workspace;
+                        window.focus(&w.handles[id], cx);
+                        if let Some(doc) = w.current_mut() {
+                            doc.wheel(id, anchor, dy > 0., e.modifiers.control);
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }),
+            )
+    };
+    let pane = pane
+        .relative()
+        .w_full()
+        .h(px(if overview { 16. } else { c.height }))
+        .bg(rgb(if overview { t.background } else { t.surface }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |app, e: &MouseDownEvent, window, cx| {
+                let w = &mut app.plot_workspace;
+                window.focus(&handle, cx);
+                if e.click_count >= 2 {
+                    w.drag = None;
+                    if let Some(doc) = w.current_mut() {
+                        let (lo, hi) = doc.data.extent();
+                        doc.running = false;
+                        doc.navigate(id, lo, hi);
+                        let chart = &mut doc.charts[id];
+                        chart.fixed = None;
+                        chart.scale = 1.;
+                        chart.selection = None;
+                    }
+                    cx.notify();
+                    return;
+                }
+                w.drag = down_bounds
+                    .get()
+                    .and_then(|bounds| chart_x(bounds, e.position.x, (a, b)))
+                    .map(|origin| ChartDrag {
+                        tab: w.active,
+                        chart: id,
+                        overview,
+                        origin,
+                        selection: !overview && e.modifiers.shift,
+                    });
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(move |app, e: &MouseUpEvent, _, cx| {
+                let w = &mut app.plot_workspace;
+                let Some(drag) = w
+                    .drag
+                    .take()
+                    .filter(|g| g.tab == w.active && g.chart == id && g.overview == overview)
+                else {
+                    return;
+                };
+                let Some(end) = bounds_ref
+                    .get()
+                    .and_then(|bounds| chart_x(bounds, e.position.x, (a, b)))
+                else {
+                    return;
+                };
+                let Some(doc) = w.current_mut() else { return };
+                let Some(chart) = doc.charts.get(id) else {
+                    return;
+                };
+                let (start, stop) = chart.range;
+                let width = stop.saturating_sub(start);
+                doc.running = false;
+                doc.output = None;
+                if !overview && doc.charts[id].box_zoom && !drag.selection {
+                    if end != drag.origin {
+                        doc.navigate(id, end.min(drag.origin), end.max(drag.origin));
+                    }
+                } else if drag.selection {
+                    let range = (drag.origin.min(end), drag.origin.max(end));
+                    doc.charts[id].selection = (range.0 < range.1).then_some(range);
+                } else {
+                    let extent = doc.data.extent();
+                    let max_start = extent.1.saturating_sub(width).max(extent.0);
+                    let low = if overview && end == drag.origin {
+                        end.saturating_sub(width / 2)
+                    } else {
+                        let delta = if overview {
+                            end.saturating_sub(drag.origin)
+                        } else {
+                            drag.origin.saturating_sub(end)
+                        };
+                        start.saturating_add(delta)
+                    }
+                    .clamp(extent.0, max_start);
+                    doc.navigate(id, low, low.saturating_add(width));
+                }
+                cx.notify();
+            }),
+        )
+        .child(draw);
+    if let Some(x) = cursor {
+        let mut tip = div()
+            .absolute()
+            .top_1()
+            .rounded_md()
+            .px_2()
+            .py_1()
+            .text_size(px(11.))
+            .bg(rgb(t.surface))
+            .border_1()
+            .border_color(rgb(t.line))
+            .flex()
+            .flex_col()
+            .child(data.axis.display(x));
+        tip = if x - a < (b - a) / 2 {
+            tip.right_1()
+        } else {
+            tip.left_1()
+        };
+        for l in c.lines.iter().filter(|l| l.visible) {
+            let sample = hover_sample(data, l, x);
+            let name = trace_label(doc, l.col, 16);
+            tip = tip.child(
+                div()
+                    .text_color(rgb(channel_color(&t, l.color)))
+                    .child(format!("{name}   {sample}")),
+            );
+        }
+        return pane.child(tip).into_any_element();
+    }
+    pane.into_any_element()
+}
+// Unlike axis labels, a hovered value must round-trip to the original sample.
+// Debug uses shortest decimal notation and switches to exponents for extreme values.
+fn hover_sample(data: &Dataset, line: &Line, x: i64) -> String {
+    let Some(i) = data.nearest(x, line.delta) else {
+        return "\u{2014}".into();
+    };
+    let value = data.values[line.col][i]
+        .filter(|v| v.is_finite())
+        .map(|v| format!("{v:?}"))
+        .unwrap_or_else(|| "\u{2014}".into());
+    format!("{value}   \u{00b7}   {}", data.axis.display(data.x[i]))
+}
+// Cursors sample the two guides like hover, including the right guide.
+// The separate statistics row intentionally keeps its half-open [left, right) window.
+fn cursor_delta(data: &Dataset, line: &Line, (left, right): (i64, i64)) -> Option<f64> {
+    let at = |x| {
+        let row = data.nearest(x, line.delta)?;
+        data.values[line.col][row].filter(|y| y.is_finite())
+    };
+    let dy = at(right)? - at(left)?;
+    dy.is_finite().then_some(dy)
+}
+
+fn selection_caption(axis: &Axis, range: (i64, i64), en: bool) -> String {
+    let dx = axis.display(range.1 - range.0);
+    format!(
+        "{} · ΔX {}",
+        if en { "Selection" } else { "选区" },
+        dx.trim_start_matches("UTC ")
+    )
+}
+
+fn legend_stats(d: &Document, c: &Chart, line: &Line) -> Option<Stats> {
+    (line.visible && d.show_stats).then(|| {
+        d.data
+            .window(line.col, c.selection.unwrap_or(c.range), line.delta)
+            .stats
+    })
+}
+
+fn measurement(d: &Document, c: &Chart, line: &Line, range: (i64, i64)) -> String {
+    let dy = cursor_delta(&d.data, line, range)
+        .map(concise)
+        .unwrap_or_else(|| "—".into());
+    let name = &d.data.names[line.col];
+    let (_, unit) = name
+        .strip_suffix(']')
+        .and_then(|n| n.rsplit_once('['))
+        .filter(|(n, u)| !n.trim().is_empty() && !u.trim().is_empty())
+        .map(|(n, u)| (n.trim(), Some(u.trim())))
+        .unwrap_or_else(|| (name.as_str(), axis_unit(d, c)));
+    let suffix = unit.map(|unit| format!(" {unit}")).unwrap_or_default();
+    format!("ΔY {dy}{suffix}")
+}
+
+fn concise(v: f64) -> String {
+    if !v.is_finite() {
+        return "—".into();
+    }
+    if v == 0. {
+        return "0".into();
+    }
+    if v.abs() >= 10000. || v.abs() < 0.001 {
+        return format!("{v:.1e}");
+    }
+    let precision = if v.abs() >= 100. { 1 } else { 3 };
+    format!("{v:.precision$}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_owned()
+}
+fn metric_cells(stats: Stats, en: bool) -> MetricCells {
+    let number = |v| {
+        if stats.n == 0 {
+            "—".to_owned()
+        } else {
+            concise(v)
+        }
+    };
+    [
+        ("n", stats.n.to_string()),
+        (if en { "Min" } else { "最小" }, number(stats.min)),
+        (if en { "Max" } else { "最大" }, number(stats.max)),
+        (if en { "Avg" } else { "均值" }, number(stats.mean)),
+        ("Diff", number(stats.max - stats.min)),
+    ]
+}
+// The figure shares one geometry. Reserve the full concise range
+// (-1.0e-324) and maximum sample count even in a small zoom window.
+#[derive(Clone, Copy)]
+struct MetricGrid([usize; 5]);
+type MetricCells = [(&'static str, String); 5];
+impl MetricGrid {
+    fn new(samples: usize) -> Self {
+        Self([samples.to_string().len().max(6), 9, 9, 9, 9])
+    }
+    fn detail(&mut self, stats: Stats, en: bool) -> MetricCells {
+        let mut cells = metric_cells(stats, en);
+        if stats.n != 0 {
+            for (cell, value) in
+                cells[1..]
+                    .iter_mut()
+                    .zip([stats.min, stats.max, stats.mean, stats.max - stats.min])
+            {
+                cell.1 = format!("{value:.3}");
+            }
+        }
+        for (width, (_, value)) in self.0.iter_mut().zip(&cells) {
+            *width = (*width).max(value.chars().count());
+        }
+        cells
+    }
+    fn width(self, i: usize) -> f32 {
+        // Inherit the 11 px UI font for both captions and values. The caption
+        // reservation also covers the fractional advance of nine digits.
+        (if i == 0 { 12. } else { 26. })
+            + self.0[i].min(9) as f32 * 6.5
+            + self.0[i].saturating_sub(9) as f32 * 6.6
+    }
+    fn append(self, mut row: gpui_kit::Div, cells: MetricCells, muted: u32) -> gpui_kit::Div {
+        for (i, (caption, value)) in cells.into_iter().enumerate() {
+            row = row.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .w(px(self.width(i)))
+                    .min_h(px(18.))
+                    .line_height(px(18.))
+                    .justify_between()
+                    .items_center()
+                    .text_size(px(11.))
+                    .child(div().flex_none().text_color(rgb(muted)).child(caption))
+                    .child(
+                        div()
+                            .flex_none()
+                            .line_height(px(18.))
+                            .whitespace_nowrap()
+                            .child(value),
+                    ),
+            );
+        }
+        row
+    }
+}
+fn metric_row() -> gpui_kit::Div {
+    div()
+        .min_h(px(18.))
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap(px(8.))
+        .w_full()
+        .min_w_0()
+        .flex_none()
+}
+// Project the actual integral tick, not the nominal subdivision: 133 samples
+// on [100, 300) is at 16.5%, not 1/6. Offsets apply to traces only.
+fn x_ticks(axis: &Axis, (lo, hi): (i64, i64)) -> Vec<(i64, f32)> {
+    let span = i128::from(hi) - i128::from(lo);
+    if span <= 0 {
+        return vec![];
+    }
+    let limit = if matches!(axis, Axis::Time { unix: true, .. }) {
+        2
+    } else {
+        6
+    };
+    let count = span.min(limit);
+    (0..=count)
+        .map(|k| {
+            let offset = span * k / count;
+            (
+                (i128::from(lo) + offset) as i64,
+                (offset as f64 / span as f64) as f32,
+            )
+        })
+        .collect()
+}
+
+// Non-overlapping slots. Endpoints face inward, interior labels are centered
+// on their grid lines and never shifted by the widths of adjacent labels.
+fn tick_slot(ticks: &[(i64, f32)], k: usize) -> (f32, f32) {
+    let x = ticks[k].1;
+    let left = if k == 0 { 1. } else { x - ticks[k - 1].1 };
+    let right = ticks.get(k + 1).map_or(1., |t| t.1 - x);
+    let half = left.min(right) * 0.5;
+    let start = (x - half).max(0.);
+    (start, (x + half).min(1.) - start)
+}
+
+fn tick_label(axis: &Axis, x: i64) -> String {
+    match axis {
+        Axis::Time { unix: true, .. } => axis.display(x).trim_start_matches("UTC ").to_owned(),
+        Axis::Time { .. } => format!("{}s", concise(x as f64 / 1e9)),
+        Axis::Index => x.to_string(),
+        Axis::Regular { hz } => format!("{}s", concise(x as f64 / hz)),
+    }
+}
+// Units belong to the captured binding, never to a CSV column with the same
+// spelling.
+fn live_unit(d: &Document, col: usize) -> Option<&'static str> {
+    let source = d.source.as_ref()?;
+    if d.data.names.get(col)? != *source.projection()?.columns().get(col)? {
+        return None;
+    }
+    protocol_source::field_unit(source)
+}
+
+fn trace_label(d: &Document, col: usize, limit: usize) -> String {
+    let name = d.data.names[col].chars().take(limit).collect::<String>();
+    match live_unit(d, col) {
+        Some(unit) => format!("{name} [{unit}]"),
+        None => name,
+    }
+}
+
+fn title_for_chart(d: &Document, id: usize, en: bool) -> String {
+    let labels: Vec<_> = d.charts[id]
+        .lines
+        .iter()
+        .map(|l| d.data.names[l.col].as_str())
+        .collect();
+    if d.source.is_some()
+        && let [line] = d.charts[id].lines.as_slice()
+    {
+        return format!(
+            "{} {}  {}",
+            if en { "Chart" } else { "图" },
+            d.charts[id].number,
+            trace_label(d, line.col, 18),
+        );
+    }
+    let tag = if !labels.is_empty()
+        && labels
+            .iter()
+            .all(|v| matches!(*v, "IR" | "Green" | "Red" | "Blue"))
+    {
+        if en { "Optical" } else { "光学信号" }
+    } else if !labels.is_empty() && labels.iter().all(|v| v.starts_with("Acc")) {
+        if en {
+            "Acceleration"
+        } else {
+            "三轴加速度"
+        }
+    } else if labels.len() == 1 {
+        labels[0]
+    } else if en {
+        "Comparison"
+    } else {
+        "通道对比"
+    };
+    format!(
+        "{} {}  {}",
+        if en { "Chart" } else { "图" },
+        d.charts[id].number,
+        tag.chars().take(18).collect::<String>()
+    )
+}
+fn scale_labels(stats: Stats, c: &Chart, color: u32, left: bool) -> gpui_kit::Div {
+    let (lo, hi) = c.fixed.unwrap_or((stats.min, stats.max));
+    let mid = lo * 0.5 + hi * 0.5;
+    let half = if lo == hi {
+        (lo.abs() * 0.05).max(0.5)
+    } else {
+        (hi * 0.5 - lo * 0.5) / if c.fixed.is_some() { 1. } else { 0.88 }
+    } / c.scale;
+    let mut side = div()
+        .w(px(43.))
+        .px(px(4.))
+        .flex_none()
+        .flex()
+        .flex_col()
+        .justify_between()
+        .h(px(c.height))
+        .text_size(px(10.))
+        .text_color(rgb(color));
+    if left {
+        side = side.text_right();
+    }
+    for v in [mid + half, mid, mid - half] {
+        side = side.child(
+            div()
+                .truncate()
+                .child(if stats.n == 0 && c.fixed.is_none() {
+                    "—".into()
+                } else {
+                    concise(v)
+                }),
+        );
+    }
+    side
+}
+fn plot_frame(
+    d: &Document,
+    id: usize,
+    w: &PlotWorkspace,
+    t: Tokens,
+    en: bool,
+    cx: &mut Cx<'_>,
+) -> gpui_kit::Div {
+    let c = &d.charts[id];
+    let data = &d.data;
+    let (lo, hi) = c.range;
+    let mut left = div().flex();
+    let mut right = div().flex();
+    let mut scales = vec![];
+    for line in c.lines.iter().filter(|l| l.visible) {
+        let stats = data.window(line.col, c.range, line.delta).stats;
+        let color = channel_color(&t, line.color);
+        scales.push((stats, color));
+    }
+    if c.fixed.is_some() || c.shared {
+        let mut total = Stats::default();
+        for (stats, _) in &scales {
+            if stats.n == 0 {
+                continue;
+            }
+            if total.n == 0 {
+                total = *stats;
+            } else {
+                total.min = total.min.min(stats.min);
+                total.max = total.max.max(stats.max);
+            }
+        }
+        scales = vec![(total, t.ink_muted)];
+    }
+    let n = scales.len();
+    for (i, (stats, color)) in scales.into_iter().enumerate() {
+        if i % 2 == 0 {
+            left = left.child(scale_labels(stats, c, color, true))
+        } else {
+            right = right.child(scale_labels(stats, c, color, false))
+        }
+    }
+    let mut ticks = div()
+        .relative()
+        .w_full()
+        .h(px(16.))
+        .overflow_hidden()
+        .text_size(px(10.))
+        .line_height(px(16.))
+        .text_color(rgb(t.ink_muted));
+    let positions = x_ticks(&data.axis, (lo, hi));
+    for (k, &(x, _)) in positions.iter().enumerate() {
+        let (left, width) = tick_slot(&positions, k);
+        let label = div()
+            .absolute()
+            .left(gpui_kit::relative(left))
+            .w(gpui_kit::relative(width))
+            .truncate()
+            .child(tick_label(&data.axis, x));
+        ticks = ticks.child(if k == 0 {
+            label
+        } else if k + 1 == positions.len() {
+            label.text_right()
+        } else {
+            label.text_center()
+        });
+    }
+    let center = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .child(chart_canvas(d, c, id, t, false, &w.handles[id], cx))
+        .child(ticks);
+    let overview = div()
+        .flex()
+        .items_center()
+        .w_full()
+        .text_size(px(10.))
+        .text_color(rgb(t.ink_muted))
+        .child(
+            div()
+                .w(px((43 * n.div_ceil(2)) as f32))
+                .child(if en { "Extent" } else { "全局" }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(chart_canvas(d, c, id, t, true, &w.handles[id], cx)),
+        )
+        .child(
+            div()
+                .w(px((43 * (n / 2).max(1)) as f32))
+                .text_right()
+                .child(tick_label(&data.axis, data.extent().1)),
+        );
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap_1()
+        .child(div().flex().w_full().child(left).child(center).child(right))
+        .child(overview)
+}
+fn axis_unit<'a>(d: &'a Document, c: &Chart) -> Option<&'a str> {
+    if d.source.is_some() {
+        let unit = live_unit(d, c.lines.first()?.col)?;
+        return c
+            .lines
+            .iter()
+            .all(|line| live_unit(d, line.col) == Some(unit))
+            .then_some(unit);
+    }
+    if c.compatible(&d.data) {
+        return d.data.names[c.lines[0].col]
+            .strip_suffix(']')?
+            .rsplit_once('[')
+            .map(|(_, v)| v.trim());
+    }
+    if d.is_example && !c.lines.is_empty() {
+        if c.lines.iter().all(|line| {
+            matches!(
+                d.data.names[line.col].as_str(),
+                "IR" | "Red" | "Green" | "Blue"
+            )
+        }) {
+            return Some("ADC");
+        }
+        if c.lines
+            .iter()
+            .all(|line| matches!(d.data.names[line.col].as_str(), "AccX" | "AccY" | "AccZ"))
+        {
+            return Some("g");
+        }
+    }
+    None
+}
+fn offset_description(number: usize, name: &str, axis: &Axis, delta: i64, en: bool) -> String {
+    let amount = axis.amount(delta);
+    let unit = unit(axis, en);
+    let mut description = if en {
+        format!("Fig. {number} · {name} · X offset: {amount} {unit}")
+    } else {
+        format!("图 {number} · {name} · X 偏移：{amount} {unit}")
+    };
+    if let Axis::Regular { hz } = axis {
+        description.push_str(&format!(" ({} ms)", concise(delta as f64 * 1000. / hz)));
+    }
+    description
+}
+
+fn described(button: Button, hint: String) -> Button {
+    button.accessibility_label(hint.clone()).tooltip(hint)
+}
+
+fn render_chart(
+    id: usize,
+    d: &Document,
+    w: &PlotWorkspace,
+    t: Tokens,
+    en: bool,
+    cx: &mut Cx<'_>,
+) -> AnyElement {
+    let c = &d.charts[id];
+    let prefix = format!("chart-{id}");
+    let axis = &d.data.axis;
+    let (a, b) = c.range;
+    let span = b - a;
+    let mut header = toolbar()
+        .pb_2()
+        .border_b_1()
+        .border_color(rgb(t.line))
+        .child(
+            div()
+                .min_w_0()
+                .max_w_full()
+                .truncate()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_sm()
+                .child(title_for_chart(d, id, en)),
+        )
+        .child(div().flex_1());
+    let unit_name = axis_unit(d, c).unwrap_or_else(|| {
+        if d.is_example
+            && c.lines
+                .iter()
+                .any(|l| d.data.names[l.col].starts_with("Acc"))
+            && c.lines.iter().any(|l| {
+                matches!(
+                    d.data.names[l.col].as_str(),
+                    "Green" | "IR" | "Red" | "Blue"
+                )
+            })
+        {
+            "ADC / g"
+        } else {
+            "—"
+        }
+    });
+    let visible_samples =
+        d.data.x.partition_point(|&v| v < b) - d.data.x.partition_point(|&v| v < a);
+    let axes = action_group()
+        .child(choices::channels(d, c, Some(id), en, cx))
+        .child(choices::axis(d, c, Some(id), en, cx));
+    header = header
+        .child(axes)
+        .child(choices::height(
+            c,
+            w.active,
+            choices::HeightTarget::Chart(c.number),
+            en,
+            cx,
+        ))
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(t.ink_muted))
+                .child(format!(
+                    "{visible_samples} {} · {unit_name}",
+                    match (d.source.is_some(), en) {
+                        (true, true) => "time slots",
+                        (true, false) => "个时间槽",
+                        (false, true) => "samples",
+                        (false, false) => "点",
+                    }
+                )),
+        );
+    let chart_edit = action_group()
+        .child(button(
+            &format!("{prefix}-zoom"),
+            if en { "Zoom" } else { "放大" },
+            cx,
+            move |w, _, _| {
+                if let Some(doc) = w.current_mut() {
+                    doc.wheel(id, a + span / 2, true, false);
+                }
+            },
+        ))
+        .child(button(
+            &format!("{prefix}-channels"),
+            match (c.configure, en) {
+                (true, true) => "Done",
+                (true, false) => "收起",
+                (false, true) => "Edit",
+                (false, false) => "编辑",
+            },
+            cx,
+            move |w, _, _| {
+                w.fixed_editor = None;
+                let doc = w.current_mut().unwrap();
+                let opening = !doc.charts[id].configure;
+                for c in &mut doc.charts {
+                    c.configure = false;
+                }
+                doc.charts[id].configure = opening;
+            },
+        ));
+    let offset = button(
+        &format!("{prefix}-offset"),
+        if c.offsets {
+            if en { "Collapse" } else { "收起偏移" }
+        } else if en {
+            "X offset"
+        } else {
+            "X 偏移"
+        },
+        cx,
+        move |w, _, _| {
+            w.fixed_editor = None;
+            let c = &mut w.current_mut().unwrap().charts[id];
+            c.offsets = !c.offsets;
+            c.configure = false;
+            c.channel_draft = None;
+            c.tools = false;
+            c.replacement = None;
+            w.editor = None;
+            w.error = None;
+        },
+    );
+    header = header.child(chart_edit).child(offset);
+    header = header.child(button(
+        &format!("{prefix}-more"),
+        if en { "Tools" } else { "分析导出" },
+        cx,
+        move |w, _, _| {
+            if let Some(d) = w.current_mut() {
+                d.charts[id].tools = !d.charts[id].tools;
+            }
+        },
+    ));
+    if d.charts.len() > 1 {
+        header = header.child(
+            action_group()
+                .pl(px(4.))
+                .border_l_1()
+                .border_color(rgb(t.line))
+                .child(button(
+                    &format!("{prefix}-remove"),
+                    if en { "Remove" } else { "移除" },
+                    cx,
+                    move |w, _, _| {
+                        w.editor = None;
+                        w.error = None;
+                        w.drag = None;
+                        w.fixed_editor = None;
+                        if let Some(doc) = w.current_mut()
+                            && doc.charts.len() > 1
+                            && id < doc.charts.len()
+                        {
+                            doc.charts.remove(id);
+                            doc.output = None;
+                        }
+                    },
+                )),
+        );
+    }
+    let mut body = card(t).px(px(12.)).py_2();
+    if !c.offsets {
+        body = body.child(header);
+    }
+    if let Some(draft) = w.fixed_editor.as_ref().filter(|d| d.owns(w.active, id)) {
+        body = body.child(draft.panel(t, en, cx));
+    }
+    if c.configure {
+        if let Some((old, new)) = c.replacement {
+            let mut choose = row().gap_1().child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(add_chart::preview(d, c, old, new, en)),
+            );
+            choose = choose.child(choices::replacement(d, c, id, old, new, en, cx));
+            body = body.child(
+                choose
+                    .child(div().flex_1())
+                    .child(button(
+                        &format!("{prefix}-leave-swap"),
+                        if en { "Cancel" } else { "取消" },
+                        cx,
+                        move |w, _, _| {
+                            if let Some(doc) = w.current_mut() {
+                                doc.charts[id].replacement = None;
+                            }
+                        },
+                    ))
+                    .child(
+                        button(
+                            &format!("{prefix}-apply-swap"),
+                            if en { "Apply" } else { "应用配置" },
+                            cx,
+                            move |w, _, _| {
+                                w.editor = None;
+                                w.error = None;
+                                if let Some(doc) = w.current_mut()
+                                    && doc.charts[id].apply_replacement(doc.data.names.len())
+                                {
+                                    doc.charts[id].configure = false;
+                                    doc.output = None;
+                                }
+                            },
+                        )
+                        .primary(),
+                    ),
+            );
+        } else {
+            body = body
+                .child(div().text_sm().text_color(rgb(t.ink_muted)).child(if en {
+                    "Hidden channels still count toward the four-channel limit."
+                } else {
+                    "每图最多 4 个通道，隐藏仍占用名额。"
+                }))
+                .child(add_chart::assignments(d, c, Some(id), t, en, cx));
+        }
+        if let Some(e) = &c.error {
+            body = body.child(div().text_color(rgb(t.danger)).child(label(status(e, en))))
+        }
+    }
+    let mut actions = row().child(button(
+        &format!("{prefix}-box"),
+        if c.box_zoom {
+            if en { "Box zoom" } else { "框选放大" }
+        } else {
+            if en { "Pan" } else { "拖动平移" }
+        },
+        cx,
+        move |w, _, _| {
+            let c = &mut w.current_mut().unwrap().charts[id];
+            c.box_zoom = !c.box_zoom;
+        },
+    ));
+    for (slug, caption) in [
+        ("back", "←"),
+        ("in", if en { "Zoom in" } else { "放大" }),
+        ("out", if en { "Zoom out" } else { "缩小" }),
+        ("next", "→"),
+        ("undo", if en { "Undo" } else { "撤销" }),
+        ("fit", if en { "Fit" } else { "适配" }),
+        (
+            "select",
+            match (c.selection.is_some(), en) {
+                (true, true) => "Clear selection",
+                (true, false) => "清除选区",
+                (false, true) => "Measure center",
+                (false, false) => "测量中段",
+            },
+        ),
+    ] {
+        actions = actions.child(button(
+            &format!("{prefix}-{slug}"),
+            caption,
+            cx,
+            move |w, _, _| {
+                let doc = w.current_mut().unwrap();
+                doc.running = false;
+                let (left, right) = doc.data.extent();
+                let step = (span / 4).max(1);
+                let range = match slug {
+                    "back" => {
+                        let lo = a.saturating_sub(step).max(left);
+                        (lo, lo.saturating_add(span))
+                    }
+                    "next" => {
+                        let hi = b.saturating_add(step).min(right);
+                        (hi.saturating_sub(span), hi)
+                    }
+                    "in" => (a + span / 4, b - span / 4),
+                    "out" => (a.saturating_sub(span / 2), b.saturating_add(span / 2)),
+                    "fit" => (left, right),
+                    "select" => {
+                        let chart = &mut doc.charts[id];
+                        chart.selection = if chart.selection.is_some() {
+                            None
+                        } else {
+                            Some((a + span / 4, b - span / 4))
+                        };
+                        return;
+                    }
+                    _ => {
+                        doc.undo(id);
+                        return;
+                    }
+                };
+                doc.navigate(id, range.0, range.1);
+            },
+        ));
+    }
+    let visibility = match (c.lines.iter().any(|l| !l.visible), en) {
+        (true, true) => "Show all",
+        (true, false) => "全显",
+        (false, true) => "Hide all",
+        (false, false) => "全隐",
+    };
+    actions = actions.child(button(
+        &format!("{prefix}-visibility"),
+        visibility,
+        cx,
+        move |w, _, _| {
+            if let Some(doc) = w.current_mut() {
+                doc.charts[id].cycle_visibility();
+            }
+        },
+    ));
+    actions = actions.child(button(
+        &format!("{prefix}-png"),
+        if en { "Save PNG" } else { "保存 PNG" },
+        cx,
+        move |w, _, cx| {
+            let Some(d) = w.current_mut() else { return };
+            match Snapshot::capture(&d.data, &d.charts[id], t) {
+                Ok(snapshot) => w.save(Export::Png(snapshot), cx),
+                Err(e) => d.notice = Some(e),
+            }
+        },
+    ));
+    if c.tools {
+        let include = if en {
+            "Include statistics in CSV"
+        } else {
+            "CSV 导出包含统计"
+        };
+        body = body.child(
+            actions.child(
+                gpui_kit::component::checkbox::Checkbox::new(format!("{prefix}-csv-stats"))
+                    .label(include)
+                    .checked(d.include_stats)
+                    .on_change(cx.listener(|app, _, _, cx| {
+                        if let Some(doc) = app.plot_workspace.current_mut() {
+                            doc.include_stats = !doc.include_stats;
+                            doc.output = None;
+                        }
+                        cx.notify();
+                    })),
+            ),
+        );
+    }
+    let mut legend = div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .w_full()
+        .text_size(px(11.));
+    if !c.lines.iter().any(|l| l.visible) {
+        body = body.child(label(if en {
+            "No visible curves. Add or show a channel."
+        } else {
+            "没有可见曲线，请选择通道或恢复显示。"
+        }));
+    }
+    // Only whole channel cells wrap; the action rail never moves with a value.
+    let mut adjustments = row().flex_1().min_w(px(210.)).gap(px(4.));
+    let mut adjustment_error = None;
+    let offset_panel = row()
+        .flex_none()
+        .gap(px(8.))
+        .min_h(px(28.))
+        .border_1()
+        .border_color(rgb(t.line))
+        .py(px(4.))
+        .px_2()
+        .rounded_md()
+        .text_size(px(11.))
+        .w_full()
+        .bg(rgb(t.background));
+    let offset_rail = div().flex_none().flex().flex_col().gap(px(4.)).child(
+        div()
+            .text_color(rgb(t.ink))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(format!(
+                "{} {} · X / {}",
+                if en { "Fig." } else { "图" },
+                c.number,
+                unit(axis, en)
+            )),
+    );
+    let grid = MetricGrid::new(d.data.x.len());
+    let mut details = grid;
+    if let Some(range) = c.selection {
+        legend = legend.child(
+            div()
+                .w_full()
+                .line_height(px(18.))
+                .text_color(rgb(t.accent))
+                .child(selection_caption(axis, range, en)),
+        );
+    }
+    let traces = c
+        .lines
+        .iter()
+        .map(|line| {
+            let stats = legend_stats(d, c, line);
+            let tools = (c.tools && !c.configure && line.visible && d.show_stats).then(|| {
+                let viewport = if c.selection.is_some() {
+                    d.data.window(line.col, c.range, line.delta).stats
+                } else {
+                    stats.unwrap()
+                };
+                details.detail(viewport, en)
+            });
+            (line, stats, tools)
+        })
+        .collect::<Vec<_>>();
+    for (line, stats, tools) in traces {
+        let col = line.col;
+        let tag = format!("{prefix}-{col}");
+        let name = &d.data.names[col];
+        let color = channel_color(&t, line.color);
+        let mut metric = if c.selection.is_some() {
+            metric_row().gap(px(4.))
+        } else if d.show_stats {
+            metric_row()
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .w(px(80.))
+                .max_w_full()
+                .flex_grow(1.)
+        };
+        let visibility = match (en, line.visible) {
+            (true, true) => "Hide",
+            (true, false) => "Show",
+            (false, true) => "隐藏",
+            (false, false) => "显示",
+        };
+        metric = metric.child(
+            div().w(px(64.)).flex_none().truncate().child(
+                button(
+                    &format!("{tag}-toggle"),
+                    format!("{} {}", if line.visible { "●" } else { "○" }, name),
+                    cx,
+                    move |w, _, _| {
+                        if let Some(doc) = w.current_mut()
+                            && let Some(l) = doc.charts[id].lines.iter_mut().find(|l| l.col == col)
+                        {
+                            l.visible = !l.visible;
+                        }
+                    },
+                )
+                .tooltip(format!("{visibility} {}", trace_label(d, col, name.len())))
+                .with_size(Size::XSmall)
+                .text_color(rgb(if line.visible { color } else { t.ink_muted })),
+            ),
+        );
+        if let Some(range) = c.selection.filter(|_| line.visible) {
+            metric = metric.child(
+                div()
+                    .flex_none()
+                    .min_w(px(115.))
+                    .line_height(px(18.))
+                    .whitespace_nowrap()
+                    .text_color(rgb(t.accent))
+                    .child(measurement(d, c, line, range)),
+            );
+        }
+        if let Some(stats) = stats {
+            metric = grid.append(metric, metric_cells(stats, en), t.ink_muted);
+        }
+        legend = legend.child(metric);
+        let mut bar = row()
+            .child(
+                div()
+                    .text_color(rgb(channel_color(&t, line.color)))
+                    .child(label("●")),
+            )
+            .child(button(
+                &format!("{tag}-vis"),
+                format!("{} {}", name, if line.visible { "−" } else { "+" }),
+                cx,
+                move |w, _, _| {
+                    let chart = &mut w.current_mut().unwrap().charts[id];
+                    if let Some(l) = chart.lines.iter_mut().find(|x| x.col == col) {
+                        l.visible = !l.visible;
+                    }
+                },
+            ));
+        if c.lines.len() > 1 {
+            bar = bar.child(button(
+                &format!("{tag}-solo"),
+                if en { "Solo" } else { "单显" },
+                cx,
+                move |w, _, _| {
+                    if let Some(doc) = w.current_mut() {
+                        doc.charts[id].solo(col);
+                    }
+                },
+            ));
+        }
+        bar = bar.child(div().flex_1()).child(button(
+            &format!("{tag}-slice"),
+            if en { "Preview CSV" } else { "CSV 预览" },
+            cx,
+            move |w, _, _| {
+                let doc = w.current_mut().unwrap();
+                let chart = &doc.charts[id];
+                let Some(line) = chart.lines.iter().find(|l| l.col == col) else {
+                    return;
+                };
+                let range = chart.selection.unwrap_or(chart.range);
+                let stats = doc.data.window(col, range, line.delta).stats;
+                if stats.n == 0 {
+                    doc.output = None;
+                    doc.notice = Some("选区没有有效原始样本".into());
+                    return;
+                }
+                let mut text = doc.data.slice_csv(col, range, line.delta);
+                if doc.include_stats {
+                    text.push_str(&format!(
+                        "# Count,{}\n# Min,{}\n# Max,{}\n# Mean,{}\n# Diff,{}\n",
+                        stats.n,
+                        stats.min,
+                        stats.max,
+                        stats.mean,
+                        stats.max - stats.min
+                    ));
+                }
+                doc.notice = None;
+                doc.output = Some(text);
+            },
+        ));
+        if c.tools && !c.configure {
+            body = body.child(bar);
+        }
+        if let Some(cells) = tools {
+            let viewport = if c.selection.is_some() {
+                metric_row().child(if en { "Viewport" } else { "视窗" })
+            } else {
+                metric_row()
+            };
+            body = body.child(
+                details
+                    .append(viewport, cells, t.ink_muted)
+                    .id(SharedString::from(format!("{tag}-tools-stats")))
+                    .overflow_x_scroll(),
+            );
+        }
+        if c.offsets {
+            let editing = w
+                .editor
+                .is_some_and(|edit| edit.chart == id && edit.col == col);
+            let description = offset_description(c.number, name, axis, line.delta, en);
+            let hint = |zh, english| format!("{description} · {}", if en { english } else { zh });
+            let mut editrow = action_group()
+                .w(px(210.))
+                .h(px(28.))
+                .gap(px(2.))
+                .pl(px(4.))
+                .border_l_1()
+                .border_color(rgb(t.line))
+                .child(
+                    div()
+                        .w(px(42.))
+                        .flex_none()
+                        .truncate()
+                        .text_size(px(11.))
+                        .text_color(rgb(color))
+                        .child(name.clone()),
+                )
+                .child(
+                    described(
+                        button(&format!("{tag}-minus"), "−", cx, move |w, win, cx| {
+                            w.bump(id, col, -1, win, cx)
+                        }),
+                        hint("减小偏移", "Decrease offset"),
+                    )
+                    .w(px(26.))
+                    .flex_none(),
+                );
+            if editing {
+                editrow = editrow.child(
+                    div()
+                        .w(px(58.))
+                        .flex_none()
+                        .capture_key_down(cx.listener(move |app, e: &KeyDownEvent, win, cx| {
+                            let w = &mut app.plot_workspace;
+                            let Some(edit) = w.editor else { return };
+                            match e.keystroke.key.as_str() {
+                                "up" | "down" => {
+                                    let sign = if e.keystroke.key == "up" { 1 } else { -1 };
+                                    w.bump(
+                                        id,
+                                        col,
+                                        if e.keystroke.modifiers.shift {
+                                            sign * 10
+                                        } else {
+                                            sign
+                                        },
+                                        win,
+                                        cx,
+                                    );
+                                }
+                                "escape" => {
+                                    let doc = w.current_mut().unwrap();
+                                    if let Some(l) =
+                                        doc.charts[id].lines.iter_mut().find(|l| l.col == col)
+                                    {
+                                        l.delta = edit.original;
+                                    }
+                                    w.editor = None;
+                                    w.error = None;
+                                }
+                                _ => return,
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
+                        .child(
+                            Input::new(&w.offset)
+                                .aria_label(description.clone())
+                                .with_size(Size::Small),
+                        ),
+                );
+            } else {
+                editrow = editrow.child(
+                    div()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(t.line))
+                        .bg(rgb(t.surface))
+                        .w(px(58.))
+                        .flex_none()
+                        .overflow_hidden()
+                        .text_center()
+                        .child(
+                            described(
+                                button(
+                                    &format!("{tag}-edit"),
+                                    axis.amount(line.delta),
+                                    cx,
+                                    move |w, win, cx| w.begin_edit(id, col, win, cx),
+                                ),
+                                hint("编辑偏移，正值右移", "Edit offset; positive shifts right"),
+                            )
+                            .w_full()
+                            .px(px(2.))
+                            .truncate(),
+                        ),
+                );
+            }
+            editrow = editrow.child(
+                described(
+                    button(&format!("{tag}-plus"), "+", cx, move |w, win, cx| {
+                        w.bump(id, col, 1, win, cx)
+                    }),
+                    hint("增大偏移", "Increase offset"),
+                )
+                .w(px(26.))
+                .flex_none(),
+            );
+            if let Axis::Regular { hz } = axis {
+                let ms = concise(line.delta as f64 * 1000. / hz);
+                editrow = editrow.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgb(t.accent))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(format!("{ms} ms")),
+                );
+            }
+            if editing && let Some(error) = &w.error {
+                adjustment_error = Some(format!("{name}: {}", status(error, en)));
+            }
+            adjustments = adjustments.child(editrow);
+        }
+    }
+    if c.offsets {
+        let offset_actions = action_group().child(
+            button(
+                &format!("{prefix}-reset"),
+                if en { "Zero" } else { "归零" },
+                cx,
+                move |w, _, _| {
+                    w.editor = None;
+                    w.error = None;
+                    if let Some(doc) = w.current_mut() {
+                        for l in &mut doc.charts[id].lines {
+                            l.delta = 0;
+                        }
+                        doc.output = None;
+                    }
+                },
+            )
+            .with_size(Size::Small),
+        );
+        body = body.child(
+            offset_panel
+                .child(
+                    offset_rail.child(
+                        offset_actions.child(
+                            button(
+                                &format!("{prefix}-collapse-offset"),
+                                if en { "Collapse" } else { "收起" },
+                                cx,
+                                move |w, _, _| {
+                                    w.editor = None;
+                                    w.error = None;
+                                    if let Some(doc) = w.current_mut() {
+                                        doc.charts[id].offsets = false;
+                                    }
+                                },
+                            )
+                            .with_size(Size::Small)
+                            .primary(),
+                        ),
+                    ),
+                )
+                .child(adjustments),
+        );
+        if let Some(error) = adjustment_error {
+            body = body.child(div().text_color(rgb(t.danger)).child(error));
+        }
+    }
+    body.child(legend)
+        .child(plot_frame(d, id, w, t, en, cx))
+        .into_any_element()
+}
+pub fn render(
+    context: &PageContext<'_>,
+    _y: &YRangeInputs<'_>,
+    w: &PlotWorkspace,
+    cx: &mut Cx<'_>,
+) -> AnyElement {
+    let t = context.tokens;
+    let en = context.language == janus_services::Language::English;
+    let mut root = div()
+        .id(if w.current().is_some_and(|doc| doc.draft.is_some()) {
+            "plot-draft-scroll"
+        } else if w.current().is_some() {
+            "plot-scroll"
+        } else {
+            "plot-source-scroll"
+        })
+        .size_full()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .px(px(12.))
+        .py_2()
+        .text_color(rgb(t.ink));
+    let Some(d) = w.current() else {
+        return root.child(source_page(w, t, en, cx)).into_any_element();
+    };
+    let source_actions = if let Some(u) = &w.uart {
+        action_group().child(hardware::selector(u, en, cx))
+    } else {
+        action_group()
+            .child(button(
+                "switch-source",
+                if en { "Sources" } else { "切换数据源" },
+                cx,
+                |w, _, _| {
+                    w.entry = SourcePage::Choose;
+                    w.select_tab(0)
+                },
+            ))
+            .child(button(
+                "open-file",
+                if en { "Open file" } else { "打开文件" },
+                cx,
+                |w, window, cx| w.choose_csv(window, cx),
+            ))
+    };
+    let mut header = toolbar()
+        .pb_2()
+        .border_b_1()
+        .border_color(rgb(t.line))
+        .child(source_actions);
+    let mut details = toolbar().text_size(px(11.)).text_color(rgb(t.ink_muted));
+    if let Some(u) = &w.uart {
+        details = details.child(format!(
+            "{} · PlainText · {}   {} {}",
+            u.port,
+            u.name,
+            if en { "Latest" } else { "最新" },
+            d.data.values[0]
+                .last()
+                .copied()
+                .flatten()
+                .map(concise)
+                .unwrap_or_default()
+        ));
+    }
+    if let Some((title, _)) = w.csv.documents.get(&w.active) {
+        header = header.child(
+            div()
+                .flex_1()
+                .min_w(px(80.))
+                .truncate()
+                .text_size(px(11.))
+                .text_color(rgb(t.ink_muted))
+                .child(title.chars().take(28).collect::<String>()),
+        );
+    }
+    if let Some(source) = &d.source {
+        let identity = format!(
+            "{} · {} · r{}",
+            source.endpoint,
+            protocol_source::output(source),
+            source.revision
+        );
+        details = details
+            .child(choices::binding_details(source, en))
+            .child(div().flex_1().min_w(px(96.)).truncate().child(identity));
+    }
+    if w.active == LIVE_TAB
+        && w.parity_sources.is_none()
+        && let Some(source) = d.source.as_ref()
+        && let Some(target) = protocol_source::binding_target(source)
+    {
+        let expected = source.clone();
+        let action = match (d.stale, en) {
+            (true, true) => "Review binding",
+            (true, false) => "核对绑定",
+            (false, true) => "View binding",
+            (false, false) => "查看绑定",
+        };
+        details = details.child(
+            Button::new("plot-live-review-source")
+                .link()
+                .label(action)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    let workspace = &app.plot_workspace;
+                    if workspace.active == LIVE_TAB
+                        && workspace.current().and_then(|doc| doc.source.as_ref())
+                            == Some(&expected)
+                        && app.protocol_panel.inspect_from_plot(target)
+                    {
+                        app.goto(crate::Route::Protocols);
+                        cx.notify();
+                    }
+                })),
+        );
+    }
+    if d.stale {
+        header = header.child(div().text_color(rgb(t.danger)).child(label(if en {
+            "Binding changed · view frozen"
+        } else {
+            "绑定已变更 · 视图已冻结"
+        })));
+    } else if w.active == LIVE_TAB {
+        let (tone, state, action, hint) = match (d.paused, en) {
+            (true, true) => (
+                crate::ui::BadgeTone::Warn,
+                "Paused",
+                "Resume",
+                "Resume at the newest buffered sample",
+            ),
+            (true, false) => (
+                crate::ui::BadgeTone::Warn,
+                "已暂停",
+                "继续",
+                "恢复到最新缓存样本",
+            ),
+            (false, true) => (
+                crate::ui::BadgeTone::Ok,
+                "Live",
+                "Pause",
+                "Freeze the view while buffering incoming samples",
+            ),
+            (false, false) => (
+                crate::ui::BadgeTone::Ok,
+                "实时",
+                "暂停",
+                "冻结当前视图，继续缓存新样本",
+            ),
+        };
+        let mut transport = action_group()
+            .child(crate::ui::badge(&t, tone, state))
+            .child(
+                button("pause", action, cx, |w, _, _| {
+                    if let Some(doc) = w.current_mut() {
+                        doc.toggle_live_pause();
+                    }
+                })
+                .tooltip(hint),
+            );
+        if !d.follow && !d.paused {
+            transport = transport.child(button(
+                "follow",
+                if en { "Follow latest" } else { "跟随最新" },
+                cx,
+                |w, _, _| {
+                    if let Some(doc) = w.current_mut() {
+                        doc.latest();
+                    }
+                },
+            ));
+        }
+        header = header.child(transport);
+    }
+    if let Some((skip, header_enabled)) = d.import {
+        let axis_caption = match d.data.axis {
+            Axis::Regular { hz } => format!("{} Hz", concise(hz)),
+            Axis::Time { unix: true, .. } => "Timestamp · UTC".into(),
+            Axis::Time { .. } => "Time · s".into(),
+            Axis::Index => {
+                if en {
+                    "Row index".to_owned()
+                } else {
+                    "行号".to_owned()
+                }
+            }
+        };
+        let header_caption = match (en, header_enabled) {
+            (true, true) => "Header",
+            (true, false) => "No header",
+            (false, true) => "含表头",
+            (false, false) => "无表头",
+        };
+        let mut import = action_group();
+        for (i, title) in [
+            if en {
+                format!("Rate  {axis_caption}")
+            } else {
+                format!("采样  {axis_caption}")
+            },
+            if en {
+                format!("Skip {skip}")
+            } else {
+                format!("跳过 {skip} 行")
+            },
+            header_caption.to_owned(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            import = import.child(
+                button(&format!("edit-csv-{i}"), title, cx, move |w, win, cx| {
+                    w.edit_draft(i, win, cx)
+                })
+                .tooltip(if en {
+                    "Edit an import draft, preserving this chart"
+                } else {
+                    "编辑导入草稿，原图保持不变"
+                }),
+            );
+        }
+        details = details.child(import);
+    }
+    let mut playback = toolbar();
+    if w.csv.documents.contains_key(&w.active) {
+        if d.time_base().is_some() {
+            header = header.child(button(
+                "playback-toggle",
+                if en { "Playback" } else { "回放" },
+                cx,
+                |w, _, _| {
+                    if let Some(doc) = w.current_mut() {
+                        doc.playback_tools = !doc.playback_tools;
+                    }
+                },
+            ));
+            playback = playback
+                .child(
+                    action_group()
+                        .child(button("seek-back", "−1 s", cx, |w, _, _| {
+                            if let Some(d) = w.current_mut() {
+                                d.seek(d.elapsed - 1.)
+                            }
+                        }))
+                        .child(label(format!("{:.2} s", d.elapsed)))
+                        .child(button("seek-forward", "+1 s", cx, |w, _, _| {
+                            if let Some(d) = w.current_mut() {
+                                d.seek(d.elapsed + 1.)
+                            }
+                        })),
+                )
+                .child(
+                    action_group()
+                        .child(button(
+                            "play",
+                            if d.running {
+                                if en { "Pause" } else { "暂停" }
+                            } else {
+                                if en { "Play" } else { "回放" }
+                            },
+                            cx,
+                            |w, _, cx| w.play(cx),
+                        ))
+                        .child(button(
+                            "stop",
+                            if en { "Stop" } else { "停止" },
+                            cx,
+                            |w, _, _| {
+                                if let Some(doc) = w.current_mut() {
+                                    doc.stop()
+                                }
+                            },
+                        )),
+                )
+                .child(
+                    action_group()
+                        .child(choices::speed(d.speed, w.active, en, cx))
+                        .child(button(
+                            "loop",
+                            if d.repeat {
+                                if en { "Loop on" } else { "循环 · 开" }
+                            } else {
+                                if en { "Loop off" } else { "循环 · 关" }
+                            },
+                            cx,
+                            |w, _, _| {
+                                if let Some(doc) = w.current_mut() {
+                                    doc.repeat = !doc.repeat
+                                }
+                            },
+                        )),
+                );
+        } else {
+            details = details.child(label(if en {
+                "Row index · Set a sample rate to play"
+            } else {
+                "行号轴 · 设置采样率后可回放"
+            }))
+        }
+    }
+    let zooming = d.charts.iter().all(|chart| chart.box_zoom);
+    header = header.child(
+        action_group()
+            .child(button(
+                "workspace-zoom",
+                match (zooming, en) {
+                    (true, true) => "Pan",
+                    (true, false) => "平移模式",
+                    (false, true) => "Box zoom",
+                    (false, false) => "区间放大",
+                },
+                cx,
+                move |w, _, _| {
+                    if let Some(doc) = w.current_mut() {
+                        for chart in &mut doc.charts {
+                            chart.box_zoom = !zooming;
+                        }
+                    }
+                },
+            ))
+            .child(button(
+                "workspace-reset",
+                if en { "Reset" } else { "复位" },
+                cx,
+                |w, _, _| {
+                    w.fixed_editor = None;
+                    if let Some(doc) = w.current_mut() {
+                        doc.reset_viewports();
+                    }
+                },
+            )),
+    );
+    let link_name = if en { "Link X" } else { "联动 X 轴" };
+    let stats_name = if en { "Statistics" } else { "显示统计" };
+    let link = Switch::new("plot-link")
+        .with_size(Size::Small)
+        .checked(d.linked)
+        .label(link_name)
+        .accessibility_label(link_name)
+        .on_change(cx.listener(|app, v: &bool, _, cx| {
+            if let Some(doc) = app.plot_workspace.current_mut() {
+                doc.set_linked(*v);
+                cx.notify();
+            }
+        }));
+    // Keep both switches on the settings row, leaving room for Add chart.
+    details = details.child(link).child(
+        Switch::new("plot-stats")
+            .with_size(Size::Small)
+            .checked(d.show_stats)
+            .label(stats_name)
+            .accessibility_label(stats_name)
+            .on_change(cx.listener(|app, v: &bool, _, cx| {
+                if let Some(doc) = app.plot_workspace.current_mut() {
+                    doc.show_stats = *v;
+                    cx.notify();
+                }
+            })),
+    );
+    header = header.child(button(
+        "add-chart",
+        if en { "Add chart" } else { "添加图表" },
+        cx,
+        |w, _, _| {
+            w.editor = None;
+            w.fixed_editor = None;
+            w.error = None;
+            if let Some(doc) = w.current_mut() {
+                doc.begin_chart();
+            }
+        },
+    ));
+    root = root.child(header.flex_none()).child(details.flex_none());
+    if d.playback_tools || d.running {
+        root = root.child(playback.flex_none());
+    }
+    if let Some(msg) = &d.notice {
+        root = root.child(label(status(msg, en)));
+    }
+    if let Some(error) = &w.error {
+        root = root.child(
+            div()
+                .text_color(rgb(t.danger))
+                .child(label(status(error, en))),
+        );
+    }
+    if let Some(draft) = &d.draft {
+        return root
+            .child(add_chart::panel(d, draft, w.active, t, en, cx))
+            .into_any_element();
+    }
+    // Separate the draft scroll from the per-document chart viewport. Reveal once
+    // on commit, accounting for optional rows and an open CSV snapshot below it.
+    root = root.track_scroll(&d.chart_scroll);
+    if let Some(index) = d.reveal_chart.take() {
+        let prior = 2
+            + usize::from(d.playback_tools || d.running)
+            + usize::from(d.notice.is_some())
+            + usize::from(w.error.is_some());
+        d.chart_scroll.scroll_to_item(prior + index);
+    }
+    for id in 0..d.charts.len() {
+        root = root.child(render_chart(id, d, w, t, en, cx));
+    }
+    if let Some(output) = &d.output {
+        root = root.child(
+            card(t)
+                .child(label(format!(
+                    "{} · {} {}",
+                    if en { "CSV snapshot" } else { "CSV 快照" },
+                    output.len(),
+                    if en { "bytes" } else { "字节" }
+                )))
+                .child(
+                    row()
+                        .child(button(
+                            "save-csv",
+                            if en {
+                                "Save CSV as…"
+                            } else {
+                                "另存 CSV…"
+                            },
+                            cx,
+                            |w, _, cx| {
+                                if let Some(text) = w.current().and_then(|d| d.output.clone()) {
+                                    w.save(Export::Csv(text), cx);
+                                }
+                            },
+                        ))
+                        .child(button(
+                            "close-preview",
+                            if en { "Close snapshot" } else { "关闭快照" },
+                            cx,
+                            |w, _, _| {
+                                if let Some(d) = w.current_mut() {
+                                    d.output = None;
+                                }
+                            },
+                        )),
+                )
+                .child(label(output.lines().take(6).collect::<Vec<_>>().join("\n"))),
+        );
+    }
+    root.into_any_element()
+}
+
+#[cfg(test)]
+mod csv_tab_tests {
+    #[test]
+    fn example_reuses_edited_tab_without_replacing_other_documents() {
+        let mut tabs = CsvTabs::default();
+        let defaults = Defaults {
+            skip: 0,
+            header: false,
+            stats: true,
+            linked: true,
+            window: 30,
+        };
+        let other = tabs
+            .insert(
+                "Optical · Demo.csv".into(),
+                Import::sample().parse().unwrap(),
+            )
+            .unwrap();
+        let id = tabs.example(defaults).unwrap();
+        assert_ne!(id, other);
+        let doc = &mut tabs.documents.get_mut(&id).unwrap().1;
+        assert!(doc.is_example && doc.show_stats && doc.original_file.is_some());
+        assert_eq!(doc.import, Some((2, true)));
+        doc.seconds = 17;
+        assert_eq!(tabs.example(defaults), Ok(id));
+        assert_eq!(tabs.documents[&id].1.seconds, 17);
+        assert_eq!(tabs.documents.len(), 2);
+        assert!(!tabs.documents[&other].1.is_example);
+    }
+
+    use super::*;
+
+    #[test]
+    fn offset_names_track_the_chart_channel_and_live_value() {
+        let axis = Axis::Regular { hz: 100. };
+        assert_eq!(
+            offset_description(1, "Green", &axis, 8, false),
+            "图 1 · Green · X 偏移：8 点 (80 ms)"
+        );
+        assert_eq!(
+            offset_description(2, "Blue", &axis, -8, true),
+            "Fig. 2 · Blue · X offset: -8 samples (-80 ms)"
+        );
+        assert_eq!(
+            offset_description(3, "Blue", &Axis::Index, 0, true),
+            "Fig. 3 · Blue · X offset: 0 rows"
+        );
+    }
+
+    #[test]
+    fn metric_columns_keep_shared_edges_and_breaks_for_four_traces() {
+        let traces = [
+            Stats {
+                n: 1,
+                min: 0.,
+                max: 0.,
+                mean: 0.,
+            },
+            Stats {
+                n: 123_456_789,
+                min: -99.999,
+                max: 9999.9,
+                mean: 0.123,
+            },
+            Stats {
+                n: 345,
+                min: -1.2e-300,
+                max: 1.9e110,
+                mean: 1.0e101,
+            },
+            Stats::default(),
+        ];
+        let grid = MetricGrid::new(123_456_789);
+        for en in [true, false] {
+            for trace in traces {
+                let cells = metric_cells(trace, en);
+                // Model the fixed nonshrinking flex items after the trace toggle.
+                for available in [320., 880.] {
+                    let mut x = 72.;
+                    let edges = std::array::from_fn::<_, 5, _>(|i| {
+                        let width = grid.width(i);
+                        let (caption, value) = &cells[i];
+                        let label = if i == 0 { 8. } else { 22. };
+                        assert!(!caption.is_empty());
+                        assert!(label + value.chars().count() as f32 * 6.6 <= width);
+                        if x + width > available {
+                            x = 0.;
+                        }
+                        let left = x;
+                        x += width + 8.;
+                        (left, left + width)
+                    });
+                    assert_eq!(edges[0], (72., 142.5));
+                    assert_eq!(edges[1], (150.5, 235.));
+                    if available == 320. {
+                        assert_eq!(edges[2..], [(0., 84.5), (92.5, 177.), (185., 269.5)]);
+                    } else {
+                        assert_eq!(edges[2..], [(243., 327.5), (335.5, 420.), (428., 512.5)]);
+                    }
+                }
+            }
+        }
+        let mut details = grid;
+        let short = details.detail(traces[0], true);
+        let long = details.detail(traces[2], true);
+        assert_eq!(short[3].1, "0.000");
+        assert_eq!(long[2].1, format!("{:.3}", traces[2].max));
+        assert!(details.width(2) > grid.width(2));
+    }
+
+    #[test]
+    fn trace_cells_keep_count_and_diff_for_regular_long_and_empty_ranges() {
+        let cells = metric_cells(
+            Stats {
+                n: 960,
+                min: -1.25,
+                max: 66.125,
+                mean: 32.5,
+            },
+            false,
+        );
+        assert_eq!(
+            cells,
+            [
+                ("n", "960"),
+                ("最小", "-1.25"),
+                ("最大", "66.125"),
+                ("均值", "32.5"),
+                ("Diff", "67.375")
+            ]
+            .map(|(k, v)| (k, v.to_owned()))
+        );
+        let signed = metric_cells(
+            Stats {
+                n: 600,
+                min: -1.,
+                max: 1.,
+                mean: 0.,
+            },
+            true,
+        );
+        assert_eq!(signed.map(|(_, value)| value), ["600", "-1", "1", "0", "2"]);
+        let long = metric_cells(
+            Stats {
+                n: 123_456_789,
+                min: -1.25e110,
+                max: 1.25e110,
+                mean: -0.001,
+            },
+            true,
+        );
+        assert_eq!(long[0].1, "123456789");
+        assert_eq!(long[3], ("Avg", "-0.001".to_owned()));
+        assert_eq!(long[4], ("Diff", "2.5e110".to_owned()));
+        let empty = metric_cells(Stats::default(), false);
+        assert_eq!(empty[0].1, "0");
+        assert!(empty[1..].iter().all(|(_, v)| v == "—"));
+    }
+
+    #[test]
+    fn stream_tab_keeps_identity_and_only_freezes_for_stale_bindings() {
+        let mut doc = Document::live();
+        let id = LIVE_TAB as u64;
+        assert_eq!(stream_tab(&doc, true), (id, "Live · Mock".into()));
+        doc.paused = true;
+        assert_eq!(stream_tab(&doc, true), (id, "Live · Mock".into()));
+        assert_eq!(stream_tab(&doc, false), (id, "实时 · Mock".into()));
+        doc.stale = true;
+        assert_eq!(stream_tab(&doc, true), (id, "Frozen · Mock".into()));
+        assert_eq!(stream_tab(&doc, false), (id, "已冻结 · Mock".into()));
+    }
+
+    #[test]
+    fn live_units_belong_to_the_captured_field_not_to_csv_names() {
+        let mut d = Document::live();
+        for (field, unit) in [("temp", "°C"), ("hr", "bpm"), ("voltage", "V")] {
+            d.data.names[0] = field.into();
+            d.source.as_mut().unwrap().channel = field.into();
+            let label = format!("{field} [{unit}]");
+            assert_eq!(trace_label(&d, 0, 16), label);
+            assert_eq!(axis_unit(&d, &d.charts[0]), Some(unit));
+            assert!(title_for_chart(&d, 0, true).ends_with(&label));
+            assert!(title_for_chart(&d, 0, false).ends_with(&label));
+            assert_eq!(d.data.names[0], field);
+        }
+        d.data.names[0] = "temp".into();
+        assert_eq!(axis_unit(&d, &d.charts[0]), None);
+        d.source.as_mut().unwrap().channel = "future".into();
+        d.data.names[0] = "future".into();
+        assert_eq!(trace_label(&d, 0, 16), "future");
+        assert_eq!(axis_unit(&d, &d.charts[0]), None);
+        d.source = None;
+        d.data.names[0] = "temp".into();
+        assert_eq!(trace_label(&d, 0, 16), "temp");
+        assert_eq!(axis_unit(&d, &d.charts[0]), None);
+        assert_eq!(title_for_chart(&d, 0, true), "Chart 1  temp");
+    }
+
+    #[test]
+    fn scope_units_and_reset_are_local_to_the_active_dataset() {
+        let mut d = Document::build(Import::sample().parse().unwrap());
+        assert_eq!(axis_unit(&d, &d.charts[0]), None);
+        d.is_example = true;
+        assert_eq!(axis_unit(&d, &d.charts[0]), Some("ADC"));
+        assert_eq!(axis_unit(&d, &d.charts[1]), Some("g"));
+        d.charts[0].lines[0].delta = 8;
+        d.charts[0].range = (1, 40);
+        d.charts[1].box_zoom = true;
+        d.reset_viewports();
+        assert_eq!(d.charts[0].range, d.data.extent());
+        assert_eq!(d.charts[0].lines[0].delta, 8);
+        assert!(!d.charts[1].box_zoom);
+    }
+    #[test]
+    fn x_ticks_match_projected_samples_and_label_anchors() {
+        let axis = Axis::Regular { hz: 100. };
+        let ticks = x_ticks(&axis, (100, 300));
+        assert_eq!(ticks[1], (133, 0.165));
+        assert_eq!(tick_label(&axis, ticks[1].0), "1.33s");
+        assert_eq!(ticks[3], (200, 0.5));
+        assert_eq!(ticks.last(), Some(&(300, 1.)));
+        let indexed = x_ticks(&Axis::Index, (0, 600));
+        assert_eq!(indexed[1], (100, 1. / 6.));
+        assert_eq!(tick_label(&Axis::Index, indexed[1].0), "100");
+        let tiny = x_ticks(&Axis::Index, (-1, 1));
+        assert_eq!(tiny, [(-1, 0.), (0, 0.5), (1, 1.)]);
+        for positions in [ticks, indexed, tiny, x_ticks(&Axis::Index, (1, 8))] {
+            let mut prev_end = 0.;
+            for (i, &(_, f)) in positions.iter().enumerate() {
+                let (start, width) = tick_slot(&positions, i);
+                assert!(start >= prev_end - 1e-6 && width > 0.);
+                if i == 0 {
+                    assert_eq!(start, 0.);
+                } else if i + 1 == positions.len() {
+                    assert_eq!(start + width, 1.);
+                } else {
+                    assert!((start + width / 2. - f).abs() < 1e-6);
+                }
+                prev_end = start + width;
+            }
+        }
+    }
+
+    #[test]
+    fn ticks_preserve_units_and_demo_charts_are_distinct() {
+        let doc = Document::build(Import::sample().parse().unwrap());
+        assert_eq!(title_for_chart(&doc, 0, false), "图 1  光学信号");
+        assert_eq!(title_for_chart(&doc, 1, false), "图 2  三轴加速度");
+        assert_eq!(tick_label(&Axis::Index, 10), "10");
+        assert_eq!(tick_label(&Axis::Regular { hz: 100. }, 10), "0.1s");
+        assert_eq!(concise(0.), "0");
+    }
+    #[test]
+    fn removing_first_chart_preserves_its_sibling_and_next_draft_number() {
+        let mut doc = Document::build(Import::sample().parse().unwrap());
+        doc.charts[1].height = 285.;
+        doc.charts[1].lines[0].delta = 17;
+        doc.charts.remove(0);
+        assert_eq!(title_for_chart(&doc, 0, true), "Chart 2  Acceleration");
+        assert!(doc.begin_chart());
+        assert_eq!(doc.draft.as_ref().unwrap().number, 3);
+        doc.draft.as_mut().unwrap().assign(4);
+        assert!(doc.commit_chart());
+        assert_eq!(doc.charts[0].height, 285.);
+        assert_eq!(doc.charts[0].lines[0].delta, 17);
+        assert_eq!(doc.charts[1].lines[0].delta, 0);
+        assert_eq!(doc.charts[1].number, 3);
+        assert_eq!(doc.reveal_chart.get(), Some(1));
+    }
+    #[test]
+    fn legend_switches_scope_per_chart_and_respects_statistics_toggle() {
+        let mut doc = Document::build(Import::sample().parse().unwrap());
+        doc.show_stats = true;
+        doc.charts[0].edit(&doc.data.axis, 0, "8").unwrap();
+        doc.charts[0].selection = Some((100, 102));
+        let read = |d: &Document, i: usize| legend_stats(d, &d.charts[i], &d.charts[i].lines[0]);
+        let col = doc.charts[0].lines[0].col;
+        doc.data.values[col][92..95].copy_from_slice(&[Some(7.), Some(110.), Some(3.)]);
+        let stats = read(&doc, 0).unwrap();
+        assert_eq!((stats.n, stats.min, stats.max), (2, 7., 110.));
+        assert!(read(&doc, 1).unwrap().n > 2);
+        doc.show_stats = false;
+        assert!(read(&doc, 0).is_none());
+        doc.show_stats = true;
+        doc.charts[0].selection = None;
+        assert!(read(&doc, 0).unwrap().n > 2);
+        doc.charts[0].lines[0].visible = false;
+        assert!(read(&doc, 0).is_none());
+    }
+
+    #[test]
+    fn cursor_measurement_is_signed_offset_aware_and_not_peak_to_peak() {
+        let mut doc = Document::build(Import::sample().parse().unwrap());
+        doc.is_example = true;
+        doc.charts[0].edit(&doc.data.axis, 0, "8").unwrap();
+        let c = &doc.charts[0];
+        let line = &c.lines[0];
+        let values = &mut doc.data.values[line.col];
+        values[92..95].copy_from_slice(&[Some(7.), Some(110.), Some(3.)]);
+        assert_eq!(cursor_delta(&doc.data, line, (100, 102)), Some(-4.));
+        assert!(measurement(&doc, c, line, (100, 102)).ends_with("ΔY -4 ADC"));
+        assert_eq!(cursor_delta(&doc.data, line, (0, 102)), None);
+        let second = &doc.charts[1];
+        assert!(measurement(&doc, second, &second.lines[0], (100, 102)).ends_with(" g"));
+        doc.data.names[line.col] = "Probe [mV]".into();
+        let mixed = measurement(&doc, c, line, (100, 102));
+        assert!(mixed == "ΔY -4 mV");
+        doc.data.values[line.col][94] = None;
+        assert_eq!(cursor_delta(&doc.data, line, (100, 102)), None);
+        doc.data.values[line.col][92] = Some(-f64::MAX);
+        doc.data.values[line.col][94] = Some(f64::MAX);
+        assert_eq!(cursor_delta(&doc.data, line, (100, 102)), None);
+    }
+
+    #[test]
+    fn hover_keeps_raw_precision_and_source_position_after_live_offset() {
+        let mut doc = Document::build(Import::sample().parse().unwrap());
+        doc.charts[0].edit(&doc.data.axis, 0, "8").unwrap();
+        let line = &doc.charts[0].lines[0];
+        let stamp = doc.data.axis.display(doc.data.x[92]);
+        for v in [12345.6789012345, -1.234567890123e-25, f64::MAX] {
+            doc.data.values[line.col][92] = Some(v);
+            let text = hover_sample(&doc.data, line, 100);
+            assert_eq!(
+                text.split_whitespace().next().unwrap().parse::<f64>(),
+                Ok(v)
+            );
+            assert!(text.ends_with(&stamp));
+        }
+        doc.data.values[line.col][92] = None;
+        assert_eq!(
+            hover_sample(&doc.data, line, 100),
+            format!("\u{2014}   \u{00b7}   {stamp}")
+        );
+        assert_eq!(hover_sample(&doc.data, line, 0), "\u{2014}");
+    }
+    #[test]
+    fn aligned_fixture_uses_shifted_sample_for_hover_and_visible_stats() {
+        let data = Import::sample().parse().unwrap();
+        let mut doc = Document::build(data);
+        doc.charts[0].edit(&doc.data.axis, 0, "8").unwrap();
+        let delta = doc.charts[0].lines[0].delta;
+        assert_eq!(doc.data.nearest(100, delta), Some(92));
+        assert_eq!(
+            doc.data.window(0, (100, 101), delta).stats.mean,
+            doc.data.values[0][92].unwrap()
+        );
+        assert_eq!(doc.charts[1].lines[0].delta, 0);
+    }
+    #[test]
+    fn reimport_preview_never_mutates_the_committed_chart() {
+        let file = Import::sample();
+        let mut doc = Document::build(file.parse().unwrap());
+        doc.original_file = Some(file.clone());
+        doc.charts[0].lines[0].delta = 8;
+        doc.charts[0].range = (4, 50);
+        let mut draft = doc.original_file.clone().unwrap();
+        draft.rate = "25".into();
+        draft.header = false;
+        assert!(draft.parse().is_err());
+        draft.header = true;
+        let updated = draft.parse().unwrap();
+        assert_eq!(updated.axis, Axis::Regular { hz: 25. });
+        assert_eq!(doc.data.axis, Axis::Regular { hz: 100. });
+        assert_eq!(doc.charts[0].range, (4, 50));
+        assert_eq!(doc.charts[0].lines[0].delta, 8);
+        assert_eq!(doc.original_file, Some(file));
+    }
+    #[test]
+    fn csv_issues_localize_on_render_without_changing_the_source_location() {
+        for (csv, zh, en) in [
+            (
+                "time,IR,Red\n0,1,2\n1,bad,3",
+                "第 4 行第 2 列：无效数值",
+                "Row 4, column 2: invalid number",
+            ),
+            (
+                "time,IR\n2,1\n1,2",
+                "第 4 行第 1 列：时间倒序",
+                "Row 4, column 1: time went backwards",
+            ),
+            (
+                "time,IR\n1",
+                "第 3 行：需要 2 列，实际 1 列",
+                "Row 3: expected 2 columns, found 1",
+            ),
+            (
+                "IR,ir\n1,2",
+                "第 2 行第 2 列：列名为空或重复",
+                "Row 2, column 2: empty or duplicate name",
+            ),
+            (
+                "A,B\n1,2\"",
+                "第 3 行：引号位置无效",
+                "Row 3: misplaced quote",
+            ),
+            (
+                "A,B\n1,\"2\n3",
+                "第 3 行：引号未闭合",
+                "Row 3: unclosed quote",
+            ),
+            (
+                "\"A\nB\",C\r\n1,NaN",
+                "第 4 行第 2 列：无效数值",
+                "Row 4, column 2: invalid number",
+            ),
+        ] {
+            let mut file = Import::picked(format!("metadata\r\n{csv}"));
+            file.skip = "1".into();
+            file.allow_na = true;
+            let issue = parse_preview(&file).0.unwrap_err();
+            assert_eq!(csv_status(&issue, false), zh);
+            assert_eq!(csv_status(&issue, true), en);
+        }
+    }
+
+    #[test]
+    fn csv_options_show_localized_errors_and_never_commit_invalid_data() {
+        let mut file = Import::picked("time,IR\n1,2".into());
+        file.columns = "2,2".into();
+        let error = file.parse().unwrap_err();
+        assert_eq!(
+            csv_status(&error, true),
+            "Column 2 is repeated or used for time"
+        );
+        assert_eq!(csv_status(&error, false), "第 2 列重复或已用作时间列");
+        file.time_column = Some(2);
+        let mut preview = Preview::default();
+        preview.resolve(preview.revision, file.parse());
+        let error = preview.error.as_ref().unwrap();
+        assert_eq!(csv_status(error, true), "Time column out of range");
+        assert_eq!(csv_status(error, false), "时间列超出范围");
+        assert!(preview.take().is_none());
+    }
+
+    #[test]
+    fn metadata_recovery_is_opt_in_and_validates_the_entire_file() {
+        let mut file = Import::sample();
+        file.skip = "0".into();
+        let (result, suggestion) = parse_preview(&file);
+        assert_eq!(result.unwrap_err(), CsvIssue::InvalidNumber(2, 1));
+        assert_eq!(suggestion, Some(2));
+        assert_eq!(file.skip, "0");
+        file.skip = suggestion.unwrap().to_string();
+        let (data, suggestion) = parse_preview(&file);
+        assert_eq!(suggestion, None);
+        let data = data.unwrap();
+        assert_eq!(data.x.len(), 600);
+        assert_eq!(preview_axis(&data.axis, true), "Seconds (sample rate)");
+        assert_eq!(preview_axis(&Axis::Index, true), "Row index");
+        assert_eq!(
+            preview_axis(
+                &Axis::Time {
+                    unix: true,
+                    quantum: 1
+                },
+                true
+            ),
+            "UTC"
+        );
+        file.skip = "0".into();
+        file.header = false;
+        assert_eq!(parse_preview(&file).1, None);
+        file.header = true;
+        file.raw.push_str("bad,1,2,3,4,5,6");
+        assert_eq!(parse_preview(&file).1, None);
+        for prefix in [
+            "a,b\n1,2\nbad,row",
+            "42",
+            "title\nold,header",
+            "title\na,a",
+            "title\n1,2",
+        ] {
+            let file = Import::picked(format!("{prefix}\nx,y\n1,2\n3,4"));
+            assert_eq!(parse_preview(&file).1, None);
+        }
+    }
+    #[test]
+    fn source_mapping_uses_physical_columns() {
+        let mut file = Import::picked("meta\n\"A,B\",IR,Red\n1,N/A,4".into());
+        file.skip = " 1 ".into();
+        assert_eq!(source_fields(&file).unwrap(), ["A,B", "IR", "Red"]);
+        assert_eq!(csv_location(&file.parse().unwrap_err()), Some((3, 2)));
+        file.header = false;
+        file.raw = "meta\n1,2,3\n4,5,6".into();
+        assert_eq!(source_fields(&file).unwrap().len(), 3);
+        assert_eq!(raw_preview(&file)[1], (2, "1,2,3"));
+        file.raw = "meta\n\"x\ny\",2,3".into();
+        assert!(source_fields(&file).is_none());
+    }
+    #[test]
+    fn original_row_numbers_survive_long_metadata() {
+        let mut file = Import::sample();
+        assert_eq!(raw_preview(&file)[2].0, 3);
+        file.skip = "40".into();
+        let rows = raw_preview(&file);
+        assert_eq!(
+            rows.iter().take(5).map(|(i, _)| *i).collect::<Vec<_>>(),
+            [1, 2, 40, 41, 42]
+        );
+    }
+    #[test]
+    fn translated_units_and_export_status_keep_filenames_intact() {
+        assert_eq!(unit(&Axis::Index, true), "rows");
+        assert_eq!(unit(&Axis::Regular { hz: 100. }, true), "samples");
+        assert_eq!(
+            status("已保存 测试.csv · 22 字节", true),
+            "Saved 测试.csv · 22 bytes"
+        );
+        assert_eq!(status("已取消导出", false), "已取消导出");
+    }
+    #[test]
+    fn drag_coordinates_are_clamped_to_the_chart() {
+        let bounds = Bounds {
+            origin: point(px(10.), px(0.)),
+            size: gpui_kit::size(px(80.), px(40.)),
+        };
+        assert_eq!(chart_x(bounds, px(50.), (1000, 2000)), Some(1500));
+        assert_eq!(chart_x(bounds, px(2.), (1000, 2000)), Some(1000));
+        assert_eq!(chart_x(bounds, px(100.), (1000, 2000)), Some(2000));
+        assert_eq!(chart_x(bounds, px(10.), (2000, 1000)), None);
+    }
+
+    #[test]
+    fn opening_and_closing_csv_tabs_does_not_replace_existing_data_or_reuse_ids() {
+        let mut tabs = CsvTabs::default();
+        let data = || {
+            Import::picked("time,value\n0,11\n1,12\n2,13".into())
+                .parse()
+                .unwrap()
+        };
+        let a = tabs.insert("same.csv".into(), data()).unwrap();
+        let b = tabs.insert("same.csv".into(), data()).unwrap();
+        assert_ne!(a, b);
+        tabs.documents.get_mut(&a).unwrap().1.paused = true;
+        assert!(!tabs.documents[&b].1.paused);
+        assert_eq!(tabs.close(b), Some(a));
+        let c = tabs.insert("another.csv".into(), data()).unwrap();
+        assert!(c > b);
+        assert_eq!(tabs.documents[&a].0, "same.csv");
+    }
+}

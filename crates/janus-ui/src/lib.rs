@@ -1,9 +1,1387 @@
-//! janus-ui — Phase 0 crate shell; implementation follows the project plan.
+//! Janus main window: sidebar navigation, workspace routes and status bar.
+//!
+//! Pages live in [`pages`]; the shell here owns backend state (service, device
+//! tabs, per-device views) and passes a borrowed [`PageContext`] to whichever
+//! page renders. Backend access always goes through
+//! [`janus_services::AppService`]; pages never touch transports or protocols.
 
 pub mod components;
+mod live_uart;
 pub mod pages;
+pub mod state;
 pub mod theme;
+pub mod title_bar;
 pub mod ui;
 
-// Re-export Route for components
-pub use crate::pages::Route;
+rust_i18n::i18n!("../../locales", fallback = "en");
+
+use std::{
+    collections::HashMap,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+use gpui_kit::{
+    base::input::{InputEvent, InputState},
+    *,
+};
+use janus_services::{
+    AppEvent, AppService, ConnectParams, DeviceId, Direction, Error, EventFilter, Language, Parity,
+    PlotSample, SerialPortInfo, ServiceMode, ThemeMode,
+};
+use rust_i18n::t;
+
+use pages::plot::{PlotChannels, YRange, YRangeInputs};
+use pages::terminal::{
+    HistoryStep, TerminalDirection, TerminalHistory, TerminalLineBuffer, TerminalPayload,
+    TerminalSendFormat, is_submit_enter,
+};
+
+pub use pages::Route;
+
+/// One device tab shown on the connect/terminal/plot pages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceTab {
+    pub device_id: DeviceId,
+    pub port_name: String,
+    pub connected: bool,
+}
+
+/// Per-device data the UI keeps between frames.
+#[derive(Default)]
+pub struct DeviceView {
+    pub latest_rx: String,
+    pub latest_tx: String,
+    pub latest_plot: Option<f64>,
+    pub plot_points: Vec<(f64, f64)>,
+    pub plot_generation: u64,
+    pub plot_samples: u64,
+    /// Per-channel plot windows keyed by channel name.
+    pub channels: PlotChannels,
+    pub y_range: YRange,
+}
+
+pub struct JanusApp {
+    service: AppService,
+    events: mpsc::Receiver<AppEvent>,
+    devices: Vec<DeviceTab>,
+    live_tab: Option<DeviceId>,
+    live_wire: (u64, u64),
+    live_editor: Option<DeviceId>,
+    live_drafts: HashMap<DeviceId, live_uart::Draft>,
+    live_configs: HashMap<DeviceId, ConnectParams>,
+    active_port: String,
+    available_ports: Vec<SerialPortInfo>,
+    scan_error: Option<String>,
+    route: Route,
+    language: Language,
+    theme: ThemeMode,
+    system_theme: ThemeMode,
+    kit_style: Option<(ThemeMode, ui::Tokens, u8, String)>,
+    views: HashMap<DeviceId, DeviceView>,
+    plot_paused: bool,
+    last_error: Option<String>,
+    /// Frame settings edited on the connect page; used for the next connect.
+    serial_params: ConnectParams,
+    /// Time origin for terminal line timestamps.
+    terminal_clock: Instant,
+    status_second: u64,
+    /// Bounded per-device terminal logs.
+    terminal_log: HashMap<DeviceId, TerminalLineBuffer>,
+    terminal_input: Entity<InputState>,
+    terminal_format: TerminalSendFormat,
+    terminal_auto_scroll: bool,
+    terminal_history: TerminalHistory,
+    terminal_history_cursor: Option<usize>,
+    terminal_input_error: Option<String>,
+    terminal_scroll: ScrollHandle,
+    plot_y_min_input: Entity<InputState>,
+    plot_y_max_input: Entity<InputState>,
+    plot_y_error: Option<String>,
+    /// Sidebar collapsed state
+    layout_probe: Option<state::layout::LayoutProbe>,
+    material_report_pending: bool,
+    rail: state::navigation::Rail,
+    input: state::shell_input::ShellInput,
+    preferences: pages::settings::Preferences,
+    toolbox: pages::tools::Toolbox,
+    devices_ui: pages::connect::DeviceWorkspace,
+    protocol_panel: pages::protocols::ProtocolPanel,
+    plot_workspace: pages::plot::PlotWorkspace,
+    searching: bool,
+    search: Entity<InputState>,
+    record_picker: bool,
+}
+
+/// A smoke launch must never fall back to the system serial adapter.
+fn startup_mode(setting: Option<&str>, smoke: bool) -> Result<ServiceMode, &'static str> {
+    match (setting, smoke) {
+        (Some("mock"), _) | (None, false) => Ok(ServiceMode::Mock),
+        (Some("hardware"), false) => Ok(ServiceMode::Hardware),
+        _ => Err("Unsupported JANUS_BACKEND; --smoke-mock requires JANUS_BACKEND=mock"),
+    }
+}
+
+impl JanusApp {
+    fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        mut service: AppService,
+        fixture_mode: bool,
+    ) -> Self {
+        let offline = service.mode() == ServiceMode::Mock;
+        let preferences = if fixture_mode {
+            pages::settings::Preferences::fixture()
+        } else {
+            pages::settings::Preferences::load_local()
+        };
+        preferences.restore_artwork(cx);
+        let startup = preferences.applied();
+        let requested_theme = startup.theme_mode();
+        let system_theme = theme_for_appearance(window.appearance());
+        let theme = resolve_theme(requested_theme, system_theme);
+        cx.observe_window_appearance(window, |this, window, cx| {
+            this.system_theme = theme_for_appearance(window.appearance());
+            this.refresh_effective_theme(cx);
+        })
+        .detach();
+        let language = startup.language();
+        let settings = service.settings_mut();
+        settings.set_theme_mode(requested_theme);
+        settings.set_language(language);
+        settings.set_font_size(startup.size);
+        settings.set_data_path(startup.path.clone());
+        theme::legacy::apply_resolved(
+            cx,
+            theme,
+            startup.appearance_tokens(ui::Tokens::for_theme(theme)),
+            startup.size,
+        );
+        let search = cx.new(|cx| InputState::new(window, cx));
+        cx.subscribe_in(
+            &search,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if !this.searching {
+                    return;
+                }
+                if matches!(event, InputEvent::Change) {
+                    this.reset_search_cursor();
+                } else if is_submit_enter(event) && !input.read(cx).is_composing() {
+                    // Alternate/native submit paths can emit PressEnter
+                    // without dispatching the keyboard Enter action.
+                    this.confirm_search(window, cx);
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+        let text = cx.text_system().clone();
+        cx.spawn(async move |this, cx| {
+            let names = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut names = text.all_font_names();
+                    names.retain(|s| {
+                        !s.starts_with(['@', '.'])
+                            && !s.trim().is_empty()
+                            && !s.chars().any(char::is_control)
+                    });
+                    names.sort();
+                    names.dedup();
+                    names
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.preferences.interface_fonts = names;
+                cx.notify();
+            });
+        })
+        .detach();
+        let events = service.subscribe(EventFilter::all());
+        cx.spawn(async move |this, cx| {
+            loop {
+                match this.update(cx, |view, cx| {
+                    let second = view.terminal_clock.elapsed().as_secs();
+                    let show_clock = (view.route.is_device()
+                        || view.preferences.backdrop.polling())
+                        && second != view.status_second;
+                    if second != view.status_second
+                        && view
+                            .preferences
+                            .appearance_for(view.route)
+                            .refresh_system_accent()
+                    {
+                        view.refresh_effective_theme(cx);
+                    }
+                    view.status_second = second;
+                    if view.drain_events()
+                        | (view.is_mock()
+                            && view.devices_ui.tick(
+                                (!view.searching && !view.record_picker).then(|| view.route.key()),
+                                cx,
+                            ))
+                        | show_clock
+                    {
+                        cx.notify();
+                    }
+                }) {
+                    Ok(()) => {}
+                    Err(_) => break,
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+            }
+        })
+        .detach();
+
+        // Enumerate once for the explicit hardware landing page. Never open an endpoint.
+        // Offline previews and fixtures still perform no discovery on startup.
+        let (available_ports, scan_error) = if offline {
+            (Vec::new(), None)
+        } else {
+            match service.scan_serial_checked() {
+                Ok(ports) => (ports, None),
+                Err(error) => (Vec::new(), Some(error.to_string())),
+            }
+        };
+        let active_port = available_ports
+            .first()
+            .map(|p| p.port_name.clone())
+            .unwrap_or_else(|| {
+                if offline {
+                    "COM1".into()
+                } else {
+                    String::new()
+                }
+            });
+
+        let terminal_input = Self::new_terminal_input(language, window, cx);
+        Self {
+            service,
+            events,
+            devices: vec![DeviceTab {
+                device_id: 0,
+                port_name: active_port.clone(),
+                connected: false,
+            }],
+            live_tab: None,
+            live_wire: (0, 0),
+            live_editor: None,
+            live_drafts: HashMap::new(),
+            live_configs: HashMap::new(),
+            active_port: active_port.clone(),
+            available_ports,
+            scan_error,
+            route: if offline { Route::Home } else { Route::Uart },
+            language,
+            theme,
+            system_theme,
+            kit_style: None,
+            views: HashMap::new(),
+            plot_paused: false,
+            last_error: None,
+            serial_params: ConnectParams {
+                port_name: active_port,
+                ..ConnectParams::default()
+            },
+            terminal_clock: Instant::now(),
+            status_second: 0,
+            terminal_log: HashMap::new(),
+            terminal_input,
+            terminal_format: TerminalSendFormat::Text,
+            terminal_auto_scroll: true,
+            terminal_history: TerminalHistory::new(),
+            terminal_history_cursor: None,
+            terminal_input_error: None,
+            terminal_scroll: ScrollHandle::default(),
+            plot_y_min_input: cx.new(|cx| InputState::new(window, cx).placeholder("min")),
+            plot_y_max_input: cx.new(|cx| InputState::new(window, cx).placeholder("max")),
+            plot_y_error: None,
+            layout_probe: None,
+            material_report_pending: false,
+            rail: Default::default(),
+            input: state::shell_input::ShellInput::new(window, cx),
+            preferences,
+            toolbox: Default::default(),
+            devices_ui: Default::default(),
+            protocol_panel: pages::protocols::ProtocolPanel::new(window, cx),
+            plot_workspace: pages::plot::PlotWorkspace::new(window, cx),
+            searching: false,
+            search,
+            record_picker: false,
+        }
+    }
+
+    pub fn active_device(&self) -> &DeviceTab {
+        self.devices
+            .iter()
+            .find(|device| device.port_name == self.active_port)
+            .expect("active device tab must exist")
+    }
+
+    pub fn is_mock(&self) -> bool {
+        self.service.mode() == ServiceMode::Mock
+    }
+
+    /// Switches the active device tab to `port`, adding one when the port has no
+    /// tab yet. Pages call this when a row in the port list is clicked.
+    pub fn select_port(&mut self, port: String) {
+        if !self.devices.iter().any(|device| device.port_name == port) {
+            self.devices.push(DeviceTab {
+                device_id: 0,
+                port_name: port.clone(),
+                connected: false,
+            });
+        }
+        self.active_port = port.clone();
+        self.serial_params.port_name = port;
+        self.last_error = None;
+    }
+
+    pub fn toggle_active_connection(&mut self) -> Result<(), Error> {
+        let (port_name, connected, device_id) = {
+            let device = self.active_device();
+            (device.port_name.clone(), device.connected, device.device_id)
+        };
+        if connected {
+            self.service.disconnect(device_id)?;
+            if let Some(device) = self
+                .devices
+                .iter_mut()
+                .find(|device| device.port_name == port_name)
+            {
+                device.device_id = 0;
+                device.connected = false;
+            }
+            self.live_configs.remove(&device_id);
+            if self.live_tab == Some(device_id) {
+                self.live_tab = None;
+            }
+            self.views.remove(&device_id);
+            self.terminal_log.remove(&device_id);
+        } else {
+            self.connect_port(port_name)?;
+        }
+        self.last_error = None;
+        Ok(())
+    }
+
+    /// Serial frame settings edited on the connect page.
+    pub fn serial_params(&self) -> &ConnectParams {
+        &self.serial_params
+    }
+
+    pub fn set_serial_params(&mut self, params: ConnectParams) {
+        self.serial_params = params;
+    }
+
+    pub fn set_baud_rate(&mut self, baud_rate: u32) {
+        self.serial_params.baud_rate = baud_rate;
+    }
+
+    pub fn set_data_bits(&mut self, data_bits: u8) {
+        self.serial_params.data_bits = data_bits;
+    }
+
+    pub fn set_parity(&mut self, parity: Parity) {
+        self.serial_params.parity = parity;
+    }
+
+    pub fn set_stop_bits(&mut self, stop_bits: u8) {
+        self.serial_params.stop_bits = stop_bits;
+    }
+
+    /// Connects `port_name` with the frame settings from the connect page.
+    ///
+    /// Errors are stored in `last_error` before being returned so the page can
+    /// render them without another match arm.
+    pub fn connect_port(&mut self, port_name: String) -> Result<(), Error> {
+        let params = ConnectParams {
+            port_name: port_name.clone(),
+            ..self.serial_params.clone()
+        };
+        let result = self.service.connect(params.clone()).map(|device_id| {
+            if !self.is_mock() {
+                self.live_configs.insert(device_id, params);
+                self.live_tab = Some(device_id);
+                self.active_port = port_name.clone();
+            }
+            if let Some(device) = self
+                .devices
+                .iter_mut()
+                .find(|device| device.port_name == port_name)
+            {
+                device.device_id = device_id;
+                device.connected = true;
+            } else {
+                self.devices.push(DeviceTab {
+                    device_id,
+                    port_name: port_name.clone(),
+                    connected: true,
+                });
+            }
+            self.views.insert(device_id, DeviceView::default());
+        });
+        match &result {
+            Ok(()) => self.last_error = None,
+            Err(error) => self.last_error = Some(error.to_string()),
+        }
+        result
+    }
+
+    /// Whether some device tab currently owns `port_name`.
+    pub fn is_port_connected(&self, port_name: &str) -> bool {
+        self.devices
+            .iter()
+            .any(|device| device.connected && device.port_name == port_name)
+    }
+
+    /// Ports that currently own a connected device tab.
+    pub fn connected_ports(&self) -> Vec<String> {
+        self.devices
+            .iter()
+            .filter(|device| device.connected)
+            .map(|device| device.port_name.clone())
+            .collect()
+    }
+
+    /// Frame settings that apply to the active device.
+    pub fn active_connect_params(&self) -> ConnectParams {
+        let active = self.active_device();
+        ConnectParams {
+            port_name: active.port_name.clone(),
+            ..self.serial_params.clone()
+        }
+    }
+
+    /// Re-enumerates ports and drops tabs whose port disappeared.
+    pub fn rescan_ports(&mut self) {
+        match self.service.scan_serial_checked() {
+            Ok(ports) => {
+                self.available_ports = ports;
+                self.scan_error = None;
+            }
+            Err(error) => {
+                self.available_ports.clear();
+                self.scan_error = Some(error.to_string());
+            }
+        }
+        let available = self.available_ports.clone();
+        self.devices.retain(|device| {
+            device.connected
+                || available
+                    .iter()
+                    .any(|port| port.port_name == device.port_name)
+        });
+        if self.devices.is_empty() {
+            self.devices.push(DeviceTab {
+                device_id: 0,
+                port_name: self
+                    .available_ports
+                    .first()
+                    .map(|p| p.port_name.clone())
+                    .unwrap_or_default(),
+                connected: false,
+            });
+        }
+        if !self
+            .devices
+            .iter()
+            .any(|device| device.port_name == self.active_port)
+            && let Some(device) = self.devices.first()
+        {
+            self.active_port = device.port_name.clone();
+            self.serial_params.port_name = device.port_name.clone();
+        }
+    }
+
+    /// Clears one device's terminal log, keeping its byte counters reset too.
+    pub fn clear_terminal_log(&mut self, device_id: DeviceId) {
+        self.terminal_log.entry(device_id).or_default().clear();
+        self.terminal_input_error = None;
+    }
+
+    pub fn toggle_terminal_auto_scroll(&mut self) {
+        self.terminal_auto_scroll = !self.terminal_auto_scroll;
+        if self.terminal_auto_scroll {
+            self.terminal_scroll.scroll_to_bottom();
+        }
+    }
+
+    pub fn set_terminal_auto_scroll(&mut self, on: bool) {
+        self.terminal_auto_scroll = on;
+        if on {
+            self.terminal_scroll.scroll_to_bottom();
+        }
+    }
+
+    pub fn scroll_terminal_to_bottom(&mut self) {
+        self.terminal_scroll.scroll_to_bottom();
+    }
+
+    pub fn toggle_terminal_format(&mut self) {
+        self.terminal_format = self.terminal_format.toggle();
+        self.terminal_input_error = None;
+    }
+
+    /// Parses the terminal input and sends it to `device_id`.
+    ///
+    /// Invalid HEX stays in the input so the operator can fix it; a successful
+    /// send records history and clears the field.
+    pub fn submit_terminal_input(
+        &mut self,
+        device_id: DeviceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_mock()
+            && (self.live_editor != Some(device_id)
+                || self.route != Route::Uart
+                || self.live_tab != Some(device_id)
+                || !self.live_configs.contains_key(&device_id))
+        {
+            return;
+        }
+        let raw = self.terminal_input.read(cx).value().to_string();
+        let locale = locale_id(self.language);
+        match pages::terminal::parse_payload(&raw, self.terminal_format) {
+            TerminalPayload::Empty => {
+                self.terminal_input_error = None;
+            }
+            TerminalPayload::InvalidHex(error) => {
+                self.terminal_input_error = Some(error.message(locale));
+                self.terminal_history_cursor = None;
+            }
+            TerminalPayload::Ready(bytes) => match self.service.send(device_id, &bytes) {
+                Ok(()) => {
+                    self.terminal_input_error = None;
+                    self.terminal_history.record(raw);
+                    self.terminal_history_cursor = None;
+                    self.terminal_input.update(cx, |input, cx| {
+                        input.set_value("", window, cx);
+                    });
+                }
+                Err(error) => {
+                    self.terminal_input_error = Some(
+                        t!("send_failed", locale = locale, message = error.to_string()).to_string(),
+                    );
+                }
+            },
+        }
+    }
+
+    /// Moves through the send history with the arrow keys.
+    pub fn recall_terminal_history(
+        &mut self,
+        step: HistoryStep,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let draft = self.terminal_input.read(cx).value().to_string();
+        let (cursor, text) =
+            self.terminal_history
+                .navigate(self.terminal_history_cursor, step, &draft);
+        self.terminal_history_cursor = cursor;
+        self.terminal_input.update(cx, |input, cx| {
+            input.set_value(text, window, cx);
+        });
+    }
+
+    /// Sends one line of text to a connected device, appending a newline.
+    pub fn send_line(&mut self, device_id: DeviceId, text: &str) -> Result<(), Error> {
+        let mut bytes = text.as_bytes().to_vec();
+        if !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
+        }
+        self.service.send(device_id, &bytes)
+    }
+
+    pub fn clear_terminal(&mut self, device_id: DeviceId) {
+        self.clear_terminal_log(device_id);
+    }
+
+    pub fn toggle_plot_paused(&mut self) {
+        self.plot_paused = !self.plot_paused;
+    }
+
+    /// Clears one device's plot window and bumps the generation so queued
+    pub fn clear_plot(&mut self, device_id: DeviceId) {
+        let generation = self.service.clear_plot(device_id).unwrap_or_else(|_| {
+            self.views
+                .get(&device_id)
+                .map(|view| view.plot_generation)
+                .unwrap_or_default()
+                + 1
+        });
+        let view = self.views.entry(device_id).or_default();
+        view.plot_generation = generation;
+        view.plot_samples = 0;
+        view.latest_plot = None;
+        view.plot_points.clear();
+        view.channels.clear();
+    }
+
+    pub fn toggle_plot_channel(&mut self, device_id: DeviceId, channel: &str) {
+        if let Some(view) = self.views.get_mut(&device_id) {
+            view.channels.toggle_channel(channel);
+        }
+    }
+
+    /// Shows every channel, or hides them all when any channel is hidden.
+    pub fn toggle_all_plot_channels(&mut self, device_id: DeviceId) {
+        if let Some(view) = self.views.get_mut(&device_id) {
+            view.channels.toggle_all();
+        }
+    }
+
+    /// Explicitly shows or hides every channel, used by the legend buttons.
+    pub fn set_all_plot_channels(&mut self, device_id: DeviceId, visible: bool) {
+        if let Some(view) = self.views.get_mut(&device_id) {
+            view.channels.set_all_visible(visible);
+        }
+    }
+
+    pub fn set_plot_y_range(&mut self, device_id: DeviceId, range: YRange) {
+        let view = self.views.entry(device_id).or_default();
+        view.y_range = range;
+    }
+
+    /// Reads the Y-axis min/max inputs and applies them as a fixed range.
+    ///
+    /// Invalid text keeps the previous range and surfaces a message instead of
+    /// silently clamping to something the operator did not type.
+    pub fn apply_plot_y_inputs(
+        &mut self,
+        device_id: DeviceId,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let min = self.plot_y_min_input.read(cx).value().to_string();
+        let max = self.plot_y_max_input.read(cx).value().to_string();
+        let locale = locale_id(self.language);
+        match YRange::parse(&min, &max) {
+            Some(range) => {
+                self.set_plot_y_range(device_id, range);
+                self.plot_y_error = None;
+                cx.notify();
+            }
+            None => {
+                self.plot_y_error = Some(t!("plot_y_invalid", locale = locale).to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        self.preferences.sync_theme_mode(mode);
+        self.service.settings_mut().set_theme_mode(mode);
+        self.refresh_effective_theme(cx);
+        cx.notify();
+    }
+
+    fn refresh_effective_theme(&mut self, cx: &mut Context<Self>) {
+        self.sync_visual_theme(cx);
+        cx.notify();
+    }
+
+    fn visual_font_size(&self) -> u8 {
+        let size = self.preferences.appearance_for(self.route).size;
+        if size == self.preferences.applied().size {
+            self.service.settings().font_size()
+        } else {
+            size
+        }
+    }
+
+    fn sync_visual_theme(&mut self, cx: &mut Context<Self>) {
+        let visual = self.preferences.appearance_for(self.route);
+        self.theme = resolve_theme(visual.theme_mode(), self.system_theme);
+        let style = (
+            self.theme,
+            self.ui_tokens(),
+            self.visual_font_size(),
+            self.preferences.interface_family(self.route).to_owned(),
+        );
+        // Applying a kit theme triggers a redraw. Never reapply an unchanged palette.
+        if self.kit_style.as_ref() != Some(&style) {
+            theme::legacy::apply_family(cx, style.0, style.1, style.2, &style.3);
+            self.kit_style = Some(style);
+        }
+    }
+
+    pub fn set_language_choice(&mut self, language: Language, cx: &mut Context<Self>) {
+        self.preferences.sync_language(language);
+        self.language = self.preferences.applied().language();
+        self.service.settings_mut().set_language(self.language);
+        cx.notify();
+    }
+
+    pub fn set_last_error(&mut self, error: impl Into<String>) {
+        self.last_error = Some(error.into());
+    }
+
+    pub fn goto(&mut self, route: Route) {
+        if route != Route::Protocols {
+            self.protocol_panel.from_plot = false;
+        }
+        self.dismiss_search_for_navigation();
+        self.record_picker = false;
+        if self.route != route {
+            self.devices_ui.stop_repeats();
+        }
+        self.route = route;
+        if route == Route::Plot && !self.is_mock() {
+            self.sync_uart_plot();
+        }
+    }
+
+    pub fn adjust_font_size(&mut self, delta: i16) {
+        let current = i16::from(self.service.settings().font_size());
+        let next = current.saturating_add(delta).clamp(10, 24) as u8;
+        let settings = self.service.settings_mut();
+        settings.set_font_size(next);
+        settings.save();
+    }
+
+    pub fn reset_data_path(&mut self) {
+        let settings = self.service.settings_mut();
+        settings.set_data_path("Documents/Janus".to_owned());
+        settings.save();
+    }
+
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.rail.toggle();
+        cx.notify();
+    }
+
+    fn drain_events(&mut self) -> bool {
+        // Real serial connections only surface data when the service is pumped;
+        // mock connections publish from their own thread and ignore this.
+        self.service.pump();
+        let hardware = !self.is_mock();
+        let mut changed = hardware && self.poll_captures();
+        for event in self.events.try_iter() {
+            match event {
+                AppEvent::Connected { device_id, .. } => {
+                    if let Some(device) = self
+                        .devices
+                        .iter_mut()
+                        .find(|device| device.device_id == device_id)
+                    {
+                        device.connected = true;
+                    }
+                    changed = true;
+                }
+                AppEvent::Disconnected { device_id, reason } => {
+                    if let Some(device) = self
+                        .devices
+                        .iter_mut()
+                        .find(|device| device.device_id == device_id)
+                    {
+                        device.device_id = 0;
+                        device.connected = false;
+                    }
+                    if self.live_configs.remove(&device_id).is_none()
+                        && self.service.mode() == ServiceMode::Hardware
+                    {
+                        continue;
+                    }
+                    if self.live_tab == Some(device_id) {
+                        self.live_tab = None;
+                    }
+                    self.views.remove(&device_id);
+                    self.terminal_log.remove(&device_id);
+                    self.last_error = Some(reason);
+                    changed = true;
+                }
+                AppEvent::Error { device_id, error } => {
+                    if self
+                        .devices
+                        .iter()
+                        .any(|device| device.device_id == device_id)
+                    {
+                        self.last_error = Some(error.to_string());
+                        changed = true;
+                    }
+                }
+                AppEvent::TextLine {
+                    device_id,
+                    direction,
+                    line,
+                } => {
+                    if hardware && !self.live_configs.contains_key(&device_id) {
+                        continue;
+                    }
+                    let timestamp_ms = self.terminal_clock.elapsed().as_millis() as u64;
+                    {
+                        let view = self.views.entry(device_id).or_default();
+                        match direction {
+                            Direction::Rx => view.latest_rx = line.clone(),
+                            Direction::Tx => view.latest_tx = line.clone(),
+                        }
+                    }
+                    self.terminal_log.entry(device_id).or_default().push(
+                        timestamp_ms,
+                        TerminalDirection::from_direction(direction),
+                        line,
+                    );
+                    if self.terminal_auto_scroll {
+                        self.terminal_scroll.scroll_to_bottom();
+                    }
+                    changed = true;
+                }
+                AppEvent::PlotPoint {
+                    device_id,
+                    channel,
+                    ts,
+                    value,
+                    generation,
+                } => {
+                    if hardware && !self.live_configs.contains_key(&device_id) {
+                        continue;
+                    }
+                    let generation_current = self
+                        .views
+                        .get(&device_id)
+                        .map(|view| view.plot_generation)
+                        .unwrap_or_default();
+                    if !accepts_plot_sample(self.plot_paused, generation, generation_current) {
+                        continue;
+                    }
+                    let capacity = self
+                        .service
+                        .pipeline()
+                        .capacity()
+                        .min(pages::plot::PLOT_WINDOW_CAPACITY);
+                    let view = self.views.entry(device_id).or_default();
+                    view.channels.ingest(&channel, ts, value, capacity);
+                    view.latest_plot = Some(value);
+                    view.plot_samples += 1;
+                    // L2 retains real samples keyed by session and field; only Mock
+                    // needs this legacy aggregate from the UI.
+                    if !hardware {
+                        self.service.push_plot_sample(
+                            &format!("device-{device_id}"),
+                            PlotSample { ts, value },
+                        );
+                    }
+                    changed = true;
+                }
+                AppEvent::FrameReceived { device_id, frame } => {
+                    if self.live_configs.contains_key(&device_id) && frame.device_id == device_id {
+                        changed |= self.devices_ui.accept_wire(
+                            device_id,
+                            frame.direction == Direction::Tx,
+                            frame.raw,
+                            pages::connect::wire_time(frame.timestamp),
+                        );
+                    }
+                }
+                AppEvent::Status { .. } => {}
+            }
+        }
+        if changed && hardware {
+            self.sync_uart_plot();
+        }
+        changed
+    }
+
+    pub(crate) fn ui_tokens(&self) -> ui::Tokens {
+        let appearance = self.preferences.appearance_for(self.route);
+        appearance.appearance_tokens(ui::Tokens::for_theme(self.theme))
+    }
+
+    /// Runs `f` with a page context that borrows `connected_ports`.
+    ///
+    /// `PageContext` only borrows for the duration of the call, so this keeps
+    /// the derived port list alive exactly as long as the render needs it.
+    fn with_page_context<R>(&self, f: impl FnOnce(&pages::PageContext<'_>) -> R) -> R {
+        let connected_ports = self.connected_ports();
+        let context = pages::PageContext {
+            preferences: &self.preferences,
+            toolbox: &self.toolbox,
+            service: &self.service,
+            active: self.active_device(),
+            view: self.views.get(&self.active_device().device_id),
+            available_ports: &self.available_ports,
+            scan_error: self.scan_error.as_deref(),
+            last_error: self.last_error.as_deref(),
+            language: self.language,
+            theme: self.theme,
+            tokens: self.ui_tokens(),
+            plot_paused: self.plot_paused,
+            serial_params: &self.serial_params,
+            connected_ports: &connected_ports,
+        };
+        f(&context)
+    }
+}
+impl Render for JanusApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.is_mock() {
+            self.sync_live_editor(window, cx);
+            self.sync_hardware_console(window, cx);
+            // Both visible counters consume one transport snapshot, even during a burst.
+            self.live_wire = self
+                .live_tab
+                .and_then(|id| self.service.devices_stats(id))
+                .unwrap_or_default();
+        }
+        self.sync_visual_theme(cx);
+        self.rail.measure(
+            self.language,
+            self.visual_font_size() as f32,
+            self.preferences.interface_family(self.route),
+            window,
+        );
+        if self.is_mock() {
+            self.devices_ui.ensure_searches(self.language, window, cx);
+        }
+        if self.is_mock() && self.route.is_device() {
+            self.devices_ui
+                .sync_log(self.route.key(), &self.preferences, window, cx);
+            let tabs = self.tabs();
+            if let Some((_, name)) = tabs.items.iter().find(|(id, _)| Some(*id) == tabs.selected) {
+                self.input.remember(self.route, name);
+            }
+        }
+        #[cfg(windows)]
+        if theme::material::native_enabled() {
+            let prefs = self.preferences.appearance_for(self.route);
+            let (material, contrast, opacity, consent) = (
+                prefs.material,
+                prefs.contrast,
+                prefs.opacity,
+                if prefs.material == 5 {
+                    prefs.native_transparent
+                } else {
+                    prefs.native_acrylic
+                },
+            );
+            let tokens = prefs.tinted_shell(self.ui_tokens());
+            self.preferences.backdrop.sync(
+                window,
+                (material, consent),
+                contrast,
+                opacity,
+                &tokens,
+                self.theme == ThemeMode::Dark,
+            );
+        }
+        // A callback registered while staging can run before this render.
+        // Snapshot only after sync, then signal capture on the following frame.
+        if std::mem::take(&mut self.material_report_pending) {
+            let values = self.preferences.appearance_for(self.route);
+            let resolution = self
+                .preferences
+                .backdrop
+                .current(values.material, values.contrast);
+            let size = window.viewport_size();
+            let report = format!(
+                "JANUS_MATERIAL mode={:?} high={} native_acrylic={} width={} height={} dpi_scale={} {resolution:?}",
+                self.theme,
+                values.contrast,
+                values.native_acrylic,
+                f32::from(size.width),
+                f32::from(size.height),
+                window.scale_factor()
+            );
+            window.on_next_frame(move |_, _| eprintln!("{report}"));
+        }
+        let applied = self.preferences.applied();
+        self.plot_workspace.set_new_document_defaults(
+            applied.skip,
+            applied.header,
+            applied.stats,
+            applied.linked,
+            u32::from(applied.window),
+        );
+        self.plot_workspace
+            .sync_sources(self.protocol_panel.plot_sources());
+        if let Some(probe) = &self.layout_probe {
+            // Hidden native windows may report the monitor size, not the requested client size.
+            // Exercise the actual GPUI subtree within an explicit test viewport.
+            let (width, height) = probe.1;
+            probe
+                .observe(div(), 0, state::layout::Part::Shell)
+                .w(px(width))
+                .h(px(height))
+                .flex_shrink_0()
+                .child(self.render_shell(window, cx))
+                .into_any_element()
+        } else {
+            self.render_shell(window, cx).into_any_element()
+        }
+    }
+}
+mod shell;
+
+fn theme_for_appearance(appearance: WindowAppearance) -> ThemeMode {
+    match appearance {
+        WindowAppearance::Light | WindowAppearance::VibrantLight => ThemeMode::Light,
+        WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeMode::Dark,
+    }
+}
+
+fn resolve_theme(requested: ThemeMode, system: ThemeMode) -> ThemeMode {
+    if requested == ThemeMode::System {
+        system
+    } else {
+        requested
+    }
+}
+
+pub fn locale_id(language: Language) -> &'static str {
+    match language {
+        Language::English => "en",
+        Language::SimplifiedChinese => "zh-CN",
+    }
+}
+
+pub fn language_name(language: Language) -> String {
+    let locale = locale_id(language);
+    match language {
+        Language::English => t!("language_english", locale = locale).to_string(),
+        Language::SimplifiedChinese => t!("language_chinese", locale = locale).to_string(),
+    }
+}
+
+/// Short language label for the settings page selectors.
+pub fn language_label(language: Language) -> String {
+    match language {
+        Language::English => "English".to_owned(),
+        Language::SimplifiedChinese => language_name(Language::SimplifiedChinese),
+    }
+}
+
+pub fn theme_name(theme: ThemeMode, locale: &str) -> String {
+    match theme {
+        ThemeMode::Dark => t!("theme_dark", locale = locale).to_string(),
+        ThemeMode::System | ThemeMode::Light => t!("theme_light", locale = locale).to_string(),
+    }
+}
+
+pub fn accepts_plot_sample(paused: bool, event_generation: u64, current_generation: u64) -> bool {
+    !paused && event_generation == current_generation
+}
+
+fn smoke_variant(value: Option<&str>) -> Result<Option<(Language, ThemeMode)>, &'static str> {
+    let choices = match value {
+        None => return Ok(None),
+        Some("zh-light") => (Language::SimplifiedChinese, ThemeMode::Light),
+        Some("zh-dark") => (Language::SimplifiedChinese, ThemeMode::Dark),
+        Some("en-light") => (Language::English, ThemeMode::Light),
+        Some("en-dark") => (Language::English, ThemeMode::Dark),
+        _ => return Err("JANUS_SMOKE_VARIANT must be zh-light, zh-dark, en-light, or en-dark"),
+    };
+    Ok(Some(choices))
+}
+
+pub fn run() {
+    let smoke = std::env::args().any(|arg| arg == "--smoke-mock");
+    let parity = std::env::args().find_map(|arg| arg.strip_prefix("--parity=").map(str::to_owned));
+    if parity
+        .as_deref()
+        .is_some_and(|id| smoke || !state::parity::supported(id))
+    {
+        eprintln!("Unsupported parity fixture or combination with --smoke-mock");
+        std::process::exit(2);
+    }
+    let fixture_mode = smoke || parity.is_some() || theme::material::probe_enabled();
+    let mode = startup_mode(std::env::var("JANUS_BACKEND").ok().as_deref(), fixture_mode)
+        .unwrap_or_else(|err| {
+            eprintln!("{err}");
+            std::process::exit(2)
+        });
+    let variant = if fixture_mode {
+        smoke_variant(std::env::var("JANUS_SMOKE_VARIANT").ok().as_deref()).unwrap_or_else(
+            |error| {
+                eprintln!("{error}");
+                std::process::exit(2)
+            },
+        )
+    } else {
+        None
+    };
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            theme::init(cx);
+            cx.on_window_closed(|cx, _window_id| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+
+            // The app draws its own title bar: the window keeps a transparent
+            // client-side decoration so dragging, resizing and the window controls
+            // stay native, while the look is fully ours.
+            let (width,height)=state::layout::initial_size(fixture_mode,std::env::var("JANUS_SMOKE_SIZE").ok().as_deref());
+            let options = WindowOptions {
+                show: !smoke,
+                focus: !smoke,
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(width),px(height)),
+                    cx,
+                ))),
+                window_min_size: Some(size(px(880.), px(560.))),
+                titlebar: Some(TitlebarOptions {
+                    title: None,
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                app_owns_titlebar_drag: false,
+                ..Default::default()
+            };
+            let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| JanusApp::new(window, cx, AppService::with_mode(mode), fixture_mode))
+            });
+            cx.spawn(async move |cx| {
+                let (handle, app) = opening.await.expect("failed to open the Janus window");
+                #[cfg(windows)]
+                if theme::material::native_enabled() {
+                    // WindowState::style paints the opaque kit background beneath Janus.
+                    // Base Root applies its own style last. Override only this window,
+                    // leaving the theme (including menus) and opaque fallbacks intact.
+                    cx.update(|cx| {
+                        handle.update(cx, |_, window, cx| {
+                            base::Root::update(window, cx, |root, _, cx| {
+                                root.style().background = Some(rgba(0).into());
+                                cx.notify();
+                            });
+                            window.refresh();
+                            if theme::material::probe_enabled() {
+                                eprintln!("JANUS_BACKDROP_PROBE kit_root=transparent");
+                            }
+                        })
+                    }).expect("failed to configure the Janus window root");
+                }
+                if let Some(id) = parity {
+                    let ok = cx.update(|cx| {
+                        handle.update(cx, |_, window, cx| {
+                            let ready = app.update(cx, |model, cx| {
+                                if let Some((language, mode)) = variant {
+                                    model.set_language_choice(language, cx);
+                                    model.set_theme_mode(mode, cx);
+                                }
+                                state::parity::stage(model, &id, window, cx)
+                            });
+                            window.refresh();
+                            let size = window.viewport_size();
+                            eprintln!("JANUS_PARITY ready={ready} scene={id} width={} height={} dpi_scale={}",
+                                f32::from(size.width), f32::from(size.height), window.scale_factor());
+                            ready
+                        }).expect("parity fixture window")
+                    });
+                    if !ok {
+                        std::process::exit(2);
+                    }
+                }
+                if smoke {
+                    #[cfg(windows)]
+                    if std::env::var("JANUS_SMOKE_AX").as_deref() == Ok("1") {
+                        state::ax_smoke::activate();
+                        cx.background_executor().timer(Duration::from_millis(250)).await;
+                        cx.update(|cx| {
+                            handle.update(cx, |_, window, cx| {
+                                window.draw(cx).clear(cx);
+                                assert!(window.is_a11y_active(), "Windows UIA activation failed");
+                                eprintln!("JANUS_AX active");
+                            }).expect("hidden Windows UIA window");
+                        });
+                    }
+                    let draws = cx.update(|cx| {
+                        assert!(app.read(cx).is_mock());
+                        if let Some((language, mode)) = variant {
+                            app.update(cx, |model, cx| {
+                                model.set_language_choice(language, cx);
+                                model.set_theme_mode(mode, cx);
+                            });
+                            eprintln!("JANUS_SMOKE_VARIANT {} {mode:?}", locale_id(language));
+                        }
+                        let probe=state::layout::LayoutProbe::new(width,height);
+                        app.update(cx,|m,_|m.layout_probe=Some(probe.clone()));
+                        handle.update(cx,|_,window,cx|state::keyboard_smoke::initial_search(&app,window,cx)).expect("initial search");
+                        let mut draws = 0;
+                        for compact in [false, true] {
+                            for route in Route::ALL {
+                                app.update(cx, |model, cx| {
+                                    model.rail.compact = compact;
+                                    model.goto(route);
+                                    if route.is_device() {
+                                        model.devices_ui.select_tab(route.key(), None);
+                                    }
+                                    if route == Route::Settings {
+                                        model.preferences.smoke_select_category(0);
+                                    }
+                                    cx.notify();
+                                });
+                                handle.update(cx, |_, window, cx| {
+                                    window.refresh();
+                                    window.draw(cx).clear(cx);
+                                    probe.report(window,route,compact,app.read(cx).rail.width());
+                                }).expect("draw hidden Mock route");
+                                draws += 1;
+                                eprintln!("JANUS_SMOKE_ROUTE {route:?} compact={compact} entry");
+                                if route.is_device() {
+                                    handle.update(cx, |_, window, cx| {
+                                        app.update(cx, |model, cx| {
+                                            assert!(model.devices_ui.smoke_open_session(route.key(), window, cx));
+                                            cx.notify();
+                                        });
+                                        window.refresh();
+                                        window.draw(cx).clear(cx);
+                                        app.update(cx, |model, cx| {
+                                            model.devices_ui.open_record_panel(route.key());
+                                            cx.notify();
+                                        });
+                                        window.refresh();
+                                        window.draw(cx).clear(cx);
+                                    }).expect("draw hidden Mock device session and record panel");
+                                    draws += 2;
+                                    eprintln!("JANUS_SMOKE_ROUTE {route:?} compact={compact} session");
+                                    eprintln!("JANUS_SMOKE_ROUTE {route:?} compact={compact} recorder");
+                                }
+                                if route == Route::Protocols {
+                                    app.update(cx, |model, cx| {
+                                        assert!(model.protocol_panel.smoke_protocol());
+                                        cx.notify();
+                                    });
+                                    handle.update(cx, |_, window, cx| {
+                                        window.refresh();
+                                        window.draw(cx).clear(cx);
+                                    }).expect("draw decoded and rolled-back mock protocol route");
+                                    draws += 1;
+                                    eprintln!("JANUS_SMOKE_ROUTE Protocols compact={compact} binding");
+                                }
+                                if route == Route::Plot {
+                                    let ids = app.update(cx, |model, _| model.plot_workspace.smoke_documents());
+                                    for id in ids {
+                                        app.update(cx, |model, cx| {
+                                            model.plot_workspace.select_tab(id);
+                                            cx.notify();
+                                        });
+                                        handle.update(cx, |_, window, cx| {
+                                            window.refresh();
+                                            window.draw(cx).clear(cx);
+                                        }).expect("draw hidden Mock plotting document");
+                                        draws += 1;
+                                        eprintln!("JANUS_SMOKE_ROUTE Plot compact={compact} document={id}");
+                                    }
+                                    app.update(cx, |model, cx| {
+                                        model.plot_workspace.select_tab(0);
+                                        cx.notify();
+                                    });
+                                }
+                                if route == Route::Tools {
+                                    for index in 0..11 {
+                                        handle.update(cx, |_, window, cx| {
+                                            app.update(cx, |model, cx| {
+                                                assert!(model.toolbox.smoke_select_tool(index, window, cx));
+                                                cx.notify();
+                                            });
+                                            window.refresh();
+                                            window.draw(cx).clear(cx);
+                                        }).expect("draw hidden Mock toolbox detail");
+                                        draws += 1;
+                                        eprintln!("JANUS_SMOKE_ROUTE Tools compact={compact} tool={index}");
+                                    }
+                                }
+                                if route == Route::Settings {
+                                    for index in 1..8 {
+                                        app.update(cx, |model, cx| {
+                                            assert!(model.preferences.smoke_select_category(index));
+                                            cx.notify();
+                                        });
+                                        handle.update(cx, |_, window, cx| {
+                                            window.refresh();
+                                            window.draw(cx).clear(cx);
+                                        }).expect("draw hidden Mock settings category");
+                                        draws += 1;
+                                        eprintln!("JANUS_SMOKE_ROUTE Settings compact={compact} category={index}");
+                                    }
+                                }
+                            }
+                        }
+                        assert_eq!(draws, 78);
+                        handle.update(cx,|_,window,cx|state::keyboard_smoke::exercise(&app,window,cx)).expect("hidden keyboard exercises");
+                        draws
+                    });
+                    // A dismissal emits a deferred GPUI event: finish each update
+                    // before probing focus or sending the following keystroke.
+                    for route in [Route::Settings, Route::Protocols] {
+                        for step in 0..=state::keyboard_smoke::CHOICE_KEYS.len() {
+                            cx.update(|cx| {
+                                handle.update(cx, |_, window, cx| {
+                                    state::keyboard_smoke::choices(&app, window, cx, route, step)
+                                }).expect("hidden form choices");
+                            });
+                        }
+                    }
+                    cx.update(|cx| {
+                        eprintln!("JANUS_SMOKE_OK {draws} native Mock views (hidden)");
+                        cx.quit();
+                    });
+                }
+            })
+            .detach();
+            if !smoke {
+                cx.activate(true);
+            }
+        });
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::{ServiceMode, accepts_plot_sample, startup_mode};
+    #[test]
+    fn system_theme_resolves_without_changing_explicit_choices() {
+        use super::{ThemeMode, WindowAppearance, resolve_theme, theme_for_appearance};
+        let dark = theme_for_appearance(WindowAppearance::VibrantDark);
+        assert_eq!(resolve_theme(ThemeMode::System, dark), ThemeMode::Dark);
+        assert_eq!(resolve_theme(ThemeMode::Light, dark), ThemeMode::Light);
+        let light = theme_for_appearance(WindowAppearance::Light);
+        assert_eq!(resolve_theme(ThemeMode::System, light), ThemeMode::Light);
+        assert_eq!(resolve_theme(ThemeMode::Dark, light), ThemeMode::Dark);
+    }
+
+    #[test]
+    fn smoke_variants_are_explicit_and_reject_unknown_values() {
+        use super::{Language, ThemeMode, smoke_variant};
+        assert_eq!(smoke_variant(None), Ok(None));
+        assert_eq!(
+            smoke_variant(Some("en-dark")),
+            Ok(Some((Language::English, ThemeMode::Dark)))
+        );
+        assert_eq!(
+            smoke_variant(Some("zh-light")),
+            Ok(Some((Language::SimplifiedChinese, ThemeMode::Light)))
+        );
+        assert!(smoke_variant(Some("auto")).is_err());
+    }
+
+    #[test]
+    fn smoke_requires_explicit_mock() {
+        assert_eq!(startup_mode(Some("mock"), true), Ok(ServiceMode::Mock));
+        assert!(startup_mode(Some("hardware"), true).is_err());
+        assert_eq!(
+            startup_mode(Some("hardware"), false),
+            Ok(ServiceMode::Hardware)
+        );
+        assert!(startup_mode(None, true).is_err());
+        assert!(startup_mode(Some("unknown"), false).is_err());
+        assert_eq!(startup_mode(None, false), Ok(ServiceMode::Mock));
+    }
+
+    #[test]
+    fn cleared_plot_generation_rejects_queued_old_samples() {
+        assert!(!accepts_plot_sample(false, 0, 1));
+        assert!(accepts_plot_sample(false, 1, 1));
+        assert!(!accepts_plot_sample(true, 1, 1));
+    }
+}
