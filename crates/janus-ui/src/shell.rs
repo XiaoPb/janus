@@ -199,7 +199,7 @@ impl JanusApp {
                 );
             }
             Route::Protocols if !self.is_mock() => {
-                pages::protocols::live_library(self, t).into_any_element()
+                pages::protocols::live_library(self, t, cx).into_any_element()
             }
             Route::Protocols => {
                 pages::protocols::render(&self.protocol_panel, t, self.language, cx)

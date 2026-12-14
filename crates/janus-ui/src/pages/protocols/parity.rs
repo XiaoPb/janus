@@ -120,19 +120,19 @@ fn preview_link(
         .child(arrow(t))
 }
 
-fn row() -> Div {
+pub(super) fn row() -> Div {
     div().flex().items_center().min_w_0().gap_2()
 }
-fn stack() -> Div {
+pub(super) fn stack() -> Div {
     div().flex().flex_col().min_w_0().gap_2()
 }
-fn heading(text: &'static str) -> Div {
+pub(super) fn heading(text: &'static str) -> Div {
     div()
         .text_base()
         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
         .child(text)
 }
-fn panel(t: Tokens) -> Div {
+pub(super) fn panel(t: Tokens) -> Div {
     stack()
         .p_3()
         .border_1()
@@ -140,7 +140,7 @@ fn panel(t: Tokens) -> Div {
         .rounded_lg()
         .bg(rgb(t.surface))
 }
-fn hint(text: impl Into<gpui_kit::SharedString>, t: Tokens) -> Div {
+pub(super) fn hint(text: impl Into<gpui_kit::SharedString>, t: Tokens) -> Div {
     plain(text).text_color(rgb(t.ink_muted))
 }
 fn cells<'a>(items: impl IntoIterator<Item = &'a str>, header: bool, t: Tokens) -> Div {
@@ -163,100 +163,6 @@ fn table<const N: usize>(t: Tokens, head: [&str; N], rows: &[[&str; N]]) -> Div 
         root = root.child(cells(*r, false, t));
     }
     root
-}
-
-/// Reuse the R6 library components without the mock registry, fixtures or mutations.
-pub(crate) fn live_library(app: &JanusApp, t: Tokens) -> Div {
-    let w = |zh, en| wf(app.language, zh, en);
-    let mut list = stack().child(cells(
-        [
-            w("目标设备", "Target"),
-            w("协议", "Protocol"),
-            w("版本", "Version"),
-            w("帧上限", "Frame limit"),
-        ],
-        true,
-        t,
-    ));
-    let mut devices = stack();
-    let mut count = 0;
-    for route in [crate::Route::Uart, crate::Route::Tcp, crate::Route::Mqtt] {
-        let mut tabs = if route == crate::Route::Uart {
-            app.live_configs
-                .iter()
-                .map(|(&id, p)| (id, p.port_name.clone()))
-                .collect()
-        } else {
-            app.devices_ui.tabs(route.key(), app.language)
-        };
-        tabs.sort_by_key(|(id, _)| *id);
-        for (id, name) in tabs {
-            let Some(key) = app.service.session_key(id) else {
-                continue;
-            };
-            if app
-                .service
-                .live_session(key)
-                .is_none_or(|live| live.state != janus_services::TransportState::Open)
-            {
-                continue;
-            }
-            count += 1;
-            let endpoint = format!("{} · {name}", route.title(app.language));
-            let mut item = panel(t).child(plain(endpoint.clone()));
-            if let Ok(binding) = app.service.stream_binding(id) {
-                let p = binding.protocol;
-                list = list.child(cells(
-                    [
-                        endpoint.as_str(),
-                        p.name,
-                        &format!("v{}", p.version),
-                        &format!("{} B", p.max_frame_bytes),
-                    ],
-                    false,
-                    t,
-                ));
-                item = item.child(hint(
-                    format!("{} · v{} · r{}", p.id, p.version, binding.generation),
-                    t,
-                ));
-            } else {
-                let reason = w("无可用的流协议绑定", "No stream binding available");
-                item = item.child(hint(reason, t));
-                list = list.child(cells([endpoint.as_str(), "—", "—", "—"], false, t));
-            }
-            devices = devices.child(item);
-        }
-    }
-    if count == 0 {
-        list = list.child(hint(w("暂无已连接设备", "No connected devices"), t).p_2());
-        devices = devices.child(panel(t).child(hint(
-            w(
-                "连接串口或 TCP 后可查看当前绑定。",
-                "Connect UART or TCP to inspect its binding.",
-            ),
-            t,
-        )));
-    }
-    stack()
-        .w_full()
-        .gap_3()
-        .child(page_header(
-            w(
-                "当前协议绑定（只读）",
-                "Current protocol bindings (read-only)",
-            ),
-            None,
-            &t,
-        ))
-        .child(panel(t).child(list))
-        .child(
-            row()
-                .child(Icon::new(IconId::Protocols).text_color(rgb(t.accent)))
-                .child(heading(w("设备配置", "Device profiles")))
-                .child(hint(count.to_string(), t)),
-        )
-        .child(devices)
 }
 
 pub(super) fn library(

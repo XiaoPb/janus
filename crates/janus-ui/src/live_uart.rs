@@ -125,7 +125,7 @@ impl JanusApp {
         if matches!(self.route, Route::Ble | Route::Tcp | Route::Mqtt) {
             return self.network_status();
         }
-        if matches!(self.route, Route::Uart | Route::Plot)
+        if self.route == Route::Uart
             && let Some(id) = self.live_tab
             && let Some(params) = self.live_configs.get(&id)
         {

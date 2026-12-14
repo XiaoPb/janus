@@ -265,7 +265,7 @@ impl JanusApp {
 
         // Enumerate once for the explicit hardware landing page. Never open an endpoint.
         // Offline previews and fixtures still perform no discovery on startup.
-        let (available_ports, scan_error) = if offline {
+        let (available_ports, scan_error) = if offline || protocol_probe_enabled() {
             (Vec::new(), None)
         } else {
             match service.scan_serial_checked() {
@@ -808,6 +808,7 @@ impl JanusApp {
                         device.device_id = 0;
                         device.connected = false;
                     }
+                    self.protocol_panel.retire_live(device_id);
                     if self.live_configs.remove(&device_id).is_none()
                         && self.service.mode() == ServiceMode::Hardware
                     {
@@ -1027,8 +1028,10 @@ impl Render for JanusApp {
             applied.linked,
             u32::from(applied.window),
         );
-        self.plot_workspace
-            .sync_sources(self.protocol_panel.plot_sources());
+        if self.is_mock() {
+            self.plot_workspace
+                .sync_sources(self.protocol_panel.plot_sources());
+        }
         if let Some(probe) = &self.layout_probe {
             // Hidden native windows may report the monitor size, not the requested client size.
             // Exercise the actual GPUI subtree within an explicit test viewport.
@@ -1108,6 +1111,9 @@ fn smoke_variant(value: Option<&str>) -> Result<Option<(Language, ThemeMode)>, &
     Ok(Some(choices))
 }
 
+fn protocol_probe_enabled() -> bool {
+    cfg!(debug_assertions) && std::env::args().any(|a| a == "--smoke-protocol-local")
+}
 pub fn run() {
     let gh_smoke = std::env::args().any(|a| a == "--smoke-gh3220")
         && std::env::var("JANUS_TEST_GH3220").as_deref() == Ok("GH3220_Nordic");
@@ -1156,7 +1162,7 @@ pub fn run() {
             // The app draws its own title bar: the window keeps a transparent
             // client-side decoration so dragging, resizing and the window controls
             // stay native, while the look is fully ours.
-            let (width,height)=state::layout::initial_size(fixture_mode,std::env::var("JANUS_SMOKE_SIZE").ok().as_deref());
+            let (width,height)=state::layout::initial_size(fixture_mode || protocol_probe_enabled(),std::env::var("JANUS_SMOKE_SIZE").ok().as_deref());
             let options = WindowOptions {
                 show: !smoke && !live_smoke,
                 focus: !smoke && !live_smoke,
@@ -1196,6 +1202,28 @@ pub fn run() {
                             }
                         })
                     }).expect("failed to configure the Janus window root");
+                }
+                #[cfg(debug_assertions)]
+                if protocol_probe_enabled() && !live_smoke && !fixture_mode && mode==ServiceMode::Hardware {
+                    if let Ok(Some((language,theme)))=smoke_variant(std::env::var("JANUS_SMOKE_VARIANT").ok().as_deref()){
+                        cx.update(|cx| app.update(cx,|a,cx|{a.set_language_choice(language,cx);a.set_theme_mode(theme,cx);}));
+                    }
+                    let mut step=0;
+                    // 60 steps per page; an opt-in review window avoids losing the
+                    // first view on a slow accessibility client. Never affects normal startup.
+                    let seconds=std::env::var("JANUS_PROTOCOL_REVIEW_SECS").ok()
+                        .and_then(|s|s.parse::<u64>().ok()).unwrap_or(15).clamp(10,45);
+                    let deadline=Instant::now()+Duration::from_secs(2*seconds+40);
+                    loop {
+                        cx.background_executor().timer(Duration::from_millis(seconds*1000/60)).await;
+                        if cx.update(|cx|handle.update(cx,|_,window,cx|{
+                            window.refresh();window.draw(cx).clear(cx);
+                            app.update(cx,|model,cx|model.protocol_probe(&mut step,window,cx))
+                        }).expect("protocol window")){break}
+                        assert!(Instant::now()<deadline,"protocol smoke timeout {step}");
+                    }
+                    cx.update(|cx|cx.quit());
+                    return;
                 }
                 #[cfg(debug_assertions)]
                 if std::env::args().any(|a|a=="--smoke-mqtt-local") && !live_smoke && !fixture_mode && mode==ServiceMode::Hardware {

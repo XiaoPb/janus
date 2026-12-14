@@ -3,7 +3,41 @@
 use super::*;
 use crate::{DeviceView, pages::plot::ChannelSeries, state::navigation::Tabs};
 
+use janus_services::{ProtocolSnapshot, StreamBinding};
+
+struct Feed {
+    binding: StreamBinding,
+    route: String,
+    cursor: u64,
+    lost: u64,
+    series: ChannelSeries,
+    stale: bool,
+}
+impl Feed {
+    fn consume(&mut self, s: ProtocolSnapshot, field: &str) {
+        if self.stale || s.binding != self.binding || s.cursor < self.cursor {
+            return;
+        }
+        if s.dropped > 0 {
+            self.lost = self.lost.saturating_add(s.dropped);
+            self.series.clear();
+        }
+        for r in s.records {
+            if r.route != self.route || r.seq <= self.cursor {
+                continue;
+            }
+            for (k, v) in r.fields {
+                if k == field && v.is_finite() {
+                    self.series.push(r.time_ms as f64 / 1000., v, 8192);
+                }
+            }
+        }
+        self.cursor = s.cursor;
+    }
+}
+
 pub(super) struct Binding {
+    feed: Option<Feed>,
     device: u64,
     generation: u64,
     pub(super) port: String,
@@ -36,6 +70,25 @@ fn snapshot(name: &str, series: &ChannelSeries) -> Dataset {
 }
 
 impl Binding {
+    pub(super) fn protocol_label(&self, en: bool) -> String {
+        let Some(f) = &self.feed else {
+            return "PlainText".into();
+        };
+        let status = if f.stale {
+            if en { "Disconnected" } else { "已断开" }
+        } else {
+            ""
+        };
+        let lost = if f.lost == 0 {
+            String::new()
+        } else {
+            format!(" · {} {}", if en { "Dropped" } else { "丢弃" }, f.lost)
+        };
+        format!(
+            "{} · r{} {status}{lost}",
+            f.binding.protocol.name, f.binding.generation
+        )
+    }
     fn matches(&self, device: u64, view: &DeviceView) -> bool {
         self.device == device && self.generation == view.plot_generation
     }
@@ -57,13 +110,120 @@ impl Binding {
 }
 
 impl JanusApp {
+    pub(crate) fn open_protocol_plot(
+        &mut self,
+        binding: StreamBinding,
+        port: String,
+        route: String,
+        name: String,
+    ) {
+        if !self.binding_open(binding) {
+            return;
+        }
+        let Ok(s) = self.service.protocol_snapshot(binding, 0) else {
+            return;
+        };
+        let mut feed = Feed {
+            binding,
+            route,
+            cursor: 0,
+            lost: 0,
+            series: ChannelSeries::new(0),
+            stale: false,
+        };
+        feed.consume(s, &name);
+        if feed.series.is_empty() {
+            return;
+        }
+        let w = &mut self.plot_workspace;
+        w.uart = Some(Binding {
+            feed: Some(feed),
+            device: binding.device_id,
+            generation: binding.generation,
+            port,
+            name,
+            names: vec![],
+            closed: false,
+            seen: 0,
+        });
+        w.live = None;
+        self.goto(crate::Route::Plot);
+    }
+    fn sync_protocol_plot(&mut self, b: StreamBinding) {
+        let open = self.binding_open(b);
+        let w = &mut self.plot_workspace;
+        let Some(src) = w.uart.as_mut() else { return };
+        let Some(feed) = src.feed.as_mut() else {
+            return;
+        };
+        if src.closed || feed.stale {
+            return;
+        }
+        if open && let Ok(s) = self.service.protocol_snapshot(b, feed.cursor) {
+            if s.dropped > 0 {
+                src.seen = 0;
+            }
+            feed.consume(s, &src.name);
+        } else {
+            feed.stale = true;
+            if let Some(doc) = w.live.as_mut() {
+                doc.stale = true;
+                doc.queued = None;
+            }
+            return;
+        }
+        if self.route != crate::Route::Plot
+            || feed.series.is_empty()
+            || src.seen == feed.series.samples()
+        {
+            return;
+        }
+        if let Some(doc) = w.live.as_mut() {
+            let data = snapshot(&src.name, &feed.series);
+            if doc.paused {
+                doc.queued = Some(data);
+            } else {
+                doc.data = data;
+                if doc.follow || doc.charts.iter().any(|c| c.range.1 <= doc.data.x[0]) {
+                    doc.latest();
+                }
+            }
+            src.seen = feed.series.samples();
+        } else {
+            let mut doc = Document::build(snapshot(&src.name, &feed.series));
+            doc.uart = true;
+            w.defaults.apply(&mut doc);
+            doc.latest();
+            src.seen = feed.series.samples();
+            w.live = Some(doc);
+            w.select_tab(LIVE_TAB);
+        }
+    }
     pub(crate) fn sync_uart_plot(&mut self) {
+        if let Some(b) = self
+            .plot_workspace
+            .uart
+            .as_ref()
+            .and_then(|src| src.feed.as_ref())
+            .map(|f| f.binding)
+        {
+            return self.sync_protocol_plot(b);
+        }
         if self.is_mock() || self.route != crate::Route::Plot {
             return;
         }
         let w = &mut self.plot_workspace;
         let selected = self
             .live_tab
+            .filter(|&id| {
+                self.service.stream_binding(id).is_ok_and(|b| {
+                    b.protocol.id == "plain-text"
+                        && self
+                            .views
+                            .get(&id)
+                            .is_some_and(|v| v.plot_generation == b.generation)
+                })
+            })
             .and_then(|id| Some((id, self.live_configs.get(&id)?, self.views.get(&id)?)));
         let Some((device, config, view)) = selected else {
             w.uart = None;
@@ -89,6 +249,7 @@ impl JanusApp {
             .is_some_and(|b| b.matches(device, view) && names.contains(&b.name))
         {
             w.uart = Some(Binding {
+                feed: None,
                 device,
                 generation: view.plot_generation,
                 port: config.port_name.clone(),
@@ -140,12 +301,27 @@ impl JanusApp {
         }
         let t = self.ui_tokens();
         let en = self.language == janus_services::Language::English;
-        let mut content = card(t).child(if en {
-            "UART · PlainText"
-        } else {
-            "串口 · PlainText"
-        });
+        let mut content = card(t)
+            .gap_3()
+            .child(if en {
+                "Protocol source"
+            } else {
+                "协议数据源"
+            })
+            .child(manage(en, cx));
         if let Some(b) = &w.uart {
+            if b.feed.is_some() {
+                return div()
+                    .size_full()
+                    .p_3()
+                    .child(content.child(format!(
+                        "{} · {} · {}",
+                        b.port,
+                        b.protocol_label(en),
+                        b.name
+                    )))
+                    .into_any_element();
+            }
             content = content.child(
                 toolbar()
                     .child(b.port.clone())
@@ -167,16 +343,31 @@ impl JanusApp {
             );
         } else {
             content = content.child(if en {
-                "Select a UART session and receive a numeric key=value line."
+                "Choose a device, binding and numeric field in Protocols."
             } else {
-                "请选择串口会话，接收一行 key=value 格式的数值数据。"
+                "请在设备协议中选择会话、绑定和数值字段。"
             });
         }
         div().size_full().p_3().child(content).into_any_element()
     }
 }
 
+fn manage(en: bool, cx: &mut Cx<'_>) -> Button {
+    Button::new("live-manage-source")
+        .label(if en {
+            "Select protocol source"
+        } else {
+            "选择协议数据源"
+        })
+        .on_click(cx.listener(|app, _, _, cx| {
+            app.goto(crate::Route::Protocols);
+            cx.notify();
+        }))
+}
 pub(super) fn selector(b: &Binding, en: bool, cx: &mut Cx<'_>) -> AnyElement {
+    if b.feed.is_some() {
+        return manage(en, cx).into_any_element();
+    }
     let device = b.device;
     let generation = b.generation;
     let names = b.names.clone();
@@ -218,6 +409,37 @@ pub(super) fn selector(b: &Binding, en: bool, cx: &mut Cx<'_>) -> AnyElement {
 mod tests {
     use super::*;
     #[test]
+    fn feed_does_not_merge_same_named_fields_across_routes_or_generations() {
+        use janus_services::{ProtocolConfig, preview_protocol};
+        let mut s = preview_protocol(
+            ProtocolConfig {
+                id: "plain-text".into(),
+                version: 1,
+                line: None,
+            },
+            b"a=1\na=2\n",
+        )
+        .unwrap();
+        assert_eq!(s.records.len(), 2);
+        s.records[1].route = "other".into();
+        let mut f = Feed {
+            binding: s.binding,
+            route: s.records[0].route.clone(),
+            cursor: 0,
+            lost: 0,
+            series: ChannelSeries::new(0),
+            stale: false,
+        };
+        f.consume(s.clone(), "a");
+        assert_eq!(f.series.samples(), 1);
+        f.consume(s.clone(), "a");
+        s.binding.generation += 1;
+        s.cursor = 3;
+        s.records[0].seq = 3;
+        f.consume(s, "a");
+        assert_eq!(f.series.samples(), 1);
+    }
+    #[test]
     fn uart_dataset_preserves_duplicate_read_timestamps_and_alignment() {
         let mut series = ChannelSeries::new(0);
         for n in 1..=4 {
@@ -231,6 +453,7 @@ mod tests {
     #[test]
     fn uart_pause_freezes_view_but_resume_reads_latest_in_scope() {
         let mut b = Binding {
+            feed: None,
             device: 42,
             generation: 0,
             name: "temp".into(),

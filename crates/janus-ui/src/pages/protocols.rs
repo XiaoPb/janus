@@ -1,7 +1,4 @@
-//! UI-10: offline protocol registry, staged bindings and safe codec previews.
-//! This view never sends bytes or binds live hardware. A later L2 adapter owns
-//! real binding revisions, device scopes and write confirmation.
-
+//! Explicitly isolated fixture editor and live protocol workspace.
 use gpui_kit::{
     AppContext as _, Context, Div, Entity, ParentElement, Styled, Window,
     base::{Disableable, input::InputState},
@@ -21,7 +18,8 @@ use crate::{
 
 mod parity;
 use parity::View;
-pub(crate) use parity::live_library;
+mod live;
+pub(crate) use live::live_library;
 
 const MAX_PREVIEW_TEXT: usize = 4096;
 const MAX_EVENTS: usize = 16;
@@ -34,6 +32,7 @@ use janus_services::{
 /// A window-local draft. Only offline previews delegate to the mock façade.
 /// The model deliberately has no reference to a transport or a real session.
 pub struct ProtocolPanel {
+    live: live::Editor,
     scope: Scope,
     receive: Entity<InputState>,
     command: Entity<InputState>,
@@ -69,6 +68,7 @@ impl ProtocolPanel {
         Self {
             field: Field::default(),
             staged: None,
+            live: live::Editor::new(window, cx),
             scope: Scope::default(),
             receive,
             command,

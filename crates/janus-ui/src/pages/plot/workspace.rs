@@ -3161,8 +3161,9 @@ pub fn render(
     let mut details = toolbar().text_size(px(11.)).text_color(rgb(t.ink_muted));
     if let Some(u) = &w.uart {
         details = details.child(format!(
-            "{} · PlainText · {}   {} {}",
+            "{} · {} · {}   {} {}",
             u.port,
+            u.protocol_label(en),
             u.name,
             if en { "Latest" } else { "最新" },
             d.data.values[0]
