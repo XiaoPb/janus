@@ -472,6 +472,16 @@ impl JanusApp {
         })
         .detach();
     }
+    #[cfg(debug_assertions)]
+    pub(crate) fn is_workspace_fixture(&self, id: u64) -> bool {
+        self.devices_ui
+            .mock
+            .sessions
+            .get(&id)
+            .and_then(|session| session.network.as_ref())
+            .is_some_and(|link| link.label == "Local fixture")
+    }
+
     pub(crate) fn connect_network(&mut self, route: Route, echo: bool, cx: &mut Cx<'_>) {
         let k = route.key();
         if self.is_mock()

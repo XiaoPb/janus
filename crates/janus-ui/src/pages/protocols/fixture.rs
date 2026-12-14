@@ -40,14 +40,7 @@ impl JanusApp {
             let Some(id) = self.devices_ui.active_tab("tcp") else {
                 return true;
             };
-            if !self
-                .devices_ui
-                .mock
-                .sessions
-                .get(&id)
-                .and_then(|session| session.network.as_ref())
-                .is_some_and(|link| link.label == "Local fixture")
-            {
+            if !self.is_workspace_fixture(id) {
                 return false;
             }
             let Ok(current) = self.service.stream_binding(id) else {

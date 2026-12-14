@@ -1131,7 +1131,7 @@ fn protocol_probe_enabled() -> bool {
 #[derive(Default)]
 struct WorkspaceProbe {
     started: bool,
-    binding: Option<StreamBinding>,
+    binding: Option<janus_services::StreamBinding>,
     frame: u8,
     reported: bool,
 }
