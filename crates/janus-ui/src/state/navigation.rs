@@ -5,7 +5,11 @@ use gpui_kit::{Font, FontWeight, Window, px};
 use janus_services::Language;
 
 pub const RAIL_GUTTER: f32 = 10.;
-// The expanded toggle hugs the rail edge independently of the menu inset.
+// Reserve the outer half of the expanded hit target in the caption only.
+// The glyph stays 2px inside the live rail seam; the navigation never widens.
+pub const fn caption_width(rail: f32, compact: bool) -> f32 {
+    rail + if compact { 0. } else { TAB_HEIGHT / 2. }
+}
 pub const RAIL_TOGGLE_GUTTER: f32 = 2.;
 pub const RAIL_PAD: f32 = 10.;
 pub const RAIL_ICON: f32 = 18.;
@@ -174,12 +178,14 @@ mod tests {
     }
     #[test]
     fn expanded_toggle_stays_near_edge_without_covering_brand() {
-        assert_eq!(RAIL_TOGGLE_GUTTER + TAB_HEIGHT / 2., 19.);
+        assert_eq!(caption_width(COMPACT_WIDTH, true), COMPACT_WIDTH);
         for (label, brand) in [(56., 42.), (94., 41.), (96., 78.)] {
             let fitted = fitted_width(label, brand);
             let brand_end = BRAND_LEFT + BRAND_LOGO + BRAND_GAP + brand;
             for width in [fitted, fitted * 2.] {
-                let toggle_left = width - RAIL_TOGGLE_GUTTER - TAB_HEIGHT;
+                let right = caption_width(width, false) - RAIL_TOGGLE_GUTTER;
+                assert_eq!(right - TAB_HEIGHT / 2., width - 2.);
+                let toggle_left = right - TAB_HEIGHT;
                 assert!(toggle_left >= brand_end + 6.);
             }
         }

@@ -37,10 +37,11 @@ impl LayoutProbe {
         let toggle = get(if compact { Part::Slot } else { Part::Toggle });
         let search = get(Part::Search);
         let right = f32::from(toggle.right());
-        let gutter = f32::from(rail.right()) - right;
+        let gutter = f32::from(rail.right() - toggle.center().x);
         let close = |a: f32, b: f32| (a - b).abs() * window.scale_factor() <= 1.01;
         assert!(close(f32::from(rail.size.width), expected));
         assert!(close(f32::from(toggle.size.width), 34.));
+        assert!(close(f32::from(toggle.size.height), 34.));
         assert!(close(
             f32::from(toggle.top()),
             if compact { 55. } else { 7. }
@@ -51,7 +52,7 @@ impl LayoutProbe {
         ));
         assert!(search.left() >= rail.right(), "search intrudes on rail");
         eprintln!(
-            "JANUS_RAIL width={expected} toggle_right={right} gutter={gutter} search_x={}",
+            "JANUS_RAIL width={expected} toggle_right={right} center_inset={gutter} search_x={}",
             f32::from(search.left())
         );
         if compact {
@@ -61,8 +62,8 @@ impl LayoutProbe {
             ));
         } else {
             let center = toggle.center().x;
-            assert!(close(f32::from(rail.right() - center), 19.));
-            assert!(close(f32::from(get(Part::Frame).left() - center), 27.));
+            assert!(close(f32::from(rail.right() - center), 2.));
+            assert!(close(f32::from(get(Part::Frame).left() - center), 10.));
             assert!(toggle.right() <= search.left());
             assert!(
                 close(gutter, super::navigation::RAIL_TOGGLE_GUTTER),

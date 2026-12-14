@@ -50,16 +50,45 @@ pub(crate) fn exercise(app: &Entity<JanusApp>, window: &mut Window, cx: &mut App
         (None, fitted + 32.),
         (Some(0.), fitted),
     ] {
-        app.update(cx, |m, cx| {
-            if let Some(width) = width {
+        if let Some(width) = width {
+            app.update(cx, |m, cx| {
                 m.rail.compact = false;
                 m.rail.resize(width);
-            } else {
-                m.toggle_sidebar(cx);
+                m.goto(Route::Home);
+                cx.notify();
+            });
+        } else if app.read(cx).rail.compact {
+            app.read(cx).input.toggle.clone().focus(window, cx);
+            draw(window, cx);
+            let keystroke = Keystroke::parse("enter").unwrap();
+            window.dispatch_keystroke(keystroke.clone(), cx);
+            window.dispatch_event(
+                gpui_kit::PlatformInput::KeyUp(gpui_kit::KeyUpEvent { keystroke }),
+                cx,
+            );
+        } else {
+            // Click outside the navigation column, 2px inside the hit target.
+            use gpui_kit::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, point, px};
+            let position = point(px(app.read(cx).rail.width() + 13.), px(24.));
+            for event in [
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                }),
+            ] {
+                window.dispatch_event(event, cx);
+                draw(window, cx);
             }
-            m.goto(Route::Home);
-            cx.notify();
-        });
+        }
         draw(window, cx);
         let m = app.read(cx);
         m.layout_probe

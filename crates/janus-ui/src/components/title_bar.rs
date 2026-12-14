@@ -76,6 +76,7 @@ fn control(
 pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>) -> AnyElement {
     let compact = app.rail.compact;
     let rail_width = app.rail.width();
+    let caption_width = caption_width(rail_width, compact);
     let en = app.language == Language::English;
     let word = move |cn: &'static str, eng: &'static str| if en { eng } else { cn };
     let locked = app.shell_locked();
@@ -84,7 +85,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             .layout_probe
             .as_ref()
             .map_or_else(|| f32::from(window.viewport_size().width), |p| p.1.0)
-            - rail_width
+            - caption_width
             > 670.;
     let toggle = || {
         control(
@@ -139,12 +140,12 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             .child(Icon::new(glyph).size(px(16.)))
     };
     let maximized = window.is_maximized();
-    // The caption and Home slot must share the same live, non-shrinking
-    // column. Reserve the hit area even when caption text is truncated.
+    // Own the whole toggle in row one, including its half beyond the seam.
+    // Row two still follows the actual rail width.
     let mut brand = div()
         .relative()
         .flex_shrink_0()
-        .w(px(rail_width))
+        .w(px(caption_width))
         .h_full()
         .flex()
         .items_center()
