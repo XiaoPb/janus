@@ -1,5 +1,7 @@
 # 28 · 设备协议命令工作区 Schema
 
+> 后续可执行命令和端到端记录见 [GH3220 核对矩阵](29-gh3220-command-coverage.md) 与 [GH RPC 核对矩阵](30-gh-rpc-command-coverage.md)。本页旧验收段落保留历史快照，不能用来判断当前已接通的命令数。
+
 ## 文件与职责
 
 - GH3220：`crates/janus-protocols/src/gh3220/schema.yaml`
