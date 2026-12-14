@@ -1,8 +1,8 @@
-//! Explicit typed queries. A transport write is never a matched device reply.
+//! Explicit typed commands. A transport write is never a matched device reply.
 use super::*;
 use crate::{RequestId, SessionKey, TransportEvent, TransportState};
 use janus_protocols::{
-    capabilities::{self, TypedRequest},
+    capabilities::{self, Gh3220Command, TypedRequest},
     session::{BinaryMessage, StructuredEvent},
 };
 
@@ -10,7 +10,9 @@ use janus_protocols::{
 pub enum TypedPhase {
     Queued,
     Transmitted,
+    SentWithoutReply,
     Matched,
+    Rejected,
     Failed,
     TimedOut,
     Cancelled,
@@ -35,6 +37,7 @@ pub struct TypedPreview {
     id: String,
     kind: Option<u8>,
     invoke: u8,
+    gh3220: Option<Gh3220Command>,
     request: TypedRequest,
 }
 impl TypedPreview {
@@ -147,7 +150,11 @@ impl Transactions {
                 packet,
                 request_id: Some(id),
             } if packet.direction == Direction::Tx && *id == p.status.request_id => {
-                p.status.phase = TypedPhase::Transmitted
+                if p.request.matcher.expects_reply() {
+                    p.status.phase = TypedPhase::Transmitted;
+                } else {
+                    p.finish(TypedPhase::SentWithoutReply);
+                }
             }
             TransportEvent::SendFailed { request_id, .. } if *request_id == p.status.request_id => {
                 self.blocked = true;
@@ -181,8 +188,15 @@ impl Transactions {
             return;
         }
         if let Some(reply) = p.request.matcher.matches(message) {
+            let phase = if p.request.matcher.is_status()
+                && reply.value.first().is_some_and(|value| *value != 0)
+            {
+                TypedPhase::Rejected
+            } else {
+                TypedPhase::Matched
+            };
             p.status.value = Some(reply.value);
-            p.finish(TypedPhase::Matched);
+            p.finish(phase);
         }
     }
 }
@@ -192,6 +206,40 @@ impl AppService {
         binding: StreamBinding,
         id: &str,
         kind: Option<u8>,
+    ) -> Result<TypedPreview, Error> {
+        self.prepare_command(binding, id, kind, None)
+    }
+
+    /// These staged families may only run on the explicitly opted-in local
+    /// COM9 session. The four established read-only queries do not use this gate.
+    pub fn can_prepare_gh3220(&self, binding: StreamBinding) -> bool {
+        binding.protocol.id == "gh-uprotocol"
+            && self.stream_binding(binding.device_id).ok() == Some(binding)
+            && self.session_key(binding.device_id).is_some_and(|session| {
+                self.virtual_protocol_session == Some(session)
+                    && self
+                        .live_session(session)
+                        .is_some_and(|s| s.state == TransportState::Open)
+            })
+    }
+
+    pub fn prepare_gh3220(
+        &mut self,
+        binding: StreamBinding,
+        command: &Gh3220Command,
+    ) -> Result<TypedPreview, Error> {
+        if !self.can_prepare_gh3220(binding) {
+            return Err(denied());
+        }
+        self.prepare_command(binding, command.id(), None, Some(command))
+    }
+
+    fn prepare_command(
+        &mut self,
+        binding: StreamBinding,
+        id: &str,
+        kind: Option<u8>,
+        gh3220: Option<&Gh3220Command>,
     ) -> Result<TypedPreview, Error> {
         let profile = self.bound_profile(binding)?;
         let route = self.protocol_route(binding)?;
@@ -213,8 +261,11 @@ impl AppService {
             1
         };
         let serial = tx.serial;
-        let request = capabilities::preview(&profile, id, kind, invoke)
-            .map_err(Error::InvalidConfiguration)?;
+        let request = match gh3220 {
+            Some(command) => capabilities::preview_gh3220(&profile, command),
+            None => capabilities::preview(&profile, id, kind, invoke),
+        }
+        .map_err(Error::InvalidConfiguration)?;
         Ok(TypedPreview {
             binding,
             session,
@@ -226,6 +277,7 @@ impl AppService {
             id: id.into(),
             kind,
             invoke,
+            gh3220: gh3220.cloned(),
             request,
         })
     }
@@ -237,6 +289,14 @@ impl AppService {
             ));
         }
         let profile = self.bound_profile(b)?;
+        let expected = match &ticket.gh3220 {
+            Some(command) if self.can_prepare_gh3220(b) => {
+                capabilities::preview_gh3220(&profile, command)
+            }
+            Some(_) => return Err(denied()),
+            None => capabilities::preview(&profile, &ticket.id, ticket.kind, ticket.invoke),
+        }
+        .map_err(Error::InvalidConfiguration)?;
         if !Arc::ptr_eq(&self.connections[&b.device_id].generation(), &ticket.owner)
             || profile.revision != ticket.revision
             || self.session_key(b.device_id) != Some(ticket.session)
@@ -245,9 +305,7 @@ impl AppService {
             || !self
                 .live_session(ticket.session)
                 .is_some_and(|v| v.state == TransportState::Open)
-            || capabilities::preview(&profile, &ticket.id, ticket.kind, ticket.invoke)
-                .map_err(Error::InvalidConfiguration)?
-                != ticket.request
+            || expected != ticket.request
         {
             return Err(denied());
         }
@@ -370,6 +428,17 @@ mod protocol_transaction {
     fn tx_and_notifications_are_not_ack_and_invalid_previews_never_transmit() {
         let (mut app, b, mut peer) = connect("gh-uprotocol");
         assert!(app.prepare_typed(b, "gh3220.reg_write", None).is_err());
+        assert!(!app.can_prepare_gh3220(b));
+        assert!(
+            app.prepare_gh3220(
+                b,
+                &Gh3220Command::RegRead {
+                    addr: 0x1234,
+                    count: 1,
+                }
+            )
+            .is_err()
+        );
         assert!(app.prepare_typed(b, "gh3220.version", Some(0xff)).is_err());
         let old = version(&mut app, b);
         let p = version(&mut app, b);

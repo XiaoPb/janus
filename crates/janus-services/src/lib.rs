@@ -28,6 +28,7 @@ pub use janus_core::{
     ConnectParams, DeviceId, DeviceStatus, Direction, Error, LiveSource, Parity, PlotSource,
     SerialPortInfo, SessionKey, TransportType,
 };
+pub use janus_protocols::capabilities::Gh3220Command;
 pub use janus_protocols::line_rules;
 pub use janus_protocols::session::NumericMapping;
 pub use janus_protocols::{CodecError, DecodeEvent, ProtocolDescriptor};
