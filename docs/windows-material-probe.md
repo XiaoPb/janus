@@ -18,6 +18,6 @@ gpui-component 0.13 的 WindowState::style 会在 Janus 下方绘制不透明的
 
 ### Windows 应用默认材质
 
-2026-12-14 在受支持的 Windows 上将 Mica Alt 作为没有已保存材质选择时的默认值。普通 Windows 构建不需要探针环境变量；非 Windows 默认纯色，Windows 渲染环境不满足条件或启用高对比时实际使用纯色，原选择保留。Mica 与 Acrylic 仍仅上探针，不作为发布默认。设置页提示的是 Windows 是否接受请求，不把它当作像素证明。设置不修改系统主题或壁纸；工作区和状态栏保持不透明。
+2026-12-14 在受支持的 Windows 上将 Mica Alt 作为没有已保存材质选择时的默认值。普通 Windows 构建不需要探针环境变量；非 Windows 默认纯色，Windows 渲染环境不满足条件或启用高对比时实际使用纯色，原选择保留。Mica 和显式选择的 Acrylic 已进入普通发布路径，不作为默认；旧 Acrylic 选择不自动启用。后续实窗证据及边界见 [主题系统执行计划](17-theme-system-execution.md)。设置页提示的是 Windows 是否接受请求，不把它当作像素证明。设置不修改系统主题或壁纸；工作区和状态栏保持不透明。
 
 公开 Win32 合成属性以 Windows 11 build 22621 为 API 支持起点，实测为 build 26300：[微软 DWM 文档](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwm_systembackdrop_type)。不凭 Windows 版本跳过合成能力、可读性或回读检查。

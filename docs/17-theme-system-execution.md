@@ -137,3 +137,12 @@
 - 外观单页首屏包含模式和主题预设；自定义颜色、材质、字号、密度、减弱动效同页向下滚，不另进子页。更新已应用的界面字号和终端字体字号在当前运行生效，后者同时作用于已有终端的日志及输入；其余终端配置仍是新会话默认。
 - 内置预设已用 `assets/themes/appearance-presets.v1.json` 与配套 Schema，并加入非法数据拒绝测试。有效值保留在现有 v1 偏好中。完整主题包的多模式变体、v2 迁移、主题导入导出和每主题覆盖隔离仍未交付。
 - Solid 与 Glass 经真实截图和独立审核可区别。Glass 为应用内渐变和高光，不声称系统模糊。Mica/Mica Alt/Acrylic 实验探针在受保护的条件下收到 DWM 回读 2/4/3，清理回读 1；同色对照不能证明 DWM 视觉透出，默认仍为纯色回退。见 [原生材质探针](windows-material-probe.md) 及 [交互取证](16-ui-parity-queue.md)。暂不能声明原生三材质已验收，或全部对比度矩阵已达标。
+
+
+### 2026-12-14 12:26｜五种窗口材质已用正常路径验收
+
+- Janus 锁定 GPUI Kit 0.13.0 / gpui-pre Windows 0.3.16（不是 GPUI Fast）。[Kit 窗口指南](https://gpui-kit.com/zh-CN/docs/window/)与[组件主题和令牌](https://gpui-kit.com/docs/theme/)属于独立两层；窗口后端五值参见[枚举源码](https://docs.rs/crate/gpui-pre/0.3.16/source/src/platform.rs#3077)、[锁定 Windows 后端](https://docs.rs/crate/gpui-pre-windows/0.3.16/source/src/window.rs#936)。`WindowBackgroundAppearance` 是请求枚举，不是平台支持查询。Material 3 [独立扩展](https://github.com/mizorewww/gpui-kit-material)提供颜色、组件与动效，不提供额外的系统合成材质。组件局部背景模糊还是[上游提案](https://github.com/longbridge/gpui-kit/issues/3598)，因此现有 Glass 的渐变、高光是应用内真实绘制，不称为桌面背景模糊。
+- `7d048dd`：普通 Windows 构建启用 Mica；显式选择桌面 Acrylic 后启用公开 DWM 的 `TRANSIENTWINDOW`，没有新增旧私有模糊调用。Mica Alt 仍是新安装默认。旧版保存的 Acrylic 若缺显式选择标记先用纯色，提示重选；高对比、策略不允许、无 DirectComposition 或属性失败同样清楚回退，保持用户请求和不透明内容区。原生请求采用 [Microsoft 公共 DWM 类型](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwm_systembackdrop_type)，GPUI Kit 锁定实现 Opaque 的内部复位仍使用旧路径，不能说整条依赖链从未使用旧 API。
+- `39cc107` 以实际运行时令牌检查 11,700 个设置组合，并额外检查 120 个便携 JSON 主题 RGB 投影。测量范围内最小值：普通文字 4.52:1，高对比文字 7.02:1，所选非文本功能边框/曲线 3.78:1；不是全界面像素级 WCAG 认证，不代表便携主题已可以导入或导出。
+- `a69f6a4` 实拍：同台 Windows 11 build 26300，逻辑 1024×720 / 实际 100%，中文浅色与英文深色各 5 材质；不启用探针。Mica / Mica Alt / Acrylic 的稳定渲染帧为 SystemRequested(179)，Solid 为 Opaque，Glass 为 AppGlass。高对比实拍（浅色 Acrylic、深色 Mica）确认为 Solid，旧 Acrylic 显式提示重选。与同模式纯色相比，原生三种和 Glass 的 13,188 个空白侧栏样点全部变化，4,875 个阅读区空白样点不变。这是单台主机实际合成颜色的证据，不证明更换壁纸后随动，不等于更旧 Windows、macOS、Wayland 或全部 DPI 通过。
+- 专用进程禁用 DirectComposition 后，Mica/Mica Alt/Acrylic 三个请求都保留但实际为 Opaque/Solid，原因 Renderer；真实窗口显示对应提示。未改系统设置。格式、严格 Clippy、55 个 Tabler 资源、373 项全工作区测试（2 项硬件忽略）和中英文各 78 个隐藏 Mock 视图均通过；独立 6.3 Astra 复核实拍与请求/读回边界。
