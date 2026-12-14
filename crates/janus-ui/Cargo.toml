@@ -5,6 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# Enable as a default only after validating the Windows compositor and fallbacks.
+default = []
+windows-mica-alt = []
+
 [dependencies]
 janus-services.workspace = true
 gpui-kit.workspace = true

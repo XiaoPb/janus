@@ -160,6 +160,19 @@ pub(crate) fn resolve(index: usize, high_contrast: bool) -> Resolution {
     }
 }
 
+// Only the verification build (and, after approval, the default Windows
+// build) opts into Mica Alt. Never turn a normal process into a fixture:
+// probe mode deliberately bypasses both loading and saving preferences.
+pub(crate) const DEFAULT_INDEX: usize = if cfg!(all(windows, feature = "windows-mica-alt")) {
+    3
+} else {
+    0
+};
+
+pub(crate) fn native_enabled() -> bool {
+    cfg!(all(windows, feature = "windows-mica-alt")) || probe_enabled()
+}
+
 pub(crate) fn probe_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -201,11 +214,11 @@ impl Resolution {
             }
             #[cfg(windows)]
             (None, Provider::SystemRequested(_), false) => {
-                "实验：系统已接受材质请求，实际显示由 Windows 决定。"
+                "系统已接受材质请求，实际显示由 Windows 决定。"
             }
             #[cfg(windows)]
             (None, Provider::SystemRequested(_), true) => {
-                "Probe: Windows accepted the request; rendering may vary."
+                "Windows accepted the request; rendering may vary."
             }
             (None, Provider::AppGlass, false) => "应用内玻璃：渐变和高光，不模糊桌面。",
             (None, Provider::AppGlass, true) => {

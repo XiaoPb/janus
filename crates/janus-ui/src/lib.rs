@@ -806,7 +806,7 @@ impl Render for JanusApp {
             }
         }
         #[cfg(windows)]
-        if theme::material::probe_enabled() {
+        if theme::material::native_enabled() {
             let prefs = self.preferences.applied();
             let (material, contrast, opacity) = (prefs.material, prefs.contrast, prefs.opacity);
             let tokens = self.ui_tokens();
@@ -973,7 +973,7 @@ pub fn run() {
             cx.spawn(async move |cx| {
                 let (handle, app) = opening.await.expect("failed to open the Janus window");
                 #[cfg(windows)]
-                if theme::material::probe_enabled() {
+                if theme::material::native_enabled() {
                     // WindowState::style paints the opaque kit background beneath Janus.
                     // Base Root applies its own style last. Override only this window,
                     // leaving the theme (including menus) and opaque fallbacks intact.
@@ -984,9 +984,11 @@ pub fn run() {
                                 cx.notify();
                             });
                             window.refresh();
-                            eprintln!("JANUS_BACKDROP_PROBE kit_root=transparent");
+                            if theme::material::probe_enabled() {
+                                eprintln!("JANUS_BACKDROP_PROBE kit_root=transparent");
+                            }
                         })
-                    }).expect("failed to configure the Janus probe root");
+                    }).expect("failed to configure the Janus window root");
                 }
                 if let Some(id) = parity {
                     let ok = cx.update(|cx| {

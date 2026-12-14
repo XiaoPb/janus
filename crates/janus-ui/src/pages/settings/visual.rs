@@ -358,7 +358,7 @@ fn material_status(applied: &Values, draft: &Values, en: bool) -> (&'static str,
 
 fn material_field(p: &Preferences, t: Tokens, en: bool, cx: &mut Cx<'_>) -> Div {
     let (label, mut description) = material_status(p.applied(), &p.state.draft, en);
-    if crate::theme::material::probe_enabled() {
+    if crate::theme::material::native_enabled() {
         let draft = &p.state.draft;
         description =
             if draft.material == p.applied().material && draft.contrast == p.applied().contrast {
@@ -1011,8 +1011,29 @@ mod material_tests {
     use super::{Values, material_status};
 
     #[test]
+    fn material_default_never_overrides_an_explicit_saved_choice() {
+        let expected = if cfg!(all(windows, feature = "windows-mica-alt")) {
+            3
+        } else {
+            0
+        };
+        assert_eq!(Values::default().material, expected);
+        for material in 0..=4 {
+            let saved = Values {
+                material,
+                ..Values::default()
+            };
+            let json = serde_json::to_string(&saved).unwrap();
+            assert_eq!(serde_json::from_str::<Values>(&json).unwrap(), saved);
+        }
+    }
+
+    #[test]
     fn material_status_tracks_apply_and_contrast_without_claiming_native_support() {
-        let solid = Values::default();
+        let solid = Values {
+            material: 0,
+            ..Values::default()
+        };
         let mut draft = solid.clone();
         draft.material = 4;
         let (title, hint) = material_status(&solid, &draft, true);

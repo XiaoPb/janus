@@ -1,4 +1,4 @@
-//! Opt-in diagnostic only. The locked renderer binds its premultiplied swap chain
+//! Windows material provider. The locked renderer binds its premultiplied swap chain
 //! or fails creation. A style bit alone is not proof of compositor output.
 use super::{Backdrop, Material, Provider, Resolution, resolve};
 use crate::ui::{Tokens, contrast, mix_rgb};
@@ -61,6 +61,13 @@ impl Capabilities {
             }
         }
     }
+}
+
+fn allowed_target(material: Material, high: bool, probe: bool) -> Option<i32> {
+    if high || (!probe && material != Material::MicaAlt) {
+        return None;
+    }
+    target(material)
 }
 
 fn target(material: Material) -> Option<i32> {
@@ -160,7 +167,7 @@ impl Backdrop {
         dark: bool,
     ) {
         let base = resolve(index, high);
-        let desired = target(base.requested).filter(|_| !high);
+        let desired = allowed_target(base.requested, high, super::probe_enabled());
         if desired.is_none() && !self.native.pending_clear {
             self.resolved = None;
             self.native.checked = None;
@@ -213,7 +220,7 @@ impl Backdrop {
             base
         });
         let report = (key, caps, get(hwnd, DWMWA_SYSTEMBACKDROP_TYPE), accepted);
-        if self.native.last_report != Some(report) {
+        if super::probe_enabled() && self.native.last_report != Some(report) {
             eprintln!(
                 "Janus backdrop probe (request, capabilities, DWM readback, accepted; pixels unverified): {report:?}"
             );
@@ -225,6 +232,24 @@ impl Backdrop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_mica_alt_can_leave_probe_mode() {
+        for probe in [false, true] {
+            assert_eq!(
+                super::super::PICKER.map(|m| allowed_target(m, true, probe)),
+                [None; 5]
+            );
+        }
+        assert_eq!(
+            super::super::PICKER.map(|m| allowed_target(m, false, false)),
+            [None, None, None, Some(4), None]
+        );
+        assert_eq!(
+            super::super::PICKER.map(|m| allowed_target(m, false, true)),
+            [None, Some(2), Some(3), Some(4), None]
+        );
+    }
+
     #[test]
     fn capability_policy_fails_closed() {
         let ok = Capabilities {

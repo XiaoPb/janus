@@ -97,7 +97,7 @@ impl Default for Values {
             custom_background: None,
             compact: false,
             size: 14,
-            material: 0,
+            material: crate::theme::material::DEFAULT_INDEX,
             opacity: opaque(),
             reduce: false,
             contrast: false,
