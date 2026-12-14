@@ -1,6 +1,6 @@
 //! Stateless built-in catalog for L2. Open one session per binding revision;
 //! finish and discard it at EOF, a transport gap, or a configuration change.
-//! Binary RPC never enters the text codec or numeric sample pipeline.
+//! Only explicitly selected structured protocols project binary records into numeric fields.
 use crate::{
     Codec, CodecError, PLAIN_TEXT_V1, ProtocolDescriptor, TextCodec,
     json_lines::{JSON_LINES_V1, JsonLines},
@@ -20,7 +20,165 @@ pub struct NumericMapping<'a> {
     pub channel: &'a str,
 }
 
+use crate::line_rules::{LINE_DELIMITED_V1, LINE_REGEX_V1, LineDecoder, LineEvent, LineRule};
+use crate::{gh_rpc, gh3220, rpc::RpcFrame};
+
+pub const GH_UPROTOCOL_V1: ProtocolDescriptor = ProtocolDescriptor {
+    id: "gh-uprotocol",
+    version: 1,
+    name: "GH µProtocol",
+    max_frame_bytes: 238,
+};
+pub const GH_RPC_V1: ProtocolDescriptor = ProtocolDescriptor {
+    id: "gh-rpc",
+    version: 1,
+    name: "GH RPC",
+    max_frame_bytes: RPC_V1.max_frame_bytes,
+};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BinaryMessage {
+    UProtocol { cmd: u8, payload: Vec<u8> },
+    Rpc(RpcFrame),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StructuredEvent {
+    Line {
+        fields: Vec<(String, f64)>,
+        text: Vec<(String, String)>,
+    },
+    Record(Vec<(String, f64)>),
+    /// A recognized control frame, not proof of a matched request. L2 checks correlation.
+    Reply(BinaryMessage),
+    Unknown(BinaryMessage),
+    Unmatched,
+    Diagnostic(CodecError),
+}
+
+pub enum Command<'a> {
+    VersionQuery,
+    Rpc(&'a RpcFrame),
+    Line(&'a str),
+}
+
+/// Encoding never performs I/O, enqueues requests or changes binding state.
+pub fn preview_command(
+    id: &str,
+    version: u16,
+    command: Command<'_>,
+) -> Result<Vec<u8>, CodecError> {
+    match (SessionRegistry::descriptor(id, version)?, command) {
+        (GH_UPROTOCOL_V1, Command::VersionQuery) => Ok(gh3220::version_query().to_vec()),
+        (GH_RPC_V1 | RPC_V1, Command::Rpc(frame)) => {
+            frame.encode().map_err(|_| CodecError::InvalidField)
+        }
+        (PLAIN_TEXT_V1 | LINE_REGEX_V1 | LINE_DELIMITED_V1, Command::Line(text)) => {
+            TextCodec::default().encode(text)
+        }
+        _ => Err(CodecError::InvalidField),
+    }
+}
+
+pub enum StructuredDecoder {
+    Lines(LineDecoder),
+    UProtocol(gh3220::Decoder),
+    GhRpc(gh_rpc::GhRpcDecoder),
+}
+
+impl StructuredDecoder {
+    /// Callers with large chunks should consume feed_into directly.
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<StructuredEvent> {
+        let mut out = Vec::new();
+        self.feed_into(bytes, |event| out.push(event));
+        out
+    }
+
+    pub fn feed_into(&mut self, bytes: &[u8], mut emit: impl FnMut(StructuredEvent)) {
+        use StructuredEvent::*;
+        for chunk in bytes.chunks(1024) {
+            match self {
+                Self::Lines(d) => {
+                    for row in d.feed_rows(chunk) {
+                        let mut fields = Vec::new();
+                        let mut text = Vec::new();
+                        for event in row {
+                            match event {
+                                LineEvent::Number { channel, value } => {
+                                    fields.push((channel, value))
+                                }
+                                LineEvent::Text { channel, value } => text.push((channel, value)),
+                                LineEvent::Diagnostic(err) => emit(Diagnostic(err)),
+                                LineEvent::Unmatched => emit(Unmatched),
+                            }
+                        }
+                        if !fields.is_empty() || !text.is_empty() {
+                            emit(Line { fields, text });
+                        }
+                    }
+                }
+                Self::UProtocol(d) => {
+                    use gh3220::FrameKind::*;
+                    for result in d.push_results(chunk) {
+                        let frame = match result {
+                            Ok(f) => f,
+                            Err(e) => {
+                                emit(Diagnostic(e));
+                                continue;
+                            }
+                        };
+                        let msg = |cmd| BinaryMessage::UProtocol {
+                            cmd,
+                            payload: frame.payload,
+                        };
+                        match frame.kind {
+                            Data => {
+                                for sample in frame.records {
+                                    emit(Record(sample.fields));
+                                }
+                            }
+                            Version { .. } => emit(Reply(msg(0x19))),
+                            Event => emit(Reply(msg(0x16))),
+                            Other(cmd) => emit(Unknown(msg(cmd))),
+                            Malformed(_) => emit(Diagnostic(CodecError::InvalidFrame)),
+                        }
+                    }
+                }
+                Self::GhRpc(d) => {
+                    for result in d.feed(chunk) {
+                        match result {
+                            Err(_) => emit(Diagnostic(CodecError::InvalidFrame)),
+                            Ok(m) if m.is_unknown() => emit(Unknown(BinaryMessage::Rpc(m.frame))),
+                            Ok(m) if m.samples.is_empty() => {
+                                emit(Reply(BinaryMessage::Rpc(m.frame)))
+                            }
+                            Ok(m) => {
+                                for fields in m.into_records() {
+                                    emit(Record(fields));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn finish(&mut self) -> Option<StructuredEvent> {
+        let err = match self {
+            Self::Lines(d) => match d.finish()? {
+                LineEvent::Diagnostic(err) => err,
+                _ => CodecError::IncompleteFrame,
+            },
+            Self::UProtocol(d) => d.finish().err()?,
+            Self::GhRpc(d) => d.finish().err().map(|_| CodecError::IncompleteFrame)?,
+        };
+        Some(StructuredEvent::Diagnostic(err))
+    }
+}
+
 pub enum Session {
+    Structured(Box<StructuredDecoder>),
     Lines(Box<dyn Codec>),
     Rpc(RpcDecoder),
 }
@@ -28,24 +186,57 @@ pub enum Session {
 pub struct SessionRegistry;
 
 impl SessionRegistry {
-    pub const DESCRIPTORS: &'static [ProtocolDescriptor] = &[PLAIN_TEXT_V1, JSON_LINES_V1, RPC_V1];
+    pub const DESCRIPTORS: &'static [ProtocolDescriptor] = &[
+        PLAIN_TEXT_V1,
+        JSON_LINES_V1,
+        RPC_V1,
+        GH_UPROTOCOL_V1,
+        GH_RPC_V1,
+        LINE_DELIMITED_V1,
+        LINE_REGEX_V1,
+    ];
+    pub fn descriptor(id: &str, version: u16) -> Result<ProtocolDescriptor, CodecError> {
+        Self::DESCRIPTORS
+            .iter()
+            .copied()
+            .find(|d| d.id == id && d.version == version)
+            .ok_or(CodecError::UnknownProtocol)
+    }
+    /// Explicit typed rule for configurable lines. JSON Pointer mappings retain the legacy open API.
+    pub fn open_config(
+        id: &str,
+        version: u16,
+        config: Option<LineRule>,
+    ) -> Result<Session, CodecError> {
+        let descriptor = Self::descriptor(id, version)?;
+        match config {
+            Some(rule) if rule.descriptor() == descriptor => Ok(Session::Structured(Box::new(
+                StructuredDecoder::Lines(LineDecoder::new(rule)?),
+            ))),
+            Some(_) => Err(CodecError::InvalidField),
+            None => Self::open(id, version, None),
+        }
+    }
 
     /// No implicit version downgrade or guessed channel. A mapping is required
-    /// for JSON Lines and rejected by the two codecs without field selection.
+    /// for JSON Lines and rejected by codecs without pointer selection.
     pub fn open(
         id: &str,
         version: u16,
         mapping: Option<NumericMapping<'_>>,
     ) -> Result<Session, CodecError> {
-        let descriptor = Self::DESCRIPTORS
-            .iter()
-            .find(|d| d.id == id && d.version == version)
-            .ok_or(CodecError::UnknownProtocol)?;
-        match (*descriptor, mapping) {
+        let descriptor = Self::descriptor(id, version)?;
+        match (descriptor, mapping) {
             (PLAIN_TEXT_V1, None) => Ok(Session::Lines(Box::<TextCodec>::default())),
             (JSON_LINES_V1, Some(m)) => Ok(Session::Lines(Box::new(JsonLines::new(
                 m.pointer, m.channel,
             )?))),
+            (GH_UPROTOCOL_V1, None) => Ok(Session::Structured(Box::new(
+                StructuredDecoder::UProtocol(Default::default()),
+            ))),
+            (GH_RPC_V1, None) => Ok(Session::Structured(Box::new(StructuredDecoder::GhRpc(
+                Default::default(),
+            )))),
             (RPC_V1, None) => Ok(Session::Rpc(RpcDecoder::default())),
             _ => Err(CodecError::InvalidField),
         }
@@ -123,5 +314,156 @@ mod tests {
         };
         let frame = RpcFrame::command(b"k", None, None, b"\xff\n").unwrap();
         assert_eq!(rpc.feed(&frame.encode().unwrap()), [Ok(frame)]);
+    }
+}
+
+#[cfg(test)]
+mod structured_tests {
+    use super::*;
+    use crate::line_rules::{LineField, LineKind, LineRule, LineSource};
+    fn binary(id: &str) -> Box<StructuredDecoder> {
+        let Session::Structured(d) = SessionRegistry::open_config(id, 1, None).unwrap() else {
+            panic!()
+        };
+        d
+    }
+    #[test]
+    fn binary_commands_preserve_identity_and_partial_state() {
+        let mut u = binary("gh-uprotocol");
+        let mut r = binary("gh-rpc");
+        let v = gh3220::encode_command(0x19, &[1, 1, b'v']).unwrap();
+        let rpc = RpcFrame::command(b"unknown", Some(17), None, b"opaque").unwrap();
+        let bytes = preview_command("gh-rpc", 1, Command::Rpc(&rpc)).unwrap();
+        assert!(u.feed(&v[..2]).is_empty());
+        assert!(r.feed(&bytes[..2]).is_empty());
+        assert_eq!(
+            r.feed(&bytes[2..]),
+            [StructuredEvent::Unknown(BinaryMessage::Rpc(rpc))]
+        );
+        assert_eq!(
+            u.feed(&v[2..]),
+            [StructuredEvent::Reply(BinaryMessage::UProtocol {
+                cmd: 0x19,
+                payload: vec![1, 1, b'v']
+            })]
+        );
+        for d in [u, r] {
+            let mut d = d;
+            assert!(d.feed(&[0xaa, 0x11]).is_empty());
+            assert_eq!(
+                d.finish(),
+                Some(StructuredEvent::Diagnostic(CodecError::IncompleteFrame))
+            );
+            assert_eq!(d.finish(), None);
+        }
+    }
+    #[test]
+    fn streaming_chunks_preserve_all_rows() {
+        let Session::Structured(mut d) =
+            SessionRegistry::open_config("line-delimited", 1, Some(rule())).unwrap()
+        else {
+            panic!()
+        };
+        let mut count = 0;
+        d.feed_into(&b"1,2,test\r\n".repeat(1000), |row| {
+            assert!(matches!(row, StructuredEvent::Line { .. }));
+            count += 1;
+        });
+        assert_eq!(count, 1000);
+        assert_eq!(d.finish(), None);
+    }
+    #[test]
+    fn binary_faults_are_ordered_and_do_not_hide_next_frame() {
+        let mut d = binary("gh-uprotocol");
+        let frame = gh3220::encode_command(0x7e, &[42]).unwrap();
+        let mut bad = frame.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        let events = d.feed(&[&frame[..], &bad, &bad, &frame].concat());
+        assert!(matches!(
+            &events[..],
+            [
+                StructuredEvent::Unknown(_),
+                StructuredEvent::Diagnostic(CodecError::InvalidFrame),
+                StructuredEvent::Diagnostic(CodecError::InvalidFrame),
+                StructuredEvent::Unknown(_)
+            ]
+        ));
+    }
+    fn rule() -> LineRule {
+        LineRule::comma(
+            ["x", "y", "name"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, name)| LineField {
+                    source: LineSource::Column(index),
+                    alias: name.into(),
+                    kind: if index == 2 {
+                        LineKind::Text
+                    } else {
+                        LineKind::Number
+                    },
+                })
+                .collect(),
+        )
+    }
+    #[test]
+    fn exact_config_and_version() {
+        for id in [
+            "line-regex",
+            "plain-text",
+            "json-lines",
+            "gh-rpc",
+            "gh-uprotocol",
+            "rpc",
+        ] {
+            assert!(SessionRegistry::open_config(id, 1, Some(rule())).is_err());
+        }
+        for id in ["line-delimited", "line-regex"] {
+            assert!(SessionRegistry::open_config(id, 1, None).is_err());
+        }
+        for id in ["line-delimited", "line-regex", "gh-rpc", "gh-uprotocol"] {
+            assert!(matches!(
+                SessionRegistry::open_config(id, 2, None),
+                Err(CodecError::UnknownProtocol)
+            ));
+        }
+    }
+    #[test]
+    fn rows_retain_mixed_fields_and_do_not_cross_streams() {
+        let open = || {
+            let Session::Structured(d) =
+                SessionRegistry::open_config("line-delimited", 1, Some(rule())).unwrap()
+            else {
+                panic!()
+            };
+            d
+        };
+        let mut a = open();
+        let mut b = open();
+        assert!(a.feed(b"1,2").is_empty());
+        assert_eq!(
+            b.feed(b"3,4,b\n"),
+            [StructuredEvent::Line {
+                fields: vec![("x".into(), 3.), ("y".into(), 4.)],
+                text: vec![("name".into(), "b".into())]
+            }]
+        );
+        assert_eq!(
+            a.feed(b",a\r\n"),
+            [StructuredEvent::Line {
+                fields: vec![("x".into(), 1.), ("y".into(), 2.)],
+                text: vec![("name".into(), "a".into())]
+            }]
+        );
+    }
+    #[test]
+    fn previews_cannot_cross_protocols() {
+        assert_eq!(
+            preview_command("gh-uprotocol", 1, Command::VersionQuery).unwrap(),
+            [0xaa, 0x11, 0x19, 1, 1, 0xec]
+        );
+        assert!(preview_command("gh-rpc", 1, Command::VersionQuery).is_err());
+        assert!(preview_command("line-regex", 1, Command::Line("a\nb")).is_err());
+        assert!(preview_command("gh-uprotocol", 2, Command::VersionQuery).is_err());
     }
 }
