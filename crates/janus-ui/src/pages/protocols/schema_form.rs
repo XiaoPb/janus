@@ -89,20 +89,30 @@ pub(in crate::pages::protocols::live::workspace) fn initialize(
     }
 }
 
-fn result_value(bind: Option<&str>, bytes: &[u8]) -> Option<String> {
-    match (bind?, bytes) {
-        ("max_len", [len, ..]) => Some(len.to_string()),
-        ("func_mask", [_, a, b, c, d]) => Some(format!("0x{a:02X}{b:02X}{c:02X}{d:02X}")),
-        ("version", x) if !x.is_empty() => Some(
-            std::str::from_utf8(x)
-                .ok()
-                .filter(|s| !s.chars().any(char::is_control))
-                .map(str::to_owned)
-                .unwrap_or_else(|| hex(x)),
-        ),
-        ("data", x) if !x.is_empty() => Some(hex(x)),
-        _ => None,
+use janus_services::command_schema::{OutputEncoding, OutputSource};
+
+/// Slice only the already-matched L2 reply value, never arbitrary transport bytes.
+fn result_value(source: Option<&OutputSource>, bytes: &[u8]) -> Option<String> {
+    let source = source?;
+    let tail = bytes.get(source.offset..)?;
+    let data = tail.get(..source.length.unwrap_or(tail.len()))?;
+    if data.is_empty() {
+        return None;
     }
+    Some(match &source.encoding {
+        OutputEncoding::U8 => u8::from_be_bytes(data.try_into().ok()?).to_string(),
+        OutputEncoding::BeU32 => format!("0x{:08X}", u32::from_be_bytes(data.try_into().ok()?)),
+        OutputEncoding::Utf8OrHex => std::str::from_utf8(data)
+            .ok()
+            .filter(|s| {
+                !s.chars().any(|c| {
+                    c.is_control() || matches!(c,'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+                })
+            })
+            .map(str::to_owned)
+            .unwrap_or_else(|| hex(data)),
+        OutputEncoding::Hex => hex(data),
+    })
 }
 fn readout(q: &Queries, r: &CommandRow, c: &Control, last: Option<&TypedStatus>) -> Option<String> {
     let (rid, kind) = q.output.get(&r.id)?;
@@ -117,7 +127,7 @@ fn readout(q: &Queries, r: &CommandRow, c: &Control, last: Option<&TypedStatus>)
                 && s.phase == TypedPhase::Matched
                 && Some(&s.id) == r.capability.as_ref()
         })?;
-    result_value(c.bind.as_deref(), s.value.as_deref()?)
+    result_value(c.source.as_ref(), s.value.as_deref()?)
 }
 fn activate(
     app: &mut JanusApp,
@@ -564,10 +574,44 @@ mod tests {
         s.id = "gh3220.version".into();
         q.output.insert(r.id.clone(), (12, Some(10)));
         assert!(readout(&q, r, output, Some(&s)).is_none());
+    }
+
+    #[test]
+    fn output_schema_requires_exact_bounds_and_safe_text() {
+        let decode = |offset, length, encoding, bytes: &[u8]| {
+            result_value(
+                Some(&OutputSource {
+                    offset,
+                    length,
+                    encoding,
+                }),
+                bytes,
+            )
+        };
+        use OutputEncoding::*;
         assert_eq!(
-            result_value(Some("func_mask"), &[36, 1, 2, 3, 4]).as_deref(),
+            decode(1, Some(4), BeU32, &[36, 1, 2, 3, 4]).as_deref(),
             Some("0x01020304")
         );
-        assert!(result_value(Some("func_mask"), &[1, 2, 3, 4]).is_none());
+        assert_eq!(
+            decode(0, Some(1), U8, &[36, 1, 2, 3, 4]).as_deref(),
+            Some("36")
+        );
+        assert_eq!(
+            decode(1, None, Hex, &[0, 0xab, 0xff]).as_deref(),
+            Some("AB FF")
+        );
+        assert_eq!(decode(0, None, Utf8OrHex, b"A\n").as_deref(), Some("41 0A"));
+        assert_eq!(decode(0, None, Utf8OrHex, &[255]).as_deref(), Some("FF"));
+        assert_eq!(
+            decode(0, None, Utf8OrHex, "固件".as_bytes()).as_deref(),
+            Some("固件")
+        );
+        assert!(decode(1, Some(4), BeU32, &[1, 2, 3, 4]).is_none());
+        assert!(decode(0, None, U8, &[1, 2]).is_none());
+        assert!(decode(1, Some(usize::MAX), Hex, &[1]).is_none());
+        assert!(decode(usize::MAX, None, Hex, &[1]).is_none());
+        assert!(decode(0, Some(0), Hex, &[1]).is_none());
+        assert!(result_value(None, &[1]).is_none());
     }
 }
