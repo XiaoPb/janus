@@ -27,6 +27,7 @@ pages:
               {value: 9, label: "蓝牙", label_en: "BLE"},
               {value: 10, label: "演示程序", label_en: "Demo"}
             ]}
+          - {id: "version_value", widget: "read_only", label: "返回版本", label_en: "Version reply", bind: "version", format: "bytes"}
           - {id: "action", widget: "button", label: "预览", label_en: "Preview"}
       - id: "algorithm_versions"
         label: "算法版本"
@@ -47,6 +48,8 @@ pages:
         controls:
           - {id: "ctrl_type", widget: "select", label: "操作", label_en: "Action", bind: "ctrl_type", format: "u8", options: [
               {value: 0, label: "空闲", label_en: "Idle"},
+              {value: 192, label: "硬复位", label_en: "Hard reset"},
+              {value: 193, label: "RX 复位", label_en: "RX reset"},
               {value: 194, label: "软复位", label_en: "Soft reset"},
               {value: 196, label: "睡眠", label_en: "Sleep"},
               {value: 195, label: "唤醒", label_en: "Wake"}
@@ -131,7 +134,7 @@ pages:
         note_en: "Units unverified. The hour offset is signed 8-bit."
         controls:
           - {id: "ts", widget: "input", label: "时间戳", label_en: "Timestamp", bind: "ts", format: "u32"}
-          - {id: "hour_offset", widget: "input", label: "时区偏移（小时）", label_en: "Hour offset", bind: "hour_offset", format: "i32"}
+          - {id: "hour_offset", widget: "input", label: "时区偏移（小时）", label_en: "Hour offset", bind: "hour_offset", format: "i8"}
           - {id: "action", widget: "button", label: "设置", label_en: "Set"}
   - id: "registers"
     title: "寄存器"

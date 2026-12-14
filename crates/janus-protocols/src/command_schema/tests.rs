@@ -63,6 +63,7 @@ fn layout_load_does_not_grant_missing_or_unverified_capabilities() {
         MINI.replace("gh3220.version", "anything.raw"),
         MINI.replace("gh3220.version", "gh3036.version"),
         MINI.replace("value: 1,", "value: 255,"),
+        MINI.replace("0x19", "0x03"),
         MINI.replace("bind: kind", "bind: arbitrary"),
         MINI.replace("state: query", "state: receive"),
         MINI.replace("widget: select", "widget: button"),
@@ -77,7 +78,8 @@ fn layout_load_does_not_grant_missing_or_unverified_capabilities() {
     let rpc_preview = MINI
         .replace("gh-uprotocol", "gh-rpc")
         .replace("gh3220.version", "gh3036.version")
-        .replace("state: query", "state: preview");
+        .replace("state: query", "state: preview")
+        .replace("0x19", "GH3X_GetVersion");
     assert!(parse(&rpc_preview).is_ok());
     assert!(parse(&rpc_preview.replace("state: preview", "state: query")).is_err());
 }

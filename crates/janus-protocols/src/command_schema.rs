@@ -6,8 +6,8 @@ use std::{collections::BTreeSet, sync::OnceLock};
 
 const MAX_BYTES: usize = 256 * 1024;
 const FORMATS: &[&str] = &[
-    "text", "u8", "u16", "u32", "i32", "u64", "hex8", "hex16", "hex32", "bytes", "path", "bool",
-    "enum", "count", "list", "json", "status",
+    "text", "u8", "u16", "u32", "i8", "i32", "u64", "hex8", "hex16", "hex32", "bytes", "path",
+    "bool", "enum", "count", "list", "json", "status",
 ];
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -155,6 +155,23 @@ impl WorkspaceSchema {
                 } else {
                     None
                 };
+                if let (Some(c), Some(wire)) = (cap, row.wire.as_deref()) {
+                    let wire = if chip == Chip::Gh3220 {
+                        wire.strip_prefix("0x")
+                            .or_else(|| wire.strip_prefix("0X"))
+                            .unwrap_or(wire)
+                    } else {
+                        wire
+                    };
+                    let same = if chip == Chip::Gh3220 {
+                        wire.eq_ignore_ascii_case(c.wire)
+                    } else {
+                        wire == c.wire
+                    };
+                    if !same {
+                        return Err(fail("Wire label does not match the declared capability"));
+                    }
+                }
                 let mut controls = BTreeSet::new();
                 for c in &row.controls {
                     if !valid_identifier(&c.id)

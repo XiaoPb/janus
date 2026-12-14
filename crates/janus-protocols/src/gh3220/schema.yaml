@@ -207,8 +207,8 @@ pages:
         label_en: "Start capture"
         wire: "10 + 0C"
         state: "unavailable"
-        note: "采集编排和文件保存由应用管理。"
-        note_en: "Capture sequencing and file output belong to the application."
+        note: "由应用管理；只有启用自动启动时才会依次设置模式并启动。"
+        note_en: "Application workflow: mode and start are used only when auto-start is enabled."
         controls:
           - {id: "auto_start", widget: "input", label: "自动启动", label_en: "Auto start", bind: "auto_start", format: "bool"}
           - {id: "auto_stop", widget: "input", label: "自动停止", label_en: "Auto stop", bind: "auto_stop", format: "bool"}
@@ -231,8 +231,8 @@ pages:
         label: "结束采集"
         label_en: "Stop capture"
         state: "unavailable"
-        note: "由应用管理，不能通过协议页调用。"
-        note_en: "Managed by the application, not callable from this page."
+        note: "由应用管理；仅启用自动停止且功能掩码非零才尝试停止，旧流程不以此确认设备回执。"
+        note_en: "Application workflow: only tries stop with auto-stop on and a nonzero mask; this is not an acknowledged reply."
         controls:
           - {id: "result", widget: "read_only", label: "结果", label_en: "Result", bind: "result", format: "status"}
           - {id: "action", widget: "button", label: "停止", label_en: "Stop"}
