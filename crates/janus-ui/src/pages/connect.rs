@@ -8,6 +8,7 @@ mod device_mock;
 #[cfg(test)]
 mod mock_tests;
 mod presentation;
+pub(crate) use presentation::{hardware_clock, wire_time};
 mod profiles;
 mod recording;
 mod workspace;

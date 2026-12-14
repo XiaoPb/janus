@@ -253,6 +253,23 @@ impl JanusApp {
         };
         let device_clock = (self.route.is_device() && pages::workspace_width(self, window) >= 650.)
             .then(|| {
+                if !self.is_mock() {
+                    let p = self.preferences.applied();
+                    let clock = pages::connect::hardware_clock(
+                        pages::connect::wire_time(std::time::Instant::now()),
+                        p.utc,
+                        p.twelve,
+                        false,
+                    );
+                    let zone = if p.utc {
+                        "UTC"
+                    } else if self.language == Language::English {
+                        "Local"
+                    } else {
+                        "本地"
+                    };
+                    return format!("{clock} {zone}");
+                }
                 let second = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()

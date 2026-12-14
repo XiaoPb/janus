@@ -3668,6 +3668,7 @@ dependencies = [
  "gpui-kit",
  "image",
  "janus-services",
+ "jiff 0.2.46",
  "png",
  "raw-window-handle",
  "rust-i18n",

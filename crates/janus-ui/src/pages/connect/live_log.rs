@@ -341,6 +341,9 @@ impl DeviceWorkspace {
             return;
         }
         let projection = log_text(s, &key.format.query, english, |time| {
+            if s.hardware {
+                return super::super::presentation::hardware_clock(time, p.utc, p.twelve, p.millis);
+            }
             let full = stamp(time, p.utc, p.slash, p.twelve, p.millis);
             full.split_once(' ')
                 .and_then(|(_, time)| time.rsplit_once(' '))

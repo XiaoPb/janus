@@ -875,7 +875,7 @@ impl JanusApp {
                             device_id,
                             frame.direction == Direction::Tx,
                             frame.raw,
-                            self.terminal_clock.elapsed().as_millis() as u64,
+                            pages::connect::wire_time(frame.timestamp),
                         );
                     }
                 }
