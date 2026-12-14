@@ -1,0 +1,600 @@
+# GH3220 · docs/26 §2.1, gh-uprotocol cmd.rs, ComBridge gh3220CommandSchema.ts and commands/gh3220.rs.
+version: 1
+protocol: gh-uprotocol
+pages:
+  - id: "query"
+    title: "设备查询"
+    title_en: "Device queries"
+    rows:
+      - id: "version"
+        label: "版本"
+        label_en: "Version"
+        capability: "gh3220.version"
+        wire: "19"
+        state: "query"
+        controls:
+          - {id: "kind", widget: "select", label: "版本类型", label_en: "Version type", bind: "kind", format: "u8", options: [
+              {value: 1, label: "固件", label_en: "Firmware"},
+              {value: 10, label: "演示程序", label_en: "Demo"},
+              {value: 11, label: "虚拟寄存器", label_en: "Virtual register"},
+              {value: 12, label: "引导程序", label_en: "Bootloader"},
+              {value: 14, label: "协议", label_en: "Protocol"},
+              {value: 15, label: "功能支持表", label_en: "Function support"},
+              {value: 16, label: "驱动", label_en: "Driver"},
+              {value: 17, label: "芯片", label_en: "Chip"},
+              {value: 18, label: "算法", label_en: "Algorithm"},
+            ]}
+          - {id: "version", widget: "read_only", label: "版本值", label_en: "Version", bind: "version", format: "text"}
+          - {id: "action", widget: "button", label: "查询", label_en: "Query"}
+      - id: "max_len"
+        label: "最大包长"
+        label_en: "Maximum length"
+        capability: "gh3220.max_len"
+        wire: "A0"
+        state: "query"
+        controls:
+          - {id: "max_len", widget: "read_only", label: "字节数", label_en: "Bytes", bind: "max_len", format: "u8"}
+          - {id: "action", widget: "button", label: "查询", label_en: "Query"}
+      - id: "opened_func"
+        label: "已开启功能"
+        label_en: "Active functions"
+        capability: "gh3220.opened_func"
+        wire: "25"
+        state: "query"
+        controls:
+          - {id: "max_len", widget: "read_only", label: "最大长度", label_en: "Maximum length", bind: "max_len", format: "u8"}
+          - {id: "func_mask", widget: "read_only", label: "功能掩码", label_en: "Function mask", bind: "func_mask", format: "hex32"}
+          - {id: "action", widget: "button", label: "查询", label_en: "Query"}
+      - id: "debug_status"
+        label: "调试状态"
+        label_en: "Debug status"
+        capability: "gh3220.debug_status"
+        wire: "A2"
+        state: "query"
+        controls:
+          - {id: "kind", widget: "select", label: "状态类型", label_en: "Status type", bind: "kind", format: "u8", options: [
+              {value: 0, label: "中断 INT", label_en: "Interrupt INT"},
+              {value: 1, label: "复位 RST", label_en: "Reset RST"},
+              {value: 2, label: "SPCS", label_en: "SPCS"},
+              {value: 3, label: "SPDO", label_en: "SPDO"},
+              {value: 4, label: "连接", label_en: "Connection"},
+              {value: 16, label: "芯片状态", label_en: "Chip status"},
+            ]}
+          - {id: "data", widget: "read_only", label: "状态字节", label_en: "Status bytes", bind: "data", format: "bytes"}
+          - {id: "action", widget: "button", label: "查询", label_en: "Query"}
+      - id: "conn_status"
+        label: "连接状态"
+        label_en: "Link status"
+        capability: "gh3220.conn_status"
+        wire: "1A"
+        state: "unavailable"
+        note: "无法可靠区分回显和应答。"
+        note_en: "Echo and reply cannot be reliably distinguished."
+        controls:
+          - {id: "code", widget: "read_only", label: "链路码", label_en: "Link code", bind: "code", format: "hex8"}
+          - {id: "action", widget: "button", label: "查询", label_en: "Query"}
+      - id: "device_info"
+        label: "设备概览"
+        label_en: "Device overview"
+        wire: "19 × 4 + A0 + 25 + 1A"
+        state: "unavailable"
+        note: "旧版组合查询包含未开放的连接状态。"
+        note_en: "Legacy sequence includes the disabled link status query."
+        controls:
+          - {id: "info", widget: "read_only", label: "设备信息", label_en: "Device information", bind: "info", format: "json"}
+          - {id: "action", widget: "button", label: "查询", label_en: "Query"}
+  - id: "register"
+    title: "寄存器"
+    title_en: "Registers"
+    rows:
+      - id: "reg_read"
+        label: "读取寄存器"
+        label_en: "Read registers"
+        capability: "gh3220.reg_read"
+        wire: "03"
+        state: "unavailable"
+        note: "需确认设备空闲和允许读取的地址范围。"
+        note_en: "Requires a verified idle device and permitted address range."
+        controls:
+          - {id: "addr", widget: "input", label: "地址", label_en: "Address", bind: "addr", format: "hex16"}
+          - {id: "count", widget: "input", label: "数量", label_en: "Count", bind: "count", format: "u8"}
+          - {id: "values", widget: "read_only", label: "寄存器值", label_en: "Values", bind: "values", format: "list"}
+          - {id: "action", widget: "button", label: "读取", label_en: "Read"}
+      - id: "reg_write"
+        label: "写入寄存器"
+        label_en: "Write registers"
+        capability: "gh3220.reg_write"
+        wire: "03"
+        state: "unavailable"
+        note: "写入回执尚未核实。"
+        note_en: "Write acknowledgement is unverified."
+        controls:
+          - {id: "addr", widget: "input", label: "地址", label_en: "Address", bind: "addr", format: "hex16"}
+          - {id: "values", widget: "input", label: "16 位值列表", label_en: "16-bit values", bind: "values", format: "list"}
+          - {id: "action", widget: "button", label: "写入", label_en: "Write"}
+      - id: "load_reg_list"
+        label: "加载寄存器表"
+        label_en: "Load register table"
+        capability: "gh3220.load_reg_list"
+        wire: "A1"
+        state: "unavailable"
+        note: "设备状态变更未开放。"
+        note_en: "Device changes are disabled."
+        controls:
+          - {id: "file_path", widget: "input", label: "寄存器文件", label_en: "Register file", bind: "file_path", format: "path"}
+          - {id: "regs", widget: "read_only", label: "地址和值", label_en: "Address/value pairs", bind: "regs", format: "list"}
+          - {id: "action", widget: "button", label: "加载", label_en: "Load"}
+  - id: "sampling"
+    title: "采样"
+    title_en: "Sampling"
+    rows:
+      - id: "work_mode"
+        label: "工作模式"
+        label_en: "Work mode"
+        capability: "gh3220.work_mode"
+        wire: "10"
+        state: "unavailable"
+        note: "设备状态变更未开放。"
+        note_en: "Device changes are disabled."
+        controls:
+          - {id: "mode", widget: "combobox", label: "工作模式", label_en: "Work mode", bind: "mode", format: "u8", options: [
+              {value: 0, label: "EVK 调试", label_en: "EVK debug"},
+              {value: 1, label: "APP 直连", label_en: "APP direct"},
+              {value: 2, label: "MCU 在线", label_en: "MCU online"},
+              {value: 3, label: "MCU 离线", label_en: "MCU offline"},
+              {value: 4, label: "测试调优", label_en: "Tuning"},
+              {value: 5, label: "透传", label_en: "Pass-through"},
+              {value: 6, label: "事件应答", label_en: "Event ACK"},
+              {value: 7, label: "MPT 并行", label_en: "MPT parallel"},
+            ]}
+          - {id: "func_mask", widget: "input", label: "功能掩码", label_en: "Function mask", bind: "func_mask", format: "hex32"}
+          - {id: "action", widget: "button", label: "设置", label_en: "Set"}
+      - id: "start"
+        label: "启动采样"
+        label_en: "Start sampling"
+        capability: "gh3220.start"
+        wire: "0C"
+        state: "unavailable"
+        note: "设备状态变更未开放。"
+        note_en: "Device changes are disabled."
+        controls:
+          - {id: "mode", widget: "label", label: "模式 0", label_en: "Mode 0"}
+          - {id: "slot_en", widget: "input", label: "槽位掩码", label_en: "Slot mask", bind: "slot_en", format: "hex8"}
+          - {id: "func_mask", widget: "input", label: "功能掩码", label_en: "Function mask", bind: "func_mask", format: "hex32"}
+          - {id: "action", widget: "button", label: "启动", label_en: "Start"}
+      - id: "stop"
+        label: "停止采样"
+        label_en: "Stop sampling"
+        capability: "gh3220.stop"
+        wire: "0C"
+        state: "unavailable"
+        note: "设备状态变更未开放。"
+        note_en: "Device changes are disabled."
+        controls:
+          - {id: "mode", widget: "label", label: "模式 0 · 槽位 0", label_en: "Mode 0 · Slot 0"}
+          - {id: "func_mask", widget: "read_only", label: "启动时的掩码", label_en: "Started mask", bind: "func_mask", format: "hex32"}
+          - {id: "action", widget: "button", label: "停止", label_en: "Stop"}
+      - id: "switch_slot_func"
+        label: "切换槽位功能"
+        label_en: "Switch slot function"
+        capability: "gh3220.switch_slot_func"
+        wire: "1C"
+        state: "unavailable"
+        note: "设备状态变更未开放。"
+        note_en: "Device changes are disabled."
+        controls:
+          - {id: "slot", widget: "input", label: "槽位", label_en: "Slot", bind: "slot", format: "u8"}
+          - {id: "extra", widget: "input", label: "附加值", label_en: "Extra", bind: "extra", format: "hex8"}
+          - {id: "func_mask", widget: "input", label: "功能掩码", label_en: "Function mask", bind: "func_mask", format: "hex32"}
+          - {id: "on", widget: "select", label: "开关", label_en: "State", bind: "on", format: "u8", options: [
+              {value: 1, label: "开", label_en: "On"},
+              {value: 0, label: "关", label_en: "Off"},
+            ]}
+          - {id: "action", widget: "button", label: "设置", label_en: "Set"}
+      - id: "fifo_thr"
+        label: "FIFO 阈值"
+        label_en: "FIFO threshold"
+        capability: "gh3220.fifo_thr"
+        wire: "12"
+        state: "unavailable"
+        note: "设备状态变更未开放。"
+        note_en: "Device changes are disabled."
+        controls:
+          - {id: "thr", widget: "input", label: "阈值", label_en: "Threshold", bind: "thr", format: "u16"}
+          - {id: "action", widget: "button", label: "设置", label_en: "Set"}
+      - id: "capture_start"
+        label: "开始采集"
+        label_en: "Start capture"
+        wire: "10 + 0C"
+        state: "unavailable"
+        note: "采集编排和文件保存由应用管理。"
+        note_en: "Capture sequencing and file output belong to the application."
+        controls:
+          - {id: "auto_start", widget: "input", label: "自动启动", label_en: "Auto start", bind: "auto_start", format: "bool"}
+          - {id: "auto_stop", widget: "input", label: "自动停止", label_en: "Auto stop", bind: "auto_stop", format: "bool"}
+          - {id: "mode", widget: "combobox", label: "工作模式", label_en: "Work mode", bind: "mode", format: "u8", options: [
+              {value: 0, label: "EVK 调试", label_en: "EVK debug"},
+              {value: 1, label: "APP 直连", label_en: "APP direct"},
+              {value: 2, label: "MCU 在线", label_en: "MCU online"},
+              {value: 3, label: "MCU 离线", label_en: "MCU offline"},
+              {value: 4, label: "测试调优", label_en: "Tuning"},
+              {value: 5, label: "透传", label_en: "Pass-through"},
+              {value: 6, label: "事件应答", label_en: "Event ACK"},
+              {value: 7, label: "MPT 并行", label_en: "MPT parallel"},
+            ]}
+          - {id: "slot_en", widget: "input", label: "槽位掩码", label_en: "Slot mask", bind: "slot_en", format: "hex8"}
+          - {id: "func_mask", widget: "input", label: "功能掩码", label_en: "Function mask", bind: "func_mask", format: "hex32"}
+          - {id: "channels_override", widget: "input", label: "指定通道数", label_en: "Channel count", bind: "channels_override", format: "count"}
+          - {id: "csv_enabled", widget: "input", label: "保存 CSV", label_en: "Save CSV", bind: "csv_enabled", format: "bool"}
+          - {id: "action", widget: "button", label: "启动", label_en: "Start"}
+      - id: "capture_stop"
+        label: "结束采集"
+        label_en: "Stop capture"
+        state: "unavailable"
+        note: "由应用管理，不能通过协议页调用。"
+        note_en: "Managed by the application, not callable from this page."
+        controls:
+          - {id: "result", widget: "read_only", label: "结果", label_en: "Result", bind: "result", format: "status"}
+          - {id: "action", widget: "button", label: "停止", label_en: "Stop"}
+  - id: "control"
+    title: "芯片控制"
+    title_en: "Chip control"
+    rows:
+      - id: "chip_ctrl"
+        label: "芯片控制"
+        label_en: "Chip control"
+        capability: "gh3220.chip_ctrl"
+        wire: "17"
+        state: "unavailable"
+        note: "设备状态变更未开放。"
+        note_en: "Device changes are disabled."
+        controls:
+          - {id: "ctrl", widget: "select", label: "操作", label_en: "Operation", bind: "ctrl", format: "u8", options: [
+              {value: 195, label: "唤醒", label_en: "Wake"},
+              {value: 196, label: "休眠", label_en: "Sleep"},
+              {value: 194, label: "软复位", label_en: "Soft reset"},
+              {value: 90, label: "硬复位", label_en: "Hard reset"},
+              {value: 91, label: "接收复位", label_en: "RX reset"},
+            ]}
+          - {id: "action", widget: "button", label: "执行", label_en: "Run"}
+      - id: "report_event"
+        label: "事件上报掩码"
+        label_en: "Event reporting"
+        capability: "gh3220.report_event"
+        wire: "13"
+        state: "unavailable"
+        note: "设备状态变更未开放。"
+        note_en: "Device changes are disabled."
+        controls:
+          - {id: "mask", widget: "input", label: "事件掩码", label_en: "Event mask", bind: "mask", format: "hex16"}
+          - {id: "action", widget: "button", label: "设置", label_en: "Set"}
+  - id: "diagnostics"
+    title: "诊断"
+    title_en: "Diagnostics"
+    rows:
+      - id: "package_test"
+        label: "数据包测试"
+        label_en: "Packet test"
+        capability: "gh3220.package_test"
+        wire: "05"
+        state: "unavailable"
+        note: "请求与回包格式尚未核实。"
+        note_en: "Request and reply formats are unverified."
+        controls:
+          - {id: "data", widget: "input", label: "数据", label_en: "Payload", bind: "data", format: "bytes"}
+          - {id: "reply", widget: "read_only", label: "原始应答", label_en: "Raw response", bind: "reply", format: "bytes"}
+          - {id: "action", widget: "button", label: "测试", label_en: "Test"}
+      - id: "ecg_classification"
+        label: "心电分类"
+        label_en: "ECG classification"
+        capability: "gh3220.ecg_classification"
+        wire: "14"
+        state: "unavailable"
+        note: "请求与回包格式尚未核实。"
+        note_en: "Request and reply formats are unverified."
+        controls:
+          - {id: "result", widget: "read_only", label: "结果", label_en: "Result", bind: "result", format: "status"}
+      - id: "ecg_cascade"
+        label: "心电级联"
+        label_en: "ECG cascade"
+        capability: "gh3220.ecg_cascade"
+        wire: "26"
+        state: "unavailable"
+        note: "请求与回包格式尚未核实。"
+        note_en: "Request and reply formats are unverified."
+        controls:
+          - {id: "result", widget: "read_only", label: "结果", label_en: "Result", bind: "result", format: "status"}
+      - id: "bp_transfer"
+        label: "血压数据传输"
+        label_en: "BP data transfer"
+        capability: "gh3220.bp_transfer"
+        wire: "2B"
+        state: "unavailable"
+        note: "请求与回包格式尚未核实。"
+        note_en: "Request and reply formats are unverified."
+        controls:
+          - {id: "result", widget: "read_only", label: "结果", label_en: "Result", bind: "result", format: "status"}
+      - id: "function_info"
+        label: "功能信息更新"
+        label_en: "Function information update"
+        capability: "gh3220.function_info"
+        wire: "2C"
+        state: "unavailable"
+        note: "请求与回包格式尚未核实。"
+        note_en: "Request and reply formats are unverified."
+        controls:
+          - {id: "result", widget: "read_only", label: "结果", label_en: "Result", bind: "result", format: "status"}
+      - id: "send_raw"
+        label: "原始字节发送"
+        label_en: "Raw transmission"
+        state: "unavailable"
+        note: "原始发送仅属于终端，不是 0B 指令。"
+        note_en: "Raw transmission belongs to the terminal, not opcode 0B."
+        controls:
+          - {id: "result", widget: "read_only", label: "结果", label_en: "Result", bind: "result", format: "status"}
+  - id: "receive"
+    title: "设备上报"
+    title_en: "Reports"
+    rows:
+      - id: "data"
+        label: "采样记录"
+        label_en: "Sample records"
+        capability: "gh3220.data"
+        wire: "0B"
+        state: "receive"
+        controls:
+          - {id: "function_id", widget: "read_only", label: "功能编号", label_en: "Function ID", bind: "function_id", format: "u8"}
+          - {id: "frame_id", widget: "read_only", label: "帧编号", label_en: "Frame ID", bind: "frame_id", format: "u8"}
+          - {id: "records", widget: "read_only", label: "采样数据", label_en: "Samples", bind: "records", format: "list"}
+      - id: "event"
+        label: "芯片事件"
+        label_en: "Chip event"
+        capability: "gh3220.event"
+        wire: "16"
+        state: "receive"
+        note: "不自动回复。"
+        note_en: "No automatic acknowledgement."
+        controls:
+          - {id: "event_code", widget: "read_only", label: "事件码", label_en: "Event code", bind: "event_code", format: "hex16"}
+          - {id: "report_id", widget: "read_only", label: "上报编号", label_en: "Report ID", bind: "report_id", format: "u8"}
+  - id: "factory"
+    title: "产测"
+    title_en: "Factory"
+    rows:
+      - id: "mpt_enter"
+        label: "进入产测"
+        label_en: "Enter MPT"
+        capability: "gh3220.mpt_enter"
+        wire: "10"
+        state: "unavailable"
+        note: "需产测工具独占设备。"
+        note_en: "Requires exclusive factory access."
+        controls:
+          - {id: "work_mode", widget: "label", label: "模式 0x07", label_en: "Mode 0x07"}
+          - {id: "action", widget: "button", label: "进入产测", label_en: "Enter MPT"}
+      - id: "mpt_exit"
+        label: "退出产测"
+        label_en: "Exit MPT"
+        capability: "gh3220.mpt_exit"
+        wire: "10"
+        state: "unavailable"
+        note: "需产测工具独占设备。"
+        note_en: "Requires exclusive factory access."
+        controls:
+          - {id: "work_mode", widget: "label", label: "模式 0x03", label_en: "Mode 0x03"}
+          - {id: "action", widget: "button", label: "退出产测", label_en: "Exit MPT"}
+      - id: "mpt_start"
+        label: "启动单项"
+        label_en: "Start item"
+        capability: "gh3220.mpt_start"
+        wire: "80"
+        state: "unavailable"
+        note: "需产测工具独占设备。"
+        note_en: "Requires exclusive factory access."
+        controls:
+          - {id: "item", widget: "select", label: "测试项", label_en: "Item", bind: "item", format: "u8", options: [
+              {value: 0, label: "芯片初始化", label_en: "CHIP_INIT"},
+              {value: 1, label: "芯片 UID", label_en: "CHIP_UID"},
+              {value: 2, label: "底噪", label_en: "BASE_NOISE"},
+              {value: 3, label: "PPG 噪声", label_en: "PPG_NOISE"},
+              {value: 4, label: "LPCTR", label_en: "LPCTR"},
+              {value: 5, label: "LPLCTR", label_en: "LPLCTR"},
+            ]}
+          - {id: "action", widget: "button", label: "启动", label_en: "Start"}
+      - id: "mpt_result"
+        label: "单项结果"
+        label_en: "Item result"
+        capability: "gh3220.mpt_result"
+        wire: "81"
+        state: "unavailable"
+        note: "需产测工具独占设备。"
+        note_en: "Requires exclusive factory access."
+        controls:
+          - {id: "item", widget: "read_only", label: "项目编号", label_en: "Item ID", bind: "item", format: "u8"}
+          - {id: "values", widget: "read_only", label: "结果值", label_en: "Values", bind: "values", format: "list"}
+          - {id: "action", widget: "button", label: "查询", label_en: "Query"}
+      - id: "mpt_stop"
+        label: "停止单项"
+        label_en: "Stop item"
+        capability: "gh3220.mpt_stop"
+        wire: "82"
+        state: "unavailable"
+        note: "需产测工具独占设备。"
+        note_en: "Requires exclusive factory access."
+        controls:
+          - {id: "result", widget: "read_only", label: "结果", label_en: "Result", bind: "result", format: "status"}
+          - {id: "action", widget: "button", label: "停止", label_en: "Stop"}
+      - id: "mpt_status"
+        label: "单项状态"
+        label_en: "Item status"
+        capability: "gh3220.mpt_status"
+        wire: "83"
+        state: "unavailable"
+        note: "需产测工具独占设备。"
+        note_en: "Requires exclusive factory access."
+        controls:
+          - {id: "item", widget: "read_only", label: "项目编号", label_en: "Item ID", bind: "item", format: "u8"}
+          - {id: "running", widget: "read_only", label: "运行中", label_en: "Running", bind: "running", format: "bool"}
+          - {id: "action", widget: "button", label: "查询", label_en: "Query"}
+  - id: "factory_tools"
+    title: "产测流程"
+    title_en: "Factory workflow"
+    rows:
+      - id: "factory_test_validate_config"
+        label: "校验产测配置"
+        label_en: "Validate factory configuration"
+        state: "local"
+        note: "由应用管理，不能通过协议页调用。"
+        note_en: "Managed by the application, not callable from this page."
+        controls:
+          - {id: "config_path", widget: "input", label: "配置文件", label_en: "Configuration file", bind: "config_path", format: "path"}
+          - {id: "config_dir", widget: "input", label: "配置目录", label_en: "Configuration directory", bind: "config_dir", format: "path"}
+      - id: "parse_ini"
+        label: "解析 INI"
+        label_en: "Parse INI"
+        state: "local"
+        note: "由应用管理，不能通过协议页调用。"
+        note_en: "Managed by the application, not callable from this page."
+        controls:
+          - {id: "path", widget: "input", label: "文件", label_en: "File", bind: "path", format: "path"}
+      - id: "factory_test_start"
+        label: "运行产测流程"
+        label_en: "Run factory sequence"
+        state: "local"
+        note: "由应用管理，不能通过协议页调用。"
+        note_en: "Managed by the application, not callable from this page."
+        controls:
+          - {id: "config_path", widget: "input", label: "配置文件", label_en: "Configuration file", bind: "config_path", format: "path"}
+          - {id: "config_dir", widget: "input", label: "配置目录", label_en: "Configuration directory", bind: "config_dir", format: "path"}
+      - id: "factory_test_stop"
+        label: "停止产测流程"
+        label_en: "Stop factory sequence"
+        state: "local"
+        note: "由应用管理，不能通过协议页调用。"
+        note_en: "Managed by the application, not callable from this page."
+        controls:
+          - {id: "result", widget: "read_only", label: "结果", label_en: "Result", bind: "result", format: "status"}
+      - id: "factory_test_continue"
+        label: "确认环境切换"
+        label_en: "Confirm environment change"
+        state: "local"
+        note: "由应用管理，不能通过协议页调用。"
+        note_en: "Managed by the application, not callable from this page."
+        controls:
+          - {id: "result", widget: "read_only", label: "结果", label_en: "Result", bind: "result", format: "status"}
+      - id: "factory_test_status"
+        label: "产测进度"
+        label_en: "Factory progress"
+        state: "local"
+        note: "由应用管理，不能通过协议页调用。"
+        note_en: "Managed by the application, not callable from this page."
+        controls:
+          - {id: "result", widget: "read_only", label: "结果", label_en: "Result", bind: "result", format: "status"}
+      - id: "factory_test_get_result"
+        label: "产测结果"
+        label_en: "Factory results"
+        state: "local"
+        note: "由应用管理，不能通过协议页调用。"
+        note_en: "Managed by the application, not callable from this page."
+        controls:
+          - {id: "result", widget: "read_only", label: "测试结果", label_en: "Results", bind: "result", format: "list"}
+      - id: "factory_config_available"
+        label: "检查配置"
+        label_en: "Check configuration"
+        state: "local"
+        note: "由应用管理，不能通过协议页调用。"
+        note_en: "Managed by the application, not callable from this page."
+        controls:
+          - {id: "name", widget: "input", label: "配置名", label_en: "Configuration name", bind: "name", format: "text"}
+      - id: "factory_config_fetch"
+        label: "获取配置"
+        label_en: "Fetch configuration"
+        state: "local"
+        note: "由应用管理，不能通过协议页调用。"
+        note_en: "Managed by the application, not callable from this page."
+        controls:
+          - {id: "name", widget: "input", label: "配置名", label_en: "Configuration name", bind: "name", format: "text"}
+  - id: "local"
+    title: "本地管理"
+    title_en: "Local management"
+    rows:
+      - id: "connect"
+        label: "建立连接"
+        label_en: "Connect"
+        state: "local"
+        note: "由应用管理，不能通过协议页调用。"
+        note_en: "Managed by the application, not callable from this page."
+        controls:
+          - {id: "config", widget: "input", label: "连接配置", label_en: "Connection configuration", bind: "config", format: "json"}
+      - id: "disconnect"
+        label: "断开连接"
+        label_en: "Disconnect"
+        state: "local"
+        note: "由应用管理，不能通过协议页调用。"
+        note_en: "Managed by the application, not callable from this page."
+        controls:
+          - {id: "result", widget: "read_only", label: "结果", label_en: "Result", bind: "result", format: "status"}
+      - id: "get_status"
+        label: "会话状态"
+        label_en: "Session status"
+        state: "local"
+        note: "由应用管理，不能通过协议页调用。"
+        note_en: "Managed by the application, not callable from this page."
+        controls:
+          - {id: "result", widget: "read_only", label: "结果", label_en: "Result", bind: "result", format: "status"}
+      - id: "get_stats"
+        label: "通信统计"
+        label_en: "Statistics"
+        state: "local"
+        note: "由应用管理，不能通过协议页调用。"
+        note_en: "Managed by the application, not callable from this page."
+        controls:
+          - {id: "stats", widget: "read_only", label: "统计值", label_en: "Counters", bind: "stats", format: "json"}
+      - id: "clear_stats"
+        label: "清除统计"
+        label_en: "Clear statistics"
+        state: "local"
+        note: "由应用管理，不能通过协议页调用。"
+        note_en: "Managed by the application, not callable from this page."
+        controls:
+          - {id: "result", widget: "read_only", label: "结果", label_en: "Result", bind: "result", format: "status"}
+      - id: "get_capture_status"
+        label: "采集状态"
+        label_en: "Capture status"
+        state: "local"
+        note: "由应用管理，不能通过协议页调用。"
+        note_en: "Managed by the application, not callable from this page."
+        controls:
+          - {id: "result", widget: "read_only", label: "结果", label_en: "Result", bind: "result", format: "status"}
+      - id: "get_preferences"
+        label: "读取偏好"
+        label_en: "Read preferences"
+        state: "local"
+        note: "由应用管理，不能通过协议页调用。"
+        note_en: "Managed by the application, not callable from this page."
+        controls:
+          - {id: "prefs", widget: "read_only", label: "偏好设置", label_en: "Preferences", bind: "prefs", format: "json"}
+      - id: "update_preferences"
+        label: "更新偏好"
+        label_en: "Update preferences"
+        state: "local"
+        note: "由应用管理，不能通过协议页调用。"
+        note_en: "Managed by the application, not callable from this page."
+        controls:
+          - {id: "prefs", widget: "input", label: "偏好设置", label_en: "Preferences", bind: "prefs", format: "json"}
+      - id: "get_version_types"
+        label: "版本类型目录"
+        label_en: "Version catalog"
+        state: "local"
+        note: "由应用管理，不能通过协议页调用。"
+        note_en: "Managed by the application, not callable from this page."
+        controls:
+          - {id: "types", widget: "read_only", label: "版本类型", label_en: "Version types", bind: "types", format: "list"}
+      - id: "get_command_codes"
+        label: "命令编号目录"
+        label_en: "Command catalog"
+        state: "local"
+        note: "由应用管理，不能通过协议页调用。"
+        note_en: "Managed by the application, not callable from this page."
+        controls:
+          - {id: "codes", widget: "read_only", label: "命令编号", label_en: "Command codes", bind: "codes", format: "list"}
