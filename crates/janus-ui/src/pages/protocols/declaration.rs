@@ -40,7 +40,6 @@ pub(super) fn controls(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) ->
             .label(w("选择声明文件", "Choose YAML"))
             .on_click(cx.listener(move |app, _, _, cx| {
                 let e = &mut app.protocol_panel.live;
-                e.declaration = None;
                 e.invalidate();
                 let revision = e.revision;
                 let picker = cx.prompt_for_paths(PathPromptOptions {

@@ -231,6 +231,7 @@ pub(super) fn render(
         || c.disabled_reason.is_some()
         || (!c.options.is_empty() && q.kind.is_none())
         || app.service.capabilities(b.device_id).is_none();
+    let expired = q.ticket.as_ref().is_some_and(TypedPreview::is_expired);
     let preview_only = b.protocol.id != "gh-uprotocol";
     line = line
         .child(
@@ -258,9 +259,9 @@ pub(super) fn render(
             Button::new(format!("typed-submit-{id}"))
                 .primary()
                 .label(w("确认发送", "Confirm send"))
-                .disabled(preview_only || locked || q.ticket.is_none())
+                .disabled(preview_only || locked || expired || q.ticket.is_none())
                 .on_click(cx.listener(move |app, _, _, cx| {
-                    if preview_only || locked || !app.binding_open(b) {
+                    if preview_only || locked || expired || !app.binding_open(b) {
                         return;
                     }
                     let desk = &mut app.protocol_panel.live.desk;
@@ -269,6 +270,10 @@ pub(super) fn render(
                     }
                     if let Some(tab) = desk.lookup(id) {
                         let q = &mut tab.queries;
+                        if q.ticket.as_ref().is_some_and(TypedPreview::is_expired) {
+                            cx.notify();
+                            return;
+                        }
                         if let Some(ticket) = q
                             .ticket
                             .take()
@@ -301,10 +306,20 @@ pub(super) fn render(
     }
     if let Some(ticket) = &q.ticket {
         card = card.child(plain(format!(
-            "TX · {} ms · {}",
+            "TX · {} {} ms · {}",
+            w("应答超时", "Response timeout"),
             ticket.timeout_ms(),
             hex(ticket.bytes())
         )));
+    }
+    if expired {
+        card = card.child(hint(
+            w(
+                "发送预览已过期，请重新预览。",
+                "Send preview expired. Preview again.",
+            ),
+            t,
+        ));
     }
     if let Some(error) = &q.error {
         card = card.child(plain(error.clone()));
