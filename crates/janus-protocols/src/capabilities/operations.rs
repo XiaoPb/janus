@@ -41,6 +41,10 @@ pub enum Gh3220Command {
     ChipCtrl {
         ctrl: u8,
     },
+    EcgCascade {
+        op: u8,
+        value: u8,
+    },
     PackageTest {
         data: Vec<u8>,
     },
@@ -67,6 +71,7 @@ impl Gh3220Command {
             FifoThr { .. } => "gh3220.fifo_thr",
             ReportEvent { .. } => "gh3220.report_event",
             ChipCtrl { .. } => "gh3220.chip_ctrl",
+            EcgCascade { .. } => "gh3220.ecg_cascade",
             PackageTest { .. } => "gh3220.package_test",
             MptEnter => "gh3220.mpt_enter",
             MptExit => "gh3220.mpt_exit",
@@ -169,14 +174,24 @@ pub fn preview_gh3220(profile: &Profile, cmd: &Gh3220Command) -> Result<TypedReq
             mask,
             on,
         } if valid(mask) => Request::switch_slot_func(slot, extra, mask, on),
-        FifoThr { thr } => Request::fifo_thr(thr),
-        ReportEvent { mask } => Request::report_event_set(mask),
+        // gh_drv_control.h:255-258: reject instead of silently clamping.
+        FifoThr { thr: thr @ 3..=800 } => Request::fifo_thr(thr),
+        // gh3220Functions.ts:160: omit extension FAST_RECOVERY. These are selectable IRQs,
+        // not guaranteed emissions (gh_demo_protocol.c:623 filters the demo reports).
+        ReportEvent { mask } if mask & !0x7f77 == 0 => Request::report_event_set(mask),
         ChipCtrl {
             ctrl: ctrl @ (0x5a | 0xc2..=0xc4),
         } => Request::chip_ctrl(ctrl),
         PackageTest { ref data } if (1..=232).contains(&data.len()) => {
-            response = Response::Data(data.clone());
-            Request::package_test(data)
+            // gh_uprotocol.c:1041 returns n bytes from payload start, including n itself.
+            let req = Request::package_test(data);
+            response = Response::Data(req.payload[..data.len()].to_vec());
+            req
+        }
+        // gh_uprotocol.c:1079: op 1 toggles cascade, 2/3 select chip 0/1. No ACK.
+        EcgCascade { op, value } if matches!((op, value), (1, 0..=1) | (2..=3, 0)) => {
+            response = Response::EchoOnly;
+            Request::new(gh_uprotocol::command::SET_ECG_CASCADE, vec![op, value])
         }
         MptEnter => Request::mpt_work_mode(mpt::WORK_MODE_ENTER),
         MptExit => Request::mpt_work_mode(mpt::WORK_MODE_EXIT),
@@ -298,6 +313,33 @@ mod tests {
         assert!(preview_gh3220(&crate::profile::builtin("gh-rpc").unwrap(), &MptEnter).is_err());
     }
     #[test]
+    fn event_fifo_and_cascade_limits() {
+        let p = crate::profile::builtin("gh-uprotocol").unwrap();
+        for i in 0..16 {
+            let mask = 1 << i;
+            assert_eq!(
+                preview_gh3220(&p, &ReportEvent { mask }).is_ok(),
+                mask & 0x7f77 != 0
+            );
+        }
+        assert_eq!(
+            &run(ReportEvent { mask: 0x7f77 }).bytes[4..6],
+            &[0x7f, 0x77]
+        );
+        for thr in [0, 2, 3, 800, 801, 65535] {
+            assert_eq!(
+                preview_gh3220(&p, &FifoThr { thr }).is_ok(),
+                (3..=800).contains(&thr)
+            );
+        }
+        for (op, value) in [(1, 0), (1, 1), (2, 0), (3, 0)] {
+            let req = run(EcgCascade { op, value });
+            assert_eq!(&req.bytes[2..6], &[0x26, 2, op, value]);
+            assert!(!req.matcher.expects_reply());
+        }
+        assert!(preview_gh3220(&p, &EcgCascade { op: 2, value: 1 }).is_err());
+    }
+    #[test]
     fn mode_and_sampling_formats_are_distinct() {
         assert_eq!(run(MptEnter).bytes, [170, 17, 16, 1, 7, 196]);
         assert_eq!(run(MptExit).bytes, [170, 17, 16, 1, 3, 216]);
@@ -336,7 +378,8 @@ mod tests {
         let e = run(PackageTest { data: vec![12, 45] });
         assert!(e.matcher.is_echo_measurement());
         assert!(e.matcher.matches(&msg(5, &[2, 12, 45])).is_none());
-        assert!(e.matcher.matches(&msg(5, &[12, 45])).is_some());
+        assert!(e.matcher.matches(&msg(5, &[12, 45])).is_none());
+        assert!(e.matcher.matches(&msg(5, &[2, 12])).is_some());
         let f = run(MptResult);
         assert!(f.matcher.matches(&msg(0x81, &[3, 1, 10, 12])).is_some());
         assert!(f.matcher.matches(&msg(0x81, &[3, 2, 10, 12])).is_none());
