@@ -1,6 +1,7 @@
 //! Native module shell: one title strip, one pinned entry per module.
 use super::*;
 use components::app_icon::{Icon, IconId};
+use gpui_kit::prelude::FluentBuilder;
 mod search;
 use state::layout::{Part, observe_pair};
 use state::navigation::{FRAME_INSET, FRAME_RADIUS, FRAME_STROKE, STATUS_HEIGHT, Tabs};
@@ -231,22 +232,24 @@ impl JanusApp {
         } else {
             self.route.title(self.language)
         };
-        let device_clock = self.route.is_device().then(|| {
-            let second = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs()
-                % 86400;
-            format!(
-                "{:02}:{:02}:{:02} UTC",
-                second / 3600,
-                second / 60 % 60,
-                second % 60
-            )
-        });
+        let device_clock = (self.route.is_device() && pages::workspace_width(self, window) >= 650.)
+            .then(|| {
+                let second = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs()
+                    % 86400;
+                format!(
+                    "{:02}:{:02}:{:02} UTC",
+                    second / 3600,
+                    second / 60 % 60,
+                    second % 60
+                )
+            });
         let mut parts = status.split("    ");
         let message = parts.next().unwrap_or_default().to_owned();
         let metrics: Vec<_> = parts.map(str::to_owned).collect();
+        let show_detail = !metrics.is_empty();
         let mode = if self.is_mock() {
             "Mock"
         } else {
@@ -353,7 +356,21 @@ impl JanusApp {
                                             .min_w_0()
                                             .overflow_hidden()
                                             .child(
-                                                div().flex_1().min_w_0().truncate().child(message),
+                                                div()
+                                                    .id("active-device-summary")
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .aria_label(message.clone())
+                                                    .child(message.clone())
+                                                    .when(show_detail, |el| {
+                                                        el.tooltip(move |w, cx| {
+                                                        gpui_kit::component::tooltip::Tooltip::new(
+                                                            message.clone(),
+                                                        )
+                                                        .build(w, cx)
+                                                    })
+                                                    }),
                                             )
                                             .children(metrics.into_iter().map(|value| {
                                                 let glyph = if value.starts_with("RX ") {

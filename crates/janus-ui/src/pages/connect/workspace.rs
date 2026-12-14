@@ -412,7 +412,7 @@ impl DeviceWorkspace {
             return tr(en, "离线演示 · 未访问设备或网络").into();
         };
         format!(
-            "{} · {}{}    RX {} B    TX {} B    {}",
+            "{} · {}{}{}    RX {} B    TX {} B    {}",
             tr(en, s.name()),
             tr(
                 en,
@@ -429,6 +429,7 @@ impl DeviceWorkspace {
                 }
             ),
             peer_summary(s, en),
+            status_config::summary(s, en),
             s.rx,
             s.tx,
             s.recording.summary(en)
@@ -2778,6 +2779,9 @@ fn connection_action(s: &Session) -> &'static str {
         (false, false) => "重连",
     }
 }
+
+#[path = "status_config.rs"]
+mod status_config;
 
 fn peer_summary(s: &Session, en: bool) -> String {
     if !s.listener() || !s.online {
