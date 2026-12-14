@@ -10,6 +10,10 @@ use janus_core::Direction;
 use parking_lot::Mutex;
 
 use crate::{DataPacket, Subscribers, Transport, TransportError, TransportEvent};
+use crate::{
+    driver,
+    session::{Boundary, Capabilities, Route, Session},
+};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -20,6 +24,7 @@ struct State {
     packets: Subscribers<DataPacket>,
     rx: u64,
     tx: u64,
+    session: Option<flume::Sender<driver::Notice>>,
 }
 
 impl State {
@@ -96,7 +101,15 @@ impl TcpTransport {
         loop {
             match stream.read(&mut buf) {
                 Ok(0) => {
-                    shared.lock().disconnect("TCP peer closed", None);
+                    let session = {
+                        let mut state = shared.lock();
+                        let session = state.session.clone();
+                        state.disconnect("TCP peer closed", None);
+                        session
+                    };
+                    if let Some(session) = session {
+                        let _ = session.send(driver::Notice::End(Ok(())));
+                    }
                     return;
                 }
                 Ok(n) => {
@@ -105,6 +118,11 @@ impl TcpTransport {
                         return;
                     }
                     state.packet(Direction::Rx, &buf[..n]);
+                    let session = state.session.clone();
+                    drop(state);
+                    if let Some(session) = session {
+                        let _ = session.send(driver::Notice::Rx(buf[..n].to_vec()));
+                    }
                 }
                 Err(e)
                     if matches!(
@@ -120,9 +138,16 @@ impl TcpTransport {
                 }
                 Err(e) => {
                     let reason = format!("TCP read failed: {e}");
-                    shared
-                        .lock()
-                        .disconnect(&reason, Some(TransportError::Operation(reason.clone())));
+                    let error = TransportError::Operation(reason.clone());
+                    let session = {
+                        let mut state = shared.lock();
+                        let session = state.session.clone();
+                        state.disconnect(&reason, Some(error.clone()));
+                        session
+                    };
+                    if let Some(session) = session {
+                        let _ = session.send(driver::Notice::End(Err(error)));
+                    }
                     return;
                 }
             }
@@ -196,6 +221,28 @@ impl Transport for TcpTransport {
 impl Drop for TcpTransport {
     fn drop(&mut self) {
         let _ = self.close();
+    }
+}
+
+impl From<TcpTransport> for Session {
+    fn from(mut transport: TcpTransport) -> Self {
+        let address = transport.addr.to_string();
+        Session::new(
+            Capabilities {
+                boundary: Boundary::Stream,
+                rx: Route::Default,
+                tx: Route::Default,
+                topics: false,
+            },
+            move |commands, out| {
+                let (notice_tx, notice_rx) = driver::notice_channel();
+                transport.state.lock().session = Some(notice_tx);
+                transport.open()?;
+                out.opened();
+                driver::run(&mut transport, commands, notice_rx, out, Route::Default)
+                    .map_err(|e| TransportError::Operation(format!("TCP session {address}: {e}")))
+            },
+        )
     }
 }
 

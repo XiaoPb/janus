@@ -8,6 +8,12 @@ use janus_core::{DeviceId, DeviceStatus, Direction, Error, Frame, TransportType}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum AppEvent {
+    /// Ordered, lossless at source. Use a bounded subscription for live views.
+    Transport {
+        session: janus_core::SessionKey,
+        sequence: u64,
+        event: crate::TransportEvent,
+    },
     Connected {
         device_id: DeviceId,
         transport: TransportType,
@@ -45,6 +51,7 @@ pub enum AppEvent {
 impl AppEvent {
     fn device_id(&self) -> DeviceId {
         match self {
+            Self::Transport { session, .. } => session.session_id,
             Self::Connected { device_id, .. }
             | Self::Disconnected { device_id, .. }
             | Self::FrameReceived { device_id, .. }
@@ -57,6 +64,7 @@ impl AppEvent {
 
     fn kind(&self) -> AppEventKind {
         match self {
+            Self::Transport { .. } => AppEventKind::Transport,
             Self::Connected { .. } => AppEventKind::Connected,
             Self::Disconnected { .. } => AppEventKind::Disconnected,
             Self::FrameReceived { .. } => AppEventKind::FrameReceived,
@@ -70,6 +78,7 @@ impl AppEvent {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppEventKind {
+    Transport,
     Connected,
     Disconnected,
     FrameReceived,

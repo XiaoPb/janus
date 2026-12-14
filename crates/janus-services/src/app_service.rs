@@ -409,24 +409,26 @@ impl AppService {
         Ok(())
     }
 
+    fn close_hardware(&mut self, device_id: DeviceId) -> Result<(), Error> {
+        for event in self.devices.close_with_tail(device_id)? {
+            self.handle_device_event(device_id, event);
+        }
+        Ok(())
+    }
+
     pub fn disconnect(&mut self, device_id: DeviceId) -> Result<(), Error> {
         if self.mode == ServiceMode::Hardware {
-            // GATT cleanup runs on L0. Keep pumping until its terminal event.
+            if let Some(a) = self.mqtt_sessions.get(&device_id) {
+                let key = a.key;
+                return self
+                    .disconnect_mqtt(key)
+                    .map(drop)
+                    .map_err(|e| Error::Operation(e.to_string()));
+            }
             if self.devices.request_stop(device_id) {
                 return Ok(());
             }
-            let result = self.devices.close_with_tail(device_id).map(|events| {
-                for event in events {
-                    self.handle_device_event(device_id, event);
-                }
-            });
-            self.handle_device_event(
-                device_id,
-                DeviceEvent::Disconnected {
-                    reason: "disconnected by user".to_owned(),
-                },
-            );
-            return result;
+            return self.close_hardware(device_id);
         }
         let connection = self
             .connections
@@ -452,7 +454,7 @@ impl AppService {
         Ok(())
     }
 
-    /// BLE success means queued, not acknowledged. Observe TX or terminal events.
+    /// Hardware success means queued. Observe TX or SendFailed for the outcome.
     pub fn send(&mut self, device_id: DeviceId, data: &[u8]) -> Result<(), Error> {
         if !self.connections.contains_key(&device_id) {
             return Err(Error::Disconnected(device_id));
@@ -513,11 +515,61 @@ impl AppService {
         Ok(connection.generation().fetch_add(1, Ordering::AcqRel) + 1)
     }
 
-    /// Collects device and transport events and republishes them on the bus.
-    ///
-    /// Called by the UI pump every ~100ms. Mock connections need no pumping
-    /// because their worker publishes directly.
+    /// Await this single-consumer readiness signal, then call dispatch_ready.
+    pub fn wakeups(&self) -> flume::Receiver<()> {
+        self.devices.wakeups()
+    }
+
+    /// Run without a timer or GUI. Only hold a weak reference while idle.
+    pub fn into_background(self) -> std::io::Result<Arc<std::sync::Mutex<Self>>> {
+        let ready = self.wakeups();
+        let service = Arc::new(std::sync::Mutex::new(self));
+        let weak = Arc::downgrade(&service);
+        thread::Builder::new()
+            .name("janus-dispatch".into())
+            .spawn(move || {
+                while ready.recv().is_ok() {
+                    let Some(service) = weak.upgrade() else { break };
+                    let Ok(mut app) = service.lock() else { break };
+                    app.dispatch_ready();
+                }
+            })?;
+        Ok(service)
+    }
+
+    pub fn session_key(&self, id: DeviceId) -> Option<crate::SessionKey> {
+        self.devices
+            .key(id)
+            .or_else(|| self.mqtt_sessions.get(&id).map(|a| a.key))
+    }
+
+    pub fn capabilities(&self, id: DeviceId) -> Option<&crate::Capabilities> {
+        self.devices.capabilities(id)
+    }
+
+    pub fn send_request(
+        &mut self,
+        key: crate::SessionKey,
+        request: crate::SendRequest,
+    ) -> Result<crate::RequestId, Error> {
+        self.devices.send_request(key, request)
+    }
+
+    pub fn execute(
+        &mut self,
+        key: crate::SessionKey,
+        control: crate::Control,
+    ) -> Result<crate::RequestId, Error> {
+        self.devices.execute(key, control)
+    }
+
+    /// Compatibility entry point for manually driven embedders.
     pub fn pump(&mut self) {
+        self.dispatch_ready();
+    }
+
+    /// Dispatch one fair, bounded batch after a readiness notification.
+    pub fn dispatch_ready(&mut self) {
         if self.mode != ServiceMode::Hardware {
             return;
         }
@@ -536,6 +588,16 @@ impl AppService {
             return;
         };
         match event {
+            DeviceEvent::Transport(session, sequence, event) => {
+                if stream.source == "mqtt" {
+                    self.handle_mqtt_event(session, &event);
+                }
+                self.event_bus.publish(AppEvent::Transport {
+                    session,
+                    sequence,
+                    event,
+                });
+            }
             DeviceEvent::Packet(packet) => {
                 if let Some(writer) = self.recordings.get_mut(&device_id) {
                     writer.offer(&packet);
@@ -587,7 +649,7 @@ impl AppService {
         }
     }
 
-    /// Capture packets delivered by pump from now until stop. Opening and
+    /// Capture packets delivered by the dispatcher from now until stop. Opening and
     /// final sync run asynchronously: poll recording_status for the outcome.
     pub fn start_recording(
         &mut self,

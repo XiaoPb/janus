@@ -3,7 +3,7 @@ use crate::{Direction, SessionKey, recording::RecordingSink};
 use janus_protocols::PlainTextProtocol;
 use janus_transports::DataPacket;
 use std::{
-    io,
+    io::{self, Write},
     path::Path,
     sync::{
         Arc, OnceLock,
@@ -32,8 +32,13 @@ struct Progress {
     error: OnceLock<String>,
 }
 
+struct Capture {
+    packet: DataPacket,
+    message: Option<(String, bool)>,
+}
+
 pub(crate) struct Recorder {
-    queue: Option<SyncSender<DataPacket>>,
+    queue: Option<SyncSender<Capture>>,
     progress: Arc<Progress>,
     worker: Option<JoinHandle<()>>,
 }
@@ -58,7 +63,8 @@ impl Recorder {
             // the segment, and plot rebinding cannot reset our decoder.
             let mut decoder = PlainTextProtocol::default();
             let mut ms = 0;
-            for packet in rx {
+            let mut routes = None;
+            for Capture { packet, message } in rx {
                 ms = ms.max(
                     packet
                         .timestamp
@@ -66,7 +72,39 @@ impl Recorder {
                         .as_millis() as u64,
                 );
                 let direction = packet.direction;
-                sink.chunk(key, ms, direction, &packet.payload)?;
+                if !packet.payload.is_empty() {
+                    sink.chunk(key, ms, direction, &packet.payload)?;
+                }
+                if let Some((topic, retain)) = message {
+                    // Sidecar includes empty messages. Escaped topic keeps TSV
+                    // unambiguous without changing the v1 raw replay format.
+                    if routes.is_none() {
+                        let mut file = std::fs::File::create_new(path.join("mqtt.tsv"))?;
+                        writeln!(file, "ms\tdirection\tlength\tretain\ttopic")?;
+                        routes = Some(file);
+                    }
+                    writeln!(
+                        routes.as_mut().unwrap(),
+                        "{ms}\t{direction:?}\t{}\t{retain}\t{}",
+                        packet.payload.len(),
+                        topic.escape_default()
+                    )?;
+                    if text {
+                        for line in String::from_utf8_lossy(&packet.payload).lines() {
+                            sink.line(
+                                key,
+                                ms,
+                                direction,
+                                &format!(
+                                    "[{}] {}",
+                                    topic.escape_default(),
+                                    line.replace('\r', "\\r")
+                                ),
+                            )?;
+                        }
+                    }
+                    continue;
+                }
                 if text {
                     let mut write =
                         |line: &str| sink.line(key, ms, direction, &line.replace('\r', "\\r"));
@@ -94,7 +132,7 @@ impl Recorder {
 
     fn spawn(
         capacity: usize,
-        run: impl FnOnce(mpsc::Receiver<DataPacket>, &Progress) -> io::Result<()> + Send + 'static,
+        run: impl FnOnce(mpsc::Receiver<Capture>, &Progress) -> io::Result<()> + Send + 'static,
     ) -> io::Result<Self> {
         let (queue, rx) = mpsc::sync_channel(capacity);
         let progress = Arc::new(Progress::default());
@@ -148,15 +186,37 @@ impl Recorder {
         }
     }
     pub fn offer(&mut self, packet: &DataPacket) {
-        let Some(queue) = &self.queue else { return };
-        if packet.payload.is_empty() {
+        if self.queue.is_none() || packet.payload.is_empty() {
             return;
         }
-        if packet.payload.len() > MAX_PACKET {
+        self.enqueue(Capture {
+            packet: packet.clone(),
+            message: None,
+        });
+    }
+    pub fn offer_message(&mut self, packet: &crate::Packet) {
+        let crate::Route::Topic(topic) = &packet.route else {
+            return;
+        };
+        if self.queue.is_none() {
+            return;
+        }
+        self.enqueue(Capture {
+            packet: DataPacket {
+                timestamp: packet.timestamp,
+                direction: packet.direction,
+                payload: packet.payload.to_vec(),
+            },
+            message: Some((topic.clone(), packet.retain)),
+        });
+    }
+    fn enqueue(&mut self, capture: Capture) {
+        let Some(queue) = &self.queue else { return };
+        if capture.packet.payload.len() > MAX_PACKET {
             self.interrupt("recording packet exceeds 64 KiB".into());
             return;
         }
-        if let Err(e) = queue.try_send(packet.clone()) {
+        if let Err(e) = queue.try_send(capture) {
             let reason = match e {
                 TrySendError::Full(_) => "recording queue full; capture interrupted",
                 TrySendError::Disconnected(_) => "recording worker disconnected",
@@ -185,7 +245,7 @@ mod tests {
             gate.recv_timeout(std::time::Duration::from_secs(3))
                 .unwrap();
             report
-                .send(rx.into_iter().map(|p| p.payload).collect::<Vec<_>>())
+                .send(rx.into_iter().map(|p| p.packet.payload).collect::<Vec<_>>())
                 .unwrap();
             Ok(())
         })

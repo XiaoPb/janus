@@ -17,6 +17,7 @@ rust-version = "1.100.0"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+flume = { version = "0.12", default-features = false, features = ["async", "select"] }
 janus-core = { path = "crates/janus-core" }
 janus-transports = { path = "crates/janus-transports" }
 janus-protocols = { path = "crates/janus-protocols" }

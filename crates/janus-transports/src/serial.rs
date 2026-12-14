@@ -21,6 +21,10 @@ use serialport::{SerialPort, SerialPortType};
 use thiserror::Error;
 
 use crate::{DataPacket, Transport, TransportError, TransportEvent};
+use crate::{
+    driver,
+    session::{Boundary, Capabilities, Route, Session},
+};
 
 /// Read timeout used so the reader thread notices shutdown promptly.
 const READ_TIMEOUT: Duration = Duration::from_millis(50);
@@ -141,6 +145,7 @@ pub struct SerialTransport {
     reader: Option<JoinHandle<()>>,
     rx_bytes: Arc<AtomicU64>,
     tx_bytes: Arc<AtomicU64>,
+    session: Arc<Mutex<Option<flume::Sender<driver::Notice>>>>,
 }
 
 impl SerialTransport {
@@ -156,6 +161,7 @@ impl SerialTransport {
             reader: None,
             rx_bytes: Arc::new(AtomicU64::new(0)),
             tx_bytes: Arc::new(AtomicU64::new(0)),
+            session: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -228,6 +234,7 @@ impl Transport for SerialTransport {
         let event_sender = self.event_sender.clone();
         let rx_bytes = Arc::clone(&self.rx_bytes);
         let port_name = self.config.port_name.clone();
+        let session = Arc::clone(&self.session);
         let spawn_result = thread::Builder::new()
             .name(format!("janus-serial-rx-{port_name}"))
             .spawn(move || {
@@ -243,6 +250,9 @@ impl Transport for SerialTransport {
                                 direction: Direction::Rx,
                                 payload: buffer[..count].to_vec(),
                             });
+                            if let Some(sender) = session.lock().as_ref() {
+                                let _ = sender.send(driver::Notice::Rx(buffer[..count].to_vec()));
+                            }
                         }
                         Err(error) if error.kind() == ErrorKind::TimedOut => {}
                         Err(error) if error.kind() == ErrorKind::Interrupted => {}
@@ -253,15 +263,18 @@ impl Transport for SerialTransport {
                             if !stop.load(Ordering::Acquire)
                                 && let Some(sender) = &event_sender
                             {
-                                let _ = sender.send(TransportEvent::Error(
-                                    SerialError::Reader(error.to_string()).into(),
-                                ));
+                                let terminal =
+                                    TransportError::Serial(SerialError::Reader(error.to_string()));
+                                let _ = sender.send(TransportEvent::Error(terminal.clone()));
                                 if error.kind() == ErrorKind::BrokenPipe
                                     || error.kind() == ErrorKind::NotConnected
                                 {
                                     let _ = sender.send(TransportEvent::Disconnected {
                                         reason: format!("serial reader stopped: {error}"),
                                     });
+                                }
+                                if let Some(sender) = session.lock().as_ref() {
+                                    let _ = sender.send(driver::Notice::End(Err(terminal)));
                                 }
                             }
                             return;
@@ -349,6 +362,26 @@ impl Drop for SerialTransport {
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
+    }
+}
+
+impl From<SerialTransport> for Session {
+    fn from(mut transport: SerialTransport) -> Self {
+        Session::new(
+            Capabilities {
+                boundary: Boundary::Stream,
+                rx: Route::Default,
+                tx: Route::Default,
+                topics: false,
+            },
+            move |commands, out| {
+                let (notice_tx, notice_rx) = driver::notice_channel();
+                *transport.session.lock() = Some(notice_tx);
+                transport.open()?;
+                out.opened();
+                driver::run(&mut transport, commands, notice_rx, out, Route::Default)
+            },
+        )
     }
 }
 

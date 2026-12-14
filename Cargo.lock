@@ -3789,6 +3789,7 @@ dependencies = [
 name = "janus-services"
 version = "0.1.0"
 dependencies = [
+ "flume",
  "futures-util",
  "janus-core",
  "janus-protocols",
@@ -3804,6 +3805,7 @@ name = "janus-transports"
 version = "0.1.0"
 dependencies = [
  "bluest",
+ "flume",
  "futures-util",
  "janus-core",
  "parking_lot",

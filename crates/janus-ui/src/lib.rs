@@ -199,6 +199,31 @@ impl JanusApp {
         })
         .detach();
         let events = service.subscribe(EventFilter::all());
+        // The receiver coalesces bursts. Only the active service consumer
+        // drains L0, while UI-only timers can keep their independent cadence.
+        if !offline {
+            let ready = service.wakeups();
+            cx.spawn(async move |this, cx| {
+                while ready.recv_async().await.is_ok() {
+                    if this
+                        .update(cx, |view, cx| {
+                            view.service.dispatch_ready();
+                            if view.drain_events() {
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    // Yield between bounded batches even under continuous input.
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1))
+                        .await;
+                }
+            })
+            .detach();
+        }
         cx.spawn(async move |this, cx| {
             loop {
                 match this.update(cx, |view, cx| {
@@ -757,9 +782,6 @@ impl JanusApp {
     }
 
     fn drain_events(&mut self) -> bool {
-        // Real serial connections only surface data when the service is pumped;
-        // mock connections publish from their own thread and ignore this.
-        self.service.pump();
         let hardware = !self.is_mock();
         let mut changed = hardware && self.poll_captures();
         for event in self.events.try_iter() {
@@ -879,7 +901,7 @@ impl JanusApp {
                         );
                     }
                 }
-                AppEvent::Status { .. } => {}
+                AppEvent::Transport { .. } | AppEvent::Status { .. } => {}
             }
         }
         if changed && hardware {

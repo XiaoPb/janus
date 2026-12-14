@@ -1,0 +1,119 @@
+//! Bridge native reads and completions into a single per-session FIFO.
+use crate::{
+    Transport, TransportError,
+    session::{Command, Output, RequestId, Route, SendRequest},
+};
+use flume::{Receiver, Sender};
+
+type Result = std::result::Result<(), TransportError>;
+
+pub(crate) enum Notice {
+    Rx(Vec<u8>),
+    #[cfg(feature = "ble-native")]
+    Written(RequestId, SendRequest, Result),
+    End(Result),
+}
+
+pub(crate) fn notice_channel() -> (Sender<Notice>, Receiver<Notice>) {
+    flume::bounded(128)
+}
+
+enum Selected {
+    Command(std::result::Result<Command, flume::RecvError>),
+    Notice(std::result::Result<Notice, flume::RecvError>),
+}
+
+impl Notice {
+    fn forward(self, out: &Output, route: &Route) -> Option<Result> {
+        match self {
+            Self::Rx(bytes) => out.rx(route.clone(), bytes, false),
+            #[cfg(feature = "ble-native")]
+            Self::Written(id, request, result) => out.sent(id, request, result),
+            Self::End(result) => return Some(result),
+        }
+        None
+    }
+}
+
+pub(crate) fn run<T: Transport + Send>(
+    transport: &mut T,
+    commands: Receiver<Command>,
+    notices: Receiver<Notice>,
+    out: Output,
+    route: Route,
+) -> Result {
+    run_with(
+        transport,
+        commands,
+        notices,
+        out,
+        route,
+        |t, id, request, out| {
+            let result = t.send(&request.payload);
+            out.sent(id, request, result.clone());
+            result
+        },
+    )
+}
+
+pub(crate) fn run_with<T: Transport + Send>(
+    transport: &mut T,
+    commands: Receiver<Command>,
+    notices: Receiver<Notice>,
+    out: Output,
+    route: Route,
+    write: impl Fn(&mut T, RequestId, SendRequest, &Output) -> Result,
+) -> Result {
+    let result = loop {
+        match flume::Selector::new()
+            .recv(&commands, Selected::Command)
+            .recv(&notices, Selected::Notice)
+            .wait()
+        {
+            Selected::Command(Ok(Command::Send(id, request))) => {
+                if let Err(e) = write(transport, id, request, &out) {
+                    break Err(e);
+                }
+            }
+            Selected::Command(Ok(Command::Subscribe(id, _))) => {
+                out.completed(id, Err(TransportError::Unsupported));
+            }
+            Selected::Notice(Ok(notice)) => {
+                if let Some(end) = notice.forward(&out, &route) {
+                    break end;
+                }
+            }
+            _ => break Ok(()),
+        }
+    };
+
+    // A reader can be waiting for space. Keep draining during join, including
+    // any tail already queued when the close operation completes.
+    std::thread::scope(|scope| {
+        let (finished, done) = flume::bounded::<()>(0);
+        let closing = scope.spawn(move || {
+            let result = transport.close();
+            drop(finished);
+            result
+        });
+        let mut tail = Ok(());
+        while let Some(notice) = flume::Selector::new()
+            .recv(&done, |_| None)
+            .recv(&notices, |notice| notice.ok())
+            .wait()
+        {
+            if let Some(end) = notice.forward(&out, &route) {
+                tail = tail.and(end);
+            }
+        }
+        let close = closing
+            .join()
+            .map_err(|_| TransportError::Operation("transport close panicked".into()))?;
+        for notice in notices.try_iter() {
+            if let Some(end) = notice.forward(&out, &route) {
+                tail = tail.and(end);
+            }
+        }
+        result.and(tail).and(close)
+    })
+}

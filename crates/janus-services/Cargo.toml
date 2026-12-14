@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+flume.workspace = true
 janus-core.workspace = true
 janus-transports.workspace = true
 janus-protocols.workspace = true

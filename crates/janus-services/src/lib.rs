@@ -14,7 +14,7 @@ pub use app_service::{
     AppService, RpcBatch, STUB_CHANNEL, ServiceMode, StreamBinding, TEXT_CHANNEL, parse_key_value,
     validate_params,
 };
-pub use device_manager::{DeviceEvent, DeviceManager};
+pub use device_manager::{DeviceEvent, DeviceManager, SessionManager};
 pub use event_bus::{
     AppEvent, AppEventKind, BoundedRecvError, BoundedSubscription, EventBus, EventFilter,
 };
@@ -25,6 +25,10 @@ pub use janus_core::{
 };
 pub use janus_protocols::session::NumericMapping;
 pub use janus_protocols::{CodecError, DecodeEvent, ProtocolDescriptor};
+pub use janus_transports::session::{
+    Boundary, Capabilities, Control, Event as TransportEvent, Packet, RequestId, Route,
+    SendRequest, Session as TransportSession, State as TransportState, Transport,
+};
 pub use plot_pipeline::{PlotChannel, PlotPipeline, PlotSample};
 pub use settings::{Language, SettingsStore, ThemeMode, WindowBounds};
 

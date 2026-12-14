@@ -27,7 +27,7 @@ impl AppService {
             .map_err(|e| Error::Operation(e.to_string()))?;
         Ok(rx)
     }
-    /// Register an open connection. Keep pumping after disconnect until Disconnected.
+    /// Register an open connection. Cleanup completes asynchronously with Disconnected.
     pub fn attach_ble(&mut self, ready: PreparedBle) -> Result<DeviceId, Error> {
         if self.mode != ServiceMode::Hardware {
             return Err(Error::InvalidConfiguration(
@@ -37,7 +37,7 @@ impl AppService {
         let id = self.next_device_id;
         let mut stream = PlainStream::new("ble", ready.started);
         stream.paths = Some(ready.paths);
-        self.devices.attach_ble(id, ready);
+        self.devices.attach_ble(id, ready)?;
         self.next_device_id += 1;
         self.connections.insert(
             id,

@@ -1,6 +1,10 @@
 //! Explicit BLE operations only. Run synchronous Transport methods on an L2
 //! worker, not on a UI thread. A scan never connects; discovery does.
 use super::{DataPacket, Subscribers, Transport, TransportError as Error, TransportEvent};
+use crate::{
+    driver,
+    session::{Boundary, Capabilities, RequestId, Route, SendRequest, Session},
+};
 use futures_util::{Stream, StreamExt};
 use janus_core::Direction;
 use std::{
@@ -129,11 +133,15 @@ fn validate<I>(channels: &[Channel], cfg: &BleConfig<I>) -> Result<()> {
 // Keep draining notifications while a write is pending. Downstream Subscribers
 // still uses unbounded queues; bounding those requires a shared loss policy.
 struct Write {
+    session: Option<(flume::Sender<driver::Notice>, RequestId, SendRequest)>,
     bytes: Vec<u8>,
     ack: Option<mpsc::Sender<Result<()>>>,
 }
 impl Write {
     fn complete(&mut self, result: Result<()>) {
+        if let Some((tx, id, request)) = self.session.take() {
+            let _ = tx.send(driver::Notice::Written(id, request, result.clone()));
+        }
         if let Some(tx) = self.ack.take() {
             let _ = tx.send(result);
         }
@@ -155,6 +163,7 @@ struct Output {
     tx: std::sync::Arc<std::sync::atomic::AtomicU64>,
     packets: Subscribers<DataPacket>,
     events: Subscribers<TransportEvent>,
+    session: Option<flume::Sender<driver::Notice>>,
 }
 impl Output {
     fn packet(&self, direction: Direction, payload: Vec<u8>) {
@@ -163,6 +172,11 @@ impl Output {
             Direction::Tx => &self.tx,
         }
         .fetch_add(payload.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        if direction == Direction::Rx
+            && let Some(sender) = &self.session
+        {
+            let _ = sender.send(driver::Notice::Rx(payload.clone()));
+        }
         self.packets.publish(&DataPacket {
             timestamp: Instant::now(),
             direction,
@@ -268,6 +282,7 @@ impl<B: BleBackend> BleTransport<B> {
             .try_send(Write {
                 bytes: data.to_vec(),
                 ack: Some(tx),
+                session: None,
             })
             .map_err(|e| match e {
                 channel::error::TrySendError::Full(_) => {
@@ -314,6 +329,9 @@ impl<B: BleBackend> Transport for BleTransport<B> {
                             .map(ToString::to_string)
                             .unwrap_or_else(|| "closed".into()),
                     });
+                    if let Some(sender) = &out.session {
+                        let _ = sender.send(driver::Notice::End(result.clone()));
+                    }
                 }
                 result
             })
@@ -361,6 +379,57 @@ impl<B: BleBackend> Transport for BleTransport<B> {
 impl<B: BleBackend> Drop for BleTransport<B> {
     fn drop(&mut self) {
         let _ = self.close();
+    }
+}
+
+impl<B: BleBackend> From<BleTransport<B>> for Session {
+    fn from(mut transport: BleTransport<B>) -> Self {
+        let rx = Route::Gatt {
+            service: transport.cfg.rx.service,
+            characteristic: transport.cfg.rx.characteristic,
+        };
+        let tx = Route::Gatt {
+            service: transport.cfg.tx.service,
+            characteristic: transport.cfg.tx.characteristic,
+        };
+        Session::new(
+            Capabilities {
+                boundary: Boundary::Notification,
+                rx: rx.clone(),
+                tx,
+                topics: false,
+            },
+            move |commands, out| {
+                let (notice_tx, notice_rx) = driver::notice_channel();
+                transport.out.session = Some(notice_tx);
+                transport.open()?;
+                out.opened();
+                driver::run_with(
+                    &mut transport,
+                    commands,
+                    notice_rx,
+                    out,
+                    rx.clone(),
+                    |t, id, request, out| {
+                        let worker = t.worker.as_ref().ok_or(Error::NotOpen)?;
+                        let write = Write {
+                            bytes: request.payload.to_vec(),
+                            ack: None,
+                            session: Some((t.out.session.as_ref().unwrap().clone(), id, request)),
+                        };
+                        if let Err(e) = worker.commands.try_send(write) {
+                            let (mut write, error) = match e {
+                                channel::error::TrySendError::Full(w) => (w, Error::QueueFull),
+                                channel::error::TrySendError::Closed(w) => (w, Error::NotOpen),
+                            };
+                            let (_, id, request) = write.session.take().unwrap();
+                            out.sent(id, request, Err(error));
+                        }
+                        Ok(())
+                    },
+                )
+            },
+        )
     }
 }
 

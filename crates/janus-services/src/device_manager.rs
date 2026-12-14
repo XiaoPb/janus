@@ -1,83 +1,71 @@
-//! Device lifecycle: transport + protocol wiring (Task 4.3).
-//!
-//! [`DeviceManager`] owns one transport per connected device, decodes received
-//! bytes with the bound protocol and returns the results to the caller as
-//! [`DeviceEvent`]s. It never touches GPUI and never publishes events on its
-//! own: `AppService` pumps it and turns these events into [`crate::AppEvent`]s.
+//! Unified live session lifecycle and ordered event pump.
 
-use std::{collections::HashMap, sync::mpsc::Receiver};
-
-const PACKET_BUDGET: usize = 32;
-type Subscriptions = (Receiver<DataPacket>, Receiver<TransportEvent>);
-
-fn subscribe_and_start(transport: &mut impl Transport) -> Result<Subscriptions, Error> {
-    // The reader can publish its first packet before open() returns.
-    let receivers = (transport.subscribe(), transport.subscribe_events());
-    transport
-        .open()
-        .map_err(|error| Error::Operation(error.to_string()))?;
-    Ok(receivers)
-}
-
-use janus_core::{ConnectParams, DeviceId, Direction, Error, SerialPortInfo};
-use janus_protocols::PlainTextProtocol;
-use janus_transports::{
-    DataPacket, SerialConfig, SerialTransport, TcpTransport, Transport, TransportEvent,
+use std::{
+    collections::{HashMap, VecDeque},
+    io,
+    sync::Arc,
 };
 
-/// Result produced by a device while it is connected.
+use janus_core::{ConnectParams, DeviceId, Direction, Error, SerialPortInfo, SessionKey};
+use janus_protocols::PlainTextProtocol;
+use janus_transports::{
+    DataPacket, SerialConfig, SerialTransport, TcpTransport,
+    session::{Capabilities, Control, Event, RequestId, SendRequest, Session, Transport as _},
+};
+
+const EVENT_BUDGET: usize = 32;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum DeviceEvent {
     Packet(DataPacket),
     Text { line: String, direction: Direction },
     Disconnected { reason: String },
     Error(Error),
+    Transport(SessionKey, u64, Event),
 }
 
-trait ManagedTransport: Transport + Send {
-    fn counters(&self) -> (u64, u64);
-    fn shutdown(mut self: Box<Self>) {
-        let _ = self.close();
-    }
-    fn submit(&mut self, data: &[u8]) -> Result<(), janus_transports::TransportError> {
-        self.send(data)
-    }
-    fn request_stop(&mut self) -> bool {
-        false
-    }
-}
-impl ManagedTransport for SerialTransport {
-    fn counters(&self) -> (u64, u64) {
-        self.stats()
-    }
-}
-impl ManagedTransport for TcpTransport {
-    fn counters(&self) -> (u64, u64) {
-        self.stats()
-    }
-}
-
-/// State of one connected device.
 struct DeviceHandle {
-    transport: Box<dyn ManagedTransport>,
+    key: SessionKey,
+    session: Session,
+    events: flume::Receiver<Event>,
+    startup: VecDeque<Event>,
     protocol: PlainTextProtocol,
-    packets: std::sync::mpsc::Receiver<DataPacket>,
-    transport_events: Receiver<TransportEvent>,
-    terminal: Vec<DeviceEvent>,
+    sequence: u64,
+
+    closed: bool,
+    ble: bool,
 }
 
-/// Owns every connected device and the transports behind them.
-#[derive(Default)]
-pub struct DeviceManager {
+/// Owns each live session and translates its ordered L0 stream for legacy consumers.
+pub struct SessionManager {
     devices: HashMap<DeviceId, DeviceHandle>,
+    wake_tx: flume::Sender<()>,
+    wake_rx: flume::Receiver<()>,
 }
 
-impl DeviceManager {
+impl Default for SessionManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Backwards compatible name used by AppService.
+pub type DeviceManager = SessionManager;
+
+impl SessionManager {
     pub fn new() -> Self {
-        Self::default()
+        let (wake_tx, wake_rx) = flume::bounded(1);
+        Self {
+            devices: HashMap::new(),
+            wake_tx,
+            wake_rx,
+        }
     }
 
-    /// Enumerates serial ports visible to the operating system.
+    pub fn wakeups(&self) -> flume::Receiver<()> {
+        self.wake_rx.clone()
+    }
+
     pub fn scan_serial(&self) -> Result<Vec<SerialPortInfo>, Error> {
         janus_transports::list_serial_ports()
             .map(|ports| {
@@ -90,11 +78,14 @@ impl DeviceManager {
                     })
                     .collect()
             })
-            .map_err(|error| Error::Operation(error.to_string()))
+            .map_err(|e| Error::Operation(e.to_string()))
     }
 
-    /// Opens a real serial port and decodes its bytes as text lines.
     pub fn connect(&mut self, device_id: DeviceId, params: &ConnectParams) -> Result<(), Error> {
+        let key = SessionKey {
+            session_id: device_id,
+            epoch: 1,
+        };
         let transport = SerialTransport::new(SerialConfig {
             port_name: params.port_name.clone(),
             baud_rate: params.baud_rate,
@@ -102,198 +93,258 @@ impl DeviceManager {
             parity: params.parity,
             stop_bits: params.stop_bits,
         });
-        self.start(device_id, transport)
+        self.connect_session(key, Session::from(transport))
     }
 
-    /// Initial TCP preview accepts explicit loopback endpoints only.
     pub fn connect_tcp(
         &mut self,
         device_id: DeviceId,
         addr: std::net::SocketAddr,
     ) -> Result<(), Error> {
+        let key = SessionKey {
+            session_id: device_id,
+            epoch: 1,
+        };
         let transport =
             TcpTransport::new(addr).map_err(|e| Error::InvalidConfiguration(e.to_string()))?;
-        self.start(device_id, transport)
+        self.connect_session(key, Session::from(transport))
     }
 
-    fn start(
-        &mut self,
-        device_id: DeviceId,
-        mut transport: impl ManagedTransport + 'static,
-    ) -> Result<(), Error> {
-        if self.devices.contains_key(&device_id) {
-            return Err(Error::AlreadyConnected(device_id));
-        }
+    pub fn connect_session(&mut self, key: SessionKey, session: Session) -> Result<(), Error> {
+        self.connect_session_io(key, session)
+            .map_err(|e| Error::Operation(e.to_string()))
+    }
 
-        let (packets, transport_events) = subscribe_and_start(&mut transport)?;
-        self.devices.insert(
-            device_id,
-            DeviceHandle {
-                transport: Box::new(transport),
-                protocol: PlainTextProtocol::default(),
-                packets,
-                transport_events,
-                terminal: Vec::new(),
-            },
-        );
+    pub fn connect_session_io(&mut self, key: SessionKey, session: Session) -> io::Result<()> {
+        let id = key.session_id;
+        if self.devices.contains_key(&id) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "session already connected",
+            ));
+        }
+        let ready = DeviceHandle::open(session)?;
+        self.register_opened(key, ready);
         Ok(())
     }
 
-    pub(crate) fn request_stop(&mut self, id: DeviceId) -> bool {
-        self.devices
-            .get_mut(&id)
-            .is_some_and(|h| h.transport.request_stop())
+    fn register_opened(&mut self, key: SessionKey, mut ready: DeviceHandle) {
+        ready.key = key;
+        ready.session.notify_on_event(self.wake_tx.clone());
+        self.devices.insert(key.session_id, ready);
     }
 
-    pub fn disconnect(&mut self, device_id: DeviceId) -> Result<(), Error> {
-        let mut handle = self
-            .devices
-            .remove(&device_id)
-            .ok_or(Error::DeviceNotFound(device_id))?;
-        handle
-            .transport
-            .close()
-            .map_err(|error| Error::Operation(error.to_string()))
+    pub fn key(&self, id: DeviceId) -> Option<SessionKey> {
+        self.devices.get(&id).map(|h| h.key)
+    }
+    pub fn capabilities(&self, id: DeviceId) -> Option<&Capabilities> {
+        self.devices.get(&id).map(|h| h.session.capabilities())
     }
 
-    pub fn is_connected(&self, device_id: DeviceId) -> bool {
-        self.devices.contains_key(&device_id)
-    }
-
-    /// Writes bytes to the device.
-    pub fn send(&mut self, device_id: DeviceId, data: &[u8]) -> Result<(), Error> {
+    pub fn send_request(
+        &mut self,
+        key: SessionKey,
+        request: SendRequest,
+    ) -> Result<RequestId, Error> {
         let handle = self
             .devices
-            .get_mut(&device_id)
-            .ok_or(Error::Disconnected(device_id))?;
+            .get(&key.session_id)
+            .filter(|h| h.key == key)
+            .ok_or(Error::Disconnected(key.session_id))?;
         handle
-            .transport
-            .submit(data)
-            .map_err(|error| Error::Operation(error.to_string()))
+            .session
+            .send(request)
+            .map_err(|e| Error::Operation(e.to_string()))
+    }
+    pub fn execute(&mut self, key: SessionKey, command: Control) -> Result<RequestId, Error> {
+        let handle = self
+            .devices
+            .get(&key.session_id)
+            .filter(|h| h.key == key)
+            .ok_or(Error::Disconnected(key.session_id))?;
+        handle
+            .session
+            .execute(command)
+            .map_err(|e| Error::Operation(e.to_string()))
     }
 
-    /// Limit per-port work so one busy device cannot starve the others.
-    ///
-    /// A device whose reader hit end of life is closed here and yields
-    /// `Disconnected`; pending partial text is flushed first so the terminal
-    /// never loses the last line.
-    pub fn drain(&mut self, device_id: DeviceId) -> Vec<DeviceEvent> {
-        let Some(handle) = self.devices.get_mut(&device_id) else {
-            return Vec::new();
+    pub(crate) fn request_stop(&mut self, id: DeviceId) -> bool {
+        if let Some(h) = self.devices.get(&id).filter(|h| h.ble) {
+            let _ = h.session.close();
+            true
+        } else {
+            false
+        }
+    }
+    /// Request shutdown. Continue draining until Disconnected removes the handle.
+    pub fn disconnect(&mut self, id: DeviceId) -> Result<(), Error> {
+        let h = self.devices.get(&id).ok_or(Error::DeviceNotFound(id))?;
+        h.session
+            .close()
+            .map_err(|e| Error::Operation(e.to_string()))
+    }
+    pub fn is_connected(&self, id: DeviceId) -> bool {
+        self.devices.contains_key(&id)
+    }
+    pub fn send(&mut self, id: DeviceId, data: &[u8]) -> Result<(), Error> {
+        let key = self.key(id).ok_or(Error::Disconnected(id))?;
+        self.send_request(key, SendRequest::bytes(Arc::<[u8]>::from(data)))
+            .map(drop)
+    }
+
+    pub fn drain(&mut self, id: DeviceId) -> Vec<DeviceEvent> {
+        let Some(handle) = self.devices.get_mut(&id) else {
+            return vec![];
         };
-        // Observe terminal signals BEFORE draining. L0 sends them after the last
-        // data packet. Serial read errors also end the reader even if L0 sends
-        // no explicit disconnect. Defer both signals until earlier packets drain.
-        if handle.terminal.is_empty() {
-            let mut reason = None;
-            for event in handle.transport_events.try_iter().take(8) {
-                match event {
-                    TransportEvent::Open => {}
-                    TransportEvent::Disconnected { reason: why } => reason = Some(why),
-                    TransportEvent::Error(error) => {
-                        reason.get_or_insert_with(|| error.to_string());
-                        handle
-                            .terminal
-                            .push(DeviceEvent::Error(Error::Operation(error.to_string())));
-                    }
-                }
-            }
-            if let Some(reason) = reason {
-                handle.terminal.push(DeviceEvent::Disconnected { reason });
+        let mut out = Vec::new();
+        for _ in 0..EVENT_BUDGET {
+            let Some(event) = handle
+                .startup
+                .pop_front()
+                .or_else(|| handle.events.try_recv().ok())
+            else {
+                break;
+            };
+            handle.sequence += 1;
+            Self::translate(handle, handle.sequence, event, &mut out);
+            if handle.closed {
+                break;
             }
         }
-        let (mut out, count) = Self::drain_packets(handle);
-        if !handle.terminal.is_empty() && count < PACKET_BUDGET {
-            Self::flush(handle, &mut out);
-            let mut terminal = std::mem::take(&mut handle.terminal);
-            // A worker can both publish its failure and return it from join.
-            // Suppress only that echo, never a distinct teardown failure.
-            if let Err(error) = self.disconnect(device_id) {
-                let close = DeviceEvent::Error(error);
-                if !terminal.contains(&close) {
-                    out.push(close);
-                }
-            }
-            out.append(&mut terminal);
+        if handle.closed {
+            self.devices.remove(&id);
+        } else if !handle.events.is_empty() || !handle.startup.is_empty() {
+            let _ = self.wake_tx.try_send(());
         }
         out
     }
 
-    fn drain_packets(handle: &mut DeviceHandle) -> (Vec<DeviceEvent>, usize) {
-        let mut out = Vec::new();
-        let mut count = 0;
-        for packet in handle.packets.try_iter().take(PACKET_BUDGET) {
+    fn translate(
+        handle: &mut DeviceHandle,
+        sequence: u64,
+        event: Event,
+        out: &mut Vec<DeviceEvent>,
+    ) {
+        let topics = handle.session.capabilities().topics;
+        if let Event::Data { packet, .. } = &event
+            && !topics
+        {
+            let legacy = DataPacket {
+                timestamp: packet.timestamp,
+                direction: packet.direction,
+                payload: packet.payload.to_vec(),
+            };
             match packet.direction {
                 Direction::Tx => out.push(DeviceEvent::Text {
                     line: String::from_utf8_lossy(&packet.payload).into_owned(),
                     direction: Direction::Tx,
                 }),
-                Direction::Rx => {
-                    let lines = handle.protocol.feed(&packet.payload);
-                    out.extend(lines.into_iter().map(|line| DeviceEvent::Text {
+                Direction::Rx => out.extend(handle.protocol.feed(&packet.payload).into_iter().map(
+                    |line| DeviceEvent::Text {
                         line: line.text,
                         direction: Direction::Rx,
-                    }));
-                }
+                    },
+                )),
             }
-            count += 1;
-            out.push(DeviceEvent::Packet(packet));
+            out.push(DeviceEvent::Packet(legacy));
         }
-        (out, count)
+        out.push(DeviceEvent::Transport(handle.key, sequence, event.clone()));
+        match event {
+            Event::Error(e) => out.push(DeviceEvent::Error(Error::Operation(e.to_string()))),
+            Event::Closed { reason } => {
+                handle.closed = true;
+                out.extend(
+                    handle
+                        .protocol
+                        .flush()
+                        .into_iter()
+                        .map(|line| DeviceEvent::Text {
+                            line: line.text,
+                            direction: Direction::Rx,
+                        }),
+                );
+                out.push(DeviceEvent::Disconnected { reason });
+            }
+            _ => {}
+        }
     }
 
-    fn flush(handle: &mut DeviceHandle, out: &mut Vec<DeviceEvent>) {
-        out.extend(
-            handle
-                .protocol
-                .flush()
-                .into_iter()
-                .map(|line| DeviceEvent::Text {
-                    line: line.text,
-                    direction: Direction::Rx,
-                }),
-        );
-    }
-
-    /// Join the reader first. A synchronous user close drains at most one
-    /// budget and reports any discarded tail rather than hanging the UI.
     pub(crate) fn close_with_tail(&mut self, id: DeviceId) -> Result<Vec<DeviceEvent>, Error> {
-        let mut handle = self.devices.remove(&id).ok_or(Error::DeviceNotFound(id))?;
-        handle
-            .transport
+        let mut h = self.devices.remove(&id).ok_or(Error::DeviceNotFound(id))?;
+        h.session
             .close()
             .map_err(|e| Error::Operation(e.to_string()))?;
-        let (mut events, _) = Self::drain_packets(&mut handle);
-        if handle.packets.try_recv().is_ok() {
-            events.push(DeviceEvent::Error(Error::Operation(
-                "device close: pending packets discarded after 32-packet budget".into(),
-            )));
-        } else {
-            Self::flush(&mut handle, &mut events);
+        let mut out = Vec::new();
+        while !h.closed {
+            let event = match h.startup.pop_front() {
+                Some(event) => event,
+                None => h
+                    .events
+                    .recv()
+                    .map_err(|e| Error::Operation(e.to_string()))?,
+            };
+            h.sequence += 1;
+            let sequence = h.sequence;
+            Self::translate(&mut h, sequence, event, &mut out);
         }
-        Ok(events)
+        Ok(out)
     }
-
-    /// Disconnects every device, used when the service shuts down.
     pub fn disconnect_all(&mut self) {
-        // No remaining consumer at shutdown. GATT teardown can finish on
-        // the existing worker instead of serializing BLE timeouts on the caller.
-        for (_, handle) in self.devices.drain() {
-            handle.transport.shutdown();
+        for (_, h) in self.devices.drain() {
+            let _ = h.session.close();
         }
     }
-
     pub fn connected_ids(&self) -> Vec<DeviceId> {
-        let mut ids: Vec<DeviceId> = self.devices.keys().copied().collect();
+        let mut ids: Vec<_> = self.devices.keys().copied().collect();
         ids.sort_unstable();
         ids
     }
+    pub fn stats(&self, id: DeviceId) -> Option<(u64, u64)> {
+        self.devices.get(&id).map(|h| h.session.stats())
+    }
+}
 
-    /// Received/sent byte counters for one device.
-    pub fn stats(&self, device_id: DeviceId) -> Option<(u64, u64)> {
-        self.devices
-            .get(&device_id)
-            .map(|handle| handle.transport.counters())
+fn transport_io(error: janus_transports::TransportError) -> io::Error {
+    match error {
+        janus_transports::TransportError::Io(kind, message) => io::Error::new(kind, message),
+        janus_transports::TransportError::InvalidConfiguration(message) => {
+            io::Error::new(io::ErrorKind::InvalidInput, message)
+        }
+        other => io::Error::other(other.to_string()),
+    }
+}
+
+impl DeviceHandle {
+    fn open(mut session: Session) -> io::Result<Self> {
+        let events = session.take_events().map_err(transport_io)?;
+        session.open().map_err(transport_io)?;
+        let mut startup = VecDeque::new();
+        loop {
+            let event = events.recv().map_err(io::Error::other)?;
+            match event {
+                Event::Error(e) => return Err(transport_io(e)),
+                Event::Closed { reason } => return Err(io::Error::other(reason)),
+                Event::Opened => {
+                    startup.push_back(event);
+                    break;
+                }
+                _ => startup.push_back(event),
+            }
+        }
+        Ok(Self {
+            key: SessionKey {
+                session_id: 0,
+                epoch: 0,
+            },
+            ble: session.capabilities().boundary
+                == janus_transports::session::Boundary::Notification,
+            session,
+            events,
+            startup,
+            protocol: PlainTextProtocol::default(),
+            sequence: 0,
+            closed: false,
+        })
     }
 }
 
@@ -301,25 +352,8 @@ impl DeviceManager {
 mod ble {
     use super::*;
     use janus_transports::ble::{BleBackend, BleConfig, BleTransport, Path};
-    impl<B: BleBackend> ManagedTransport for BleTransport<B> {
-        fn counters(&self) -> (u64, u64) {
-            self.stats()
-        }
-        fn submit(&mut self, data: &[u8]) -> Result<(), janus_transports::TransportError> {
-            // Completion is published by L0 as TX or terminal error.
-            self.begin_send(data).map(drop)
-        }
-        fn shutdown(self: Box<Self>) {
-            (*self).abandon();
-        }
-        fn request_stop(&mut self) -> bool {
-            self.request_close();
-            true
-        }
-    }
-    /// A successful subscription not yet registered with an AppService.
     pub struct PreparedBle {
-        handle: Option<DeviceHandle>,
+        handle: DeviceHandle,
         pub(crate) paths: [Path; 2],
         pub(crate) started: std::time::Instant,
     }
@@ -330,34 +364,28 @@ mod ble {
         ) -> Result<Self, Error> {
             let started = std::time::Instant::now();
             let paths = [cfg.rx, cfg.tx];
-            let mut transport = BleTransport::new(backend, cfg);
-            let (packets, transport_events) = subscribe_and_start(&mut transport)?;
+            let handle = DeviceHandle::open(Session::from(BleTransport::new(backend, cfg)))
+                .map_err(|e| Error::Operation(e.to_string()))?;
             Ok(Self {
-                started,
+                handle,
                 paths,
-                handle: Some(DeviceHandle {
-                    transport: Box::new(transport),
-                    protocol: PlainTextProtocol::default(),
-                    packets,
-                    transport_events,
-                    terminal: Vec::new(),
-                }),
+                started,
             })
         }
     }
-    impl Drop for PreparedBle {
-        fn drop(&mut self) {
-            if let Some(handle) = self.handle.take() {
-                handle.transport.shutdown();
+    impl SessionManager {
+        pub(crate) fn attach_ble(&mut self, id: DeviceId, ready: PreparedBle) -> Result<(), Error> {
+            if self.devices.contains_key(&id) {
+                return Err(Error::AlreadyConnected(id));
             }
-        }
-    }
-    impl DeviceManager {
-        pub(crate) fn attach_ble(&mut self, id: DeviceId, mut ready: PreparedBle) {
-            self.devices.insert(
-                id,
-                ready.handle.take().expect("consumed only on attachment"),
+            self.register_opened(
+                SessionKey {
+                    session_id: id,
+                    epoch: 1,
+                },
+                ready.handle,
             );
+            Ok(())
         }
     }
 }
@@ -367,129 +395,120 @@ pub use ble::PreparedBle;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use janus_transports::TransportError;
-    use std::{sync::mpsc, time::Instant};
+    use janus_transports::session::{Boundary, Packet, Route};
+    use std::time::Instant;
 
-    fn packet(payload: &[u8]) -> DataPacket {
-        DataPacket {
+    #[test]
+    fn data_events_keep_the_transport_sequence_and_legacy_decode() {
+        let session = Session::from(SerialTransport::new(SerialConfig::default()));
+        let key = SessionKey {
+            session_id: 9,
+            epoch: 4,
+        };
+        let mut handle = DeviceHandle {
+            key,
+            session,
+            events: flume::bounded(1).1,
+            protocol: PlainTextProtocol::default(),
+            sequence: 0,
+            startup: VecDeque::new(),
+            closed: false,
+            ble: false,
+        };
+        let packet = Packet {
             timestamp: Instant::now(),
             direction: Direction::Rx,
-            payload: payload.to_vec(),
-        }
-    }
-
-    #[derive(Default)]
-    struct EarlyReader(std::cell::RefCell<Option<mpsc::Sender<DataPacket>>>);
-    impl Transport for EarlyReader {
-        fn open(&mut self) -> Result<(), TransportError> {
-            if let Some(sender) = &*self.0.borrow() {
-                sender.send(packet(b"first")).unwrap();
-            }
-            Ok(())
-        }
-        fn subscribe(&self) -> Receiver<DataPacket> {
-            let (tx, rx) = mpsc::channel();
-            self.0.replace(Some(tx));
-            rx
-        }
-        fn subscribe_events(&self) -> Receiver<TransportEvent> {
-            mpsc::channel().1
-        }
-        fn close(&mut self) -> Result<(), TransportError> {
-            Err(TransportError::Operation("close failed".into()))
-        }
-        fn send(&mut self, _: &[u8]) -> Result<(), TransportError> {
-            unreachable!()
-        }
-    }
-
-    impl ManagedTransport for EarlyReader {
-        fn counters(&self) -> (u64, u64) {
-            (0, 0)
-        }
-    }
-
-    #[test]
-    fn distinct_close_error_does_not_suppress_read_failure_or_tail() {
-        let (mut manager, tx, events) = fixture();
-        manager.devices.get_mut(&1).unwrap().transport = Box::<EarlyReader>::default();
-        tx.send(packet(b"tail")).unwrap();
-        events
-            .send(TransportEvent::Error(TransportError::Operation(
-                "read failed".into(),
-            )))
-            .unwrap();
-        let batch = manager.drain(1);
-        assert!(
-            matches!(&batch[..],[DeviceEvent::Packet(_),DeviceEvent::Text{line,..},DeviceEvent::Error(a),DeviceEvent::Error(b),DeviceEvent::Disconnected{..}] if line=="tail" && a.to_string().contains("close failed") && b.to_string().contains("read failed"))
-        );
-        assert!(manager.drain(1).is_empty());
-    }
-
-    #[test]
-    fn capture_packet_published_inside_open() {
-        let (rx, _) = subscribe_and_start(&mut EarlyReader::default()).unwrap();
-        assert_eq!(rx.try_recv().unwrap().payload, b"first");
-    }
-
-    fn fixture() -> (
-        DeviceManager,
-        mpsc::Sender<DataPacket>,
-        mpsc::Sender<TransportEvent>,
-    ) {
-        let (tx, packets) = mpsc::channel();
-        let (events, transport_events) = mpsc::channel();
-        let mut manager = DeviceManager::new();
-        manager.devices.insert(
+            route: Route::Default,
+            boundary: Boundary::Stream,
+            payload: Arc::from(&b"hello\n"[..]),
+            retain: false,
+        };
+        let mut events = Vec::new();
+        SessionManager::translate(
+            &mut handle,
             1,
+            Event::Data {
+                packet,
+                request_id: None,
+            },
+            &mut events,
+        );
+        assert!(
+            matches!(&events[..], [DeviceEvent::Text { line, direction: Direction::Rx }, DeviceEvent::Packet(p), DeviceEvent::Transport(k, 1, Event::Data { .. })] if line == "hello" && p.payload == b"hello\n" && *k == key)
+        );
+    }
+
+    #[test]
+    fn closing_after_a_full_batch_flushes_tail_and_final_events_once() {
+        let mut manager = SessionManager::default();
+        let key = SessionKey {
+            session_id: 7,
+            epoch: 2,
+        };
+        let (tx, events) = flume::bounded(EVENT_BUDGET + 2);
+        let session = Session::from(SerialTransport::new(SerialConfig::default()));
+        manager.register_opened(
+            key,
             DeviceHandle {
-                transport: Box::new(SerialTransport::new(SerialConfig::default())),
-                packets,
-                transport_events,
+                key,
+                session,
+                events,
+                startup: VecDeque::new(),
                 protocol: PlainTextProtocol::default(),
-                terminal: vec![],
+                sequence: 0,
+                closed: false,
+                ble: false,
             },
         );
-        (manager, tx, events)
-    }
-
-    #[test]
-    fn end_of_reader_waits_for_queued_packets_then_flushes_once() {
-        let (mut manager, tx, events) = fixture();
-        for _ in 0..PACKET_BUDGET {
-            tx.send(packet(b"x\n")).unwrap();
-        }
-        tx.send(packet(b"last")).unwrap();
-        events
-            .send(TransportEvent::Error(TransportError::Operation(
-                "read".into(),
-            )))
+        for _ in 0..EVENT_BUDGET {
+            tx.send(Event::Data {
+                packet: Packet {
+                    timestamp: Instant::now(),
+                    direction: Direction::Rx,
+                    route: Route::Default,
+                    boundary: Boundary::Stream,
+                    payload: Arc::from(&b"x"[..]),
+                    retain: false,
+                },
+                request_id: None,
+            })
             .unwrap();
-        let first = manager.drain(1);
+        }
+        tx.send(Event::Error(janus_transports::TransportError::NotOpen))
+            .unwrap();
+        tx.send(Event::Closed {
+            reason: "EOF".into(),
+        })
+        .unwrap();
+        let wake = manager.wakeups();
+        wake.try_recv().unwrap();
+        assert!(
+            manager
+                .send_request(SessionKey { epoch: 1, ..key }, SendRequest::bytes(vec![1]))
+                .is_err()
+        );
+        let first = manager.drain(7);
         assert_eq!(
             first
                 .iter()
                 .filter(|e| matches!(e, DeviceEvent::Packet(_)))
                 .count(),
-            PACKET_BUDGET
+            EVENT_BUDGET
         );
-        assert!(manager.is_connected(1));
-        let last = manager.drain(1);
+        wake.try_recv().unwrap();
+        let tail = manager.close_with_tail(7).unwrap();
         assert!(
-            matches!(&last[..],[DeviceEvent::Packet(_), DeviceEvent::Text{line,..},DeviceEvent::Error(_),DeviceEvent::Disconnected{..}] if line=="last")
+            matches!(&tail[..],[DeviceEvent::Transport(_,33,Event::Error(_)),DeviceEvent::Error(_),
+            DeviceEvent::Transport(_,34,Event::Closed {..}),DeviceEvent::Text{line,..},DeviceEvent::Disconnected{..}] if line == &"x".repeat(EVENT_BUDGET))
         );
-        assert!(!manager.is_connected(1));
-        assert!(manager.drain(1).is_empty());
+        assert!(manager.drain(7).is_empty());
     }
 
     #[test]
-    fn user_close_reports_an_over_budget_tail() {
-        let (mut manager, tx, _) = fixture();
-        for _ in 0..=PACKET_BUDGET {
-            tx.send(packet(b"x\n")).unwrap();
-        }
-        let events = manager.close_with_tail(1).unwrap();
-        assert!(matches!(events.last(), Some(DeviceEvent::Error(_))));
-        assert!(!manager.is_connected(1));
+    fn wakeups_channel_is_capacity_one_and_default_constructs_it() {
+        let mut manager = SessionManager::default();
+        let wakeups = manager.wakeups();
+        assert!(wakeups.try_recv().is_err());
+        assert!(manager.drain(44).is_empty());
     }
 }

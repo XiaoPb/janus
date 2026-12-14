@@ -295,3 +295,35 @@ fn slow_write_keeps_draining_bounded_notifications_and_close_cancels() {
         ]
     );
 }
+
+#[test]
+fn session_drains_notify_and_cancels_a_slow_write() {
+    use crate::session::{Event, Transport as _};
+    let (tx, rx) = channel::channel(16);
+    let (started, start) = mpsc::channel();
+    let burst = Arc::new(Burst {
+        notifications: Mutex::new(Some(rx)),
+        started,
+        release: tokio::sync::Notify::new(),
+    });
+    let fake = Fake {
+        burst: Some(burst),
+        ..Default::default()
+    };
+    let mut session = Session::from(BleTransport::new(fake, config()));
+    let events = session.take_events().unwrap();
+    let next = || events.recv_timeout(Duration::from_secs(2)).unwrap();
+    session.open().unwrap();
+    assert_eq!(next(), Event::Opening);
+    assert_eq!(next(), Event::Opened);
+    let id = session.send(SendRequest::bytes(vec![1, 2])).unwrap();
+    start.recv_timeout(Duration::from_secs(2)).unwrap();
+    tx.try_send(7).unwrap();
+    assert!(
+        matches!(next(),Event::Data {packet,request_id:None} if packet.payload.as_ref()==[7] && packet.route == session.capabilities().rx)
+    );
+    session.close().unwrap();
+    assert!(matches!(next(),Event::SendFailed {request_id,..} if request_id==id));
+    assert_eq!(next(), Event::Closing);
+    assert!(matches!(next(), Event::Closed { .. }));
+}

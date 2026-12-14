@@ -1,0 +1,483 @@
+//! Shared command and ordered event contract for all live transports.
+//! A session has one event consumer. Fan-out belongs to the service bus.
+use crate::TransportError;
+use flume::{Receiver, Sender};
+use janus_core::Direction;
+use parking_lot::Mutex;
+use std::{collections::BTreeMap, sync::Arc, thread, time::Instant};
+
+pub type RequestId = u64;
+type Result<T> = std::result::Result<T, TransportError>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Route {
+    Default,
+    Gatt { service: u128, characteristic: u128 },
+    Topic(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Boundary {
+    Stream,
+    Notification,
+    Message,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Capabilities {
+    pub boundary: Boundary,
+    pub rx: Route,
+    pub tx: Route,
+    pub topics: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SendRequest {
+    pub route: Route,
+    pub payload: Arc<[u8]>,
+    /// MQTT 3.1.1, QoS 0 only.
+    pub retain: bool,
+}
+
+impl SendRequest {
+    pub fn bytes(payload: impl Into<Arc<[u8]>>) -> Self {
+        Self {
+            route: Route::Default,
+            payload: payload.into(),
+            retain: false,
+        }
+    }
+    pub fn topic(topic: impl Into<String>, payload: impl Into<Arc<[u8]>>) -> Self {
+        Self {
+            route: Route::Topic(topic.into()),
+            ..Self::bytes(payload)
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Packet {
+    pub timestamp: Instant,
+    pub direction: Direction,
+    pub route: Route,
+    pub boundary: Boundary,
+    pub payload: Arc<[u8]>,
+    pub retain: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Opening,
+    Opened,
+    Data {
+        packet: Packet,
+        request_id: Option<RequestId>,
+    },
+    SendFailed {
+        request_id: RequestId,
+        error: TransportError,
+    },
+    CommandCompleted {
+        request_id: RequestId,
+        result: Result<()>,
+    },
+    Error(TransportError),
+    Closing,
+    Closed {
+        reason: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum Control {
+    Subscribe(String),
+}
+
+#[derive(Debug)]
+pub(crate) enum Command {
+    Send(RequestId, SendRequest),
+    Subscribe(RequestId, String),
+    Close,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum State {
+    #[default]
+    Closed,
+    Opening,
+    Open,
+    Closing,
+}
+
+#[derive(Default)]
+struct Progress {
+    state: State,
+    next: RequestId,
+    pending: BTreeMap<RequestId, Operation>,
+    rx: u64,
+    tx: u64,
+}
+
+#[derive(Clone, Copy)]
+enum Operation {
+    Write,
+    Subscribe,
+}
+
+#[derive(Clone)]
+pub(crate) struct Output {
+    events: Sender<Event>,
+    wake: Arc<Mutex<Option<Sender<()>>>>,
+    progress: Arc<Mutex<Progress>>,
+    boundary: Boundary,
+}
+
+impl Output {
+    // Never block on the bounded event queue while holding the admission lock.
+    fn emit(&self, event: Event) {
+        if self.events.send(event).is_ok()
+            && let Some(wake) = self.wake.lock().as_ref()
+        {
+            let _ = wake.try_send(());
+        }
+    }
+
+    pub(crate) fn opened(&self) {
+        let mut p = self.progress.lock();
+        if p.state == State::Opening {
+            p.state = State::Open;
+        }
+        drop(p);
+        self.emit(Event::Opened);
+    }
+
+    pub(crate) fn rx(&self, route: Route, payload: Vec<u8>, retain: bool) {
+        self.progress.lock().rx += payload.len() as u64;
+        self.emit(Event::Data {
+            packet: Packet {
+                timestamp: Instant::now(),
+                direction: Direction::Rx,
+                route,
+                boundary: self.boundary,
+                payload: payload.into(),
+                retain,
+            },
+            request_id: None,
+        });
+    }
+
+    pub(crate) fn sent(&self, id: RequestId, request: SendRequest, result: Result<()>) {
+        let mut p = self.progress.lock();
+        if p.pending.remove(&id).is_none() {
+            return;
+        }
+        let event = match result {
+            Ok(()) => {
+                p.tx += request.payload.len() as u64;
+                Event::Data {
+                    packet: Packet {
+                        timestamp: Instant::now(),
+                        direction: Direction::Tx,
+                        route: request.route,
+                        boundary: self.boundary,
+                        payload: request.payload,
+                        retain: request.retain,
+                    },
+                    request_id: Some(id),
+                }
+            }
+            Err(error) => Event::SendFailed {
+                request_id: id,
+                error,
+            },
+        };
+        drop(p);
+        self.emit(event);
+    }
+
+    pub(crate) fn completed(&self, id: RequestId, result: Result<()>) {
+        if self.progress.lock().pending.remove(&id).is_some() {
+            self.emit(Event::CommandCompleted {
+                request_id: id,
+                result,
+            });
+        }
+    }
+
+    fn finish(&self, result: Result<()>) {
+        let pending = {
+            let mut p = self.progress.lock();
+            p.state = State::Closing;
+            std::mem::take(&mut p.pending)
+        };
+        self.emit(Event::Closing);
+        for (request_id, op) in pending {
+            let error = TransportError::Operation("cancelled on close".into());
+            self.emit(match op {
+                Operation::Write => Event::SendFailed { request_id, error },
+                Operation::Subscribe => Event::CommandCompleted {
+                    request_id,
+                    result: Err(error),
+                },
+            });
+        }
+        let reason = match result {
+            Ok(()) => "closed".to_owned(),
+            Err(e) => {
+                let reason = e.to_string();
+                self.emit(Event::Error(e));
+                reason
+            }
+        };
+        self.progress.lock().state = State::Closed;
+        self.emit(Event::Closed { reason });
+    }
+}
+
+type Driver = Box<dyn FnMut(Receiver<Command>, Output) -> Result<()> + Send>;
+
+/// Shared nonblocking handle. Calling open after Closed starts a fresh cycle.
+/// Each cycle owns the driver until its final event has been queued.
+pub struct Session {
+    capabilities: Capabilities,
+    driver: Arc<Mutex<Driver>>,
+    output: Output,
+    events: Option<Receiver<Event>>,
+    commands: Option<Sender<Command>>,
+}
+
+const LIMIT: usize = 32;
+
+impl Session {
+    pub(crate) fn new(
+        capabilities: Capabilities,
+        driver: impl FnMut(Receiver<Command>, Output) -> Result<()> + Send + 'static,
+    ) -> Self {
+        let (events, rx) = flume::bounded(128);
+        Self {
+            output: Output {
+                events,
+                wake: Default::default(),
+                progress: Default::default(),
+                boundary: capabilities.boundary,
+            },
+            capabilities,
+            driver: Arc::new(Mutex::new(Box::new(driver))),
+            events: Some(rx),
+            commands: None,
+        }
+    }
+
+    fn submit(&self, op: Operation, make: impl FnOnce(RequestId) -> Command) -> Result<RequestId> {
+        let mut p = self.output.progress.lock();
+        if p.state != State::Open {
+            return Err(TransportError::NotOpen);
+        }
+        if p.pending.len() >= LIMIT {
+            return Err(TransportError::QueueFull);
+        }
+        p.next += 1;
+        let id = p.next;
+        self.commands
+            .as_ref()
+            .ok_or(TransportError::NotOpen)?
+            .try_send(make(id))
+            .map_err(|e| {
+                if matches!(e, flume::TrySendError::Full(_)) {
+                    TransportError::QueueFull
+                } else {
+                    TransportError::NotOpen
+                }
+            })?;
+        p.pending.insert(id, op);
+        Ok(id)
+    }
+}
+
+/// Object-safe contract for every live connection. Sending accepts work into
+/// a bounded queue. Only Data(Tx) confirms a successful local write.
+pub trait Transport: Send {
+    fn capabilities(&self) -> &Capabilities;
+    fn state(&self) -> State;
+    fn stats(&self) -> (u64, u64);
+    fn notify_on_event(&self, wake: Sender<()>);
+    fn take_events(&mut self) -> Result<Receiver<Event>>;
+    fn open(&mut self) -> Result<()>;
+    fn send(&self, request: SendRequest) -> Result<RequestId>;
+    fn execute(&self, command: Control) -> Result<RequestId>;
+    fn close(&self) -> Result<()>;
+}
+
+impl Transport for Session {
+    fn capabilities(&self) -> &Capabilities {
+        &self.capabilities
+    }
+    fn state(&self) -> State {
+        self.output.progress.lock().state
+    }
+    fn stats(&self) -> (u64, u64) {
+        let p = self.output.progress.lock();
+        (p.rx, p.tx)
+    }
+    /// Coalesce readiness for several sessions into one capacity-one signal.
+    /// The event queue remains the source of truth.
+    fn notify_on_event(&self, wake: Sender<()>) {
+        *self.output.wake.lock() = Some(wake.clone());
+        let _ = wake.try_send(());
+    }
+
+    fn take_events(&mut self) -> Result<Receiver<Event>> {
+        self.events
+            .take()
+            .ok_or_else(|| TransportError::Operation("event receiver already taken".into()))
+    }
+
+    fn open(&mut self) -> Result<()> {
+        let mut p = self.output.progress.lock();
+        if p.state != State::Closed {
+            return Err(TransportError::AlreadyOpen);
+        }
+        if self.output.events.is_disconnected() {
+            return Err(TransportError::NotOpen);
+        }
+        let (tx, rx) = flume::bounded(LIMIT + 1);
+        let driver = self.driver.clone();
+        let out = self.output.clone();
+        thread::Builder::new()
+            .name("janus-session".into())
+            .spawn(move || {
+                let mut run = driver.lock();
+                out.emit(Event::Opening);
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(rx, out.clone())))
+                        .unwrap_or_else(|_| {
+                            Err(TransportError::Operation(
+                                "transport worker panicked".into(),
+                            ))
+                        });
+                out.finish(result);
+            })
+            .map_err(|e| TransportError::OpenFailed(e.to_string()))?;
+        p.state = State::Opening;
+        p.rx = 0;
+        p.tx = 0;
+        self.commands = Some(tx);
+        Ok(())
+    }
+
+    fn send(&self, mut request: SendRequest) -> Result<RequestId> {
+        let caps = &self.capabilities;
+        if caps.topics {
+            if !matches!(&request.route, Route::Topic(t) if crate::mqtt::valid_topic(t) && request.payload.len() <= crate::mqtt::LIMIT - 2 - t.len())
+            {
+                return Err(TransportError::InvalidConfiguration(
+                    "expected an exact MQTT topic and a packet within 1 MiB".into(),
+                ));
+            }
+        } else {
+            if request.route == Route::Default {
+                request.route = caps.tx.clone();
+            }
+            if request.route != caps.tx || request.retain {
+                return Err(TransportError::Unsupported);
+            }
+        }
+        self.submit(Operation::Write, |id| Command::Send(id, request))
+    }
+
+    fn execute(&self, command: Control) -> Result<RequestId> {
+        match command {
+            Control::Subscribe(topic) if self.capabilities.topics => {
+                if !crate::mqtt::valid_topic(&topic) {
+                    return Err(TransportError::InvalidConfiguration(
+                        "invalid exact topic".into(),
+                    ));
+                }
+                self.submit(Operation::Subscribe, |id| Command::Subscribe(id, topic))
+            }
+            _ => Err(TransportError::Unsupported),
+        }
+    }
+
+    /// One queue slot is reserved for shutdown even under heavy load.
+    fn close(&self) -> Result<()> {
+        let mut p = self.output.progress.lock();
+        if matches!(p.state, State::Open | State::Opening) {
+            p.state = State::Closing;
+            if let Some(tx) = &self.commands {
+                let _ = tx.try_send(Command::Close);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    const WAIT: Duration = Duration::from_secs(3);
+
+    #[test]
+    fn saturated_commands_reserve_close_and_each_request_completes_once() {
+        let (release, gate) = flume::bounded(1);
+        let mut session = Session::new(
+            Capabilities {
+                boundary: Boundary::Stream,
+                rx: Route::Default,
+                tx: Route::Default,
+                topics: false,
+            },
+            move |commands, out| {
+                out.opened();
+                gate.recv_timeout(WAIT).unwrap();
+                assert_eq!(commands.len(), LIMIT + 1);
+                // A device can disconnect before any queued command executes.
+                Err(TransportError::Operation("unplugged".into()))
+            },
+        );
+        let transport: &mut dyn Transport = &mut session;
+        let events = transport.take_events().unwrap();
+        assert!(transport.take_events().is_err());
+        assert_eq!(
+            transport.send(SendRequest::bytes(vec![1])),
+            Err(TransportError::NotOpen)
+        );
+        transport.open().unwrap();
+        let next = || events.recv_timeout(WAIT).unwrap();
+        assert_eq!(next(), Event::Opening);
+        assert_eq!(next(), Event::Opened);
+        assert_eq!(
+            transport.execute(Control::Subscribe("x".into())),
+            Err(TransportError::Unsupported)
+        );
+        assert_eq!(
+            transport.send(SendRequest::topic("x", vec![1])),
+            Err(TransportError::Unsupported)
+        );
+        let ids = (0..LIMIT)
+            .map(|_| transport.send(SendRequest::bytes(vec![1])).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            transport.send(SendRequest::bytes(vec![2])),
+            Err(TransportError::QueueFull)
+        );
+        transport.close().unwrap();
+        transport.close().unwrap();
+        release.send(()).unwrap();
+        assert_eq!(next(), Event::Closing);
+        for id in ids {
+            assert!(matches!(next(),Event::SendFailed { request_id, .. } if request_id == id));
+        }
+        assert!(matches!(next(), Event::Error(_)));
+        assert!(matches!(next(), Event::Closed { .. }));
+        assert_eq!(transport.state(), State::Closed);
+        assert!(events.try_recv().is_err());
+    }
+}

@@ -1,10 +1,13 @@
 //! L0 transport layer for Janus.
 //!
-//! The transport layer owns one thing: bytes. It exposes a byte-level
-//! [`Transport`] abstraction with serial and loopback TCP implementations, and it never
-//! interprets protocols or touches the GPUI UI.
+//! Use [`session::Session`] for ordered, nonblocking transport I/O across
+//! serial, TCP, BLE and MQTT. [`Transport`] is the legacy synchronous byte
+//! driver interface; application consumers subscribe through the service bus.
 
+mod driver;
 pub mod mqtt;
+pub mod session;
+pub use session::Transport as SessionTransport;
 mod serial;
 mod tcp;
 pub use tcp::TcpTransport;
@@ -33,6 +36,12 @@ pub enum TransportError {
     OpenFailed(String),
     #[error("serial error: {0}")]
     Serial(#[from] SerialError),
+    #[error("{1}")]
+    Io(std::io::ErrorKind, String),
+    #[error("unsupported transport operation")]
+    Unsupported,
+    #[error("transport queue full")]
+    QueueFull,
     #[error("operation failed: {0}")]
     Operation(String),
 }
@@ -70,7 +79,7 @@ pub trait Transport {
     /// Subscribes to received bytes; every call returns an independent stream.
     fn subscribe(&self) -> mpsc::Receiver<DataPacket>;
 
-    /// Subscribes to lifecycle events. Only the latest subscription is kept.
+    /// Subscribes to lifecycle events. Ownership is driver-specific. Prefer session::Session::take_events.
     fn subscribe_events(&self) -> mpsc::Receiver<TransportEvent>;
 }
 /// Receivers that receive every byte observed by the transport.

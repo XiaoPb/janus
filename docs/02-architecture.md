@@ -3,6 +3,8 @@
 > 目标：定义 Janus GPUI 版本的 L0-L3 分层、crate 边界、依赖规则、数据流，以及发布订阅模型。
 > 本档是后续 03/04/05/06 号文档的总纲。
 
+> 串口、TCP、BLE Native 和 MQTT 的现行收发、订阅与兼容约定见 [L0 传输会话](l0-sessions.md)。下文保留原始架构规划。
+
 ## 1. 分层总览
 
 沿用 docs/design-system/13-combridge-framework.md 提出的四层架构，并映射到新仓库 crate：
