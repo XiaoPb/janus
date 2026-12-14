@@ -64,6 +64,7 @@ struct Pending {
     session: SessionKey,
     route: String,
     started: Instant,
+    sampling_change: Option<Option<u32>>,
     request: TypedRequest,
     status: TypedStatus,
 }
@@ -99,6 +100,7 @@ pub(in crate::app_service) struct Transactions {
     invoke: u8,
     pending: Option<Pending>,
     blocked: bool,
+    gh3220_running: Option<u32>,
 }
 fn denied() -> Error {
     Error::InvalidConfiguration("stale, unconfirmed or busy protocol request".into())
@@ -107,6 +109,7 @@ impl Transactions {
     pub(super) fn reset(&mut self) {
         self.cancel();
         self.pending = None;
+        self.gh3220_running = None;
     }
     pub(in crate::app_service) fn cancel(&mut self) {
         self.serial += 1;
@@ -196,6 +199,11 @@ impl Transactions {
                 TypedPhase::Matched
             };
             p.status.value = Some(reply.value);
+            if phase == TypedPhase::Matched
+                && let Some(next) = p.sampling_change
+            {
+                self.gh3220_running = next;
+            }
             p.finish(phase);
         }
     }
@@ -223,6 +231,35 @@ impl AppService {
             })
     }
 
+    pub fn gh3220_started_mask(&self, binding: StreamBinding) -> Option<u32> {
+        if !self.can_prepare_gh3220(binding) {
+            return None;
+        }
+        self.protocol_history(binding)
+            .ok()?
+            .transactions
+            .gh3220_running
+    }
+
+    fn validate_gh3220_sampling(
+        &self,
+        binding: StreamBinding,
+        command: &Gh3220Command,
+    ) -> Result<(), Error> {
+        let running = self.gh3220_started_mask(binding);
+        match command {
+            Gh3220Command::Start { .. } if running.is_some() => Err(Error::InvalidConfiguration(
+                "sampling is already active on this protocol session".into(),
+            )),
+            Gh3220Command::Stop { mask } if running != Some(*mask) => {
+                Err(Error::InvalidConfiguration(
+                    "stop must use the functions acknowledged by this session".into(),
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub fn prepare_gh3220(
         &mut self,
         binding: StreamBinding,
@@ -231,6 +268,7 @@ impl AppService {
         if !self.can_prepare_gh3220(binding) {
             return Err(denied());
         }
+        self.validate_gh3220_sampling(binding, command)?;
         self.prepare_command(binding, command.id(), None, Some(command))
     }
 
@@ -291,6 +329,7 @@ impl AppService {
         let profile = self.bound_profile(b)?;
         let expected = match &ticket.gh3220 {
             Some(command) if self.can_prepare_gh3220(b) => {
+                self.validate_gh3220_sampling(b, command)?;
                 capabilities::preview_gh3220(&profile, command)
             }
             Some(_) => return Err(denied()),
@@ -332,6 +371,11 @@ impl AppService {
             session: ticket.session,
             route: ticket.route,
             started,
+            sampling_change: match ticket.gh3220 {
+                Some(Gh3220Command::Start { mask, .. }) => Some(Some(mask)),
+                Some(Gh3220Command::Stop { .. }) => Some(None),
+                _ => None,
+            },
             request: ticket.request,
             status: TypedStatus {
                 id: ticket.id,

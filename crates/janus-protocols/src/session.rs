@@ -148,7 +148,22 @@ impl StructuredDecoder {
                             }
                             Version { .. } => emit(Reply(msg(0x19))),
                             Event => emit(Reply(msg(0x16))),
-                            Other(cmd @ (0xa0 | 0x25 | 0xa2)) => emit(Reply(msg(cmd))),
+                            // Forward CRC-valid envelopes for registered command
+                            // families. The active transaction still verifies
+                            // direction, address/count, form and status.
+                            Other(
+                                cmd @ (0x03
+                                | 0x05
+                                | 0x0c
+                                | 0x10
+                                | 0x12
+                                | 0x13
+                                | 0x17
+                                | 0x1c
+                                | 0x25
+                                | 0x80..=0x83
+                                | 0xa0..=0xa2),
+                            ) => emit(Reply(msg(cmd))),
                             Other(cmd) => emit(Unknown(msg(cmd))),
                             Malformed(_) => emit(Diagnostic(CodecError::InvalidFrame)),
                         }
