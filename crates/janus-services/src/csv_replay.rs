@@ -7,6 +7,8 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
+mod playback;
+pub use playback::{CsvPlayback, PlaybackBatch, PlaybackState};
 const RECORD: usize = 1024 * 1024;
 const FIELD: usize = 64 * 1024;
 const COLS: usize = 1024;
