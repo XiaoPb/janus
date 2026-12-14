@@ -31,6 +31,7 @@ use preferences::{Drafts, MemoryOnly, SECTIONS, Section, Section::*, Values, dia
 
 #[derive(Default)]
 pub struct Preferences {
+    pub(crate) backdrop: crate::theme::material::Backdrop,
     state: Drafts,
     revision: u64,
     path: Option<Entity<InputState>>,
@@ -217,6 +218,7 @@ fn select(this: &mut JanusApp, section: Section, cx: &mut Context<JanusApp>) {
     cx.notify();
 }
 fn apply(this: &mut JanusApp, cx: &mut Context<JanusApp>, persist: bool) {
+    let persist = persist && !crate::theme::material::probe_enabled();
     let p = &mut this.preferences;
     if p.state.section == Appearance && p.edits.invalid() {
         return;

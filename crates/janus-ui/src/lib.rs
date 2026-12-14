@@ -173,7 +173,9 @@ impl JanusApp {
             loop {
                 match this.update(cx, |view, cx| {
                     let second = view.terminal_clock.elapsed().as_secs();
-                    let show_clock = view.route.is_device() && second != view.status_second;
+                    let show_clock = (view.route.is_device()
+                        || view.preferences.backdrop.polling())
+                        && second != view.status_second;
                     view.status_second = second;
                     if view.drain_events() | view.devices_ui.tick() | show_clock {
                         cx.notify();
@@ -803,6 +805,20 @@ impl Render for JanusApp {
                 self.input.remember(self.route, name);
             }
         }
+        #[cfg(windows)]
+        if theme::material::probe_enabled() {
+            let prefs = self.preferences.applied();
+            let (material, contrast, opacity) = (prefs.material, prefs.contrast, prefs.opacity);
+            let tokens = self.ui_tokens();
+            self.preferences.backdrop.sync(
+                window,
+                material,
+                contrast,
+                opacity,
+                &tokens,
+                self.theme == ThemeMode::Dark,
+            );
+        }
         let applied = self.preferences.applied();
         self.plot_workspace.set_new_document_defaults(
             applied.skip,
@@ -902,7 +918,7 @@ pub fn run() {
         eprintln!("Unsupported parity fixture or combination with --smoke-mock");
         std::process::exit(2);
     }
-    let fixture_mode = smoke || parity.is_some();
+    let fixture_mode = smoke || parity.is_some() || theme::material::probe_enabled();
     let mode = startup_mode(std::env::var("JANUS_BACKEND").ok().as_deref(), fixture_mode)
         .unwrap_or_else(|err| {
             eprintln!("{err}");

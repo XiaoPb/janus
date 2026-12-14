@@ -408,7 +408,22 @@ fn material_status(applied: &Values, draft: &Values, en: bool) -> (&'static str,
 }
 
 fn material_field(p: &Preferences, t: Tokens, en: bool, cx: &mut Cx<'_>) -> Div {
-    let (label, description) = material_status(p.applied(), &p.state.draft, en);
+    let (label, mut description) = material_status(p.applied(), &p.state.draft, en);
+    if crate::theme::material::probe_enabled() {
+        let draft = &p.state.draft;
+        description =
+            if draft.material == p.applied().material && draft.contrast == p.applied().contrast {
+                p.backdrop
+                    .current(draft.material, draft.contrast)
+                    .description(en)
+            } else {
+                word(
+                    en,
+                    "应用后检查系统材质支持。",
+                    "System support checked on Apply.",
+                )
+            };
+    }
     field(
         &t,
         IconId::WindowMaximize,

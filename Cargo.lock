@@ -3668,9 +3668,11 @@ dependencies = [
  "gpui-kit",
  "janus-services",
  "png",
+ "raw-window-handle",
  "rust-i18n",
  "serde",
  "serde_json",
+ "windows 0.62.2",
 ]
 
 [[package]]

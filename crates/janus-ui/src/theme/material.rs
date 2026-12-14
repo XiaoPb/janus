@@ -115,6 +115,8 @@ pub(crate) const PICKER: [Material; 5] = [
 enum Provider {
     Opaque,
     AppGlass,
+    #[cfg(windows)]
+    SystemRequested(u8),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +160,34 @@ pub(crate) fn resolve(index: usize, high_contrast: bool) -> Resolution {
     }
 }
 
+pub(crate) fn probe_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        cfg!(windows) && std::env::var("JANUS_NATIVE_BACKDROP_PROBE").as_deref() == Ok("1")
+    })
+}
+
+#[cfg(windows)]
+mod native;
+
+#[derive(Default)]
+pub(crate) struct Backdrop {
+    #[cfg(windows)]
+    native: native::State,
+    resolved: Option<Resolution>,
+}
+impl Backdrop {
+    pub(crate) fn polling(&self) -> bool {
+        self.resolved.is_some()
+    }
+    pub(crate) fn current(&self, index: usize, high: bool) -> Resolution {
+        let base = resolve(index, high);
+        self.resolved
+            .filter(|s| !high && s.requested == base.requested)
+            .unwrap_or(base)
+    }
+}
+
 impl Resolution {
     pub(crate) fn description(self, en: bool) -> &'static str {
         match (self.fallback, self.provider, en) {
@@ -168,6 +198,14 @@ impl Resolution {
             }
             (Some(Fallback::CompositionUnverified), _, true) => {
                 "Composition unverified. Using Solid; choice retained."
+            }
+            #[cfg(windows)]
+            (None, Provider::SystemRequested(_), false) => {
+                "实验：系统已接受材质请求，实际显示由 Windows 决定。"
+            }
+            #[cfg(windows)]
+            (None, Provider::SystemRequested(_), true) => {
+                "Probe: Windows accepted the request; rendering may vary."
             }
             (None, Provider::AppGlass, false) => "应用内玻璃：渐变和高光，不模糊桌面。",
             (None, Provider::AppGlass, true) => {
@@ -182,6 +220,10 @@ impl Resolution {
         use gpui_kit::{linear_color_stop, linear_gradient, rgb};
         if self.provider == Provider::Opaque {
             return t.shell_backdrop();
+        }
+        #[cfg(windows)]
+        if let Provider::SystemRequested(alpha) = self.provider {
+            return gpui_kit::rgba((t.background << 8) | u32::from(alpha)).into();
         }
         let [from, to] = glass_stops(t, opacity);
         linear_gradient(

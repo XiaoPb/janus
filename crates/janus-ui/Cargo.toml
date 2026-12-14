@@ -16,3 +16,7 @@ rust-i18n.workspace = true
 
 [build-dependencies]
 embed-resource.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "=0.6.2"
+windows = { version = "=0.62.2", features = ["UI_ViewManagement", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging"] }
