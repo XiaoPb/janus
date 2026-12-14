@@ -5,7 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# Emergency fallback to the pre-vendor Janus frame adapter.
+gh3220-pre-vendor = []
+
 [dependencies]
+gh-uprotocol = { path = "../../third_party/gh-uprotocol", version = "=0.1.0" }
 serde_json.workspace = true
 regex = "1"
 serde_yaml = "0.9"

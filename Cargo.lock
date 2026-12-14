@@ -2102,6 +2102,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gh-uprotocol"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "gif"
 version = "0.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3782,6 +3789,7 @@ dependencies = [
 name = "janus-protocols"
 version = "0.1.0"
 dependencies = [
+ "gh-uprotocol",
  "regex",
  "serde",
  "serde_json",
