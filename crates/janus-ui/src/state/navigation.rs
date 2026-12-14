@@ -5,13 +5,15 @@ use gpui_kit::{Font, FontWeight, Window, px};
 use janus_services::Language;
 
 pub const RAIL_GUTTER: f32 = 10.;
+// The expanded toggle hugs the rail edge independently of the menu inset.
+pub const RAIL_TOGGLE_GUTTER: f32 = 2.;
 pub const RAIL_PAD: f32 = 10.;
 pub const RAIL_ICON: f32 = 18.;
 pub const RAIL_HANDLE: f32 = 4.;
 pub const BRAND_LEFT: f32 = 10.;
 pub const BRAND_LOGO: f32 = 24.;
 pub const BRAND_GAP: f32 = 6.;
-pub const BRAND_RIGHT: f32 = RAIL_GUTTER + TAB_HEIGHT + 6.;
+pub const BRAND_RIGHT: f32 = RAIL_TOGGLE_GUTTER + TAB_HEIGHT + 6.;
 
 fn fitted_width(label: f32, brand: f32) -> f32 {
     // Two horizontal insets and the icon gap, plus a 2px focus border per side.
@@ -169,6 +171,18 @@ mod tests {
         assert_eq!(r.width(), 242.);
         assert_eq!((TITLE_ROW - TAB_HEIGHT) / 2., 7.);
         assert_eq!(TITLE_ROW * 1.5, 72.);
+    }
+    #[test]
+    fn expanded_toggle_stays_near_edge_without_covering_brand() {
+        assert_eq!(RAIL_TOGGLE_GUTTER + TAB_HEIGHT / 2., 19.);
+        for (label, brand) in [(56., 42.), (94., 41.), (96., 78.)] {
+            let fitted = fitted_width(label, brand);
+            let brand_end = BRAND_LEFT + BRAND_LOGO + BRAND_GAP + brand;
+            for width in [fitted, fitted * 2.] {
+                let toggle_left = width - RAIL_TOGGLE_GUTTER - TAB_HEIGHT;
+                assert!(toggle_left >= brand_end + 6.);
+            }
+        }
     }
     #[test]
     fn rail_fits_caption_and_labels_across_font_changes() {

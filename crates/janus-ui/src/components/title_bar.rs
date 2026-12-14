@@ -113,7 +113,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
         .when(!compact, |button| {
             button
                 .absolute()
-                .right(px(RAIL_GUTTER))
+                .right(px(RAIL_TOGGLE_GUTTER))
                 .top(px((TITLE_ROW - TAB_HEIGHT) / 2.))
         })
         .into_any_element()

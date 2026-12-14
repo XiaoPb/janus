@@ -60,8 +60,12 @@ impl LayoutProbe {
                 f32::from(rail.center().x)
             ));
         } else {
+            let center = toggle.center().x;
+            assert!(close(f32::from(rail.right() - center), 19.));
+            assert!(close(f32::from(get(Part::Frame).left() - center), 27.));
+            assert!(toggle.right() <= search.left());
             assert!(
-                close(gutter, 10.),
+                close(gutter, super::navigation::RAIL_TOGGLE_GUTTER),
                 "width {expected}, toggle right {right}, gutter {gutter}"
             );
         }
