@@ -1,4 +1,6 @@
 use super::*;
+mod gh;
+pub use gh::{GhBatch, GhFrame, GhGroup};
 use janus_protocols::session::{SessionRegistry, StructuredEvent};
 use std::collections::{BTreeSet, VecDeque};
 
@@ -22,6 +24,9 @@ impl ProtocolConfig {
 
 #[derive(Clone, Debug)]
 pub struct ProtocolRecord {
+    pub gh: Option<GhFrame>,
+    /// Packed AGC words and FIFO IDs are not waveform samples.
+    pub metadata: Vec<(String, f64)>,
     pub seq: u64,
     /// Host receive time since opening. Multiple records can share a timestamp.
     pub time_ms: u64,
@@ -32,7 +37,15 @@ pub struct ProtocolRecord {
 impl ProtocolRecord {
     fn cost(&self) -> usize {
         size_of::<Self>()
+            + 2 * size_of::<usize>()
+            + size_of::<Arc<Self>>()
             + self.route.capacity()
+            + self.metadata.capacity() * size_of::<(String, f64)>()
+            + self
+                .metadata
+                .iter()
+                .map(|(k, _)| k.capacity())
+                .sum::<usize>()
             + self.fields.capacity() * size_of::<(String, f64)>()
             + self.text.capacity() * size_of::<(String, String)>()
             + self.fields.iter().map(|(k, _)| k.capacity()).sum::<usize>()
@@ -47,7 +60,9 @@ impl ProtocolRecord {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProtocolSummary {
     pub records: u64,
+    /// Finite signal fields only; excludes GH control metadata.
     pub numeric_fields: u64,
+    pub metadata_fields: u64,
     pub errors: u64,
     pub replies: u64,
     pub unknown: u64,
@@ -71,7 +86,8 @@ pub struct ProtocolSnapshot {
 #[derive(Default)]
 pub(super) struct History {
     pub(super) last_command: Option<Instant>,
-    rows: VecDeque<ProtocolRecord>,
+    rows: VecDeque<Arc<ProtocolRecord>>,
+    groups: std::collections::BTreeMap<u8, gh::GroupState>,
     used: usize,
     stats: ProtocolSummary,
 }
@@ -89,10 +105,24 @@ impl History {
         fields: Vec<(String, f64)>,
         text: Vec<(String, String)>,
     ) {
+        self.push_record(route, time_ms, fields, text, None, vec![])
+    }
+    fn push_record(
+        &mut self,
+        route: &str,
+        time_ms: u64,
+        fields: Vec<(String, f64)>,
+        text: Vec<(String, String)>,
+        gh: Option<GhFrame>,
+        metadata: Vec<(String, f64)>,
+    ) {
         const LIMIT: usize = 1 << 20;
         self.stats.records += 1;
         self.stats.numeric_fields += fields.len() as u64;
+        self.stats.metadata_fields += metadata.len() as u64;
         let row = ProtocolRecord {
+            metadata,
+            gh,
             seq: self.stats.records,
             time_ms,
             route: route.into(),
@@ -109,7 +139,7 @@ impl History {
             return;
         }
         self.used += cost;
-        self.rows.push_back(row);
+        self.rows.push_back(Arc::new(row));
     }
     pub(super) fn error(&mut self) {
         self.stats.errors += 1;
@@ -123,12 +153,16 @@ impl History {
     }
     pub(super) fn event(&mut self, route: &str, time_ms: u64, event: StructuredEvent) {
         match event {
+            StructuredEvent::GhSample(sample) => self.gh_sample(route, time_ms, sample),
             StructuredEvent::Record(fields) => self.record(route, time_ms, fields, vec![]),
             StructuredEvent::Line { fields, text } => self.record(route, time_ms, fields, text),
             StructuredEvent::Reply(_) => self.stats.replies += 1,
             StructuredEvent::Unknown(_) => self.stats.unknown += 1,
             StructuredEvent::Unmatched => self.stats.unmatched += 1,
-            StructuredEvent::Diagnostic(_) => self.error(),
+            StructuredEvent::Diagnostic(_) => {
+                self.gap();
+                self.error();
+            }
         }
     }
     fn snapshot(&self, binding: StreamBinding, after: u64) -> Result<ProtocolSnapshot, Error> {
@@ -142,7 +176,7 @@ impl History {
             .rows
             .iter()
             .filter(|r| r.seq > after)
-            .cloned()
+            .map(|row| row.as_ref().clone())
             .collect();
         let fields = self
             .rows

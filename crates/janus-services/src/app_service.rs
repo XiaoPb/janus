@@ -37,7 +37,8 @@ mod commands;
 pub use commands::{CommandPreview, ProtocolCommand};
 mod protocol;
 pub use protocol::{
-    ProtocolConfig, ProtocolRecord, ProtocolSnapshot, ProtocolSummary, preview_protocol,
+    GhBatch, GhFrame, GhGroup, ProtocolConfig, ProtocolRecord, ProtocolSnapshot, ProtocolSummary,
+    preview_protocol,
 };
 fn is_line(id: &str) -> bool {
     matches!(
@@ -708,6 +709,7 @@ impl AppService {
                     writer.interrupt(error.to_string());
                 }
                 stream.reset();
+                stream.history.gap();
                 stream.history.error();
                 self.event_bus.publish(AppEvent::Error { device_id, error });
             }
