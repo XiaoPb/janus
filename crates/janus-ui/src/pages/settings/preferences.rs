@@ -65,6 +65,8 @@ pub struct Values {
     #[serde(default = "opaque")]
     pub opacity: u8,
     pub reduce: bool,
+    #[serde(default)]
+    pub dark_gray: bool,
     pub contrast: bool,
     pub english: bool,
     pub utc: bool,
@@ -123,6 +125,7 @@ impl Default for Values {
             material: crate::theme::material::DEFAULT_INDEX,
             opacity: opaque(),
             reduce: false,
+            dark_gray: false,
             contrast: false,
             english: false,
             utc: false,
@@ -195,6 +198,7 @@ impl Values {
                 material,
                 opacity,
                 reduce,
+                dark_gray,
                 contrast
             ),
             Language => copy!(english, utc, slash, twelve, millis),

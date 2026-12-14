@@ -652,7 +652,33 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
         };
         strip = strip.child(preview(i, name, v, t, cx));
     }
-    let theme = group(&t).child(strip);
+    let dark_label = w("深色样式", "Dark style");
+    let mut shade = div().flex().flex_col().flex_1().min_w_0().child(dark_label);
+    if v.theme == 1 {
+        shade = shade.child(
+            div()
+                .text_sm()
+                .text_color(rgb(t.ink_muted))
+                .child(w("选择深色或跟随系统时应用", "Used with Dark and System")),
+        );
+    }
+    let theme = group(&t).child(strip).child(
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .py_2()
+            .pl(px(16.))
+            .child(shade)
+            .child(choice(
+                "dark-style",
+                dark_label,
+                &[l("prefs_dark"), w("深灰", "Dark gray")],
+                usize::from(v.dark_gray),
+                cx,
+                |p, i| p.state.draft.dark_gray = i == 1,
+            )),
+    );
     let size = div()
         .flex()
         .items_center()

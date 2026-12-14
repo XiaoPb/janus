@@ -45,6 +45,13 @@ fn component_config(mode: JanusThemeMode, t: Tokens, size: u8) -> ThemeConfig {
         }};
     }
     paint!(t.background => background);
+    if mode == JanusThemeMode::Dark && t.surface == Tokens::DARK_GRAY.surface {
+        paint!(t.surface => button, list, table);
+        paint!(t.surface_hover => button_hover, list_hover, table_hover, muted, secondary);
+        paint!(t.overlay() => popover);
+        paint!(t.chrome() => title_bar, sidebar, tab_bar, tab, status_bar, table_head);
+        paint!(t.line => secondary_active);
+    }
     paint!(t.ink_muted => muted_foreground, tab_foreground, table_head_foreground);
     paint!(t.line => border, sidebar_border, title_bar_border, status_bar_border, table_row_border, chart_grid);
     paint!(t.control_border() => input);

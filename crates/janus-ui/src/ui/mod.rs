@@ -92,6 +92,19 @@ impl Tokens {
         ],
     };
 
+    /// Neutral raised surfaces, keeping the semantic dark ink and chart palette.
+    pub(crate) const DARK_GRAY: Self = Self {
+        background: 0x242424,
+        surface: 0x303030,
+        surface_hover: 0x3b3b3b,
+        line: 0x505050,
+        shell_stops: [0x222222, 0x282828],
+        chrome: 0x292929,
+        overlay: 0x353535,
+        control: 0xa0a0a0,
+        ..Self::DARK
+    };
+
     /// A validated custom color replaces both ends of the shell gradient.
     pub(crate) fn set_window_background(&mut self, bg: u32) {
         self.background = bg;

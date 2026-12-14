@@ -139,6 +139,10 @@ impl Values {
         !self.contrast && self.tint_choice() != Tint::Default
     }
     pub fn appearance_tokens(&self, mut t: Tokens) -> Tokens {
+        // The caller already resolved System; previews pass their own base.
+        if self.dark_gray && !self.contrast && t == Tokens::DARK {
+            t = Tokens::DARK_GRAY;
+        }
         if let Some(c) = self.hue() {
             // Preserve muted recipe and legacy values within their original
             // brightness band. Never apply an arbitrary saturated RGB verbatim.
@@ -285,6 +289,44 @@ pub(super) fn picker(
 #[cfg(test)]
 mod tests {
     use super::{Appearance, Tokens, Values};
+    #[test]
+    fn dark_gray_follows_resolved_mode_and_respects_high_contrast() {
+        use janus_services::ThemeMode::{Dark, Light};
+        let mut v = Values {
+            dark_gray: true,
+            ..Values::default()
+        };
+        for (requested, system, expected) in [
+            (0, Dark, Tokens::DARK_GRAY),
+            (0, Light, Tokens::LIGHT),
+            (1, Dark, Tokens::LIGHT),
+            (2, Light, Tokens::DARK_GRAY),
+        ] {
+            v.theme = requested;
+            let base = Tokens::for_theme(crate::resolve_theme(v.theme_mode(), system));
+            let t = v.appearance_tokens(base);
+            assert_eq!(t.surface, expected.surface);
+            for bg in [
+                t.surface,
+                t.background,
+                t.surface_hover,
+                t.overlay(),
+                t.chrome(),
+                t.accent_soft,
+            ] {
+                for fg in [t.ink, t.ink_muted, t.accent] {
+                    assert!(crate::ui::contrast(fg, bg) >= 4.5);
+                }
+            }
+        }
+        v.contrast = true;
+        let hc = v.appearance_tokens(Tokens::DARK);
+        v.dark_gray = false;
+        assert_eq!(hc, v.appearance_tokens(Tokens::DARK));
+        let mut old = serde_json::to_value(&v).unwrap();
+        old.as_object_mut().unwrap().remove("dark_gray");
+        assert_eq!(serde_json::from_value::<Values>(old).unwrap(), v);
+    }
     #[test]
     fn named_tints_are_distinct_and_independent_of_theme_mode() {
         use super::Tint;
