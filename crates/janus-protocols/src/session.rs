@@ -42,6 +42,23 @@ pub enum BinaryMessage {
     Rpc(RpcFrame),
 }
 
+/// Passive 0x2C: keep the original bytes even for an unknown firmware layout.
+/// gh_uprotocol.c:1387 and gh_drv.h:644 (Cortex-M natural alignment):
+/// id + {u16, u16, u32, count:u8, slots:u8, pad[2]} + map[count].
+#[derive(Debug, Clone, PartialEq)]
+pub struct FunctionInfo {
+    pub payload: Vec<u8>,
+}
+impl FunctionInfo {
+    pub fn summary(&self) -> Option<(&'static str, u8)> {
+        let count = *self.payload.get(9)?;
+        if self.payload.len() != 13 + usize::from(count) {
+            return None;
+        }
+        Some((gh3220::function_name(self.payload[0])?, count))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum StructuredEvent {
     Line {
@@ -51,6 +68,7 @@ pub enum StructuredEvent {
     Record(Vec<(String, f64)>),
     /// One complete µProtocol sample, not one plot point per channel.
     GhSample(gh3220::Sample),
+    GhFunctionInfo(FunctionInfo),
     RpcSample(gh_rpc::Sample),
     /// A recognized control frame, not proof of a matched request. L2 checks correlation.
     Reply(BinaryMessage),
@@ -136,6 +154,12 @@ impl StructuredDecoder {
                                 continue;
                             }
                         };
+                        if matches!(frame.kind, Other(0x2c)) {
+                            emit(GhFunctionInfo(FunctionInfo {
+                                payload: frame.payload,
+                            }));
+                            continue;
+                        }
                         let msg = |cmd| BinaryMessage::UProtocol {
                             cmd,
                             payload: frame.payload,
@@ -483,6 +507,28 @@ mod structured_tests {
         });
         assert_eq!(count, 1000);
         assert_eq!(d.finish(), None);
+    }
+    #[test]
+    fn gh_function_info_is_not_a_reply_or_sample() {
+        let mut d = binary("gh-uprotocol");
+        let payload = [1, 25, 0, 0, 0, 3, 0, 0, 0, 2, 1, 0, 0, 6, 7];
+        let frame = gh3220::encode_command(0x2c, &payload).unwrap();
+        assert!(d.feed(&frame[..5]).is_empty());
+        let events = d.feed(&frame[5..]);
+        let [StructuredEvent::GhFunctionInfo(info)] = &events[..] else {
+            panic!("expected passive function information")
+        };
+        assert_eq!(info.summary(), Some(("HR", 2)));
+        assert_eq!(info.payload, payload);
+        for n in [1, 10, 13, 14] {
+            let raw = gh3220::encode_command(0x2c, &payload[..n]).unwrap();
+            let items = d.feed(&raw);
+            let [StructuredEvent::GhFunctionInfo(info)] = &items[..] else {
+                panic!()
+            };
+            assert_eq!(info.summary(), None);
+            assert_eq!(info.payload, &payload[..n]);
+        }
     }
     #[test]
     fn binary_faults_are_ordered_and_do_not_hide_next_frame() {

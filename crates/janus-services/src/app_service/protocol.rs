@@ -92,6 +92,7 @@ pub struct ProtocolSnapshot {
 
 #[derive(Default)]
 pub(super) struct History {
+    function_info: Option<janus_protocols::session::FunctionInfo>,
     pub(super) csv: Option<crate::protocol_csv::Sink>,
     pub(super) profile: Option<Arc<janus_protocols::profile::Profile>>,
     pub(super) transactions: transactions::Transactions,
@@ -175,6 +176,7 @@ impl History {
             }
             StructuredEvent::Record(fields) => self.record(route, time_ms, fields, vec![]),
             StructuredEvent::Line { fields, text } => self.record(route, time_ms, fields, text),
+            StructuredEvent::GhFunctionInfo(info) => self.function_info = Some(info),
             StructuredEvent::Reply(_) => self.stats.replies += 1,
             StructuredEvent::Unknown(_) => self.stats.unknown += 1,
             StructuredEvent::Unmatched => self.stats.unmatched += 1,
@@ -247,6 +249,12 @@ impl AppService {
             Some(Connection::Hardware { stream, .. }) => Ok(stream.raw_channel(Direction::Rx)),
             _ => Err(Error::DeviceNotFound(binding.device_id)),
         }
+    }
+    pub fn gh3220_function_info(
+        &self,
+        expected: StreamBinding,
+    ) -> Option<&janus_protocols::session::FunctionInfo> {
+        self.protocol_history(expected).ok()?.function_info.as_ref()
     }
     pub fn protocol_summary(&self, expected: StreamBinding) -> Result<ProtocolSummary, Error> {
         Ok(self.protocol_history(expected)?.stats)
@@ -325,6 +333,24 @@ impl AppService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gh_function_info_stays_out_of_rows_and_clears_with_binding() {
+        let mut h = History::default();
+        for id in [1, 2] {
+            h.event(
+                "serial/rx",
+                1,
+                StructuredEvent::GhFunctionInfo(janus_protocols::session::FunctionInfo {
+                    payload: vec![id],
+                }),
+            );
+        }
+        assert_eq!(h.function_info.as_ref().unwrap().payload, [2]);
+        assert!(h.rows.is_empty() && h.groups.is_empty());
+        assert_eq!(h.stats.replies, 0);
+        h.clear();
+        assert!(h.function_info.is_none());
+    }
     #[test]
     fn text_bytes_can_evict_history_long_before_the_record_limit() {
         let mut history = History::default();

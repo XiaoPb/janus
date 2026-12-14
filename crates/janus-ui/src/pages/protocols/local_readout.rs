@@ -4,6 +4,9 @@ use super::*;
 const GH: &str = "gh-uprotocol";
 
 pub(super) fn supported(protocol: &str, row: &CommandRow) -> bool {
+    if protocol == GH && row.state == RowState::Receive && row.id == "function_info" {
+        return true;
+    }
     protocol == GH
         && row.state == RowState::Local
         && matches!(
@@ -56,6 +59,14 @@ pub(super) fn value(app: &JanusApp, tab: &Tab, row: &CommandRow, en: bool) -> Op
         return None;
     }
     match row.id.as_str() {
+        "function_info" => {
+            let info = app.service.gh3220_function_info(binding)?;
+            let raw = hex(&info.payload);
+            Some(match info.summary() {
+                Some((name, n)) => format!("{name} · {n} {} · {raw}", tr(en, "通道", "channels")),
+                None => raw,
+            })
+        }
         "get_status" => Some(tr(en, "本地会话已连接", "Local session connected")),
         "get_stats" => app
             .service
@@ -83,7 +94,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_host_readouts_and_only_on_gh3220() {
+    fn only_passive_readouts_and_only_on_gh3220() {
         let rows = command_schema::builtin(GH)
             .unwrap()
             .pages
@@ -93,12 +104,16 @@ mod tests {
         for row in rows {
             assert!(!supported("gh-rpc", row));
             if supported(GH, row) {
-                assert_eq!(row.state, RowState::Local);
+                if row.id == "function_info" {
+                    assert_eq!(row.state, RowState::Receive);
+                } else {
+                    assert_eq!(row.state, RowState::Local);
+                }
                 assert!(row.controls.iter().all(|c| c.widget == Widget::ReadOnly));
                 count += 1;
             }
         }
-        assert_eq!(count, 5);
+        assert_eq!(count, 6);
     }
 
     #[test]

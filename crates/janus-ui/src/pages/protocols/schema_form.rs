@@ -410,7 +410,7 @@ impl Form<'_> {
                     ),
             ),
             Widget::ReadOnly => {
-                let value = if r.state == RowState::Local {
+                let value = if local_readout::supported(binding.protocol.id, r) {
                     local_readout::value(self.app, self.tab, r, self.en)
                 } else if r.state == RowState::Sampling && r.id == "stop" {
                     self.started
