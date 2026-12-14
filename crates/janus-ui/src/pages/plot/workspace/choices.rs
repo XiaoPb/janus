@@ -409,7 +409,10 @@ pub(super) fn binding_details(source: &Source, en: bool) -> AnyElement {
             if en { "Binding" } else { "绑定" },
             format!("#{} · r{}", source.binding, source.revision),
         ),
-        (if en { "Field" } else { "字段" }, source.channel.clone()),
+        (
+            if en { "Field" } else { "字段" },
+            protocol_source::output(source),
+        ),
     ];
     let mut body = div().flex().flex_col().gap_2().w(px(288.)).text_sm();
     for (key, value) in fields {

@@ -1634,7 +1634,7 @@ use gpui_kit::{
     Bounds, MouseButton, MouseDownEvent, MouseUpEvent, PathBuilder, Pixels, canvas, point,
 };
 fn chart_canvas(
-    data: &Dataset,
+    doc: &Document,
     c: &Chart,
     id: usize,
     t: Tokens,
@@ -1642,6 +1642,7 @@ fn chart_canvas(
     handle: &gpui_kit::FocusHandle,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
+    let data = &doc.data;
     let (a, b) = if overview { data.extent() } else { c.range };
     let traces = project(data, c, t, overview);
     let ticks = x_ticks(&data.axis, (a, b));
@@ -1909,7 +1910,7 @@ fn chart_canvas(
         };
         for l in c.lines.iter().filter(|l| l.visible) {
             let sample = hover_sample(data, l, x);
-            let name = data.names[l.col].chars().take(16).collect::<String>();
+            let name = trace_label(doc, l.col, 16);
             tip = tip.child(
                 div()
                     .text_color(rgb(channel_color(&t, l.color)))
@@ -2075,12 +2076,40 @@ fn tick_label(axis: &Axis, x: i64) -> String {
         Axis::Regular { hz } => format!("{}s", concise(x as f64 / hz)),
     }
 }
+// Units belong to the captured binding, never to a CSV column with the same
+// spelling. The Mock contract publishes exactly one decoded column.
+fn live_unit(d: &Document, col: usize) -> Option<&'static str> {
+    let source = d.source.as_ref()?;
+    if col != 0 || d.data.names.first()? != &source.channel {
+        return None;
+    }
+    protocol_source::field_unit(source)
+}
+
+fn trace_label(d: &Document, col: usize, limit: usize) -> String {
+    let name = d.data.names[col].chars().take(limit).collect::<String>();
+    match live_unit(d, col) {
+        Some(unit) => format!("{name} [{unit}]"),
+        None => name,
+    }
+}
+
 fn title_for_chart(d: &Document, id: usize, en: bool) -> String {
     let labels: Vec<_> = d.charts[id]
         .lines
         .iter()
         .map(|l| d.data.names[l.col].as_str())
         .collect();
+    if d.source.is_some()
+        && let [line] = d.charts[id].lines.as_slice()
+    {
+        return format!(
+            "{} {}  {}",
+            if en { "Chart" } else { "图" },
+            d.charts[id].number,
+            trace_label(d, line.col, 18),
+        );
+    }
     let tag = if !labels.is_empty()
         && labels
             .iter()
@@ -2213,7 +2242,7 @@ fn plot_frame(
         .min_w_0()
         .flex()
         .flex_col()
-        .child(chart_canvas(data, c, id, t, false, &w.handles[id], cx))
+        .child(chart_canvas(d, c, id, t, false, &w.handles[id], cx))
         .child(ticks);
     let overview = div()
         .flex()
@@ -2226,15 +2255,12 @@ fn plot_frame(
                 .w(px((43 * n.div_ceil(2)) as f32))
                 .child(if en { "Extent" } else { "全局" }),
         )
-        .child(div().flex_1().min_w_0().child(chart_canvas(
-            data,
-            c,
-            id,
-            t,
-            true,
-            &w.handles[id],
-            cx,
-        )))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(chart_canvas(d, c, id, t, true, &w.handles[id], cx)),
+        )
         .child(
             div()
                 .w(px((43 * (n / 2).max(1)) as f32))
@@ -2250,6 +2276,12 @@ fn plot_frame(
         .child(overview)
 }
 fn axis_unit<'a>(d: &'a Document, c: &Chart) -> Option<&'a str> {
+    if d.source.is_some() {
+        return match c.lines.as_slice() {
+            [line] => live_unit(d, line.col),
+            _ => None,
+        };
+    }
     if c.compatible(&d.data) {
         return d.data.names[c.lines[0].col]
             .strip_suffix(']')?
@@ -2709,7 +2741,7 @@ fn render_chart(
                         }
                     },
                 )
-                .tooltip(format!("{visibility} {name}"))
+                .tooltip(format!("{visibility} {}", trace_label(d, col, name.len())))
                 .with_size(Size::XSmall)
                 .text_color(rgb(if line.visible { color } else { t.ink_muted })),
             ),
@@ -3056,7 +3088,9 @@ pub fn render(
     if let Some(source) = &d.source {
         let identity = format!(
             "{} · {} · r{}",
-            source.endpoint, source.channel, source.revision
+            source.endpoint,
+            protocol_source::output(source),
+            source.revision
         );
         details = details
             .child(choices::binding_details(source, en))
@@ -3548,6 +3582,32 @@ mod csv_tab_tests {
         let empty = metric_cells(Stats::default(), false);
         assert_eq!(empty[0].1, "0");
         assert!(empty[1..].iter().all(|(_, v)| v == "—"));
+    }
+
+    #[test]
+    fn live_units_belong_to_the_captured_field_not_to_csv_names() {
+        let mut d = Document::live();
+        for (field, unit) in [("temp", "°C"), ("hr", "bpm"), ("voltage", "V")] {
+            d.data.names[0] = field.into();
+            d.source.as_mut().unwrap().channel = field.into();
+            let label = format!("{field} [{unit}]");
+            assert_eq!(trace_label(&d, 0, 16), label);
+            assert_eq!(axis_unit(&d, &d.charts[0]), Some(unit));
+            assert!(title_for_chart(&d, 0, true).ends_with(&label));
+            assert!(title_for_chart(&d, 0, false).ends_with(&label));
+            assert_eq!(d.data.names[0], field);
+        }
+        d.data.names[0] = "temp".into();
+        assert_eq!(axis_unit(&d, &d.charts[0]), None);
+        d.source.as_mut().unwrap().channel = "future".into();
+        d.data.names[0] = "future".into();
+        assert_eq!(trace_label(&d, 0, 16), "future");
+        assert_eq!(axis_unit(&d, &d.charts[0]), None);
+        d.source = None;
+        d.data.names[0] = "temp".into();
+        assert_eq!(trace_label(&d, 0, 16), "temp");
+        assert_eq!(axis_unit(&d, &d.charts[0]), None);
+        assert_eq!(title_for_chart(&d, 0, true), "Chart 1  temp");
     }
 
     #[test]

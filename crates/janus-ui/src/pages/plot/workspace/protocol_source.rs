@@ -53,11 +53,17 @@ impl PlotWorkspace {
     }
 }
 
-pub(super) fn output(source: &Source) -> String {
+pub(super) fn field_unit(source: &Source) -> Option<&'static str> {
     PublishedField::ALL
         .into_iter()
         .find(|f| f.key() == source.channel)
-        .map(|f| format!("{} · {}", f.key(), f.unit()))
+        .map(PublishedField::unit)
+        .filter(|unit| !unit.trim().is_empty())
+}
+
+pub(super) fn output(source: &Source) -> String {
+    field_unit(source)
+        .map(|unit| format!("{} · {unit}", source.channel))
         .unwrap_or_else(|| source.channel.clone())
 }
 
