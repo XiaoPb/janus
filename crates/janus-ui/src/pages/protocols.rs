@@ -21,6 +21,7 @@ use crate::{
 
 mod parity;
 use parity::View;
+pub(crate) use parity::live_library;
 
 const MAX_PREVIEW_TEXT: usize = 4096;
 const MAX_EVENTS: usize = 16;

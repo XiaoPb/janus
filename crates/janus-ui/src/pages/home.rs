@@ -71,7 +71,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
         .gap_4();
     // Keep the example above wrapped shortcut rows on short or narrow windows.
     let compact_example = !wide || window.viewport_size().height < px(650.);
-    let mut example_link = (no_recents && !app.record_picker).then(|| {
+    let mut example_link = (app.is_mock() && no_recents && !app.record_picker).then(|| {
         let open_example = |this: &mut JanusApp, cx: &mut Context<JanusApp>| {
             this.goto(Route::Plot);
             this.plot_workspace.open_example();
@@ -135,10 +135,17 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
                         "Opens recording controls without starting capture.",
                     )
                 } else {
-                    word(
-                        "连接设备、调试协议，或直接从 CSV 文件开始分析。",
-                        "Connect a device, debug a protocol or analyze a CSV file.",
-                    )
+                    if !app.is_mock() {
+                        word(
+                            "连接设备、查看协议或分析串口波形。",
+                            "Connect a device, inspect protocols or plot UART data.",
+                        )
+                    } else {
+                        word(
+                            "连接设备、调试协议，或直接从 CSV 文件开始分析。",
+                            "Connect a device, debug a protocol or analyze a CSV file.",
+                        )
+                    }
                 }),
         );
     let mut shortcuts = div().flex().flex_col().flex_shrink_0().gap(px(8.)).mt_4();
@@ -166,23 +173,24 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
                 Route::Ble => "BLE",
                 Route::Tcp => "TCP",
                 Route::Mqtt => "MQTT",
+                Route::Plot if !app.is_mock() => word("绘图分析", "Plot analysis"),
                 _ if wide || columns < count => word("导入 CSV", "Import CSV"),
                 _ => "CSV",
             };
-            let accessible = if route == Route::Plot {
+            let accessible = if route == Route::Plot && app.is_mock() {
                 word("导入 CSV", "Import CSV").to_owned()
             } else {
                 route.pinned(app.language)
             };
             let glyph = match route {
-                Route::Plot => IconId::Csv,
+                Route::Plot if app.is_mock() => IconId::Csv,
                 _ => route.icon(),
             };
             let open =
                 move |this: &mut JanusApp, window: &mut Window, cx: &mut Context<JanusApp>| {
                     this.goto(route);
                     this.select_tab(None);
-                    if route == Route::Plot {
+                    if route == Route::Plot && this.is_mock() {
                         this.plot_workspace.choose_csv(window, cx);
                     }
                     cx.notify();
@@ -260,7 +268,15 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
     .flex_shrink_0();
     let mut count = 0;
     for route in Route::ALL.into_iter().filter(|r| r.is_device()) {
-        for (id, label) in app.devices_ui.tabs(route.key(), app.language) {
+        let tabs = if !app.is_mock() && route == Route::Uart {
+            app.live_configs
+                .iter()
+                .map(|(&id, p)| (id, p.port_name.clone()))
+                .collect()
+        } else {
+            app.devices_ui.tabs(route.key(), app.language)
+        };
+        for (id, label) in tabs {
             let record = app.record_picker;
             sessions = sessions.child(crate::components::title_bar::action(
                 format!("resume-{}-{id}", route.key()),
@@ -352,7 +368,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
             )
     };
     let mut recent = section(word("最近使用", "Recent in this session")).flex_1();
-    if no_recents {
+    if no_recents && (app.is_mock() || count == 0) {
         recent = recent.child(
             div()
                 .flex_1()
@@ -442,13 +458,21 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
             Route::Protocols,
             IconId::Protocols,
             word("协议管理", "Protocols"),
-            word("配置字段与端口绑定", "Fields and port bindings"),
+            if app.is_mock() {
+                word("配置字段与端口绑定", "Fields and port bindings")
+            } else {
+                word("查看当前协议绑定", "Inspect current bindings")
+            },
         ),
         (
             Route::Plot,
             IconId::Plot,
             word("绘图分析", "Plot analysis"),
-            word("CSV 文件或协议数据", "CSV or protocol data"),
+            if app.is_mock() {
+                word("CSV 文件或协议数据", "CSV or protocol data")
+            } else {
+                word("串口协议数据", "UART protocol data")
+            },
         ),
         (
             Route::Tools,

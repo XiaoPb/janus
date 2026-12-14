@@ -1,186 +1,361 @@
-//! Explicit native scan and network actions. No I/O takes place while rendering.
+//! Real data adapters for the same discovery cards, session tabs and terminal as R6.
+//! Only explicit actions initiate I/O. A submitted request is not a wire event.
 use super::*;
-use gpui_kit::component::{
-    button::{Button, ButtonVariant, ButtonVariants},
-    input::Input,
-};
+use crate::{Direction, Route};
 use janus_services::{Control, NetworkTarget, ScanDevice, SendRequest, SessionKey, TransportEvent};
-use std::collections::{HashMap, VecDeque};
-use ui::{BadgeTone, Tokens, badge, card};
+use std::collections::{HashMap, HashSet};
 
-struct Link {
-    address: Entity<InputState>,
-    payload: Entity<InputState>,
-    endpoint: String,
-    key: Option<SessionKey>,
-    busy: bool,
+#[derive(Debug)]
+pub(crate) struct Link {
+    key: SessionKey,
+    pub(crate) label: String,
     error: Option<String>,
-    log: VecDeque<String>,
-    rx: u64,
-    tx: u64,
-}
-
-impl Link {
-    fn log(&mut self, text: String) {
-        if self.log.len() == 200 {
-            self.log.pop_back();
-        }
-        self.log.push_front(text.chars().take(2048).collect());
-    }
-    fn event(&mut self, event: TransportEvent) {
-        match event {
-            TransportEvent::Data { packet, .. } => {
-                let dir = if packet.direction == Direction::Rx {
-                    self.rx += packet.payload.len() as u64;
-                    "RX"
-                } else {
-                    self.tx += packet.payload.len() as u64;
-                    "TX"
-                };
-                let topic = match packet.route {
-                    janus_services::Route::Topic(topic) => {
-                        if packet.retain {
-                            format!(" [{topic} • retained]")
-                        } else {
-                            format!(" [{topic}]")
-                        }
-                    }
-                    _ => String::new(),
-                };
-                let bytes = &packet.payload;
-                let preview = &bytes[..bytes.len().min(2048)];
-                let value = std::str::from_utf8(preview)
-                    .map(str::to_string)
-                    .unwrap_or_else(|_| format!("{preview:02X?}"));
-                self.log(format!("{dir}  {} B{topic}   {value}", bytes.len()));
-            }
-            TransportEvent::CommandCompleted { request_id, result } => match result {
-                Ok(()) => self.log(format!("SUBACK  #{request_id}  QoS 0")),
-                Err(e) => self.error = Some(e.to_string()),
-            },
-            TransportEvent::SendFailed { error, .. } | TransportEvent::Error(error) => {
-                self.error = Some(error.to_string())
-            }
-            TransportEvent::Closed { reason } => {
-                self.key = None;
-                self.busy = false;
-                self.log(format!("CLOSED   {reason}"));
-            }
-            _ => {}
-        }
-    }
+    pending: BTreeMap<u64, String>,
+    subscribed: Vec<String>,
+    close_tab: bool,
 }
 
 #[derive(Default)]
 struct Scan {
     busy: bool,
     result: Option<Result<Vec<ScanDevice>, String>>,
+    selected: Option<usize>,
 }
-
+#[derive(Default)]
 pub(super) struct Network {
-    links: HashMap<Route, Link>,
+    busy: HashSet<Route>,
+    errors: HashMap<Route, String>,
     scan: Scan,
-    ca: Entity<InputState>,
-    topic: Entity<InputState>,
-    client: String,
+}
+fn defaults(k: &str) -> Profile {
+    let mut p = Profile::sample(k, 0);
+    p.line_rx = false;
+    p.auth = false;
+    p.tls = k == "mqtt";
+    p.host = if k == "mqtt" {
+        "broker.emqx.io"
+    } else {
+        "127.0.0.1"
+    }
+    .into();
+    p.client = format!(
+        "j{:016x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64
+    );
+    p.seconds = if k == "mqtt" { "10" } else { "2" }.into();
+    p
+}
+fn editor(k: &'static str, w: &mut Window, cx: &mut Cx<'_>) -> Editor {
+    let mut e = Editor::new(k, 0, defaults(k), w, cx);
+    e.values.pop(); // Hardware timeouts are fixed by the service.
+    if k == "mqtt" {
+        let path = std::env::var("JANUS_EMQX_CA").unwrap_or_default();
+        e.values.push((
+            "CA",
+            cx.new(|cx| InputState::new(w, cx).default_value(path)),
+        ));
+    }
+    e
+}
+fn target(k: &str, p: &Profile, ca: &str, echo: bool) -> Result<NetworkTarget, String> {
+    if echo && k == "tcp" {
+        return Ok(NetworkTarget::LocalEcho);
+    }
+    let port = p
+        .port
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|p| *p != 0)
+        .ok_or("Port: 1–65535")?;
+    let host = p.host.trim();
+    match k {
+        "tcp" => {
+            let ip = host
+                .parse::<std::net::IpAddr>()
+                .map_err(|_| "Expected 127.0.0.1 / ::1")?;
+            if !ip.is_loopback() {
+                return Err("TCP: loopback only".into());
+            }
+            Ok(NetworkTarget::Tcp((ip, port).into()))
+        }
+        "mqtt"
+            if !host.is_empty()
+                && !ca.trim().is_empty()
+                && !p.client.is_empty()
+                && p.client.len() <= 23
+                && p.client.bytes().all(|v| v.is_ascii_alphanumeric()) =>
+        {
+            Ok(NetworkTarget::MqttTls {
+                host: host.into(),
+                port,
+                client_id: p.client.clone(),
+                ca: ca.trim().into(),
+            })
+        }
+        _ => Err("MQTT TLS: host, CA, Client ID (1–23, A–Z / a–z / 0–9)".into()),
+    }
+}
+fn same_mqtt_identity(a: &Profile, b: &Profile) -> bool {
+    a.client == b.client
+        && a.host
+            .trim()
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(b.host.trim().trim_end_matches('.'))
+        && matches!((a.port.trim().parse::<u16>(),b.port.trim().parse::<u16>()),(Ok(x),Ok(y)) if x==y)
+}
+fn exact(topic: &str) -> bool {
+    !topic.is_empty() && topic.len() <= u16::MAX as usize && !topic.contains(['+', '#', '\0'])
 }
 
-impl Network {
-    pub(super) fn new(window: &mut Window, cx: &mut Context<JanusApp>) -> Self {
-        let mut input =
-            |value: String| cx.new(|cx| InputState::new(window, cx).default_value(value));
-        let client = format!(
-            "j{:016x}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos() as u64
-        );
-        let mut links = HashMap::new();
-        for (route, address) in [
-            (Route::Tcp, "127.0.0.1:9000"),
-            (Route::Mqtt, "broker.emqx.io:8883"),
-        ] {
-            links.insert(
-                route,
-                Link {
-                    address: input(address.into()),
-                    payload: input(String::new()),
-                    endpoint: String::new(),
-                    key: None,
-                    busy: false,
-                    error: None,
-                    log: VecDeque::new(),
-                    rx: 0,
-                    tx: 0,
-                },
-            );
-        }
-        let ca = std::env::var("JANUS_EMQX_CA")
-            .unwrap_or_else(|_| r"F:\Downloads\broker.emqx.io-ca.crt".into());
+impl Link {
+    fn new(key: SessionKey, label: String) -> Self {
         Self {
-            links,
-            scan: Scan::default(),
-            ca: input(ca),
-            topic: input(format!("janus/{client}/data")),
-            client,
+            key,
+            label,
+            error: None,
+            pending: Default::default(),
+            subscribed: vec![],
+            close_tab: false,
         }
     }
+    pub(super) fn controls(
+        &self,
+        mut page: Div,
+        s: &Session,
+        f: &Fields,
+        t: &Tokens,
+        en: bool,
+        cx: &mut Cx<'_>,
+    ) -> Div {
+        if s.kind == "mqtt" {
+            let filter = if en { "Filter" } else { "订阅主题" };
+            let topic = if en { "Publish" } else { "发布主题" };
+            page = page.child(
+                terminal_row()
+                    .child(
+                        control_group()
+                            .child(text(filter, t.ink_muted))
+                            .child(
+                                div()
+                                    .w(px(190.))
+                                    .child(Input::new(&f.filter).aria_label(filter)),
+                            )
+                            .child(action(
+                                s,
+                                Action::Subscribe,
+                                if en { "Subscribe" } else { "订阅" },
+                                !s.online || s.disconnect_after_flush,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        control_group()
+                            .child(text(topic, t.ink_muted))
+                            .child(
+                                div()
+                                    .w(px(190.))
+                                    .child(Input::new(&f.config).aria_label(topic)),
+                            )
+                            .child(text(
+                                if en {
+                                    "QoS 0 · exact · no retain"
+                                } else {
+                                    "QoS 0 · 精确主题 · 不保留"
+                                },
+                                t.ink_muted,
+                            )),
+                    ),
+            );
+            if !self.pending.is_empty() || !self.subscribed.is_empty() {
+                page = page.child(
+                    div()
+                        .id(("live-subscriptions", s.id))
+                        .max_h(px(72.))
+                        .overflow_y_scroll()
+                        .children(
+                            self.pending
+                                .iter()
+                                .map(|(id, name)| text(format!("#{id} · {name} …"), t.ink_muted)),
+                        )
+                        .children(
+                            self.subscribed
+                                .iter()
+                                .map(|name| text(format!("SUBACK · {name} · QoS 0"), t.ok)),
+                        ),
+                );
+            }
+        }
+        if let Some(e) = &self.error {
+            page = page.child(text(e.clone(), t.danger).px_3());
+        }
+        page
+    }
+}
 
-    pub(super) fn observe(&mut self, key: SessionKey, event: TransportEvent) -> bool {
-        let Some(link) = self.links.values_mut().find(|l| l.key == Some(key)) else {
+impl DeviceWorkspace {
+    pub(crate) fn observe_network(&mut self, key: SessionKey, event: TransportEvent) -> bool {
+        let Some(s) = self
+            .mock
+            .sessions
+            .get_mut(&key.session_id)
+            .filter(|s| s.online && s.network.as_ref().is_some_and(|l| l.key == key))
+        else {
             return false;
         };
-        link.event(event);
+        let link = s.network.as_mut().unwrap();
+        match event {
+            TransportEvent::Data { packet, .. } => {
+                let ms = crate::pages::connect::wire_time(packet.timestamp);
+                let route = match packet.route {
+                    janus_services::Route::Topic(v) => format!(
+                        "{v} · QoS 0{}",
+                        if packet.retain { " · retain" } else { "" }
+                    ),
+                    _ => "stream".into(),
+                };
+                s.ingest(
+                    s.epoch,
+                    packet.direction == Direction::Tx,
+                    packet.payload.to_vec(),
+                    ms,
+                    route,
+                );
+            }
+            TransportEvent::CommandCompleted { request_id, result } => {
+                let Some(name) = link.pending.remove(&request_id) else {
+                    return false;
+                };
+                match result {
+                    Ok(()) => link.subscribed.push(name),
+                    Err(e) => link.error = Some(e.to_string()),
+                }
+            }
+            TransportEvent::Error(e) | TransportEvent::SendFailed { error: e, .. } => {
+                link.error = Some(e.to_string())
+            }
+            TransportEvent::Closing => s.disconnect_after_flush = true,
+            TransportEvent::Closed { reason } => {
+                if link.close_tab {
+                    let k = s.kind;
+                    self.close_tab(k, key.session_id);
+                } else {
+                    link.pending.clear();
+                    link.subscribed.clear();
+                    link.error.get_or_insert(reason);
+                    s.lost();
+                    s.disconnect_after_flush = false;
+                }
+            }
+            _ => {}
+        }
         true
     }
-
-    pub(super) fn status(&self, route: Route) -> String {
-        if let Some(link) = self.links.get(&route) {
-            return format!(
-                "{}    RX {} B    TX {} B",
-                route.key().to_uppercase(),
-                link.rx,
-                link.tx
-            );
-        }
-        "BLE".into()
-    }
-}
-
-fn column() -> Div {
-    div().flex().flex_col().gap_3()
-}
-fn row() -> Div {
-    div().flex().items_center().gap_2()
-}
-fn field(label: &'static str, input: &Entity<InputState>, t: &Tokens) -> Div {
-    row()
-        .child(
-            div()
-                .w(px(98.))
-                .text_sm()
-                .text_color(rgb(t.ink_muted))
-                .child(label),
-        )
-        .child(
-            div()
-                .min_w_0()
-                .flex_1()
-                .child(Input::new(input).aria_label(label)),
-        )
 }
 
 impl JanusApp {
-    fn start_scan(&mut self, cx: &mut Context<Self>) {
-        if self.is_mock() || self.network.scan.busy {
+    pub(crate) fn network_route(&self) -> bool {
+        matches!(self.route, Route::Ble | Route::Tcp | Route::Mqtt)
+    }
+    pub(crate) fn network_status(&self) -> String {
+        let k = self.route.key();
+        let en = self.language == Language::English;
+        let Some(s) = self
+            .devices_ui
+            .active_tab(k)
+            .and_then(|id| self.devices_ui.mock.sessions.get(&id))
+        else {
+            return self.route.title(self.language);
+        };
+        let state = match (s.online, s.disconnect_after_flush, en) {
+            (false, _, true) => "Disconnected",
+            (false, _, false) => "已断开",
+            (_, true, true) => "Closing",
+            (_, true, false) => "断开中",
+            (_, _, true) => "Connected",
+            _ => "已连接",
+        };
+        format!(
+            "{} · {state}{}    RX {} B    TX {} B",
+            if !s.online {
+                s.name()
+            } else if k == "mqtt" {
+                &s.profile.client
+            } else {
+                "TCP"
+            },
+            status_config::summary(s, en),
+            s.rx,
+            s.tx
+        )
+    }
+    pub(crate) fn sync_network(&mut self, w: &mut Window, cx: &mut Cx<'_>) {
+        if !self.network_route() || self.is_mock() {
             return;
         }
-        let scan = janus_services::scan_ble(Duration::from_secs(10));
-        self.network.scan = Scan {
-            busy: true,
-            result: None,
+        let k = self.route.key();
+        let ui = &mut self.devices_ui;
+        ui.network.get_or_insert_with(Default::default);
+        ui.search_language = Some(self.language);
+        ui.wide_ports = w.viewport_size().width >= px(1160.);
+        if k != "ble" {
+            ui.editors.entry((k, 0)).or_insert_with(|| editor(k, w, cx));
+        }
+        if let Some(id) = ui.active_tab(k) {
+            if !ui.fields.contains_key(&id)
+                && let Some(s) = ui.mock.sessions.remove(&id)
+            {
+                ui.create_fields(&s, w, cx);
+                ui.mock.sessions.insert(id, s);
+            }
+            ui.sync_log(k, &self.preferences, w, cx);
+        }
+    }
+    pub(crate) fn close_network(&mut self, id: u64, close_tab: bool) {
+        let k = self.route.key();
+        let Some(s) = self
+            .devices_ui
+            .mock
+            .sessions
+            .get_mut(&id)
+            .filter(|s| s.kind == k)
+        else {
+            return;
         };
+        let Some(link) = &mut s.network else { return };
+        if !s.online {
+            if close_tab {
+                self.devices_ui.close_tab(k, id);
+            }
+            return;
+        }
+        if !s.disconnect_after_flush {
+            if let Err(e) = self.service.request_disconnect(link.key) {
+                link.error = Some(e.to_string());
+                return;
+            }
+            s.disconnect_after_flush = true;
+        }
+        link.close_tab |= close_tab;
+    }
+    fn start_scan(&mut self, cx: &mut Cx<'_>) {
+        if self.is_mock() || self.route != Route::Ble {
+            return;
+        }
+        let Some(net) = &mut self.devices_ui.network else {
+            return;
+        };
+        if net.scan.busy {
+            return;
+        }
+        net.scan = Scan {
+            busy: true,
+            ..Default::default()
+        };
+        let scan = janus_services::scan_ble(Duration::from_secs(10));
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = match scan {
@@ -188,61 +363,59 @@ impl JanusApp {
                 Err(e) => Err(e),
             };
             let _ = this.update(cx, |app, cx| {
-                app.network.scan = Scan {
-                    busy: false,
-                    result: Some(result),
-                };
-                cx.notify();
+                if let Some(net) = &mut app.devices_ui.network {
+                    net.scan = Scan {
+                        result: Some(result),
+                        ..Default::default()
+                    };
+                    cx.notify();
+                }
             });
         })
         .detach();
     }
-
-    pub(super) fn connect_network(&mut self, route: Route, echo: bool, cx: &mut Context<Self>) {
-        if self.is_mock() {
+    pub(crate) fn connect_network(&mut self, route: Route, echo: bool, cx: &mut Cx<'_>) {
+        let k = route.key();
+        if self.is_mock()
+            || self.route != route
+            || self.searching
+            || self.devices_ui.active_tab(k).is_some()
+        {
             return;
         }
-        let link = self.network.links.get_mut(&route).unwrap();
-        if link.busy {
+        let ui = &mut self.devices_ui;
+        let (Some(net), Some(e)) = (&mut ui.network, ui.editors.get(&(k, 0))) else {
+            return;
+        };
+        if net.busy.contains(&route) {
             return;
         }
-        link.error = None;
-        if let Some(key) = link.key {
-            match self.service.request_disconnect(key) {
-                Ok(()) => link.busy = true,
-                Err(e) => link.error = Some(e.to_string()),
-            }
+        let mut p = e.snapshot(cx);
+        p.host = p.host.trim().to_owned();
+        p.port = p.port.trim().to_owned();
+        let ca = e.values.last().unwrap().1.read(cx).value().to_string();
+        net.errors.remove(&route);
+        if k == "mqtt"
+            && ui
+                .mock
+                .sessions
+                .values()
+                .any(|s| s.kind == k && s.online && same_mqtt_identity(&s.profile, &p))
+        {
+            net.errors
+                .insert(route, "Client ID already in use / 客户端 ID 已使用".into());
             cx.notify();
             return;
         }
-        let address = link.address.read(cx).value().to_string();
-        let address = address.trim();
-        let target = if route == Route::Mqtt {
-            let Some((host, port)) = address
-                .rsplit_once(':')
-                .and_then(|(host, p)| Some((host, p.parse::<u16>().ok()?)))
-            else {
-                link.error = Some("Expected host:port".into());
+        let target = match target(k, &p, &ca, echo) {
+            Ok(v) => v,
+            Err(e) => {
+                net.errors.insert(route, e);
                 cx.notify();
                 return;
-            };
-            NetworkTarget::MqttTls {
-                host: host.into(),
-                port,
-                client_id: self.network.client.clone(),
-                ca: self.network.ca.read(cx).value().trim().into(),
             }
-        } else if echo {
-            NetworkTarget::LocalEcho
-        } else {
-            let Ok(addr) = address.parse() else {
-                link.error = Some("Expected 127.0.0.1:port".into());
-                cx.notify();
-                return;
-            };
-            NetworkTarget::Tcp(addr)
         };
-        link.busy = true;
+        net.busy.insert(route);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let ready = cx
@@ -250,299 +423,534 @@ impl JanusApp {
                 .spawn(async move { target.open() })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                let link = app.network.links.get_mut(&route).unwrap();
-                link.busy = false;
+                let ui = &mut app.devices_ui;
+                let Some(net) = &mut ui.network else { return };
+                net.busy.remove(&route);
                 match ready.map_err(|e| e.to_string()).and_then(|prepared| {
-                    link.endpoint = prepared.endpoint.clone();
+                    let endpoint = prepared.endpoint.clone();
                     app.service
                         .attach_network(prepared)
+                        .map(|key| (key, endpoint))
                         .map_err(|e| e.to_string())
                 }) {
-                    Ok(key) => {
-                        link.key = Some(key);
-                        link.rx = 0;
-                        link.tx = 0;
-                        link.log.clear();
-                        link.log(format!("OPEN   {}", link.endpoint));
+                    Ok((key, endpoint)) => {
+                        if echo && let Ok(addr) = endpoint.parse::<std::net::SocketAddr>() {
+                            p.host = addr.ip().to_string();
+                            p.port = addr.port().to_string();
+                        }
+                        let id = key.session_id;
+                        let mut s = Session::new(id, k, 0);
+                        s.epoch = key.epoch;
+                        s.hardware = true;
+                        s.publish_qos = 0;
+                        s.request_qos = 0;
+                        s.applied = if k == "mqtt" {
+                            format!("janus/{}/data", p.client)
+                        } else {
+                            String::new()
+                        };
+                        let label = if k == "mqtt" {
+                            format!("{} · {}", p.client, endpoint)
+                        } else {
+                            endpoint
+                        };
+                        s.network = Some(Link::new(key, label));
+                        s.configure(p);
+                        let prefs = app.preferences.applied();
+                        s.scroll = prefs.scroll;
+                        s.wrap = prefs.wrap;
+                        s.stamp = prefs.timestamp;
+                        s.rx_only = prefs.rx_only;
+                        s.display_hex = prefs.hex;
+                        s.eol = 0;
+                        s.max_lines = prefs.lines.max(1) as usize;
+                        s.max_bytes = (prefs.mib.max(1) as usize).saturating_mul(1024 * 1024);
+                        ui.mock.sessions.insert(id, s);
+                        if ui.active_tab(k).is_none() {
+                            ui.select_tab(k, Some(id));
+                        }
                     }
-                    Err(e) => link.error = Some(e),
+                    Err(e) => {
+                        net.errors.insert(route, e);
+                    }
                 }
                 cx.notify();
             });
         })
         .detach();
     }
-
-    fn network_send(&mut self, route: Route, subscribe: bool, cx: &mut Context<Self>) {
-        let link = self.network.links.get_mut(&route).unwrap();
-        let Some(key) = link.key else { return };
-        if link.busy {
+    pub(super) fn network_action(
+        &mut self,
+        id: u64,
+        epoch: u64,
+        a: Action,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
+    ) {
+        let k = self.route.key();
+        let ui = &mut self.devices_ui;
+        if self.searching || ui.active_tab(k) != Some(id) {
             return;
         }
-        let topic = self.network.topic.read(cx).value().to_string();
-        let result = if subscribe {
-            self.service.execute(key, Control::Subscribe(topic.clone()))
-        } else {
-            let bytes = link.payload.read(cx).value().as_bytes().to_vec();
-            if bytes.is_empty() && route == Route::Tcp {
-                return;
-            }
-            let request = if route == Route::Mqtt {
-                SendRequest::topic(topic.clone(), bytes)
-            } else {
-                SendRequest::bytes(bytes)
-            };
-            self.service.send_request(key, request)
+        let (Some(s), Some(f)) = (ui.mock.sessions.get_mut(&id), ui.fields.get_mut(&id)) else {
+            return;
         };
-        link.error = None;
-        match result {
-            Err(e) => link.error = Some(e.to_string()),
-            Ok(id) if subscribe => link.log(format!("SUBSCRIBE  #{id}   {topic}")),
-            Ok(_) => {}
+        if s.kind != k || s.epoch != epoch || !s.hardware || s.network.is_none() {
+            return;
         }
-        cx.notify();
+        let key = s.network.as_ref().unwrap().key;
+        match a {
+            Action::Connection => self.close_network(id, false),
+            Action::Send | Action::Subscribe
+                if s.can_send()
+                    && self
+                        .service
+                        .live_session(key)
+                        .is_some_and(|l| l.state == janus_services::TransportState::Open) =>
+            {
+                s.error = "";
+                let topic = if matches!(a, Action::Subscribe) {
+                    &f.filter
+                } else {
+                    &f.config
+                }
+                .read(cx)
+                .value()
+                .to_string();
+                if k == "mqtt" && !exact(&topic) {
+                    s.error = "Exact topic required / 请输入非空精确主题";
+                    return;
+                }
+                if matches!(a, Action::Subscribe) {
+                    if k != "mqtt" {
+                        return;
+                    }
+                    let link = s.network.as_mut().unwrap();
+                    if link.subscribed.contains(&topic)
+                        || link.pending.values().any(|v| v == &topic)
+                    {
+                        s.error = "Already subscribed or pending / 已订阅或等待确认";
+                        return;
+                    }
+                    match self.service.execute(key, Control::Subscribe(topic.clone())) {
+                        Ok(id) => {
+                            link.pending.insert(id, topic);
+                            link.error = None;
+                        }
+                        Err(e) => link.error = Some(e.to_string()),
+                    }
+                    return;
+                }
+                if k == "mqtt" {
+                    s.applied = topic.clone();
+                }
+                let value = f.draft.read(cx).value().to_string();
+                let bytes = match s.validated_payload(epoch, &value) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        s.error = e;
+                        return;
+                    }
+                };
+                let req = if k == "mqtt" {
+                    SendRequest::topic(topic, bytes)
+                } else {
+                    SendRequest::bytes(bytes)
+                };
+                match self.service.send_request(key, req) {
+                    Ok(_) => {
+                        s.network.as_mut().unwrap().error = None;
+                        s.remember_sent(&value);
+                        f.draft
+                            .update(cx, |input, cx| input.set_value(String::new(), w, cx));
+                    }
+                    Err(e) => s.network.as_mut().unwrap().error = Some(e.to_string()),
+                }
+            }
+            Action::Pause
+            | Action::Clear
+            | Action::Extra
+            | Action::Display(_)
+            | Action::Stamp
+            | Action::Scope
+            | Action::Wrap
+            | Action::Follow
+            | Action::Latest
+            | Action::Find
+            | Action::Format(_)
+            | Action::Eol(_)
+            | Action::History
+            | Action::HistoryList
+            | Action::Recall(_)
+            | Action::Forward => ui.action(id, epoch, a, w, cx),
+            _ => {}
+        }
     }
-
-    /// Hidden hardware smoke exercises the same send and RX handlers as the buttons.
-    pub(super) fn check_echo(
-        &mut self,
-        sent: &mut bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let link = &self.network.links[&Route::Tcp];
-        assert!(link.error.is_none(), "{:?}", link.error);
-        if link.key.is_none() {
+    pub(crate) fn check_echo(&mut self, sent: &mut bool, w: &mut Window, cx: &mut Cx<'_>) -> bool {
+        let ui = &self.devices_ui;
+        assert!(
+            !ui.network
+                .as_ref()
+                .unwrap()
+                .errors
+                .contains_key(&Route::Tcp)
+        );
+        let Some(id) = ui.active_tab("tcp") else {
             return false;
-        }
+        };
+        let s = &ui.mock.sessions[&id];
         const PROBE: &str = "janus-loopback";
+        assert!(s.online && s.error.is_empty() && s.network.as_ref().unwrap().error.is_none());
         if !*sent {
-            link.payload
-                .update(cx, |input, cx| input.set_value(PROBE, window, cx));
-            self.network_send(Route::Tcp, false, cx);
+            let epoch = s.epoch;
+            ui.fields[&id]
+                .draft
+                .update(cx, |input, cx| input.set_value(PROBE, w, cx));
+            self.console_action(id, epoch, Action::Send, w, cx);
             *sent = true;
             return false;
         }
-        if link.rx == 0 {
+        if s.rx < PROBE.len() as u64 || s.tx == 0 {
             return false;
         }
-        assert_eq!((link.rx, link.tx), (PROBE.len() as u64, PROBE.len() as u64));
-        assert!(
-            link.log
+        assert_eq!((s.rx, s.tx), (PROBE.len() as u64, PROBE.len() as u64));
+        assert_eq!(
+            s.lines
                 .iter()
-                .any(|line| line.starts_with("RX") && line.ends_with(PROBE))
+                .filter(|v| !v.tx)
+                .flat_map(|v| v.data.iter().copied())
+                .collect::<Vec<_>>(),
+            PROBE.as_bytes()
         );
-        self.connect_network(Route::Tcp, false, cx);
+        self.close_network(id, true);
         true
     }
-
-    pub(super) fn render_network(&self, cx: &mut Context<Self>) -> AnyElement {
-        let en = self.language == Language::English;
-        let w = |zh: &'static str, en_text: &'static str| if en { en_text } else { zh };
-        let route = self.route;
-        let t = self.ui_tokens();
-        let header = row()
-            .child(div().text_lg().child(route.title(self.language)))
-            .child(div().flex_1());
-        if route == Route::Ble {
-            let scan = &self.network.scan;
-            let header = header.child(
-                Button::new("ble-scan")
-                    .with_variant(ButtonVariant::Primary)
-                    .label(if scan.busy {
-                        w("扫描中…", "Scanning…")
-                    } else {
-                        w("扫描 10 秒", "Scan for 10 s")
-                    })
-                    .on_click(cx.listener(|app, _, _, cx| app.start_scan(cx))),
-            );
-            let mut results = column();
-            match &scan.result {
-                None => {
-                    results = results.child(if scan.busy {
-                        w(
-                            "正在接收附近的 BLE 广播…",
-                            "Listening for BLE advertisements…",
-                        )
-                    } else {
-                        w(
-                            "点击扫描查看附近设备。扫描不会建立连接。",
-                            "Scan for nearby devices without connecting.",
-                        )
-                    })
-                }
+}
+impl Network {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn landing(
+        &self,
+        ui: &DeviceWorkspace,
+        k: &'static str,
+        mut page: Div,
+        mut details: Div,
+        t: &Tokens,
+        en: bool,
+        cx: &mut Cx<'_>,
+    ) -> (Div, Div, Div, Div, Button, Button, Option<Div>) {
+        let w = |cn: &'static str, eng: &'static str| if en { eng } else { cn };
+        let route = match k {
+            "ble" => Route::Ble,
+            "mqtt" => Route::Mqtt,
+            _ => Route::Tcp,
+        };
+        let busy = self.busy.contains(&route) || k == "ble" && self.scan.busy;
+        let mut rows = col().gap_2();
+        let mut footer = line()
+            .flex_shrink_0()
+            .pt_2()
+            .border_t_1()
+            .border_color(rgb(t.line));
+        let mut notice = self.errors.get(&route).map(|e| text(e.clone(), t.danger));
+        let count;
+        if k == "ble" {
+            let devices = match &self.scan.result {
+                Some(Ok(v)) => v.as_slice(),
                 Some(Err(e)) => {
-                    results = results.child(div().text_color(rgb(t.danger)).child(e.clone()))
+                    notice = Some(text(e.clone(), t.danger));
+                    &[]
                 }
-                Some(Ok(devices)) => {
-                    results = results.child(format!(
-                        "{}  ·  {}",
-                        w("发现设备", "Devices found"),
-                        devices.len()
-                    ));
-                    if devices.is_empty() {
-                        results = results.child(w(
-                            "未收到广播，请检查蓝牙和设备广播状态。",
-                            "No advertisements. Check Bluetooth and advertising mode.",
-                        ));
-                    }
-                    for d in devices {
-                        results = results.child(
-                            row()
-                                .border_t_1()
-                                .border_color(rgb(t.line))
-                                .pt_2()
-                                .child(
-                                    column()
-                                        .flex_1()
-                                        .child(d.name.clone().unwrap_or_else(|| {
-                                            w("未命名设备", "Unnamed device").into()
-                                        }))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(rgb(t.ink_muted))
-                                                .child(d.id.clone()),
-                                        ),
-                                )
-                                .child(badge(
-                                    &t,
-                                    BadgeTone::Neutral,
-                                    d.rssi.map_or_else(|| "—".into(), |v| format!("{v} dBm")),
-                                )),
-                        );
-                    }
-                }
-            }
-            return column()
-                .child(header)
-                .child(card(&t, None, results.into_any_element()))
-                .into_any_element();
-        }
-        let mqtt = route == Route::Mqtt;
-        let link = &self.network.links[&route];
-        let online = link.key.is_some();
-        let header = header.child(badge(
-            &t,
-            if online {
-                BadgeTone::Ok
-            } else {
-                BadgeTone::Neutral
-            },
-            if link.busy {
-                w("处理中", "Working")
-            } else if online {
-                w("已连接", "Connected")
-            } else {
-                w("未连接", "Disconnected")
-            },
-        ));
-        let mut form = column();
-        if online || link.busy {
-            form = form.child(if online {
-                link.endpoint.clone()
-            } else {
-                w("正在连接…", "Connecting…").to_owned()
-            });
-        } else {
-            form = form.child(field(
-                if mqtt {
-                    "Broker · TLS"
-                } else {
-                    w("本机地址", "Loopback")
-                },
-                &link.address,
-                &t,
-            ));
-            if mqtt {
-                form = form.child(field(w("CA 证书", "CA file"), &self.network.ca, &t));
-            }
-        }
-        let mut actions = row();
-        if !link.busy {
-            actions = actions.child(
-                Button::new("network-connect")
-                    .with_variant(ButtonVariant::Primary)
-                    .label(if online {
-                        w("断开", "Disconnect")
-                    } else {
-                        w("连接", "Connect")
-                    })
-                    .on_click(
-                        cx.listener(move |app, _, _, cx| app.connect_network(route, false, cx)),
-                    ),
+                None => &[],
+            };
+            count = devices.len();
+            page = page.child(
+                line().child(
+                    Button::new("ble-scan")
+                        .label(if busy {
+                            w("扫描中…", "Scanning…")
+                        } else {
+                            w("扫描设备", "Scan devices")
+                        })
+                        .disabled(busy)
+                        .h(px(34.))
+                        .on_click(cx.listener(|app, _, _, cx| app.start_scan(cx))),
+                ),
             );
-            if !mqtt && !online {
-                actions = actions.child(
+            if !busy && devices.is_empty() {
+                rows = rows.child(text(
+                    if self.scan.result.is_some() {
+                        w("未发现设备", "No devices found")
+                    } else {
+                        w(
+                            "点击扫描设备获取附近广播",
+                            "Scan to discover nearby devices",
+                        )
+                    },
+                    t.ink_muted,
+                ));
+            }
+            for (i, d) in devices.iter().enumerate() {
+                let name = d
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| w("未命名设备", "Unnamed device").into());
+                let rssi = d.rssi.map(|v| format!("{v} dBm")).unwrap_or_default();
+                rows = rows.child(
+                    Button::new(("ble-result", i))
+                        .w_full()
+                        .ghost()
+                        .label(format!("{name} · {rssi}"))
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            if let Some(net) = &mut app.devices_ui.network
+                                && !net.scan.busy
+                            {
+                                net.scan.selected = Some(i);
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            if let Some(d) = self.scan.selected.and_then(|i| devices.get(i)) {
+                details = details
+                    .child(text(
+                        d.name
+                            .clone()
+                            .unwrap_or_else(|| w("未命名设备", "Unnamed device").into()),
+                        t.ink,
+                    ))
+                    .child(text(d.id.clone(), t.ink_muted));
+            }
+            details = details.child(text(
+                w(
+                    "仅扫描广播 · 暂不支持 GATT 连接",
+                    "Advertisements only · GATT unavailable",
+                ),
+                t.ink_muted,
+            ));
+        } else {
+            let profiles = ui
+                .mock
+                .sessions
+                .values()
+                .filter(|s| s.kind == k && s.network.is_some());
+            count = profiles.clone().count();
+            rows = rows.child(text(
+                if k == "tcp" {
+                    w(
+                        "TCP 客户端 · 仅本机回环，暂不支持监听",
+                        "TCP client · loopback only, no listener",
+                    )
+                } else {
+                    w(
+                        "MQTT 3.1.1 · TLS · 暂不支持账户认证",
+                        "MQTT 3.1.1 · TLS · no account authentication",
+                    )
+                },
+                t.ink_muted,
+            ));
+            for s in profiles {
+                let id = s.id;
+                rows = rows.child(
+                    Button::new(format!("session-{id}"))
+                        .ghost()
+                        .label(s.name().to_owned())
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.devices_ui.select_tab(k, Some(id));
+                            cx.notify();
+                        })),
+                );
+            }
+            if let Some(e) = ui.editors.get(&(k, 0)) {
+                let rows: &[usize] = if k == "mqtt" { &[2, 1, 1] } else { &[1, 1] };
+                details = e.parameter_rows(details, k, rows, busy, en, t);
+            }
+            if k == "tcp" {
+                footer = footer.child(
                     Button::new("network-echo")
                         .label(w("本机回显测试", "Local echo test"))
+                        .disabled(busy)
                         .on_click(
                             cx.listener(move |app, _, _, cx| app.connect_network(route, true, cx)),
                         ),
                 );
             }
         }
-        form = form.child(actions);
-        if mqtt {
-            form = form.child(div().text_xs().text_color(rgb(t.ink_muted)).child(w(
-                "MQTT 3.1.1 · QoS 0 · 公共服务器请勿发送敏感数据。",
-                "MQTT 3.1.1 · QoS 0 · Keep sensitive data off public brokers.",
-            )));
+        footer = footer.child(div().flex_1()).child(text(
+            if en {
+                result_count(count)
+            } else {
+                format!("{count} 项")
+            },
+            t.ink_muted,
+        ));
+        let reset = Button::new("network-reset")
+            .label(if k == "ble" {
+                w("清空结果", "Clear results")
+            } else {
+                w("恢复默认", "Reset defaults")
+            })
+            .disabled(busy)
+            .h(px(34.))
+            .on_click(cx.listener(move |app, _, window, cx| {
+                if let Some(net) = &mut app.devices_ui.network {
+                    if k == "ble" && !net.scan.busy {
+                        net.scan = Scan::default();
+                    } else if k != "ble" && !net.busy.contains(&route) {
+                        net.errors.remove(&route);
+                        app.devices_ui.editors.insert((k, 0), editor(k, window, cx));
+                    }
+                    cx.notify();
+                }
+            }));
+        let action = Button::new("network-connect")
+            .label(if busy && k != "ble" {
+                w("连接中…", "Connecting…")
+            } else {
+                w("连接", "Connect")
+            })
+            .with_variant(ButtonVariant::Primary)
+            .h(px(34.))
+            .disabled(busy || k == "ble")
+            .on_click(cx.listener(move |app, _, _, cx| app.connect_network(route, false, cx)));
+        (page, details, rows, footer, reset, action, notice)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use janus_services::{Boundary, Packet};
+
+    fn fixture(ui: &mut DeviceWorkspace, id: u64, k: &'static str) -> SessionKey {
+        let key = SessionKey {
+            session_id: id,
+            epoch: 7,
+        };
+        let mut s = Session::new(id, k, 0);
+        s.hardware = true;
+        s.epoch = key.epoch;
+        s.network = Some(Link::new(key, format!("live-{id}")));
+        ui.mock.sessions.insert(id, s);
+        key
+    }
+    fn packet(dir: Direction) -> TransportEvent {
+        TransportEvent::Data {
+            packet: Packet {
+                timestamp: Instant::now(),
+                direction: dir,
+                route: janus_services::Route::Topic("dev/42".into()),
+                boundary: Boundary::Message,
+                payload: vec![0, 0xff, 42].into(),
+                retain: true,
+            },
+            request_id: None,
         }
-        if online && !link.busy {
-            if mqtt {
-                form = form.child(
-                    row()
-                        .child(field("Topic", &self.network.topic, &t).flex_1())
-                        .child(
-                            Button::new("network-subscribe")
-                                .label(w("订阅", "Subscribe"))
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    app.network_send(route, true, cx)
-                                })),
-                        ),
-                );
+    }
+    #[test]
+    fn mqtt_identity_normalizes_dns_and_numeric_ports_not_client_case() {
+        let a = defaults("mqtt");
+        let mut b = a.clone();
+        b.host = " BROKER.EMQX.IO. ".into();
+        b.port = "08883".into();
+        assert!(same_mqtt_identity(&a, &b));
+        b.port = "1883".into();
+        assert!(!same_mqtt_identity(&a, &b));
+        b.port = a.port.clone();
+        b.client = a.client.to_ascii_uppercase();
+        assert!(!same_mqtt_identity(&a, &b));
+    }
+    #[test]
+    fn hardware_tabs_isolate_epochs_keep_binary_and_never_invent_receipts() {
+        let mut ui = DeviceWorkspace::default();
+        let a = fixture(&mut ui, 2, "mqtt");
+        let b = fixture(&mut ui, 3, "mqtt");
+        fixture(&mut ui, 4, "tcp");
+        ui.select_tab("mqtt", Some(3));
+        assert_eq!(
+            ui.tabs("mqtt", Language::English),
+            vec![(2, "live-2".into()), (3, "live-3".into())]
+        );
+        assert!(!ui.observe_network(SessionKey { epoch: 6, ..a }, packet(Direction::Rx)));
+        assert!(ui.observe_network(a, packet(Direction::Rx)));
+        assert!(ui.observe_network(b, packet(Direction::Tx)));
+        let s = &ui.mock.sessions[&2];
+        assert_eq!((s.rx, s.tx), (3, 0));
+        assert_eq!(s.lines[0].data, [0, 255, 42]);
+        assert!(s.lines[0].route.contains("dev/42") && s.lines[0].route.contains("retain"));
+        let s = &ui.mock.sessions[&3];
+        assert_eq!((s.rx, s.tx), (0, 3));
+        assert!(s.receipt.is_empty());
+        assert_eq!(ui.active_tab("mqtt"), Some(3));
+        assert!(ui.mock.sessions[&4].lines.is_empty());
+    }
+    #[test]
+    fn suback_and_close_are_correlated_without_cross_session_fallback() {
+        let mut ui = DeviceWorkspace::default();
+        let key = fixture(&mut ui, 1, "mqtt");
+        let other = fixture(&mut ui, 2, "mqtt");
+        ui.mock
+            .sessions
+            .get_mut(&1)
+            .unwrap()
+            .network
+            .as_mut()
+            .unwrap()
+            .pending
+            .insert(8, "sensor/1".into());
+        let ack = TransportEvent::CommandCompleted {
+            request_id: 8,
+            result: Ok(()),
+        };
+        assert!(!ui.observe_network(other, ack.clone()));
+        assert!(ui.observe_network(key, ack.clone()));
+        assert!(!ui.observe_network(key, ack));
+        assert_eq!(
+            ui.mock.sessions[&1].network.as_ref().unwrap().subscribed,
+            ["sensor/1"]
+        );
+        assert!(ui.observe_network(
+            key,
+            TransportEvent::Closed {
+                reason: "eof".into()
             }
-            form =
-                form.child(
-                    row()
-                        .child(field(w("文本", "Text"), &link.payload, &t).flex_1())
-                        .child(
-                            Button::new("network-send")
-                                .with_variant(ButtonVariant::Primary)
-                                .label(if mqtt {
-                                    w("发布", "Publish")
-                                } else {
-                                    w("发送", "Send")
-                                })
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    app.network_send(route, false, cx)
-                                })),
-                        ),
-                );
+        ));
+        assert!(!ui.observe_network(key, packet(Direction::Rx)));
+        let s = &ui.mock.sessions[&1];
+        assert!(!s.online && !s.can_send() && s.network.as_ref().unwrap().subscribed.is_empty());
+        ui.mock
+            .sessions
+            .get_mut(&2)
+            .unwrap()
+            .network
+            .as_mut()
+            .unwrap()
+            .close_tab = true;
+        assert!(ui.observe_network(
+            other,
+            TransportEvent::Closed {
+                reason: "closed".into()
+            }
+        ));
+        assert!(!ui.mock.sessions.contains_key(&2));
+    }
+    #[test]
+    fn configuration_is_inert_and_never_downgrades_tls_or_opens_a_remote_tcp_endpoint() {
+        let mut p = defaults("tcp");
+        assert!(matches!(
+            target("tcp", &p, "", false),
+            Ok(NetworkTarget::Tcp(_))
+        ));
+        p.host = "192.0.2.1".into();
+        assert!(target("tcp", &p, "", false).is_err());
+        let p = defaults("mqtt");
+        assert!(target("mqtt", &p, "", false).is_err());
+        assert!(matches!(
+            target("mqtt", &p, "example.crt", false),
+            Ok(NetworkTarget::MqttTls { .. })
+        ));
+        assert!(exact("设备/数据"));
+        for value in ["", "a/+", "#", "a\0b"] {
+            assert!(!exact(value));
         }
-        if let Some(error) = &link.error {
-            form = form.child(div().text_color(rgb(t.danger)).child(error.clone()));
-        }
-        let mut log = column().text_sm();
-        for line in &link.log {
-            log = log.child(div().child(line.clone()));
-        }
-        if link.log.is_empty() {
-            log = log.child(
-                div()
-                    .text_color(rgb(t.ink_muted))
-                    .child(w("暂无收发记录", "No traffic yet")),
-            );
-        }
-        column()
-            .child(header)
-            .child(card(&t, None, form.into_any_element()))
-            .child(card(
-                &t,
-                Some(format!("RX {} B     TX {} B", link.rx, link.tx).into()),
-                log.into_any_element(),
-            ))
-            .into_any_element()
     }
 }

@@ -6,7 +6,7 @@
 //! [`janus_services::AppService`]; pages never touch transports or protocols.
 
 pub mod components;
-mod live_network;
+
 mod live_uart;
 pub mod pages;
 pub mod state;
@@ -64,7 +64,7 @@ pub struct DeviceView {
 
 pub struct JanusApp {
     service: AppService,
-    network: live_network::Network,
+
     events: mpsc::Receiver<AppEvent>,
     devices: Vec<DeviceTab>,
     live_tab: Option<DeviceId>,
@@ -287,7 +287,7 @@ impl JanusApp {
         let terminal_input = Self::new_terminal_input(language, window, cx);
         Self {
             service,
-            network: live_network::Network::new(window, cx),
+
             events,
             devices: vec![DeviceTab {
                 device_id: 0,
@@ -905,7 +905,7 @@ impl JanusApp {
                     }
                 }
                 AppEvent::Transport { session, event, .. } => {
-                    changed |= self.network.observe(session, event);
+                    changed |= self.devices_ui.observe_network(session, event);
                 }
                 AppEvent::Status { .. } => {}
             }
@@ -951,6 +951,7 @@ impl Render for JanusApp {
         if !self.is_mock() {
             self.sync_live_editor(window, cx);
             self.sync_hardware_console(window, cx);
+            self.sync_network(window, cx);
             // Both visible counters consume one transport snapshot, even during a burst.
             self.live_wire = self
                 .live_tab
@@ -1197,7 +1198,7 @@ pub fn run() {
                 if live_smoke {
                     cx.update(|cx| {
                         assert!(!app.read(cx).is_mock());
-                        for route in [Route::Uart, Route::Ble, Route::Mqtt, Route::Tcp] {
+                        for route in [Route::Home, Route::Protocols, Route::Tools, Route::Plot, Route::Uart, Route::Ble, Route::Mqtt, Route::Tcp] {
                             app.update(cx, |model, cx| { model.goto(route); cx.notify(); });
                             handle.update(cx, |_,window,cx| {
                                 window.refresh();
@@ -1222,7 +1223,7 @@ pub fn run() {
                         assert!(Instant::now()<deadline,"TCP echo timed out");
                     }
                     cx.update(|cx| {
-                        eprintln!("JANUS_HARDWARE_OK four views and TCP echo");
+                        eprintln!("JANUS_HARDWARE_OK eight views and TCP echo");
                         cx.quit();
                     });
                     return;

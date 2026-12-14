@@ -123,7 +123,7 @@ impl JanusApp {
     }
     pub(super) fn live_status(&self) -> String {
         if matches!(self.route, Route::Ble | Route::Tcp | Route::Mqtt) {
-            return self.network.status(self.route);
+            return self.network_status();
         }
         if matches!(self.route, Route::Uart | Route::Plot)
             && let Some(id) = self.live_tab
@@ -133,46 +133,11 @@ impl JanusApp {
             let (rx, tx) = self.live_wire;
             return format!("{} · {}    RX {rx} B    TX {tx} B", params.port_name, frame);
         }
-        format!("UART · {}", self.live_configs.len())
-    }
-    pub(super) fn live_workspace(&self, cx: &mut Context<Self>) -> AnyElement {
-        let content = match self.route {
-            Route::Uart if self.live_tab.is_none() => {
-                self.with_page_context(|ctx| pages::connect::render(ctx, cx))
-            }
-            Route::Uart => self.with_page_context(|ctx| {
-                pages::terminal::render(
-                    ctx,
-                    &pages::terminal::TerminalPageData {
-                        wire: Some(self.live_wire),
-                        log: self.terminal_log.get(&ctx.active.device_id),
-                        input: Some(&self.terminal_input),
-                        format: self.terminal_format,
-                        auto_scroll: self.terminal_auto_scroll,
-                        history: Some(&self.terminal_history),
-                        input_error: self.terminal_input_error.as_deref(),
-                        scroll: Some(&self.terminal_scroll),
-                    },
-                    cx,
-                )
-            }),
-            Route::Plot => return self.render_uart_plot(cx),
-            Route::Ble | Route::Tcp | Route::Mqtt => self.render_network(cx),
-            _ => div()
-                .child(if self.language == Language::English {
-                    "This module has no live data source."
-                } else {
-                    "该模块暂无实时数据源。"
-                })
-                .into_any_element(),
-        };
-        div()
-            .id(("live-workspace", self.route as usize))
-            .size_full()
-            .overflow_y_scroll()
-            .p_3()
-            .child(content)
-            .into_any_element()
+        if self.route == Route::Uart {
+            format!("UART · {}", self.live_configs.len())
+        } else {
+            self.route.title(self.language)
+        }
     }
 }
 

@@ -27,6 +27,8 @@ use std::{
 mod capture;
 #[path = "hardware.rs"]
 mod hardware;
+#[path = "../../live_network.rs"]
+pub(super) mod network;
 #[path = "profile_form.rs"]
 mod profile_form;
 #[path = "repeat.rs"]
@@ -77,11 +79,45 @@ impl Editor {
             values: fields,
         }
     }
+    fn parameter_rows(
+        &self,
+        mut details: Div,
+        k: &str,
+        rows: &[usize],
+        busy: bool,
+        en: bool,
+        t: &Tokens,
+    ) -> Div {
+        let mut remaining = self.values.iter();
+        for &count in rows {
+            let row = remaining.by_ref().take(count);
+            let mut fields = div().flex().w_full().gap(px(14.)).flex_shrink_0();
+            for (column, (label, e)) in row.enumerate() {
+                let caption = tr(en, label);
+                let mut field = col().min_w_0().flex_1().gap(px(6.));
+                if k == "mqtt" && column == 1 && *label != "CA" {
+                    field = field.flex_none().w(px(126.));
+                }
+                fields = fields.child(
+                    field.child(text(caption, t.ink_muted)).child(
+                        profile_form::parameter_input(e)
+                            .aria_label(caption)
+                            .disabled(busy),
+                    ),
+                );
+            }
+            details = details.child(fields);
+        }
+
+        details
+    }
+
     fn snapshot(&self, cx: &Cx<'_>) -> Profile {
         let mut p = self.opts.clone();
         for (label, input) in &self.values {
             let value = input.read(cx).value().to_string();
             match *label {
+                "CA" => (),
                 "波特率" => p.baud = value,
                 "端口" => p.port = value,
                 "客户端 ID" => p.client = value,
@@ -161,6 +197,7 @@ impl MockDefaults {
 #[derive(Default)]
 pub struct DeviceWorkspace {
     mock: Mock,
+    network: Option<network::Network>,
     hardware_port: Option<String>,
     detached: BTreeMap<u64, capture::Capture>,
     editors: BTreeMap<(&'static str, usize), Editor>,
@@ -314,7 +351,8 @@ impl DeviceWorkspace {
             return false;
         }
         // Only open the pinned port list; do not connect or resend.
-        self.prefill("uart", session.name())
+        let name = session.name().to_owned();
+        self.prefill("uart", &name)
     }
     pub fn tabs(&self, kind: &str, language: Language) -> Vec<(u64, String)> {
         self.mock
@@ -512,7 +550,13 @@ impl DeviceWorkspace {
                 .placeholder("输入发送内容")
         });
         let filter = cx.new(|cx| {
-            InputState::new(w, cx).default_value(if idx == 1 { "qa/+/temp" } else { "lab/+/temp" })
+            InputState::new(w, cx).default_value(if fixture.hardware {
+                fixture.applied.as_str()
+            } else if idx == 1 {
+                "qa/+/temp"
+            } else {
+                "lab/+/temp"
+            })
         });
         let config = cx.new(|cx| InputState::new(w, cx).default_value(fixture.applied.clone()));
         let folder =
@@ -1262,17 +1306,89 @@ fn landing(
             .min_w_0()
     };
     let compact = !ui.wide_ports;
-    let root = div()
-        .id(format!("device-discovery-{k}"))
-        .flex()
-        .flex_col()
-        .size_full()
-        .overflow_y_scroll()
-        .p_3()
-        .children(
-            (!compact && !matches!(k, "uart" | "ble"))
-                .then(|| heading(tr(en, title), icon).mb_3().flex_shrink_0()),
+    let root = || {
+        div()
+            .id(format!("device-discovery-{k}"))
+            .flex()
+            .flex_col()
+            .size_full()
+            .overflow_y_scroll()
+            .p_3()
+            .children(
+                (!compact && !matches!(k, "uart" | "ble"))
+                    .then(|| heading(tr(en, title), icon).mb_3().flex_shrink_0()),
+            )
+    };
+    let layout = |page: Div,
+                  details: Div,
+                  rows: Div,
+                  footer: Div,
+                  reset: Button,
+                  action: Button,
+                  notice: Option<Div>| {
+        // The action row never scrolls with a tall editor or the discovery list.
+        let root = root();
+        let mut page = page;
+        let content = if k == "uart" {
+            page = page.flex_none().w_full().children(notice).child(details);
+            if !l.recent.is_empty() {
+                page = page.child(rows);
+            }
+            root.child(page.child(footer))
+        } else if compact {
+            root.child(
+                page.flex_none()
+                    .w_full()
+                    .children(notice)
+                    .child(details.w_full())
+                    .child(rows)
+                    .child(footer),
+            )
+        } else {
+            root.child(
+                div()
+                    .flex_grow(1.)
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_wrap()
+                    .gap_3()
+                    .w_full()
+                    .child(page.child(rows).child(div().flex_1()).child(footer))
+                    .child(details.children(notice)),
+            )
+        };
+        col()
+            .size_full()
+            .gap_0()
+            .child(content.flex_1().min_h_0())
+            .child(
+                line()
+                    .flex_shrink_0()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(rgb(t.line))
+                    .child(reset)
+                    .child(div().flex_1())
+                    .child(action),
+            )
+            .into_any_element()
+    };
+    if let Some(net) = &ui.network {
+        let page = card()
+            .flex_1()
+            .min_w(px(332.))
+            .child(heading(list[en as usize], icon));
+        let details = card().w(px(394.)).flex_shrink_0().child(
+            heading(summary[en as usize], IconId::Settings)
+                .pb_2()
+                .border_b_1()
+                .border_color(rgb(t.line)),
         );
+        let (page, details, rows, footer, reset, action, notice) =
+            net.landing(ui, k, page, details, t, en, cx);
+        return layout(page, details, rows, footer, reset, action, notice);
+    }
     let mut bar = heading(list[en as usize], icon)
         .gap(px(12.))
         .child(div().flex_1());
@@ -1441,11 +1557,11 @@ fn landing(
                     editor, k, l.selected, busy, en, cx,
                 ));
             }
-            return root
+            return root()
                 .child(page.flex_none().w_full().child(footer))
                 .into_any_element();
         }
-        return root
+        return root()
             .child(
                 page.w_full()
                     .child(footer)
@@ -1577,26 +1693,7 @@ fn landing(
     };
     let editor = ui.editors.get(&(k, l.selected));
     if let Some(editor) = editor {
-        let mut remaining = editor.values.iter();
-        for &count in landing_field_rows(k, l.selected) {
-            let row = remaining.by_ref().take(count);
-            let mut fields = div().flex().w_full().gap(px(14.)).flex_shrink_0();
-            for (column, (label, e)) in row.enumerate() {
-                let caption = tr(en, label);
-                let mut field = col().min_w_0().flex_1().gap(px(6.));
-                if k == "mqtt" && column == 1 {
-                    field = field.flex_none().w(px(126.));
-                }
-                fields = fields.child(
-                    field.child(text(caption, t.ink_muted)).child(
-                        profile_form::parameter_input(e)
-                            .aria_label(caption)
-                            .disabled(busy),
-                    ),
-                );
-            }
-            details = details.child(fields);
-        }
+        details = editor.parameter_rows(details, k, landing_field_rows(k, l.selected), busy, en, t);
         if k != "ble" || l.selected == 3 {
             details = details.child(profile_form::editor_controls(
                 editor, k, l.selected, busy, en, cx,
@@ -1661,56 +1758,13 @@ fn landing(
             },
         )
     });
-    // The action row never scrolls with a tall editor or the discovery list.
-    let content = if k == "uart" {
-        page = page.flex_none().w_full().children(notice).child(details);
-        if !l.recent.is_empty() {
-            page = page.child(rows);
-        }
-        root.child(page.child(footer))
-    } else if compact {
-        root.child(
-            page.flex_none()
-                .w_full()
-                .children(notice)
-                .child(details.w_full())
-                .child(rows)
-                .child(footer),
-        )
-    } else {
-        root.child(
-            div()
-                .flex_grow(1.)
-                .flex_shrink_0()
-                .flex()
-                .flex_wrap()
-                .gap_3()
-                .w_full()
-                .child(page.child(rows).child(div().flex_1()).child(footer))
-                .child(details.children(notice)),
-        )
-    };
-    col()
-        .size_full()
-        .gap_0()
-        .child(content.flex_1().min_h_0())
-        .child(
-            line()
-                .flex_shrink_0()
-                .px_3()
-                .py_2()
-                .border_t_1()
-                .border_color(rgb(t.line))
-                .child(reset)
-                .child(div().flex_1())
-                .child(action),
-        )
-        .into_any_element()
+    layout(page, details, rows, footer, reset, action, notice)
 }
 fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) -> Button {
     let (id, epoch) = (s.id, s.epoch);
-    let disabled =
-        disabled || (s.hardware && matches!(a, Action::Config | Action::Repeat | Action::Preview));
+    let disabled = disabled
+        || (s.hardware && matches!(a, Action::Config | Action::Repeat | Action::Preview))
+        || (s.network.is_some() && matches!(a, Action::Recorder));
     let button = Button::new(format!("terminal-{id}-{a:?}")).small();
     let icon = match a {
         Action::Pause => Some(if s.paused.is_some() {
@@ -1732,9 +1786,27 @@ fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) 
     };
     let button = match icon {
         Some(i) => {
+            let tip = if s.network.is_some()
+                && disabled
+                && matches!(
+                    a,
+                    Action::Config
+                        | Action::Recorder
+                        | Action::Repeat
+                        | Action::Preview
+                        | Action::Connection
+                ) {
+                if s.kind == "tcp" {
+                    "当前 TCP 仅支持手动收发，参数请在连接页设置 / TCP: manual I/O only; edit on the connection tab"
+                } else {
+                    "当前 MQTT 仅支持手动收发与订阅，参数请在连接页设置 / MQTT: manual I/O and subscribe only; edit on the connection tab"
+                }
+            } else {
+                label
+            };
             let b = button
                 .accessibility_label(label.to_owned())
-                .tooltip(label.to_owned())
+                .tooltip(tip.to_owned())
                 .child(Icon::new(i).size(px(15.)));
             if matches!(a, Action::HistoryList | Action::Repeat) {
                 b.ghost().w(px(30.))
@@ -2929,8 +3001,12 @@ fn terminal(
                 .child(tool(Action::Config, "参数", false, cx))
                 .child(tool(
                     Action::Connection,
-                    connection_action(s),
-                    s.disconnect_after_flush,
+                    if s.network.is_some() && !s.online {
+                        if en { "Disconnected" } else { "已断开" }
+                    } else {
+                        connection_action(s)
+                    },
+                    s.disconnect_after_flush || (s.network.is_some() && !s.online),
                     cx,
                 )),
         );
@@ -3094,6 +3170,8 @@ fn terminal(
             ))
         }
         page = page.child(routes);
+    } else if let Some(link) = &s.network {
+        page = link.controls(page, s, f, t, en, cx);
     } else if s.kind == "mqtt" {
         page =
             page.child(
@@ -3418,7 +3496,9 @@ fn terminal(
                 .child(
                     compose_button(
                         Action::Send,
-                        if s.hardware {
+                        if s.hardware && s.kind == "mqtt" {
+                            if en { "Publish" } else { "发布" }
+                        } else if s.hardware {
                             if en { "Send" } else { "发送" }
                         } else if s.kind == "mqtt" {
                             "模拟发布"

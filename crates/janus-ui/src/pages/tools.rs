@@ -369,9 +369,13 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
         .with_appearance(appearance.accent_rgb(), appearance.contrast);
     let tb = context.toolbox;
     let mut page = div().flex().flex_col().gap_3();
-    if matches!(tb.active, Catalog | DeviceCatalog) {
+    let hardware = context.service.mode() == janus_services::ServiceMode::Hardware;
+    if matches!(tb.active, Catalog | DeviceCatalog)
+        || (hardware && !matches!(tb.active, Hex | Crc | Rate | Timer | Codec))
+    {
         return catalog::directory(
-            tb.active == DeviceCatalog,
+            tb.active == DeviceCatalog && !hardware,
+            hardware,
             en,
             *t,
             area,

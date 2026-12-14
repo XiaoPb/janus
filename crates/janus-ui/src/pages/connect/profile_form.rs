@@ -426,7 +426,7 @@ fn can_choose(s: &Session, epoch: u64, panel: Option<Panel>, action: Action) -> 
         }
         (None | Some(Panel::Gatt), Action::SetRx(_)) => s.native_ble() && s.online && !s.notify,
         (None | Some(Panel::Subscriptions), Action::RequestQos(q))
-        | (None, Action::PublishQos(q)) => s.kind == "mqtt" && s.online && q <= 2,
+        | (None, Action::PublishQos(q)) => !s.hardware && s.kind == "mqtt" && s.online && q <= 2,
         _ => false,
     }
 }

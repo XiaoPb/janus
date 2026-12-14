@@ -82,7 +82,13 @@ fn title_line(tool: Tool, label: &'static str, color: u32, t: Tokens) -> Div {
         )
 }
 #[inline(never)]
-fn tile(index: usize, en: bool, t: Tokens, cx: &mut Context<JanusApp>) -> AnyElement {
+fn tile(
+    index: usize,
+    en: bool,
+    t: Tokens,
+    hardware: bool,
+    cx: &mut Context<JanusApp>,
+) -> AnyElement {
     let (tool, title, desc) = CATALOG[index];
     let label = labels::label(en, title);
     let (left, right, color) = example(tool, en, t);
@@ -117,6 +123,9 @@ fn tile(index: usize, en: bool, t: Tokens, cx: &mut Context<JanusApp>) -> AnyEle
         }))
         .child(title_line(tool, label, color, t))
         .child(note(&t, labels::label(en, desc)));
+    if hardware {
+        return el.into_any_element();
+    }
     if index < 5 {
         el = el.child(
             div()
@@ -257,6 +266,7 @@ fn catalog_columns(area: f32, en: bool, font: u8) -> usize {
 #[inline(never)]
 pub(super) fn directory(
     device: bool,
+    hardware: bool,
     en: bool,
     t: Tokens,
     area: f32,
@@ -321,7 +331,9 @@ pub(super) fn directory(
     } else {
         page = page.child(top.child(div().flex_1()).child(note(
             &t,
-            if en {
+            if hardware {
+                if en { "Local tools" } else { "本地计算" }
+            } else if en {
                 "Local tools and simulated jobs"
             } else {
                 "离线计算与设备任务 / 模拟数据"
@@ -347,11 +359,19 @@ pub(super) fn directory(
             )
             .child(note(
                 &t,
-                match (device, en) {
-                    (false, false) => "5 个本地工具 · 5 个设备任务",
-                    (false, true) => "5 local tools · 5 device jobs",
-                    (true, true) => "Simulated · No hardware access",
-                    _ => "仅模拟 · 不访问硬件",
+                if hardware {
+                    if en {
+                        "5 local tools"
+                    } else {
+                        "5 个本地工具"
+                    }
+                } else {
+                    match (device, en) {
+                        (false, false) => "5 个本地工具 · 5 个设备任务",
+                        (false, true) => "5 local tools · 5 device jobs",
+                        (true, true) => "Simulated · No hardware access",
+                        _ => "仅模拟 · 不访问硬件",
+                    }
                 },
             )),
     );
@@ -363,10 +383,15 @@ pub(super) fn directory(
     for line in order.chunks(columns) {
         let mut row = div().flex().flex_shrink_0().gap(px(gap));
         for &index in line {
-            row = if index == 11 {
+            row = if index == 11 && hardware {
+                row.child(div().flex_1().min_w_0().flex().flex_col().gap_3().p_4().rounded_lg().border_1().border_color(rgb(t.line)).bg(rgb(t.surface))
+                    .child(title_line(DeviceCatalog,if en{"Device jobs"}else{"设备任务"},t.ink_muted,t))
+                    .child(note(&t,if en{"Device jobs are not connected. Use the UART terminal for recording or the TCP page for local echo."}else{"设备任务尚未接入。串口录制请使用终端，本机回显请使用 TCP 连接页。"}))
+                    .child(Button::new("device-tools").label(if en{"View jobs"}else{"查看设备任务"}).disabled(true)))
+            } else if index == 11 {
                 row.child(gateway(en, t, cx))
             } else {
-                row.child(tile(index, en, t, cx))
+                row.child(tile(index, en, t, hardware, cx))
             };
         }
         page = page.child(row);

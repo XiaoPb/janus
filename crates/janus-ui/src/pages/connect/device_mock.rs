@@ -99,6 +99,7 @@ pub(super) struct Line {
 #[derive(Debug)]
 pub(super) struct Session {
     pub hardware: bool,
+    pub network: Option<super::workspace::network::Link>,
     pub id: u64,
     pub kind: &'static str,
     pub target: usize,
@@ -187,6 +188,7 @@ impl Session {
             kind,
             target,
             hardware: false,
+            network: None,
             epoch: 1,
             online: true,
             lines: VecDeque::new(),
@@ -252,7 +254,10 @@ impl Session {
         self.staged = profile.clone();
         self.profile = profile;
     }
-    pub fn name(&self) -> &'static str {
+    pub fn name(&self) -> &str {
+        if let Some(link) = &self.network {
+            return &link.label;
+        }
         if self.kind == "mqtt" && targets(self.kind)[self.target].failure.is_some() {
             return "TLS · 校验失败";
         }

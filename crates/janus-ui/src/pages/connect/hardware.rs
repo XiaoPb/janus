@@ -43,9 +43,9 @@ impl JanusApp {
         let ui = &mut self.devices_ui;
         ui.mock
             .sessions
-            .retain(|id, _| self.live_configs.contains_key(id));
+            .retain(|id, s| s.kind != "uart" || self.live_configs.contains_key(id));
         ui.fields.retain(|id, fields| {
-            let keep = self.live_configs.contains_key(id);
+            let keep = ui.mock.sessions.contains_key(id);
             if !keep
                 && let Some(r) = fields.capture.take()
                 && r.has_attempt()
@@ -167,6 +167,10 @@ impl JanusApp {
     ) {
         if self.is_mock() {
             self.devices_ui.action(id, epoch, a, w, cx);
+            return;
+        }
+        if self.network_route() {
+            self.network_action(id, epoch, a, w, cx);
             return;
         }
         if self.route != crate::Route::Uart

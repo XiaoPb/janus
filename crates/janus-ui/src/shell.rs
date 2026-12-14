@@ -129,7 +129,7 @@ impl JanusApp {
         cx.notify();
     }
     pub(crate) fn tabs(&self) -> Tabs {
-        if !self.is_mock() {
+        if !self.is_mock() && !self.network_route() {
             return self.live_tabs();
         }
         let kind = self.route.key();
@@ -150,7 +150,7 @@ impl JanusApp {
     }
     pub(crate) fn select_tab(&mut self, id: Option<u64>) {
         self.dismiss_search_for_navigation();
-        if !self.is_mock() {
+        if !self.is_mock() && !self.network_route() {
             self.select_live(id);
             return;
         }
@@ -165,7 +165,11 @@ impl JanusApp {
     pub(crate) fn close_tab(&mut self, id: u64) {
         self.dismiss_search_for_navigation();
         if !self.is_mock() {
-            self.close_live(id);
+            if self.network_route() {
+                self.close_network(id, true);
+            } else {
+                self.close_live(id);
+            }
             return;
         }
         if self.route == Route::Plot {
@@ -176,11 +180,11 @@ impl JanusApp {
         }
     }
     fn workspace(&self, t: ui::Tokens, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        if !self.is_mock() && self.route != Route::Settings {
-            if self.route == Route::Uart {
-                return self.hardware_console(t, cx);
-            }
-            return self.live_workspace(cx);
+        if !self.is_mock() && self.route == Route::Uart {
+            return self.hardware_console(t, cx);
+        }
+        if !self.is_mock() && self.route == Route::Plot {
+            return self.render_uart_plot(cx);
         }
         let content = match self.route {
             Route::Home => return pages::home::render(self, window, cx),
@@ -193,6 +197,9 @@ impl JanusApp {
                     &self.preferences,
                     cx,
                 );
+            }
+            Route::Protocols if !self.is_mock() => {
+                pages::protocols::live_library(self, t).into_any_element()
             }
             Route::Protocols => {
                 pages::protocols::render(&self.protocol_panel, t, self.language, cx)
