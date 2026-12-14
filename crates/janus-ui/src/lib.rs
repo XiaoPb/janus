@@ -895,12 +895,19 @@ impl Render for JanusApp {
         // Snapshot only after sync, then signal capture on the following frame.
         if std::mem::take(&mut self.material_report_pending) {
             let values = self.preferences.appearance_for(self.route);
-            let resolution = self.preferences.backdrop.current(values.material, values.contrast);
+            let resolution = self
+                .preferences
+                .backdrop
+                .current(values.material, values.contrast);
             let size = window.viewport_size();
             let report = format!(
                 "JANUS_MATERIAL mode={:?} high={} native_acrylic={} width={} height={} dpi_scale={} {resolution:?}",
-                self.theme, values.contrast, values.native_acrylic, f32::from(size.width),
-                f32::from(size.height), window.scale_factor()
+                self.theme,
+                values.contrast,
+                values.native_acrylic,
+                f32::from(size.width),
+                f32::from(size.height),
+                window.scale_factor()
             );
             window.on_next_frame(move |_, _| eprintln!("{report}"));
         }
