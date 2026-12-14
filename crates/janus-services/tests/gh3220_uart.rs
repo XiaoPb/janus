@@ -1,7 +1,9 @@
 //! Hardware-mode Windows virtual UART acceptance; no application codec on COM10.
 //! Run alone with JANUS_TEST_PAIR=COM9:COM10, --ignored --exact gh3220_pair.
 //! For interactive Janus on COM9, run only --ignored --exact gh3220_peer.
-use janus_services::{AppEvent, AppService, ConnectParams, Direction, EventFilter, TypedPhase};
+use janus_services::{
+    AppEvent, AppService, ConnectParams, Direction, EventFilter, Gh3220Command, TypedPhase,
+};
 use std::time::{Duration, Instant};
 
 struct Query {
@@ -78,6 +80,9 @@ fn peer(ready: std::sync::mpsc::Sender<()>, interactive: bool) {
     ready.send(()).unwrap();
     let mut pending = Vec::new();
     let mut count = 0;
+    let mut running = None;
+    let mut reject_once = !interactive;
+    let mut bank = std::collections::BTreeMap::new();
     let until = Instant::now() + Duration::from_secs(if interactive { 180 } else { 12 });
     while Instant::now() < until {
         server.pump();
@@ -92,23 +97,76 @@ fn peer(ready: std::sync::mpsc::Sender<()>, interactive: bool) {
                 _ => {}
             }
         }
-        while pending.len() >= 6 {
-            let request: Vec<_> = pending.drain(..6).collect();
-            let case = CASES
-                .iter()
-                .find(|q| q.request() == request)
-                .unwrap_or_else(|| panic!("unexpected UART bytes {request:02X?}"));
-            if !interactive {
-                assert_eq!(case.id, CASES[count].id);
+        while pending.len() >= 4 {
+            let len = usize::from(pending[3]) + 5;
+            if pending.len() < len {
+                break;
             }
-            let reply = wire(case.op, case.reply);
-            eprintln!("COM10 {} RX {request:02X?}, reply {reply:02X?}", case.id);
+            let request: Vec<_> = pending.drain(..len).collect();
+            let payload = &request[4..len - 1];
+            assert_eq!(request, wire(request[2], payload));
+            let reply = if request[2] == 0x0c {
+                // Pinned Request::start_ctrl: 0=start, 1=stop, mode, slots, LE function bits.
+                let [op, 0, slots, a, b, c, d] = payload else {
+                    panic!("bad sampling request")
+                };
+                let mask = u32::from_le_bytes([*a, *b, *c, *d]);
+                assert_ne!(mask, 0);
+                let status = match *op {
+                    0 if reject_once => {
+                        reject_once = false;
+                        1
+                    }
+                    0 if running.is_none() => {
+                        running = Some(mask);
+                        0
+                    }
+                    1 if running == Some(mask) && *slots == 0 => {
+                        running = None;
+                        0
+                    }
+                    _ => 1,
+                };
+                wire(0x0c, &[status])
+            } else if request[2] == 3 {
+                if !interactive {
+                    assert!(count >= CASES.len());
+                }
+                // Legacy gh-uprotocol/src/cmd.rs: op, count, BE address and 16-bit words.
+                match payload {
+                    [1, 1, h, l, a, b] => {
+                        bank.insert((*h, *l), [*a, *b]);
+                        request.clone() // Wire-identical write echo is not a receipt.
+                    }
+                    [0, 1, h, l] => {
+                        let [a, b] = bank.get(&(*h, *l)).copied().unwrap_or_default();
+                        if !interactive {
+                            server
+                                .send(device, &wire(3, &[0, 1, *h, *l ^ 1, 0xde, 0xad]))
+                                .unwrap();
+                            std::thread::sleep(Duration::from_millis(60));
+                        }
+                        wire(3, &[0, 1, *h, *l, a, b])
+                    }
+                    _ => panic!("unexpected register request {request:02X?}"),
+                }
+            } else {
+                let case = CASES
+                    .iter()
+                    .find(|q| q.request() == request)
+                    .unwrap_or_else(|| panic!("unexpected UART bytes {request:02X?}"));
+                if !interactive {
+                    assert_eq!(case.id, CASES[count].id);
+                }
+                wire(case.op, case.reply)
+            };
+            eprintln!("COM10 RX {request:02X?}, reply {reply:02X?}");
             server.send(device, &reply[..2]).unwrap();
             std::thread::sleep(Duration::from_millis(10));
             server.send(device, &reply[2..]).unwrap();
             count += 1;
         }
-        if !interactive && count == CASES.len() {
+        if !interactive && count == CASES.len() + 5 {
             break;
         }
         std::thread::sleep(Duration::from_millis(3));
@@ -117,7 +175,9 @@ fn peer(ready: std::sync::mpsc::Sender<()>, interactive: bool) {
     server.disconnect(device).unwrap();
     assert!(pending.is_empty());
     if !interactive {
-        assert_eq!(count, CASES.len());
+        assert_eq!(count, CASES.len() + 5);
+        assert_eq!(running, None);
+        assert!(!reject_once);
     }
 }
 #[test]
@@ -155,6 +215,99 @@ fn gh3220_pair() {
                 break;
             }
             assert!(Instant::now() < until, "{} {:?}", q.id, status.phase);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    // First verify the peer on this same live connection through the preceding queries.
+    let rx = app.subscribe(EventFilter::all());
+    for (cmd, expected, goal) in [
+        (
+            Gh3220Command::RegWrite {
+                addr: 0x1234,
+                values: vec![0xabcd],
+            },
+            wire(3, &[1, 1, 0x12, 0x34, 0xab, 0xcd]),
+            TypedPhase::SentWithoutReply,
+        ),
+        (
+            Gh3220Command::RegRead {
+                addr: 0x1234,
+                count: 1,
+            },
+            wire(3, &[0, 1, 0x12, 0x34]),
+            TypedPhase::Matched,
+        ),
+    ] {
+        let preview = app.prepare_gh3220(binding, &cmd).unwrap();
+        assert_eq!(preview.bytes(), expected);
+        let request = app.submit_typed(preview).unwrap();
+        let write = goal == TypedPhase::SentWithoutReply;
+        let expected_rx = if write {
+            expected
+        } else {
+            [
+                wire(3, &[0, 1, 0x12, 0x35, 0xde, 0xad]),
+                wire(3, &[0, 1, 0x12, 0x34, 0xab, 0xcd]),
+            ]
+            .concat()
+        };
+        let mut actual = Vec::new();
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            app.pump();
+            for event in rx.try_iter() {
+                if let AppEvent::FrameReceived { device_id, frame } = event
+                    && device_id == device
+                    && frame.direction == Direction::Rx
+                {
+                    actual.extend(frame.raw);
+                }
+            }
+            let status = app.typed_status(binding).unwrap();
+            assert_eq!(request, status.request_id);
+            if status.phase == TypedPhase::Matched {
+                assert!(!write);
+                assert_eq!(status.value, Some(vec![0xab, 0xcd]));
+            }
+            if status.phase == goal && actual.len() >= expected_rx.len() {
+                assert_eq!(actual, expected_rx);
+                if write {
+                    assert!(status.value.is_none());
+                }
+                break;
+            }
+            assert!(Instant::now() < until, "{cmd:?}: {status:?}, {actual:02X?}");
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    for (op, code, goal) in [
+        (0, 1, TypedPhase::Rejected),
+        (0, 0, TypedPhase::Matched),
+        (1, 0, TypedPhase::Matched),
+    ] {
+        let cmd = if op == 0 {
+            Gh3220Command::Start {
+                slot_en: 0,
+                mask: 2,
+            }
+        } else {
+            Gh3220Command::Stop { mask: 2 }
+        };
+        let preview = app.prepare_gh3220(binding, &cmd).unwrap();
+        assert_eq!(preview.bytes(), wire(0x0c, &[op, 0, 0, 2, 0, 0, 0]));
+        let request = app.submit_typed(preview).unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            app.pump();
+            let status = app.typed_status(binding).unwrap();
+            assert_eq!(request, status.request_id);
+            if status.phase == goal {
+                assert_eq!(status.value, Some(vec![code]));
+                break;
+            }
+            assert!(Instant::now() < until, "{cmd:?}: {status:?}");
             std::thread::sleep(Duration::from_millis(3));
         }
         std::thread::sleep(Duration::from_millis(120));
