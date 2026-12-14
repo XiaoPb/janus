@@ -70,6 +70,7 @@ struct Pending {
     started: Instant,
     sampling_change: Option<Option<u32>>,
     factory_change: Option<bool>,
+    rpc_config_change: Option<Option<usize>>,
     request: TypedRequest,
     status: TypedStatus,
 }
@@ -108,6 +109,8 @@ pub(in crate::app_service) struct Transactions {
     gh3220_running: Option<u32>,
     factory_active: bool,
     factory_ready: Option<Instant>,
+    rpc_config_count: Option<usize>,
+    rpc_config_uncertain: bool,
 }
 fn denied() -> Error {
     Error::InvalidConfiguration("stale, unconfirmed or busy protocol request".into())
@@ -119,6 +122,9 @@ impl Transactions {
         self.gh3220_running = None;
         self.factory_active = false;
         self.factory_ready = None;
+        // Rebind invalidates the local workflow, not the device's partially
+        // loaded transfer. Require a fresh connection if it may still be open.
+        self.rpc_config_uncertain |= self.rpc_config_count.take().is_some();
     }
     pub(in crate::app_service) fn cancel(&mut self) {
         self.serial += 1;
@@ -134,10 +140,12 @@ impl Transactions {
         }
     }
     pub(in crate::app_service) fn before_external(&mut self) -> Result<(), Error> {
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.live() && p.elapsed() < p.request.timeout_ms)
+        if self.rpc_config_uncertain
+            || self.rpc_config_count.is_some()
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.live() && p.elapsed() < p.request.timeout_ms)
         {
             return Err(denied());
         }
@@ -200,6 +208,7 @@ impl Transactions {
             return;
         }
         if let Some(value) = p.request.matcher.rejection(message) {
+            self.rpc_config_uncertain |= p.rpc_config_change.is_some();
             p.status.value = Some(value);
             p.finish(TypedPhase::Rejected);
             return;
@@ -214,6 +223,9 @@ impl Transactions {
             };
             p.status.value = Some(reply.value);
             if phase == TypedPhase::Matched {
+                if let Some(next) = p.rpc_config_change {
+                    self.rpc_config_count = next;
+                }
                 if let Some(next) = p.sampling_change {
                     self.gh3220_running = next;
                 }
@@ -330,6 +342,50 @@ impl AppService {
         self.prepare_command(binding, command.id(), None, Some(command), None)
     }
 
+    pub fn gh_rpc_config_count(&self, binding: StreamBinding) -> Option<usize> {
+        if !self.can_prepare_gh_rpc(binding) {
+            return None;
+        }
+        let tx = &self.protocol_history(binding).ok()?.transactions;
+        if tx.rpc_config_uncertain {
+            return None;
+        }
+        tx.rpc_config_count
+    }
+
+    // None: regular command. Some(None): close the download sequence.
+    // Some(Some(n)): the next acknowledged number of staged register pairs.
+    fn validate_rpc_operation(
+        &self,
+        binding: StreamBinding,
+        command: &GhRpcCommand,
+    ) -> Result<Option<Option<usize>>, Error> {
+        use GhRpcCommand::*;
+        let tx = &self.protocol_history(binding)?.transactions;
+        if tx.rpc_config_uncertain {
+            return Err(Error::InvalidConfiguration(
+                "configuration transfer did not finish; reconnect the test peer".into(),
+            ));
+        }
+        match (command, tx.rpc_config_count) {
+            (DownloadBegin, None) => Ok(Some(Some(0))),
+            (RegList { regs }, Some(count))
+                if (1..=50).contains(&regs.len()) && count + regs.len() <= 300 =>
+            {
+                Ok(Some(Some(count + regs.len())))
+            }
+            (DownloadEnd, Some(1..=300)) => Ok(Some(None)),
+            (DownloadBegin | RegList { .. } | DownloadEnd, _) => Err(Error::InvalidConfiguration(
+                "configuration requires begin, validated batches (up to 300 pairs), then end"
+                    .into(),
+            )),
+            (_, Some(_)) => Err(Error::InvalidConfiguration(
+                "finish the configuration transfer before issuing other commands".into(),
+            )),
+            _ => Ok(None),
+        }
+    }
+
     pub fn prepare_gh_rpc(
         &mut self,
         binding: StreamBinding,
@@ -338,6 +394,7 @@ impl AppService {
         if !self.can_prepare_gh_rpc(binding) {
             return Err(denied());
         }
+        self.validate_rpc_operation(binding, command)?;
         self.prepare_command(binding, command.id(), None, None, Some(command))
     }
 
@@ -395,12 +452,14 @@ impl AppService {
     pub fn submit_typed(&mut self, ticket: TypedPreview) -> Result<RequestId, Error> {
         let b = ticket.binding;
         let profile = self.bound_profile(b)?;
+        let mut rpc_config_change = None;
         let expected = match (&ticket.gh3220, &ticket.gh_rpc) {
             (Some(command), None) if self.can_prepare_gh3220(b) => {
                 self.validate_gh3220_operation(b, command)?;
                 capabilities::preview_gh3220(&profile, command)
             }
             (None, Some(command)) if self.can_prepare_gh_rpc(b) => {
+                rpc_config_change = self.validate_rpc_operation(b, command)?;
                 capabilities::preview_gh_rpc(&profile, command, ticket.invoke)
             }
             (None, None) if b.protocol.id == "gh-uprotocol" => {
@@ -459,6 +518,7 @@ impl AppService {
                 Some(Gh3220Command::MptExit) => Some(false),
                 _ => None,
             },
+            rpc_config_change,
             request: ticket.request,
             status: TypedStatus {
                 id: ticket.id,
