@@ -13,3 +13,9 @@
 - UI 通过 builtin(id) 取得字段和双语名称。parse(id, pattern, mapping) 生成 Rule；纯文本传两个空串。Line 使用 SessionRegistry::open_config；Json 使用 SessionRegistry::open + NumericMapping。先验证完整草稿，失败不替换当前绑定；每个会话/代次单独解码。选择协议、预览和编辑不触发发送或写盘。
 - 保存根目录取自应用已生效的记录设置。function 是经过白名单校验的单一目录段，作为 `<记录目录>/<function>/*.csv` 的分类名，不能使用任意输入、接收通道名或 JSON 路径拼目录。文件命名、分段、防覆盖、写入错误与停止排空由 L2 负责，L1 不接触文件。表单声明不等于已开启录制。
 - 验证：`cargo test -p janus-protocols simple_schema` 覆盖四个默认声明打开、非法声明拒绝、映射/指针和越界项。实际 UI 绑定、录制文件及串口收发须独立验收。
+
+## 保存规则与本机验收
+
+录制复用 GH 的后台写入、分段、先同步再发布和不覆盖规则。CSV 编码 UTF-8、换行 CRLF，表头固定 `TimeMs,Field,Value,Text`：每个已解析字段一行，保留小数；只有文本的行数值填 0，数值行的文本列为空。键和值按 CSV 安全转义，非法或未匹配的配置行不落盘。切换绑定或录制起点前的半行不会混进新文件。路径为 `<记录目录>/<分类>/<分类>-<设备>-<协议>-<UTC时间>.csv`。四种分类是 PlainText、Delimited、Regex、JsonLines。JSON Lines 可在设备 Tab 试解、修改和应用指针及通道，旧 UART 草稿文件格式不保存 JSON 映射（当前仅为会话配置）。
+
+Windows COM9/COM10 实测四种模式各生成一个文件，共 11 行：Delimited 4、Regex 2、PlainText 3、JsonLines 2。包含无数据不建文件、旧半包不跨绑定、启动前/停止后不写、错误行不落盘和字符转义。Windows 正式界面另用分号、`1:temp,3:hum` 完成试解、绑定、显式录制和停止；COM10 实收 `read LF`，有效两行生成四个字段，写入 `temp=-1.5, hum=42, temp=7, hum=9`，无效行未保存。
