@@ -35,6 +35,37 @@ pub(super) fn controls(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) ->
     let w = |z, e| wf(app.language, z, e);
     let editor = &app.protocol_panel.live;
     let mut card = stack().gap_2();
+    let open = editor.show_declaration || editor.declaration.is_some();
+    let advanced = Button::new("yaml-advanced")
+        .ghost()
+        .label(if open {
+            w("收起高级选项", "Hide advanced options")
+        } else {
+            w("高级选项", "Advanced options")
+        })
+        .disabled(editor.declaration.is_some())
+        .on_click(cx.listener(|app, _, _, cx| {
+            let editor = &mut app.protocol_panel.live;
+            editor.invalidate();
+            editor.show_declaration = !editor.show_declaration;
+            cx.notify();
+        }));
+    card = card.child(
+        row()
+            .flex_wrap()
+            .child(hint(
+                if editor.declaration.is_some() {
+                    w("自定义声明", "Custom declaration")
+                } else {
+                    w("自动使用内置声明", "Using built-in declaration")
+                },
+                t,
+            ))
+            .child(advanced),
+    );
+    if !open {
+        return card;
+    }
     let mut line = row().flex_wrap().child(
         Button::new("yaml-file")
             .label(w("选择声明文件", "Choose YAML"))
@@ -100,6 +131,7 @@ pub(super) fn controls(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) ->
                     .label(w("使用内置声明", "Use built-in"))
                     .on_click(cx.listener(|app, _, _, cx| {
                         app.protocol_panel.live.declaration = None;
+                        app.protocol_panel.live.show_declaration = false;
                         app.protocol_panel.live.invalidate();
                         cx.notify();
                     })),
@@ -107,8 +139,6 @@ pub(super) fn controls(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) ->
         for msg in &p.warnings {
             card = card.child(hint(msg.clone(), t));
         }
-    } else {
-        line = line.child(hint(w("内置声明", "Built-in profile"), t));
     }
 
     card.child(line)

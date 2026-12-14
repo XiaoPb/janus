@@ -79,6 +79,27 @@ impl Desk {
             capture: Capture::default(),
         });
     }
+    /// An explicit rebind replaces this session's old view, not another device
+    /// or route. Its old preview, fields and output cannot cross generations.
+    fn rebound(&mut self, lease: Lease, title: String) {
+        self.clear_tickets();
+        if let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.lease.session == lease.session && t.lease.route == lease.route)
+        {
+            if tab.lease != lease {
+                tab.lease = lease;
+                tab.title = title;
+                tab.queries = Default::default();
+                tab.capture = Capture::default();
+            }
+            self.active = Some(tab.id);
+        } else {
+            self.open(lease, title);
+        }
+    }
+
     fn lookup(&mut self, id: u64) -> Option<&mut Tab> {
         self.tabs.iter_mut().find(|tab| tab.id == id)
     }
@@ -112,6 +133,26 @@ impl ProtocolPanel {
         self.live.desk.close(id);
     }
 }
+pub(super) fn open_after_binding(
+    app: &mut JanusApp,
+    binding: StreamBinding,
+    window: &mut Window,
+    cx: &mut Context<JanusApp>,
+) {
+    let Some(lease) = Lease::read(app, binding) else {
+        return;
+    };
+    let title = targets(app)
+        .into_iter()
+        .find_map(|(b, name)| (b == binding).then_some(name))
+        .unwrap_or_else(|| format!("#{}", binding.device_id));
+    let desk = &mut app.protocol_panel.live.desk;
+    desk.rebound(lease, title);
+    if let Some(tab) = desk.active.and_then(|id| desk.lookup(id)) {
+        commands::initialize(tab, window, cx);
+    }
+}
+
 pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
     let w = |z, e| wf(app.language, z, e);
     let mut card = panel(t)
@@ -547,6 +588,44 @@ mod tests {
         assert!(capture_root("Documents/../Next", Some(home), None).is_none());
         assert!(capture_root("Documents/Next", None, None).is_none());
     }
+    #[test]
+    fn successful_rebind_updates_one_tab_without_inheriting_device_drafts() {
+        let mut desk = Desk::default();
+        let service = janus_services::AppService::default();
+        let mut lease = Lease {
+            binding: StreamBinding {
+                device_id: 1,
+                transport: janus_services::TransportType::Serial,
+                generation: 1,
+                protocol: service.protocol_catalog()[0],
+            },
+            session: SessionKey {
+                session_id: 1,
+                epoch: 1,
+            },
+            route: "serial/rx".into(),
+        };
+        desk.rebound(lease.clone(), "COM1".into());
+        let first = desk.active.unwrap();
+        desk.tabs[0].capture.functions.insert(4);
+        desk.rebound(lease.clone(), "COM1".into());
+        assert_eq!(desk.active, Some(first));
+        assert!(desk.current().unwrap().capture.functions.contains(&4));
+        lease.binding.generation += 1;
+        lease.binding.protocol = service.protocol_catalog()[1];
+        desk.rebound(lease.clone(), "COM1".into());
+        assert_eq!(desk.tabs.len(), 1);
+        assert_eq!(desk.active, Some(first));
+        assert_eq!(desk.current().unwrap().lease, lease);
+        assert!(desk.current().unwrap().capture.functions.is_empty());
+
+        let mut other = lease;
+        other.session.epoch += 1;
+        desk.rebound(other, "COM1".into());
+        assert_eq!(desk.tabs.len(), 2);
+        assert_ne!(desk.active, Some(first));
+    }
+
     #[test]
     fn reuse_requires_exact_route_epoch_and_binding() {
         let mut d = Desk::default();

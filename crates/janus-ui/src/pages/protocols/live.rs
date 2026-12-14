@@ -97,6 +97,7 @@ mod workspace;
 pub(super) struct Editor {
     revision: u64,
     declaration: Option<declaration::Draft>,
+    show_declaration: bool,
     desk: workspace::Desk,
     by_function: bool,
     busy: bool,
@@ -130,6 +131,7 @@ impl Editor {
         Self {
             revision: 0,
             declaration: None,
+            show_declaration: false,
             desk: workspace::Desk::default(),
             by_function: false,
             busy: false,
@@ -164,6 +166,7 @@ impl Editor {
     }
     fn choose(&mut self, id: &'static str, w: &mut Window, cx: &mut Context<JanusApp>) {
         self.declaration = None;
+        self.show_declaration = false;
         self.id = id;
         self.invalidate();
         let (mut pattern, mut mapping) = if id == "line-regex" {
@@ -276,7 +279,13 @@ impl JanusApp {
             .is_some_and(|s| s.state == TransportState::Open)
             && self.service.stream_binding(b.device_id).ok() == Some(b)
     }
-    fn apply_protocol(&mut self, b: StreamBinding, reset: bool, cx: &Context<Self>) {
+    fn apply_protocol(
+        &mut self,
+        b: StreamBinding,
+        reset: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.binding_open(b) || self.protocol_panel.live.target != Some(b) {
             return;
         }
@@ -308,6 +317,7 @@ impl JanusApp {
                 e.id = next.protocol.id;
                 if reset {
                     e.declaration = None;
+                    e.show_declaration = false;
                 }
                 e.field = None;
                 e.applied.insert(
@@ -326,6 +336,9 @@ impl JanusApp {
                     v.plot_points.clear();
                 }
                 e.feedback = Some(wf(self.language, "已应用", "Applied").to_owned());
+                if !reset {
+                    workspace::open_after_binding(self, next, window, cx);
+                }
             }
         }
     }
@@ -527,9 +540,9 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
                 active.is_none()
                     || (reset && active.is_some_and(|b| b.protocol.id == "plain-text")),
             )
-            .on_click(cx.listener(move |app, _, _, cx| {
+            .on_click(cx.listener(move |app, _, window, cx| {
                 if let Some(b) = active {
-                    app.apply_protocol(b, reset, cx);
+                    app.apply_protocol(b, reset, window, cx);
                     cx.notify();
                 }
             }));
@@ -831,7 +844,7 @@ impl JanusApp {
             e.choose("line-delimited", w, cx);
             e.sample
                 .update(cx, |input, cx| input.set_value("1,2", w, cx));
-            self.apply_protocol(b, false, cx);
+            self.apply_protocol(b, false, w, cx);
             *step = 3;
         } else if *step == 3 {
             assert_eq!(b.protocol.id, "line-delimited");
