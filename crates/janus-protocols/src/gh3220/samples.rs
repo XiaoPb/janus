@@ -287,3 +287,25 @@ fn soft_agc_flag_is_only_metadata_for_compressed_non_ecg() {
         assert_eq!(row.fields.len(), 1);
     }
 }
+
+#[test]
+fn alternate_absolute_delta_packets_reseed_without_changing_layout() {
+    let seed = |frame, value| wire(0, 1, 3, &[frame, 0, 0, 0, value, 0]);
+    let delta = |frame| wire(0, 1, 1, &[frame, 2, 0, 5, 0]);
+    let mut d = Decoder::default();
+    let frames = d.push_decoded(&[seed(254, 20), delta(255), seed(0, 100), delta(1)].concat());
+    assert_eq!(
+        frames
+            .iter()
+            .map(|f| f.records[0].fields[0].1)
+            .collect::<Vec<_>>(),
+        [20., 25., 100., 105.]
+    );
+    assert_eq!(d.stats().lost_frames, 0);
+    // Different absolute bit between fragments of a *single* packet must fail.
+    let first = wire(0, 1, 0x0b, &[2, 0, 0]);
+    let last = wire(0, 1, 0x31, &[0, 22, 0]);
+    assert!(d.push_decoded(&first)[0].records.is_empty());
+    assert_eq!(d.push_decoded(&last)[0].kind, FrameKind::Malformed(11));
+    assert_eq!(d.push_decoded(&delta(2))[0].kind, FrameKind::Malformed(11));
+}
