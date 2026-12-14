@@ -1,11 +1,11 @@
 //! One persistent settings tab. Changes are staged until explicitly applied.
 mod appearance;
-mod system_accent;
 mod preferences;
 mod recipes;
 mod sharing;
 mod shortcuts;
 mod storage;
+mod system_accent;
 mod visual;
 use super::PageContext;
 use crate::{
