@@ -1,5 +1,6 @@
 //! One persistent settings tab. Changes are staged until explicitly applied.
 mod appearance;
+mod recipes;
 mod preferences;
 mod sharing;
 mod shortcuts;

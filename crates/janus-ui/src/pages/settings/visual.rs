@@ -874,25 +874,20 @@ fn custom(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
     let w = |a, b| word(en, a, b);
     let v = &p.state.draft;
     let mut presets = div().flex().flex_wrap().gap_2().py_2();
-    for (i, (label, theme, accent, bg)) in [
-        (w("浅色", "Light"), 1, 0, 0xf2f5fa),
-        (w("深色", "Dark"), 2, 0, 0x182331),
-        (w("深灰", "Slate"), 2, 9, 0x31363e),
-        (w("蓝色", "Blue"), 1, 0, 0xdfeeff),
-        (w("绿色", "Green"), 1, 1, 0xe1f4e9),
-        (w("紫色", "Purple"), 1, 2, 0xede7ff),
-        (w("琥珀", "Amber"), 1, 7, 0xfdf0dc),
-        (
-            w("自定义", "Custom"),
-            v.theme,
-            v.accent,
-            v.custom_background.unwrap_or(t.background),
-        ),
-        (w("高对比", "High contrast"), 2, 0, 0x000000),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (i, recipe) in recipes::all().iter().enumerate() {
+        let label = recipe.label(en);
+        let mut sample = v.clone();
+        recipe.stage(&mut sample);
+        let mode = crate::resolve_theme(
+            sample.theme_mode(),
+            if t.ink == Tokens::DARK.ink {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            },
+        );
+        let preview = sample.appearance_tokens(Tokens::for_theme(mode));
+        let bg = preview.background;
         presets =
             presets.child(
                 div()
@@ -901,33 +896,26 @@ fn custom(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
                     .flex_col()
                     .gap_1()
                     .child(
-                        div().h(px(26.)).bg(rgb(bg)).rounded_md().p_2().child(
-                            div()
-                                .h(px(5.))
-                                .w(px(43.))
-                                .bg(rgb(if i == 8 {
-                                    0xffffff
-                                } else if i == 7 {
-                                    v.accent_rgb()
-                                } else {
-                                    COLORS[accent]
-                                }))
-                                .rounded_md(),
-                        ),
+                        div()
+                            .h(px(26.))
+                            .bg(rgb(bg))
+                            .rounded_md()
+                            .border_2()
+                            .border_color(rgb(if sample == *v { t.accent } else { t.line }))
+                            .p_2()
+                            .child(
+                                div()
+                                    .h(px(5.))
+                                    .w(px(43.))
+                                    .bg(rgb(preview.accent))
+                                    .rounded_md(),
+                            ),
                     )
                     .child(Button::new(("preset", i)).outline().label(label).on_click(
                         cx.listener(move |app, _, _, cx| {
                             let p = &mut app.preferences;
                             let v = &mut p.state.draft;
-                            if i == 7 {
-                                v.custom_accent = Some(v.accent_rgb())
-                            } else {
-                                v.custom_accent = None;
-                                v.accent = accent;
-                            }
-                            v.contrast = i == 8;
-                            v.custom_background = (i != 8).then_some(bg);
-                            v.theme = theme;
+                            recipe.stage(v);
                             p.edits.clear(1);
                             p.edits.clear(2);
                             p.state.note = None;
