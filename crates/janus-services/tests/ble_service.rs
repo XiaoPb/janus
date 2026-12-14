@@ -723,10 +723,11 @@ fn protocol_csv_real_files_per_session_function_and_layout_without_a_plot() {
         for line in lines {
             let cells = line.split(',').collect::<Vec<_>>();
             assert_eq!(cells.len(), 136);
-            assert_eq!(cells[0], "");
+            assert!(cells.iter().all(|c| !c.is_empty()));
+            assert_eq!(cells[0], "0");
             if cells[1] == "0" {
                 assert_eq!(cells[6], "0");
-                assert_eq!(cells[2], "");
+                assert_eq!(cells[2], "0");
             }
             if cells[1] == "255" {
                 assert_eq!(cells[2], "4");

@@ -342,8 +342,10 @@ impl Worker {
             if i != 0 {
                 line.push(',')
             }
-            if let Some(v) = v {
-                line.push_str(&v.to_string())
+            // Missing numeric cells are zero only in exported data, not in Plot.
+            match v {
+                Some(v) => line.push_str(&v.to_string()),
+                None => line.push('0'),
             }
         }
         line.push_str("\r\n");

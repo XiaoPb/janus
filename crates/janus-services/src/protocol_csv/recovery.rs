@@ -63,7 +63,18 @@ pub fn recover_complete_rows(
             {
                 return Err(invalid());
             }
-            out.write_all(line.as_bytes())?;
+            // Normalize only the new copy. The source may predate zero filling.
+            for (i, cell) in body.split(',').enumerate() {
+                if i != 0 {
+                    out.write_all(b",")?;
+                }
+                out.write_all(if cell.is_empty() {
+                    b"0"
+                } else {
+                    cell.as_bytes()
+                })?;
+            }
+            out.write_all(b"\r\n")?;
             rows += 1;
         }
         if rows == 0 {

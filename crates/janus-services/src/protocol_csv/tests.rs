@@ -70,10 +70,14 @@ fn rpc_integer_round_trip_layout_and_crash_tail_salvage() {
     assert_eq!(cells.len(), 176);
     assert_eq!(cells[0], u64::MAX.to_string());
     assert_eq!(cells[1], u32::MAX.to_string());
-    assert_eq!(&cells[77..80], ["0", "-22", ""]);
+    assert_eq!(&cells[77..80], ["0", "-22", "0"]);
+    assert!(cells.iter().all(|c| !c.is_empty()));
     let partial = dir.join("input.csv.partial");
     let output = dir.join("recovered.csv");
-    let broken = format!("{original}123,2,");
+    // Older partials stay untouched, but new exports normalize blanks.
+    let legacy = original.replacen(",-22,0,", ",-22,,", 1);
+    assert_ne!(legacy, original);
+    let broken = format!("{legacy}123,2,");
     fs::write(&partial, &broken).unwrap();
     let plan = &p.functions.iter().find(|f| f.id == 1).unwrap().csv;
     assert_eq!(recover_complete_rows(&partial, &output, plan).unwrap(), 1);
