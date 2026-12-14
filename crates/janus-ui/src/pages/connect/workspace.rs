@@ -1100,6 +1100,17 @@ fn target_identity(detail: &str) -> &str {
         .map_or(detail, |(id, _)| id)
 }
 
+// Preserve Editor::new's tab order. The shared profile controls pair the editable
+// baud rate with its preset selector, even in the offline serial draft.
+fn landing_field_rows(kind: &str, target: usize) -> &'static [usize] {
+    match (kind, target) {
+        ("uart", _) | ("ble", 3) => &[],
+        ("ble", _) => &[1],    // timeout
+        ("tcp", _) => &[1, 2], // full address, then port / timeout
+        _ => &[2, 2],          // broker / port, client ID / keep alive
+    }
+}
+
 fn landing(
     ui: &DeviceWorkspace,
     preferences: &crate::pages::settings::Preferences,
@@ -1155,8 +1166,8 @@ fn landing(
             .border_color(rgb(t.line))
             .bg(rgb(t.surface))
             .rounded_lg()
-            .gap_3()
-            .p_3()
+            .gap(px(14.))
+            .p(px(16.))
             .min_w_0()
     };
     let compact = !ui.wide_ports;
@@ -1171,31 +1182,36 @@ fn landing(
             (!compact && !matches!(k, "uart" | "ble"))
                 .then(|| heading(tr(en, title), icon).mb_3().flex_shrink_0()),
         );
-    let mut bar = heading(list[en as usize], icon).child(div().flex_1());
+    let mut bar = heading(list[en as usize], icon)
+        .gap(px(12.))
+        .child(div().flex_1());
     let wide_ports = k == "uart" && ui.wide_ports;
     if k == "uart" && !l.empty {
         bar = bar.child(text(if en { "Enumerated" } else { "已枚举" }, t.ok));
     }
     if matches!(k, "uart" | "ble") {
-        bar = bar.child(pick(
-            k,
-            102,
-            if k == "uart" {
-                if l.empty {
-                    "重新扫描"
+        bar = bar.child(
+            pick(
+                k,
+                102,
+                if k == "uart" {
+                    if l.empty {
+                        "重新扫描"
+                    } else {
+                        "刷新端口"
+                    }
+                } else if l.scan {
+                    if en { "Pause scan" } else { "暂停扫描" }
+                } else if l.scan_paused() {
+                    if en { "Resume scan" } else { "继续扫描" }
                 } else {
-                    "刷新端口"
-                }
-            } else if l.scan {
-                if en { "Pause scan" } else { "暂停扫描" }
-            } else if l.scan_paused() {
-                if en { "Resume scan" } else { "继续扫描" }
-            } else {
-                "扫描设备"
-            },
-            busy,
-            cx,
-        ));
+                    "扫描设备"
+                },
+                busy,
+                cx,
+            )
+            .h(px(34.)),
+        );
     }
     let more = ui.expanded_examples.get(k).copied().unwrap_or(false);
     let mut examples = line().child(pick(
@@ -1218,7 +1234,7 @@ fn landing(
     }
     let mut page = card().flex_1().min_w(px(332.)).child(bar);
     if compact {
-        page = page.gap_2();
+        page = page.gap(px(12.));
     }
     if k == "ble" && l.scan_gen > 0 {
         page = page.child(text(l.scan_label(en), t.ink_muted));
@@ -1271,6 +1287,7 @@ fn landing(
         page = page.child(
             Input::new(e)
                 .aria_label(tr(en, "搜索名称、端口或地址"))
+                .h(px(34.))
                 .disabled(busy)
                 .cleanable(true),
         )
@@ -1335,11 +1352,6 @@ fn landing(
                     tr(en, "未选择串口 · 离线参数草稿 · 不建立连接"),
                     t.ink,
                 ));
-                for (caption, e) in &editor.values {
-                    page = page
-                        .child(text(tr(en, caption), t.ink_muted))
-                        .child(Input::new(e).aria_label(tr(en, caption)));
-                }
                 page = page.child(profile_form::editor_controls(
                     editor, k, l.selected, busy, en, cx,
                 ));
@@ -1468,7 +1480,7 @@ fn landing(
     }
     let target = &targets(k)[l.selected];
     let mut details = card()
-        .w(px(340.))
+        .w(px(394.))
         .flex_shrink_0()
         .child(
             heading(summary[en as usize], IconId::Settings)
@@ -1494,23 +1506,33 @@ fn landing(
     let editor = ui.editors.get(&(k, l.selected));
     let mut brief = None;
     if let Some(editor) = editor {
-        let mut fields = line();
-        for (label, e) in &editor.values {
-            fields = fields.child(
-                col()
-                    .w(px(if matches!(*label, "端口" | "超时 (s)" | "心跳 (s)") {
-                        92.
-                    } else {
-                        203.
-                    }))
-                    .child(text(tr(en, label), t.ink_muted))
-                    .child(Input::new(e).aria_label(tr(en, label)).disabled(busy)),
-            );
+        let mut remaining = editor.values.iter();
+        for &count in landing_field_rows(k, l.selected) {
+            let row = remaining.by_ref().take(count);
+            let mut fields = div().flex().w_full().gap(px(14.)).flex_shrink_0();
+            for (column, (label, e)) in row.enumerate() {
+                let caption = tr(en, label);
+                let mut field = col().min_w_0().flex_1().gap(px(6.));
+                if k == "mqtt" && column == 1 {
+                    field = field.flex_none().w(px(126.));
+                }
+                fields = fields.child(
+                    field.child(text(caption, t.ink_muted)).child(
+                        Input::new(e)
+                            .aria_label(caption)
+                            .disabled(busy)
+                            .w_full()
+                            .h(px(34.)),
+                    ),
+                );
+            }
+            details = details.child(fields);
         }
-        details = details.child(fields);
-        details = details.child(profile_form::editor_controls(
-            editor, k, l.selected, busy, en, cx,
-        ));
+        if k != "ble" || l.selected == 3 {
+            details = details.child(profile_form::editor_controls(
+                editor, k, l.selected, busy, en, cx,
+            ));
+        }
     } else {
         let p = configured_profile(k, l.selected, preferences);
         let summary = match k {
@@ -1633,6 +1655,7 @@ fn landing(
         )
         .with_variant(ButtonVariant::Primary)
     };
+    let action = action.h(px(34.));
     let configure = pick(
         k,
         105,
@@ -1643,7 +1666,8 @@ fn landing(
         },
         busy,
         cx,
-    );
+    )
+    .h(px(34.));
     let notice = (!target_failure && !msg.is_empty()).then(|| {
         text(
             tr(en, msg),
@@ -1656,10 +1680,11 @@ fn landing(
     });
     if let Some(brief) = brief {
         let strip = line()
+            .gap(px(12.))
             .flex_shrink_0()
             .bg(rgb(t.background))
             .rounded_md()
-            .p_2()
+            .p(px(12.))
             .child(text(tr(en, target.name), t.ink).font_weight(gpui_kit::FontWeight::SEMIBOLD))
             .child(text(brief, t.ink_muted).flex_1().min_w_0())
             .child(configure)
@@ -1682,7 +1707,7 @@ fn landing(
             .child(configure)
             .child(div().flex_1())
             .child(action);
-        details = details.gap_2();
+
         // Opening options must not make the user hunt below the results.
         return root
             .child(
@@ -1696,11 +1721,16 @@ fn landing(
             )
             .into_any_element();
     }
-    details = details
-        .child(line().child(configure))
-        .child(div().flex_1())
-        .children(notice)
-        .child(action.w_full());
+    details = details.child(div().flex_1()).children(notice).child(
+        line()
+            .flex_shrink_0()
+            .gap(px(14.))
+            .pt_3()
+            .border_t_1()
+            .border_color(rgb(t.line))
+            .child(configure)
+            .child(action.flex_1()),
+    );
     root.child(
         div()
             .flex_grow(1.)
@@ -3514,6 +3544,16 @@ mod defaults_tests {
             assert_eq!(land.selected, 1);
         }
         assert!(tr(true, targets("mqtt")[2].failure.unwrap()).contains("No credentials sent"));
+    }
+
+    #[test]
+    fn connection_fields_keep_the_endpoint_and_numeric_fields_grouped() {
+        assert_eq!(landing_field_rows("tcp", 0), &[1, 2]);
+        assert_eq!(landing_field_rows("tcp", 1), &[1, 2]);
+        assert_eq!(landing_field_rows("mqtt", 0), &[2, 2]);
+        assert_eq!(landing_field_rows("ble", 0), &[1]);
+        assert!(landing_field_rows("ble", 3).is_empty());
+        assert!(landing_field_rows("uart", 0).is_empty());
     }
 
     #[test]
