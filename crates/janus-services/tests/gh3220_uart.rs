@@ -73,6 +73,116 @@ fn port(name: &str) -> ConnectParams {
         ..Default::default()
     }
 }
+// Independent legacy examples, not the production encoder. Peer accepts these
+// precise fixtures only; they do not assert support by any particular firmware.
+struct Vector {
+    cmd: Gh3220Command,
+    op: u8,
+    tx: &'static [u8],
+    rx: &'static [u8],
+}
+fn extra() -> Vec<Vector> {
+    use Gh3220Command::*;
+    vec![
+        Vector {
+            cmd: LoadRegList {
+                regs: vec![(0x1234, 0x5678), (0x9abc, 0xfedc)],
+            },
+            op: 0xa1,
+            tx: &[52, 18, 120, 86, 188, 154, 220, 254],
+            rx: &[0],
+        },
+        Vector {
+            cmd: RegRead {
+                addr: 0x1234,
+                count: 1,
+            },
+            op: 3,
+            tx: &[0, 1, 18, 52],
+            rx: &[0, 1, 18, 52, 86, 120],
+        },
+        Vector {
+            cmd: WorkMode {
+                mode: 1,
+                mask: 0x42,
+            },
+            op: 0x10,
+            tx: &[1, 66, 0, 0, 0],
+            rx: &[0],
+        },
+        Vector {
+            cmd: SwitchSlotFunc {
+                slot: 1,
+                extra: 0,
+                mask: 2,
+                on: true,
+            },
+            op: 0x1c,
+            tx: &[1, 0, 2, 0, 0, 0, 0],
+            rx: &[0],
+        },
+        Vector {
+            cmd: FifoThr { thr: 0x1234 },
+            op: 0x12,
+            tx: &[18, 52],
+            rx: &[0],
+        },
+        Vector {
+            cmd: ReportEvent { mask: 1 },
+            op: 0x13,
+            tx: &[0, 1],
+            rx: &[0],
+        },
+        Vector {
+            cmd: ChipCtrl { ctrl: 0xc2 },
+            op: 0x17,
+            tx: &[0xc2],
+            rx: &[0],
+        },
+        Vector {
+            cmd: PackageTest { data: vec![12, 45] },
+            op: 5,
+            tx: &[2, 12, 45],
+            rx: &[12, 45],
+        },
+        Vector {
+            cmd: MptEnter,
+            op: 0x10,
+            tx: &[7],
+            rx: &[0],
+        },
+        Vector {
+            cmd: MptStart { item: 3 },
+            op: 0x80,
+            tx: &[3],
+            rx: &[0],
+        },
+        Vector {
+            cmd: MptStatus,
+            op: 0x83,
+            tx: &[0],
+            rx: &[3, 1],
+        },
+        Vector {
+            cmd: MptResult,
+            op: 0x81,
+            tx: &[0],
+            rx: &[3, 1, 10, 12],
+        },
+        Vector {
+            cmd: MptStop,
+            op: 0x82,
+            tx: &[0],
+            rx: &[0],
+        },
+        Vector {
+            cmd: MptExit,
+            op: 0x10,
+            tx: &[3],
+            rx: &[0],
+        },
+    ]
+}
 fn peer(ready: std::sync::mpsc::Sender<()>, interactive: bool) {
     let mut server = AppService::new();
     let rx = server.subscribe(EventFilter::all());
@@ -80,6 +190,8 @@ fn peer(ready: std::sync::mpsc::Sender<()>, interactive: bool) {
     ready.send(()).unwrap();
     let mut pending = Vec::new();
     let mut count = 0;
+    let mut factory = false;
+    let mut item = None;
     let mut running = None;
     let mut reject_once = !interactive;
     let mut bank = std::collections::BTreeMap::new();
@@ -150,6 +262,39 @@ fn peer(ready: std::sync::mpsc::Sender<()>, interactive: bool) {
                     }
                     _ => panic!("unexpected register request {request:02X?}"),
                 }
+            } else if let Some(vector) = extra()
+                .into_iter()
+                .find(|v| v.op == request[2] && v.tx == payload)
+            {
+                match (vector.op, payload) {
+                    (0xa1, pairs) => {
+                        for pair in pairs.as_chunks::<4>().0 {
+                            bank.insert((pair[1], pair[0]), [pair[3], pair[2]]);
+                        }
+                    }
+                    (0x10, [7]) => {
+                        assert!(!factory && running.is_none());
+                        factory = true;
+                    }
+                    (0x10, [3]) => {
+                        assert!(factory && item.is_none());
+                        factory = false;
+                    }
+                    (0x80, [v]) => {
+                        assert!(factory && item.is_none());
+                        item = Some(*v);
+                    }
+                    (0x81 | 0x83, _) => {
+                        assert!(factory);
+                        assert_eq!(item, Some(3));
+                    }
+                    (0x82, _) => {
+                        assert!(factory);
+                        assert_eq!(item.take(), Some(3));
+                    }
+                    _ => {}
+                }
+                wire(vector.op, vector.rx)
             } else {
                 let case = CASES
                     .iter()
@@ -166,7 +311,7 @@ fn peer(ready: std::sync::mpsc::Sender<()>, interactive: bool) {
             server.send(device, &reply[2..]).unwrap();
             count += 1;
         }
-        if !interactive && count == CASES.len() + 5 {
+        if !interactive && count == CASES.len() + 5 + extra().len() {
             break;
         }
         std::thread::sleep(Duration::from_millis(3));
@@ -175,9 +320,10 @@ fn peer(ready: std::sync::mpsc::Sender<()>, interactive: bool) {
     server.disconnect(device).unwrap();
     assert!(pending.is_empty());
     if !interactive {
-        assert_eq!(count, CASES.len() + 5);
+        assert_eq!(count, CASES.len() + 5 + extra().len());
         assert_eq!(running, None);
         assert!(!reject_once);
+        assert!(!factory);
     }
 }
 #[test]
@@ -305,9 +451,38 @@ fn gh3220_pair() {
             assert_eq!(request, status.request_id);
             if status.phase == goal {
                 assert_eq!(status.value, Some(vec![code]));
+                assert_eq!(
+                    app.gh3220_started_mask(binding),
+                    (op == 0 && code == 0).then_some(2)
+                );
                 break;
             }
             assert!(Instant::now() < until, "{cmd:?}: {status:?}");
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    for v in extra() {
+        let preview = app.prepare_gh3220(binding, &v.cmd).unwrap();
+        assert_eq!(preview.bytes(), wire(v.op, v.tx));
+        let request = app.submit_typed(preview).unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            app.pump();
+            let status = app.typed_status(binding).unwrap();
+            assert_eq!(request, status.request_id);
+            if v.op == 0x82 && status.phase == TypedPhase::SentWithoutReply {
+                break;
+            }
+            if status.phase == TypedPhase::Matched {
+                assert_ne!(v.op, 0x82);
+                assert_eq!(
+                    status.value.as_deref(),
+                    Some(if v.op == 3 { &v.rx[4..] } else { v.rx })
+                );
+                break;
+            }
+            assert!(Instant::now() < until, "{:?}: {status:?}", v.cmd);
             std::thread::sleep(Duration::from_millis(3));
         }
         std::thread::sleep(Duration::from_millis(120));
