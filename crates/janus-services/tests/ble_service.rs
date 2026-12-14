@@ -703,7 +703,7 @@ fn protocol_csv_real_files_per_session_function_and_layout_without_a_plot() {
     assert_eq!((sa.error, sb.error), (None, None));
     assert_eq!(
         (sa.queued, sa.written, sa.synced, sa.files.len()),
-        (5, 5, 5, 4)
+        (5, 5, 5, 5)
     );
     assert_eq!(
         (sb.queued, sb.written, sb.synced, sb.files.len()),
@@ -736,7 +736,7 @@ fn protocol_csv_real_files_per_session_function_and_layout_without_a_plot() {
     }
     frames.sort();
     assert_eq!(frames, [0, 2, 3, 7, 255]);
-    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 5);
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 6);
     let raw = app.unbind_protocol(a).unwrap();
     assert!(app.start_protocol_csv(a, &root, &[1]).is_err());
     assert_eq!(raw.protocol.id, "raw");

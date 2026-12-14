@@ -193,10 +193,27 @@ impl Sink {
             return;
         }
         let (id, layout) = match event {
-            StructuredEvent::GhSample(s) => (s.function_id, s.header.channel_mask as u64),
+            StructuredEvent::GhSample(s) => (
+                s.function_id,
+                u64::from(s.header.channel_mask)|(u64::from(s.header.data_type)<<32)
+             // Splice sequence and final-fragment bits are not layout changes.
+             |(u64::from(s.header.package_type & !0x38)<<40),
+            ),
             StructuredEvent::RpcSample(s) => {
                 let Some(id) = s.id else { return };
-                (id, s.rawdata.len() as u64)
+                (
+                    id,
+                    u64::from_le_bytes([
+                        s.rawdata.len() as u8,
+                        s.ipd_pa.len() as u8,
+                        s.gs.len() as u8,
+                        s.flags.len() as u8,
+                        s.algo.len() as u8,
+                        s.agc_info.len() as u8,
+                        u8::from(s.timestamp.is_some()),
+                        u8::from(s.slot_cfg.is_some()),
+                    ]),
+                )
             }
             _ => return,
         };
@@ -298,7 +315,10 @@ impl Worker {
         {
             let mut next = 1;
             if let Some(old) = self.open.remove(&row.id) {
-                next = old.segment + 1;
+                next = old
+                    .segment
+                    .checked_add(1)
+                    .ok_or_else(|| io::Error::other("CSV segment exhausted"))?;
                 old.publish(&self.state)?;
             }
             if self.state.lock().unwrap().files.len() + self.open.len() >= MAX_FILES {
