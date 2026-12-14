@@ -117,12 +117,9 @@ pages:
         label_en: "Load register table"
         capability: "gh3220.load_reg_list"
         wire: "A1"
-        state: "unavailable"
-        note: "设备状态变更未开放。"
-        note_en: "Device changes are disabled."
+        state: "device_action"
         controls:
-          - {id: "file_path", widget: "input", label: "寄存器文件", label_en: "Register file", bind: "file_path", format: "path"}
-          - {id: "regs", widget: "read_only", label: "地址和值", label_en: "Address/value pairs", bind: "regs", format: "list"}
+          - {id: "regs", widget: "input", label: "地址=值（十六进制，逗号分隔）", label_en: "Address=value (hex, comma separated)", bind: "regs", format: "list"}
           - {id: "action", widget: "button", label: "加载", label_en: "Load"}
   - id: "sampling"
     title: "采样"
@@ -181,9 +178,7 @@ pages:
         label_en: "Switch slot function"
         capability: "gh3220.switch_slot_func"
         wire: "1C"
-        state: "unavailable"
-        note: "设备状态变更未开放。"
-        note_en: "Device changes are disabled."
+        state: "device_action"
         controls:
           - {id: "slot", widget: "input", label: "槽位", label_en: "Slot", bind: "slot", format: "u8"}
           - {id: "extra", widget: "input", label: "附加值", label_en: "Extra", bind: "extra", format: "hex8"}
@@ -198,9 +193,7 @@ pages:
         label_en: "FIFO threshold"
         capability: "gh3220.fifo_thr"
         wire: "12"
-        state: "unavailable"
-        note: "设备状态变更未开放。"
-        note_en: "Device changes are disabled."
+        state: "device_action"
         controls:
           - {id: "thr", widget: "input", label: "阈值", label_en: "Threshold", bind: "thr", format: "u16"}
           - {id: "action", widget: "button", label: "设置", label_en: "Set"}
@@ -247,28 +240,37 @@ pages:
         label_en: "Chip control"
         capability: "gh3220.chip_ctrl"
         wire: "17"
-        state: "unavailable"
-        note: "设备状态变更未开放。"
-        note_en: "Device changes are disabled."
+        state: "device_action"
         controls:
           - {id: "ctrl", widget: "select", label: "操作", label_en: "Operation", bind: "ctrl", format: "u8", options: [
               {value: 195, label: "唤醒", label_en: "Wake"},
               {value: 196, label: "休眠", label_en: "Sleep"},
               {value: 194, label: "软复位", label_en: "Soft reset"},
               {value: 90, label: "硬复位", label_en: "Hard reset"},
-              {value: 91, label: "接收复位", label_en: "RX reset"},
             ]}
           - {id: "action", widget: "button", label: "执行", label_en: "Run"}
       - id: "report_event"
-        label: "事件上报掩码"
+        label: "事件上报"
         label_en: "Event reporting"
         capability: "gh3220.report_event"
         wire: "13"
-        state: "unavailable"
-        note: "设备状态变更未开放。"
-        note_en: "Device changes are disabled."
+        state: "device_action"
         controls:
-          - {id: "mask", widget: "input", label: "事件掩码", label_en: "Event mask", bind: "mask", format: "hex16"}
+          - {id: "mask", widget: "combobox", label: "事件", label_en: "Events", bind: "mask", format: "hex16", options: [
+              {value: 0, label: "芯片唤醒", label_en: "Chip wakeup"},
+              {value: 1, label: "心电导联接上", label_en: "ECG lead on"},
+              {value: 2, label: "心电导联断开", label_en: "ECG lead off"},
+              {value: 4, label: "ADC 采样完成", label_en: "ADC sampling done"},
+              {value: 5, label: "FIFO 阈值中断", label_en: "FIFO watermark"},
+              {value: 6, label: "FIFO 满", label_en: "FIFO full"},
+              {value: 8, label: "调谐失败", label_en: "Tuning failed"},
+              {value: 9, label: "调谐完成", label_en: "Tuning done"},
+              {value: 10, label: "佩戴上", label_en: "Wear on"},
+              {value: 11, label: "摘下", label_en: "Wear off"},
+              {value: 12, label: "槽位超时", label_en: "Slot timeout"},
+              {value: 13, label: "采样率错误", label_en: "Sample rate error"},
+              {value: 14, label: "芯片复位", label_en: "Chip reset"},
+            ]}
           - {id: "action", widget: "button", label: "设置", label_en: "Set"}
   - id: "diagnostics"
     title: "诊断"

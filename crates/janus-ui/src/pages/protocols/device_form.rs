@@ -1,0 +1,119 @@
+use super::*;
+use janus_services::Gh3220Command;
+
+pub(super) fn allowed(r: &CommandRow, p: &Profile, gate: bool, started: Option<u32>) -> bool {
+    gate && r.state == RowState::DeviceAction
+        && p.protocol == "gh-uprotocol"
+        && p.commands
+            .iter()
+            .any(|spec| Some(&spec.id) == r.capability.as_ref())
+        && (started.is_none()
+            || matches!(
+                r.id.as_str(),
+                "report_event" | "switch_slot_func" | "fifo_thr"
+            ))
+}
+fn batch(raw: &str) -> Option<Vec<(u16, u16)>> {
+    let regs = raw
+        .trim()
+        .split([',', '，', ';', '；', '\n'])
+        .take(51)
+        .map(|pair| {
+            let (a, v) = pair.split_once('=')?;
+            Some((register_form::word(a)?, register_form::word(v)?))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (1..=50).contains(&regs.len()).then_some(regs)
+}
+fn events(ids: &[u8]) -> Option<u16> {
+    ids.iter().try_fold(0u16, |mask, id| match id {
+        0..=2 | 4..=6 | 8..=14 => Some(mask | (1 << id)),
+        _ => None,
+    })
+}
+pub(super) fn draft(
+    q: &Queries,
+    r: &CommandRow,
+    en: bool,
+    cx: &Context<JanusApp>,
+    resolve: impl FnOnce(&[u8]) -> Option<u32>,
+) -> Result<Gh3220Command, String> {
+    let invalid = || {
+        tr(
+            en,
+            "请检查参数范围或功能选择",
+            "Check the value range and function selection",
+        )
+    };
+    let ids = |name: &str| {
+        q.functions
+            .get(&format!("{}.{}", r.id, name))
+            .map_or(&[][..], Vec::as_slice)
+    };
+    let text = |name: &str| {
+        q.inputs
+            .get(&format!("{}.{}", r.id, name))
+            .map(|i| i.read(cx).value().to_string())
+            .unwrap_or_default()
+    };
+    let option = |name: &str| {
+        r.controls
+            .iter()
+            .find(|c| c.id == name)
+            .and_then(|c| {
+                q.choice(r, c)
+                    .filter(|n| c.options.iter().any(|o| o.value == *n))
+            })
+            .and_then(|n| u8::try_from(n).ok())
+            .ok_or_else(invalid)
+    };
+    Ok(match r.id.as_str() {
+        "load_reg_list" => Gh3220Command::LoadRegList {
+            regs: batch(&text("regs")).ok_or_else(|| {
+                tr(
+                    en,
+                    "请输入 1–50 组十六进制地址和值，如 1234=ABCD,1235=0001",
+                    "Use 1–50 hexadecimal pairs, e.g. 1234=ABCD,1235=0001",
+                )
+            })?,
+        },
+        "chip_ctrl" => Gh3220Command::ChipCtrl {
+            ctrl: option("ctrl")?,
+        },
+        "report_event" => Gh3220Command::ReportEvent {
+            mask: events(ids("mask")).ok_or_else(invalid)?,
+        },
+        "fifo_thr" => Gh3220Command::FifoThr {
+            thr: text("thr").trim().parse::<u16>().map_err(|_| invalid())?,
+        },
+        "switch_slot_func" => Gh3220Command::SwitchSlotFunc {
+            slot: text("slot").trim().parse::<u8>().map_err(|_| invalid())?,
+            extra: register_form::word(&text("extra"))
+                .and_then(|v| v.try_into().ok())
+                .ok_or_else(invalid)?,
+            mask: resolve(ids("func_mask"))
+                .filter(|v| *v != 0)
+                .ok_or_else(invalid)?,
+            on: option("on")? == 1,
+        },
+        _ => return Err(invalid()),
+    })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn lists_are_atomic_and_bounded() {
+        assert_eq!(
+            batch("0x1234=abcd，1235=0"),
+            Some(vec![(0x1234, 0xabcd), (0x1235, 0)])
+        );
+        assert!(batch("1234=1,2=10000").is_none());
+        assert!(batch(&["31=2"; 51].join(",")).is_none());
+        assert_eq!(events(&[0, 4, 14]), Some(0x4011));
+        assert_eq!(events(&[]), Some(0));
+        for n in [3, 7, 15, 255] {
+            assert_eq!(events(&[n]), None);
+        }
+    }
+}

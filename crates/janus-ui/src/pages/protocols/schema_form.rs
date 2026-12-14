@@ -2,6 +2,8 @@
 //! profile; wire labels, free text and file paths are never interpreted as commands.
 use super::*;
 use gpui_kit::{Anchor, component::popover::Popover};
+#[path = "device_form.rs"]
+mod device_form;
 #[path = "function_picker.rs"]
 mod function_picker;
 #[path = "register_form.rs"]
@@ -83,6 +85,11 @@ pub(in crate::pages::protocols::live::workspace) fn initialize(
                 });
                 if r.state == RowState::Register && c.id == "count" {
                     state.update(cx, |input, cx| input.set_value("1", win, cx));
+                }
+                if r.state == RowState::DeviceAction
+                    && matches!(c.id.as_str(), "slot" | "extra" | "thr")
+                {
+                    state.update(cx, |input, cx| input.set_value("0", win, cx));
                 }
                 cx.subscribe_in(&state, win, move |app, _, event: &InputEvent, _, cx| {
                     if matches!(event, InputEvent::Change)
@@ -195,7 +202,8 @@ fn activate(
     let gate = app.service.can_prepare_gh3220(b);
     let started = app.service.gh3220_started_mask(b);
     let register = register_form::allowed(r, &profile, gate)
-        || sampling_form::allowed(r, &profile, gate, started);
+        || sampling_form::allowed(r, &profile, gate, started)
+        || device_form::allowed(r, &profile, gate, started);
     let en = app.language == Language::English;
     let Some(tab) = app.protocol_panel.live.desk.lookup(id) else {
         return;
@@ -208,7 +216,11 @@ fn activate(
         q.reset();
         q.focus = Some(&r.id);
         let prepared = if register {
-            let draft = if r.state == RowState::Sampling {
+            let draft = if r.state == RowState::DeviceAction {
+                device_form::draft(q, r, en, cx, |ids| {
+                    app.service.protocol_function_mask(b, ids).ok()
+                })
+            } else if r.state == RowState::Sampling {
                 sampling_form::draft(q, r, en, started, |ids| {
                     app.service.protocol_function_mask(b, ids).ok()
                 })
@@ -276,6 +288,7 @@ impl Form<'_> {
         let ident = format!("schema-{id}-{}-{k}", binding.generation);
         if c.widget == Widget::Combobox
             && (c.options_from.as_deref() == Some("protocol_functions")
+                || (r.state == RowState::DeviceAction && r.id == "report_event")
                 || (r.state == RowState::Sampling && c.id == "slot_en"))
         {
             return field.child(function_picker::picker(self.tab, r, c, self.en, cx));
@@ -383,11 +396,18 @@ impl Form<'_> {
         let binding = self.tab.lease.binding;
         let q = &self.tab.queries;
         let register = register_form::allowed(r, self.p, self.register_allowed)
-            || sampling_form::allowed(r, self.p, self.register_allowed, self.started);
+            || sampling_form::allowed(r, self.p, self.register_allowed, self.started)
+            || device_form::allowed(r, self.p, self.register_allowed, self.started);
         let enabled = register || q.eligible(r, self.p);
         let mut middle = row().flex_1().flex_wrap().min_w(px(144.));
         let mut actions = row().flex_wrap().justify_end();
-        let note = if !enabled && r.state == RowState::Sampling {
+        let note = if !enabled && r.state == RowState::DeviceAction {
+            Some(tr(
+                self.en,
+                "当前连接、采样状态或配置不允许此操作",
+                "Check connection, sampling state and profile.",
+            ))
+        } else if !enabled && r.state == RowState::Sampling {
             Some(tr(
                 self.en,
                 "请检查当前连接、采样状态和可用功能",

@@ -62,6 +62,7 @@ pub enum RowState {
     Preview,
     Register,
     Sampling,
+    DeviceAction,
     Unavailable,
     Receive,
     Local,
@@ -274,6 +275,55 @@ impl WorkspaceSchema {
                     .count();
                 if row.state == RowState::Receive && buttons != 0 {
                     return Err(fail("Receive-only rows cannot declare a button"));
+                }
+                if row.state == RowState::DeviceAction {
+                    let valid = match (row.id.as_str(), row.controls.as_slice()) {
+                        ("load_reg_list", [table, _]) => {
+                            table.widget == Widget::Input && table.id == "regs"
+                        }
+                        ("chip_ctrl", [ctrl, _]) => {
+                            ctrl.widget == Widget::Select
+                                && ctrl.id == "ctrl"
+                                && ctrl.options.iter().map(|o| o.value).eq([195, 196, 194, 90])
+                        }
+                        ("fifo_thr", [thr, _]) => thr.widget == Widget::Input && thr.id == "thr",
+                        ("report_event", [mask, _]) => {
+                            mask.widget == Widget::Combobox
+                                && mask.id == "mask"
+                                && mask
+                                    .options
+                                    .iter()
+                                    .map(|o| o.value)
+                                    .eq([0, 1, 2, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14])
+                        }
+                        ("switch_slot_func", [slot, extra, func, on, _]) => {
+                            slot.widget == Widget::Input
+                                && slot.id == "slot"
+                                && extra.widget == Widget::Input
+                                && extra.id == "extra"
+                                && func.id == "func_mask"
+                                && func.options_from.as_deref() == Some("protocol_functions")
+                                && on.widget == Widget::Select
+                                && on.id == "on"
+                                && on.options.iter().map(|o| o.value).eq([1, 0])
+                        }
+                        _ => false,
+                    };
+                    if chip != Chip::Gh3220
+                        || !valid
+                        || row
+                            .capability
+                            .as_deref()
+                            .and_then(|v| v.strip_prefix("gh3220."))
+                            != Some(row.id.as_str())
+                        || buttons != 1
+                        || !row
+                            .controls
+                            .last()
+                            .is_some_and(|c| c.widget == Widget::Button)
+                    {
+                        return Err(fail("Unexpected device operation or control layout"));
+                    }
                 }
                 if row.state == RowState::Sampling {
                     let fields = &row.controls;

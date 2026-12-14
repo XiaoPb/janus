@@ -74,6 +74,7 @@ pub(super) struct Picker {
     binding: StreamBinding,
     app: WeakEntity<JanusApp>,
     selected: Vec<u8>,
+    events: bool,
     slots: Option<&'static [command_schema::Choice]>,
     en: bool,
 }
@@ -93,7 +94,9 @@ pub(super) fn picker(
         .unwrap_or_default();
     Picker {
         id: tab.id,
-        slots: (r.state == RowState::Sampling && c.id == "slot_en").then_some(c.options.as_slice()),
+        events: r.id == "report_event",
+        slots: (r.id == "report_event" || (r.state == RowState::Sampling && c.id == "slot_en"))
+            .then_some(c.options.as_slice()),
         field,
         page: tab.queries.page,
         binding: tab.lease.binding,
@@ -111,6 +114,7 @@ impl RenderOnce for Picker {
             binding,
             app,
             selected,
+            events,
             slots,
             en,
         } = self;
@@ -166,8 +170,9 @@ impl RenderOnce for Picker {
                             }) else {
                                 return;
                             };
-                            let valid = if slots.is_some() {
-                                ids.iter().all(|id| *id < 8)
+                            let valid = if let Some(opts) = slots {
+                                ids.iter()
+                                    .all(|id| opts.iter().any(|o| o.value == u32::from(*id)))
                             } else {
                                 app.service
                                     .protocol_function_mask(tab.lease.binding, &ids)
@@ -198,12 +203,16 @@ impl RenderOnce for Picker {
                 .cleanable(true)
                 .highlight_matches(true)
                 .disabled(catalog.is_empty())
-                .placeholder(if slots.is_some() {
+                .placeholder(if events {
+                    tr(en, "关闭事件上报", "Disable event reporting")
+                } else if slots.is_some() {
                     tr(en, "默认槽位", "Default slots")
                 } else {
                     tr(en, "可选协议功能", "Protocol functions")
                 })
-                .search_placeholder(if slots.is_some() {
+                .search_placeholder(if events {
+                    tr(en, "搜索事件", "Search events")
+                } else if slots.is_some() {
                     tr(en, "搜索槽位", "Search slots")
                 } else {
                     tr(en, "搜索协议功能", "Search protocol functions")

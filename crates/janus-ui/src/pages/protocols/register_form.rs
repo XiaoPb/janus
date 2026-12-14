@@ -14,7 +14,7 @@ pub(super) fn allowed(r: &CommandRow, p: &Profile, session: bool) -> bool {
             .any(|cmd| Some(&cmd.id) == r.capability.as_ref())
 }
 
-fn word(text: &str) -> Option<u16> {
+pub(super) fn word(text: &str) -> Option<u16> {
     let s = text.trim();
     let s = s
         .strip_prefix("0x")
