@@ -11,7 +11,7 @@ mod visual;
 use super::PageContext;
 use crate::{
     JanusApp, Route,
-    ui::{Tokens, card, kv_row},
+    ui::{Tokens, kv_row},
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -372,18 +372,6 @@ fn editor(this: &mut JanusApp, window: &mut Window, cx: &mut Context<JanusApp>) 
     .detach();
     this.preferences.path = Some(input);
     cx.notify();
-}
-fn row(t: &Tokens, title: &'static str, controls: impl IntoElement) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .py_1()
-        .border_b_1()
-        .border_color(rgb(t.line))
-        .child(div().text_sm().child(title))
-        .child(controls)
 }
 fn note(t: &Tokens, s: impl Into<SharedString>) -> Div {
     let text: SharedString = s.into();

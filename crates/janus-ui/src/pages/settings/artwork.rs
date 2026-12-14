@@ -166,17 +166,24 @@ fn choose(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
     })
     .detach();
 }
+#[inline(never)]
 pub(super) fn panel(p: &Preferences, en: bool, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
     let w = |z, e| visual::word(en, z, e);
     let s = p.state.draft.artwork.as_ref();
     let image = p.image_for(&p.state.draft);
-    let mut controls = div().flex().items_center().gap_2().child(
-        Button::new("art-open")
-            .outline()
-            .label(w("浏览", "Browse"))
-            .disabled(p.artwork.pending)
-            .on_click(cx.listener(|app, _, _, cx| choose(app, cx))),
-    );
+    let mut controls = div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .justify_end()
+        .gap_2()
+        .child(
+            Button::new("art-open")
+                .outline()
+                .label(w("浏览", "Browse"))
+                .disabled(p.artwork.pending)
+                .on_click(cx.listener(|app, _, _, cx| choose(app, cx))),
+        );
     if s.is_some() || p.artwork.pending {
         controls = controls.child(
             Button::new("art-clear")
@@ -190,11 +197,18 @@ pub(super) fn panel(p: &Preferences, en: bool, t: Tokens, cx: &mut Context<Janus
                 })),
         );
     }
-    let mut body = div().flex().flex_col().gap_1().child(row(
+    let heading = visual::field(
         &t,
+        crate::components::app_icon::IconId::OpenFolder,
         w("工作区背景图片", "Workspace image"),
+        "",
         controls,
-    ));
+    )
+    .border_b(px(0.));
+    if s.is_none() && !p.artwork.pending && !p.artwork.failed {
+        return heading;
+    }
+    let mut body = div().flex().flex_col().min_w_0().flex_1().gap_2().pb_2();
     if p.artwork.pending {
         body = body.child(note(&t, w("正在载入…", "Loading…")))
     } else if p.artwork.failed || (s.is_some() && image.is_none()) {
@@ -252,17 +266,23 @@ pub(super) fn panel(p: &Preferences, en: bool, t: Tokens, cx: &mut Context<Janus
             )
             .disabled(if up { opacity >= 100 } else { opacity <= 5 })
         };
-        body = body.child(row(
-            &t,
-            w("图片不透明度", "Image opacity"),
+        body = body.child(
             div()
                 .flex()
                 .items_center()
+                .justify_between()
                 .gap_2()
-                .child(step(false, cx))
-                .child(format!("{opacity}%"))
-                .child(step(true, cx)),
-        ));
+                .child(note(&t, w("图片不透明度", "Image opacity")))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(step(false, cx))
+                        .child(format!("{opacity}%"))
+                        .child(step(true, cx)),
+                ),
+        );
         if p.state.draft.contrast {
             body = body.child(note(
                 &t,
@@ -270,7 +290,14 @@ pub(super) fn panel(p: &Preferences, en: bool, t: Tokens, cx: &mut Context<Janus
             ))
         }
     }
-    card(&t, None, body.into_any_element())
+    // Inset the preview by the same icon and gap used by the field above.
+    div().flex().flex_col().flex_none().child(heading).child(
+        div()
+            .flex()
+            .gap_2()
+            .child(div().w(px(16.)).flex_none())
+            .child(body),
+    )
 }
 
 #[cfg(test)]
