@@ -48,7 +48,7 @@ fn finish(m: &Monitor) -> ProtocolCsvStatus {
 fn rpc_integer_round_trip_layout_and_crash_tail_salvage() {
     let dir = temp("rpc");
     let p = profile();
-    let (mut sink, m) = Sink::start(&dir, binding(), p.clone(), &[1]).unwrap();
+    let (mut sink, m) = Sink::start(&dir, binding(), p.clone(), &[1], "").unwrap();
     sink.offer(&StructuredEvent::RpcSample(Sample::default()), 0);
     sink.offer(&row(u32::MAX), 0);
     let mut change = row(0);
@@ -131,7 +131,7 @@ fn saturated_channel_closes_at_first_gap_and_never_blocks() {
 #[test]
 fn file_in_place_of_root_reports_failure_without_publish() {
     let dir = temp("failed");
-    let (mut sink, m) = Sink::start(&dir, binding(), profile(), &[1]).unwrap();
+    let (mut sink, m) = Sink::start(&dir, binding(), profile(), &[1], "").unwrap();
     fs::remove_dir(&dir).unwrap();
     File::create_new(&dir).unwrap();
     sink.offer(&row(7), 0);
@@ -156,7 +156,7 @@ fn absolute_delta_and_fragment_flags_do_not_change_layout() {
 #[test]
 fn late_collision_is_publication_failure_not_an_invented_gap() {
     let dir = temp("publish");
-    let (mut sink, m) = Sink::start(&dir, binding(), profile(), &[1]).unwrap();
+    let (mut sink, m) = Sink::start(&dir, binding(), profile(), &[1], "").unwrap();
     sink.offer(&row(5), 0);
     let start = Instant::now();
     while m.status().written == 0 {
@@ -192,7 +192,7 @@ fn late_collision_is_publication_failure_not_an_invented_gap() {
 fn settings_and_function_directories_are_lazy() {
     let parent = temp("settings");
     let root = parent.join("Documents").join("Janus");
-    let (mut sink, m) = Sink::start(&root, binding(), profile(), &[1, 2]).unwrap();
+    let (mut sink, m) = Sink::start(&root, binding(), profile(), &[1, 2], "").unwrap();
     assert_eq!(m.status().root, root);
     assert!(!root.exists());
     sink.offer(&StructuredEvent::RpcSample(Sample::default()), 0);

@@ -669,8 +669,10 @@ fn protocol_csv_real_files_per_session_function_and_layout_without_a_plot() {
     let (send, a) = notify_binding(&mut app);
     let (other, b) = notify_binding(&mut app);
     assert!(app.start_protocol_csv(a, &root, &[249]).is_err());
-    app.start_protocol_csv(a, &root, &[1, 2]).unwrap();
-    app.start_protocol_csv(b, &root, &[1]).unwrap();
+    app.start_named_protocol_csv(a, &root, &[1, 2], "GH3220_Nordic")
+        .unwrap();
+    app.start_named_protocol_csv(b, &root, &[1], "Test_B")
+        .unwrap();
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     assert!(app.unbind_protocol(a).is_err());
     assert!(app.bind_protocol(a, "plain-text", 1, None).is_err());
@@ -711,8 +713,23 @@ fn protocol_csv_real_files_per_session_function_and_layout_without_a_plot() {
     );
     assert_eq!(sa.by_function[&1], 4);
     assert_eq!(sa.by_function[&2], 1);
+    assert!(
+        sb.files[0]
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("HR-Test_B-GH-uProtocol-")
+    );
     let mut frames = vec![];
     for path in &sa.files {
+        assert!(
+            path.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("-GH3220_Nordic-GH-uProtocol-")
+        );
         assert!(!sb.files.contains(path));
         let data = std::fs::read_to_string(path).unwrap();
         let mut lines = data.lines();

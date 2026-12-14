@@ -106,6 +106,7 @@ impl Sink {
         binding: StreamBinding,
         profile: Arc<Profile>,
         selected: &[u8],
+        display_name: &str,
     ) -> io::Result<(Self, Monitor)> {
         naming::validate_root(root)?;
         if selected.is_empty()
@@ -141,6 +142,7 @@ impl Sink {
         };
         let (tx, rx) = flume::bounded(MAX_ROWS);
         let worker = Worker {
+            device: naming::device_key(display_name, binding.device_id),
             root: root.into(),
             headers,
             binding,
@@ -322,6 +324,7 @@ impl Segment {
     }
 }
 struct Worker {
+    device: naming::DeviceKey,
     root: PathBuf,
     headers: BTreeMap<u8, (String, String)>,
     binding: StreamBinding,
@@ -366,12 +369,11 @@ impl Worker {
                 return Err(io::Error::other("segment limit"));
             }
             let (name, header) = &self.headers[&row.id];
-            let r = naming::reserve(
+            let r = naming::reserve_named(
                 &self.root,
                 self.start,
-                self.binding.device_id,
+                &self.device,
                 self.binding.protocol.id,
-                row.id,
                 name,
                 next,
             )?;

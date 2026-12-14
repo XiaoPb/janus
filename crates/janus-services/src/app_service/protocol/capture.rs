@@ -42,6 +42,17 @@ impl AppService {
         root: &Path,
         functions: &[u8],
     ) -> Result<(), Error> {
+        self.start_named_protocol_csv(binding, root, functions, "")
+    }
+
+    /// Supply the device name, not a decorated tab title or transport address.
+    pub fn start_named_protocol_csv(
+        &mut self,
+        binding: StreamBinding,
+        root: &Path,
+        functions: &[u8],
+        display_name: &str,
+    ) -> Result<(), Error> {
         self.require_idle_csv(binding.device_id)?;
         let profile = self.bound_profile(binding)?;
         if !self
@@ -51,7 +62,7 @@ impl AppService {
         {
             return Err(Error::Disconnected(binding.device_id));
         }
-        let (sink, monitor) = Sink::start(root, binding, profile, functions)
+        let (sink, monitor) = Sink::start(root, binding, profile, functions, display_name)
             .map_err(|e| Error::Operation(format!("CSV start failed: {:?}", e.kind())))?;
         self.checked_stream(binding)?.history.csv = Some(sink);
         self.csv_monitors

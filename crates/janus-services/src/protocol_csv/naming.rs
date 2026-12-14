@@ -201,7 +201,70 @@ pub fn reserve(
     start_unix_ms: u64,
     device_id: u64,
     protocol: &str,
-    function_id: u8,
+    _function_id: u8,
+    function_key: &str,
+    first_segment: u32,
+) -> io::Result<Reservation> {
+    reserve_named(
+        root,
+        start_unix_ms,
+        &device_key("", device_id),
+        protocol,
+        function_key,
+        first_segment,
+    )
+}
+
+// Only sanitized, bounded device names cross onto the writer thread.
+pub(super) struct DeviceKey(String);
+pub(super) fn device_key(display: &str, id: u64) -> DeviceKey {
+    let fallback = || DeviceKey(format!("Device{id:02}"));
+    if display.len() > 512 {
+        return fallback();
+    }
+    let mut name = display.trim();
+    for marker in [" · ", " | ", " (", " [", " #", " @ "] {
+        name = name.split(marker).next().unwrap_or_default().trim();
+    }
+    if let Some((base, number)) = name.rsplit_once('#')
+        && !number.is_empty()
+        && number.bytes().all(|c| c.is_ascii_digit())
+    {
+        name = base.trim();
+    }
+    let lower = name.to_ascii_lowercase();
+    if ["uid", "uuid", "mac", "bluetoothle", "\\\\"]
+        .iter()
+        .any(|p| lower.starts_with(*p))
+        || name.contains([':', '@'])
+        || name.parse::<std::net::IpAddr>().is_ok()
+        || name
+            .split(|c: char| !c.is_ascii_hexdigit() && !matches!(c, '-' | '.' | '_' | ' '))
+            .any(|s| s.bytes().filter(u8::is_ascii_hexdigit).count() >= 12)
+    {
+        return fallback();
+    }
+    let mut out = String::new();
+    for c in name.chars().take(48) {
+        if c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ' ') {
+            out.push(c)
+        } else if !out.ends_with('_') {
+            out.push('_')
+        }
+    }
+    let out = out.trim_matches([' ', '-', '_', '.']);
+    if out.is_empty() {
+        fallback()
+    } else {
+        DeviceKey(out.into())
+    }
+}
+
+pub(super) fn reserve_named(
+    root: &Path,
+    start_unix_ms: u64,
+    device: &DeviceKey,
+    protocol: &str,
     function_key: &str,
     first_segment: u32,
 ) -> io::Result<Reservation> {
@@ -216,10 +279,22 @@ pub fn reserve(
     let stamp = timestamp(start_unix_ms)?;
     let key = function_key.to_ascii_uppercase();
     let directory = root.join(&key);
-    let protocol = protocol.to_ascii_lowercase();
-    let prefix = format!("{stamp}_dev{device_id:02}_{protocol}_f{function_id:02}-{key}");
+    let protocol = match protocol.to_ascii_lowercase().as_str() {
+        "gh-uprotocol" => "GH-uProtocol",
+        "gh-rpc" => "GH-RPC",
+        _ => return Err(invalid("unknown CSV protocol")),
+    };
+    let prefix = format!("{key}-{}-{protocol}-{stamp}", device.0);
+    let filename = |segment: u32| {
+        if segment == 1 {
+            format!("{prefix}.csv")
+        } else {
+            format!("{prefix}-s{segment:04}.csv")
+        }
+    };
     if directory
-        .join(format!("{prefix}_s{first_segment:04}.csv.partial"))
+        .join(filename(first_segment))
+        .with_extension("csv.partial")
         .to_string_lossy()
         .encode_utf16()
         .count()
@@ -229,7 +304,7 @@ pub fn reserve(
     }
     let _handles = walk(&directory, true)?;
     for segment in first_segment..=first_segment.saturating_add(999) {
-        let final_path = directory.join(format!("{prefix}_s{segment:04}.csv"));
+        let final_path = directory.join(filename(segment));
         let partial_path = final_path.with_extension("csv.partial");
         if partial_path.to_string_lossy().encode_utf16().count() > 259 {
             return Err(invalid("CSV path exceeds Windows path budget"));
@@ -338,6 +413,39 @@ mod tests {
     }
 
     #[test]
+    fn device_names_preserve_labels_hide_ids_and_share_collision_sequence() {
+        let dir = Temp::new();
+        let make = |id, name| {
+            reserve_named(&dir.0, 0, &device_key(name, id), "gh-uprotocol", "HR", 1).unwrap()
+        };
+        let a = make(1, "GH3220_Nordic #2");
+        let b = make(7, "GH3220_Nordic (AA:BB:CC:DD:EE:FF)");
+        assert!(
+            a.final_path
+                .ends_with("HR-GH3220_Nordic-GH-uProtocol-19700101T000000000Z.csv")
+        );
+        assert!(
+            b.final_path
+                .ends_with("HR-GH3220_Nordic-GH-uProtocol-19700101T000000000Z-s0002.csv")
+        );
+        assert_eq!(device_key("\u{6d4b}\u{8bd5} #9", 3).0, "\u{6d4b}\u{8bd5}");
+        assert_eq!(device_key("a/b?c", 3).0, "a_b_c");
+        assert_eq!(device_key(&"z".repeat(90), 3).0.len(), 48);
+        for bad in [
+            "",
+            "AA:BB:CC:DD:EE:FF",
+            "AA-BB-CC-DD-EE-FF",
+            "aabbccddeeff",
+            "UID:1234",
+            "192.168.0.1",
+            "bd1270c4-3e07-4f1e-907a-75406d4124c4",
+            "../../",
+        ] {
+            assert_eq!(device_key(bad, 3).0, "Device03");
+        }
+    }
+
+    #[test]
     fn utc_boundary_dates() {
         assert_eq!(timestamp(0).unwrap(), "19700101T000000000Z");
         assert_eq!(timestamp(951_782_400_123).unwrap(), "20000229T000000123Z");
@@ -382,7 +490,7 @@ mod tests {
         assert_eq!(a.final_path.parent().unwrap(), dir.0.join("HR"));
         assert!(
             a.final_path
-                .ends_with("19700101T000000000Z_dev03_gh-uprotocol_f01-HR_s0001.csv")
+                .ends_with("HR-Device03-GH-uProtocol-19700101T000000000Z.csv")
         );
         a.file.write_all(b"complete").unwrap();
         a.file.sync_all().unwrap();
@@ -417,7 +525,7 @@ mod tests {
         drop(a.file);
         assert!(
             a.final_path
-                .ends_with("19700101T000000001Z_dev123_gh-rpc_f16-CAP_CFG_s4294967295.csv")
+                .ends_with("CAP_CFG-Device123-GH-RPC-19700101T000000001Z-s4294967295.csv")
         );
         assert_eq!(last().unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         assert!(publish(&a.partial_path, &dir.0.join("other.csv")).is_err());
