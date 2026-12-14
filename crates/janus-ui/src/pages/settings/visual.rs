@@ -393,6 +393,31 @@ fn switch(
     knob.child(div().size(px(14.)).rounded_full().bg(rgb(0xffffff)))
         .into_any_element()
 }
+// Both views edit the same draft. Label the projected provider explicitly
+// until Apply updates the snapshot used by the shell (including contrast).
+fn material_status(applied: &Values, draft: &Values, en: bool) -> (&'static str, &'static str) {
+    use crate::theme::material::resolve;
+    let current = resolve(applied.material, applied.contrast);
+    let requested = resolve(draft.material, draft.contrast);
+    let label = if requested != current {
+        word(en, "窗口材质 · 待应用", "Material · After Apply")
+    } else {
+        word(en, "窗口材质 · 当前", "Material · Current")
+    };
+    (label, requested.description(en))
+}
+
+fn material_field(p: &Preferences, t: Tokens, en: bool, cx: &mut Cx<'_>) -> Div {
+    let (label, description) = material_status(p.applied(), &p.state.draft, en);
+    field(
+        &t,
+        IconId::WindowMaximize,
+        label,
+        description,
+        appearance::picker(true, p, en, cx),
+    )
+}
+
 #[inline(never)]
 pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &mut Cx<'_>) -> Div {
     let v = &p.state.draft;
@@ -441,13 +466,7 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
         ))
         .child(strip)
         .child(palette(v, en, t, cx))
-        .child(field(
-            &t,
-            IconId::WindowMaximize,
-            w("窗口材质", "Window material"),
-            crate::theme::material::resolve(v.material, v.contrast).description(en),
-            appearance::picker(true, p, en, cx),
-        ));
+        .child(material_field(p, t, en, cx));
     let size = div()
         .flex()
         .items_center()
@@ -971,6 +990,34 @@ fn custom(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
         .child(group(&t).child(presets))
         .child(caption(w("自定义 · 颜色与背景","Custom colors and background")))
         .child(group(&t).child(colors).child(help(&t,w("不透明度仅混合应用内底色，不影响系统窗口。高对比时使用默认底色。","Opacity blends the app background only. High contrast uses the default background.")))
-        .child(field(&t,IconId::WindowMaximize,w("窗口材质","Material"),w("不可用时回退纯色。","Solid fallback."),appearance::picker(true,p,en,cx)))
+        .child(material_field(p,t,en,cx))
         .child(field(&t,IconId::Contrast,w("高对比度","High contrast"),w("增强文字与边框对比度。","Increase text and border contrast."),switch(w("高对比度","High contrast"),v.contrast,t,|d|d.contrast = !d.contrast,cx))))
+}
+
+#[cfg(test)]
+mod material_tests {
+    use super::{Values, material_status};
+
+    #[test]
+    fn material_status_tracks_apply_and_contrast_without_claiming_native_support() {
+        let solid = Values::default();
+        let mut draft = solid.clone();
+        draft.material = 4;
+        let (title, hint) = material_status(&solid, &draft, true);
+        assert!(title.contains("After Apply") && hint.contains("In-app Glass"));
+        let glass = draft.clone();
+        let (title, hint) = material_status(&glass, &draft, false);
+        assert!(title.contains("当前") && hint.contains("应用内玻璃"));
+        draft.contrast = true;
+        let (title, hint) = material_status(&glass, &draft, false);
+        assert!(title.contains("待应用") && hint.contains("高对比度"));
+        draft.contrast = false;
+        for index in 1..=3 {
+            draft.material = index;
+            let (title, hint) = material_status(&glass, &draft, true);
+            assert!(title.contains("After Apply") && hint.contains("Composition unverified"));
+            let (title, hint) = material_status(&draft, &draft, false);
+            assert!(title.contains("当前") && hint.contains("透明合成") && hint.contains("纯色"));
+        }
+    }
 }
