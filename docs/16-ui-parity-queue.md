@@ -314,3 +314,13 @@
 - `5ef913a` 以当前字体和语言实际测量全部模块标签的常规、半粗字重，并计入图标、空隙、焦点边框、拖动条和标题区避让。最小值为默认展开宽度，拖动最大为其两倍；折叠仍为 56 px 图标栏，展开恢复上次拖宽。原 R5.4 的 220 px 固定展开宽度不再适用。
 - 实窗 880×560、150% DPI：中文 137、英文 142 逻辑像素，英文拖过上限到 284，收起再展开仍为 284，继续向左拖过最小值回到 142。24 px 字号的同一窗口切换中英文后重新测量，标签和标题均可读；不将大字号页面其他区域计入本项验收。只留新版 Mock 预览。
 - 实窗证据 `parity-53-rail/en/Janus-rail-{min,max,compact,reopened}-dark.png`、`parity-53-rail/zh/Janus-rail-min-light.png`、`parity-53-rail-fixtures/max-en/Janus-rail-font24-{en,zh}.png`，EXE SHA-256 `6C5BAE1AD3755CC6E6F1B3AF6143930E356F5F4C5EB9F029E3E250F531EF5BA5`。323 项离线测试通过、2 项真实硬件跳过，Clippy、格式、图标检查、中英文各 78 个 Mock 视图通过。其他 UI、字体和绘图边界仍按队列验证。
+
+
+### 2026-12-14 09:47（UTC+8）｜Arke 外观位置对齐与功能复验
+
+- 按用户要求实操 Arke（源码 `588f3303`）：外观中「背景质感」为有图标主行；「背景色调」直接缩进在同卡下面，没有第二图标，右侧下拉和材质对齐。实点跟随强调色、侧栏与文件区同色，最后恢复原来的 Mica Alt／默认；没有更改系统壁纸、透明度或其他 Arke 设置。参考 `crates/app/src/workspace/settings_panel/appearance.rs`、`workspace/look.rs`、`crates/ui/src/theme.rs`。
+- Janus `875df98` 将材质与色调分开，保留默认、跟随强调色、与工作区同底色、预设和自定义；限制原始 RGB 的色差，内容层更浅、功能内容仍不透明。保留 Apply/Discard/Save，无隐式改变已保存偏好。按 09:44 补充，`29c3b83` 把背景色调移到背景质感卡片的缩进子行，无独立图标及间隔线。说“共用底色”，不承诺系统合成时两侧逐像素相同。
+- 实窗中英、1024×720 与 880×560、150%。轻色选同底色后保存，隔离 v1/rev1、Mica Alt 与 workspace 色调在不同 PID 重启后保留；深色跟随强调色，草稿阶段外壳不变，Apply 后色调生效。应用高对比抑制色调并回退纯色，保留所选项。独立 Astra 复核。最终 EXE SHA-256 `B13C9772793CB47DEB742B2918C4D37FE8A72B83ED04D7BFBC88E71C94763E0B`。331 项通过、2 项硬件跳过，严格 Clippy、格式、Tabler、双语各 78 个隐藏 Mock 通过。留唯一新版预览在外观页。实拍 `parity-54-arke-final/preview/Janus-tint-workspace-restart.png`、`en-dark/Janus-tint-accent-dark.png`。
+- 字体：合成 COM3、Consolas、界面 18，隔离 10/20/24 终端字号逐一拍摄（`parity-54-font-{10,20,24}/uart-ready.png`，5ef913a）。独立复核 10 px 旧版笔画缺失，新 27 行字形完整，行距 15/28/34 px。仅覆盖当前机的截图 DPI、字体及 Mock 路径。
+- 绘图 `d86eb32`：两图 880×560 选区复用图例，去掉重复统计，主图与概览可见。AccX 偏移 20 点（200 ms）使 ΔY 从 1.412 到 1.534 g，AccY/AccZ 不变，ADC 图仍独立。设置 `f815e05`：实窗中英文提示失败、原件未覆盖及草稿保留，备份哈希相同，成功写 v1/rev1 后提示消失。证据 `parity-54-usability/{plot,recovery}`。这两项为旧中间构建独立实拍验证，不代替全矩阵。
+- TH-01 `7a41bcd` 新增六套内嵌深浅变体和 Schema/解析校验，仅资源合同，尚未接入选择器或偏好 v2 迁移。矩阵仍 58 个场景局部通过、57 个部分；继续完整对比度与迁移、协议多路、录制回放及适用场景。
