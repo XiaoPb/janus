@@ -38,7 +38,8 @@ pub use commands::{CommandPreview, ProtocolCommand};
 mod protocol;
 pub use protocol::{
     GH_DEFAULT_FPS, GH_FRAME_ID, GhBatch, GhFrame, GhGroup, ProtocolConfig, ProtocolRecord,
-    ProtocolSnapshot, ProtocolSummary, gh_field_label, preview_protocol,
+    ProtocolSnapshot, ProtocolSummary, TypedPhase, TypedPreview, TypedStatus, gh_field_label,
+    preview_protocol,
 };
 fn is_line(id: &str) -> bool {
     matches!(
@@ -206,6 +207,9 @@ impl PlainStream {
                     {
                         sink.offer(&event, time_ms);
                     }
+                    self.history
+                        .transactions
+                        .observe(&route, packet.timestamp, &event);
                     self.history.event(&route, time_ms, event);
                 });
                 return;
@@ -280,6 +284,7 @@ pub struct AppService {
     pipeline: PlotPipeline,
     recordings: HashMap<DeviceId, crate::recorder::Recorder>,
     recording_epoch: u64,
+    retired_queries: std::collections::VecDeque<(StreamBinding, TypedStatus)>,
     csv_monitors: HashMap<DeviceId, crate::protocol_csv::Monitor>,
     pub(crate) mqtt_views: crate::mqtt_workspace::Views,
     mqtt_sessions: HashMap<DeviceId, mqtt_service::Actor>,
@@ -309,6 +314,7 @@ impl AppService {
             pipeline: PlotPipeline::default(),
             recordings: HashMap::new(),
             recording_epoch: 0,
+            retired_queries: Default::default(),
             csv_monitors: HashMap::new(),
             mqtt_views: Default::default(),
             mqtt_sessions: HashMap::new(),
@@ -532,7 +538,14 @@ impl AppService {
                 });
                 Ok(())
             }
-            ServiceMode::Hardware => self.devices.send(device_id, data),
+            ServiceMode::Hardware => {
+                if let Some(Connection::Hardware { stream, .. }) =
+                    self.connections.get_mut(&device_id)
+                {
+                    stream.history.transactions.before_external()?;
+                }
+                self.devices.send(device_id, data)
+            }
         }
     }
 
@@ -568,6 +581,10 @@ impl AppService {
 
     pub fn clear_plot(&mut self, device_id: DeviceId) -> Result<u64, Error> {
         self.require_idle_csv(device_id)?;
+        self.retire_query(device_id);
+        self.reset_plot(device_id)
+    }
+    fn reset_plot(&mut self, device_id: DeviceId) -> Result<u64, Error> {
         let connection = self
             .connections
             .get_mut(&device_id)
@@ -625,6 +642,12 @@ impl AppService {
         key: crate::SessionKey,
         request: crate::SendRequest,
     ) -> Result<crate::RequestId, Error> {
+        if self.session_key(key.session_id) == Some(key)
+            && let Some(Connection::Hardware { stream, .. }) =
+                self.connections.get_mut(&key.session_id)
+        {
+            stream.history.transactions.before_external()?;
+        }
         self.devices.send_request(key, request)
     }
 
@@ -667,6 +690,7 @@ impl AppService {
         };
         match event {
             DeviceEvent::Transport(session, sequence, event) => {
+                stream.history.transactions.transport(session, &event);
                 if stream.source == "mqtt" {
                     self.mqtt_views.observe(session, sequence, &event);
                     self.handle_mqtt_event(session, &event);
@@ -712,6 +736,7 @@ impl AppService {
             }
             DeviceEvent::Disconnected { reason } => {
                 self.pipeline.remove_stream(stream.source, device_id);
+                self.retire_query(device_id);
                 let _ = self.stop_recording(device_id);
                 self.connections.remove(&device_id);
                 self.event_bus
@@ -729,6 +754,7 @@ impl AppService {
                 if let Some(mut sink) = stream.history.csv.take() {
                     sink.stop(Some("Transport gap"));
                 }
+                stream.history.transactions.cancel();
                 stream.history.gap();
                 stream.history.error();
                 self.event_bus.publish(AppEvent::Error { device_id, error });

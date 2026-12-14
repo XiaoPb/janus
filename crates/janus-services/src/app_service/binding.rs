@@ -104,14 +104,17 @@ impl AppService {
         protocol: &'static ProtocolDescriptor,
     ) -> Result<StreamBinding, Error> {
         self.require_idle_csv(expected.device_id)?;
+        self.checked_stream(expected)?;
+        self.retire_query(expected.device_id);
         let stream = self.checked_stream(expected)?;
         if !is_line(stream.protocol.id) || !is_line(protocol.id) {
             stream.partial = false;
         }
+        stream.history.profile = None;
         stream.codec = codec;
         stream.protocol = protocol;
         stream.key = None;
-        self.clear_plot(expected.device_id)?;
+        self.reset_plot(expected.device_id)?;
         self.stream_binding(expected.device_id)
     }
 

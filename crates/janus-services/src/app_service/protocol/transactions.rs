@@ -1,0 +1,441 @@
+//! Explicit typed queries. A transport write is never a matched device reply.
+use super::*;
+use crate::{RequestId, SessionKey, TransportEvent, TransportState};
+use janus_protocols::{
+    capabilities::{self, TypedRequest},
+    session::{BinaryMessage, StructuredEvent},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TypedPhase {
+    Queued,
+    Transmitted,
+    Matched,
+    Failed,
+    TimedOut,
+    Cancelled,
+}
+#[derive(Clone, Debug)]
+pub struct TypedStatus {
+    pub id: String,
+    pub request_id: RequestId,
+    pub phase: TypedPhase,
+    pub elapsed_ms: u64,
+    pub value: Option<Vec<u8>>,
+}
+#[derive(Clone, Debug)]
+pub struct TypedPreview {
+    binding: StreamBinding,
+    session: SessionKey,
+    route: String,
+    revision: u64,
+    owner: Arc<AtomicU64>,
+    issued: Instant,
+    serial: u64,
+    id: String,
+    kind: Option<u8>,
+    invoke: u8,
+    request: TypedRequest,
+}
+impl TypedPreview {
+    pub fn bytes(&self) -> &[u8] {
+        &self.request.bytes
+    }
+    pub fn binding(&self) -> StreamBinding {
+        self.binding
+    }
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    pub fn route(&self) -> &str {
+        &self.route
+    }
+    pub fn timeout_ms(&self) -> u64 {
+        self.request.timeout_ms
+    }
+}
+struct Pending {
+    session: SessionKey,
+    route: String,
+    started: Instant,
+    request: TypedRequest,
+    status: TypedStatus,
+}
+impl Pending {
+    fn live(&self) -> bool {
+        matches!(
+            self.status.phase,
+            TypedPhase::Queued | TypedPhase::Transmitted
+        )
+    }
+    fn elapsed(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+    fn status(&self) -> TypedStatus {
+        let mut s = self.status.clone();
+        if self.live() {
+            s.elapsed_ms = self.elapsed();
+            if s.elapsed_ms >= self.request.timeout_ms {
+                s.phase = TypedPhase::TimedOut;
+                s.elapsed_ms = self.request.timeout_ms;
+            }
+        }
+        s
+    }
+    fn finish(&mut self, phase: TypedPhase) {
+        self.status.elapsed_ms = self.elapsed();
+        self.status.phase = phase
+    }
+}
+#[derive(Default)]
+pub(in crate::app_service) struct Transactions {
+    serial: u64,
+    invoke: u8,
+    pending: Option<Pending>,
+    blocked: bool,
+}
+fn denied() -> Error {
+    Error::InvalidConfiguration("stale, unconfirmed or busy protocol request".into())
+}
+impl Transactions {
+    pub(super) fn reset(&mut self) {
+        self.cancel();
+        self.pending = None;
+    }
+    pub(in crate::app_service) fn cancel(&mut self) {
+        self.serial += 1;
+        if let Some(p) = &mut self.pending
+            && p.live()
+        {
+            self.blocked = true;
+            if p.status().phase == TypedPhase::TimedOut {
+                p.finish(TypedPhase::TimedOut)
+            } else {
+                p.finish(TypedPhase::Cancelled)
+            }
+        }
+    }
+    pub(in crate::app_service) fn before_external(&mut self) -> Result<(), Error> {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.live() && p.elapsed() < p.request.timeout_ms)
+        {
+            return Err(denied());
+        }
+        self.serial += 1;
+        Ok(())
+    }
+    pub(in crate::app_service) fn busy(&self) -> bool {
+        self.blocked || self.pending.as_ref().is_some_and(Pending::live)
+    }
+    pub(in crate::app_service) fn transport(&mut self, key: SessionKey, event: &TransportEvent) {
+        let Some(p) = &mut self.pending else { return };
+        if p.session != key || !p.live() {
+            return;
+        }
+        if p.status().phase == TypedPhase::TimedOut {
+            self.blocked = true;
+            p.finish(TypedPhase::TimedOut);
+            return;
+        }
+        match event {
+            TransportEvent::Data {
+                packet,
+                request_id: Some(id),
+            } if packet.direction == Direction::Tx && *id == p.status.request_id => {
+                p.status.phase = TypedPhase::Transmitted
+            }
+            TransportEvent::SendFailed { request_id, .. } if *request_id == p.status.request_id => {
+                self.blocked = true;
+                p.finish(TypedPhase::Failed);
+            }
+            TransportEvent::Closing | TransportEvent::Closed { .. } | TransportEvent::Error(_) => {
+                self.cancel()
+            }
+            _ => {}
+        }
+    }
+    pub(in crate::app_service) fn observe(
+        &mut self,
+        route: &str,
+        received: Instant,
+        event: &StructuredEvent,
+    ) {
+        let StructuredEvent::Reply(message) = event else {
+            return;
+        };
+        self.reply(route, received, message)
+    }
+    fn reply(&mut self, route: &str, received: Instant, message: &BinaryMessage) {
+        let Some(p) = &mut self.pending else { return };
+        if !p.live() || p.route != route || received < p.started {
+            return;
+        }
+        if p.status().phase == TypedPhase::TimedOut {
+            self.blocked = true;
+            p.finish(TypedPhase::TimedOut);
+            return;
+        }
+        if let Some(reply) = p.request.matcher.matches(message) {
+            p.status.value = Some(reply.value);
+            p.finish(TypedPhase::Matched);
+        }
+    }
+}
+impl AppService {
+    pub fn prepare_typed(
+        &mut self,
+        binding: StreamBinding,
+        id: &str,
+        kind: Option<u8>,
+    ) -> Result<TypedPreview, Error> {
+        let profile = self.bound_profile(binding)?;
+        let route = self.protocol_route(binding)?;
+        let session = self.session_key(binding.device_id).ok_or_else(denied)?;
+        if !self
+            .live_session(session)
+            .is_some_and(|v| v.state == TransportState::Open)
+        {
+            return Err(denied());
+        }
+        let tx = &mut self.checked_stream(binding)?.history.transactions;
+        tx.serial += 1;
+        if tx.busy() {
+            return Err(denied());
+        }
+        let invoke = if binding.protocol.id == "gh-rpc" {
+            tx.invoke.checked_add(1).ok_or_else(denied)?
+        } else {
+            1
+        };
+        let serial = tx.serial;
+        let request = capabilities::preview(&profile, id, kind, invoke)
+            .map_err(Error::InvalidConfiguration)?;
+        Ok(TypedPreview {
+            binding,
+            session,
+            route,
+            revision: profile.revision,
+            owner: self.connections[&binding.device_id].generation(),
+            issued: Instant::now(),
+            serial,
+            id: id.into(),
+            kind,
+            invoke,
+            request,
+        })
+    }
+    pub fn submit_typed(&mut self, ticket: TypedPreview) -> Result<RequestId, Error> {
+        let b = ticket.binding;
+        if b.protocol.id != "gh-uprotocol" {
+            return Err(Error::InvalidConfiguration(
+                "GH3036 secure reply contract is preview-only".into(),
+            ));
+        }
+        let profile = self.bound_profile(b)?;
+        if !Arc::ptr_eq(&self.connections[&b.device_id].generation(), &ticket.owner)
+            || profile.revision != ticket.revision
+            || self.session_key(b.device_id) != Some(ticket.session)
+            || self.protocol_route(b)? != ticket.route
+            || ticket.issued.elapsed() > Duration::from_secs(30)
+            || !self
+                .live_session(ticket.session)
+                .is_some_and(|v| v.state == TransportState::Open)
+            || capabilities::preview(&profile, &ticket.id, ticket.kind, ticket.invoke)
+                .map_err(Error::InvalidConfiguration)?
+                != ticket.request
+        {
+            return Err(denied());
+        }
+        let stream = self.checked_stream(b)?;
+        let tx = &mut stream.history.transactions;
+        if tx.serial != ticket.serial || tx.busy() || ticket.issued < stream.boundary {
+            return Err(denied());
+        }
+        tx.serial += 1;
+        if stream
+            .history
+            .last_command
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(100))
+        {
+            return Err(denied());
+        }
+        let started = Instant::now();
+        stream.history.last_command = Some(started);
+        let bytes = ticket.request.bytes.clone();
+
+        // Register before enqueue. Transport notifications cannot be pumped until
+        // this exclusive borrow returns, including a reply racing TX completion.
+        tx.pending = Some(Pending {
+            session: ticket.session,
+            route: ticket.route,
+            started,
+            request: ticket.request,
+            status: TypedStatus {
+                id: ticket.id,
+                request_id: 0,
+                phase: TypedPhase::Queued,
+                elapsed_ms: 0,
+                value: None,
+            },
+        });
+        let sent = self
+            .devices
+            .send_request(ticket.session, crate::SendRequest::bytes(bytes));
+        let p = self
+            .checked_stream(b)?
+            .history
+            .transactions
+            .pending
+            .as_mut()
+            .ok_or_else(denied)?;
+        match sent {
+            Ok(id) => {
+                p.status.request_id = id;
+                Ok(id)
+            }
+            Err(e) => {
+                p.finish(TypedPhase::Failed);
+                Err(e)
+            }
+        }
+    }
+    pub fn typed_status(&self, binding: StreamBinding) -> Option<TypedStatus> {
+        if let Ok(history) = self.protocol_history(binding) {
+            return history.transactions.pending.as_ref().map(Pending::status);
+        }
+        self.retired_queries
+            .iter()
+            .rev()
+            .find(|(b, _)| *b == binding)
+            .map(|(_, s)| s.clone())
+    }
+    pub fn cancel_typed(&mut self, binding: StreamBinding) -> Result<(), Error> {
+        self.checked_stream(binding)?.history.transactions.cancel();
+        Ok(())
+    }
+    pub(in crate::app_service) fn retire_query(&mut self, id: DeviceId) {
+        if let Ok(b) = self.stream_binding(id)
+            && let Ok(stream) = self.checked_stream(b)
+        {
+            stream.history.transactions.cancel();
+            if let Some(p) = stream.history.transactions.pending.as_ref() {
+                let status = p.status();
+                if self.retired_queries.len() >= 64 {
+                    self.retired_queries.pop_front();
+                }
+                self.retired_queries.push_back((b, status));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod protocol_transaction {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+    };
+    fn connect(protocol: &str) -> (AppService, StreamBinding, TcpStream) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut app = AppService::new();
+        let id = app.connect_tcp(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let binding = app
+            .bind_protocol(app.stream_binding(id).unwrap(), protocol, 1, None)
+            .unwrap();
+        (app, binding, peer)
+    }
+    fn wait(app: &mut AppService, until: impl Fn(&AppService) -> bool) {
+        let end = Instant::now() + Duration::from_secs(3);
+        while !until(app) {
+            assert!(Instant::now() < end);
+            app.pump();
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+    fn version(app: &mut AppService, b: StreamBinding) -> TypedPreview {
+        app.prepare_typed(b, "gh3220.version", Some(1)).unwrap()
+    }
+    fn wire(kind: u8) -> Vec<u8> {
+        janus_protocols::gh3220::encode_command(0x19, &[kind, 1, 42]).unwrap()
+    }
+    #[test]
+    fn tx_and_notifications_are_not_ack_and_invalid_previews_never_transmit() {
+        let (mut app, b, mut peer) = connect("gh-uprotocol");
+        assert!(app.prepare_typed(b, "gh3220.reg_write", None).is_err());
+        assert!(app.prepare_typed(b, "gh3220.version", Some(0xff)).is_err());
+        let old = version(&mut app, b);
+        let p = version(&mut app, b);
+        assert!(app.submit_typed(old).is_err());
+        assert_eq!(app.devices_stats(b.device_id).unwrap().1, 0);
+        let request_id = app.submit_typed(p.clone()).unwrap();
+        assert!(app.submit_typed(p.clone()).is_err());
+        assert!(app.send(b.device_id, b"not sent").is_err());
+        assert!(app.prepare_typed(b, "gh3220.version", Some(1)).is_err());
+        let mut buf = [0; 6];
+        peer.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, p.bytes());
+        let sample = janus_protocols::gh3220::encode_command(
+            11,
+            &[1, 0, 0, 0, 0, 1, 0, 6, 7, 0, 1, 2, 3, 0],
+        )
+        .unwrap();
+        peer.write_all(&[buf.to_vec(), wire(0xa), sample].concat())
+            .unwrap();
+        wait(&mut app, |app| {
+            app.protocol_summary(b).unwrap().records == 1
+        });
+        let status = app.typed_status(b).unwrap();
+        assert_eq!(status.request_id, request_id);
+        assert_eq!(status.phase, TypedPhase::Transmitted);
+        assert!(status.value.is_none());
+        peer.write_all(&wire(1)).unwrap();
+        wait(&mut app, |app| {
+            app.typed_status(b).unwrap().phase == TypedPhase::Matched
+        });
+        assert_eq!(app.typed_status(b).unwrap().value, Some(vec![42]));
+        assert_eq!(app.devices_stats(b.device_id).unwrap().1, 6);
+    }
+    #[test]
+    fn timeout_then_late_reply_quarantines_even_after_rebind() {
+        let (mut app, b, _peer) = connect("gh-uprotocol");
+        let p = version(&mut app, b);
+        app.submit_typed(p).unwrap();
+        let tx = &mut app.checked_stream(b).unwrap().history.transactions;
+        let message = BinaryMessage::UProtocol {
+            cmd: 0x19,
+            payload: vec![1, 1, 42],
+        };
+        tx.reply("other", Instant::now(), &message);
+        tx.reply("tcp/rx", Instant::now() - Duration::from_secs(3), &message);
+        assert_eq!(
+            tx.pending.as_ref().unwrap().status.phase,
+            TypedPhase::Queued
+        );
+        tx.pending.as_mut().unwrap().started -= Duration::from_secs(3);
+        tx.reply("tcp/rx", Instant::now(), &message);
+        assert_eq!(app.typed_status(b).unwrap().phase, TypedPhase::TimedOut);
+        let next = app.bind_protocol(b, "gh-uprotocol", 1, None).unwrap();
+        assert!(app.prepare_typed(next, "gh3220.version", Some(1)).is_err());
+        assert_eq!(app.typed_status(b).unwrap().phase, TypedPhase::TimedOut);
+    }
+    #[test]
+    fn disconnect_retires_pending_and_rpc_is_preview_only() {
+        let (mut app, b, _peer) = connect("gh-rpc");
+        let rpc = app.prepare_typed(b, "gh3036.version", Some(1)).unwrap();
+        assert!(app.submit_typed(rpc).is_err());
+        assert_eq!(app.devices_stats(b.device_id).unwrap().1, 0);
+        let next = app.bind_protocol(b, "gh-uprotocol", 1, None).unwrap();
+        let stale = version(&mut app, next);
+        let next = app.bind_protocol(next, "gh-uprotocol", 1, None).unwrap();
+        assert!(app.submit_typed(stale).is_err());
+        let p = version(&mut app, next);
+        app.submit_typed(p).unwrap();
+        app.disconnect(next.device_id).unwrap();
+        assert_eq!(app.typed_status(next).unwrap().phase, TypedPhase::Cancelled);
+    }
+}

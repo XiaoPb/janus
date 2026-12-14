@@ -85,6 +85,11 @@ impl AppService {
             return Err(Error::Disconnected(id));
         }
         let stream = self.checked_stream(preview.binding)?;
+        if stream.history.profile.is_some() || stream.history.transactions.busy() {
+            return Err(Error::InvalidConfiguration(
+                "use typed commands for the applied declaration".into(),
+            ));
+        }
         if preview.issued.elapsed() > Duration::from_secs(30)
             || preview.issued < stream.boundary
             || preview.consumed.swap(true, Ordering::AcqRel)
