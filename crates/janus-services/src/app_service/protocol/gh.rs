@@ -7,6 +7,7 @@ use janus_protocols::gh3220::Sample;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GhFrame {
     pub function_id: u8,
+    /// Unmodified u8 on the wire. Zero, repeats and wrap are valid column values.
     pub frame_id: u8,
     pub channel_mask: u32,
     pub revision: u64,
@@ -16,6 +17,36 @@ pub struct GhFrame {
     pub discontinuity: bool,
     pub slot_cfg: Option<i32>,
     pub flags: [u32; 5],
+}
+
+/// Reserved output column, deliberately outside the f{id}.* sensor namespace.
+pub const GH_FRAME_ID: &str = "Frame ID";
+/// Display assumption only, not a discovered or measured sample rate.
+pub const GH_DEFAULT_FPS: f64 = 25.0;
+
+impl GhFrame {
+    /// No µProtocol device clock is defined for these records. Host receipt
+    /// is available separately via ProtocolRecord::time_ms.
+    pub fn device_time(self) -> Option<u64> {
+        None
+    }
+
+    /// Estimated seconds from the first frame in the active format, independent
+    /// of the display window, host timestamp, frame ID or discarded UI history.
+    pub fn relative_seconds(self, fps: f64) -> Option<f64> {
+        if !fps.is_finite() || fps <= 0.0 {
+            return None;
+        }
+        let seconds = self.ordinal.checked_sub(1)? as f64 / fps;
+        seconds.is_finite().then_some(seconds)
+    }
+}
+
+pub fn gh_field_label(function_id: u8, key: &str) -> Option<String> {
+    if key == GH_FRAME_ID {
+        return Some(GH_FRAME_ID.into());
+    }
+    janus_protocols::gh3220::field_label(function_id, key)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,7 +61,22 @@ pub struct GhGroup {
     pub revision: u64,
     /// First appearance order, not physical pin/slot order.
     pub fields: Vec<String>,
+    /// Optional packed register values; not sensor signals.
+    pub agc_fields: Vec<String>,
     pub cursor: u64,
+}
+
+impl GhGroup {
+    /// Signals first, with optional diagnostic columns never silently counted
+    /// as signals. UI selection must use keys, not changing list positions.
+    pub fn columns(&self) -> Vec<String> {
+        self.fields
+            .iter()
+            .cloned()
+            .chain(std::iter::once(GH_FRAME_ID.to_owned()))
+            .chain(self.agc_fields.iter().cloned())
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +96,7 @@ pub(super) struct GroupState {
     cursor: u64,
     last: Option<u8>,
     fields: Vec<String>,
+    agc_fields: Vec<String>,
 }
 
 impl History {
@@ -57,6 +104,15 @@ impl History {
         for group in self.groups.values_mut() {
             group.last = None;
         }
+    }
+    /// Include sparse signals even after all their source rows have aged out.
+    /// Never carry prior format names back into the current descriptor.
+    pub(super) fn gh_signals(&self) -> Vec<String> {
+        self.groups
+            .values()
+            .flat_map(|g| g.fields.iter())
+            .cloned()
+            .collect()
     }
     pub(super) fn gh_sample(&mut self, route: &str, time_ms: u64, mut sample: Sample) {
         let function_id = sample.function_id;
@@ -69,6 +125,7 @@ impl History {
             cursor: 0,
             last: None,
             fields: vec![],
+            agc_fields: vec![],
         };
         let group = self.groups.entry(function_id).or_insert_with(new_group);
         if group.mask != mask || group.route != route {
@@ -92,14 +149,25 @@ impl History {
         let mut metadata = vec![];
         for i in 0..sample.fields.len() {
             let signal = sample.is_plottable(i);
+            let agc = sample.is_agc(i);
             let (name, value) = std::mem::take(&mut sample.fields[i]);
             if !signal {
+                if agc && !group.agc_fields.contains(&name) {
+                    group.agc_fields.push(name.clone());
+                }
                 metadata.push((name, value));
                 continue;
             }
             // A repeated algorithm ID must not produce a second point at this X.
             // Use the first finite occurrence, preserving wire order.
-            if !value.is_finite() || fields.iter().any(|(k, _)| k == &name) {
+            if !value.is_finite() {
+                continue;
+            }
+            if fields.iter().any(|(k, _)| k == &name) {
+                // Duplicate algorithm identifiers have no independent slot
+                // metadata. Preserve every extra occurrence for diagnostics.
+                self.stats.duplicate_fields += 1;
+                metadata.push((format!("duplicate[{i}].{name}"), value));
                 continue;
             }
             if !group.fields.contains(&name) {
@@ -136,6 +204,7 @@ impl AppService {
                 channel_mask: g.mask,
                 revision: g.revision,
                 fields: g.fields.clone(),
+                agc_fields: g.agc_fields.clone(),
                 cursor: g.cursor,
             })
             .collect())

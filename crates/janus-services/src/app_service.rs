@@ -37,8 +37,8 @@ mod commands;
 pub use commands::{CommandPreview, ProtocolCommand};
 mod protocol;
 pub use protocol::{
-    GhBatch, GhFrame, GhGroup, ProtocolConfig, ProtocolRecord, ProtocolSnapshot, ProtocolSummary,
-    preview_protocol,
+    GH_DEFAULT_FPS, GH_FRAME_ID, GhBatch, GhFrame, GhGroup, ProtocolConfig, ProtocolRecord,
+    ProtocolSnapshot, ProtocolSummary, gh_field_label, preview_protocol,
 };
 fn is_line(id: &str) -> bool {
     matches!(

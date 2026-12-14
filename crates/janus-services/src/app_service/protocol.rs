@@ -1,6 +1,6 @@
 use super::*;
 mod gh;
-pub use gh::{GhBatch, GhFrame, GhGroup};
+pub use gh::{GH_DEFAULT_FPS, GH_FRAME_ID, GhBatch, GhFrame, GhGroup, gh_field_label};
 use janus_protocols::session::{SessionRegistry, StructuredEvent};
 use std::collections::{BTreeSet, VecDeque};
 
@@ -63,6 +63,8 @@ pub struct ProtocolSummary {
     /// Finite signal fields only; excludes GH control metadata.
     pub numeric_fields: u64,
     pub metadata_fields: u64,
+    /// Extra same-key values preserved under diagnostic keys in metadata.
+    pub duplicate_fields: u64,
     pub errors: u64,
     pub replies: u64,
     pub unknown: u64,
@@ -178,14 +180,17 @@ impl History {
             .filter(|r| r.seq > after)
             .map(|row| row.as_ref().clone())
             .collect();
-        let fields = self
-            .rows
-            .iter()
-            .flat_map(|r| r.fields.iter().map(|(k, _)| k))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .cloned()
-            .collect();
+        let fields = if binding.protocol.id == "gh-uprotocol" {
+            self.gh_signals()
+        } else {
+            self.rows
+                .iter()
+                .flat_map(|r| r.fields.iter().map(|(k, _)| k))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .cloned()
+                .collect()
+        };
         Ok(ProtocolSnapshot {
             binding,
             cursor,
