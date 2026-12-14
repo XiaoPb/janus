@@ -89,6 +89,7 @@ mod profile;
 
 pub(super) struct Editor {
     revision: u64,
+    by_function: bool,
     busy: bool,
     target: Option<StreamBinding>,
     id: &'static str,
@@ -119,6 +120,7 @@ impl Editor {
         };
         Self {
             revision: 0,
+            by_function: false,
             busy: false,
             target: None,
             id: "plain-text",
@@ -342,6 +344,11 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
         .map(|(_, n)| n.clone())
         .unwrap_or_default();
     let empty = options.is_empty();
+    let gh_sources: Vec<_> = options
+        .iter()
+        .filter(|(b, _)| b.protocol.id == "gh-uprotocol")
+        .cloned()
+        .collect();
     let target = w("设备与接收路由", "Device and RX route");
     let protocol = w("协议", "Protocol");
     let choose_target = select(
@@ -508,26 +515,61 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
         card = card.child(plain(msg.clone()));
     }
     let mut root = stack().w_full().gap_3().child(card);
-    if let Some(b) = active
-        && b.protocol.id == "gh-uprotocol"
-    {
-        let mut functions = panel(t).child(heading(w("实时功能", "Live functions")));
-        if let Ok(s) = app.service.protocol_summary(b) {
+    if !gh_sources.is_empty() {
+        let mut bar = row()
+            .flex_wrap()
+            .child(heading(w("实时绘图", "Live plots")));
+        for (by_function, label) in [
+            (false, w("按设备", "By device")),
+            (true, w("按功能", "By function")),
+        ] {
+            let button = Button::new(format!("gh-view-{by_function}"))
+                .label(label)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.protocol_panel.live.by_function = by_function;
+                    cx.notify();
+                }));
+            bar = bar.child(if e.by_function == by_function {
+                button.primary()
+            } else {
+                button.outline()
+            });
+        }
+        let mut functions = panel(t).gap_2().child(bar);
+        if e.by_function {
+            functions = functions.child(app.cross_device_functions(
+                gh_sources,
+                lang == Language::English,
+                cx,
+            ));
+        } else if let Some(b) = active.filter(|b| b.protocol.id == "gh-uprotocol") {
+            if let Ok(s) = app.service.protocol_summary(b) {
+                functions = functions.child(hint(
+                    format!(
+                        "{} {} · {} {} · {} {}",
+                        w("记录", "Records"),
+                        s.records,
+                        w("控制帧", "Control"),
+                        s.replies,
+                        w("错误", "Errors"),
+                        s.errors
+                    ),
+                    t,
+                ));
+            }
+            functions = functions.child(app.function_buttons(b, lang == Language::English, cx));
+        } else {
             functions = functions.child(hint(
-                format!(
-                    "{} {} · {} {} · {} {}",
-                    w("记录", "Records"),
-                    s.records,
-                    w("控制帧", "Control"),
-                    s.replies,
-                    w("错误", "Errors"),
-                    s.errors
+                w(
+                    "请在上方选择已绑定 GH µProtocol 的设备",
+                    "Choose a GH µProtocol session above",
                 ),
                 t,
             ));
         }
-        root = root.child(functions.child(app.function_buttons(b, lang == Language::English, cx)));
-    } else if let Some(b) = active
+        root = root.child(functions);
+    }
+    if let Some(b) = active.filter(|b| b.protocol.id != "gh-uprotocol")
         && let Ok(s) = app.service.protocol_snapshot(b, 0)
     {
         let fields = route_fields(&s);

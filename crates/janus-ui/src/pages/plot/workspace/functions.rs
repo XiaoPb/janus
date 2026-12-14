@@ -314,6 +314,60 @@ impl JanusApp {
             }
         }
     }
+    pub(crate) fn cross_device_functions(
+        &self,
+        sources: Vec<(StreamBinding, String)>,
+        en: bool,
+        cx: &mut Cx<'_>,
+    ) -> gpui_kit::Div {
+        let mut entries = vec![];
+        for (binding, device) in sources {
+            for group in self.service.gh_groups(binding).unwrap_or_default() {
+                entries.push((group, device.clone()));
+            }
+        }
+        let mut out = toolbar().flex_wrap();
+        if entries.is_empty() {
+            return out.child(if en {
+                "Waiting for numeric channels"
+            } else {
+                "等待功能通道数据"
+            });
+        }
+        entries.sort_by_key(|(g, _)| (g.function_id, g.binding.device_id));
+        let full = self.plot_workspace.functions.len() >= MAX_TABS;
+        for (i, (g, device)) in entries.into_iter().enumerate() {
+            let function = g
+                .name
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("F{}", g.function_id));
+            let label = format!(
+                "{function} · {device} · {} {}",
+                g.fields.len(),
+                if en { "channels" } else { "通道" }
+            );
+            let blocked = full && self.plot_workspace.function_id(&g).is_none();
+            out = out.child(
+                Button::new(format!("gh-cross-{i}"))
+                    .outline()
+                    .label(label)
+                    .disabled(blocked)
+                    .tooltip(g.columns().join(" · "))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.open_functions(g.binding, Some(&g));
+                        cx.notify();
+                    })),
+            );
+        }
+        if full {
+            out = out.child(if en {
+                "Close a function tab to open another."
+            } else {
+                "请先关闭一个功能标签。"
+            })
+        }
+        out
+    }
     pub(crate) fn function_buttons(
         &self,
         b: StreamBinding,
