@@ -78,3 +78,18 @@ $env:JANUS_EMQX_CA = "F:\Downloads\broker.emqx.io-ca.crt"
 $env:JANUS_TEST_EMQX = "1"
 cargo test --locked -p janus-transports -p janus-services --all-features -- --ignored --test-threads=1 --nocapture
 ```
+
+## R6 实时界面边界
+
+硬件模式复用原有 R6 设备页、参数表单、会话标签和收发终端。UI 通过 AppService 获取按 SessionKey（包括 epoch）隔离的状态、收发计数及事件；旧会话的延迟事件不会写入新标签。切换页面不启动扫描、连接或订阅。模拟场景仅在显式指定 Mock 模式时使用，不显示为真机结果。
+
+| 页面 | 当前硬件模式 | 暂不可用 |
+|---|---|---|
+| 串口 | 枚举、连接和收发，沿用现有实机终端 | 以已验收的串口能力为准 |
+| BLE | 手动扫描，按实际广播展示发现结果 | GATT 连接、读取和写入 |
+| TCP | 本机回环客户端收发 | 界面中的 TCP 监听及远端 TCP |
+| MQTT | 使用 CA 的原生 TLS、精确主题 QoS 0 订阅及非保留发布 | QoS 1/2、保留发布及通配主题 |
+
+BLE / TCP / MQTT 页中未接入的录制、循环发送和运行期参数热更新不提供模拟成功反馈。前文的实机结果是历史验收；常规回归只跑离线和本机回环，不自动触发蓝牙扫描、占用串口或访问公共 Broker。
+
+本轮 R6 回归（ee40f78）：工作区 468 项通过、10 项忽略，严格 Clippy 通过。Windows 隐藏窗口遍历 8 个硬件模式页面并完成 TCP 本机回显；显式 Mock 模式覆盖 78 个场景。另以正常窗口检查主页、串口、BLE、MQTT、设备协议及工具箱。未重复执行外部设备或公共 Broker 专项测试。
