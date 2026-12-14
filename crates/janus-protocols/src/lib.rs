@@ -13,7 +13,8 @@ pub use codec::{
     decode_plain_line, parse_key_value,
 };
 pub mod gh3220;
+pub mod gh_rpc;
 pub mod json_lines;
+pub mod line_rules;
 pub mod rpc;
 pub mod session;
-pub mod line_rules;

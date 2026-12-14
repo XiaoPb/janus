@@ -30,6 +30,7 @@ pub enum CodecError {
     UnknownProtocol,
     DuplicateProtocol,
     InvalidHex,
+    InvalidFrame,
 }
 
 impl fmt::Display for CodecError {
@@ -44,6 +45,7 @@ impl fmt::Display for CodecError {
             Self::MultipleCommands => "Expected a single command",
             Self::UnknownProtocol => "Unknown protocol version",
             Self::DuplicateProtocol => "Protocol version already registered",
+            Self::InvalidFrame => "Malformed binary protocol frame",
             Self::InvalidHex => "Expected whole hexadecimal bytes",
         })
     }
