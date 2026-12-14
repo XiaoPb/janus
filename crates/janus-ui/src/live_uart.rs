@@ -115,7 +115,7 @@ impl JanusApp {
             && let Some(params) = self.live_configs.get(&id)
         {
             let frame = pages::connect::live_frame(params, locale_id(self.language));
-            let (rx, tx) = self.service.devices_stats(id).unwrap_or_default();
+            let (rx, tx) = self.live_wire;
             return format!("{} · {}    RX {rx} B    TX {tx} B", params.port_name, frame);
         }
         format!("UART · {}", self.live_configs.len())
@@ -129,6 +129,7 @@ impl JanusApp {
                 pages::terminal::render(
                     ctx,
                     &pages::terminal::TerminalPageData {
+                        wire: Some(self.live_wire),
                         log: self.terminal_log.get(&ctx.active.device_id),
                         input: Some(&self.terminal_input),
                         format: self.terminal_format,

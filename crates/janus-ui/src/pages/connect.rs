@@ -321,11 +321,7 @@ fn frame_body(
         .child(kv_row(
             tokens,
             t!("current_frame", locale = locale).to_string(),
-            format!(
-                "{} · {}",
-                frame_summary(params, locale),
-                frame_shorthand(params)
-            ),
+            frame_summary(params, locale),
         ))
         .into_any_element()
 }

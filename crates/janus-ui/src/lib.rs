@@ -66,6 +66,7 @@ pub struct JanusApp {
     events: mpsc::Receiver<AppEvent>,
     devices: Vec<DeviceTab>,
     live_tab: Option<DeviceId>,
+    live_wire: (u64, u64),
     live_editor: Option<DeviceId>,
     live_drafts: HashMap<DeviceId, live_uart::Draft>,
     live_configs: HashMap<DeviceId, ConnectParams>,
@@ -235,12 +236,26 @@ impl JanusApp {
         })
         .detach();
 
-        // Discovery is an explicit module action, never a side effect of creating a window.
-        let available_ports: Vec<SerialPortInfo> = Vec::new();
+        // Enumerate once for the explicit hardware landing page. Never open an endpoint.
+        // Offline previews and fixtures still perform no discovery on startup.
+        let (available_ports, scan_error) = if offline {
+            (Vec::new(), None)
+        } else {
+            match service.scan_serial_checked() {
+                Ok(ports) => (ports, None),
+                Err(error) => (Vec::new(), Some(error.to_string())),
+            }
+        };
         let active_port = available_ports
             .first()
-            .map(|port| port.port_name.clone())
-            .unwrap_or_else(|| "COM1".to_owned());
+            .map(|p| p.port_name.clone())
+            .unwrap_or_else(|| {
+                if offline {
+                    "COM1".into()
+                } else {
+                    String::new()
+                }
+            });
 
         let terminal_input = Self::new_terminal_input(language, window, cx);
         Self {
@@ -252,12 +267,13 @@ impl JanusApp {
                 connected: false,
             }],
             live_tab: None,
+            live_wire: (0, 0),
             live_editor: None,
             live_drafts: HashMap::new(),
             live_configs: HashMap::new(),
             active_port: active_port.clone(),
             available_ports,
-            scan_error: None,
+            scan_error,
             route: if offline { Route::Home } else { Route::Uart },
             language,
             theme,
@@ -879,6 +895,11 @@ impl Render for JanusApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.is_mock() {
             self.sync_live_editor(window, cx);
+            // Both visible counters consume one transport snapshot, even during a burst.
+            self.live_wire = self
+                .live_tab
+                .and_then(|id| self.service.devices_stats(id))
+                .unwrap_or_default();
         }
         self.sync_visual_theme(cx);
         self.rail.measure(
