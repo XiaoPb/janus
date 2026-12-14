@@ -229,3 +229,109 @@ fn dropping_pending_or_attached_session_does_not_wait_for_gatt_cleanup() {
         closed.recv_timeout(WAIT).unwrap();
     }
 }
+
+#[derive(Clone)]
+struct NotifyOnly(flume::Receiver<Vec<u8>>);
+impl BleBackend for NotifyOnly {
+    type Id = u8;
+    type Connection = Self;
+    async fn advertisements(&self) -> R<impl Stream<Item = Advertisement<u8>> + '_> {
+        Err::<stream::Empty<_>, _>(TransportError::Operation("unexpected scan".into()))
+    }
+    async fn connect(&self, id: &u8) -> R<Self> {
+        assert_eq!(*id, 8);
+        Ok(self.clone())
+    }
+}
+impl Gatt for NotifyOnly {
+    async fn discover(&mut self) -> R<Vec<Channel>> {
+        Ok([RX, TX]
+            .map(|path| Channel {
+                path,
+                notify: path == RX,
+                write: path == TX,
+                write_without_response: false,
+            })
+            .to_vec())
+    }
+    async fn subscribe(&self, rx: Path) -> R<impl Stream<Item = R<Vec<u8>>> + '_> {
+        assert_eq!(rx, RX);
+        Ok(self.0.stream().map(Ok))
+    }
+    async fn write(&self, _: Path, _: &[u8], _: bool) -> R<()> {
+        panic!("a decoder must never transmit")
+    }
+    async fn disconnect(self) -> R<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn gh_notify_reaches_real_service_without_writes_or_cross_generation_fragments() {
+    let (send, recv) = flume::bounded(8);
+    let mut app = AppService::new();
+    let ready = app
+        .begin_ble(NotifyOnly(recv), config())
+        .unwrap()
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+    let id = app.attach_ble(ready).unwrap();
+    let gh = || janus_services::ProtocolConfig {
+        id: "gh-uprotocol".into(),
+        version: 1,
+        line: None,
+    };
+    let token = app
+        .bind_protocol_config(app.stream_binding(id).unwrap(), gh())
+        .unwrap();
+    let frame =
+        janus_protocols::gh3220::encode_command(0x0b, &[1, 0, 0, 0, 0, 1, 0, 6, 7, 0, 1, 2, 3, 0])
+            .unwrap();
+    let events = app.subscribe(EventFilter::all());
+    send.send(frame[..6].to_vec()).unwrap();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        assert!(Instant::now() < deadline);
+        app.pump();
+        if events
+            .try_iter()
+            .any(|e| matches!(e, AppEvent::FrameReceived { .. }))
+        {
+            break;
+        }
+        thread::yield_now()
+    }
+    let current = app.bind_protocol_config(token, gh()).unwrap();
+    assert!(app.protocol_summary(token).is_err());
+    send.send(frame[6..].to_vec()).unwrap();
+    let mut bad = frame.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    send.send(bad).unwrap();
+    send.send(frame[..9].to_vec()).unwrap();
+    send.send(frame[9..].to_vec()).unwrap();
+    while app.protocol_summary(current).unwrap().records == 0 {
+        assert!(Instant::now() < deadline);
+        app.pump();
+        thread::yield_now()
+    }
+    let stats = app.protocol_summary(current).unwrap();
+    assert_eq!(
+        (stats.records, stats.numeric_fields, stats.errors),
+        (1, 1, 1)
+    );
+    let snap = app.protocol_snapshot(current, 0).unwrap();
+    assert_eq!(
+        snap.records[0].route,
+        format!("ble/{:032x}/{:032x}/rx", 1, 9)
+    );
+    assert_eq!(snap.records[0].fields, [("f1.raw[0]".into(), 66051.)]);
+    assert_eq!(app.devices_stats(id).unwrap().1, 0);
+    app.disconnect(id).unwrap();
+    while app.is_connected(id) {
+        assert!(Instant::now() < deadline);
+        app.pump();
+        thread::yield_now()
+    }
+    assert!(app.protocol_summary(current).is_err());
+}
