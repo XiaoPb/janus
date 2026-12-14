@@ -561,6 +561,15 @@ pub(super) struct Source {
     pub channel: String,
 }
 impl Source {
+    // A second projection makes the current single-field route ambiguous,
+    // even if the original projection is still present while awaiting a frame.
+    pub fn uniquely_published_by(&self, published: &[Self]) -> bool {
+        let mut route = published
+            .iter()
+            .filter(|s| s.endpoint == self.endpoint && s.route == self.route);
+        route.next() == Some(self) && route.next().is_none()
+    }
+
     pub fn caption(&self, endpoint_label: &str) -> String {
         format!(
             "Mock · {} / {} · {} · v{} · {}",
@@ -1074,10 +1083,7 @@ impl Document {
         if self.stale || source == &Source::demo() {
             return false;
         }
-        let mut route = published
-            .iter()
-            .filter(|s| s.endpoint == source.endpoint && s.route == source.route);
-        if route.next() == Some(source) && route.next().is_none() {
+        if source.uniquely_published_by(published) {
             return false;
         }
         self.stale = true;

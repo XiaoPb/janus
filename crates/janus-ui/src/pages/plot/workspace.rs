@@ -689,7 +689,7 @@ impl PlotWorkspace {
         if self
             .first_frame
             .as_ref()
-            .is_some_and(|p| !self.sources.contains(&p.source))
+            .is_some_and(|p| !p.source.uniquely_published_by(&self.sources))
         {
             self.first_frame = None;
         }
@@ -702,7 +702,7 @@ impl PlotWorkspace {
         }
     }
     fn start_live(&mut self, source: Source, cx: &mut Cx<'_>) {
-        if !self.sources.contains(&source) {
+        if !source.uniquely_published_by(&self.sources) {
             return;
         }
         if self.live.is_none() {

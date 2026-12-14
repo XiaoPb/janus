@@ -35,7 +35,7 @@ impl Pending {
 }
 impl PlotWorkspace {
     pub(super) fn await_first(&mut self, source: Source) -> bool {
-        if self.live.is_some() || !self.sources.contains(&source) {
+        if self.live.is_some() || !source.uniquely_published_by(&self.sources) {
             return false;
         }
         self.clock += 1;
@@ -43,7 +43,7 @@ impl PlotWorkspace {
         true
     }
     pub(super) fn mock_incomplete(&mut self, source: &Source, generation: u64) -> bool {
-        if !self.sources.contains(source) || self.live.is_some() {
+        if !source.uniquely_published_by(&self.sources) || self.live.is_some() {
             return false;
         }
         let Some(p) = self.first_frame.as_mut() else {
@@ -56,7 +56,7 @@ impl PlotWorkspace {
         p.bad_width == Some(0)
     }
     fn accept_first(&mut self, generation: u64, source: &Source, value: f64, cx: &mut Cx<'_>) {
-        if self.live.is_some() || !self.sources.contains(source) {
+        if self.live.is_some() || !source.uniquely_published_by(&self.sources) {
             return;
         }
         let Some(value) = self
@@ -226,6 +226,21 @@ pub(super) fn panel(p: &Pending, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyEle
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pending_source_rejects_ambiguous_republication_but_not_other_topics() {
+        let a = Source::demo();
+        let pending = Pending::new(a.clone(), 3);
+        let mut b = a.clone();
+        b.channel = "hr".into();
+        let current = |items: &[Source]| pending.source.uniquely_published_by(items);
+        assert!(!current(&[a.clone(), b.clone()]));
+        assert!(!current(&[b.clone(), a.clone()]));
+        assert!(!current(&[a.clone(), a.clone()]));
+        assert!(!current(&[b.clone()]));
+        b.route = "lab/b/data".into();
+        assert!(current(&[b.clone(), a.clone()]));
+        assert!(!current(&[b]));
+    }
     #[test]
     fn delayed_cancel_cannot_clear_a_new_attempt() {
         let mut slot = Some(Pending::new(Source::demo(), 9));
