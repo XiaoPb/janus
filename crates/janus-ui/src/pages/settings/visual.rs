@@ -1020,10 +1020,7 @@ pub(super) fn language(v: &Values, t: Tokens, locale: &'static str, cx: &mut Cx<
                 &t,
                 IconId::World,
                 w("日志显示时区", "Log time zone"),
-                w(
-                    "模拟日志的本地时间固定为 UTC+8。",
-                    "Mock logs use UTC+8 for local time.",
-                ),
+                "",
                 picker!(
                     utc,
                     w("日志显示时区", "Log time zone"),
@@ -1179,7 +1176,7 @@ pub(super) fn about(
                     .label(if p.update_info {
                         w("收起", "Hide")
                     } else {
-                        w("未接入", "Unavailable")
+                        w("查看说明", "Details")
                     })
                     .on_click(cx.listener(|app, _, _, cx| {
                         app.preferences.update_info = !app.preferences.update_info;
@@ -1188,7 +1185,16 @@ pub(super) fn about(
             ),
     ));
     let info = if p.update_info {
-        info.child(note(&t, l("prefs_unavailable_latest_version_not_checked")).py_2())
+        info.child(
+            note(
+                &t,
+                w(
+                    "暂不支持在线检查更新。",
+                    "Online update checks are unavailable.",
+                ),
+            )
+            .py_2(),
+        )
     } else {
         info
     };
@@ -1259,10 +1265,7 @@ pub(super) fn locations(p: &Preferences, t: Tokens, locale: &'static str, cx: &m
             &t,
             IconId::World,
             w("更新网络", "Update network"),
-            w(
-                "未接入更新服务，不提供镜像或代理。",
-                "No update server, mirror or proxy is configured.",
-            ),
+            w("暂不支持在线更新。", "Online updates are unavailable."),
             note(&t, w("未启用", "Disabled")),
         ))
         .child(field(

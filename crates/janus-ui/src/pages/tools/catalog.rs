@@ -375,20 +375,10 @@ pub(super) fn directory(
                 },
             )),
     );
-    let order = if device {
-        [7, 8, 9, 5, 10, 6]
-    } else {
-        [0, 1, 2, 3, 4, 11]
-    };
-    for line in order.chunks(columns) {
+    for line in directory_order(device, hardware).chunks(columns) {
         let mut row = div().flex().flex_shrink_0().gap(px(gap));
         for &index in line {
-            row = if index == 11 && hardware {
-                row.child(div().flex_1().min_w_0().flex().flex_col().gap_3().p_4().rounded_lg().border_1().border_color(rgb(t.line)).bg(rgb(t.surface))
-                    .child(title_line(DeviceCatalog,if en{"Device jobs"}else{"设备任务"},t.ink_muted,t))
-                    .child(note(&t,if en{"Device jobs are not connected. Use the UART terminal for recording or the TCP page for local echo."}else{"设备任务尚未接入。串口录制请使用终端，本机回显请使用 TCP 连接页。"}))
-                    .child(Button::new("device-tools").label(if en{"View jobs"}else{"查看设备任务"}).disabled(true)))
-            } else if index == 11 {
+            row = if index == 11 {
                 row.child(gateway(en, t, cx))
             } else {
                 row.child(tile(index, en, t, hardware, cx))
@@ -469,9 +459,25 @@ pub(super) fn local_navigation(
     )
 }
 
+fn directory_order(device: bool, hardware: bool) -> &'static [usize] {
+    if hardware {
+        &[0, 1, 2, 3, 4]
+    } else if device {
+        &[7, 8, 9, 5, 10, 6]
+    } else {
+        &[0, 1, 2, 3, 4, 11]
+    }
+}
 #[cfg(test)]
 mod layout_tests {
-    use super::{catalog_columns, job_columns};
+    use super::{catalog_columns, directory_order, job_columns};
+    #[test]
+    fn device_demos_are_only_available_in_mock_mode() {
+        assert_eq!(directory_order(false, true), &[0, 1, 2, 3, 4]);
+        assert_eq!(directory_order(true, true), directory_order(false, true));
+        assert!(directory_order(false, false).contains(&11));
+        assert!(directory_order(true, false).contains(&7));
+    }
     #[test]
     fn jobs_fit_in_pairs_at_compact_width_but_allow_larger_type() {
         assert_eq!(job_columns(642., 14), 2);

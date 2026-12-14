@@ -1004,7 +1004,7 @@ pub fn render(
                 .child(visual::help(t,
                     l("prefs_the_recording_directory_format_is_checked_without_accessing_it_preselecting_does_not_start_or_move_recordings"),
                 ))
-                .child(visual::group(t).py_3().flex_shrink_0().child(sharing::panel(t,&prefs.sharing,locale=="en",cx)))
+                .children(context.mock().then(|| visual::group(t).py_3().flex_shrink_0().child(sharing::panel(t,&prefs.sharing,locale=="en",cx))))
         }),
         Shortcuts => render_section(|| shortcuts::reference(t, locale)),
         About => render_section(|| {
