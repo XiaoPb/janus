@@ -68,6 +68,34 @@ pub struct DecodedFrame {
     pub payload: Vec<u8>,
 }
 
+/// ComBridge src-tauri/src/gh3220/types.rs::function_name.
+/// These are function labels, not channel units or physiological measurements.
+pub fn function_name(id: u8) -> Option<&'static str> {
+    const LABELS: [&str; 20] = [
+        "ADT",
+        "HR",
+        "HRV",
+        "HSM",
+        "FPBP",
+        "PWA",
+        "SPO2",
+        "ECG",
+        "PWTT",
+        "SOFT_ADT_GREEN",
+        "BT",
+        "RESP",
+        "AF",
+        "TEST1",
+        "TEST2",
+        "SOFT_ADT_IR",
+        "RS0",
+        "RS1",
+        "RS2",
+        "LEAD_DET",
+    ];
+    LABELS.get(usize::from(id)).copied()
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sample {
     pub header: data::PacketHeader,
@@ -77,10 +105,30 @@ pub struct Sample {
     pub flags: [u32; 5],
     /// Ordinal, not physical slot. This format carries no sample clock.
     pub fields: Vec<(String, f64)>,
+    // FIFO id and packed AGC words form one contiguous metadata span.
+    metadata: std::ops::Range<usize>,
 }
 impl Sample {
+    pub fn function_name(&self) -> Option<&'static str> {
+        function_name(self.function_id)
+    }
+    pub fn is_plottable(&self, index: usize) -> bool {
+        index < self.fields.len() && !self.metadata.contains(&index)
+    }
+    pub fn signal_fields(&self) -> impl Iterator<Item = &(String, f64)> {
+        self.fields
+            .iter()
+            .enumerate()
+            .filter_map(|(index, field)| self.is_plottable(index).then_some(field))
+    }
     fn map(header: data::PacketHeader, rec: data::Record) -> Self {
         let mut fields = vec![];
+        let first_meta = if header.fifo_package() {
+            0
+        } else {
+            rec.raw.len()
+        };
+        let end_meta = rec.raw.len() + if header.has_agc() { rec.agc.len() } else { 0 };
         let prefix = format!("f{}.", rec.function_id);
         for (key, values) in [
             (
@@ -117,6 +165,7 @@ impl Sample {
             frame_id: rec.frame_id,
             slot_cfg: rec.slot_cfg,
             flags: rec.flags,
+            metadata: first_meta..end_meta,
             fields,
         }
     }

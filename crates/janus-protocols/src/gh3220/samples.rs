@@ -148,3 +148,59 @@ fn mixed_envelopes_preserve_error_order() {
         ]
     ));
 }
+
+#[test]
+fn plotted_channels_exclude_identifiers_and_register_words() {
+    let mut d = Decoder::default();
+    let fifo = wire(4, 1, 4, &[0, 19, 2, 0, 0, 0, 0]);
+    let data = wire(4, 1, 0, &[0, 0, 0, 0, 19, 2, 0, 0, 0, 0]);
+    let events = d.push_decoded(&[fifo, data].concat());
+    let fifo = &events[0].records[0];
+    assert_eq!(fifo.fields.len(), 2);
+    assert_eq!(fifo.signal_fields().count(), 0);
+    let raw = &events[1].records[0];
+    assert_eq!(
+        raw.signal_fields().cloned().collect::<Vec<_>>(),
+        [("f1.raw[0]".to_owned(), 19.)]
+    );
+    assert!(!raw.is_plottable(2));
+    assert_eq!(raw.function_name(), Some("HR"));
+    assert_eq!(function_name(200), None);
+}
+
+#[test]
+fn loss_on_one_function_does_not_poison_another_baseline() {
+    let mut d = Decoder::default();
+    let seed = |id, v| {
+        encode_command(
+            11,
+            &[id, 0, 0, 0, 0, 3, 3, 10, 255, 0, 0, 0, v, 0, 0, 0, v, 0],
+        )
+        .unwrap()
+    };
+    let delta =
+        |id, frame| encode_command(11, &[id, 0, 0, 0, 0, 3, 1, 6, frame, 3, 0, 5, 26, 0]).unwrap();
+    let frames = d.push_decoded(
+        &[
+            seed(1, 50),
+            seed(6, 100),
+            delta(1, 1),
+            delta(6, 0),
+            delta(1, 2),
+            seed(1, 60),
+            delta(6, 1),
+        ]
+        .concat(),
+    );
+    assert_eq!(frames[2].kind, FrameKind::Malformed(11));
+    assert_eq!(
+        frames[3].records[0].fields,
+        [("f6.raw[0]".into(), 105.), ("f6.raw[1]".into(), 90.)]
+    );
+    assert_eq!(frames[4].kind, FrameKind::Malformed(11));
+    assert_eq!(frames[5].records[0].fields[0].1, 60.);
+    assert_eq!(
+        frames[6].records[0].fields,
+        [("f6.raw[0]".into(), 110.), ("f6.raw[1]".into(), 80.)]
+    );
+}

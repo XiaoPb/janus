@@ -49,6 +49,8 @@ pub enum StructuredEvent {
         text: Vec<(String, String)>,
     },
     Record(Vec<(String, f64)>),
+    /// One complete µProtocol sample, not one plot point per channel.
+    GhSample(gh3220::Sample),
     /// A recognized control frame, not proof of a matched request. L2 checks correlation.
     Reply(BinaryMessage),
     Unknown(BinaryMessage),
@@ -140,7 +142,7 @@ impl StructuredDecoder {
                         match frame.kind {
                             Data => {
                                 for sample in frame.records {
-                                    emit(Record(sample.fields));
+                                    emit(GhSample(sample));
                                 }
                             }
                             Version { .. } => emit(Reply(msg(0x19))),
@@ -332,6 +334,69 @@ mod structured_tests {
             panic!()
         };
         d
+    }
+    #[test]
+    fn gh_samples_keep_function_order_sparse_channels_and_missing_values() {
+        // 150 source records, interleaved 2:1. The same frame ID can appear
+        // on either function; two rows may share one notification timestamp.
+        let mut bytes = vec![];
+        for i in 0..50u8 {
+            let a = i.wrapping_mul(2).wrapping_add(254);
+            let b = a.wrapping_add(1);
+            bytes.extend(
+                gh3220::encode_command(
+                    11,
+                    &[
+                        1, 2, 0, 0, 0, 0x11, 0, 25, a, 0, 0, 0, i, 0, 0, 0, 10, 5, 0x83, 15, 0, 0,
+                        0, b, 0, 0, 0, 0, 0, 0, 0, 20, 0,
+                    ],
+                )
+                .unwrap(),
+            );
+            bytes.extend(
+                gh3220::encode_command(
+                    11,
+                    &[
+                        6, 0, 0, 0, 0, 0x33, 0, 18, i, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0,
+                        4, 0,
+                    ],
+                )
+                .unwrap(),
+            );
+        }
+        let mut d = binary("gh-uprotocol");
+        let rows = bytes
+            .chunks(13)
+            .flat_map(|chunk| d.feed(chunk))
+            .map(|e| match e {
+                StructuredEvent::GhSample(row) => row,
+                _ => panic!("unexpected event"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 150);
+        for (i, group) in rows.as_chunks::<3>().0.iter().enumerate() {
+            assert_eq!(
+                (
+                    group[0].function_id,
+                    group[1].function_id,
+                    group[2].function_id
+                ),
+                (1, 1, 6)
+            );
+            assert_eq!(group[0].frame_id, (i * 2 + 254) as u8);
+            assert_eq!(group[1].frame_id, group[0].frame_id.wrapping_add(1));
+            assert_eq!(group[2].frame_id, i as u8);
+            assert_eq!(group[0].header.channel_mask, 0x11);
+            assert_eq!(group[2].header.channel_mask, 0x33);
+            assert_eq!(group[0].fields[2], ("f1.algo[3]".to_string(), 15.));
+            assert_eq!(group[1].fields.len(), 2);
+            assert_eq!(group[1].fields[0].1, 0.);
+            assert_eq!(
+                group[2].signal_fields().map(|f| f.1).collect::<Vec<_>>(),
+                [1., 2., 3., 4.]
+            );
+        }
+        assert_eq!(d.finish(), None);
     }
     #[test]
     fn binary_commands_preserve_identity_and_partial_state() {
