@@ -151,11 +151,18 @@ struct Worker {
 }
 #[derive(Clone, Default)]
 struct Output {
+    rx: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    tx: std::sync::Arc<std::sync::atomic::AtomicU64>,
     packets: Subscribers<DataPacket>,
     events: Subscribers<TransportEvent>,
 }
 impl Output {
     fn packet(&self, direction: Direction, payload: Vec<u8>) {
+        match direction {
+            Direction::Rx => &self.rx,
+            Direction::Tx => &self.tx,
+        }
+        .fetch_add(payload.len() as u64, std::sync::atomic::Ordering::Relaxed);
         self.packets.publish(&DataPacket {
             timestamp: Instant::now(),
             direction,
@@ -220,6 +227,18 @@ pub struct BleTransport<B: BleBackend = NativeBle> {
     out: Output,
 }
 impl<B: BleBackend> BleTransport<B> {
+    pub fn stats(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.out.rx.load(Relaxed), self.out.tx.load(Relaxed))
+    }
+    /// Request cancellation without joining. Keep draining until Disconnected.
+    pub fn request_close(&mut self) {
+        if let Some(w) = self.worker.as_mut() {
+            let (replacement, _) = oneshot::channel();
+            let cancel = std::mem::replace(&mut w.cancel, replacement);
+            let _ = cancel.send(());
+        }
+    }
     pub fn new(backend: B, cfg: BleConfig<B::Id>) -> Self {
         Self {
             backend: std::sync::Arc::new(backend),
