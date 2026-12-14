@@ -343,29 +343,116 @@ fn preview(i: usize, title: &'static str, v: &Values, t: Tokens, cx: &mut Cx<'_>
         )
         .into_any_element()
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AccentChoice {
+    Swatch(usize),
+    Windows,
+    Custom,
+}
+
+impl AccentChoice {
+    fn current(v: &Values) -> Self {
+        if v.follow_windows_accent {
+            Self::Windows
+        } else if v.custom_accent.is_some() {
+            Self::Custom
+        } else {
+            Self::Swatch(v.accent)
+        }
+    }
+    fn stage(self, v: &mut Values) {
+        v.follow_windows_accent = self == Self::Windows;
+        match self {
+            Self::Windows => {} // Keep the last manual color for fallback.
+            Self::Custom => v.custom_accent = Some(v.manual_accent_rgb()),
+            Self::Swatch(i) => {
+                v.custom_accent = None;
+                v.accent = i;
+            }
+        }
+    }
+    fn label(self, en: bool) -> &'static str {
+        match self {
+            Self::Windows => word(en, "跟随 Windows", "Follow Windows"),
+            Self::Custom => word(en, "自定义", "Custom"),
+            Self::Swatch(i) => {
+                if en {
+                    [
+                        "Blue (default)",
+                        "Green",
+                        "Violet",
+                        "Rust",
+                        "Indigo",
+                        "Rose",
+                        "Red",
+                        "Amber",
+                        "Teal",
+                        "Slate",
+                    ][i]
+                } else {
+                    [
+                        "蓝色（默认）",
+                        "绿色",
+                        "紫色",
+                        "锈橙",
+                        "靛蓝",
+                        "玫红",
+                        "红色",
+                        "琥珀",
+                        "青色",
+                        "蓝灰",
+                    ][i]
+                }
+            }
+        }
+    }
+}
 #[inline(never)]
-fn palette(v: &Values, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
-    let names = if en {
-        [
-            "Blue", "Green", "Violet", "Rust", "Indigo", "Rose", "Red", "Amber", "Teal", "Slate",
-        ]
-    } else {
-        [
-            "蓝色", "绿色", "紫色", "锈橙", "靛蓝", "玫红", "红色", "琥珀", "青色", "蓝灰",
-        ]
-    };
+fn palette(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
+    use AccentChoice::*;
+    use gpui_kit::component::tooltip::Tooltip;
+    let v = &p.state.draft;
+    let current = AccentChoice::current(v);
     let mut strip = div().pl(px(24.)).flex().flex_wrap().gap(px(5.));
-    for i in [3, 0, 4, 2, 5, 6, 7, 1, 8, 9] {
+    let choices = [3, 0, 4, 2, 5, 6, 7, 1, 8, 9]
+        .map(Swatch)
+        .into_iter()
+        .chain([Windows, Custom]);
+    for (index, choice) in choices.enumerate() {
+        let label = choice.label(en);
+        let selected = choice == current;
         let choose = move |app: &mut JanusApp, cx: &mut Cx<'_>| {
-            app.preferences.state.draft.accent = i;
-            app.preferences.state.draft.custom_accent = None;
+            choice.stage(&mut app.preferences.state.draft);
             app.preferences.edits.clear(1);
             app.preferences.state.note = None;
             cx.notify()
         };
+        let dot = div().size(px(28.)).flex_none().rounded_full();
+        let content = match choice {
+            Swatch(i) => dot.bg(rgb(COLORS[i])),
+            Windows => {
+                let color = v
+                    .windows_accent_rgb()
+                    .unwrap_or_else(|| v.manual_accent_rgb());
+                dot.bg(linear_gradient(
+                    135.,
+                    linear_color_stop(rgb(color), 0.49),
+                    linear_color_stop(rgb(crate::ui::mix_rgb(color, t.surface, 55)), 0.51),
+                ))
+            }
+            Custom => dot
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_1()
+                .border_color(rgb(t.line))
+                .bg(rgb(t.surface))
+                .child(glyph(IconId::Palette, t.ink)),
+        };
+        let id = if let Swatch(i) = choice { i } else { index };
         strip = strip.child(
             div()
-                .id(("swatch", i))
+                .id(("swatch", id))
                 .size(px(36.))
                 .flex_none()
                 .flex()
@@ -374,16 +461,13 @@ fn palette(v: &Values, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
                 .cursor_pointer()
                 .rounded_full()
                 .border_2()
-                .border_color(rgb(if v.custom_accent.is_none() && i == v.accent {
-                    t.ink
-                } else {
-                    t.surface
-                }))
+                .border_color(rgb(if selected { t.ink } else { t.surface }))
                 .focus(move |s| s.border_color(rgb(t.accent)))
                 .hover(move |s| s.border_color(rgb(t.ink_muted)))
                 .role(Role::RadioButton)
-                .aria_label(names[i])
-                .aria_selected(v.custom_accent.is_none() && i == v.accent)
+                .aria_label(label)
+                .tooltip(move |w, cx| Tooltip::new(label).build(w, cx))
+                .aria_selected(selected)
                 .tab_index(0)
                 .on_click(cx.listener(move |app, _, _, cx| choose(app, cx)))
                 .on_key_down(cx.listener(move |app, e: &KeyDownEvent, _, cx| {
@@ -392,7 +476,7 @@ fn palette(v: &Values, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
                         cx.stop_propagation()
                     }
                 }))
-                .child(div().size(px(28.)).rounded_full().bg(rgb(COLORS[i]))),
+                .child(content),
         );
     }
     div()
@@ -416,16 +500,33 @@ fn palette(v: &Values, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
                         "For selection, primary actions and focus.",
                     ),
                 ))
-                .child(help(
-                    &t,
-                    if v.custom_accent.is_some() {
-                        word(en, "自定义", "Custom")
-                    } else {
-                        names[v.accent]
-                    },
-                )),
+                .child(help(&t, current.label(en))),
         )
         .child(strip)
+        .when(current == Custom, |s| {
+            s.child(
+                div()
+                    .flex()
+                    .pl(px(24.))
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .size(px(16.))
+                            .rounded_full()
+                            .bg(rgb(v.manual_accent_rgb()))
+                            .border_1()
+                            .border_color(rgb(t.line)),
+                    )
+                    .child(appearance::entry(
+                        1,
+                        word(en, "强调色 #RRGGBB", "Accent #RRGGBB"),
+                        p,
+                        t,
+                        cx,
+                    )),
+            )
+        })
 }
 
 #[inline(never)]
@@ -979,17 +1080,9 @@ fn custom_colors(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
     let w = |a, b| word(en, a, b);
     let v = &p.state.draft;
     let mut colors = div().flex().flex_wrap().gap_3().py_2();
-    for (i, label, c) in [
-        (1, w("强调色", "Accent"), v.accent_rgb()),
-        (
-            2,
-            w("自定义色调", "Custom tint"),
-            v.custom_background.unwrap_or(0x808080),
-        ),
-    ] {
-        if i == 2 && v.tint_choice() != preferences::Tint::Custom {
-            continue;
-        }
+    if v.tint_choice() == preferences::Tint::Custom {
+        let label = w("自定义色调", "Custom tint");
+        let c = v.custom_background.unwrap_or(0x808080);
         colors = colors.child(
             div().flex().flex_col().gap_1().child(label).child(
                 div()
@@ -1005,12 +1098,8 @@ fn custom_colors(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
                             .border_color(rgb(t.line)),
                     )
                     .child(appearance::entry(
-                        i,
-                        if i == 1 {
-                            w("强调色 #RRGGBB", "Accent #RRGGBB")
-                        } else {
-                            w("自定义色调 #RRGGBB", "Background #RRGGBB")
-                        },
+                        2,
+                        w("自定义色调 #RRGGBB", "Background #RRGGBB"),
                         p,
                         t,
                         cx,
@@ -1045,7 +1134,7 @@ fn custom_colors(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
         "Opacity adjusts the app coat. High contrast disables tint.",
     );
     group(&t)
-        .child(palette(v, en, t, cx))
+        .child(palette(p, en, t, cx))
         .child(material_field(p, t, en, cx))
         .child(colors)
         .child(help(&t, opacity_help))
@@ -1071,6 +1160,21 @@ fn custom_colors(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
 mod material_tests {
     use super::{Values, material_status};
 
+    #[test]
+    fn accent_source_distinguishes_matching_rgb_and_preserves_manual_color() {
+        use super::AccentChoice::*;
+        let mut v = Values::default();
+        for option in [Swatch(3), Custom, Windows, Custom, Swatch(0)] {
+            option.stage(&mut v);
+            assert_eq!(super::AccentChoice::current(&v), option);
+            assert_eq!(v.manual_accent_rgb(), super::COLORS[v.accent]);
+        }
+        v.custom_accent = Some(0x987123);
+        Windows.stage(&mut v);
+        assert_eq!(super::AccentChoice::current(&v), Windows);
+        Custom.stage(&mut v);
+        assert_eq!(v.custom_accent, Some(0x987123));
+    }
     #[test]
     fn mode_arrows_wrap_within_light_dark_system() {
         use super::mode_step;
