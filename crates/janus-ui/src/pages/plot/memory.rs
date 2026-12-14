@@ -1065,6 +1065,27 @@ impl Document {
             self.latest()
         }
     }
+    /// A retired subscription becomes a snapshot of the view the user saw,
+    /// not of any newer, hidden samples buffered while that view was paused.
+    pub fn retire_if_changed(&mut self, published: &[Source]) -> bool {
+        let Some(source) = self.source.as_ref() else {
+            return false;
+        };
+        if self.stale || source == &Source::demo() {
+            return false;
+        }
+        let mut route = published
+            .iter()
+            .filter(|s| s.endpoint == source.endpoint && s.route == source.route);
+        if route.next() == Some(source) && route.next().is_none() {
+            return false;
+        }
+        self.stale = true;
+        self.follow = false;
+        self.queued = None;
+        self.generation += 1;
+        true
+    }
     pub fn toggle_live_pause(&mut self) {
         if self.source.is_none() || self.stale {
             return;
@@ -1076,6 +1097,9 @@ impl Document {
         }
     }
     pub fn latest(&mut self) {
+        if self.stale {
+            return;
+        }
         self.paused = false;
         if let Some(data) = self.queued.take() {
             self.data = data;
@@ -1472,6 +1496,67 @@ mod tests {
         d.stale = true;
         d.toggle_live_pause();
         assert!(!d.paused);
+    }
+    #[test]
+    fn retiring_a_paused_route_seals_the_displayed_snapshot() {
+        let original = Source {
+            endpoint: "mqtt".into(),
+            route: "lab/b/data".into(),
+            binding: 5,
+            ..Source::demo()
+        };
+        let sibling = Source {
+            route: "lab/a/data".into(),
+            binding: 4,
+            ..original.clone()
+        };
+        let mut d = Document::live();
+        d.source = Some(original.clone());
+        d.receive(&original, 0, 1.);
+        d.toggle_live_pause();
+        d.receive(&original, 0, 2.);
+        let snapshot = (d.data.x.clone(), d.data.values.clone(), d.charts[0].range);
+        assert!(!d.retire_if_changed(&[sibling.clone(), original.clone()]));
+        assert!(d.queued.is_some());
+        assert!(d.retire_if_changed(&[sibling]));
+        assert!(d.stale && d.queued.is_none() && !d.follow);
+        assert_eq!(d.generation, 1);
+        assert!(!d.retire_if_changed(std::slice::from_ref(&original)));
+        d.toggle_live_pause();
+        d.latest();
+        d.receive(&original, 0, 3.);
+        d.receive(&original, 1, 4.);
+        assert_eq!(
+            snapshot,
+            (d.data.x.clone(), d.data.values.clone(), d.charts[0].range)
+        );
+        assert_eq!(d.generation, 1);
+    }
+    #[test]
+    fn a_new_revision_or_ambiguous_publication_never_redirects_a_live_document() {
+        let original = Source {
+            endpoint: "uart".into(),
+            route: "serial/rx".into(),
+            ..Source::demo()
+        };
+        let changed = Source {
+            revision: 2,
+            ..original.clone()
+        };
+        for sources in [
+            vec![changed.clone()],
+            vec![original.clone(), changed.clone()],
+        ] {
+            let mut d = Document::live();
+            d.source = Some(original.clone());
+            d.receive(&original, 0, 12.);
+            assert!(d.retire_if_changed(&sources));
+            d.receive(&changed, 1, 13.);
+            d.reset_viewports();
+            assert_eq!(d.data.values[0].last(), Some(&Some(12.)));
+            assert!(!d.follow && d.stale);
+            assert_eq!(d.source.as_ref(), Some(&original));
+        }
     }
     #[test]
     fn initial_time_slot_is_not_a_valid_sample() {

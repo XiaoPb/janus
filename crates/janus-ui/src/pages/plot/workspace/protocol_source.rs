@@ -7,6 +7,12 @@ fn matches_route(source: &Source, target: Target) -> bool {
     source.endpoint == target.id && source.route == target.rx
 }
 
+pub(super) fn binding_target(source: &Source) -> Option<usize> {
+    TARGETS
+        .iter()
+        .position(|&target| matches_route(source, target))
+}
+
 pub(super) fn initial_target(sources: &[Source]) -> usize {
     TARGETS
         .iter()
@@ -255,6 +261,9 @@ mod tests {
         b.binding = 5;
         b.channel = "voltage".into();
         let mut sources = vec![b.clone(), a.clone()];
+        assert_eq!(binding_target(&a), Some(3));
+        assert_eq!(binding_target(&b), Some(4));
+        assert_eq!(binding_target(&Source::demo()), None);
         assert_eq!(initial_target(&sources), 3);
         assert_eq!(published(&sources, 4), Some(&b));
         assert_eq!(output(&b), "voltage · V");

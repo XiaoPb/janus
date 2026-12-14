@@ -683,16 +683,12 @@ impl PlotWorkspace {
         {
             self.first_frame = None;
         }
-        if let Some(live) = &mut self.live {
-            // The isolated smoke fixture never receives a background subscription.
-            if !live.stale
-                && live.source.as_ref() != Some(&Source::demo())
-                && !self.sources.iter().any(|s| Some(s) == live.source.as_ref())
-            {
-                live.stale = true;
-                live.generation += 1;
-                self.clock += 1;
-            }
+        if self
+            .live
+            .as_mut()
+            .is_some_and(|live| live.retire_if_changed(&self.sources))
+        {
+            self.clock += 1;
         }
     }
     fn start_live(&mut self, source: Source, cx: &mut Cx<'_>) {
@@ -3096,11 +3092,40 @@ pub fn render(
             .child(choices::binding_details(source, en))
             .child(div().flex_1().min_w(px(96.)).truncate().child(identity));
     }
+    if w.active == LIVE_TAB
+        && w.parity_sources.is_none()
+        && let Some(source) = d.source.as_ref()
+        && let Some(target) = protocol_source::binding_target(source)
+    {
+        let expected = source.clone();
+        let action = match (d.stale, en) {
+            (true, true) => "Review binding",
+            (true, false) => "核对绑定",
+            (false, true) => "View binding",
+            (false, false) => "查看绑定",
+        };
+        details = details.child(
+            Button::new("plot-live-review-source")
+                .link()
+                .label(action)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    let workspace = &app.plot_workspace;
+                    if workspace.active == LIVE_TAB
+                        && workspace.current().and_then(|doc| doc.source.as_ref())
+                            == Some(&expected)
+                        && app.protocol_panel.inspect_from_plot(target)
+                    {
+                        app.goto(crate::Route::Protocols);
+                        cx.notify();
+                    }
+                })),
+        );
+    }
     if d.stale {
         header = header.child(div().text_color(rgb(t.danger)).child(label(if en {
-            "Stale source · last frame retained"
+            "Binding changed · view frozen"
         } else {
-            "来源已失效 · 已保留末帧"
+            "绑定已变更 · 视图已冻结"
         })));
     } else if w.active == LIVE_TAB {
         let (tone, state, action, hint) = match (d.paused, en) {
