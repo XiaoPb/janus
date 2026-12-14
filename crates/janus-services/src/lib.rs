@@ -42,3 +42,4 @@ pub use device_manager::PreparedBle;
 #[cfg(feature = "ble-native")]
 pub use janus_transports::ble;
 pub mod raw_replay;
+pub mod viewport;
