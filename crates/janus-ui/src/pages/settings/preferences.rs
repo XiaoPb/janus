@@ -59,6 +59,8 @@ pub struct Values {
     pub custom_accent: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_background: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artwork: Option<super::artwork::Selection>,
     // Absent in earlier v1 snapshots and bundled recipes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tint: Option<Tint>,
@@ -122,6 +124,7 @@ impl Default for Values {
             follow_windows_accent: false,
             custom_accent: None,
             custom_background: None,
+            artwork: None,
             tint: None,
             compact: false,
             size: 14,
@@ -195,6 +198,7 @@ impl Values {
                 follow_windows_accent,
                 custom_accent,
                 custom_background,
+                artwork,
                 tint,
                 compact,
                 size,
@@ -228,6 +232,10 @@ impl Values {
                     || self.theme >= 3
                     || self.material >= crate::theme::material::PICKER.len()
                     || self.opacity > 100
+                    || self
+                        .artwork
+                        .as_ref()
+                        .is_some_and(|a| !(5..=100).contains(&a.opacity))
                     || [self.custom_accent, self.custom_background]
                         .into_iter()
                         .flatten()

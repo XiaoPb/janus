@@ -129,6 +129,7 @@ impl JanusApp {
         } else {
             pages::settings::Preferences::load_local()
         };
+        preferences.restore_artwork(cx);
         let startup = preferences.applied();
         let requested_theme = startup.theme_mode();
         let system_theme = theme_for_appearance(window.appearance());

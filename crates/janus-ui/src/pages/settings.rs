@@ -1,5 +1,6 @@
 //! One persistent settings tab. Changes are staged until explicitly applied.
 mod appearance;
+mod artwork;
 mod preferences;
 mod recipes;
 mod sharing;
@@ -36,6 +37,7 @@ use preferences::{
 pub struct Preferences {
     pub(crate) backdrop: crate::theme::material::Backdrop,
     state: Drafts,
+    artwork: artwork::Cache,
     revision: u64,
     // Section changes and session-only actions must not dismiss a failed startup restore.
     restore_issue: Option<&'static str>,
@@ -305,6 +307,9 @@ fn apply(this: &mut JanusApp, cx: &mut Context<JanusApp>, persist: bool) {
         cx.notify();
         return;
     }
+    if p.state.section == Appearance {
+        p.artwork.commit(&p.state.applied);
+    }
     let s = &mut p.state;
     if !dirty {
         cx.notify();
@@ -479,6 +484,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                             let p = &mut this.preferences;
                             p.state.reset();
                             if p.state.section == Appearance {
+                                p.artwork.cancel();
                                 p.edits = Default::default();
                             }
                             if p.state.section == Storage {
@@ -805,7 +811,10 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
         );
     if editable {
         let invalid = section == Appearance && prefs.edits.invalid();
-        let dirty = state.dirty(section) || invalid;
+        let loading = section == Appearance && prefs.artwork.pending;
+        let dirty = state.dirty(section)
+            || invalid
+            || (section == Appearance && prefs.artwork.picked.is_some());
         let result = if invalid {
             Err(if locale == "en" {
                 "Use 10–24 px, #RRGGBB or 0–100% opacity."
@@ -847,11 +856,12 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                         Button::new("discard")
                             .label(l("prefs_discard_changes"))
                             .outline()
-                            .disabled(!dirty)
+                            .disabled(!dirty && !loading)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let p = &mut this.preferences;
                                 p.state.discard();
                                 if p.state.section == Appearance {
+                                    p.artwork.cancel();
                                     p.edits = Default::default();
                                 }
                                 if p.state.section == Storage {
@@ -864,14 +874,14 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
                         Button::new("save-prefs")
                             .label(l("prefs_save_locally"))
                             .outline()
-                            .disabled(result.is_err())
+                            .disabled(loading || result.is_err())
                             .on_click(cx.listener(|this, _, _, cx| apply(this, cx, true))),
                     )
                     .child(
                         Button::new("apply")
                             .label(l("prefs_apply"))
                             .primary()
-                            .disabled(!dirty || result.is_err())
+                            .disabled(loading || !dirty || result.is_err())
                             .on_click(cx.listener(|this, _, _, cx| apply(this, cx, false))),
                     ),
             );

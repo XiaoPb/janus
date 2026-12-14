@@ -258,6 +258,9 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
                     .child(word("继续会话", "Resume")),
             )
     }
+    .when(app.preferences.has_artwork(Route::Home), |el| {
+        el.bg(rgb(t.surface)).rounded_lg().p_2()
+    })
     .flex_shrink_0();
     let mut count = 0;
     for route in Route::ALL.into_iter().filter(|r| r.is_device()) {

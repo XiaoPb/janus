@@ -851,6 +851,7 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
         .child(theme)
         .child(caption(w("颜色与背景", "Colors and background")))
         .child(custom_colors(p, en, t, cx))
+        .child(artwork::panel(p, en, t, cx))
         .child(caption(w("字体与大小", "Font and size")))
         .child(font)
 }

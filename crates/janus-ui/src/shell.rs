@@ -312,13 +312,12 @@ impl JanusApp {
                             .border(px(FRAME_STROKE))
                             .border_color(rgb(material.frame(&t)))
                             .bg(rgb(t.status_surface()))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .overflow_hidden()
-                                    .child(self.workspace(t, window, cx)),
-                            )
+                            .child(self.preferences.workspace_body(
+                                self.route,
+                                self.record_picker,
+                                t,
+                                self.workspace(t, window, cx),
+                            ))
                             .child(
                                 div()
                                     .id("session-status")
