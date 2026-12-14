@@ -3666,6 +3666,7 @@ dependencies = [
  "anyhow",
  "embed-resource",
  "gpui-kit",
+ "image",
  "janus-services",
  "png",
  "raw-window-handle",

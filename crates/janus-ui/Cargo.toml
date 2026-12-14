@@ -13,6 +13,7 @@ windows-mica-alt = []
 [dependencies]
 janus-services.workspace = true
 gpui-kit.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 png = "0.18.1"
 serde_json.workspace = true
 serde.workspace = true
@@ -24,4 +25,4 @@ embed-resource.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "=0.6.2"
-windows = { version = "=0.62.2", features = ["UI_ViewManagement", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "=0.62.2", features = ["UI_ViewManagement", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging"] }

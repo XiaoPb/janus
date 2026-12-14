@@ -7,6 +7,7 @@
 //! - Theme presets and custom theme support
 //! - Chart color palettes
 
+pub mod backdrop;
 pub mod constants;
 pub mod family;
 pub mod legacy;
