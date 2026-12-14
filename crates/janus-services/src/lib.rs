@@ -27,3 +27,6 @@ mod csv_preview;
 pub use csv_preview::{MAX_CSV_PREVIEW_BYTES, read_csv_preview, write_plot_export};
 pub mod protocol_mock;
 pub mod recording;
+
+mod recorder;
+pub use recorder::RecordingStatus;

@@ -171,6 +171,8 @@ pub struct AppService {
     devices: DeviceManager,
     connections: HashMap<DeviceId, Connection>,
     pipeline: PlotPipeline,
+    recordings: HashMap<DeviceId, crate::recorder::Recorder>,
+    recording_epoch: u64,
     next_device_id: DeviceId,
 }
 
@@ -195,6 +197,8 @@ impl AppService {
             devices: DeviceManager::new(),
             connections: HashMap::new(),
             pipeline: PlotPipeline::default(),
+            recordings: HashMap::new(),
+            recording_epoch: 0,
             next_device_id: 1,
         }
     }
@@ -473,6 +477,9 @@ impl AppService {
         };
         match event {
             DeviceEvent::Packet(packet) => {
+                if let Some(writer) = self.recordings.get_mut(&device_id) {
+                    writer.offer(&packet);
+                }
                 stream.receive(
                     &packet,
                     device_id,
@@ -508,6 +515,7 @@ impl AppService {
             }
             DeviceEvent::Disconnected { reason } => {
                 self.pipeline.remove_stream(stream.source, device_id);
+                let _ = self.stop_recording(device_id);
                 self.connections.remove(&device_id);
                 self.event_bus
                     .publish(AppEvent::Disconnected { device_id, reason });
@@ -517,10 +525,58 @@ impl AppService {
                 });
             }
             DeviceEvent::Error(error) => {
+                if let Some(writer) = self.recordings.get_mut(&device_id) {
+                    writer.interrupt(error.to_string());
+                }
                 stream.reset();
                 self.event_bus.publish(AppEvent::Error { device_id, error });
             }
         }
+    }
+
+    /// Capture packets delivered by pump from now until stop. Opening and
+    /// final sync run asynchronously: poll recording_status for the outcome.
+    pub fn start_recording(
+        &mut self,
+        id: DeviceId,
+        segment: &std::path::Path,
+        binary: bool,
+        text: bool,
+    ) -> std::io::Result<()> {
+        if !matches!(self.connections.get(&id), Some(Connection::Hardware { .. })) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "no hardware connection",
+            ));
+        }
+        if self.recordings.get(&id).is_some_and(|r| !r.done()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "previous recording still running",
+            ));
+        }
+        self.recording_epoch += 1;
+        let key = crate::SessionKey {
+            session_id: id,
+            epoch: self.recording_epoch,
+        };
+        let writer = crate::recorder::Recorder::start(segment, key, binary, text)?;
+        self.recordings.insert(id, writer);
+        Ok(())
+    }
+
+    /// Close the producer without waiting for disk I/O.
+    pub fn stop_recording(&mut self, id: DeviceId) -> std::io::Result<()> {
+        let writer = self
+            .recordings
+            .get_mut(&id)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no recording"))?;
+        writer.stop();
+        Ok(())
+    }
+
+    pub fn recording_status(&self, id: DeviceId) -> Option<crate::RecordingStatus> {
+        self.recordings.get(&id).map(|r| r.status())
     }
 
     pub fn subscribe(&self, filter: EventFilter) -> mpsc::Receiver<AppEvent> {
