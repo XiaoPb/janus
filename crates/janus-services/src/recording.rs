@@ -1,0 +1,242 @@
+//! Synchronous L2 sink for a single recording segment. Run on a writer worker,
+//! not the GPUI thread. Feed original transport chunks once and separately
+//! feed complete decoded L1 lines (not lossy UTF-8 per serial read).
+//! A segment directory must be new, including after reconnect or restart.
+//! An I/O failure is terminal: retain the prefix for inspection; never retry
+//! the same chunk into the same files. There is no cross-file atomicity.
+use crate::{Direction, SessionKey};
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
+use std::path::Path;
+
+struct Raw {
+    data: BufWriter<File>,
+    index: BufWriter<File>,
+    offset: u64,
+    last_ms: u64,
+}
+
+pub struct RecordingSink {
+    session: SessionKey,
+    raw: Option<Raw>,
+    text: Option<BufWriter<File>>,
+    failed: bool,
+}
+
+fn tag(direction: Direction) -> &'static str {
+    match direction {
+        Direction::Rx => "RX",
+        Direction::Tx => "TX",
+    }
+}
+
+fn invalid(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, reason)
+}
+
+impl RecordingSink {
+    /// Creates a fresh child of an existing, caller-approved directory.
+    /// On setup failure a partial directory may remain; never truncate or reuse it.
+    pub fn create(
+        segment: &Path,
+        session: SessionKey,
+        binary: bool,
+        text: bool,
+    ) -> io::Result<Self> {
+        if !binary && !text {
+            return Err(invalid("no recording format selected"));
+        }
+        fs::create_dir(segment)?;
+        let open = |name: &str| File::create_new(segment.join(name)).map(BufWriter::new);
+        let raw = if binary {
+            let data = open("capture.bin")?;
+            let mut index = open("capture.idx")?;
+            writeln!(
+                index,
+                "JANUS-IDX\t1\t{}\t{}",
+                session.session_id, session.epoch
+            )?;
+            index.flush()?;
+            Some(Raw {
+                data,
+                index,
+                offset: 0,
+                last_ms: 0,
+            })
+        } else {
+            None
+        };
+        let text = if text {
+            Some(open("capture.txt")?)
+        } else {
+            None
+        };
+        Ok(Self {
+            session,
+            raw,
+            text,
+            failed: false,
+        })
+    }
+
+    fn ready(&self, session: SessionKey) -> io::Result<()> {
+        if session != self.session {
+            return Err(invalid("wrong session or stale epoch"));
+        }
+        if self.failed {
+            return Err(io::Error::other("recording interrupted"));
+        }
+        Ok(())
+    }
+
+    /// Stores exact bytes, then appends a v1 TSV row: elapsed ms, RX/TX,
+    /// byte offset, length. Replay must reject incomplete rows, time reversal,
+    /// gaps or ranges outside the data file. Unindexed trailing bytes are not frames.
+    pub fn chunk(
+        &mut self,
+        session: SessionKey,
+        ms: u64,
+        direction: Direction,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        self.ready(session)?;
+        let Some(raw) = &mut self.raw else {
+            return Ok(());
+        };
+        if bytes.is_empty() || ms < raw.last_ms {
+            return Err(invalid("empty chunk or decreasing timestamp"));
+        }
+        let end = raw
+            .offset
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| invalid("recording offset overflow"))?;
+        self.failed = true;
+        raw.data.write_all(bytes)?;
+        raw.data.flush()?;
+        writeln!(
+            raw.index,
+            "{ms}\t{}\t{}\t{}",
+            tag(direction),
+            raw.offset,
+            bytes.len()
+        )?;
+        raw.index.flush()?;
+        raw.offset = end;
+        raw.last_ms = ms;
+        self.failed = false;
+        Ok(())
+    }
+
+    /// One complete decoded line without terminators. UTF-8 TSV with the
+    /// payload as the final column (split only the first two tabs).
+    pub fn line(
+        &mut self,
+        session: SessionKey,
+        ms: u64,
+        direction: Direction,
+        line: &str,
+    ) -> io::Result<()> {
+        self.ready(session)?;
+        let Some(text) = &mut self.text else {
+            return Ok(());
+        };
+        if line.contains(['\r', '\n']) {
+            return Err(invalid("expected one decoded line"));
+        }
+        self.failed = true;
+        writeln!(text, "{ms}\t{}\t{line}", tag(direction))?;
+        text.flush()?;
+        self.failed = false;
+        Ok(())
+    }
+
+    /// Each accepted record is already flushed to the OS. Finish requests
+    /// a disk sync in data-before-index order and propagates any error.
+    pub fn finish(self) -> io::Result<()> {
+        self.ready(self.session)?;
+        if let Some(raw) = self.raw {
+            raw.data.get_ref().sync_all()?;
+            raw.index.get_ref().sync_all()?;
+        }
+        if let Some(text) = self.text {
+            text.get_ref().sync_all()?;
+        }
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Direction::{Rx, Tx};
+    const KEY: SessionKey = SessionKey {
+        session_id: 9,
+        epoch: 1,
+    };
+
+    #[test]
+    fn dual_files_stream_without_corrupting_split_utf8_or_raw_bytes() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("janus-dual-{}", std::process::id()));
+        let mut sink = RecordingSink::create(&dir, KEY, true, true)?;
+        sink.chunk(KEY, 0, Rx, &[0xe4, 0xb8])?;
+        sink.chunk(KEY, 10, Tx, b"A")?;
+        sink.line(KEY, 10, Tx, "A")?;
+        sink.chunk(KEY, 20, Rx, &[0xad, 0xff, 0])?;
+        sink.line(KEY, 20, Rx, "中")?;
+        assert_eq!(
+            fs::read(dir.join("capture.bin"))?,
+            [0xe4, 0xb8, 65, 0xad, 0xff, 0]
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("capture.idx"))?,
+            "JANUS-IDX\t1\t9\t1\n0\tRX\t0\t2\n10\tTX\t2\t1\n20\tRX\t3\t3\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("capture.txt"))?,
+            "10\tTX\tA\n20\tRX\t中\n"
+        );
+        sink.finish()?;
+        assert!(RecordingSink::create(&dir, KEY, true, false).is_err());
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn filters_and_reconnect_do_not_mutate_other_files() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("janus-filter-{}", std::process::id()));
+        assert!(RecordingSink::create(&dir, KEY, false, false).is_err());
+        assert!(!dir.exists());
+        let mut sink = RecordingSink::create(&dir, KEY, false, true)?;
+        sink.chunk(KEY, 0, Rx, b"a")?;
+        assert!(
+            sink.line(SessionKey { epoch: 2, ..KEY }, 0, Rx, "stale")
+                .is_err()
+        );
+        assert!(sink.line(KEY, 0, Rx, "bad\nline").is_err());
+        sink.line(KEY, 1, Rx, "ok")?;
+        sink.finish()?;
+        assert!(!dir.join("capture.idx").exists());
+        assert!(!dir.join("capture.bin").exists());
+        assert_eq!(fs::read_to_string(dir.join("capture.txt"))?, "1\tRX\tok\n");
+        let sub = dir.join("raw");
+        let mut sink = RecordingSink::create(&sub, KEY, true, false)?;
+        sink.line(KEY, 0, Rx, "skip")?;
+        sink.chunk(KEY, 2, Rx, b"abc")?;
+        assert!(sink.chunk(KEY, 1, Tx, b"old").is_err());
+        assert!(sink.chunk(KEY, 2, Tx, b"").is_err());
+        sink.finish()?;
+        assert!(!sub.join("capture.txt").exists());
+        assert_eq!(fs::read(sub.join("capture.bin"))?, b"abc");
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn flush_error_stops_the_segment() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("janus-interrupt-{}", std::process::id()));
+        let mut sink = RecordingSink::create(&dir, KEY, true, true)?;
+        sink.text = Some(BufWriter::new(File::open(dir.join("capture.txt"))?));
+        assert!(sink.line(KEY, 0, Rx, "read-only").is_err());
+        assert!(sink.chunk(KEY, 1, Rx, b"ignored").is_err());
+        assert!(sink.finish().is_err());
+        assert!(fs::read(dir.join("capture.bin"))?.is_empty());
+        fs::remove_dir_all(dir)
+    }
+}
