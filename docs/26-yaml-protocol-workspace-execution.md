@@ -117,22 +117,23 @@ commands:
 1. **L1 只定义语义**：在 crates/janus-protocols/src/ 新增 profile、capabilities、csv_projection 模块，接 session.rs。GH3220 从 gh3220.rs::Sample 取 frame_id、flags、gs/gyro、raw、agc、amb、cap、temp、按算法 ID 取 algo；raw 使用紧凑序号，0x33 的 4 列不是 6 个物理槽，FIFO ID 不写 CH。AGC 原字不作曲线，未提供的 FLAG/参考列留空。GH3036 取 gh_rpc/samples.rs::Sample 的 frame_cnt、id、timestamp、rawdata、ipd_pa、gs、flags、algo、agc_info；先从原 decoder 核实 AGC/LED 对顺序和轴定义，不只使用 fields()（当前仅部分字段）。保留整数宽度，缺失值 Option，未核实映射留空并统计。旧 gh3220/csv_writer.rs:193 是动态 raw/AGC 宽表，不等同附件，禁止照搬其补零和截位。
 2. **L1 命令**：现有 session.rs::preview_command 对 µProtocol 仅 VersionQuery，gh3220.rs::classify 只保留版本类型与长度，需增加应答原文与严格解析。gh_rpc.rs::known 仅 GH3X_GetVersion/Event/F/FW/G，扩展类型表及回执解包，不能把通用 RpcFrame 的任意 bytes 当作 typed 参数。新增 TypedRequest、ReplyMatcher、DecodedReply，覆盖字节序、长度、分片、CRC、数组计数、版本子类型、读写方向；对不可核定项返回 Unsupported。L1 无文件 IO、无 GPUI、不能自行发送。
 3. **L2 写入**：在 crates/janus-services/src/app_service/protocol.rs 解析成功后、History 驱逐与 UI 降采样之前分流至独立 protocol_csv worker。每路由/功能/布局/修订独立文件，显式开启后首条合法样本创建，一条解码记录一行，不合并通知。TimeStamp 默认只接真实设备字段，3220 无采样时钟则空；3036 先核单位，否则保留原值与未定单位说明。主机到达时间、解码序号、按声明帧率估算秒数只能另列，禁止冒充设备时间。静态表头，缺失写空、真实 0 保留、数值使用不依赖区域的格式；新布局或超宽标记并分卷，未映射列可见计数，不静默截断。元数据禁止换行和公式注入，正确 CSV 转义；不改现有 bin/txt 录制。
-4. **L0 文件 / L2 管理**：仅写用户选定本地目录，安全功能短名、匿名设备序号、分段号，拒绝路径穿越，排他创建同目录 .partial，定期 flush（建议 1 s）、分卷和停止时 sync 后同目录无覆盖发布；显示已排队/已写/已同步行数。建议全局最多 8192 行且 16 MiB，任一超限即停止该记录流并上报首个缺口，不堵塞 RX；磁盘满、权限变化、断连与退出有明确错误和排空期限。崩溃恢复仅检查完整记录边界，保留残片另存，绝不覆盖原件。原始数据、UID、MAC、路径和寄存器内容不默认上传或进入诊断报告。
+4. **L0 文件 / L2 管理**：仅写设置页已生效的本地保存根目录，按安全功能短名建立一层子目录；协议工作区不另选目录。录制开始时锁定路径，设置后续变更只影响下一次；使用匿名设备序号和分段号，拒绝路径穿越，排他创建同目录 .partial，定期 flush（建议 1 s）、分卷和停止时 sync 后同目录无覆盖发布；显示已排队/已写/已同步行数。建议全局最多 8192 行且 16 MiB，任一超限即停止该记录流并上报首个缺口，不堵塞 RX；磁盘满、权限变化、断连与退出有明确错误和排空期限。崩溃恢复仅检查完整记录边界，保留残片另存，绝不覆盖原件。原始数据、UID、MAC、路径和寄存器内容不默认上传或进入诊断报告。
 5. **L2 命令**：复用 app_service/commands.rs 的 preview_command → CommandPreview → send_command_request 和 30 秒一次性票据。新增 prepare_typed/submit_typed，票据绑定会话、协议代次、路由、配置摘要、参数、状态快照和不可变字节；预览显示目标、风险、字节和期望响应。用户改值、状态变化或断开立即失效。服务层重新验范围、地址白名单、确认和权限，不能通过旧自由 RPC/裸发入口替 YAML 绕过检查。写操作无默认目标，不能靠选中菜单、定时器、导入、重连或渲染触发。
 6. **请求生命周期**：提交前登记等待项防快回包，区分已排队、传输完成、匹配回执、业务成功、拒绝、超时未知、取消。µProtocol 每条路由单在途，同码还要验证子类型、方向、地址/长度；超时后无可靠区分的新旧响应需隔离至重新同步，不能靠固定延迟误配。RPC 校验 invoke、方向、key、分片终结与格式；普通采样、事件、迟到包、回显不结单。写入无自动重试；未能证明业务成功标“设备状态未知”，不更新运行掩码。版本查询不自动串联其他请求。
-7. **L3**：在 crates/janus-ui/src/pages/protocols/live.rs 的 targets、apply_protocol、retire_live 和 live_library 接绑定列表，拆 workspace、command_form、function_list，使用 protocol_summary、protocol_snapshot 及专用事务事件；Plot 复用现有选择模型。先实现只读和预览，再开放有证据的写入；保留文本、正则、分隔符、JSON 和通用 RPC 既有非模板流程。旧 v1 文件只在用户主动选择时迁移，未配置继续沿用原路径。
+7. **L3**：在 crates/janus-ui/src/pages/protocols/live.rs 的 targets、apply_protocol、retire_live 和 live_library 接绑定列表，拆 workspace、command_form、function_list，使用 protocol_summary、protocol_snapshot 及专用事务事件；Plot 复用现有选择模型。先实现只读和预览，再开放有证据的写入；保留文本、正则、分隔符、JSON 和通用 RPC 既有非模板流程。旧 v1 文件只在用户主动选择时迁移；若已生效保存根无效则提示在设置页修正，不回退到其他目录。
 
 ### 4.1 CSV 文件命名与发布规范
 
-命名模块：`crates/janus-services/src/protocol_csv/naming.rs`。文件直接位于用户选择的已存在目录，不使用 YAML 指定子路径。不要求从文件名反推身份；以下为**格式示例**，并非真机采样文件：
+命名模块：`crates/janus-services/src/protocol_csv/naming.rs`。文件保存在 `设置 → 存储 → 保存路径/<功能短名>/*.csv`。协议工作区不提供目录选择；用户只选功能并开始/停止录制。首个有效样本时由后台建立功能子目录，未收到数据的功能不创建空文件夹。YAML 只能定义列和显示，不可指定保存路径。不要求从文件名反推身份；以下为**格式示例**，并非真机采样文件：
 
 ```text
-20261214T141151000Z_dev03_gh-uprotocol_f01-HR_s0001.csv
-20261214T141151000Z_dev03_gh-uprotocol_f01-HR_s0002.csv.partial
+HR/20261214T141151000Z_dev03_gh-uprotocol_f01-HR_s0001.csv
+HR/20261214T141151000Z_dev03_gh-uprotocol_f01-HR_s0002.csv.partial
 ```
 
 |位置|来源和生命周期|
 |---|---|
+|HR/|协议内置的稳定功能短名，大写；不是界面译名、YAML 可编辑标签或设备名。相同短名的不同协议以文件名中的协议 ID 区分。|
 |YYYYMMDDTHHmmssSSSZ|录制开始时主机 UTC，精确至毫秒，同一次分卷沿用；不取设备时钟、通知时间、Frame ID 或本地时区。|
 |dev03|应用内匿名设备序号，十进制至少 2 位；禁止由 MAC、UID、端口、用户输入的名称或路径直接生成。跨重启不保证相同设备号。|
 |gh-uprotocol|注册的协议稳定 ID，小写；GH3036 使用 gh-rpc。|
@@ -140,7 +141,7 @@ commands:
 |s0001|同名前缀下从 1 起、十进制至少 4 位。分卷从上个实际分配值 +1 开始（溢出停止），同毫秒重启或不同路由相撞同样顺延；只用于消歧，不是样本帧号或全局排序依据。|
 |.csv / .csv.partial|完成态 / 写入中或待恢复；导入、统计默认忽略 partial。|
 
-1. 仅接受稳定 ASCII 键（首字符字母，后续字母、数字、下划线或短横线，共 1–32 字符）。拒绝路径分隔符、点、冒号、空格、控制字符、保留设备名和连续 12 位十六进制地址。路径必须为用户确认的绝对目录，不接受父级穿越；Windows 要求普通盘符路径，含临时后缀全路径不超过 259 个 UTF-16 码元。上游负责确认实际目录的本地性及访问权限，不把任意导入文本传给分配器。
+1. 仅接受稳定 ASCII 键（首字符字母，后续字母、数字、下划线或短横线，共 1–32 字符）。拒绝路径分隔符、点、冒号、空格、控制字符、保留设备名和连续 12 位十六进制地址。保存根必须解析成受支持的本地绝对目录；相对默认值 `Documents/Janus` 使用已有目录解析规则，不能相对于进程工作目录。禁用父级穿越以及功能目录符号链接或重解析点；Windows 要求普通盘符路径，含临时后缀全路径不超过 259 个 UTF-16 码元。上游负责确认实际目录的本地性及访问权限，不把任意导入文本传给分配器。
 2. reserve 用 create_new 排他创建 .csv.partial；已存在最终文件或残片均跳过，创建后复查最终名以处理并发发布窗口。最多探测 1000 个序号，不回绕，不清理旧文件，权限和容量错误立即报告。写入失败保留残片。
 3. 写入方完成 flush、sync_all、关闭文件后，publish 在同目录通过 hard_link 原子创建最终文件名，再去掉临时名。晚到的同名目标、卷不支持硬链接或权限不足：保留 partial 并提示原因，不回退到覆盖式 rename 或直接复制。第二步清理失败时两个名字指向同一份完整内容，报告“已发布，残片未清理”，不能重写任一文件。此为单文件发布，不承诺目录级断电事务或跨功能同时提交。
 4. 兼容证据：旧仓 src-tauri/src/gh3036/csv_writer.rs:178 与 gh3220/csv_writer.rs:184–190 均按功能目录，文件名为 gh3036_功能名_YYYYMMDD-HHmmss_序号.csv 或 gh3220_功能名_YYYYMMDD-HHmmss_序号.csv（本地时间，秒级）。旧文件只读，不能将其时间推断为 UTC；不批量重命名，不沿用旧 CSV 信息行中的设备地址。两份用户 YAML 均**未规定文件命名**，以上新增规则属于 Janus。
