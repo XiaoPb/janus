@@ -3782,6 +3782,7 @@ dependencies = [
 name = "janus-protocols"
 version = "0.1.0"
 dependencies = [
+ "regex",
  "serde_json",
 ]
 
