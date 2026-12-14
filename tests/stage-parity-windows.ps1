@@ -16,7 +16,7 @@ if (-not (Test-Path -LiteralPath $product -PathType Leaf) -or [IO.Path]::GetFile
 $source = Join-Path $PSScriptRoot '..\crates\janus-ui\tests\fixtures\r54-scenes.json'
 $catalog = (Get-Content -LiteralPath $source -Raw -Encoding utf8 | ConvertFrom-Json).scenes.id
 $materials = @('settings-material-acrylic-legacy')
-foreach ($name in 'solid','mica','mica-alt','acrylic','glass') {
+foreach ($name in 'solid','mica','mica-alt','acrylic','glass','transparent') {
     $materials += @("settings-material-$name","settings-material-$name-hc")
 }
 foreach ($s in $Scene) {
