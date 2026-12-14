@@ -92,22 +92,22 @@ pages:
         label_en: "Read registers"
         capability: "gh3220.reg_read"
         wire: "03"
-        state: "unavailable"
-        note: "需确认设备空闲和允许读取的地址范围。"
-        note_en: "Requires a verified idle device and permitted address range."
+        state: "register"
+        note: "地址为十六进制，数量为十进制。"
+        note_en: "Hex address, decimal count."
         controls:
           - {id: "addr", widget: "input", label: "地址", label_en: "Address", bind: "addr", format: "hex16"}
           - {id: "count", widget: "input", label: "数量", label_en: "Count", bind: "count", format: "u8"}
-          - {id: "values", widget: "read_only", label: "寄存器值", label_en: "Values", bind: "values", format: "list"}
+          - {id: "values", widget: "read_only", label: "寄存器值", label_en: "Values", bind: "values", format: "list", source: {offset: 0, encoding: hex}}
           - {id: "action", widget: "button", label: "读取", label_en: "Read"}
       - id: "reg_write"
         label: "写入寄存器"
         label_en: "Write registers"
         capability: "gh3220.reg_write"
         wire: "03"
-        state: "unavailable"
-        note: "写入回执尚未核实。"
-        note_en: "Write acknowledgement is unverified."
+        state: "register"
+        note: "地址和值为十六进制，多值用逗号分隔。发送后请单独读取核对。"
+        note_en: "Hex address and comma-separated hex values. Read back separately to verify."
         controls:
           - {id: "addr", widget: "input", label: "地址", label_en: "Address", bind: "addr", format: "hex16"}
           - {id: "values", widget: "input", label: "16 位值列表", label_en: "16-bit values", bind: "values", format: "list"}

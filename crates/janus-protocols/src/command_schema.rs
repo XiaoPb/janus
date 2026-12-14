@@ -60,6 +60,7 @@ pub struct CommandRow {
 pub enum RowState {
     Query,
     Preview,
+    Register,
     Unavailable,
     Receive,
     Local,
@@ -272,6 +273,42 @@ impl WorkspaceSchema {
                     .count();
                 if row.state == RowState::Receive && buttons != 0 {
                     return Err(fail("Receive-only rows cannot declare a button"));
+                }
+                if row.state == RowState::Register {
+                    let read = match (chip, row.id.as_str(), row.capability.as_deref()) {
+                        (Chip::Gh3220, "reg_read", Some("gh3220.reg_read")) => true,
+                        (Chip::Gh3220, "reg_write", Some("gh3220.reg_write")) => false,
+                        _ => return Err(fail("Unregistered register action")),
+                    };
+                    let mut fields = row.controls.iter();
+                    let input = |c: &Control, name: &str, fmt: &str| {
+                        c.widget == Widget::Input
+                            && c.id == name
+                            && c.bind.as_deref() == Some(name)
+                            && c.format.as_deref() == Some(fmt)
+                    };
+                    if !fields.next().is_some_and(|c| input(c, "addr", "hex16"))
+                        || !fields.next().is_some_and(|c| {
+                            if read {
+                                input(c, "count", "u8")
+                            } else {
+                                input(c, "values", "list")
+                            }
+                        })
+                        || (read
+                            && !fields.next().is_some_and(|c| {
+                                c.widget == Widget::ReadOnly
+                                    && c.source.as_ref().is_some_and(|s| {
+                                        s.offset == 0
+                                            && s.length.is_none()
+                                            && s.encoding == OutputEncoding::Hex
+                                    })
+                            }))
+                        || !fields.next().is_some_and(|c| c.widget == Widget::Button)
+                        || fields.next().is_some()
+                    {
+                        return Err(fail("Unexpected register control layout"));
+                    }
                 }
                 if matches!(row.state, RowState::Query | RowState::Preview) {
                     let c = cap.ok_or_else(|| fail("Missing typed adapter capability"))?;

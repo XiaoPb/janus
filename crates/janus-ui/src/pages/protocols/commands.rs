@@ -51,6 +51,10 @@ fn phase(p: &TypedPhase, l: Language) -> &'static str {
     match p {
         TypedPhase::Queued => wf(l, "排队中", "Queued"),
         TypedPhase::Transmitted => wf(l, "已发送 · 等待应答", "Sent · awaiting reply"),
+        TypedPhase::Rejected => wf(l, "设备拒绝", "Device rejected"),
+        TypedPhase::SentWithoutReply => {
+            wf(l, "已发送 · 未确认执行", "Sent · execution unconfirmed")
+        }
         TypedPhase::Matched => wf(l, "应答匹配", "Matched"),
         TypedPhase::Failed => wf(l, "失败", "Failed"),
         TypedPhase::TimedOut => wf(l, "超时", "Timed out"),

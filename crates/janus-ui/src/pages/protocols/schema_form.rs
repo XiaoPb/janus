@@ -4,6 +4,8 @@ use super::*;
 use gpui_kit::{Anchor, component::popover::Popover};
 #[path = "function_picker.rs"]
 mod function_picker;
+#[path = "register_form.rs"]
+mod register_form;
 use janus_services::command_schema::{self, CommandRow, Control, Page, RowState, Widget};
 
 fn tr(en: bool, zh: &str, english: &str) -> String {
@@ -77,6 +79,9 @@ pub(in crate::pages::protocols::live::workspace) fn initialize(
                 let state = cx.new(|cx| {
                     InputState::new(win, cx).placeholder(c.format.clone().unwrap_or_default())
                 });
+                if r.state == RowState::Register && c.id == "count" {
+                    state.update(cx, |input, cx| input.set_value("1", win, cx));
+                }
                 cx.subscribe_in(&state, win, move |app, _, event: &InputEvent, _, cx| {
                     if matches!(event, InputEvent::Change)
                         && let Some(tab) = app
@@ -87,6 +92,7 @@ pub(in crate::pages::protocols::live::workspace) fn initialize(
                             .filter(|tab| tab.lease.binding == binding)
                     {
                         tab.queries.reset();
+                        tab.queries.output.remove(&r.id);
                         cx.notify();
                     }
                 })
@@ -184,21 +190,34 @@ fn activate(
     let Some(command) = r.capability.as_deref() else {
         return;
     };
+    let register = register_form::allowed(r, &profile, app.service.can_prepare_gh3220(b));
+    let en = app.language == Language::English;
     let Some(tab) = app.protocol_panel.live.desk.lookup(id) else {
         return;
     };
     let q = &mut tab.queries;
-    if !q.eligible(r, &profile) || app.service.capabilities(b.device_id).is_none() {
+    if !(register || q.eligible(r, &profile)) || app.service.capabilities(b.device_id).is_none() {
         return;
     }
     if !confirm {
         q.reset();
         q.focus = Some(&r.id);
-        match app.service.prepare_typed(b, command, q.kind(r)) {
+        let prepared = if register {
+            register_form::draft(q, r, en, cx).and_then(|cmd| {
+                app.service
+                    .prepare_gh3220(b, &cmd)
+                    .map_err(|e| e.to_string())
+            })
+        } else {
+            app.service
+                .prepare_typed(b, command, q.kind(r))
+                .map_err(|e| e.to_string())
+        };
+        match prepared {
             Ok(ticket) => q.ticket = Some(ticket),
-            Err(err) => q.error = Some(err.to_string()),
+            Err(err) => q.error = Some(err),
         }
-    } else if q.may_send(r, &profile)
+    } else if (register || q.may_send(r, &profile))
         && q.focus == Some(r.id.as_str())
         && q.ticket.as_ref().is_some_and(|ticket| {
             !ticket.is_expired() && ticket.binding() == b && ticket.id() == command
@@ -226,6 +245,7 @@ struct Form<'a> {
     en: bool,
     t: Tokens,
     blocked: bool,
+    register_allowed: bool,
 }
 impl Form<'_> {
     fn control(
@@ -341,10 +361,17 @@ impl Form<'_> {
         let id = self.tab.id;
         let binding = self.tab.lease.binding;
         let q = &self.tab.queries;
-        let enabled = q.eligible(r, self.p);
+        let register = register_form::allowed(r, self.p, self.register_allowed);
+        let enabled = register || q.eligible(r, self.p);
         let mut middle = row().flex_1().flex_wrap().min_w(px(144.));
         let mut actions = row().flex_wrap().justify_end();
-        let note = if !enabled && matches!(r.state, RowState::Preview | RowState::Query) {
+        let note = if !enabled && r.state == RowState::Register {
+            Some(tr(
+                self.en,
+                "此连接或配置不允许寄存器操作",
+                "Register operations are disabled for this connection or profile.",
+            ))
+        } else if !enabled && matches!(r.state, RowState::Preview | RowState::Query) {
             Some(tr(
                 self.en,
                 "当前声明未开放此命令或参数",
@@ -412,17 +439,23 @@ impl Form<'_> {
             .child(row().flex_wrap().child(title).child(middle).child(actions));
         if q.focus == Some(r.id.as_str()) {
             if let Some(ticket) = &q.ticket {
+                let caption = if r.capability.as_deref() == Some("gh3220.reg_write") {
+                    format!(
+                        "TX · {} · {}",
+                        tr(self.en, "请单独读回核对", "Read back separately"),
+                        hex(ticket.bytes())
+                    )
+                } else {
+                    format!(
+                        "TX · {} {} ms · {}",
+                        tr(self.en, "应答超时", "Response timeout"),
+                        ticket.timeout_ms(),
+                        hex(ticket.bytes())
+                    )
+                };
                 let mut preview = row()
                     .flex_wrap()
-                    .child(hint(
-                        format!(
-                            "TX · {} {} ms · {}",
-                            tr(self.en, "应答超时", "Response timeout"),
-                            ticket.timeout_ms(),
-                            hex(ticket.bytes())
-                        ),
-                        self.t,
-                    ))
+                    .child(hint(caption, self.t))
                     .child(div().flex_1());
                 if ticket.is_expired() {
                     preview = preview.child(hint(
@@ -430,7 +463,7 @@ impl Form<'_> {
                         self.t,
                     ));
                 }
-                if q.may_send(r, self.p) {
+                if register || q.may_send(r, self.p) {
                     preview = preview.child(
                         Button::new(format!("submit-{id}-{}", r.id))
                             .primary()
@@ -507,6 +540,7 @@ pub(in crate::pages::protocols::live::workspace) fn render(
         en,
         t,
         blocked,
+        register_allowed: app.service.can_prepare_gh3220(binding),
     };
     if let Some(page) = schema.pages.get(tab.queries.page) {
         for r in &page.rows {
