@@ -229,7 +229,7 @@ fn mode_thumbnail(i: usize, v: &Values) -> Div {
     let frame = div()
         .relative()
         .w_full()
-        .h(px(46.))
+        .h(px(58.))
         .flex_none()
         .rounded_sm()
         .overflow_hidden();
@@ -256,6 +256,18 @@ fn mode_thumbnail(i: usize, v: &Values) -> Div {
         ),
     }
 }
+// The mode cards are consecutive tab stops. A wrap moves back across
+// the group rather than forwarding focus into the following accent row.
+const MODES: [usize; 3] = [1, 2, 0];
+fn mode_step(i: usize, key: &str) -> Option<(usize, isize)> {
+    let pos = MODES.iter().position(|&mode| mode == i)?;
+    let next = match key {
+        "left" | "up" => (pos + MODES.len() - 1) % MODES.len(),
+        "right" | "down" => (pos + 1) % MODES.len(),
+        _ => return None,
+    };
+    Some((MODES[next], next as isize - pos as isize))
+}
 #[inline(never)]
 fn preview(i: usize, title: &'static str, v: &Values, t: Tokens, cx: &mut Cx<'_>) -> AnyElement {
     let selected = v.theme == i;
@@ -266,9 +278,8 @@ fn preview(i: usize, title: &'static str, v: &Values, t: Tokens, cx: &mut Cx<'_>
     };
     div()
         .id(("scheme", i))
-        .flex_1()
-        .min_w_0()
-        .min_h(px(80.))
+        .flex_none()
+        .size(px(108.))
         .justify_center()
         .rounded_md()
         .p_1()
@@ -285,10 +296,25 @@ fn preview(i: usize, title: &'static str, v: &Values, t: Tokens, cx: &mut Cx<'_>
         .focus(move |s| s.border_color(rgb(t.ink)))
         .hover(move |s| s.bg(rgb(t.surface_hover)))
         .on_click(cx.listener(move |app, _, _, cx| choose(app, cx)))
-        .on_key_down(cx.listener(move |app, e: &KeyDownEvent, _, cx| {
+        .on_key_down(cx.listener(move |app, e: &KeyDownEvent, window, cx| {
             if active_key(e) {
                 choose(app, cx);
                 cx.stop_propagation()
+            } else if !e.is_held
+                && e.keystroke.modifiers == Modifiers::default()
+                && let Some((next, distance)) = mode_step(i, &e.keystroke.key)
+            {
+                for _ in 0..distance.unsigned_abs() {
+                    if distance < 0 {
+                        window.focus_prev(cx)
+                    } else {
+                        window.focus_next(cx)
+                    }
+                }
+                app.preferences.state.draft.theme = next;
+                app.preferences.state.note = None;
+                cx.notify();
+                cx.stop_propagation();
             }
         }))
         .child(mode_thumbnail(i, v))
@@ -305,7 +331,9 @@ fn preview(i: usize, title: &'static str, v: &Values, t: Tokens, cx: &mut Cx<'_>
                             .text_color(rgb(t.accent)),
                     )
                 })
-                .text_size(gpui_kit::rems(12. / 14.))
+                // Allow four CJK glyphs plus the selection icon at the largest UI scale.
+                .text_size(px((v.size as f32 * 12. / 14.).clamp(11., 18.)))
+                .line_height(px(23.))
                 .font_weight(if selected {
                     FontWeight::BOLD
                 } else {
@@ -326,7 +354,7 @@ fn palette(v: &Values, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
             "蓝色", "绿色", "紫色", "锈橙", "靛蓝", "玫红", "红色", "琥珀", "青色", "蓝灰",
         ]
     };
-    let mut strip = div().pl(px(23.)).flex().flex_wrap().gap_1();
+    let mut strip = div().pl(px(24.)).flex().flex_wrap().gap(px(5.));
     for i in [3, 0, 4, 2, 5, 6, 7, 1, 8, 9] {
         let choose = move |app: &mut JanusApp, cx: &mut Cx<'_>| {
             app.preferences.state.draft.accent = i;
@@ -338,7 +366,8 @@ fn palette(v: &Values, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
         strip = strip.child(
             div()
                 .id(("swatch", i))
-                .size(px(26.))
+                .size(px(36.))
+                .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -363,7 +392,7 @@ fn palette(v: &Values, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
                         cx.stop_propagation()
                     }
                 }))
-                .child(div().size(px(18.)).rounded_full().bg(rgb(COLORS[i]))),
+                .child(div().size(px(28.)).rounded_full().bg(rgb(COLORS[i]))),
         );
     }
     div()
@@ -513,12 +542,13 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
     let en = locale == "en";
     let w = |z, e| word(en, z, e);
     let l = |k| labels(locale, k);
-    let mut strip = div().flex().gap_2().py_2();
-    for (i, name) in [
-        (1, l("prefs_light")),
-        (2, l("prefs_dark")),
-        (0, w("跟随系统", "System")),
-    ] {
+    let mut strip = div().flex().flex_wrap().gap_2().py_2();
+    for i in MODES {
+        let name = match i {
+            1 => l("prefs_light"),
+            2 => l("prefs_dark"),
+            _ => w("跟随系统", "System"),
+        };
         strip = strip.child(preview(i, name, v, t, cx));
     }
     let theme = group(&t).child(strip);
@@ -1041,6 +1071,15 @@ fn custom_colors(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
 mod material_tests {
     use super::{Values, material_status};
 
+    #[test]
+    fn mode_arrows_wrap_within_light_dark_system() {
+        use super::mode_step;
+        assert_eq!(mode_step(1, "left"), Some((0, 2)));
+        assert_eq!(mode_step(0, "right"), Some((1, -2)));
+        assert_eq!(mode_step(2, "up"), Some((1, -1)));
+        assert_eq!(mode_step(2, "down"), Some((0, 1)));
+        assert_eq!(mode_step(2, "tab"), None);
+    }
     #[test]
     fn material_default_never_overrides_an_explicit_saved_choice() {
         let expected = if cfg!(all(windows, feature = "windows-mica-alt")) {
