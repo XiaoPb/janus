@@ -266,12 +266,13 @@ impl LiveLog {
 impl DeviceWorkspace {
     pub(crate) fn sync_log(
         &mut self,
-        kind: &str,
+        kind: &'static str,
         prefs: &crate::pages::settings::Preferences,
         window: &mut Window,
         cx: &mut Cx<'_>,
     ) {
         let Some(id) = self.active_tab(kind) else {
+            self.sync_landing_editor(kind, prefs, window, cx);
             return;
         };
         let (Some(s), Some(f)) = (self.mock.sessions.get(&id), self.fields.get_mut(&id)) else {

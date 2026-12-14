@@ -31,6 +31,7 @@ mod scenes;
 #[path = "uart_picker.rs"]
 mod uart_picker;
 struct Editor {
+    defaults: Option<Profile>,
     opts: Profile,
     values: Vec<(&'static str, Entity<InputState>)>,
 }
@@ -66,6 +67,7 @@ impl Editor {
             }
         }
         Self {
+            defaults: None,
             opts: p,
             values: fields,
         }
@@ -162,6 +164,33 @@ pub struct DeviceWorkspace {
     composer_probe: Option<ComposerProbe>,
 }
 impl DeviceWorkspace {
+    // A landing is a draft, never an open request. Only replace an untouched
+    // draft when applied defaults change. Recent profiles and edits stay per target.
+    fn sync_landing_editor(
+        &mut self,
+        kind: &'static str,
+        prefs: &crate::pages::settings::Preferences,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
+    ) {
+        let land = self.mock.land.entry(kind.into()).or_default();
+        let i = land.selected;
+        if land.pending.is_some() || (land.empty && kind != "uart") {
+            return;
+        }
+        let profile = configured_profile(kind, i, prefs);
+        if let Some(editor) = self.editors.get(&(kind, i)) {
+            let Some(previous) = editor.defaults.as_ref() else {
+                return;
+            };
+            if previous == &profile || editor.snapshot(cx) != *previous {
+                return;
+            }
+        }
+        let mut editor = Editor::new(kind, i, profile.clone(), w, cx);
+        editor.defaults = Some(profile);
+        self.editors.insert((kind, i), editor);
+    }
     pub fn ensure_searches(
         &mut self,
         language: Language,
@@ -1027,18 +1056,8 @@ fn pick(k: &'static str, n: usize, label: &str, disabled: bool, cx: &mut Cx<'_>)
                 }
                 105 => {
                     let idx = land.selected;
-                    if ui.editors.remove(&(k, idx)).is_none() {
-                        ui.editors.insert(
-                            (k, idx),
-                            Editor::new(
-                                k,
-                                idx,
-                                defaults.profile.expect("preflight defaults"),
-                                window,
-                                cx,
-                            ),
-                        );
-                    }
+                    // Reset only this draft. The next render immediately refills it.
+                    ui.editors.remove(&(k, idx));
                     if land.message.is_empty() || !land.empty && targets(k)[idx].failure.is_none() {
                         land.message = "";
                     }
@@ -1117,7 +1136,6 @@ fn landing_field_rows(kind: &str, target: usize) -> &'static [usize] {
 
 fn landing(
     ui: &DeviceWorkspace,
-    preferences: &crate::pages::settings::Preferences,
     k: &'static str,
     t: &Tokens,
     en: bool,
@@ -1341,11 +1359,7 @@ fn landing(
             page = page.child(line().child(pick(
                 k,
                 105,
-                if ui.editors.contains_key(&(k, l.selected)) {
-                    "放弃参数"
-                } else {
-                    "默认参数"
-                },
+                if en { "Reset defaults" } else { "恢复默认" },
                 false,
                 cx,
             )));
@@ -1493,7 +1507,6 @@ fn landing(
             .child(text(tr(en, target.detail), t.ink_muted))
     };
     let editor = ui.editors.get(&(k, l.selected));
-    let mut brief = None;
     if let Some(editor) = editor {
         let mut remaining = editor.values.iter();
         for &count in landing_field_rows(k, l.selected) {
@@ -1519,83 +1532,6 @@ fn landing(
             details = details.child(profile_form::editor_controls(
                 editor, k, l.selected, busy, en, cx,
             ));
-        }
-    } else if k == "uart" {
-        let p = configured_profile(k, l.selected, preferences);
-        for pair in uart_picker::summary(&p, en).chunks(2) {
-            let mut row = profile_form::row();
-            for (label, value) in pair {
-                row = row.child(profile_form::field(
-                    label,
-                    text(value.clone(), t.ink).font_weight(gpui_kit::FontWeight::SEMIBOLD),
-                ));
-            }
-            details = details.child(row);
-        }
-    } else {
-        let p = configured_profile(k, l.selected, preferences);
-        let summary = match k {
-            "tcp" => vec![
-                (
-                    ["接收分帧", "RX framing"],
-                    if p.line_rx {
-                        ["按行 · LF", "Line · LF"][en as usize]
-                    } else {
-                        ["原始块", "Raw chunks"][en as usize]
-                    }
-                    .to_string(),
-                ),
-                (
-                    ["模式", "Mode"],
-                    if l.selected == 1 {
-                        ["监听", "Listener"][en as usize]
-                    } else {
-                        ["客户端", "Client"][en as usize]
-                    }
-                    .to_string(),
-                ),
-                (["端口", "Port"], p.port),
-                (["超时", "Timeout"], format!("{} s", p.seconds)),
-            ],
-            "mqtt" => vec![
-                (["客户端标识", "Client ID"], p.client),
-                (
-                    ["传输", "Transport"],
-                    if p.tls {
-                        "TLS"
-                    } else {
-                        ["明文", "Plaintext"][en as usize]
-                    }
-                    .to_owned(),
-                ),
-                (["端口", "Port"], p.port),
-                (["心跳", "Keep alive"], format!("{} s", p.seconds)),
-            ],
-            _ => vec![
-                (
-                    ["连接方式", "Transport"],
-                    if l.selected == 3 { "AT" } else { "GATT" }.to_string(),
-                ),
-                (["超时", "Timeout"], format!("{} s", p.seconds)),
-            ],
-        };
-        if compact {
-            brief = Some(
-                summary
-                    .iter()
-                    .map(|(_, value)| value.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" · "),
-            );
-        }
-        for (label, value) in summary {
-            details = details.child(
-                line()
-                    .py_1()
-                    .child(text(label[en as usize], t.ink_muted))
-                    .child(div().flex_1())
-                    .child(text(value, t.ink)),
-            );
         }
     }
     if !l.recent.is_empty() {
@@ -1638,14 +1574,10 @@ fn landing(
         .with_variant(ButtonVariant::Primary)
     };
     let action = action.h(px(34.));
-    let configure = pick(
+    let reset = pick(
         k,
         105,
-        if editor.is_some() {
-            "放弃参数"
-        } else {
-            "连接参数"
-        },
+        if en { "Reset defaults" } else { "恢复默认" },
         busy,
         cx,
     )
@@ -1660,94 +1592,51 @@ fn landing(
             },
         )
     });
-    if k == "uart" {
-        // Only the content scrolls; even a short window keeps the actions visible.
+    // The action row never scrolls with a tall editor or the discovery list.
+    let content = if k == "uart" {
         page = page.flex_none().w_full().children(notice).child(details);
         if !l.recent.is_empty() {
             page = page.child(rows);
         }
-        return col()
-            .size_full()
-            .gap_0()
-            .child(root.flex_1().min_h_0().child(page.child(footer)))
-            .child(
-                line()
-                    .flex_shrink_0()
-                    .px_3()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(rgb(t.line))
-                    .child(configure)
-                    .child(div().flex_1())
-                    .child(action),
-            )
-            .into_any_element();
-    }
-    if let Some(brief) = brief {
-        let strip = line()
-            .gap(px(12.))
-            .flex_shrink_0()
-            .bg(rgb(t.background))
-            .rounded_md()
-            .p(px(12.))
-            .child(text(tr(en, target.name), t.ink).font_weight(gpui_kit::FontWeight::SEMIBOLD))
-            .child(text(brief, t.ink_muted).flex_1().min_w_0())
-            .child(configure)
-            .child(action);
-        return root
-            .child(
-                page.flex_none()
-                    .w_full()
-                    .child(strip)
-                    .children(notice)
-                    .child(rows)
-                    .child(footer),
-            )
-            .into_any_element();
-    }
-    if compact {
-        // Keep cancellation and discard reachable even when the editor wraps.
-        let options = line()
-            .flex_shrink_0()
-            .child(configure)
-            .child(div().flex_1())
-            .child(action);
-
-        // Opening options must not make the user hunt below the results.
-        return root
-            .child(
-                page.flex_none()
-                    .w_full()
-                    .child(options)
-                    .children(notice)
-                    .child(details.w_full())
-                    .child(rows)
-                    .child(footer),
-            )
-            .into_any_element();
-    }
-    details = details.child(div().flex_1()).children(notice).child(
-        line()
-            .flex_shrink_0()
-            .gap(px(14.))
-            .pt_3()
-            .border_t_1()
-            .border_color(rgb(t.line))
-            .child(configure)
-            .child(action.flex_1()),
-    );
-    root.child(
-        div()
-            .flex_grow(1.)
-            .flex_shrink_0()
-            .flex()
-            .flex_wrap()
-            .gap_3()
-            .w_full()
-            .child(page.child(rows).child(div().flex_1()).child(footer))
-            .child(details),
-    )
-    .into_any_element()
+        root.child(page.child(footer))
+    } else if compact {
+        root.child(
+            page.flex_none()
+                .w_full()
+                .children(notice)
+                .child(details.w_full())
+                .child(rows)
+                .child(footer),
+        )
+    } else {
+        root.child(
+            div()
+                .flex_grow(1.)
+                .flex_shrink_0()
+                .flex()
+                .flex_wrap()
+                .gap_3()
+                .w_full()
+                .child(page.child(rows).child(div().flex_1()).child(footer))
+                .child(details.children(notice)),
+        )
+    };
+    col()
+        .size_full()
+        .gap_0()
+        .child(content.flex_1().min_h_0())
+        .child(
+            line()
+                .flex_shrink_0()
+                .px_3()
+                .py_2()
+                .border_t_1()
+                .border_color(rgb(t.line))
+                .child(reset)
+                .child(div().flex_1())
+                .child(action),
+        )
+        .into_any_element()
 }
 fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) -> Button {
     let (id, epoch) = (s.id, s.epoch);
@@ -3564,7 +3453,7 @@ pub fn render_workspace_with_tokens(
             cx,
         );
     }
-    landing(ui, preferences, k, &t, language == Language::English, cx)
+    landing(ui, k, &t, language == Language::English, cx)
 }
 
 fn history_boundary(key: &str, line: usize, rows: usize) -> bool {
@@ -3618,6 +3507,24 @@ mod defaults_tests {
             assert_eq!(land.selected, 1);
         }
         assert!(tr(true, targets("mqtt")[2].failure.unwrap()).contains("No credentials sent"));
+    }
+
+    #[test]
+    fn landing_defaults_are_valid_for_every_target_without_connecting_or_scanning() {
+        let prefs = crate::pages::settings::Preferences::default();
+        let mut ui = DeviceWorkspace::default();
+        for k in ["uart", "ble", "tcp", "mqtt"] {
+            for i in 0..targets(k).len() {
+                let p = configured_profile(k, i, &prefs);
+                assert!(p.verify(k, i).is_ok(), "{k}/{i}");
+                assert_eq!(p.baud, prefs.applied().baud.to_string());
+                assert_eq!(p.host, Profile::sample(k, i).host);
+                let land = ui.mock.land.entry(k.into()).or_default();
+                land.selected = i;
+                assert!(!land.scan && land.pending.is_none());
+            }
+        }
+        assert!(ui.mock.sessions.is_empty() && ui.requests.is_empty());
     }
 
     #[test]

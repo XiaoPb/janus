@@ -72,6 +72,14 @@ pub(super) fn picker(ui: &DeviceWorkspace, en: bool, busy: bool, t: &Tokens, ind
                 Select::new(state)
                     .id("uart-port-picker")
                     .accessibility_label(if en { "Serial port" } else { "串口" })
+                    .placeholder(if en { "Select a port" } else { "选择串口" })
+                    .empty(move |_, _| {
+                        div().p_3().text_sm().child(if en {
+                            "No matching ports"
+                        } else {
+                            "没有匹配的串口"
+                        })
+                    })
                     .search_placeholder(if en {
                         "Port, chip or VID:PID"
                     } else {
@@ -90,63 +98,9 @@ pub(super) fn picker(ui: &DeviceWorkspace, en: bool, busy: bool, t: &Tokens, ind
     })
 }
 
-pub(super) fn summary(p: &Profile, en: bool) -> [(&'static str, String); 6] {
-    let mode = |enabled| {
-        if enabled {
-            ["开", "On"][en as usize]
-        } else {
-            ["关", "Off"][en as usize]
-        }
-    };
-    [
-        (["波特率", "Baud"][en as usize], p.baud.clone()),
-        (
-            ["数据 / 校验 / 停止", "Frame"][en as usize],
-            p.frame_shorthand(),
-        ),
-        (
-            ["流控", "Flow control"][en as usize],
-            [["无", "None"][en as usize], "RTS/CTS", "XON/XOFF"][p.flow].to_owned(),
-        ),
-        (
-            ["接收分帧", "RX framing"][en as usize],
-            if p.line_rx {
-                ["按行 · LF", "Line · LF"][en as usize]
-            } else {
-                ["原始块", "Raw chunks"][en as usize]
-            }
-            .to_string(),
-        ),
-        ("DTR", mode(p.dtr).into()),
-        (
-            "RTS",
-            if p.flow == 1 {
-                ["自动", "Auto"][en as usize]
-            } else {
-                mode(p.rts)
-            }
-            .into(),
-        ),
-    ]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn summary_reports_actual_profile_not_port_fixture() {
-        let mut p = Profile::sample("uart", 0);
-        p.baud = "38400".into();
-        p.flow = 1;
-        p.dtr = true;
-        p.line_rx = true;
-        let values = summary(&p, true).map(|(_, value)| value);
-        assert_eq!(
-            values,
-            ["38400", "8N1", "RTS/CTS", "Line · LF", "On", "Auto"]
-        );
-    }
-
     #[test]
     fn filtered_selection_is_not_a_connect_or_a_retarget_on_refresh() {
         let mut land = Landing::default();
