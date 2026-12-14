@@ -1,0 +1,354 @@
+use crate::{AppService, Direction, Error, Route, SessionKey, TransportEvent};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::Path,
+    sync::Arc,
+    time::SystemTime,
+};
+
+#[derive(Debug, Clone)]
+pub struct MqttMessage {
+    pub sequence: u64,
+    pub timestamp_ms: u64,
+    pub direction: Direction,
+    pub topic: String,
+    pub retain: bool,
+    pub payload: Arc<[u8]>,
+}
+#[derive(Clone, Debug, Default)]
+pub struct MqttSnapshot {
+    pub subscriptions: Vec<String>,
+    pub pending: Vec<String>,
+    pub messages: Vec<Arc<MqttMessage>>,
+    pub evicted: u64,
+}
+#[derive(Default)]
+pub(crate) struct Views {
+    sessions: HashMap<SessionKey, View>,
+    ordinal: u64,
+}
+#[derive(Default)]
+struct View {
+    subscriptions: BTreeSet<String>,
+    pending: BTreeMap<u64, String>,
+    messages: VecDeque<(u64, Arc<MqttMessage>)>,
+    bytes: usize,
+    evicted: u64,
+}
+const MAX_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ROWS: usize = 5000;
+impl MqttMessage {
+    fn cost(&self) -> usize {
+        self.payload.len() + self.topic.len() + size_of::<Self>() + 64
+    }
+}
+impl View {
+    fn evict(&mut self) {
+        if let Some((_, item)) = self.messages.pop_front() {
+            self.bytes -= item.cost();
+            self.evicted += 1;
+        }
+    }
+    fn snapshot(&self, after: u64) -> MqttSnapshot {
+        let first = self.messages.partition_point(|(_, m)| m.sequence <= after);
+        MqttSnapshot {
+            subscriptions: self.subscriptions.iter().cloned().collect(),
+            pending: self.pending.values().cloned().collect(),
+            messages: self
+                .messages
+                .range(first..)
+                .map(|(_, m)| m.clone())
+                .collect(),
+            evicted: self.evicted,
+        }
+    }
+}
+impl Views {
+    pub(crate) fn validate(&self, key: SessionKey, topic: &str) -> Result<(), Error> {
+        if let Some(v) = self.sessions.get(&key)
+            && v.pending.len() + v.subscriptions.len() >= 1024
+            && !v.subscriptions.contains(topic)
+        {
+            return Err(Error::Operation(
+                "MQTT subscription capacity exceeded".into(),
+            ));
+        }
+        Ok(())
+    }
+    pub(crate) fn pending(&mut self, key: SessionKey, id: u64, topic: String) {
+        self.sessions
+            .entry(key)
+            .or_default()
+            .pending
+            .insert(id, topic);
+    }
+    pub(crate) fn observe(&mut self, key: SessionKey, sequence: u64, event: &TransportEvent) {
+        match event {
+            TransportEvent::CommandCompleted { request_id, result } => {
+                if let Some(v) = self.sessions.get_mut(&key)
+                    && let Some(t) = v.pending.remove(request_id)
+                    && result.is_ok()
+                {
+                    v.subscriptions.insert(t);
+                }
+            }
+            TransportEvent::Closed { .. } => {
+                self.sessions.remove(&key);
+            }
+            TransportEvent::Data { packet, .. } => {
+                let Route::Topic(topic) = &packet.route else {
+                    return;
+                };
+                let timestamp_ms = SystemTime::now()
+                    .checked_sub(packet.timestamp.elapsed())
+                    .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                let m = Arc::new(MqttMessage {
+                    sequence,
+                    timestamp_ms,
+                    direction: packet.direction,
+                    topic: topic.clone(),
+                    retain: packet.retain,
+                    payload: packet.payload.clone(),
+                });
+                let v = self.sessions.entry(key).or_default();
+                if m.cost() > MAX_BYTES {
+                    v.evicted += 1;
+                    return;
+                }
+                self.ordinal += 1;
+                v.bytes += m.cost();
+                v.messages.push_back((self.ordinal, m));
+                while v.bytes > MAX_BYTES || v.messages.len() > MAX_ROWS {
+                    v.evict();
+                }
+                while self.sessions.values().map(|v| v.bytes).sum::<usize>() > 4 * MAX_BYTES
+                    || self
+                        .sessions
+                        .values()
+                        .map(|v| v.messages.len())
+                        .sum::<usize>()
+                        > 4 * MAX_ROWS
+                {
+                    let Some(oldest) = self
+                        .sessions
+                        .values_mut()
+                        .filter(|s| !s.messages.is_empty())
+                        .min_by_key(|v| v.messages[0].0)
+                    else {
+                        break;
+                    };
+                    oldest.evict();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+impl AppService {
+    pub fn mqtt_snapshot(&self, key: SessionKey) -> Option<MqttSnapshot> {
+        self.mqtt_snapshot_since(key, 0)
+    }
+    /// Only current-epoch rows newer than the caller's high water mark.
+    pub fn mqtt_snapshot_since(&self, key: SessionKey, after: u64) -> Option<MqttSnapshot> {
+        if !self.live_session(key)?.capabilities.topics {
+            return None;
+        }
+        Some(
+            self.mqtt_views
+                .sessions
+                .get(&key)
+                .map(|v| v.snapshot(after))
+                .unwrap_or_default(),
+        )
+    }
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MqttProfile {
+    pub id: String,
+    pub name: String,
+    pub group: String,
+    pub host: String,
+    pub client_id: String,
+    pub ca_path: String,
+    pub port: u16,
+    pub collapsed: bool,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Profiles {
+    version: u32,
+    profiles: Vec<MqttProfile>,
+}
+fn validate(file: &Profiles) -> io::Result<()> {
+    let mut ids = BTreeSet::new();
+    if file.version != 1
+        || file.profiles.len() > 256
+        || file.profiles.iter().any(|p| {
+            p.id.trim().is_empty()
+                || !ids.insert(&p.id)
+                || p.port == 0
+                || p.host.trim().is_empty()
+                || p.host.contains(['@', '/', '?', '#'])
+                || p.client_id.trim().is_empty()
+                || p.ca_path.contains("-----BEGIN")
+                || [&p.id, &p.name, &p.group, &p.host, &p.client_id, &p.ca_path]
+                    .iter()
+                    .any(|s| s.chars().any(char::is_control))
+        })
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+const LIMIT: u64 = 1024 * 1024;
+pub fn load_mqtt_profiles(path: &Path) -> io::Result<Vec<MqttProfile>> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = vec![];
+    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > LIMIT as usize {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let data: Profiles = serde_json::from_slice(&bytes).map_err(|_| io::ErrorKind::InvalidData)?;
+    validate(&data)?;
+    Ok(data.profiles)
+}
+pub fn save_mqtt_profiles(path: &Path, profiles: &[MqttProfile]) -> io::Result<()> {
+    let data = Profiles {
+        version: 1,
+        profiles: profiles.to_vec(),
+    };
+    validate(&data)?;
+    let bytes = serde_json::to_vec_pretty(&data)?;
+    if bytes.len() > LIMIT as usize {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    load_mqtt_profiles(path)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let mut f = File::create_new(&name)?;
+    let write = f.write_all(&bytes).and_then(|_| f.sync_all());
+    drop(f);
+    let result = write.and_then(|_| fs::rename(&name, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&name);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Boundary, Packet};
+    use std::time::Instant;
+    fn key(id: u64) -> SessionKey {
+        SessionKey {
+            session_id: id,
+            epoch: 1,
+        }
+    }
+    fn data(len: usize) -> TransportEvent {
+        TransportEvent::Data {
+            packet: Packet {
+                timestamp: Instant::now(),
+                direction: Direction::Rx,
+                route: Route::Topic("sensor".into()),
+                boundary: Boundary::Message,
+                payload: vec![1; len].into(),
+                retain: true,
+            },
+            request_id: None,
+        }
+    }
+    #[test]
+    fn session_and_global_budgets_evict_oldest() {
+        let mut views = Views::default();
+        let item = data(1);
+        for i in 1..=5001 {
+            views.observe(key(1), i, &item);
+        }
+        let v = views.sessions.get(&key(1)).unwrap();
+        assert_eq!(v.evicted, 1);
+        assert_eq!(v.snapshot(5000).messages.len(), 1);
+        let large = data(7 * 1024 * 1024);
+        for i in 1..=5 {
+            views.observe(key(i), 6000, &large);
+        }
+        assert_eq!(views.sessions[&key(1)].messages.len(), 0);
+        assert_eq!(views.sessions[&key(5)].messages.len(), 1);
+        views.observe(key(5), 6001, &large);
+        assert_eq!(views.sessions[&key(5)].evicted, 1);
+    }
+    #[test]
+    fn completion_must_match_and_succeed() {
+        let mut views = Views::default();
+        let k = key(1);
+        views.pending(k, 2, "a".into());
+        views.observe(
+            k,
+            1,
+            &TransportEvent::CommandCompleted {
+                request_id: 1,
+                result: Ok(()),
+            },
+        );
+        assert_eq!(views.sessions[&k].pending.len(), 1);
+        views.observe(
+            k,
+            2,
+            &TransportEvent::CommandCompleted {
+                request_id: 2,
+                result: Err(janus_transports::TransportError::NotOpen),
+            },
+        );
+        assert!(views.sessions[&k].subscriptions.is_empty());
+        assert!(views.sessions[&k].pending.is_empty());
+    }
+    #[test]
+    fn save_only_non_secret_configuration_and_preserve_bad_files() {
+        let path = std::env::temp_dir().join(format!(
+            "janus-mqtt-profile-{}-{}.json",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert!(load_mqtt_profiles(&path).unwrap().is_empty());
+        let mut p = MqttProfile {
+            id: "1".into(),
+            client_id: "example".into(),
+            host: "localhost".into(),
+            port: 8883,
+            ..Default::default()
+        };
+        save_mqtt_profiles(&path, std::slice::from_ref(&p)).unwrap();
+        p.name = "copy".into();
+        save_mqtt_profiles(&path, std::slice::from_ref(&p)).unwrap();
+        assert_eq!(load_mqtt_profiles(&path).unwrap(), vec![p.clone()]);
+        p.host = "mqtt://user:pw@test".into();
+        assert!(save_mqtt_profiles(&path, &[p]).is_err());
+        for invalid in [
+            "{",
+            "{\"version\":2,\"profiles\":[]}",
+            "{\"version\":1,\"profiles\":[],\"password\":true}",
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert!(save_mqtt_profiles(&path, &[]).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+        }
+        fs::remove_file(path).unwrap();
+    }
+}

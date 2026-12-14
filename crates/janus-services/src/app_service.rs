@@ -222,6 +222,7 @@ pub struct AppService {
     pipeline: PlotPipeline,
     recordings: HashMap<DeviceId, crate::recorder::Recorder>,
     recording_epoch: u64,
+    pub(crate) mqtt_views: crate::mqtt_workspace::Views,
     mqtt_sessions: HashMap<DeviceId, mqtt_service::Actor>,
     next_device_id: DeviceId,
 }
@@ -249,6 +250,7 @@ impl AppService {
             pipeline: PlotPipeline::default(),
             recordings: HashMap::new(),
             recording_epoch: 0,
+            mqtt_views: Default::default(),
             mqtt_sessions: HashMap::new(),
             next_device_id: 1,
         }
@@ -569,7 +571,12 @@ impl AppService {
         key: crate::SessionKey,
         control: crate::Control,
     ) -> Result<crate::RequestId, Error> {
-        self.devices.execute(key, control)
+        let crate::Control::Subscribe(ref topic) = control;
+        self.mqtt_views.validate(key, topic)?;
+        let topic = topic.clone();
+        let id = self.devices.execute(key, control)?;
+        self.mqtt_views.pending(key, id, topic);
+        Ok(id)
     }
 
     /// Compatibility entry point for manually driven embedders.
@@ -599,6 +606,7 @@ impl AppService {
         match event {
             DeviceEvent::Transport(session, sequence, event) => {
                 if stream.source == "mqtt" {
+                    self.mqtt_views.observe(session, sequence, &event);
                     self.handle_mqtt_event(session, &event);
                 }
                 self.event_bus.publish(AppEvent::Transport {

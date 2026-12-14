@@ -3794,6 +3794,8 @@ dependencies = [
  "janus-core",
  "janus-protocols",
  "janus-transports",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 

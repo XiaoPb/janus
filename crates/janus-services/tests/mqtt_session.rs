@@ -245,3 +245,70 @@ fn facade_keeps_topics_separate_and_retires_epochs() {
     );
     broker.join().unwrap();
 }
+
+#[test]
+fn live_mqtt_view_observes_ack_and_independent_publications() {
+    use janus_services::{AppService, Control, Direction, SendRequest};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let broker = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        s.set_read_timeout(Some(WAIT + WAIT)).unwrap();
+        expect(&mut s, b"\x10\x0e\0\x04MQTT\x04\x02\0\0\0\x02j1");
+        s.write_all(&[32, 2, 0, 0]).unwrap();
+        expect(&mut s, &[0x82, 6, 0, 1, 0, 1, b'a', 0]);
+        s.write_all(&[0x90, 3, 0, 1, 0]).unwrap();
+        expect(&mut s, b"\x30\x05\0\x01a\0\xff");
+        s.write_all(b"\x31\x05\0\x01a\0\xff").unwrap();
+        expect(&mut s, &[0xe0, 0]);
+    });
+    let mut app = AppService::new();
+    let key = app.connect_mqtt(addr, "j1", WAIT).unwrap();
+    app.execute(key, Control::Subscribe("a".into())).unwrap();
+    let queued = app.mqtt_snapshot(key).unwrap();
+    assert_eq!(queued.pending, ["a"]);
+    assert!(queued.subscriptions.is_empty());
+    let start = std::time::Instant::now();
+    loop {
+        app.pump();
+        if !app.mqtt_snapshot(key).unwrap().subscriptions.is_empty() {
+            break;
+        }
+        assert!(start.elapsed() < WAIT + WAIT);
+        thread::sleep(std::time::Duration::from_millis(3));
+    }
+    app.send_request(key, SendRequest::topic("a", vec![0, 255]))
+        .unwrap();
+    loop {
+        app.pump();
+        if app.mqtt_snapshot(key).unwrap().messages.len() == 2 {
+            break;
+        }
+        assert!(start.elapsed() < WAIT + WAIT);
+        thread::sleep(std::time::Duration::from_millis(3));
+    }
+    let view = app.mqtt_snapshot(key).unwrap();
+    assert!(view.pending.is_empty());
+    assert_eq!(view.subscriptions, ["a"]);
+    assert_eq!(view.messages[0].direction, Direction::Tx);
+    assert_eq!(view.messages[1].direction, Direction::Rx);
+    assert!(view.messages[1].retain);
+    assert_eq!(&*view.messages[1].payload, &[0, 255]);
+    assert_eq!(
+        app.mqtt_snapshot_since(key, view.messages[0].sequence)
+            .unwrap()
+            .messages
+            .len(),
+        1
+    );
+    assert!(
+        app.mqtt_snapshot(janus_services::SessionKey {
+            epoch: key.epoch + 1,
+            ..key
+        })
+        .is_none()
+    );
+    app.disconnect_mqtt(key).unwrap();
+    assert!(app.mqtt_snapshot(key).is_none());
+    broker.join().unwrap();
+}

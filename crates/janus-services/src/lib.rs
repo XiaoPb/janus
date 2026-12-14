@@ -51,5 +51,9 @@ pub use device_manager::PreparedBle;
 pub use janus_protocols::gh3220::version_query as gh3220_version_query;
 #[cfg(feature = "ble-native")]
 pub use janus_transports::ble;
+mod mqtt_workspace;
 pub mod raw_replay;
 pub mod viewport;
+pub use mqtt_workspace::{
+    MqttMessage, MqttProfile, MqttSnapshot, load_mqtt_profiles, save_mqtt_profiles,
+};
