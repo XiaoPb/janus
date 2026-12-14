@@ -125,3 +125,162 @@ fn typed_command_rpc_returns_need_final_direction_invoke_type_and_count() {
     };
     assert_eq!(q.matcher.matches(reply).unwrap().value, [1]);
 }
+
+// Test-only typed contracts, never reachable through preview()/a YAML profile.
+// No permitted address or live sampling state is inferred from these vectors.
+enum Locked<'a> {
+    Read(u16, u8),
+    Write(u16, &'a [u16]),
+    Table(&'a [(u16, u16)]),
+    Start { slots: u8, mask: u32 },
+    Stop { started_mask: u32 },
+    WorkMode(u8, u32),
+    Factory(bool),
+}
+impl Locked<'_> {
+    fn encode(&self) -> Option<Vec<u8>> {
+        let mut bytes = vec![];
+        let op = match *self {
+            Self::Read(addr, count) if (1..=16).contains(&count) => {
+                bytes.extend([0, count]);
+                bytes.extend(addr.to_be_bytes());
+                3
+            }
+            Self::Write(addr, values) if (1..=114).contains(&values.len()) => {
+                bytes.extend([1, values.len() as u8]);
+                bytes.extend(addr.to_be_bytes());
+                for value in values {
+                    bytes.extend(value.to_be_bytes());
+                }
+                3
+            }
+            Self::Table(pairs) if (1..=50).contains(&pairs.len()) => {
+                for (addr, value) in pairs {
+                    bytes.extend(addr.to_le_bytes());
+                    bytes.extend(value.to_le_bytes());
+                }
+                0xa1
+            }
+            Self::Start { slots, mask } if mask != 0 => {
+                bytes.extend([0, 0, slots]);
+                bytes.extend(mask.to_le_bytes());
+                12
+            }
+            Self::Stop { started_mask } if started_mask != 0 => {
+                bytes.extend([1, 0, 0]);
+                bytes.extend(started_mask.to_le_bytes());
+                12
+            }
+            Self::WorkMode(mode, mask) => {
+                bytes.push(mode);
+                bytes.extend(mask.to_le_bytes());
+                16
+            }
+            Self::Factory(enter) => {
+                bytes.push(if enter { 7 } else { 3 });
+                16
+            }
+            _ => return None,
+        };
+        gh3220::encode_command(op, &bytes).ok()
+    }
+    fn read_values(&self, wire: &[u8]) -> Option<Vec<u16>> {
+        let Self::Read(addr, count) = *self else {
+            return None;
+        };
+        let request = self.encode()?;
+        if wire.len() != 9 + 2 * usize::from(count) || wire.get(2) != Some(&3) {
+            return None;
+        }
+        let mut d = gh3220::Decoder::default();
+        let mut frames = d.push_results(wire);
+        let f = frames.pop()?.ok()?;
+        if !frames.is_empty()
+            || d.finish().is_err()
+            || f.payload.len() != wire.len() - 5
+            || f.payload[..4] != request[4..8]
+        {
+            return None;
+        }
+        debug_assert_eq!(&f.payload[2..4], &addr.to_be_bytes());
+        Some(
+            f.payload[4..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| u16::from_be_bytes([p[0], p[1]]))
+                .collect(),
+        )
+    }
+}
+#[test]
+fn typed_command_locked_exact_legacy_endianness_and_dual_modes() {
+    use Locked::*;
+    let mask = 0x12345678;
+    // Reference: cmd::Request::{reg_read,reg_write,load_reg_list,start_ctrl,
+    // work_mode,mpt_work_mode} + frame().encode() from the old crate.
+    for (contract, golden) in [
+        (Read(0x1234, 2), &[170, 17, 3, 4, 0, 2, 18, 52, 107][..]),
+        (
+            Write(0x1234, &[0x5678, 0x0123]),
+            &[170, 17, 3, 8, 1, 2, 18, 52, 86, 120, 1, 35, 172],
+        ),
+        (
+            Table(&[(0x1234, 0x5678), (0x9abc, 0xfedc)]),
+            &[170, 17, 161, 8, 52, 18, 120, 86, 188, 154, 220, 254, 144],
+        ),
+        (
+            Start { slots: 1, mask },
+            &[170, 17, 12, 7, 0, 0, 1, 120, 86, 52, 18, 138],
+        ),
+        (
+            Stop { started_mask: mask },
+            &[170, 17, 12, 7, 1, 0, 0, 120, 86, 52, 18, 55],
+        ),
+        (WorkMode(1, mask), &[170, 17, 16, 5, 1, 120, 86, 52, 18, 21]),
+        (Factory(true), &[170, 17, 16, 1, 7, 196]),
+        (Factory(false), &[170, 17, 16, 1, 3, 216]),
+    ] {
+        assert_eq!(contract.encode().unwrap(), golden);
+    }
+    for bad in [
+        Read(1, 0),
+        Read(1, 17),
+        Write(1, &[]),
+        Write(1, &[0; 115]),
+        Table(&[]),
+        Stop { started_mask: 0 },
+        Start { slots: 1, mask: 0 },
+    ] {
+        assert!(bad.encode().is_none());
+    }
+}
+#[test]
+fn typed_command_register_read_checks_echo_direction_length_and_crc() {
+    let read = Locked::Read(0x1234, 2);
+    let mut reply = [170, 17, 3, 8, 0, 2, 18, 52, 86, 120, 0, 0, 67];
+    assert_eq!(read.read_values(&reply), Some(vec![0x5678, 0]));
+    assert!(Locked::Read(0x3412, 2).read_values(&reply).is_none());
+    assert!(Locked::Read(0x1234, 1).read_values(&reply).is_none());
+    assert!(read.read_values(&reply[..12]).is_none());
+    assert!(
+        read.read_values(&Locked::Write(0x1234, &[0x5678, 0]).encode().unwrap())
+            .is_none()
+    );
+    reply[12] ^= 1;
+    assert!(read.read_values(&reply).is_none());
+}
+#[test]
+fn typed_command_register_table_is_bounded_by_legacy_fifty_pair_batches() {
+    let table: Vec<_> = (0..51).map(|i| (0x1200 + i, 0x5a00 + i)).collect();
+    assert!(Locked::Table(&table).encode().is_none());
+    let batches = table
+        .chunks(50)
+        .map(|b| Locked::Table(b).encode().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(batches.len(), 2);
+    assert_eq!(batches[0].len(), 205);
+    assert_eq!(&batches[0][..8], &[170, 17, 161, 200, 0, 18, 0, 90]);
+    assert_eq!(&batches[0][200..], &[49, 18, 49, 90, 119]);
+    assert_eq!(batches[1], [170, 17, 161, 4, 50, 18, 50, 90, 106]);
+}
