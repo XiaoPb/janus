@@ -185,6 +185,8 @@ impl PlainStream {
     }
 }
 
+pub(crate) mod mqtt_service;
+
 /// Coordinates devices, the event bus, settings and the plot cache.
 pub struct AppService {
     mode: ServiceMode,
@@ -195,6 +197,7 @@ pub struct AppService {
     pipeline: PlotPipeline,
     recordings: HashMap<DeviceId, crate::recorder::Recorder>,
     recording_epoch: u64,
+    mqtt_sessions: HashMap<DeviceId, mqtt_service::Actor>,
     next_device_id: DeviceId,
 }
 
@@ -221,6 +224,7 @@ impl AppService {
             pipeline: PlotPipeline::default(),
             recordings: HashMap::new(),
             recording_epoch: 0,
+            mqtt_sessions: HashMap::new(),
             next_device_id: 1,
         }
     }

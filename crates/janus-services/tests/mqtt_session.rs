@@ -119,3 +119,119 @@ fn mqtt_bounded_and_drop() {
     drop(session);
     closed.try_recv().unwrap();
 }
+
+use janus_services::{AppService, ServiceMode, SessionKey};
+fn poll(service: &mut AppService, key: SessionKey) -> Event {
+    let deadline = std::time::Instant::now() + WAIT + WAIT;
+    loop {
+        if let Some(event) = service.mqtt_poll(key).unwrap() {
+            assert_eq!(event.session, key);
+            assert_eq!(event.client_id, "j1");
+            return event;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn facade_keeps_topics_separate_and_retires_epochs() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut mock = AppService::with_mode(ServiceMode::Mock);
+    assert_eq!(
+        mock.connect_mqtt(addr, "j1", WAIT).unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+    let broker = thread::spawn(move || {
+        for i in 0..3 {
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(WAIT + WAIT)).unwrap();
+            s.set_write_timeout(Some(WAIT)).unwrap();
+            expect(&mut s, b"\x10\x0e\0\x04MQTT\x04\x02\0\0\0\x02j1");
+            if i == 1 {
+                s.write_all(&[32, 2, 0, 5]).unwrap();
+                continue;
+            }
+            s.write_all(&[32, 2, 0, 0]).unwrap();
+            if i == 0 {
+                for topic in b"ab" {
+                    expect(&mut s, &[0x82, 6, 0, 1, 0, 1, *topic, 0]);
+                    s.write_all(&[0x90, 3, 0, 1, 0]).unwrap();
+                }
+                s.write_all(b"\x31\x05\0\x01ax=\x30\x05\0\x01b2\n\x30\x05\0\x01a1\n")
+                    .unwrap();
+            } else {
+                expect(&mut s, &[0xe0, 0]);
+            }
+        }
+    });
+    let mut app = AppService::new();
+    let key = app.connect_mqtt(addr, "j1", WAIT).unwrap();
+    assert_eq!(
+        app.connect_mqtt(addr, "j1", WAIT).unwrap_err().kind(),
+        ErrorKind::AlreadyExists
+    );
+    for topic in ["a", "b"] {
+        app.mqtt_submit(key, Request::Subscribe(topic.into()))
+            .unwrap();
+        assert_eq!(
+            app.mqtt_submit(key, Request::Receive).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        assert_eq!(poll(&mut app, key).result.unwrap(), Reply::Complete);
+    }
+    for (topic, payload, retain) in [("a", "x=", true), ("b", "2\n", false), ("a", "1\n", false)] {
+        app.mqtt_submit(key, Request::Receive).unwrap();
+        let event = poll(&mut app, key);
+        assert_eq!(event.endpoint, addr);
+        assert_eq!(
+            event.result.unwrap(),
+            Reply::Received(Some(Publication {
+                topic: topic.into(),
+                payload: payload.as_bytes().to_vec(),
+                retain
+            }))
+        );
+    }
+    app.mqtt_submit(key, Request::Receive).unwrap();
+    assert_eq!(
+        poll(&mut app, key).result.unwrap_err().kind(),
+        ErrorKind::UnexpectedEof
+    );
+    assert_eq!(
+        app.mqtt_submit(key, Request::Receive).unwrap_err().kind(),
+        ErrorKind::NotConnected
+    );
+    let denied = app.mqtt_submit(key, Request::Reconnect).unwrap();
+    assert_eq!(
+        app.disconnect_mqtt(key).unwrap_err().kind(),
+        ErrorKind::NotConnected
+    );
+    assert_eq!(
+        poll(&mut app, denied).result.unwrap_err().kind(),
+        ErrorKind::ConnectionRefused
+    );
+    assert_eq!(
+        app.mqtt_submit(denied, Request::Receive)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotConnected
+    );
+    let fresh = app.mqtt_submit(denied, Request::Reconnect).unwrap();
+    assert_eq!(fresh.epoch, key.epoch + 2);
+    assert_eq!(poll(&mut app, fresh).result.unwrap(), Reply::Complete);
+    app.mqtt_submit(fresh, Request::Receive).unwrap();
+    assert!(app.disconnect_mqtt(fresh).unwrap());
+    assert_eq!(
+        app.mqtt_poll(fresh).unwrap_err().kind(),
+        ErrorKind::NotConnected
+    );
+    assert_eq!(
+        app.mqtt_submit(fresh, Request::Reconnect)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotConnected
+    );
+    broker.join().unwrap();
+}

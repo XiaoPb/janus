@@ -2,6 +2,7 @@
 //! Poll a ticket with try_recv; a dropped ticket does not cancel a command.
 //! Stop/drop cancels queued requests, waits for the current exchange and disconnects.
 //! Only call blocking connect/stop/drop outside the UI event loop.
+pub use crate::app_service::mqtt_service::Event;
 use janus_transports::mqtt::Mqtt311Client;
 pub use janus_transports::mqtt::Publication;
 use std::{
