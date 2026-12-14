@@ -65,6 +65,7 @@ struct Pending {
     route: String,
     started: Instant,
     sampling_change: Option<Option<u32>>,
+    factory_change: Option<bool>,
     request: TypedRequest,
     status: TypedStatus,
 }
@@ -101,6 +102,8 @@ pub(in crate::app_service) struct Transactions {
     pending: Option<Pending>,
     blocked: bool,
     gh3220_running: Option<u32>,
+    factory_active: bool,
+    factory_ready: Option<Instant>,
 }
 fn denied() -> Error {
     Error::InvalidConfiguration("stale, unconfirmed or busy protocol request".into())
@@ -110,6 +113,8 @@ impl Transactions {
         self.cancel();
         self.pending = None;
         self.gh3220_running = None;
+        self.factory_active = false;
+        self.factory_ready = None;
     }
     pub(in crate::app_service) fn cancel(&mut self) {
         self.serial += 1;
@@ -199,10 +204,16 @@ impl Transactions {
                 TypedPhase::Matched
             };
             p.status.value = Some(reply.value);
-            if phase == TypedPhase::Matched
-                && let Some(next) = p.sampling_change
-            {
-                self.gh3220_running = next;
+            if phase == TypedPhase::Matched {
+                if let Some(next) = p.sampling_change {
+                    self.gh3220_running = next;
+                }
+                if let Some(active) = p.factory_change {
+                    self.factory_active = active;
+                    self.factory_ready = Some(
+                        Instant::now() + Duration::from_millis(if active { 300 } else { 200 }),
+                    );
+                }
             }
             p.finish(phase);
         }
@@ -241,12 +252,43 @@ impl AppService {
             .gh3220_running
     }
 
-    fn validate_gh3220_sampling(
+    pub fn gh3220_factory_active(&self, binding: StreamBinding) -> bool {
+        self.can_prepare_gh3220(binding)
+            && self
+                .protocol_history(binding)
+                .is_ok_and(|h| h.transactions.factory_active)
+    }
+
+    fn validate_gh3220_operation(
         &self,
         binding: StreamBinding,
         command: &Gh3220Command,
     ) -> Result<(), Error> {
-        let running = self.gh3220_started_mask(binding);
+        use Gh3220Command::*;
+        let tx = &self.protocol_history(binding)?.transactions;
+        if tx.factory_ready.is_some_and(|ready| Instant::now() < ready) {
+            return Err(Error::InvalidConfiguration(
+                "factory mode is settling; try again shortly".into(),
+            ));
+        }
+        let mpt_action = matches!(
+            command,
+            MptExit | MptStart { .. } | MptResult | MptStop | MptStatus
+        );
+        if mpt_action != tx.factory_active {
+            return Err(Error::InvalidConfiguration(
+                if tx.factory_active {
+                    "exit factory mode first"
+                } else {
+                    "enter factory mode first"
+                }
+                .into(),
+            ));
+        }
+        if matches!(command, MptEnter | ChipCtrl { .. }) && tx.gh3220_running.is_some() {
+            return Err(Error::InvalidConfiguration("stop sampling first".into()));
+        }
+        let running = tx.gh3220_running;
         match command {
             Gh3220Command::Start { .. } if running.is_some() => Err(Error::InvalidConfiguration(
                 "sampling is already active on this protocol session".into(),
@@ -268,7 +310,7 @@ impl AppService {
         if !self.can_prepare_gh3220(binding) {
             return Err(denied());
         }
-        self.validate_gh3220_sampling(binding, command)?;
+        self.validate_gh3220_operation(binding, command)?;
         self.prepare_command(binding, command.id(), None, Some(command))
     }
 
@@ -290,7 +332,7 @@ impl AppService {
         }
         let tx = &mut self.checked_stream(binding)?.history.transactions;
         tx.serial += 1;
-        if tx.busy() {
+        if tx.busy() || (gh3220.is_none() && tx.factory_active) {
             return Err(denied());
         }
         let invoke = if binding.protocol.id == "gh-rpc" {
@@ -329,7 +371,7 @@ impl AppService {
         let profile = self.bound_profile(b)?;
         let expected = match &ticket.gh3220 {
             Some(command) if self.can_prepare_gh3220(b) => {
-                self.validate_gh3220_sampling(b, command)?;
+                self.validate_gh3220_operation(b, command)?;
                 capabilities::preview_gh3220(&profile, command)
             }
             Some(_) => return Err(denied()),
@@ -374,6 +416,11 @@ impl AppService {
             sampling_change: match ticket.gh3220 {
                 Some(Gh3220Command::Start { mask, .. }) => Some(Some(mask)),
                 Some(Gh3220Command::Stop { .. }) => Some(None),
+                _ => None,
+            },
+            factory_change: match &ticket.gh3220 {
+                Some(Gh3220Command::MptEnter) => Some(true),
+                Some(Gh3220Command::MptExit) => Some(false),
                 _ => None,
             },
             request: ticket.request,
