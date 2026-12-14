@@ -96,6 +96,7 @@ impl Preferences {
         };
         let opacity = backdrop::opacity(v.artwork.as_ref().unwrap().opacity);
         let layer = img(image)
+            .rounded(px(crate::state::navigation::FRAME_RADIUS))
             .object_fit(ObjectFit::Cover)
             .absolute()
             .inset_0()
