@@ -1,7 +1,7 @@
 //! Hidden windows only. This sends GPUI events directly into this App's
 //! window; it never synthesizes OS events or reads the Windows clipboard.
 use crate::{JanusApp, Route};
-use gpui_kit::{App, Entity, FocusHandle, Global, Keystroke, Window, component::button::Button};
+use gpui_kit::{App, Entity, FocusHandle, Global, Keystroke, Window};
 
 fn draw(window: &mut Window, cx: &mut App) {
     window.refresh();
@@ -337,7 +337,7 @@ pub(crate) fn exercise(app: &Entity<JanusApp>, window: &mut Window, cx: &mut App
     crate::pages::connect::DeviceWorkspace::smoke_composer(app, window, cx);
 }
 
-// Caller-owned focus handles are installed only during this hidden smoke.
+// Record the toolkit’s actual trigger focus handles only during this hidden smoke.
 // All activation, selection and dismissal still go through kit controls.
 pub(crate) const CHOICE_KEYS: [&str; 8] = [
     "enter", "down", "escape", "enter", "down", "down", "enter", "tab",
@@ -359,17 +359,6 @@ pub(crate) fn select_trigger<T: gpui_kit::Focusable + 'static>(
         "slash" | "protocol-target" => handles.0 = focus,
         "twelve" | "protocol-field" => handles.1 = focus,
         _ => {}
-    }
-}
-
-pub(crate) fn trigger(button: Button, id: &str, cx: &App) -> Button {
-    let Some(handles) = cx.try_global::<Triggers>() else {
-        return button;
-    };
-    match id {
-        "slash" | "protocol-target" => button.track_focus(&handles.0),
-        "twelve" | "protocol-field" => button.track_focus(&handles.1),
-        _ => button,
     }
 }
 
