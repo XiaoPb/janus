@@ -36,31 +36,14 @@ fn classify(cmd: u8, payload: &[u8]) -> FrameKind {
     }
 }
 
-fn crc(bytes: &[u8]) -> u8 {
-    let mut c = 0xffu8;
-    for byte in bytes {
-        c ^= *byte;
-        for _ in 0..8 {
-            c = (c << 1) ^ if c & 0x80 == 0 { 0 } else { 7 };
-        }
-    }
-    c
-}
+mod wire;
+pub use wire::encode_command;
+pub(crate) use wire::encode_query;
 
 pub mod data;
 mod labels;
 mod projection;
 pub use labels::field_label;
-
-pub fn encode_command(command: u8, payload: &[u8]) -> Result<Vec<u8>, crate::CodecError> {
-    if payload.len() > 233 {
-        return Err(crate::CodecError::FrameTooLong);
-    }
-    let mut bytes = vec![0xaa, 0x11, command, payload.len() as u8];
-    bytes.extend_from_slice(payload);
-    bytes.push(crc(&bytes));
-    Ok(bytes)
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecodedFrame {
@@ -196,7 +179,7 @@ impl Decoder {
     /// of input are buffered, regardless of the notification stream size.
     pub fn push(&mut self, input: &[u8]) -> Vec<FrameKind> {
         // Legacy monitor accepts the firmware's wider receive bound.
-        self.scan(input, 238, |_, cmd, bytes| classify(cmd, bytes))
+        self.scan(input, 238, |_, cmd, bytes| classify(cmd, &bytes))
             .into_iter()
             .flatten()
             .collect()
@@ -222,7 +205,7 @@ impl Decoder {
     /// Ordered envelope errors. Invalid payloads keep their Malformed kind.
     pub fn push_results(&mut self, input: &[u8]) -> Vec<Result<DecodedFrame, crate::CodecError>> {
         self.scan(input, 233, |decoder, cmd, payload| {
-            let mut kind = classify(cmd, payload);
+            let mut kind = classify(cmd, &payload);
             let event = if kind == FrameKind::Event {
                 Some((payload[2], u16::from_be_bytes([payload[0], payload[1]])))
             } else {
@@ -230,7 +213,7 @@ impl Decoder {
             };
             let mut records = vec![];
             if cmd == 11 {
-                match (data::PacketHeader::parse(payload), decoder.feed(payload)) {
+                match (data::PacketHeader::parse(&payload), decoder.feed(&payload)) {
                     (Ok(header), Ok(rows)) => {
                         records = rows.into_iter().map(|r| Sample::map(header, r)).collect()
                     }
@@ -241,7 +224,7 @@ impl Decoder {
                 kind,
                 event,
                 records,
-                payload: payload.to_vec(),
+                payload,
             }
         })
     }
@@ -249,7 +232,7 @@ impl Decoder {
         &mut self,
         input: &[u8],
         max: usize,
-        mut receive: impl FnMut(&mut data::DataDecoder, u8, &[u8]) -> T,
+        mut receive: impl FnMut(&mut data::DataDecoder, u8, Vec<u8>) -> T,
     ) -> Vec<Result<T, crate::CodecError>> {
         let mut frames = Vec::new();
         let buf = &mut self.pending;
@@ -275,15 +258,15 @@ impl Decoder {
                 if buf.len() <= end {
                     break;
                 }
-                if crc(&buf[..end]) != buf[end] {
+                let Some((cmd, payload)) = wire::decode_complete(&buf[..=end]) else {
                     frames.push(Err(crate::CodecError::InvalidFrame));
                     self.data.reset();
                     self.data.stats.crc_errors += 1;
                     self.crc_errors = self.crc_errors.saturating_add(1);
                     buf.remove(0);
                     continue;
-                }
-                frames.push(Ok(receive(&mut self.data, buf[2], &buf[4..end])));
+                };
+                frames.push(Ok(receive(&mut self.data, cmd, payload)));
                 buf.drain(..=end);
             }
         }
@@ -298,8 +281,72 @@ mod tests {
     fn packet(cmd: u8, payload: &[u8]) -> Vec<u8> {
         let mut p = vec![0xaa, 0x11, cmd, payload.len() as u8];
         p.extend_from_slice(payload);
-        p.push(crc(&p));
+        p.push(wire::crc(&p));
         p
+    }
+
+    #[test]
+    fn adapter_queries_match_pre_vendor_bytes_and_reject_other_shapes() {
+        assert_eq!(encode_query(0x19, Some(1)).unwrap(), version_query());
+        for (op, kind) in [
+            (0x19, Some(18)),
+            (0xa0, None),
+            (0x25, None),
+            (0xa2, Some(16)),
+        ] {
+            assert_eq!(
+                encode_query(op, kind).unwrap(),
+                packet(op, &[kind.unwrap_or(0)])
+            );
+        }
+        for (op, kind) in [
+            (0x19, None),
+            (0xa0, Some(0)),
+            (0x25, Some(0)),
+            (0xa2, None),
+            (3, Some(1)),
+        ] {
+            assert_eq!(encode_query(op, kind), Err(crate::CodecError::InvalidField));
+        }
+    }
+
+    #[test]
+    fn adapter_keeps_distinct_runtime_and_monitor_limits() {
+        for len in [0, 1, 232, 233, 234, 238, 239] {
+            let payload = vec![0x5a; len];
+            let bytes = packet(0x25, &payload);
+            let mut monitor = Decoder::default();
+            let mut runtime = Decoder::default();
+            let mut output = runtime.push_results(&bytes);
+            assert_eq!(monitor.push(&bytes).len(), usize::from(len <= 238));
+            assert_eq!(output.len(), 1);
+            let encoded = encode_command(0x25, &payload);
+            if len <= 233 {
+                assert_eq!(encoded.unwrap(), bytes);
+                assert_eq!(output.pop().unwrap().unwrap().payload, payload);
+            } else {
+                assert_eq!(encoded, Err(crate::CodecError::FrameTooLong));
+                assert_eq!(output[0], Err(crate::CodecError::FrameTooLong));
+            }
+        }
+    }
+
+    #[test]
+    fn crc_failure_rescans_embedded_reply_without_rewriting_bytes() {
+        let payload = [1, 4, 0, 0xff, 0xaa, 0x11];
+        let mut corrupt = packet(0x0b, &packet(0x19, &payload));
+        *corrupt.last_mut().unwrap() ^= 1;
+        for split in 0..=corrupt.len() {
+            let mut decoder = Decoder::default();
+            let mut out = decoder.push_results(&corrupt[..split]);
+            out.extend(decoder.push_results(&corrupt[split..]));
+            assert_eq!(out.len(), 2);
+            assert_eq!(out[0], Err(crate::CodecError::InvalidFrame));
+            let reply = out[1].as_ref().unwrap();
+            assert_eq!(reply.kind, FrameKind::Version { kind: 1, len: 4 });
+            assert_eq!(reply.payload, payload);
+            assert_eq!(decoder.crc_errors, 1);
+        }
     }
 
     #[test]

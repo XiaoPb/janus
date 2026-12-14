@@ -72,7 +72,7 @@ pub fn preview_command(
     command: Command<'_>,
 ) -> Result<Vec<u8>, CodecError> {
     match (SessionRegistry::descriptor(id, version)?, command) {
-        (GH_UPROTOCOL_V1, Command::VersionQuery) => Ok(gh3220::version_query().to_vec()),
+        (GH_UPROTOCOL_V1, Command::VersionQuery) => gh3220::encode_query(0x19, Some(1)),
         (GH_RPC_V1 | RPC_V1, Command::Rpc(frame)) => {
             frame.encode().map_err(|_| CodecError::InvalidField)
         }

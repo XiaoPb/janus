@@ -202,7 +202,7 @@ pub fn preview(
         }
         _ => return Err("unsupported capability".into()),
     };
-    let bytes = gh3220::encode_command(op, &[kind.unwrap_or(0)]).map_err(|_| "invalid request")?;
+    let bytes = gh3220::encode_query(op, kind).map_err(|_| "invalid request")?;
     Ok(TypedRequest {
         bytes,
         matcher: ReplyMatcher {
