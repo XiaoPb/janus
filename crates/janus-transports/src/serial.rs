@@ -128,33 +128,7 @@ pub fn list_serial_ports() -> Result<Vec<SerialPortInfo>, SerialError> {
     Ok(infos)
 }
 
-/// Receivers that receive every byte read from the port.
-#[derive(Clone)]
-struct Subscribers<T: Clone + Send + 'static> {
-    inner: Arc<Mutex<Vec<mpsc::Sender<T>>>>,
-}
-
-impl<T: Clone + Send + 'static> Default for Subscribers<T> {
-    fn default() -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(Vec::new())),
-        }
-    }
-}
-
-impl<T: Clone + Send + 'static> Subscribers<T> {
-    fn subscribe(&self) -> mpsc::Receiver<T> {
-        let (sender, receiver) = mpsc::channel();
-        self.inner.lock().push(sender);
-        receiver
-    }
-
-    fn publish(&self, value: &T) {
-        self.inner
-            .lock()
-            .retain(|sender| sender.send(value.clone()).is_ok());
-    }
-}
+use crate::Subscribers;
 
 /// Serial transport owning the port handle, a reader thread and statistics.
 pub struct SerialTransport {
