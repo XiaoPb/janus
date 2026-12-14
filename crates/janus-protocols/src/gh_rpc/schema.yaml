@@ -203,26 +203,23 @@ pages:
         label_en: "Download stage"
         capability: "gh3036.download"
         wire: "download_config"
-        state: "unavailable"
-        note: "仅用于完整下载流程，不可单独下发。"
-        note_en: "Only valid in a complete download sequence."
+        state: "rpc_action"
+        note: "开始后逐批写入，至少确认一批后才可结束。"
+        note_en: "Begin, write one or more batches, then finish."
         controls:
-          - {id: "stage", widget: "select", label: "阶段", label_en: "Stage", bind: "stage", format: "u8", options: [
-              {value: 0, label: "开始", label_en: "Begin"},
-              {value: 1, label: "结束", label_en: "End"}
-            ]}
-          - {id: "action", widget: "button", label: "发送", label_en: "Send"}
+          - {id: "stage", widget: "label", label: "已确认", label_en: "Acknowledged"}
+          - {id: "action", widget: "button", label: "开始下载", label_en: "Begin transfer"}
       - id: "reg_list"
         label: "寄存器表"
         label_en: "Register list"
         capability: "gh3036.reg_list"
         wire: "GH3X_RegsListWriteCmd"
-        state: "unavailable"
-        note: "配置下载中间步骤，禁止跳过开始阶段。"
-        note_en: "Register transfer requires a successful begin stage."
+        state: "rpc_action"
+        note: "每批 1–50 组十六进制地址和值，累计不超过 300 组。如 1234=ABCD,1235=0001。"
+        note_en: "1–50 hex pairs per batch, at most 300 in total. Example: 1234=ABCD,1235=0001."
         controls:
-          - {id: "regs", widget: "input", label: "寄存器表", label_en: "Register list", bind: "regs", format: "list"}
-          - {id: "action", widget: "button", label: "写入", label_en: "Write"}
+          - {id: "regs", widget: "input", label: "地址=值，逗号分隔", label_en: "Address=value, comma separated", bind: "regs", format: "list"}
+          - {id: "action", widget: "button", label: "写入本批", label_en: "Send batch"}
       - id: "download_sequence"
         label: "下载配置"
         label_en: "Download configuration"
@@ -242,8 +239,8 @@ pages:
         capability: "gh3036.factory_set"
         wire: "F_SetMode"
         state: "rpc_action"
-        note: "需要独占产测会话。"
-        note_en: "Requires an exclusive factory session."
+        note: "选择测试项并单独发送，回执不代表测试已完成。"
+        note_en: "Acknowledgement does not mean the test is complete."
         controls:
           - {id: "test_mode", widget: "select", label: "测试项", label_en: "Test", bind: "test_mode", format: "u8", options: [
               {value: 1, label: "芯片初始化", label_en: "Chip initialization"},
@@ -260,8 +257,8 @@ pages:
         capability: "gh3036.factory_get"
         wire: "F_GetMode"
         state: "rpc_action"
-        note: "需要独占产测会话，结果为 16 位数组。"
-        note_en: "Requires an exclusive factory session. Returns a 16-bit array."
+        note: "选择对应测试项读取 16 位结果。"
+        note_en: "Acknowledgement does not mean the test is complete. Returns a 16-bit array."
         controls:
           - {id: "test_mode", widget: "select", label: "测试项", label_en: "Test", bind: "test_mode", format: "u8", options: [
               {value: 1, label: "芯片初始化", label_en: "Chip initialization"},

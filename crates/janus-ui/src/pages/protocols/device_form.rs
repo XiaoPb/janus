@@ -33,7 +33,7 @@ fn packet(raw: &str) -> Option<Vec<u8>> {
         })
         .collect()
 }
-fn batch(raw: &str) -> Option<Vec<(u16, u16)>> {
+pub(super) fn batch(raw: &str) -> Option<Vec<(u16, u16)>> {
     let regs = raw
         .trim()
         .split([',', '，', ';', '；', '\n'])

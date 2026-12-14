@@ -1,8 +1,22 @@
 use super::*;
 use janus_services::GhRpcCommand;
 
-pub(super) fn allowed(q: &Queries, r: &CommandRow, p: &Profile, gate: bool) -> bool {
-    gate && p.protocol == "gh-rpc"
+fn stage_allowed(row: &str, count: Option<usize>) -> bool {
+    match row {
+        "download" => count != Some(0),
+        "reg_list" => matches!(count, Some(0..=299)),
+        _ => count.is_none(),
+    }
+}
+pub(super) fn allowed(
+    q: &Queries,
+    r: &CommandRow,
+    p: &Profile,
+    gate: bool,
+    count: Option<usize>,
+) -> bool {
+    gate && stage_allowed(&r.id, count)
+        && p.protocol == "gh-rpc"
         && ((r.state == RowState::Preview
             && r.capability.as_deref() == Some("gh3036.version")
             && q.eligible(r, p))
@@ -17,6 +31,7 @@ pub(super) fn draft(
     r: &CommandRow,
     en: bool,
     cx: &Context<JanusApp>,
+    count: Option<usize>,
     resolve: impl FnOnce(&[u8]) -> Option<u32>,
 ) -> Result<GhRpcCommand, String> {
     let invalid = || {
@@ -45,6 +60,21 @@ pub(super) fn draft(
             .ok_or_else(invalid)
     };
     Ok(match r.id.as_str() {
+        "download" if count.is_none() => GhRpcCommand::DownloadBegin,
+        "download" if matches!(count, Some(1..=300)) => GhRpcCommand::DownloadEnd,
+        "reg_list" => GhRpcCommand::RegList {
+            regs: device_form::batch(&text("regs"))
+                .filter(|v| {
+                    count.is_some_and(|n| n + v.len() <= 300) && v.iter().all(|(a, _)| *a < 0xfffe)
+                })
+                .ok_or_else(|| {
+                    tr(
+                        en,
+                        "每批 1–50 组，总计最多 300 组；地址须小于 FFFE。",
+                        "Use 1–50 pairs, total up to 300. Addresses must be below FFFE.",
+                    )
+                })?,
+        },
         "version" => GhRpcCommand::Version {
             kind: option("kind")?,
         },
@@ -121,12 +151,17 @@ mod tests {
             .pages
             .iter()
             .flat_map(|p| &p.rows)
-            .filter(|r| allowed(&q, r, &p, true))
+            .filter(|r| allowed(&q, r, &p, true, None))
             .collect();
-        assert_eq!(rows.len(), 8);
-        assert!(rows.iter().all(|r| !allowed(&q, r, &p, false)));
+        assert_eq!(rows.len(), 9);
+        assert!(!stage_allowed("download", Some(0)));
+        assert!(stage_allowed("download", Some(300)));
+        assert!(stage_allowed("reg_list", Some(0)));
+        assert!(!stage_allowed("reg_list", Some(300)));
+        assert!(!stage_allowed("version", Some(1)));
+        assert!(rows.iter().all(|r| !allowed(&q, r, &p, false, None)));
         p.commands.clear();
-        assert!(rows.iter().all(|r| !allowed(&q, r, &p, true)));
+        assert!(rows.iter().all(|r| !allowed(&q, r, &p, true, None)));
     }
     #[test]
     fn rpc_returns_are_typed() {

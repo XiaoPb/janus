@@ -220,7 +220,14 @@ fn activate(
     let Some(command) = r.capability.as_deref() else {
         return;
     };
-    let rpc = rpc_form::allowed(&tab.queries, r, &profile, app.service.can_prepare_gh_rpc(b));
+    let count = app.service.gh_rpc_config_count(b);
+    let rpc = rpc_form::allowed(
+        &tab.queries,
+        r,
+        &profile,
+        app.service.can_prepare_gh_rpc(b),
+        count,
+    );
     let gate = app.service.can_prepare_gh3220(b);
     let started = app.service.gh3220_started_mask(b);
     let factory = app.service.gh3220_factory_active(b);
@@ -234,7 +241,7 @@ fn activate(
         return;
     };
     let q = &mut tab.queries;
-    if !(rpc || register || q.eligible(r, &profile))
+    if !(rpc || register || (count.is_none() && q.eligible(r, &profile)))
         || app.service.capabilities(b.device_id).is_none()
     {
         return;
@@ -243,7 +250,7 @@ fn activate(
         q.reset();
         q.focus = Some(&r.id);
         let prepared = if rpc {
-            rpc_form::draft(q, r, en, cx, |ids| {
+            rpc_form::draft(q, r, en, cx, count, |ids| {
                 app.service.protocol_function_mask(b, ids).ok()
             })
             .and_then(|cmd| {
@@ -333,6 +340,15 @@ impl Form<'_> {
             return field.child(function_picker::picker(self.tab, r, c, self.en, cx));
         }
         match c.widget {
+            Widget::Label if r.state == RowState::RpcAction && r.id == "download" => {
+                field.child(hint(
+                    match self.app.service.gh_rpc_config_count(binding) {
+                        Some(n) => format!("{label} · {n}/300"),
+                        None => tr(self.en, "未开始", "Not started"),
+                    },
+                    self.t,
+                ))
+            }
             Widget::DateTime => field.child(rpc_clock::render(q, r, self.en, self.t, cx)),
             // The Kit's shared Select disables its trigger when there are no
             // selectable options. Keep that field visible rather than using text.
@@ -445,8 +461,15 @@ impl Form<'_> {
                     && (register_form::allowed(r, self.p, self.register_allowed)
                         || sampling_form::allowed(r, self.p, self.register_allowed, self.started)
                         || device_form::allowed(r, self.p, self.register_allowed, self.started)));
-        let rpc = rpc_form::allowed(q, r, self.p, self.app.service.can_prepare_gh_rpc(binding));
-        let enabled = rpc || register || q.eligible(r, self.p);
+        let count = self.app.service.gh_rpc_config_count(binding);
+        let rpc = rpc_form::allowed(
+            q,
+            r,
+            self.p,
+            self.app.service.can_prepare_gh_rpc(binding),
+            count,
+        );
+        let enabled = rpc || register || (count.is_none() && q.eligible(r, self.p));
         let mut middle = row().flex_1().flex_wrap().min_w(px(144.));
         let mut actions = row().flex_wrap().justify_end();
         let note = if !enabled && r.state == RowState::RpcAction {
@@ -518,7 +541,12 @@ impl Form<'_> {
         }
         for c in &r.controls {
             if c.widget == Widget::Button {
-                let label = tr(self.en, &c.label, &c.label_en);
+                let label =
+                    if r.state == RowState::RpcAction && r.id == "download" && count.is_some() {
+                        tr(self.en, "结束下载", "Finish transfer")
+                    } else {
+                        tr(self.en, &c.label, &c.label_en)
+                    };
                 let action = Button::new(format!("run-{id}-{}", key(r, c)))
                     .label(label)
                     .min_w(px(84.))

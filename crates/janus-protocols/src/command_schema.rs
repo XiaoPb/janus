@@ -309,6 +309,10 @@ impl WorkspaceSchema {
                         ("reg_write", [addr, value, _]) => {
                             input(addr, "reg_addr") && input(value, "reg_val")
                         }
+                        ("download", [stage, _]) => {
+                            stage.widget == Widget::Label && stage.id == "stage"
+                        }
+                        ("reg_list", [regs, _]) => input(regs, "regs"),
                         ("link_status", [kind, result, _]) => {
                             select(kind, "link_type", &[0]) && output(result)
                         }
