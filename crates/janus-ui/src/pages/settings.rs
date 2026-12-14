@@ -7,6 +7,25 @@ mod sharing;
 mod shortcuts;
 mod storage;
 mod system_accent;
+// Use the same Kit controls and draft-only mutations in every settings section.
+macro_rules! toggle_field {
+    ($kind:ident, $field:ident, $icon:ident, $title:expr, $help:expr, $t:expr, $v:expr, $cx:expr) => {
+        visual::field(
+            $t,
+            IconId::$icon,
+            $title,
+            $help,
+            $kind::new(stringify!($field))
+                .accessibility_label($title)
+                .checked($v.$field)
+                .on_change($cx.listener(|app, value: &bool, _, cx| {
+                    app.preferences.state.draft.$field = *value;
+                    app.preferences.state.note = None;
+                    cx.notify();
+                })),
+        )
+    };
+}
 mod visual;
 use super::PageContext;
 use crate::{
@@ -23,7 +42,6 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
         input::Input,
-        menu::{DropdownMenu, PopupMenuItem},
         switch::Switch,
     },
     *,
@@ -276,44 +294,34 @@ fn choice(
     names: &[impl AsRef<str>],
     current: usize,
     cx: &mut Context<JanusApp>,
-    set: impl Fn(&mut Preferences, usize) + Clone + 'static,
+    set: impl Fn(&mut Preferences, usize) + 'static,
 ) -> AnyElement {
-    use crate::components::app_icon::{Icon, IconId};
-    let view = cx.entity().downgrade();
-    let names: Vec<SharedString> = names
+    let options = names
         .iter()
-        .map(|s| SharedString::from(s.as_ref().to_owned()))
+        .enumerate()
+        .map(|(index, name)| (index, name.as_ref().to_owned()))
         .collect();
-    crate::state::keyboard_smoke::trigger(Button::new(id), id, cx)
-        .outline()
+    // A common trailing edge keeps each settings group aligned. Cap the
+    // column on narrow windows to leave room for the label and description.
+    div()
+        .w(px(if id == "ttl" { 120. } else { 208. }))
+        .max_w(relative(0.52))
         .min_h(px(34.))
-        .label(names[current].clone())
-        .child(Icon::new(IconId::Expand).size(px(14.)))
-        .accessibility_label(format!("{title}: {}", names[current]))
-        .tooltip(title)
-        .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
-            if names.len() > 12 {
-                menu = menu.scrollable(true).max_h(px(320.));
-            }
-            for (i, name) in names.iter().enumerate() {
-                let view = view.clone();
-                let set = set.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(name.clone())
-                        .checked(i == current)
-                        .on_click(move |_, _, cx| {
-                            if i != current {
-                                let _ = view.update(cx, |app, cx| {
-                                    set(&mut app.preferences, i);
-                                    app.preferences.state.note = None;
-                                    cx.notify();
-                                });
-                            }
-                        }),
-                );
-            }
-            menu
-        })
+        .flex()
+        .items_center()
+        .min_w_0()
+        .child(super::choice::select(
+            id,
+            title,
+            title,
+            Some(current),
+            options,
+            move |app, index, _, _| {
+                set(&mut app.preferences, index);
+                app.preferences.state.note = None;
+            },
+            cx,
+        ))
         .into_any_element()
 }
 
@@ -555,22 +563,9 @@ pub fn render(
         }};
     }
     macro_rules! toggle {
-        ($kind:ident,$field:ident,$icon:ident,$title:expr,$help:expr) => {{
-            body.push(visual::field(
-                t,
-                IconId::$icon,
-                $title,
-                $help,
-                $kind::new(stringify!($field))
-                    .accessibility_label($title)
-                    .checked(v.$field)
-                    .on_change(cx.listener(|app, value: &bool, _, cx| {
-                        app.preferences.state.draft.$field = *value;
-                        app.preferences.state.note = None;
-                        cx.notify();
-                    })),
-            ));
-        }};
+        ($kind:ident,$field:ident,$icon:ident,$title:expr,$help:expr) => {
+            body.push(toggle_field!($kind, $field, $icon, $title, $help, t, v, cx))
+        };
     }
     macro_rules! step {
         ($field:ident,$icon:ident,$title:expr,$help:expr,$min:expr,$max:expr,$step:expr) => {{

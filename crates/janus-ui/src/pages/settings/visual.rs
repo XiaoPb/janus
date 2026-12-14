@@ -732,47 +732,6 @@ fn palette(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
         })
 }
 
-#[inline(never)]
-fn switch(
-    id: &'static str,
-    value: bool,
-    t: Tokens,
-    f: fn(&mut Values),
-    cx: &mut Cx<'_>,
-) -> AnyElement {
-    let run = move |app: &mut JanusApp, cx: &mut Cx<'_>| {
-        f(&mut app.preferences.state.draft);
-        app.preferences.state.note = None;
-        cx.notify()
-    };
-    let mut knob = div()
-        .id(id)
-        .w(px(36.))
-        .h(px(20.))
-        .p(px(3.))
-        .rounded_full()
-        .bg(rgb(if value { t.accent } else { t.ink_muted }))
-        .role(Role::Switch)
-        .aria_label(id)
-        .aria_selected(value)
-        .cursor_pointer()
-        .tab_index(0)
-        .flex()
-        .items_center()
-        .focus(move |s| s.border_1().border_color(rgb(t.ink)))
-        .on_click(cx.listener(move |app, _, _, cx| run(app, cx)))
-        .on_key_down(cx.listener(move |app, e: &KeyDownEvent, _, cx| {
-            if active_key(e) {
-                run(app, cx);
-                cx.stop_propagation()
-            }
-        }));
-    if value {
-        knob = knob.justify_end()
-    }
-    knob.child(div().size(px(14.)).rounded_full().bg(rgb(0xffffff)))
-        .into_any_element()
-}
 // The current appearance draft is previewed, without applying or saving it.
 fn material_status(applied: &Values, draft: &Values, en: bool) -> (&'static str, &'static str) {
     use crate::theme::material::resolve;
@@ -974,18 +933,15 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
             "",
             appearance::picker(false, p, en, cx),
         ))
-        .child(field(
-            &t,
-            IconId::Time,
+        .child(toggle_field!(
+            Switch,
+            reduce,
+            Time,
             l("prefs_reduce_motion"),
             "",
-            switch(
-                l("prefs_reduce_motion"),
-                v.reduce,
-                t,
-                |d| d.reduce = !d.reduce,
-                cx,
-            ),
+            &t,
+            v,
+            cx
         ));
     div()
         .flex()
@@ -1391,18 +1347,15 @@ fn custom_colors(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
                 ),
             ))
         })
-        .child(field(
-            &t,
-            IconId::Contrast,
+        .child(toggle_field!(
+            Switch,
+            contrast,
+            Contrast,
             contrast_label,
             "",
-            switch(
-                contrast_label,
-                v.contrast,
-                t,
-                |d| d.contrast = !d.contrast,
-                cx,
-            ),
+            &t,
+            v,
+            cx
         ))
         .child(artwork::panel(p, en, t, cx))
 }
