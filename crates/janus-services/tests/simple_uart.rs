@@ -304,3 +304,52 @@ fn simple_pair() {
     fs::remove_dir(root).unwrap();
     fs::remove_dir(dir).unwrap();
 }
+
+/// Manual UI companion: opens COM10 only and never sends an unsolicited byte.
+/// Console: --test simple_uart -- --ignored --exact simple_ui_peer --nocapture
+#[test]
+#[ignore = "manual COM10 peer; requires exclusive JANUS_TEST_PAIR=COM9:COM10"]
+fn simple_ui_peer() {
+    assert_eq!(
+        std::env::var("JANUS_TEST_PAIR").as_deref(),
+        Ok("COM9:COM10")
+    );
+    let mut service = AppService::new();
+    let rx = service.subscribe(EventFilter::all());
+    let peer = service
+        .connect(ConnectParams {
+            port_name: "COM10".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut pending = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(180);
+    eprintln!("COM10 ready: read LF only; semicolon columns 1:temp,3:hum");
+    while Instant::now() < deadline {
+        service.pump();
+        for event in rx.try_iter() {
+            match event {
+                AppEvent::FrameReceived { device_id, frame }
+                    if device_id == peer && frame.direction == Direction::Rx =>
+                {
+                    pending.extend(frame.raw);
+                    while let Some(end) = pending.iter().position(|&v| v == b'\n') {
+                        let command = pending.drain(..=end).collect::<Vec<_>>();
+                        assert_eq!(command, b"read\n");
+                        eprintln!("RX read LF; TX -1.5;skip;42, invalid;skip;nan, 7;skip;9");
+                        service.send(peer, b"-1.").unwrap();
+                        std::thread::sleep(Duration::from_millis(45));
+                        service
+                            .send(peer, b"5;skip;42\r\ninvalid;skip;nan\n7;skip;9\n")
+                            .unwrap();
+                    }
+                    assert!(b"read\n".starts_with(&pending));
+                }
+                AppEvent::Error { error, .. } => panic!("{error:?}"),
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    service.disconnect(peer).unwrap();
+}
