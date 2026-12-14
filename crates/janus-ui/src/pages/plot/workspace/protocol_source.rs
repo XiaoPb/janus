@@ -93,19 +93,18 @@ pub(super) fn panel(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> 
     let target = TARGETS[ix];
     let current = published(&w.sources, ix);
     let name = if en { "Endpoint" } else { "端口" };
-    let chooser = choices::single(
-        Button::new("plot-source-endpoint")
-            .outline()
-            .label(target.label)
-            .accessibility_label(format!("{name}: {}", target.label))
-            .child(Icon::new(IconId::Expand).size(px(14.))),
+    let chooser = crate::pages::choice::select(
+        "plot-source-endpoint",
+        format!("{name}: {}", target.label),
+        name,
+        Some(ix),
         TARGETS
             .iter()
             .enumerate()
-            .map(|(id, item)| (item.label.to_owned(), id == ix, false))
+            .map(|(id, item)| (id, item.label.to_owned()))
             .collect(),
-        cx,
-        move |w, id| {
+        move |app, id, _, _| {
+            let w = &mut app.plot_workspace;
             if id < TARGETS.len()
                 && w.source_target == ix
                 && w.entry == SourcePage::Protocol
@@ -115,6 +114,7 @@ pub(super) fn panel(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> 
                 w.source_target = id;
             }
         },
+        cx,
     );
     let binding = current
         .map(|s| format!("Mock #{} · r{}", s.binding, s.revision))
@@ -135,7 +135,7 @@ pub(super) fn panel(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> 
         }));
     let layout = row()
         .gap_4()
-        .child(column(name, t).child(chooser))
+        .child(column(name, t).w(px(208.)).child(chooser))
         .child(
             column(
                 if en {

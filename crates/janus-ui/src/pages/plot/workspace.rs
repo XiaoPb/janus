@@ -2424,7 +2424,13 @@ fn render_chart(
         .child(choices::axis(d, c, Some(id), en, cx));
     header = header
         .child(axes)
-        .child(choices::height(c, Some(id), en, cx))
+        .child(choices::height(
+            c,
+            w.active,
+            choices::HeightTarget::Chart(c.number),
+            en,
+            cx,
+        ))
         .child(
             div()
                 .text_size(px(11.))
@@ -3347,7 +3353,7 @@ pub fn render(
                 )
                 .child(
                     action_group()
-                        .child(choices::speed(d.speed, en, cx))
+                        .child(choices::speed(d.speed, w.active, en, cx))
                         .child(button(
                             "loop",
                             if d.repeat {
@@ -3459,7 +3465,7 @@ pub fn render(
     }
     if let Some(draft) = &d.draft {
         return root
-            .child(add_chart::panel(d, draft, t, en, cx))
+            .child(add_chart::panel(d, draft, w.active, t, en, cx))
             .into_any_element();
     }
     // Separate the draft scroll from the per-document chart viewport. Reveal once

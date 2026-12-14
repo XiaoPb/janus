@@ -100,50 +100,103 @@ fn single_in(
     .into_any_element()
 }
 
-pub(super) fn height(c: &Chart, id: Option<usize>, en: bool, cx: &mut Cx<'_>) -> AnyElement {
-    const SIZES: [f32; 5] = [116., 132., 183., 210., 285.];
-    single(
-        trigger(
-            format!("chart-{id:?}-height"),
-            format!("{} {} px", if en { "Height" } else { "高度" }, c.height),
-            if en { "Chart height" } else { "图表高度" },
-        )
-        .accessibility_label(if en {
-            format!("Chart {} height: {} px", c.number, c.height)
-        } else {
-            format!("图 {} 高度：{} px", c.number, c.height)
-        }),
-        SIZES
-            .iter()
-            .map(|&v| (format!("{v} px"), v == c.height, false))
-            .collect(),
-        cx,
-        move |w, i| {
-            if let Some(c) = target(w, id) {
-                c.height = SIZES[i];
-            }
-        },
-    )
+// Resolve by chart number, not a transient vector index. A pending draft
+// confirmation must not mutate the chart after it has been committed.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum HeightTarget {
+    Draft(usize),
+    Chart(usize),
 }
-pub(super) fn speed(value: f64, en: bool, cx: &mut Cx<'_>) -> AnyElement {
+impl HeightTarget {
+    fn resolve(self, doc: &mut Document) -> Option<&mut Chart> {
+        match self {
+            Self::Draft(n) => doc.draft.as_mut().filter(|c| c.number == n),
+            Self::Chart(n) => doc.charts.iter_mut().find(|c| c.number == n),
+        }
+    }
+}
+
+pub(super) fn height(
+    c: &Chart,
+    tab: usize,
+    target: HeightTarget,
+    en: bool,
+    cx: &mut Cx<'_>,
+) -> AnyElement {
+    let title = if en { "Height" } else { "高度" };
+    let label = if en {
+        format!("Chart {} height: {} px", c.number, c.height)
+    } else {
+        format!("图 {} 高度：{} px", c.number, c.height)
+    };
+    div()
+        .flex_none()
+        .w(px(if en { 140. } else { 128. }))
+        .child(crate::pages::choice::select(
+            format!("plot-{tab}-{target:?}-height"),
+            label,
+            title,
+            Some(c.height as u16),
+            [116u16, 132, 183, 210, 285]
+                .into_iter()
+                .map(|v| (v, format!("{title} {v} px")))
+                .collect(),
+            move |app, value, _, _| {
+                let w = &mut app.plot_workspace;
+                if w.active != tab {
+                    return;
+                }
+                if let Some(chart) = w.current_mut().and_then(|doc| target.resolve(doc)) {
+                    chart.height = f32::from(value);
+                }
+            },
+            cx,
+        ))
+        .into_any_element()
+}
+
+pub(super) fn speed(value: f64, tab: usize, en: bool, cx: &mut Cx<'_>) -> AnyElement {
     const RATES: [f64; 3] = [0.5, 1., 2.];
-    single(
-        trigger(
-            "playback-rate".into(),
-            format!("{value}×"),
-            if en { "Playback speed" } else { "回放倍率" },
-        ),
-        RATES
-            .iter()
-            .map(|&v| (format!("{v}×"), v == value, false))
-            .collect(),
-        cx,
-        move |w, i| {
-            if let Some(d) = w.current_mut() {
-                d.speed = RATES[i];
-            }
-        },
-    )
+    let label = if en { "Playback speed" } else { "回放倍速" };
+    div()
+        .flex_none()
+        .w(px(86.))
+        .child(crate::pages::choice::select(
+            format!("plot-{tab}-playback-rate"),
+            label,
+            label,
+            RATES.iter().position(|&v| value == v),
+            RATES
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| (i, format!("{v}×")))
+                .collect(),
+            move |app, i, _, _| {
+                let w = &mut app.plot_workspace;
+                if w.active != tab {
+                    return;
+                }
+                if let Some(doc) = w.current_mut() {
+                    doc.speed = RATES[i];
+                }
+            },
+            cx,
+        ))
+        .into_any_element()
+}
+
+#[test]
+fn height_confirmation_survives_reorder_but_not_draft_commit() {
+    let mut doc = Document::build(Import::sample().parse().unwrap());
+    let second = HeightTarget::Chart(doc.charts[1].number);
+    doc.charts.remove(0);
+    second.resolve(&mut doc).unwrap().height = 210.;
+    assert_eq!(doc.charts[0].height, 210.);
+    assert!(doc.begin_chart());
+    let draft = HeightTarget::Draft(doc.draft.as_ref().unwrap().number);
+    draft.resolve(&mut doc).unwrap().assign(0);
+    assert!(doc.commit_chart());
+    assert!(draft.resolve(&mut doc).is_none());
 }
 pub(super) fn axis(
     d: &Document,

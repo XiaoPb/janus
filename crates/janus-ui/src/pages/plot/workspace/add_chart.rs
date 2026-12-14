@@ -4,6 +4,7 @@ use super::*;
 pub(super) fn panel(
     doc: &Document,
     draft: &Chart,
+    tab: usize,
     t: Tokens,
     en: bool,
     cx: &mut Cx<'_>,
@@ -35,7 +36,13 @@ pub(super) fn panel(
         row()
             .child(choices::channels(doc, draft, None, en, cx))
             .child(choices::axis(doc, draft, None, en, cx))
-            .child(choices::height(draft, None, en, cx))
+            .child(choices::height(
+                draft,
+                tab,
+                choices::HeightTarget::Draft(draft.number),
+                en,
+                cx,
+            ))
             .child(div().text_sm().child(if en {
                 "Visible window · Raw samples"
             } else {
