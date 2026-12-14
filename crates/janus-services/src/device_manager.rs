@@ -5,7 +5,19 @@
 //! [`DeviceEvent`]s. It never touches GPUI and never publishes events on its
 //! own: `AppService` pumps it and turns these events into [`crate::AppEvent`]s.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::mpsc::Receiver};
+
+const PACKET_BUDGET: usize = 32;
+type Subscriptions = (Receiver<DataPacket>, Receiver<TransportEvent>);
+
+fn subscribe_and_start(transport: &mut impl Transport) -> Result<Subscriptions, Error> {
+    // The reader can publish its first packet before open() returns.
+    let receivers = (transport.subscribe(), transport.subscribe_events());
+    transport
+        .open()
+        .map_err(|error| Error::Operation(error.to_string()))?;
+    Ok(receivers)
+}
 
 use janus_core::{ConnectParams, DeviceId, Direction, Error, SerialPortInfo};
 use janus_protocols::PlainTextProtocol;
@@ -25,7 +37,8 @@ struct DeviceHandle {
     transport: SerialTransport,
     protocol: PlainTextProtocol,
     packets: std::sync::mpsc::Receiver<DataPacket>,
-    transport_events: std::sync::mpsc::Receiver<TransportEvent>,
+    transport_events: Receiver<TransportEvent>,
+    terminal: Vec<DeviceEvent>,
 }
 
 /// Owns every connected device and the transports behind them.
@@ -68,12 +81,7 @@ impl DeviceManager {
             parity: params.parity,
             stop_bits: params.stop_bits,
         });
-        transport
-            .open()
-            .map_err(|error| Error::Operation(error.to_string()))?;
-
-        let packets = transport.subscribe();
-        let transport_events = transport.subscribe_events();
+        let (packets, transport_events) = subscribe_and_start(&mut transport)?;
         self.devices.insert(
             device_id,
             DeviceHandle {
@@ -81,6 +89,7 @@ impl DeviceManager {
                 protocol: PlainTextProtocol::default(),
                 packets,
                 transport_events,
+                terminal: Vec::new(),
             },
         );
         Ok(())
@@ -119,71 +128,95 @@ impl DeviceManager {
     /// `Disconnected`; pending partial text is flushed first so the terminal
     /// never loses the last line.
     pub fn drain(&mut self, device_id: DeviceId) -> Vec<DeviceEvent> {
-        let mut gone = false;
-        let mut out = {
-            let Some(handle) = self.devices.get_mut(&device_id) else {
-                return Vec::new();
-            };
-            let mut out = Vec::new();
-            const PACKET_BUDGET: usize = 32;
-            let mut count = 0;
-            for packet in handle.packets.try_iter().take(PACKET_BUDGET) {
-                match packet.direction {
-                    Direction::Tx => out.push(DeviceEvent::Text {
-                        line: String::from_utf8_lossy(&packet.payload).into_owned(),
-                        direction: Direction::Tx,
-                    }),
-                    Direction::Rx => {
-                        let lines = handle.protocol.feed(&packet.payload);
-                        out.extend(lines.into_iter().map(|line| DeviceEvent::Text {
-                            line: line.text,
-                            direction: Direction::Rx,
-                        }));
-                    }
-                }
-                count += 1;
-                out.push(DeviceEvent::Packet(packet));
-            }
-            // Never race a disconnect past data queued for the next pump.
-            if count == PACKET_BUDGET {
-                return out;
-            }
-
+        let Some(handle) = self.devices.get_mut(&device_id) else {
+            return Vec::new();
+        };
+        // Observe terminal signals BEFORE draining. L0 sends them after the last
+        // data packet. Serial read errors also end the reader even if L0 sends
+        // no explicit disconnect. Defer both signals until earlier packets drain.
+        if handle.terminal.is_empty() {
             let mut reason = None;
-            while let Ok(event) = handle.transport_events.try_recv() {
+            for event in handle.transport_events.try_iter().take(8) {
                 match event {
                     TransportEvent::Open => {}
                     TransportEvent::Disconnected { reason: why } => reason = Some(why),
                     TransportEvent::Error(error) => {
-                        out.push(DeviceEvent::Error(Error::Operation(error.to_string())));
+                        reason.get_or_insert_with(|| error.to_string());
+                        handle
+                            .terminal
+                            .push(DeviceEvent::Error(Error::Operation(error.to_string())));
                     }
                 }
             }
             if let Some(reason) = reason {
-                out.extend(
-                    handle
-                        .protocol
-                        .flush()
-                        .into_iter()
-                        .map(|line| DeviceEvent::Text {
-                            line: line.text,
-                            direction: Direction::Rx,
-                        }),
-                );
-                out.push(DeviceEvent::Disconnected { reason });
-                gone = true;
+                handle.terminal.push(DeviceEvent::Disconnected { reason });
             }
-            out
-        };
-
-        if gone {
-            // Closing the transport joins the reader thread; it has already
-            // stopped, so this does not block the caller for long.
+        }
+        let (mut out, count) = Self::drain_packets(handle);
+        if !handle.terminal.is_empty() && count < PACKET_BUDGET {
+            Self::flush(handle, &mut out);
+            let mut terminal = std::mem::take(&mut handle.terminal);
             if let Err(error) = self.disconnect(device_id) {
                 out.push(DeviceEvent::Error(error));
             }
+            out.append(&mut terminal);
         }
         out
+    }
+
+    fn drain_packets(handle: &mut DeviceHandle) -> (Vec<DeviceEvent>, usize) {
+        let mut out = Vec::new();
+        let mut count = 0;
+        for packet in handle.packets.try_iter().take(PACKET_BUDGET) {
+            match packet.direction {
+                Direction::Tx => out.push(DeviceEvent::Text {
+                    line: String::from_utf8_lossy(&packet.payload).into_owned(),
+                    direction: Direction::Tx,
+                }),
+                Direction::Rx => {
+                    let lines = handle.protocol.feed(&packet.payload);
+                    out.extend(lines.into_iter().map(|line| DeviceEvent::Text {
+                        line: line.text,
+                        direction: Direction::Rx,
+                    }));
+                }
+            }
+            count += 1;
+            out.push(DeviceEvent::Packet(packet));
+        }
+        (out, count)
+    }
+
+    fn flush(handle: &mut DeviceHandle, out: &mut Vec<DeviceEvent>) {
+        out.extend(
+            handle
+                .protocol
+                .flush()
+                .into_iter()
+                .map(|line| DeviceEvent::Text {
+                    line: line.text,
+                    direction: Direction::Rx,
+                }),
+        );
+    }
+
+    /// Join the reader first. A synchronous user close drains at most one
+    /// budget and reports any discarded tail rather than hanging the UI.
+    pub(crate) fn close_with_tail(&mut self, id: DeviceId) -> Result<Vec<DeviceEvent>, Error> {
+        let mut handle = self.devices.remove(&id).ok_or(Error::DeviceNotFound(id))?;
+        handle
+            .transport
+            .close()
+            .map_err(|e| Error::Operation(e.to_string()))?;
+        let (mut events, _) = Self::drain_packets(&mut handle);
+        if handle.packets.try_recv().is_ok() {
+            events.push(DeviceEvent::Error(Error::Operation(
+                "serial close: pending packets discarded after 32-packet budget".into(),
+            )));
+        } else {
+            Self::flush(&mut handle, &mut events);
+        }
+        Ok(events)
     }
 
     /// Disconnects every device, used when the service shuts down.
@@ -205,5 +238,112 @@ impl DeviceManager {
         self.devices
             .get(&device_id)
             .map(|handle| handle.transport.stats())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use janus_transports::TransportError;
+    use std::{sync::mpsc, time::Instant};
+
+    fn packet(payload: &[u8]) -> DataPacket {
+        DataPacket {
+            timestamp: Instant::now(),
+            direction: Direction::Rx,
+            payload: payload.to_vec(),
+        }
+    }
+
+    #[derive(Default)]
+    struct EarlyReader(std::cell::RefCell<Option<mpsc::Sender<DataPacket>>>);
+    impl Transport for EarlyReader {
+        fn open(&mut self) -> Result<(), TransportError> {
+            if let Some(sender) = &*self.0.borrow() {
+                sender.send(packet(b"first")).unwrap();
+            }
+            Ok(())
+        }
+        fn subscribe(&self) -> Receiver<DataPacket> {
+            let (tx, rx) = mpsc::channel();
+            self.0.replace(Some(tx));
+            rx
+        }
+        fn subscribe_events(&self) -> Receiver<TransportEvent> {
+            mpsc::channel().1
+        }
+        fn close(&mut self) -> Result<(), TransportError> {
+            Ok(())
+        }
+        fn send(&mut self, _: &[u8]) -> Result<(), TransportError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn capture_packet_published_inside_open() {
+        let (rx, _) = subscribe_and_start(&mut EarlyReader::default()).unwrap();
+        assert_eq!(rx.try_recv().unwrap().payload, b"first");
+    }
+
+    fn fixture() -> (
+        DeviceManager,
+        mpsc::Sender<DataPacket>,
+        mpsc::Sender<TransportEvent>,
+    ) {
+        let (tx, packets) = mpsc::channel();
+        let (events, transport_events) = mpsc::channel();
+        let mut manager = DeviceManager::new();
+        manager.devices.insert(
+            1,
+            DeviceHandle {
+                transport: SerialTransport::new(SerialConfig::default()),
+                packets,
+                transport_events,
+                protocol: PlainTextProtocol::default(),
+                terminal: vec![],
+            },
+        );
+        (manager, tx, events)
+    }
+
+    #[test]
+    fn end_of_reader_waits_for_queued_packets_then_flushes_once() {
+        let (mut manager, tx, events) = fixture();
+        for _ in 0..PACKET_BUDGET {
+            tx.send(packet(b"x\n")).unwrap();
+        }
+        tx.send(packet(b"last")).unwrap();
+        events
+            .send(TransportEvent::Error(TransportError::Operation(
+                "read".into(),
+            )))
+            .unwrap();
+        let first = manager.drain(1);
+        assert_eq!(
+            first
+                .iter()
+                .filter(|e| matches!(e, DeviceEvent::Packet(_)))
+                .count(),
+            PACKET_BUDGET
+        );
+        assert!(manager.is_connected(1));
+        let last = manager.drain(1);
+        assert!(
+            matches!(&last[..],[DeviceEvent::Packet(_), DeviceEvent::Text{line,..},DeviceEvent::Error(_),DeviceEvent::Disconnected{..}] if line=="last")
+        );
+        assert!(!manager.is_connected(1));
+        assert!(manager.drain(1).is_empty());
+    }
+
+    #[test]
+    fn user_close_reports_an_over_budget_tail() {
+        let (mut manager, tx, _) = fixture();
+        for _ in 0..=PACKET_BUDGET {
+            tx.send(packet(b"x\n")).unwrap();
+        }
+        let events = manager.close_with_tail(1).unwrap();
+        assert!(matches!(events.last(), Some(DeviceEvent::Error(_))));
+        assert!(!manager.is_connected(1));
     }
 }

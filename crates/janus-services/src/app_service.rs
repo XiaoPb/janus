@@ -110,6 +110,7 @@ impl SerialStream {
         device_id: DeviceId,
         generation: u64,
         bus: &EventBus,
+        pipeline: &mut PlotPipeline,
     ) {
         let mut bytes = packet.payload.as_slice();
         if packet.direction != Direction::Rx || bytes.is_empty() {
@@ -142,6 +143,7 @@ impl SerialStream {
                 .as_secs_f64()
                 .max(self.last_ts.next_up());
             self.last_ts = ts;
+            pipeline.push_serial(device_id, generation, &channel, PlotSample { ts, value });
             bus.publish(AppEvent::PlotPoint {
                 device_id,
                 channel,
@@ -321,6 +323,20 @@ impl AppService {
     }
 
     pub fn disconnect(&mut self, device_id: DeviceId) -> Result<(), Error> {
+        if self.mode == ServiceMode::Hardware {
+            let result = self.devices.close_with_tail(device_id).map(|events| {
+                for event in events {
+                    self.handle_device_event(device_id, event);
+                }
+            });
+            self.handle_device_event(
+                device_id,
+                DeviceEvent::Disconnected {
+                    reason: "disconnected by user".to_owned(),
+                },
+            );
+            return result;
+        }
         let connection = self
             .connections
             .remove(&device_id)
@@ -333,9 +349,6 @@ impl AppService {
         {
             stop.store(true, Ordering::Release);
             let _ = worker.join();
-        }
-        if self.mode == ServiceMode::Hardware {
-            self.devices.disconnect(device_id)?;
         }
         self.event_bus.publish(AppEvent::Disconnected {
             device_id,
@@ -397,6 +410,7 @@ impl AppService {
             .ok_or(Error::DeviceNotFound(device_id))?;
         if let Connection::Hardware { stream, .. } = connection {
             stream.reset();
+            self.pipeline.remove_serial(device_id);
         }
         Ok(connection.generation().fetch_add(1, Ordering::AcqRel) + 1)
     }
@@ -430,6 +444,7 @@ impl AppService {
                     device_id,
                     generation.load(Ordering::Acquire),
                     &self.event_bus,
+                    &mut self.pipeline,
                 );
                 self.event_bus.publish(AppEvent::FrameReceived {
                     device_id,
@@ -456,6 +471,7 @@ impl AppService {
             }
             DeviceEvent::Disconnected { reason } => {
                 self.connections.remove(&device_id);
+                self.pipeline.remove_serial(device_id);
                 self.event_bus
                     .publish(AppEvent::Disconnected { device_id, reason });
                 self.event_bus.publish(AppEvent::Status {
@@ -876,5 +892,51 @@ mod serial_tests {
             })
             .collect();
         assert_eq!(points, [(1, gen1, 2.), (1, gen2, 5.), (2, 0, 7.)]);
+    }
+
+    #[test]
+    fn serial_retention_is_session_keyed_bounded_and_cleared() {
+        let mut app = AppService::with_mode(ServiceMode::Hardware);
+        attach(&mut app, 1);
+        attach(&mut app, 10);
+        app.handle_device_event(10, packet(b"temp=100\n"));
+        app.handle_device_event(1, packet(b"temp=21\nhumidity=70\n"));
+        for i in 0..63 {
+            app.handle_device_event(1, packet(format!("key{i}=1\n").as_bytes()));
+        }
+        assert_eq!(app.pipeline().dropped(), 1);
+        assert_eq!(app.pipeline().channel_count(), 65);
+        assert_eq!(
+            app.pipeline()
+                .latest("serial/1/plain/0/temp")
+                .unwrap()
+                .value,
+            21.
+        );
+        assert_eq!(
+            app.pipeline()
+                .latest("serial/1/plain/0/humidity")
+                .unwrap()
+                .value,
+            70.
+        );
+        app.bind_plot_key(1, "temp").unwrap();
+        assert_eq!(app.pipeline().channel_count(), 1);
+        app.handle_device_event(1, packet(b"temp=22\nhumidity=71\n"));
+        assert_eq!(
+            app.pipeline()
+                .latest("serial/1/plain/1/temp")
+                .unwrap()
+                .value,
+            22.
+        );
+        app.handle_device_event(
+            1,
+            DeviceEvent::Disconnected {
+                reason: "end".into(),
+            },
+        );
+        app.handle_device_event(1, packet(b"temp=88\n"));
+        assert_eq!(app.pipeline().channels(), vec!["serial/10/plain/0/temp"]);
     }
 }

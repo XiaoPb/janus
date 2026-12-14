@@ -116,7 +116,7 @@ impl PlotPipeline {
         self.capacity
     }
 
-    /// Samples received for an unknown or cleared (older generation) channel.
+    /// Samples rejected due to non-finite values or the serial field limit.
     pub fn dropped(&self) -> u64 {
         self.dropped
     }
@@ -137,6 +137,38 @@ impl PlotPipeline {
 
     pub fn total_samples(&self) -> usize {
         self.channels.values().map(PlotChannel::len).sum()
+    }
+
+    /// Plain-text session keys include the generation to isolate rebinding.
+    /// Refuse extra names instead of evicting an active stream. This is a
+    /// retention limit only: L2 still publishes every valid decoded sample.
+    pub(crate) fn push_serial(
+        &mut self,
+        id: janus_core::DeviceId,
+        generation: u64,
+        field: &str,
+        sample: PlotSample,
+    ) {
+        const MAX_FIELDS: usize = 64;
+        let prefix = format!("serial/{id}/plain/{generation}/");
+        let key = format!("{prefix}{field}");
+        if !self.channels.contains_key(&key)
+            && self
+                .channels
+                .keys()
+                .filter(|k| k.starts_with(&prefix))
+                .count()
+                >= MAX_FIELDS
+        {
+            self.dropped = self.dropped.saturating_add(1);
+            return;
+        }
+        self.push(&key, sample);
+    }
+
+    pub(crate) fn remove_serial(&mut self, id: janus_core::DeviceId) {
+        let prefix = format!("serial/{id}/");
+        self.retain(|name| !name.starts_with(&prefix));
     }
 
     /// Appends a sample. Returns `false` when the value is not finite, in which
