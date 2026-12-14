@@ -9,7 +9,7 @@ members = [
     "crates/janus-ui",
 ]
 default-members = ["crates/janus-ui"]
-exclude = ["third_party/gh-uprotocol"]
+exclude = ["third_party/gh-uprotocol", "third_party/protocol_rust"]
 
 [workspace.package]
 version = "0.1.0"

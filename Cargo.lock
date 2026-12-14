@@ -2102,6 +2102,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gh-rpc"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "rpc",
+ "serde",
+ "tokio",
+]
+
+[[package]]
 name = "gh-uprotocol"
 version = "0.1.0"
 dependencies = [
@@ -3789,8 +3799,10 @@ dependencies = [
 name = "janus-protocols"
 version = "0.1.0"
 dependencies = [
+ "gh-rpc",
  "gh-uprotocol",
  "regex",
+ "rpc",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -6050,6 +6062,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "rpc"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.13.2",
+ "log",
+ "tokio",
 ]
 
 [[package]]

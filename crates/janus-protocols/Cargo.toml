@@ -8,9 +8,12 @@ license.workspace = true
 [features]
 # Emergency fallback to the pre-vendor Janus frame adapter.
 gh3220-pre-vendor = []
+gh-rpc-pre-vendor = []
 
 [dependencies]
 gh-uprotocol = { path = "../../third_party/gh-uprotocol", version = "=0.1.0" }
+legacy-rpc = { package = "rpc", path = "../../third_party/protocol_rust/rpc", version = "=0.1.0" }
+legacy-gh-rpc = { package = "gh-rpc", path = "../../third_party/protocol_rust/gh-rpc", version = "=0.1.0" }
 serde_json.workspace = true
 regex = "1"
 serde_yaml = "0.9"
