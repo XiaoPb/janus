@@ -308,7 +308,11 @@ impl Form {
         let form = self.clone();
         ParameterSelect {
             id: format!("profile-{:?}-{key:?}", self.field.entity_id()),
-            session: self.session,
+            session: self
+                .session
+                .map(|(id, epoch)| (id, epoch, Some(Panel::Config))),
+            compact: None,
+            placeholder: None,
             busy: self.busy,
             en: self.en,
             confirm: Box::new(move |i, app, w, cx| form.apply(key, i, app, w, cx)),
@@ -321,53 +325,56 @@ impl Form {
     }
 }
 
-// Staged GATT choices edit the open draft only. Keep the live GATT
-// commands in selector() on their existing action path.
+/// Typed, single-value actions only. Never route a command, a subscription
+/// transaction, or an action from an obsolete session through a Select event.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn ble_mode(
+pub(super) fn session_select(
     s: &Session,
+    panel: Option<Panel>,
     key: &str,
     label: &str,
     value: String,
     options: Vec<(String, Action)>,
     blocked: bool,
     en: bool,
+    compact: Option<(f32, f32)>,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
-    let (id, epoch) = (s.id, s.epoch);
+    let (id, epoch, kind) = (s.id, s.epoch, s.kind);
     let (values, actions): (Vec<_>, Vec<_>) = options.into_iter().unzip();
+    let element_id = if matches!(key, "ending" | "format") {
+        format!("terminal-{id}-{key}")
+    } else {
+        format!("terminal-{id}-{key}-{}", panel.is_some())
+    };
     ParameterSelect {
-        id: format!("terminal-{id}-{key}-true"),
-        session: Some((id, epoch)),
-        busy: blocked || !s.online || s.config_epoch != epoch,
+        id: element_id,
+        session: Some((id, epoch, panel)),
+        compact,
+        placeholder: Some(value.clone()),
+        busy: blocked
+            || s.panel != panel
+            || (panel == Some(Panel::Config) && s.config_epoch != epoch),
         en,
-        label: label.to_string(),
+        label: label.to_owned(),
         current: values.iter().position(|v| v == &value),
         values,
         view: cx.entity().downgrade(),
         confirm: Box::new(move |index, app, w, cx| {
             let ui = &mut app.devices_ui;
-            if ui.active_tab("ble") != Some(id) {
+            if ui.active_tab(kind) != Some(id) {
                 return;
             }
             let Some(s) = ui.mock.sessions.get_mut(&id) else {
                 return;
             };
-            if !s.native_ble()
-                || s.panel != Some(Panel::Config)
-                || !s.online
-                || s.epoch != epoch
-                || s.config_epoch != epoch
-            {
-                return;
-            }
             let Some(&action) = actions.get(index) else {
                 return;
             };
-            if !can_stage(action, s.route, s.notify) {
+            if !can_choose(s, epoch, panel, action) {
                 return;
             }
-            if s.discard {
+            if panel == Some(Panel::Config) && s.discard {
                 s.discard = false;
                 s.config_error = "";
             }
@@ -376,6 +383,33 @@ pub(super) fn ble_mode(
         }),
     }
     .into_any_element()
+}
+
+fn can_choose(s: &Session, epoch: u64, panel: Option<Panel>, action: Action) -> bool {
+    if s.epoch != epoch || s.panel != panel {
+        return false;
+    }
+    match (panel, action) {
+        (Some(Panel::Config), _) => {
+            s.online
+                && s.native_ble()
+                && s.config_epoch == epoch
+                && can_stage(action, s.route, s.notify)
+        }
+        (None, Action::Format(_) | Action::Display(_)) => true,
+        (None, Action::Eol(i)) => i < 4 && !s.send_hex,
+        (None, Action::Peer(i)) => s.peer_connected(i) && i != s.route,
+        (None | Some(Panel::Gatt), Action::Instance(i)) => {
+            s.native_ble() && s.online && matches!(i, 1 | 2) && i != s.route
+        }
+        (None | Some(Panel::Gatt), Action::SetWrite(_)) => {
+            s.native_ble() && s.online && matches!(s.route, 1 | 2)
+        }
+        (None | Some(Panel::Gatt), Action::SetRx(_)) => s.native_ble() && s.online && !s.notify,
+        (None | Some(Panel::Subscriptions), Action::RequestQos(q))
+        | (None, Action::PublishQos(q)) => s.kind == "mqtt" && s.online && q <= 2,
+        _ => false,
+    }
 }
 
 fn can_stage(action: Action, route: usize, notify: bool) -> bool {
@@ -389,7 +423,9 @@ type Confirm = Box<dyn Fn(usize, &mut JanusApp, &mut Window, &mut Cx<'_>)>;
 #[derive(IntoElement)]
 struct ParameterSelect {
     id: String,
-    session: Option<(u64, u64)>,
+    compact: Option<(f32, f32)>,
+    placeholder: Option<String>,
+    session: Option<(u64, u64, Option<Panel>)>,
     en: bool,
     busy: bool,
     confirm: Confirm,
@@ -403,6 +439,8 @@ impl RenderOnce for ParameterSelect {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let Self {
             id,
+            compact,
+            placeholder,
             session,
             en,
             busy,
@@ -412,7 +450,8 @@ impl RenderOnce for ParameterSelect {
             current,
             view,
         } = self;
-        let placeholder = if en { "Custom" } else { "自定义" };
+        let placeholder =
+            placeholder.unwrap_or_else(|| if en { "Custom" } else { "自定义" }.to_owned());
         let search = if en { "Search" } else { "搜索" };
         let selected = current.and_then(|i| values.get(i)).cloned();
         // Rebuild only when the delegate changes (locale, epoch or 5-bit stop options).
@@ -444,23 +483,81 @@ impl RenderOnce for ParameterSelect {
                 s.set_selected_index(current.map(IndexPath::new), window, cx)
             });
         }
-        div().w_full().h(px(34.)).flex_none().child(
-            Select::new(&state)
-                .id(id)
-                .w_full()
-                .h(px(34.))
-                .disabled(busy)
-                .accessibility_label(label)
-                .placeholder(placeholder)
-                .search_placeholder(search)
-                .menu_max_h(px(244.)),
-        )
+        let mut wrapper = div().flex_none();
+        let mut select = Select::new(&state)
+            .id(id.clone())
+            .w_full()
+            .disabled(busy)
+            .accessibility_label(label.clone())
+            .placeholder(placeholder)
+            .search_placeholder(search)
+            .menu_max_h(px(244.));
+        if let Some((width, height)) = compact {
+            wrapper = wrapper.w(px(width)).h(px(height));
+            select = select.small().h(px(height)).menu_width(px(width.max(112.)));
+        } else {
+            wrapper = wrapper.w_full().h(px(34.));
+            select = select.h(px(34.));
+        }
+        let wrapper = wrapper.child(select);
+        if compact.is_some() || busy {
+            return wrapper
+                .id(format!("{id}-wrapper"))
+                .tooltip(move |w, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(w, cx)
+                })
+                .into_any_element();
+        }
+        wrapper.into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn terminal_select_guards_the_original_surface_and_dependencies() {
+        let mut s = Session::new(1, "ble", 0);
+        assert!(can_choose(&s, 1, None, Action::Instance(1)));
+        assert!(!can_choose(&s, 1, None, Action::SetWrite(true)));
+        assert!(!can_choose(&s, 1, None, Action::Instance(3)));
+        s.route = 1;
+        s.panel = Some(Panel::Gatt);
+        assert!(!can_choose(&s, 1, None, Action::Instance(2)));
+        assert!(can_choose(&s, 1, s.panel, Action::SetWrite(true)));
+        assert!(!can_choose(&s, 2, s.panel, Action::SetWrite(true)));
+        s.notify = true;
+        assert!(!can_choose(&s, 1, s.panel, Action::SetRx(true)));
+        assert!(!can_choose(&s, 1, s.panel, Action::Notify));
+        s.panel = Some(Panel::Config);
+        assert!(can_choose(&s, 1, s.panel, Action::StageCommand(true)));
+        assert!(!can_choose(&s, 1, s.panel, Action::SetWrite(true)));
+        s.config_epoch = 0;
+        assert!(!can_choose(&s, 1, s.panel, Action::StageCommand(true)));
+    }
+
+    #[test]
+    fn choices_do_not_send_subscribe_or_retarget_disconnected_peers() {
+        let mut s = Session::new(2, "mqtt", 0);
+        assert!(can_choose(&s, 1, None, Action::PublishQos(2)));
+        assert!(!can_choose(&s, 1, None, Action::PublishQos(3)));
+        assert!(!can_choose(&s, 1, None, Action::Send));
+        assert!(can_choose(&s, 1, None, Action::Eol(3)));
+        s.send_hex = true;
+        assert!(!can_choose(&s, 1, None, Action::Eol(1)));
+        assert!(can_choose(&s, 1, None, Action::Format(false)));
+        s.panel = Some(Panel::Subscriptions);
+        assert!(can_choose(&s, 1, s.panel, Action::RequestQos(1)));
+        assert!(!can_choose(&s, 1, s.panel, Action::PublishQos(1)));
+        assert!(!can_choose(&s, 1, s.panel, Action::Subscribe));
+        let mut tcp = Session::new(3, "tcp", 1);
+        assert!(can_choose(&tcp, 1, None, Action::Peer(1)));
+        tcp.select_peer(1);
+        tcp.close_selected_peer();
+        assert!(!can_choose(&tcp, 1, None, Action::Peer(1)));
+        assert!(can_choose(&tcp, 1, None, Action::Peer(2)));
+    }
+
     #[test]
     fn ble_select_can_stage_only_allowed_draft_values() {
         for on in [false, true] {

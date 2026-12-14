@@ -6,15 +6,14 @@ use super::recording::Phase;
 use crate::components::app_icon::{Icon, IconId};
 use crate::{JanusApp, ui::Tokens};
 use gpui_kit::{
-    Anchor, AnyElement, AppContext, Context, Div, Entity, FocusHandle, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, StatefulInteractiveElement, Styled, Window,
+    AnyElement, AppContext, Context, Div, Entity, FocusHandle, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, StatefulInteractiveElement, Styled, Window,
     base::input::{InputEvent, InputState, TextareaState},
     component::{
         Disableable, Sizable,
         button::{Button, ButtonVariant, ButtonVariants},
         checkbox::Checkbox,
         input::{Input, Textarea},
-        menu::{DropdownMenu, PopupMenuItem},
     },
     div, px, rgb,
 };
@@ -1751,7 +1750,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                     .items_end()
                     .child(profile_form::field(
                         &format!("{rx}   RX"),
-                        selector(s, Field::Rx, en, cx),
+                        panel_selector(s, Field::Rx, en, cx),
                     ))
                     .child(
                         b(
@@ -1771,11 +1770,11 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                 profile_form::row()
                     .child(profile_form::field(
                         &format!("{tx}   TX"),
-                        selector(s, Field::Route, en, cx),
+                        panel_selector(s, Field::Route, en, cx),
                     ))
                     .child(profile_form::field(
                         if en { "Write mode" } else { "写入方式" },
-                        selector(s, Field::Write, en, cx),
+                        panel_selector(s, Field::Write, en, cx),
                     )),
             )
             .child(text(
@@ -1832,7 +1831,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
             .child(Input::new(&f.filter).aria_label(tr(en, "订阅过滤器")))
             .child(
                 line()
-                    .child(selector(s, Field::Request, en, cx))
+                    .child(panel_selector(s, Field::Request, en, cx))
                     .child(b(
                         Action::Subscribe,
                         if f.tools.editing.is_some() {
@@ -2094,7 +2093,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                         profile_form::row()
                             .child(profile_form::field(
                                 if en { "Write mode" } else { "写入方式" },
-                                selector(s, Field::StageWrite(f.tools.command), en, cx),
+                                panel_selector(s, Field::StageWrite(f.tools.command), en, cx),
                             ))
                             .child(profile_form::field(
                                 if en {
@@ -2102,7 +2101,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                                 } else {
                                     "通知方式"
                                 },
-                                selector(s, Field::StageRx(f.tools.indicate), en, cx),
+                                panel_selector(s, Field::StageRx(f.tools.indicate), en, cx),
                             )),
                     ),
                 "mqtt" => section
@@ -2481,10 +2480,21 @@ enum Field {
     Publish,
 }
 
-// Use the kit popup just like the composer. Terminal changes also need a
-// Window and the originating epoch/panel for action dispatch.
+// The covered terminal and its dialog may contain the same field. Keep
+// separate state and require the originating surface to still be active.
 fn selector(s: &Session, field: Field, en: bool, cx: &mut Cx<'_>) -> AnyElement {
-    let (id, epoch, panel) = (s.id, s.epoch, s.panel);
+    session_choice(s, field, None, en, cx)
+}
+fn panel_selector(s: &Session, field: Field, en: bool, cx: &mut Cx<'_>) -> AnyElement {
+    session_choice(s, field, s.panel, en, cx)
+}
+fn session_choice(
+    s: &Session,
+    field: Field,
+    panel: Option<Panel>,
+    en: bool,
+    cx: &mut Cx<'_>,
+) -> AnyElement {
     let (key, label, value, blocked, options): (_, _, String, _, Vec<(String, Action)>) =
         match field {
             Field::Route => (
@@ -2598,58 +2608,18 @@ fn selector(s: &Session, field: Field, en: bool, cx: &mut Cx<'_>) -> AnyElement 
                 )
             }
         };
-    if matches!(field, Field::StageWrite(_) | Field::StageRx(_)) {
-        return profile_form::ble_mode(s, key, label, value, options, blocked, en, cx);
-    }
-    let button = Button::new(format!("terminal-{id}-{key}-{}", panel.is_some()))
-        .small()
-        .h(px(28.))
-        .accessibility_label(format!("{label}: {value}"))
-        .tooltip(label)
-        .label(value.clone())
-        .child(Icon::new(IconId::Expand).size(px(14.)));
-    let button = if matches!(panel, Some(Panel::Config | Panel::Gatt)) {
-        button.w_full().h(px(34.)).justify_between()
-    } else {
-        button
+    let compact = match (panel, field) {
+        (Some(Panel::Gatt | Panel::Config), _) => None,
+        (_, Field::Route) => Some((180., 28.)),
+        (_, Field::Display) => Some((82., 28.)),
+        _ => Some((118., 28.)),
     };
-    if blocked {
-        return button.disabled(true).into_any_element();
-    }
-    let view = cx.entity().downgrade();
-    button
-        .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
-            for (name, act) in &options {
-                let view = view.clone();
-                let act = *act;
-                let selected = name == &value;
-                menu = menu.item(PopupMenuItem::new(name.clone()).checked(selected).on_click(
-                    move |_, w, cx| {
-                        if selected {
-                            return;
-                        }
-                        let _ = view.update(cx, |app, cx| {
-                            if app
-                                .devices_ui
-                                .mock
-                                .sessions
-                                .get(&id)
-                                .is_some_and(|s| s.panel == panel)
-                            {
-                                app.devices_ui.action(id, epoch, act, w, cx);
-                                cx.notify();
-                            }
-                        });
-                    },
-                ));
-            }
-            menu
-        })
-        .into_any_element()
+    profile_form::session_select(
+        s, panel, key, label, value, options, blocked, en, compact, cx,
+    )
 }
 
 fn send_selector(s: &Session, lh: f32, endings: bool, en: bool, cx: &mut Cx<'_>) -> AnyElement {
-    let (id, epoch) = (s.id, s.epoch);
     let (key, label, values, current) = if endings {
         (
             "ending",
@@ -2669,53 +2639,45 @@ fn send_selector(s: &Session, lh: f32, endings: bool, en: bool, cx: &mut Cx<'_>)
             usize::from(s.send_hex),
         )
     };
-    let button = Button::new(format!("terminal-{id}-{key}"))
-        .small()
-        .h(px(composer_height(lh, 1)));
-    if endings && s.send_hex {
-        let hint = if en {
+    // HEX temporarily suppresses EOL without mutating the remembered text choice.
+    let blocked = endings && s.send_hex;
+    let label = if blocked {
+        if en {
             "HEX sends exact bytes without a line ending"
         } else {
             "HEX 按字节发送，不追加行尾"
-        };
-        return button
-            .disabled(true)
-            .label(values[0])
-            .accessibility_label(hint)
-            .tooltip(hint)
-            .into_any_element();
-    }
-    let view = cx.entity().downgrade();
-    button
-        .label(values[current])
-        .child(Icon::new(IconId::Expand).size(px(14.)))
-        .accessibility_label(format!("{label}: {}", values[current]))
-        .tooltip(label)
-        .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
-            for (i, &name) in values.iter().enumerate() {
-                let view = view.clone();
-                menu = menu.item(PopupMenuItem::new(name).checked(current == i).on_click(
-                    move |_, w, cx| {
-                        let _ = view.update(cx, |app, cx| {
-                            app.devices_ui.action(
-                                id,
-                                epoch,
-                                if endings {
-                                    Action::Eol(i)
-                                } else {
-                                    Action::Format(i == 1)
-                                },
-                                w,
-                                cx,
-                            );
-                            cx.notify()
-                        });
-                    },
-                ));
-            }
-            menu
+        }
+    } else {
+        label
+    };
+    let value = values[if blocked { 0 } else { current }].to_string();
+    let options = values
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| {
+            (
+                name.to_owned(),
+                if endings {
+                    Action::Eol(i)
+                } else {
+                    Action::Format(i == 1)
+                },
+            )
         })
-        .into_any_element()
+        .collect();
+    let width = if endings { 86. } else { 78. };
+    profile_form::session_select(
+        s,
+        None,
+        key,
+        label,
+        value,
+        options,
+        blocked,
+        en,
+        Some((width, composer_height(lh, 1))),
+        cx,
+    )
 }
 #[path = "live_log.rs"]
 mod live_log;
