@@ -272,3 +272,117 @@ fn check(cancel: &AtomicBool) -> io::Result<()> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufWriter, Cursor, Write};
+    fn config() -> CsvConfig {
+        CsvConfig {
+            skip: 0,
+            time: None,
+            columns: vec![],
+        }
+    }
+    #[test]
+    fn quoted_projection_seek_and_pacing() {
+        let src = "\u{feff}messy \"info\r\nt,\"a,b\",\"q\"\"x\",memo\r\n1.5,,NaN,\"abc\r\ndef\"\r\n2,3,4,x";
+        let mut r = CsvReplay::new(
+            BufReader::with_capacity(1, Cursor::new(src)),
+            CsvConfig {
+                skip: 1,
+                time: Some(0),
+                columns: vec![2, 1],
+            },
+        )
+        .unwrap();
+        assert_eq!(r.headers(), ["t", "a,b", "q\"x", "memo"]);
+        let a = r.next_row().unwrap().unwrap();
+        assert_eq!(a.values, [Cell::Invalid, Cell::Missing]);
+        let b = r.next_row().unwrap().unwrap();
+        assert_eq!(b.values, [Cell::Value(4.), Cell::Value(3.)]);
+        assert_eq!(b.delay_from(&a, 2.).unwrap(), Duration::from_millis(250));
+        assert!(b.delay_from(&a, 0.).is_err());
+        assert!(r.next_row().unwrap().is_none());
+        r.seek_row(1, &AtomicBool::new(false)).unwrap();
+        assert_eq!(r.next_row().unwrap(), Some(b));
+    }
+    #[test]
+    fn limits_and_invalid_inputs() {
+        for s in [
+            "a,".repeat(COLS),
+            "x".repeat(FIELD + 1),
+            "x,".repeat(RECORD),
+            "\"a\"b".into(),
+            "\"a".into(),
+        ] {
+            assert!(CsvReplay::new(Cursor::new(s), config()).is_err());
+        }
+        for columns in [vec![1, 1], vec![0], vec![2]] {
+            assert!(
+                CsvReplay::new(
+                    Cursor::new("t,a"),
+                    CsvConfig {
+                        time: Some(0),
+                        columns,
+                        ..config()
+                    }
+                )
+                .is_err()
+            );
+        }
+        for tail in ["1,2", "3", "NaN,2", "3,\"oops"] {
+            let mut r = CsvReplay::new(
+                Cursor::new(format!("t,v\n2,1\n{tail}")),
+                CsvConfig {
+                    time: Some(0),
+                    ..config()
+                },
+            )
+            .unwrap();
+            r.next_row().unwrap();
+            assert!(r.next_row().is_err());
+            assert!(r.next_row().is_err());
+            r.rewind().unwrap();
+            assert_eq!(r.next_row().unwrap().unwrap().index, 0);
+        }
+    }
+    #[test]
+    fn large_local_file_streams_past_preview_budget() -> io::Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "janus-replay-{}-{}.csv",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut w = BufWriter::new(File::create_new(&path)?);
+        struct Temp(std::path::PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let temp = Temp(path);
+        writeln!(w, "a,b")?;
+        for i in 0..120000 {
+            writeln!(w, "{i},-12.25")?;
+        }
+        w.flush()?;
+        drop(w);
+        assert!(crate::read_csv_preview(&temp.0).is_err());
+        let mut r = CsvReplay::open(&temp.0, config())?;
+        assert_eq!(
+            r.seek_row(100, &AtomicBool::new(true)).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(r.next_row()?.unwrap().index, 0);
+        r.seek_row(119999, &AtomicBool::new(false))?;
+        let row = r.next_row()?.unwrap();
+        assert_eq!(row.time, 119999.);
+        assert_eq!(row.values, [Cell::Value(119999.), Cell::Value(-12.25)]);
+        assert!(r.next_row()?.is_none());
+        Ok(())
+    }
+}
