@@ -94,6 +94,7 @@ pub struct JanusApp {
     plot_y_error: Option<String>,
     /// Sidebar collapsed state
     layout_probe: Option<state::layout::LayoutProbe>,
+    material_report_pending: bool,
     rail: state::navigation::Rail,
     input: state::shell_input::ShellInput,
     preferences: pages::settings::Preferences,
@@ -289,6 +290,7 @@ impl JanusApp {
             plot_y_max_input: cx.new(|cx| InputState::new(window, cx).placeholder("max")),
             plot_y_error: None,
             layout_probe: None,
+            material_report_pending: false,
             rail: Default::default(),
             input: state::shell_input::ShellInput::new(window, cx),
             preferences,
@@ -888,6 +890,19 @@ impl Render for JanusApp {
                 &tokens,
                 self.theme == ThemeMode::Dark,
             );
+        }
+        // A callback registered while staging can run before this render.
+        // Snapshot only after sync, then signal capture on the following frame.
+        if std::mem::take(&mut self.material_report_pending) {
+            let values = self.preferences.appearance_for(self.route);
+            let resolution = self.preferences.backdrop.current(values.material, values.contrast);
+            let size = window.viewport_size();
+            let report = format!(
+                "JANUS_MATERIAL mode={:?} high={} native_acrylic={} width={} height={} dpi_scale={} {resolution:?}",
+                self.theme, values.contrast, values.native_acrylic, f32::from(size.width),
+                f32::from(size.height), window.scale_factor()
+            );
+            window.on_next_frame(move |_, _| eprintln!("{report}"));
         }
         let applied = self.preferences.applied();
         self.plot_workspace.set_new_document_defaults(

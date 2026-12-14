@@ -144,20 +144,7 @@ pub(crate) fn stage(
         Fixture::Material(index, high, legacy) => {
             app.goto(Route::Settings);
             let ready = app.preferences.stage_material(index, high, legacy);
-            let view = cx.entity().downgrade();
-            window.on_next_frame(move |window, cx| {
-                let _ = view.update(cx, |model, _| {
-                    let prefs = &model.preferences;
-                    let values = prefs.appearance_for(model.route);
-                    let resolution = prefs.backdrop.current(values.material, values.contrast);
-                    let size = window.viewport_size();
-                    eprintln!(
-                        "JANUS_MATERIAL mode={:?} high={} native_acrylic={} width={} height={} dpi_scale={} {resolution:?}",
-                        model.theme, values.contrast, values.native_acrylic, f32::from(size.width),
-                        f32::from(size.height), window.scale_factor()
-                    );
-                });
-            });
+            app.material_report_pending = ready;
             ready
         }
         Fixture::Setting(_) => {
