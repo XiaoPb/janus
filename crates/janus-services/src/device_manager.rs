@@ -36,6 +36,9 @@ pub enum DeviceEvent {
 
 trait ManagedTransport: Transport + Send {
     fn counters(&self) -> (u64, u64);
+    fn shutdown(mut self: Box<Self>) {
+        let _ = self.close();
+    }
     fn submit(&mut self, data: &[u8]) -> Result<(), janus_transports::TransportError> {
         self.send(data)
     }
@@ -273,9 +276,10 @@ impl DeviceManager {
 
     /// Disconnects every device, used when the service shuts down.
     pub fn disconnect_all(&mut self) {
-        let ids = self.connected_ids();
-        for id in ids {
-            let _ = self.disconnect(id);
+        // No remaining consumer at shutdown. GATT teardown can finish on
+        // the existing worker instead of serializing BLE timeouts on the caller.
+        for (_, handle) in self.devices.drain() {
+            handle.transport.shutdown();
         }
     }
 
@@ -305,6 +309,9 @@ mod ble {
             // Completion is published by L0 as TX or terminal error.
             self.begin_send(data).map(drop)
         }
+        fn shutdown(self: Box<Self>) {
+            (*self).abandon();
+        }
         fn request_stop(&mut self) -> bool {
             self.request_close();
             true
@@ -312,7 +319,7 @@ mod ble {
     }
     /// A successful subscription not yet registered with an AppService.
     pub struct PreparedBle {
-        handle: DeviceHandle,
+        handle: Option<DeviceHandle>,
         pub(crate) paths: [Path; 2],
         pub(crate) started: std::time::Instant,
     }
@@ -328,19 +335,29 @@ mod ble {
             Ok(Self {
                 started,
                 paths,
-                handle: DeviceHandle {
+                handle: Some(DeviceHandle {
                     transport: Box::new(transport),
                     protocol: PlainTextProtocol::default(),
                     packets,
                     transport_events,
                     terminal: Vec::new(),
-                },
+                }),
             })
         }
     }
+    impl Drop for PreparedBle {
+        fn drop(&mut self) {
+            if let Some(handle) = self.handle.take() {
+                handle.transport.shutdown();
+            }
+        }
+    }
     impl DeviceManager {
-        pub(crate) fn attach_ble(&mut self, id: DeviceId, ready: PreparedBle) {
-            self.devices.insert(id, ready.handle);
+        pub(crate) fn attach_ble(&mut self, id: DeviceId, mut ready: PreparedBle) {
+            self.devices.insert(
+                id,
+                ready.handle.take().expect("consumed only on attachment"),
+            );
         }
     }
 }

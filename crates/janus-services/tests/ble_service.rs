@@ -25,7 +25,8 @@ fn config() -> BleConfig<u8> {
         without_response: false,
     }
 }
-struct Fake(mpsc::Sender<()>);
+type Gate = std::sync::Arc<std::sync::Mutex<mpsc::Receiver<()>>>;
+struct Fake(mpsc::Sender<()>, Option<Gate>);
 impl BleBackend for Fake {
     type Id = u8;
     type Connection = Self;
@@ -34,7 +35,7 @@ impl BleBackend for Fake {
     }
     async fn connect(&self, id: &u8) -> R<Self> {
         assert_eq!(*id, 8);
-        Ok(Self(self.0.clone()))
+        Ok(Self(self.0.clone(), self.1.clone()))
     }
 }
 impl Gatt for Fake {
@@ -62,6 +63,10 @@ impl Gatt for Fake {
         Ok(())
     }
     async fn disconnect(self) -> R<()> {
+        if let Some(gate) = self.1 {
+            // The test intentionally stalls the worker until drop has returned.
+            gate.lock().unwrap().recv_timeout(WAIT).unwrap();
+        }
         self.0.send(()).unwrap();
         Ok(())
     }
@@ -72,7 +77,7 @@ fn service_routes_notifications_and_confirmed_writes_then_drains_close() {
     let (tx, closed) = mpsc::channel();
     let mut app = AppService::new();
     let events = app.subscribe(EventFilter::all());
-    let ticket = app.begin_ble(Fake(tx), config()).unwrap();
+    let ticket = app.begin_ble(Fake(tx, None), config()).unwrap();
     let end = Instant::now() + WAIT;
     let ready = loop {
         assert!(Instant::now() < end);
@@ -139,21 +144,21 @@ fn no_mock_access_invalid_paths_and_abandonment_leave_no_connection() {
     let (tx, closed) = mpsc::channel();
     assert!(
         AppService::with_mode(ServiceMode::Mock)
-            .begin_ble(Fake(tx.clone()), config())
+            .begin_ble(Fake(tx.clone(), None), config())
             .is_err()
     );
     let app = AppService::new();
     let events = app.subscribe(EventFilter::all());
     let cfg = BleConfig { tx: RX, ..config() };
     assert!(
-        app.begin_ble(Fake(tx.clone()), cfg)
+        app.begin_ble(Fake(tx.clone(), None), cfg)
             .unwrap()
             .recv_timeout(WAIT)
             .unwrap()
             .is_err()
     );
     closed.recv_timeout(WAIT).unwrap();
-    drop(app.begin_ble(Fake(tx), config()).unwrap());
+    drop(app.begin_ble(Fake(tx, None), config()).unwrap());
     closed.recv_timeout(WAIT).unwrap();
     assert!(events.try_recv().is_err());
 }
@@ -164,7 +169,7 @@ fn failed_gatt_write_is_reported_once_before_disconnect() {
     let mut app = AppService::new();
     let events = app.subscribe(EventFilter::all());
     let ready = app
-        .begin_ble(Fake(tx), config())
+        .begin_ble(Fake(tx, None), config())
         .unwrap()
         .recv_timeout(WAIT)
         .unwrap()
@@ -187,4 +192,30 @@ fn failed_gatt_write_is_reported_once_before_disconnect() {
         matches!(&terminal[..],[AppEvent::Error{device_id,error},AppEvent::Disconnected{device_id:closed_id,..}] if *device_id==id && *closed_id==id && error.to_string().contains("write rejected")),
         "{terminal:?}"
     );
+}
+
+#[test]
+fn dropping_pending_or_attached_session_does_not_wait_for_gatt_cleanup() {
+    for attach in [false, true] {
+        let (tx, closed) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let mut app = AppService::new();
+        let ready = app
+            .begin_ble(
+                Fake(tx, Some(std::sync::Arc::new(std::sync::Mutex::new(gate)))),
+                config(),
+            )
+            .unwrap()
+            .recv_timeout(WAIT)
+            .unwrap()
+            .unwrap();
+        if attach {
+            app.attach_ble(ready).unwrap();
+        } else {
+            drop(ready);
+        }
+        drop(app);
+        release.send(()).unwrap();
+        closed.recv_timeout(WAIT).unwrap();
+    }
 }

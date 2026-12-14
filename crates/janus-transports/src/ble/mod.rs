@@ -237,6 +237,13 @@ impl<B: BleBackend> BleTransport<B> {
             let _ = cancel.send(());
         }
     }
+    /// Shutdown-only escape hatch: cancel and leave the bounded GATT cleanup
+    /// to its existing worker. No join or teardown result; use close for both.
+    pub fn abandon(mut self) {
+        self.request_close();
+        drop(self.worker.take());
+    }
+
     pub fn new(backend: B, cfg: BleConfig<B::Id>) -> Self {
         Self {
             backend: std::sync::Arc::new(backend),
