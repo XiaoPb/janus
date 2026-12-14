@@ -98,6 +98,7 @@ pub(super) struct Line {
 }
 #[derive(Debug)]
 pub(super) struct Session {
+    pub hardware: bool,
     pub id: u64,
     pub kind: &'static str,
     pub target: usize,
@@ -185,6 +186,7 @@ impl Session {
             id,
             kind,
             target,
+            hardware: false,
             epoch: 1,
             online: true,
             lines: VecDeque::new(),
@@ -370,7 +372,7 @@ impl Session {
     }
     // Count and record wire bytes before optional display framing. Keep the LF
     // in the stored payload, flush at 4096 B, and never join different epochs.
-    fn receive_chunk(&mut self, epoch: u64, bytes: &[u8], time: u64) {
+    pub(super) fn receive_chunk(&mut self, epoch: u64, bytes: &[u8], time: u64) {
         if epoch != self.epoch || !self.online || bytes.is_empty() {
             return;
         }
@@ -441,7 +443,7 @@ impl Session {
 
     fn payload(&self, text: &str) -> Result<Vec<u8>, &'static str> {
         if text.len() > 4096 {
-            return Err("单次模拟发送最多 4096 字节");
+            return Err("单次发送最多 4096 字节");
         }
         let bytes = if self.send_hex {
             let mut v = Vec::new();
@@ -491,6 +493,9 @@ impl Session {
     }
 
     pub fn send(&mut self, epoch: u64, text: &str, now: u64) -> Result<(), &'static str> {
+        if self.hardware {
+            return Err("Hardware requires AppService");
+        }
         let bytes = self.validated_payload(epoch, text)?;
         let mut route = self.route_label();
         if self.native_ble() {
@@ -532,6 +537,10 @@ impl Session {
         } else {
             "已写入 · 业务结果未知"
         };
+        self.remember_sent(text);
+        Ok(())
+    }
+    pub(super) fn remember_sent(&mut self, text: &str) {
         self.history_idx = None;
         self.saved_draft.clear();
         if self.history.back().is_none_or(|v| v != text) {
@@ -541,7 +550,6 @@ impl Session {
             self.history.push_back(text.into())
         }
         self.error = "";
-        Ok(())
     }
     pub fn lost(&mut self) {
         self.at_scan_event = None;
@@ -590,6 +598,9 @@ impl Session {
         }
     }
     pub fn tick(&mut self, time: u64) {
+        if self.hardware {
+            return;
+        }
         if self.recording.phase == Phase::Draining {
             self.recording.flush(true);
             if self.disconnect_after_flush {

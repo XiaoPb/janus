@@ -16,6 +16,7 @@ struct Form {
     field: Entity<InputState>,
     busy: bool,
     advanced: bool,
+    hardware: bool,
     en: bool,
 }
 pub(super) fn editor_controls(
@@ -32,6 +33,7 @@ pub(super) fn editor_controls(
         session: None,
         field: e.values[0].1.clone(),
         busy,
+        hardware: false,
         advanced: true,
         en,
     }
@@ -44,6 +46,7 @@ pub(super) fn session_controls(s: &Session, f: &Fields, en: bool, cx: &mut Cx<'_
         session: Some((s.id, s.epoch)),
         field: f.config.clone(),
         busy: !s.online || s.config_epoch != s.epoch,
+        hardware: false,
         advanced: f.tools.advanced,
         en,
     }
@@ -70,6 +73,19 @@ pub(super) fn row() -> Div {
     div().flex().flex_wrap().w_full().gap(px(14.)).items_start()
 }
 
+pub(super) fn hardware_controls(e: &Editor, en: bool, cx: &mut Cx<'_>) -> Div {
+    Form {
+        kind: "uart",
+        row: 0,
+        session: None,
+        field: e.values[0].1.clone(),
+        busy: false,
+        advanced: true,
+        hardware: true,
+        en,
+    }
+    .render(&e.opts, cx)
+}
 fn ordered_options(p: &Profile, kind: &str, index: usize, advanced: bool) -> Vec<OptionKey> {
     use OptionKey::*;
     let mut keys = p.options(kind, index).to_vec();
@@ -174,6 +190,9 @@ impl Form {
             ));
         }
         for key in ordered_options(p, self.kind, self.row, self.advanced) {
+            if self.hardware && matches!(key, Flow | Dtr | Rts) {
+                continue;
+            }
             let (label, values, current): (&str, &[&str], usize) = match key {
                 Bits => (
                     tr("数据位", "Bits"),
@@ -191,7 +210,7 @@ impl Form {
                 ),
                 Stop => (
                     tr("停止位", "Stop"),
-                    if p.bits == 5 {
+                    if p.bits == 5 && !self.hardware {
                         &["1", "2", "1.5"]
                     } else {
                         &["1", "2"]

@@ -177,6 +177,9 @@ impl JanusApp {
     }
     fn workspace(&self, t: ui::Tokens, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         if !self.is_mock() && self.route != Route::Settings {
+            if self.route == Route::Uart {
+                return self.hardware_console(t, cx);
+            }
             return self.live_workspace(cx);
         }
         let content = match self.route {

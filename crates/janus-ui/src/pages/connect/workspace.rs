@@ -23,6 +23,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "hardware.rs"]
+mod hardware;
 #[path = "profile_form.rs"]
 mod profile_form;
 #[path = "repeat.rs"]
@@ -156,6 +158,7 @@ impl MockDefaults {
 #[derive(Default)]
 pub struct DeviceWorkspace {
     mock: Mock,
+    hardware_port: Option<String>,
     editors: BTreeMap<(&'static str, usize), Editor>,
     wide_ports: bool,
     port_picker: Option<uart_picker::Picker>,
@@ -489,6 +492,14 @@ impl DeviceWorkspace {
         };
         let mut fixture = Session::new(id, k, self.mock.land[k].selected);
         defaults.apply(&mut fixture);
+        self.create_fields(&fixture, w, cx);
+        self.requests.insert(
+            k,
+            (id, Instant::now() + Duration::from_millis(550), defaults),
+        );
+    }
+    fn create_fields(&mut self, fixture: &Session, w: &mut Window, cx: &mut Cx<'_>) {
+        let (id, k, idx) = (fixture.id, fixture.kind, fixture.target);
         let draft = cx.new(|cx| {
             TextareaState::new(w, cx)
                 .auto_grow(1, COMPOSER_MAX_ROWS)
@@ -499,8 +510,9 @@ impl DeviceWorkspace {
         let filter = cx.new(|cx| {
             InputState::new(w, cx).default_value(if idx == 1 { "qa/+/temp" } else { "lab/+/temp" })
         });
-        let config = cx.new(|cx| InputState::new(w, cx).default_value(fixture.applied));
-        let folder = cx.new(|cx| InputState::new(w, cx).default_value(fixture.recording.folder));
+        let config = cx.new(|cx| InputState::new(w, cx).default_value(fixture.applied.clone()));
+        let folder =
+            cx.new(|cx| InputState::new(w, cx).default_value(fixture.recording.folder.clone()));
         cx.subscribe_in(
             &draft,
             w,
@@ -521,7 +533,8 @@ impl DeviceWorkspace {
                     if s.send_hex && s.hex_error(input.read(cx).value().as_ref()).is_some() {
                         return;
                     }
-                    ui.action(id, s.epoch, Action::Send, window, cx);
+                    let epoch = s.epoch;
+                    this.console_action(id, epoch, Action::Send, window, cx);
                     cx.notify()
                 }
             },
@@ -557,10 +570,6 @@ impl DeviceWorkspace {
                 config,
                 folder,
             },
-        );
-        self.requests.insert(
-            k,
-            (id, Instant::now() + Duration::from_millis(550), defaults),
         );
     }
     fn action(
@@ -1695,6 +1704,12 @@ fn landing(
 }
 fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) -> Button {
     let (id, epoch) = (s.id, s.epoch);
+    let disabled = disabled
+        || (s.hardware
+            && matches!(
+                a,
+                Action::Recorder | Action::Config | Action::Repeat | Action::Preview
+            ));
     let button = Button::new(format!("terminal-{id}-{a:?}")).small();
     let icon = match a {
         Action::Pause => Some(if s.paused.is_some() {
@@ -1731,7 +1746,7 @@ fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) 
     button
         .disabled(disabled)
         .on_click(cx.listener(move |app, _, w, cx| {
-            app.devices_ui.action(id, epoch, a, w, cx);
+            app.console_action(id, epoch, a, w, cx);
             cx.notify()
         }))
 }
@@ -3012,7 +3027,7 @@ fn terminal(
                             cx,
                         )),
                 )
-                .child(
+                .children((!s.hardware).then(|| {
                     control_group()
                         .child(tool(
                             Action::Timeout,
@@ -3024,8 +3039,8 @@ fn terminal(
                             !s.online,
                             cx,
                         ))
-                        .child(tool(Action::Lost, "模拟掉线", !s.online, cx)),
-                ),
+                        .child(tool(Action::Lost, "模拟掉线", !s.online, cx))
+                })),
         );
     }
     if s.native_ble() || s.listener() {
@@ -3395,7 +3410,9 @@ fn terminal(
                 .child(
                     compose_button(
                         Action::Send,
-                        if s.kind == "mqtt" {
+                        if s.hardware {
+                            if en { "Send" } else { "发送" }
+                        } else if s.kind == "mqtt" {
                             "模拟发布"
                         } else {
                             "模拟发送"

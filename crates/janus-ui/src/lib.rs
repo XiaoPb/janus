@@ -869,7 +869,17 @@ impl JanusApp {
                     }
                     changed = true;
                 }
-                AppEvent::Status { .. } | AppEvent::FrameReceived { .. } => {}
+                AppEvent::FrameReceived { device_id, frame } => {
+                    if self.live_configs.contains_key(&device_id) && frame.device_id == device_id {
+                        changed |= self.devices_ui.accept_wire(
+                            device_id,
+                            frame.direction == Direction::Tx,
+                            frame.raw,
+                            self.terminal_clock.elapsed().as_millis() as u64,
+                        );
+                    }
+                }
+                AppEvent::Status { .. } => {}
             }
         }
         if changed && hardware {
@@ -912,6 +922,7 @@ impl Render for JanusApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.is_mock() {
             self.sync_live_editor(window, cx);
+            self.sync_hardware_console(window, cx);
             // Both visible counters consume one transport snapshot, even during a burst.
             self.live_wire = self
                 .live_tab
