@@ -204,3 +204,86 @@ fn loss_on_one_function_does_not_poison_another_baseline() {
         [("f6.raw[0]".into(), 110.), ("f6.raw[1]".into(), 80.)]
     );
 }
+
+#[test]
+fn all_declared_groups_keep_sparse_ordinals_and_omit_unreported_fields() {
+    // Independent table for reference §5.2: all optional sections, mask
+    // 0x33 means 4 raw channels, not 6 and not the total # of signals.
+    let mut body = vec![47];
+    for axis in [-3i16, 1, 2, -4, 5, 6] {
+        body.extend(axis.to_be_bytes());
+    }
+    for i in 1..=8 {
+        body.extend([0, 1, i]);
+    }
+    for i in 0..4 {
+        body.extend([0xa0, 3, 0, i]);
+    }
+    for i in 0..4 {
+        body.extend([i, 0, 0, 2]);
+    }
+    for i in 0..4 {
+        body.extend([0x80, 1, i]);
+    }
+    body.extend([5, 0x81, 0xff, 0xff, 0xff, 0xff]);
+    let packet = wire(0x7f, 0x33, 0, &body);
+    let mut d = Decoder::default();
+    let out = d.push_decoded(&packet);
+    let row = &out[0].records[0];
+    assert_eq!(row.header.channel_mask.count_ones(), 4);
+    assert_eq!(row.signal_fields().count(), 4 + 4 + 4 + 4 + 3 + 3 + 1);
+    assert_eq!((0..row.fields.len()).filter(|&i| row.is_agc(i)).count(), 4);
+    for (name, value) in [
+        ("f1.raw[3]", 196611.),
+        ("f1.agc[3]", 33554435.),
+        ("f1.gs[x]", -3.),
+        ("f1.gyro[x]", -4.),
+        ("f1.cap[3]", 260.),
+        ("f1.temp[0]", 261.),
+        ("f1.amb[3]", 8388867.),
+        ("f1.algo[1]", -1.),
+    ] {
+        assert!(row.fields.contains(&(name.into(), value)));
+    }
+    assert!(!row.fields.iter().any(|(k, _)| k == "f1.algo[0]"));
+    assert_eq!(
+        d.push_decoded(&wire(0x7f, 0x33, 0, &body[..body.len() - 9]))[0].kind,
+        FrameKind::Malformed(11)
+    );
+}
+
+#[test]
+fn zipped_ambient_is_absolute_and_agc_delta_is_not_raw() {
+    let seed = wire(12, 1, 3, &[47, 0, 0, 0, 30, 10, 0, 0, 0, 0, 0, 250, 0]);
+    let delta = wire(12, 1, 1, &[48, 2, 0, 0x11, 2, 0x05, 0, 0, 0, 1, 0]);
+    let out = Decoder::default().push_decoded(&[seed, delta].concat());
+    let row = &out[1].records[0];
+    assert_eq!(
+        row.fields,
+        [
+            ("f1.raw[0]".into(), 29.),
+            ("f1.agc[0]".into(), 15.),
+            ("f1.amb[0]".into(), 1.)
+        ]
+    );
+    assert!(row.is_agc(1));
+    assert!(!row.is_agc(0));
+    assert!(!row.is_agc(2));
+}
+
+#[test]
+fn soft_agc_flag_is_only_metadata_for_compressed_non_ecg() {
+    for (function, mode, expected) in [(1, 3, 42), (1, 0, 0), (7, 3, 0)] {
+        let packet = encode_command(
+            11,
+            &[
+                function, 0, 0, 0, 0, 1, mode, 11, 7, 0, 0, 0, 2, 5, 0, 42, 0, 0, 0,
+            ],
+        )
+        .unwrap();
+        let out = Decoder::default().push_decoded(&packet);
+        let row = &out[0].records[0];
+        assert_eq!(row.flags[0], expected);
+        assert_eq!(row.fields.len(), 1);
+    }
+}

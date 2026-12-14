@@ -48,6 +48,8 @@ fn crc(bytes: &[u8]) -> u8 {
 }
 
 pub mod data;
+mod labels;
+pub use labels::field_label;
 
 pub fn encode_command(command: u8, payload: &[u8]) -> Result<Vec<u8>, crate::CodecError> {
     if payload.len() > 233 {
@@ -115,6 +117,12 @@ impl Sample {
     pub fn is_plottable(&self, index: usize) -> bool {
         index < self.fields.len() && !self.metadata.contains(&index)
     }
+    /// Packed AGC words are diagnostics, not RAW or FIFO data.
+    pub fn is_agc(&self, index: usize) -> bool {
+        self.header.has_agc()
+            && self.metadata.contains(&index)
+            && !(self.header.fifo_package() && index == 0)
+    }
     pub fn signal_fields(&self) -> impl Iterator<Item = &(String, f64)> {
         self.fields
             .iter()
@@ -140,6 +148,7 @@ impl Sample {
                 Some(rec.raw.as_slice()),
             ),
             ("agc", header.has_agc().then_some(rec.agc.as_slice())),
+            ("amb", header.has_amb().then_some(rec.amb.as_slice())),
             ("cap", rec.cap.as_ref().map(|a| a.as_slice())),
             ("temp", rec.temp.as_ref().map(|a| a.as_slice())),
         ] {

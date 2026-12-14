@@ -103,6 +103,7 @@ pub struct Record {
     pub temp: Option<[u32; 4]>,
     pub raw: Vec<u32>,
     pub agc: Vec<u32>,
+    pub amb: Vec<u32>,
     pub flags: [u32; 5],
     pub algo: Vec<(u8, i32)>,
 }
@@ -348,12 +349,15 @@ fn decode_plain_record(
 
     // ambience
     if h.has_amb() {
+        // GH3220 reference §5.2: optional 24-bit BE values, not a
+        // calibration in lux. Never infer their presence from spare bytes.
         need(b, p, chnl * 3, "amb")?;
+        rec.amb = (0..chnl).map(|i| be24(b, p + 3 * i)).collect();
         p += chnl * 3;
     }
 
     // 结果块
-    p = parse_result_block(b, p, &mut rec)?;
+    p = parse_result_block(b, p, &mut rec, h)?;
 
     Ok((rec, p - pos))
 }
@@ -425,11 +429,14 @@ fn decode_zip_record(
 
     // ambience
     if h.has_amb() {
+        // GH3220 reference §5.2: optional 24-bit BE values, not a
+        // calibration in lux. Never infer their presence from spare bytes.
         need(b, p, chnl * 3, "amb")?;
+        rec.amb = (0..chnl).map(|i| be24(b, p + 3 * i)).collect();
         p += chnl * 3;
     }
 
-    p = parse_result_block(b, p, &mut rec)?;
+    p = parse_result_block(b, p, &mut rec, h)?;
 
     Ok((rec, p - pos))
 }
@@ -438,7 +445,12 @@ fn decode_zip_record(
 // 结果块
 // ---------------------------------------------------------------------------
 
-fn parse_result_block(b: &[u8], pos: usize, rec: &mut Record) -> Result<usize, DataError> {
+fn parse_result_block(
+    b: &[u8],
+    pos: usize,
+    rec: &mut Record,
+    h: &PacketHeader,
+) -> Result<usize, DataError> {
     need(b, pos, 1, "result_len")?;
     let len = b[pos] as usize;
     if !len.is_multiple_of(5) {
@@ -460,6 +472,9 @@ fn parse_result_block(b: &[u8], pos: usize, rec: &mut Record) -> Result<usize, D
         p += 5;
         if ty & 0x80 != 0 {
             rec.algo.push((ty & 0x7F, v));
+        } else if ty == 0 && h.zip() && h.function_id != 7 {
+            // §5.4: non-ECG compressed soft AGC flag, never a signal.
+            rec.flags[0] = v as u32;
         } else if (2..=4).contains(&ty) {
             rec.flags[ty as usize] = v as u32;
         }
