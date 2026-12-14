@@ -1,0 +1,418 @@
+# GH3036 · ComBridge 1e49bcb. Wire keys are labels, never dispatch instructions.
+# gh-rpc/src/commands.rs; gh3036/manager.rs; Gh3036RpcList.tsx; docs/26 §2.2.
+version: 1
+protocol: gh-rpc
+pages:
+  - id: "device"
+    title: "设备"
+    title_en: "Device"
+    rows:
+      - id: "version"
+        label: "读取版本"
+        label_en: "Version"
+        capability: "gh3036.version"
+        wire: "GH3X_GetVersion"
+        state: "preview"
+        note: "仅预览请求，不会发送。"
+        note_en: "Preview only. Nothing is transmitted."
+        controls:
+          - {id: "kind", widget: "select", label: "版本类型", label_en: "Version type", bind: "kind", format: "u8", options: [
+              {value: 1, label: "固件", label_en: "Firmware"},
+              {value: 3, label: "虚拟寄存器", label_en: "Virtual registers"},
+              {value: 4, label: "引导程序", label_en: "Bootloader"},
+              {value: 5, label: "协议", label_en: "Protocol"},
+              {value: 6, label: "支持功能", label_en: "Supported functions"},
+              {value: 7, label: "驱动", label_en: "Driver"},
+              {value: 8, label: "芯片", label_en: "Chip"},
+              {value: 9, label: "蓝牙", label_en: "BLE"},
+              {value: 10, label: "演示程序", label_en: "Demo"}
+            ]}
+          - {id: "action", widget: "button", label: "预览", label_en: "Preview"}
+      - id: "algorithm_versions"
+        label: "算法版本"
+        label_en: "Algorithm versions"
+        state: "unavailable"
+        note: "算法版本类型尚未开放预览。"
+        note_en: "Algorithm version types are not available for preview."
+        controls:
+          - {id: "algorithms", widget: "read_only", label: "32 HR · 33 HRV · 34 SpO₂ · 35 ADT · 36 NADT", label_en: "32 HR · 33 HRV · 34 SpO₂ · 35 ADT · 36 NADT", bind: "algorithms", format: "text"}
+      - id: "chip_ctrl"
+        label: "芯片控制"
+        label_en: "Chip control"
+        capability: "gh3036.chip_ctrl"
+        wire: "GH3X_ChipCtrl"
+        state: "unavailable"
+        note: "需确认芯片空闲，控制功能未开放。"
+        note_en: "Chip control requires verified idle state and is disabled."
+        controls:
+          - {id: "ctrl_type", widget: "select", label: "操作", label_en: "Action", bind: "ctrl_type", format: "u8", options: [
+              {value: 0, label: "空闲", label_en: "Idle"},
+              {value: 194, label: "软复位", label_en: "Soft reset"},
+              {value: 196, label: "睡眠", label_en: "Sleep"},
+              {value: 195, label: "唤醒", label_en: "Wake"}
+            ]}
+          - {id: "action", widget: "button", label: "发送", label_en: "Send"}
+      - id: "work_mode"
+        label: "工作模式"
+        label_en: "Work mode"
+        capability: "gh3036.work_mode"
+        wire: "GHSetWorkModeCmd"
+        state: "unavailable"
+        note: "切换模式会改变设备状态。"
+        note_en: "Switching modes changes device state."
+        controls:
+          - {id: "work_mode", widget: "select", label: "模式", label_en: "Mode", bind: "work_mode", format: "u8", options: [
+              {value: 0, label: "MCU 在线", label_en: "MCU online"},
+              {value: 1, label: "MCU 离线", label_en: "MCU offline"},
+              {value: 2, label: "产测", label_en: "Factory"}
+            ]}
+          - {id: "action", widget: "button", label: "切换", label_en: "Switch"}
+      - id: "link_status"
+        label: "芯片链路"
+        label_en: "Chip link"
+        capability: "gh3036.link_status"
+        wire: "get_chip_link_status"
+        state: "unavailable"
+        note: "设备的请求和响应格式尚未核实。"
+        note_en: "The device request and reply are unverified."
+        controls:
+          - {id: "link_type", widget: "input", label: "链路类型", label_en: "Link type", bind: "link_type", format: "u8"}
+          - {id: "result", widget: "read_only", label: "状态数组", label_en: "Signed status list", bind: "result", format: "list"}
+          - {id: "action", widget: "button", label: "查询", label_en: "Query"}
+  - id: "sampling"
+    title: "采集与时间"
+    title_en: "Sampling and time"
+    rows:
+      - id: "switch"
+        label: "功能启停"
+        label_en: "Sampling"
+        capability: "gh3036.switch"
+        wire: "GH3X_SwFunctionCmd"
+        state: "unavailable"
+        note: "启动需非零掩码，停止需匹配本次启动掩码。"
+        note_en: "Start needs a nonzero mask. Stop must match the active mask."
+        controls:
+          - {id: "target_func_mode", widget: "input", label: "功能掩码", label_en: "Function mask", bind: "target_func_mode", format: "hex32"}
+          - {id: "ctrl_type", widget: "select", label: "操作", label_en: "Action", bind: "ctrl_type", format: "u8", options: [
+              {value: 0, label: "启动", label_en: "Start"},
+              {value: 1, label: "停止", label_en: "Stop"}
+            ]}
+          - {id: "action", widget: "button", label: "发送", label_en: "Send"}
+      - id: "low_power"
+        label: "低功耗"
+        label_en: "Low power"
+        capability: "gh3036.low_power"
+        wire: "gh_low_power_cmd"
+        state: "unavailable"
+        note: "此操作无设备回执，暂不可用。"
+        note_en: "This operation has no device acknowledgement and is disabled."
+        controls:
+          - {id: "target_func_mode", widget: "input", label: "功能掩码", label_en: "Function mask", bind: "target_func_mode", format: "hex32"}
+          - {id: "ctrl_type", widget: "input", label: "控制值", label_en: "Control", bind: "ctrl_type", format: "u8"}
+          - {id: "action", widget: "button", label: "发送", label_en: "Send"}
+      - id: "timestamp"
+        label: "设置时间戳"
+        label_en: "Set timestamp"
+        capability: "gh3036.timestamp"
+        wire: "gh_timestamp_set"
+        state: "unavailable"
+        note: "时间单位尚未确认。"
+        note_en: "Timestamp units are unverified."
+        controls:
+          - {id: "ts", widget: "input", label: "时间戳", label_en: "Timestamp", bind: "ts", format: "u32"}
+          - {id: "action", widget: "button", label: "设置", label_en: "Set"}
+      - id: "time"
+        label: "设置时间"
+        label_en: "Set time"
+        capability: "gh3036.time"
+        wire: "gh_time_set"
+        state: "unavailable"
+        note: "时间单位尚未确认，小时偏移为有符号 8 位。"
+        note_en: "Units unverified. The hour offset is signed 8-bit."
+        controls:
+          - {id: "ts", widget: "input", label: "时间戳", label_en: "Timestamp", bind: "ts", format: "u32"}
+          - {id: "hour_offset", widget: "input", label: "时区偏移（小时）", label_en: "Hour offset", bind: "hour_offset", format: "i32"}
+          - {id: "action", widget: "button", label: "设置", label_en: "Set"}
+  - id: "registers"
+    title: "寄存器"
+    title_en: "Registers"
+    rows:
+      - id: "reg_read"
+        label: "读取寄存器"
+        label_en: "Read registers"
+        capability: "gh3036.reg_read"
+        wire: "GH3X_RegsReadCmd"
+        state: "unavailable"
+        note: "数量须为正，需核实空闲状态及地址范围。"
+        note_en: "A positive count, idle state and allowed address range are required."
+        controls:
+          - {id: "reg_addr", widget: "input", label: "地址", label_en: "Address", bind: "reg_addr", format: "hex16"}
+          - {id: "read_len", widget: "input", label: "数量", label_en: "Count", bind: "read_len", format: "i32"}
+          - {id: "result", widget: "read_only", label: "读数", label_en: "Values", bind: "result", format: "list"}
+          - {id: "action", widget: "button", label: "读取", label_en: "Read"}
+      - id: "reg_write"
+        label: "写入寄存器"
+        label_en: "Write registers"
+        capability: "gh3036.reg_write"
+        wire: "GH3X_RegsWriteCmd"
+        state: "unavailable"
+        note: "尚未开放写入 16 位寄存器。"
+        note_en: "Writing 16-bit registers is disabled."
+        controls:
+          - {id: "regs", widget: "input", label: "地址和值对", label_en: "Address/value pairs", bind: "regs", format: "list"}
+          - {id: "action", widget: "button", label: "写入", label_en: "Write"}
+      - id: "bit_write"
+        label: "写入位域"
+        label_en: "Write bit field"
+        capability: "gh3036.bit_write"
+        wire: "GH3X_RegBitFieldWriteCmd"
+        state: "unavailable"
+        note: "位范围须满足 0 ≤ LSB ≤ MSB ≤ 15。"
+        note_en: "Bit range must satisfy 0 ≤ LSB ≤ MSB ≤ 15."
+        controls:
+          - {id: "reg_addr", widget: "input", label: "地址", label_en: "Address", bind: "reg_addr", format: "hex16"}
+          - {id: "lsb", widget: "input", label: "低位", label_en: "LSB", bind: "lsb", format: "u8"}
+          - {id: "msb", widget: "input", label: "高位", label_en: "MSB", bind: "msb", format: "u8"}
+          - {id: "reg_val", widget: "input", label: "值", label_en: "Value", bind: "reg_val", format: "hex16"}
+          - {id: "action", widget: "button", label: "写入", label_en: "Write"}
+      - id: "bit_list"
+        label: "批量写位域"
+        label_en: "Write bit fields"
+        capability: "gh3036.bit_list"
+        wire: "GH3X_RegsBitFieldWriteCmd"
+        state: "unavailable"
+        note: "仅知参数为 16 位数组，字段顺序待确认。"
+        note_en: "The 16-bit array layout is unverified."
+        controls:
+          - {id: "reg_bits", widget: "input", label: "位域列表", label_en: "Bit field list", bind: "reg_bits", format: "list"}
+          - {id: "action", widget: "button", label: "写入", label_en: "Write"}
+  - id: "config"
+    title: "配置下载"
+    title_en: "Configuration"
+    rows:
+      - id: "load_config"
+        label: "加载配置"
+        label_en: "Load configuration"
+        state: "local"
+        note: "本地文件解析，不是设备指令。"
+        note_en: "Local file parsing, not a device command."
+        controls:
+          - {id: "file", widget: "input", label: "配置文件", label_en: "Configuration file", bind: "file", format: "path"}
+          - {id: "action", widget: "button", label: "加载", label_en: "Load"}
+      - id: "download"
+        label: "下载阶段"
+        label_en: "Download stage"
+        capability: "gh3036.download"
+        wire: "download_config"
+        state: "unavailable"
+        note: "仅用于完整下载流程，不可单独下发。"
+        note_en: "Only valid in a complete download sequence."
+        controls:
+          - {id: "stage", widget: "select", label: "阶段", label_en: "Stage", bind: "stage", format: "u8", options: [
+              {value: 0, label: "开始", label_en: "Begin"},
+              {value: 1, label: "结束", label_en: "End"}
+            ]}
+          - {id: "action", widget: "button", label: "发送", label_en: "Send"}
+      - id: "reg_list"
+        label: "寄存器表"
+        label_en: "Register list"
+        capability: "gh3036.reg_list"
+        wire: "GH3X_RegsListWriteCmd"
+        state: "unavailable"
+        note: "配置下载中间步骤，禁止跳过开始阶段。"
+        note_en: "Register transfer requires a successful begin stage."
+        controls:
+          - {id: "regs", widget: "input", label: "寄存器表", label_en: "Register list", bind: "regs", format: "list"}
+          - {id: "action", widget: "button", label: "写入", label_en: "Write"}
+      - id: "download_sequence"
+        label: "下载配置"
+        label_en: "Download configuration"
+        state: "unavailable"
+        note: "组合操作：开始 → 写入寄存器表 → 结束。失败即停止。"
+        note_en: "Sequence: begin → write register list → end. Stop on failure."
+        controls:
+          - {id: "config_file", widget: "input", label: "配置文件", label_en: "Configuration file", bind: "config_file", format: "path"}
+          - {id: "action", widget: "button", label: "下载", label_en: "Download"}
+  - id: "factory"
+    title: "产测"
+    title_en: "Factory"
+    rows:
+      - id: "factory_set"
+        label: "选择测试项"
+        label_en: "Set test mode"
+        capability: "gh3036.factory_set"
+        wire: "F_SetMode"
+        state: "unavailable"
+        note: "需要独占产测会话。"
+        note_en: "Requires an exclusive factory session."
+        controls:
+          - {id: "test_mode", widget: "select", label: "测试项", label_en: "Test", bind: "test_mode", format: "u8", options: [
+              {value: 1, label: "芯片初始化", label_en: "Chip initialization"},
+              {value: 2, label: "芯片 UID", label_en: "Chip UID"},
+              {value: 4, label: "底噪", label_en: "Base noise"},
+              {value: 8, label: "PPG 噪声", label_en: "PPG noise"},
+              {value: 16, label: "LPCTR", label_en: "LPCTR"},
+              {value: 32, label: "LPLCTR", label_en: "LPLCTR"}
+            ]}
+          - {id: "action", widget: "button", label: "设置", label_en: "Set"}
+      - id: "factory_get"
+        label: "读取测试结果"
+        label_en: "Get test results"
+        capability: "gh3036.factory_get"
+        wire: "F_GetMode"
+        state: "unavailable"
+        note: "需要独占产测会话，结果为 16 位数组。"
+        note_en: "Requires an exclusive factory session. Returns a 16-bit array."
+        controls:
+          - {id: "test_mode", widget: "select", label: "测试项", label_en: "Test", bind: "test_mode", format: "u8", options: [
+              {value: 1, label: "芯片初始化", label_en: "Chip initialization"},
+              {value: 2, label: "芯片 UID", label_en: "Chip UID"},
+              {value: 4, label: "底噪", label_en: "Base noise"},
+              {value: 8, label: "PPG 噪声", label_en: "PPG noise"},
+              {value: 16, label: "LPCTR", label_en: "LPCTR"},
+              {value: 32, label: "LPLCTR", label_en: "LPLCTR"}
+            ]}
+          - {id: "result", widget: "read_only", label: "结果", label_en: "Results", bind: "result", format: "list"}
+          - {id: "action", widget: "button", label: "读取", label_en: "Read"}
+      - id: "factory_job"
+        label: "产测作业"
+        label_en: "Factory job"
+        state: "unavailable"
+        note: "由产测工具管理，不能作为单条指令执行。"
+        note_en: "Managed by the factory tool, not a single command."
+        controls:
+          - {id: "status", widget: "read_only", label: "进度", label_en: "Progress", bind: "status", format: "status"}
+          - {id: "action", widget: "button", label: "启动", label_en: "Start"}
+          - {id: "resume", widget: "button", label: "继续", label_en: "Continue"}
+          - {id: "stop", widget: "button", label: "停止", label_en: "Stop"}
+  - id: "receive"
+    title: "接收与事件"
+    title_en: "Receive and events"
+    rows:
+      - id: "data"
+        label: "采样数据"
+        label_en: "Samples"
+        capability: "gh3036.data"
+        wire: "G"
+        state: "receive"
+        note: "按功能解析帧号、时间和通道。"
+        note_en: "Sample callback with frame ID, time and channels by function."
+        controls:
+          - {id: "buf", widget: "read_only", label: "数据帧", label_en: "Data frame", bind: "buf", format: "bytes"}
+      - id: "event"
+        label: "设备事件"
+        label_en: "Device event"
+        capability: "gh3036.event"
+        wire: "Event"
+        state: "receive"
+        note: "仅展示事件，不主动发送。"
+        note_en: "Receive only. No event is sent."
+        controls:
+          - {id: "buf", widget: "read_only", label: "事件数据", label_en: "Event payload", bind: "buf", format: "bytes"}
+      - id: "frame"
+        label: "FIFO 数据"
+        label_en: "FIFO data"
+        capability: "gh3036.frame"
+        wire: "F"
+        state: "receive"
+        note: "仅展示数据和 FIFO 标识。"
+        note_en: "Payload and FIFO ID only."
+        controls:
+          - {id: "buf", widget: "read_only", label: "数据", label_en: "Data", bind: "buf", format: "bytes"}
+          - {id: "fifo_id", widget: "read_only", label: "FIFO ID", label_en: "FIFO ID", bind: "fifo_id", format: "u32"}
+      - id: "firmware"
+        label: "FW 数据"
+        label_en: "FW data"
+        capability: "gh3036.firmware"
+        wire: "FW"
+        state: "receive"
+        note: "保留字节数组格式，未开放独立请求。"
+        note_en: "Byte arrays only. Standalone requests are disabled."
+        controls:
+          - {id: "src", widget: "read_only", label: "源数据", label_en: "Source bytes", bind: "src", format: "bytes"}
+          - {id: "result", widget: "read_only", label: "返回数据", label_en: "Reply bytes", bind: "result", format: "bytes"}
+  - id: "local_tools"
+    title: "本地服务"
+    title_en: "Local services"
+    rows:
+      - id: "transport"
+        label: "收发通道"
+        label_en: "Channels"
+        state: "local"
+        note: "由应用服务管理，不是独立的协议命令。"
+        note_en: "Managed by application services, not a standalone RPC."
+        controls:
+          - {id: "tx", widget: "read_only", label: "发送", label_en: "TX", bind: "tx", format: "text"}
+          - {id: "rx", widget: "read_only", label: "接收", label_en: "RX", bind: "rx", format: "text"}
+      - id: "session"
+        label: "会话状态"
+        label_en: "Session"
+        state: "local"
+        note: "由应用服务管理，不是独立的协议命令。"
+        note_en: "Managed by application services, not a standalone RPC."
+        controls:
+          - {id: "initialized", widget: "read_only", label: "初始化", label_en: "Initialization", bind: "initialized", format: "status"}
+          - {id: "subscription", widget: "read_only", label: "事件订阅", label_en: "Events", bind: "subscription", format: "status"}
+          - {id: "library", widget: "read_only", label: "协议库", label_en: "Library", bind: "library", format: "status"}
+      - id: "csv"
+        label: "采集文件"
+        label_en: "Recording"
+        state: "local"
+        note: "由应用服务管理，不是独立的协议命令。"
+        note_en: "Managed by application services, not a standalone RPC."
+        controls:
+          - {id: "directory", widget: "read_only", label: "保存目录", label_en: "Save folder", bind: "directory", format: "path"}
+          - {id: "action", widget: "button", label: "新建文件", label_en: "New file"}
+      - id: "factory_files"
+        label: "产测配置"
+        label_en: "Factory settings"
+        state: "local"
+        note: "由应用服务管理，不是独立的协议命令。"
+        note_en: "Managed by application services, not a standalone RPC."
+        controls:
+          - {id: "directory", widget: "input", label: "配置目录", label_en: "Configuration folder", bind: "directory", format: "path"}
+          - {id: "action", widget: "button", label: "校验", label_en: "Validate"}
+      - id: "thresholds"
+        label: "阈值配置"
+        label_en: "Thresholds"
+        state: "local"
+        note: "由应用服务管理，不是独立的协议命令。"
+        note_en: "Managed by application services, not a standalone RPC."
+        controls:
+          - {id: "file", widget: "input", label: "阈值文件", label_en: "Threshold file", bind: "file", format: "path"}
+          - {id: "action", widget: "button", label: "校验", label_en: "Validate"}
+          - {id: "generate", widget: "button", label: "生成", label_en: "Generate"}
+          - {id: "load", widget: "button", label: "加载", label_en: "Load"}
+          - {id: "save", widget: "button", label: "保存", label_en: "Save"}
+      - id: "evaluation"
+        label: "测试统计"
+        label_en: "Evaluation"
+        state: "local"
+        note: "由应用服务管理，不是独立的协议命令。"
+        note_en: "Managed by application services, not a standalone RPC."
+        controls:
+          - {id: "result", widget: "read_only", label: "测试结果", label_en: "Results", bind: "result", format: "status"}
+          - {id: "evaluation", widget: "read_only", label: "阈值判定", label_en: "Threshold evaluation", bind: "evaluation", format: "status"}
+      - id: "references"
+        label: "参考值"
+        label_en: "References"
+        state: "local"
+        note: "由应用服务管理，不是独立的协议命令。"
+        note_en: "Managed by application services, not a standalone RPC."
+        controls:
+          - {id: "hr", widget: "input", label: "心率", label_en: "HR", bind: "hr", format: "text"}
+          - {id: "hrv", widget: "input", label: "HRV", label_en: "HRV", bind: "hrv", format: "text"}
+          - {id: "spo2", widget: "input", label: "血氧", label_en: "SpO₂", bind: "spo2", format: "text"}
+          - {id: "action", widget: "button", label: "设置", label_en: "Set"}
+          - {id: "clear", widget: "button", label: "清空", label_en: "Clear"}
+      - id: "monitor"
+        label: "心率参考监测"
+        label_en: "HR reference monitor"
+        state: "local"
+        note: "由应用服务管理，不是独立的协议命令。"
+        note_en: "Managed by application services, not a standalone RPC."
+        controls:
+          - {id: "device_address", widget: "input", label: "设备地址", label_en: "Device address", bind: "device_address", format: "text"}
+          - {id: "status", widget: "read_only", label: "状态", label_en: "Status", bind: "status", format: "status"}
+          - {id: "action", widget: "button", label: "启动", label_en: "Start"}
+          - {id: "stop", widget: "button", label: "停止", label_en: "Stop"}
