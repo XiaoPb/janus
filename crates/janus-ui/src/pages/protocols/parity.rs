@@ -144,7 +144,7 @@ fn hint(text: impl Into<gpui_kit::SharedString>, t: Tokens) -> Div {
     plain(text).text_color(rgb(t.ink_muted))
 }
 fn cells<'a>(items: impl IntoIterator<Item = &'a str>, header: bool, t: Tokens) -> Div {
-    let mut r = row().px_2().py_2();
+    let mut r = row().px_2().py(px(t.density.padding(8.)));
     r = if header {
         r.bg(rgb(t.surface_hover))
             .rounded_md()
@@ -562,7 +562,7 @@ fn check_frame(line: &str) -> FrameCheck {
 fn sample_row(t: Tokens, frame: &FrameCheck) -> Div {
     let mut r = row()
         .px_2()
-        .py_1()
+        .py(px(t.density.padding(4.)))
         .border_b_1()
         .border_color(rgb(t.line))
         .child(

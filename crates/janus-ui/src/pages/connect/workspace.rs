@@ -1421,7 +1421,11 @@ fn landing(
             rows.child(
                 line()
                     .px_2()
-                    .py(px(if k == "uart" || compact { 2. } else { 8. }))
+                    .py(px(t.density.padding(if k == "uart" || compact {
+                        2.
+                    } else {
+                        8.
+                    })))
                     .rounded_md()
                     .bg(rgb(if l.selected == i {
                         t.accent_soft

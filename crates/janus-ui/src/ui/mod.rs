@@ -11,12 +11,35 @@ pub mod imp;
 
 pub use imp::*;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListDensity {
+    Compact,
+    #[default]
+    Standard,
+    Comfortable,
+}
+
+impl ListDensity {
+    pub const ALL: [Self; 3] = [Self::Compact, Self::Standard, Self::Comfortable];
+
+    // Adjust whitespace, never text metrics or a control's hit area.
+    pub fn padding(self, standard: f32) -> f32 {
+        match self {
+            Self::Compact => standard * 0.5,
+            Self::Standard => standard,
+            Self::Comfortable => standard + 2.,
+        }
+    }
+}
+
 /// Semantic colors derived from the bundled Janus themes.
 ///
 /// Values mirror `assets/themes/janus-light.json` and `janus-dark.json`; the unit
 /// tests below keep them in sync.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tokens {
+    pub density: ListDensity,
     pub background: u32,
     pub surface: u32,
     pub surface_hover: u32,
@@ -46,6 +69,7 @@ impl Tokens {
     }
 
     pub const LIGHT: Self = Self {
+        density: ListDensity::Standard,
         background: 0xeff3f8,
         surface: 0xffffff,
         surface_hover: 0xe8eef6,
@@ -70,6 +94,7 @@ impl Tokens {
     };
 
     pub const DARK: Self = Self {
+        density: ListDensity::Standard,
         background: 0x101621,
         surface: 0x192230,
         surface_hover: 0x253348,

@@ -157,8 +157,8 @@ fn field(
         .gap_2()
         .justify_between()
         .flex_shrink_0()
-        .min_h(px(53.))
-        .py_2()
+        .min_h(px(37. + 2. * t.density.padding(8.)))
+        .py(px(t.density.padding(8.)))
         .border_b_1()
         .border_color(rgba((t.ink_muted << 8) | 0x50))
         .child(copy(t, id, title, desc))
@@ -823,7 +823,7 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
         .child(field(
             &t,
             IconId::Density,
-            w("界面密度", "Density"),
+            w("列表密度", "List density"),
             w(
                 "紧凑布局可同时查看更多内容。",
                 "Compact spacing fits more content.",

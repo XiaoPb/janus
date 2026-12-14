@@ -179,7 +179,9 @@ impl Values {
         if self.opacity < 100 && !self.contrast {
             t.blend_window_background(self.opacity);
         }
-        t.with_appearance(self.accent_rgb(), self.contrast)
+        let mut styled = t.with_appearance(self.accent_rgb(), self.contrast);
+        styled.density = self.density;
+        styled
     }
     fn edit(&mut self, i: usize, s: &str) -> Option<()> {
         let s = s.trim();
@@ -274,14 +276,14 @@ pub(super) fn picker(
     let names: &[&'static str] = match (material, en) {
         (true, true) => &["Solid", "Mica", "Acrylic", "Mica Alt", "Glass"],
         (true, false) => &["纯色", "Mica", "Acrylic", "Mica Alt", "玻璃"],
-        (false, true) => &["Comfortable", "Compact"],
-        (false, false) => &["舒适", "紧凑"],
+        (false, true) => &["Compact", "Standard", "Comfortable"],
+        (false, false) => &["紧凑", "标准", "舒适"],
     };
     let v = &p.state.draft;
     let idx = if material {
         v.material
     } else {
-        usize::from(v.compact)
+        v.density as usize
     };
     let (id, title) = if material {
         (
@@ -295,13 +297,45 @@ pub(super) fn picker(
         if material {
             p.state.draft.material = i;
         } else {
-            p.state.draft.compact = i == 1;
+            if let Some(density) = crate::ui::ListDensity::ALL.get(i) {
+                p.state.draft.density = *density;
+            }
         }
     })
 }
 #[cfg(test)]
 mod tests {
     use super::{Appearance, Tokens, Values};
+    #[test]
+    fn density_migrates_and_controls_row_spacing_without_recoloring() {
+        use crate::ui::ListDensity;
+        let mut data = serde_json::to_value(Values::default()).unwrap();
+        data.as_object_mut().unwrap().remove("density");
+        for flag in [true, false] {
+            data["compact"] = flag.into();
+            let v: Values = serde_json::from_value(data.clone()).unwrap();
+            assert_eq!(
+                v.density,
+                if flag {
+                    ListDensity::Compact
+                } else {
+                    ListDensity::Comfortable
+                }
+            );
+        }
+        for (density, expected) in ListDensity::ALL.into_iter().zip([4., 8., 10.]) {
+            let v = Values {
+                density,
+                ..Values::default()
+            };
+            let loaded: Values = serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
+            for base in [Tokens::LIGHT, Tokens::DARK] {
+                let t = loaded.appearance_tokens(base);
+                assert_eq!(t.density.padding(8.), expected);
+                assert_eq!(t.surface, base.surface);
+            }
+        }
+    }
     #[test]
     fn dark_gray_follows_resolved_mode_and_respects_high_contrast() {
         use janus_services::ThemeMode::{Dark, Light};

@@ -76,7 +76,7 @@ pub fn kv_row(
         .items_center()
         .justify_between()
         .gap_3()
-        .py_1()
+        .py(px(tokens.density.padding(4.)))
         .child(
             div()
                 .text_sm()

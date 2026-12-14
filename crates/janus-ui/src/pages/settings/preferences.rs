@@ -11,7 +11,23 @@ pub enum Section {
     Shortcuts,
     About,
 }
+use crate::ui::ListDensity;
 use Section::*;
+
+// The original picker labelled compact=false "Comfortable".
+fn read_density<'de, D: serde::Deserializer<'de>>(de: D) -> Result<ListDensity, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        Named(ListDensity),
+        Legacy(bool),
+    }
+    Ok(match <Saved as serde::Deserialize>::deserialize(de)? {
+        Saved::Named(value) => value,
+        Saved::Legacy(true) => ListDensity::Compact,
+        Saved::Legacy(false) => ListDensity::Comfortable,
+    })
+}
 pub const SECTIONS: [Section; 8] = [
     Appearance, Language, Terminal, Connection, Plot, Storage, Shortcuts, About,
 ];
@@ -64,7 +80,8 @@ pub struct Values {
     // Absent in earlier v1 snapshots and bundled recipes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tint: Option<Tint>,
-    pub compact: bool,
+    #[serde(alias = "compact", deserialize_with = "read_density")]
+    pub density: ListDensity,
     pub size: u8,
     pub material: usize,
     #[serde(default = "opaque")]
@@ -126,7 +143,7 @@ impl Default for Values {
             custom_background: None,
             artwork: None,
             tint: None,
-            compact: false,
+            density: ListDensity::Standard,
             size: 14,
             material: crate::theme::material::DEFAULT_INDEX,
             opacity: opaque(),
@@ -200,7 +217,7 @@ impl Values {
                 custom_background,
                 artwork,
                 tint,
-                compact,
+                density,
                 size,
                 material,
                 opacity,
