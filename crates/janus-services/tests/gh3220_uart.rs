@@ -195,7 +195,7 @@ fn peer(ready: std::sync::mpsc::Sender<()>, interactive: bool) {
     let mut running = None;
     let mut reject_once = !interactive;
     let mut bank = std::collections::BTreeMap::new();
-    let until = Instant::now() + Duration::from_secs(if interactive { 180 } else { 12 });
+    let until = Instant::now() + Duration::from_secs(if interactive { 180 } else { 45 });
     while Instant::now() < until {
         server.pump();
         for event in rx.try_iter() {
@@ -462,6 +462,11 @@ fn gh3220_pair() {
         }
         std::thread::sleep(Duration::from_millis(120));
     }
+    assert!(!app.gh3220_factory_active(binding));
+    assert!(
+        app.prepare_gh3220(binding, &Gh3220Command::MptStatus)
+            .is_err()
+    );
     for v in extra() {
         let preview = app.prepare_gh3220(binding, &v.cmd).unwrap();
         assert_eq!(preview.bytes(), wire(v.op, v.tx));
@@ -485,7 +490,41 @@ fn gh3220_pair() {
             assert!(Instant::now() < until, "{:?}: {status:?}", v.cmd);
             std::thread::sleep(Duration::from_millis(3));
         }
-        std::thread::sleep(Duration::from_millis(120));
+        match v.cmd {
+            Gh3220Command::MptEnter => {
+                assert!(app.gh3220_factory_active(binding));
+                assert!(
+                    app.prepare_gh3220(binding, &Gh3220Command::MptStart { item: 3 })
+                        .is_err()
+                );
+                std::thread::sleep(Duration::from_millis(325));
+                assert!(
+                    app.prepare_gh3220(
+                        binding,
+                        &Gh3220Command::RegRead {
+                            addr: 0x1234,
+                            count: 1
+                        }
+                    )
+                    .is_err()
+                );
+            }
+            Gh3220Command::MptExit => {
+                assert!(!app.gh3220_factory_active(binding));
+                let read = Gh3220Command::RegRead {
+                    addr: 0x1234,
+                    count: 1,
+                };
+                assert!(app.prepare_gh3220(binding, &read).is_err());
+                std::thread::sleep(Duration::from_millis(225));
+                assert!(
+                    app.prepare_gh3220(binding, &Gh3220Command::MptStatus)
+                        .is_err()
+                );
+                assert!(app.prepare_gh3220(binding, &read).is_ok());
+            }
+            _ => std::thread::sleep(Duration::from_millis(120)),
+        }
     }
     app.disconnect(device).unwrap();
     worker.join().unwrap();
