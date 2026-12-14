@@ -1825,6 +1825,8 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                 .rounded_md()
         };
         content = content
+            .gap(px(14.))
+            .max_w(px(490.))
             .child(text(
                 format!(
                     "GATT · {} · MTU {} · {}",
@@ -1851,25 +1853,35 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
             )
             .child(section(format!("{service}   UART Service")))
             .child(
-                line()
-                    .child(text(format!("{rx}   RX"), t.ink))
-                    .child(selector(s, Field::Rx, en, cx))
-                    .child(b(
-                        Action::Notify,
-                        if s.notify {
-                            "取消订阅"
-                        } else {
-                            "订阅通知"
-                        },
-                        !s.online,
-                        cx,
-                    )),
+                profile_form::row()
+                    .child(profile_form::field(
+                        &format!("{rx}   RX"),
+                        selector(s, Field::Rx, en, cx),
+                    ))
+                    .child(
+                        b(
+                            Action::Notify,
+                            if s.notify {
+                                "取消订阅"
+                            } else {
+                                "订阅通知"
+                            },
+                            !s.online,
+                            cx,
+                        )
+                        .h(px(34.)),
+                    ),
             )
             .child(
-                line()
-                    .child(text(format!("{tx}   TX"), t.ink))
-                    .child(selector(s, Field::Route, en, cx))
-                    .child(selector(s, Field::Write, en, cx)),
+                profile_form::row()
+                    .child(profile_form::field(
+                        &format!("{tx}   TX"),
+                        selector(s, Field::Route, en, cx),
+                    ))
+                    .child(profile_form::field(
+                        if en { "Write mode" } else { "写入方式" },
+                        selector(s, Field::Write, en, cx),
+                    )),
             )
             .child(text(
                 format!(
@@ -2047,7 +2059,13 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
     } else if s.panel == Some(Panel::Config) {
         // Protect the entire card (padding included), not its full-width centering
         // wrapper. Wheel events still reach the viewport on short windows.
-        content = content.block_mouse_except_scroll();
+        content = content
+            .max_w(px(490.))
+            .p(px(16.))
+            .gap(px(14.))
+            .max_h_full()
+            .min_h_0()
+            .block_mouse_except_scroll();
         let (field, note) = match s.kind {
             "uart" => (
                 "波特率 · 1–4000000",
@@ -2068,6 +2086,8 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
         content = content.child(
             line()
                 .justify_between()
+                .flex_shrink_0()
+                .gap(px(14.))
                 .child(
                     text(
                         format!(
@@ -2091,65 +2111,79 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                         false,
                         cx,
                     )
-                    .ghost(),
+                    .ghost()
+                    .h(px(34.)),
                 ),
         );
-        content = content
-            .child(text(
-                if targets(s.kind)[s.target].failure.is_some() {
-                    tr(en, "配置草稿 · 未建立连接")
-                } else if s.kind == "uart" {
-                    let detail = targets(s.kind)[s.target].detail;
-                    // The inventory hint's default frame is not the applied frame.
-                    detail.rsplit_once(" · ").map_or(detail, |(id, _)| id)
-                } else if s.kind == "ble" && !s.native_ble() {
-                    if en { "AT module" } else { "AT 模块" }
-                } else {
-                    tr(en, targets(s.kind)[s.target].detail)
-                },
-                t.ink_muted,
-            ))
-            .child(text(
-                match s.kind {
-                    "tcp" => format!(
-                        "{}:{} · {} {} s · {}",
-                        s.profile.host,
-                        s.profile.port,
-                        tr(en, "超时"),
-                        s.profile.seconds,
-                        tr(en, &s.profile.caption(OptionKey::Keepalive))
-                    ),
-                    "mqtt" => format!(
-                        "{}:{} · {} · {} {} s · {}",
-                        s.profile.host,
-                        s.profile.port,
-                        s.profile.client,
-                        tr(en, "心跳"),
-                        s.profile.seconds,
-                        tr(en, &s.profile.caption(OptionKey::Tls))
-                    ),
-                    _ => tr(en, note).to_owned(),
-                },
-                t.ink_muted,
-            ))
-            .child(text(
-                if s.kind == "uart" || (s.kind == "ble" && !s.native_ble()) {
-                    format!(
-                        "{field}    {}{} / {}",
-                        tr(en, "当前："),
-                        s.applied,
-                        s.profile.frame_shorthand()
-                    )
-                } else {
-                    format!("{field}    {}{}", tr(en, "当前："), s.applied)
-                },
-                t.ink,
-            ))
-            .child(Input::new(&f.config).aria_label(field))
-            .child(profile_form::session_controls(s, f, en, cx));
+        let mut body = col().flex_none().gap(px(14.)).child(
+            col()
+                .gap(px(4.))
+                .child(text(
+                    if targets(s.kind)[s.target].failure.is_some() {
+                        tr(en, "配置草稿 · 未建立连接")
+                    } else if s.kind == "uart" {
+                        let detail = targets(s.kind)[s.target].detail;
+                        // The inventory hint's default frame is not the applied frame.
+                        detail.rsplit_once(" · ").map_or(detail, |(id, _)| id)
+                    } else if s.kind == "ble" && !s.native_ble() {
+                        if en { "AT module" } else { "AT 模块" }
+                    } else {
+                        tr(en, targets(s.kind)[s.target].detail)
+                    },
+                    t.ink_muted,
+                ))
+                .child(text(
+                    match s.kind {
+                        "tcp" => format!(
+                            "{}:{} · {} {} s · {}",
+                            s.profile.host,
+                            s.profile.port,
+                            tr(en, "超时"),
+                            s.profile.seconds,
+                            tr(en, &s.profile.caption(OptionKey::Keepalive))
+                        ),
+                        "mqtt" => format!(
+                            "{}:{} · {} · {} {} s · {}",
+                            s.profile.host,
+                            s.profile.port,
+                            s.profile.client,
+                            tr(en, "心跳"),
+                            s.profile.seconds,
+                            tr(en, &s.profile.caption(OptionKey::Tls))
+                        ),
+                        _ => tr(en, note).to_owned(),
+                    },
+                    t.ink_muted,
+                ))
+                .child(text(
+                    if s.kind == "uart" || (s.kind == "ble" && !s.native_ble()) {
+                        format!(
+                            "{field}    {}{} / {}",
+                            tr(en, "当前："),
+                            s.applied,
+                            s.profile.frame_shorthand()
+                        )
+                    } else {
+                        format!("{field}    {}{}", tr(en, "当前："), s.applied)
+                    },
+                    t.ink,
+                )),
+        );
+        let serial = s.kind == "uart" || (s.kind == "ble" && !s.native_ble());
+        if !serial {
+            body = body.child(Input::new(&f.config).aria_label(field).w_full().h(px(34.)));
+        }
+        if serial || (f.tools.advanced && !s.native_ble()) {
+            body = body.child(profile_form::session_controls(s, f, en, cx));
+        }
         if f.tools.advanced {
-            content = match s.kind {
-                "ble" if s.native_ble() => content
+            let section = col()
+                .gap(px(10.))
+                .border_t_1()
+                .border_color(rgb(t.line))
+                .pt(px(12.));
+            body = body.child(match s.kind {
+                "ble" if s.native_ble() => section
                     .child(text(
                         format!(
                             "{} · MTU {} · {} {} B · {}",
@@ -2162,11 +2196,21 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                         t.accent,
                     ))
                     .child(
-                        line()
-                            .child(selector(s, Field::StageWrite(f.tools.command), en, cx))
-                            .child(selector(s, Field::StageRx(f.tools.indicate), en, cx)),
+                        profile_form::row()
+                            .child(profile_form::field(
+                                if en { "Write mode" } else { "写入方式" },
+                                selector(s, Field::StageWrite(f.tools.command), en, cx),
+                            ))
+                            .child(profile_form::field(
+                                if en {
+                                    "Notification mode"
+                                } else {
+                                    "通知方式"
+                                },
+                                selector(s, Field::StageRx(f.tools.indicate), en, cx),
+                            )),
                     ),
-                "mqtt" => content
+                "mqtt" => section
                     .child(text(
                         tr(en, "身份与 TLS · 系统凭据引用 · 不记录密码或私钥"),
                         t.accent,
@@ -2179,7 +2223,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                         },
                         t.warn,
                     )),
-                "tcp" => content
+                "tcp" => section
                     .child(text(
                         tr(en, "超时与分帧 · LF 最大 4096 B · 原始块保留读取边界"),
                         t.accent,
@@ -2188,25 +2232,44 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                         tr(en, "TCP 读取边界不是消息边界，断线不补发。"),
                         t.ink_muted,
                     )),
-                _ => content.child(text(
+                _ => section.child(text(
                     tr(en, "流控与分帧 · LF 最大 4096 B · 切换分帧清除半帧"),
                     t.accent,
                 )),
-            };
+            });
         }
+        content = content.child(
+            div()
+                .id(("parameter-body", s.id))
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .py_1()
+                .child(body),
+        );
         if let Some(notice) = s.config_notice() {
             content = content.child(text(tr(en, notice), t.danger));
         }
         content = content.child(
             line()
-                .child(b(
-                    Action::Dismiss,
-                    if s.discard { "确认放弃" } else { "取消" },
-                    false,
-                    cx,
-                ))
+                .justify_end()
+                .flex_shrink_0()
+                .gap(px(14.))
+                .border_t_1()
+                .border_color(rgb(t.line))
+                .pt(px(12.))
+                .child(
+                    b(
+                        Action::Dismiss,
+                        if s.discard { "确认放弃" } else { "取消" },
+                        false,
+                        cx,
+                    )
+                    .h(px(34.)),
+                )
                 .child(
                     b(Action::Apply, "应用模拟参数", !s.online, cx)
+                        .h(px(34.))
                         .with_variant(ButtonVariant::Primary),
                 ),
         );
@@ -2369,7 +2432,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
         .justify_center()
         .pt_3()
         .child(content);
-    if s.panel == Some(Panel::Subscriptions) {
+    if matches!(s.panel, Some(Panel::Subscriptions | Panel::Config)) {
         dialog.h_full().items_start()
     } else {
         dialog
@@ -2650,6 +2713,11 @@ fn selector(s: &Session, field: Field, en: bool, cx: &mut Cx<'_>) -> AnyElement 
         .tooltip(label)
         .label(value.clone())
         .child(Icon::new(IconId::Expand).size(px(14.)));
+    let button = if matches!(panel, Some(Panel::Config | Panel::Gatt)) {
+        button.w_full().h(px(34.)).justify_between()
+    } else {
+        button
+    };
     if blocked {
         return button.disabled(true).into_any_element();
     }
@@ -3414,7 +3482,7 @@ fn terminal(
     if s.panel.is_some() {
         let viewport = div().id("device-panel").size_full().p_3();
         let dialog = panel(s, f, t, en, cx);
-        let viewport = if s.panel == Some(Panel::Subscriptions) {
+        let viewport = if matches!(s.panel, Some(Panel::Subscriptions | Panel::Config)) {
             viewport.child(dialog)
         } else {
             viewport

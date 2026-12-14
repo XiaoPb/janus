@@ -42,6 +42,36 @@ pub(super) fn session_controls(s: &Session, f: &Fields, en: bool, cx: &mut Cx<'_
     }
     .render(&s.staged, cx)
 }
+// Wrap pairs independently: a wide card never produces a third column,
+// and a lone field (or a narrow window) gets the entire row.
+pub(super) fn field(label: &str, control: impl IntoElement) -> Div {
+    col()
+        .flex_1()
+        .min_w(px(164.))
+        .max_w_full()
+        .gap(px(6.))
+        .child(div().text_sm().child(label.to_owned()))
+        .child(control)
+}
+pub(super) fn row() -> Div {
+    div().flex().flex_wrap().w_full().gap(px(14.)).items_end()
+}
+
+fn ordered_options(p: &Profile, kind: &str, index: usize, advanced: bool) -> Vec<OptionKey> {
+    use OptionKey::*;
+    let mut keys = p.options(kind, index).to_vec();
+    keys.retain(|key| advanced || matches!(key, Bits | Parity | Stop | Flow));
+    keys.sort_by_key(|key| match key {
+        Bits => 0,
+        Stop => 1,
+        Parity => 2,
+        Flow => 3,
+        RxFraming | Retry | Auth => 4,
+        Dtr | Rts | Tls | Keepalive => 5,
+    });
+    keys
+}
+
 impl Form {
     fn apply(
         &self,
@@ -103,24 +133,36 @@ impl Form {
     }
     fn render(&self, p: &Profile, cx: &mut Cx<'_>) -> Div {
         use OptionKey::*;
-        let mut bar = line();
+        let mut bar = col().gap(px(14.));
+        let mut fields = Vec::new();
+        let mut checks = Vec::new();
         let en = self.en;
         let tr = |zh, eng| if en { eng } else { zh };
         if matches!((self.kind, self.row), ("uart", _) | ("ble", 3)) {
             let baud = self.field.read(cx).value().parse::<u32>().ok();
             let current = BAUD_RATES.iter().position(|&n| Some(n) == baud);
-            bar = bar.child(self.menu(
-                None,
-                tr("常用波特率", "Baud presets"),
-                BAUD_RATES.iter().map(u32::to_string).collect(),
-                current,
-                cx,
+            let label = tr("波特率", "Baud rate");
+            fields.push(field(
+                label,
+                Input::new(&self.field)
+                    .aria_label(label)
+                    .w_full()
+                    .h(px(34.))
+                    .disabled(self.busy),
+            ));
+            let presets = tr("常用波特率", "Baud presets");
+            fields.push(field(
+                presets,
+                self.menu(
+                    None,
+                    presets,
+                    BAUD_RATES.iter().map(u32::to_string).collect(),
+                    current,
+                    cx,
+                ),
             ));
         }
-        for &key in p.options(self.kind, self.row) {
-            if !self.advanced && !matches!(key, Bits | Parity | Stop) {
-                continue;
-            }
+        for key in ordered_options(p, self.kind, self.row, self.advanced) {
             let (label, values, current): (&str, &[&str], usize) = match key {
                 Bits => (
                     tr("数据位", "Bits"),
@@ -188,7 +230,7 @@ impl Form {
             };
             if values.is_empty() {
                 let form = self.clone();
-                bar = bar.child(
+                checks.push(
                     Checkbox::new(format!("profile-{:?}-{key:?}", self.field.entity_id()))
                         .label(label)
                         .checked(current == 1)
@@ -198,14 +240,24 @@ impl Form {
                         })),
                 );
             } else {
-                bar = bar.child(self.menu(
-                    Some(key),
+                fields.push(field(
                     label,
-                    values.iter().map(|v| v.to_string()).collect(),
-                    Some(current),
-                    cx,
+                    self.menu(
+                        Some(key),
+                        label,
+                        values.iter().map(|v| v.to_string()).collect(),
+                        Some(current),
+                        cx,
+                    ),
                 ));
             }
+        }
+        let mut fields = fields.into_iter();
+        while let Some(first) = fields.next() {
+            bar = bar.child(row().child(first).children(fields.next()));
+        }
+        if !checks.is_empty() {
+            bar = bar.child(line().gap(px(18.)).min_h(px(30.)).children(checks));
         }
         bar
     }
@@ -217,17 +269,16 @@ impl Form {
         current: Option<usize>,
         cx: &mut Cx<'_>,
     ) -> AnyElement {
-        let title = if key.is_some()
-            && let Some(v) = current.and_then(|i| values.get(i))
-        {
-            format!("{label} · {v}")
-        } else {
-            label.to_owned()
-        };
+        let value = current
+            .and_then(|i| values.get(i))
+            .map(String::as_str)
+            .unwrap_or(if self.en { "Custom" } else { "自定义" });
         let button = Button::new(format!("profile-{:?}-{key:?}", self.field.entity_id()))
-            .small()
-            .label(title.clone())
-            .accessibility_label(title)
+            .w_full()
+            .h(px(34.))
+            .justify_between()
+            .label(value.to_owned())
+            .accessibility_label(format!("{label}: {value}"))
             .child(Icon::new(IconId::Expand).size(px(14.)));
         if self.busy {
             return button.disabled(true).into_any_element();
@@ -250,5 +301,35 @@ impl Form {
                 menu
             })
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pairs_frame_fields_and_keeps_all_advanced_choices() {
+        use OptionKey::*;
+        for (kind, index) in [
+            ("uart", 0),
+            ("ble", 3),
+            ("ble", 0),
+            ("tcp", 0),
+            ("tcp", 1),
+            ("mqtt", 0),
+        ] {
+            let profile = Profile::sample(kind, index);
+            let basic = ordered_options(&profile, kind, index, false);
+            if matches!((kind, index), ("uart", _) | ("ble", 3)) {
+                assert_eq!(basic, [Bits, Stop, Parity, Flow]);
+            } else {
+                assert!(basic.is_empty());
+            }
+            let all = ordered_options(&profile, kind, index, true);
+            let supported = profile.options(kind, index);
+            assert_eq!(all.len(), supported.len());
+            assert!(supported.iter().all(|key| all.contains(key)));
+            assert!(all.starts_with(&basic));
+        }
     }
 }
