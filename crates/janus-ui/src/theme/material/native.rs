@@ -218,11 +218,8 @@ impl Backdrop {
         dark: bool,
     ) {
         let mut base = resolve(index, high);
-        let desired = allowed_target(
-            base.requested,
-            high,
-            consent || (base.requested == Material::Acrylic && super::probe_enabled()),
-        );
+        // Diagnostic probes can vary shell coverage, never authorize desktop disclosure.
+        let desired = allowed_target(base.requested, high, consent);
         if !high && base.requested == Material::Acrylic && desired.is_none() {
             base.fallback = Some(Fallback::ConfirmAcrylic);
         }
