@@ -1369,7 +1369,7 @@ mod material_tests {
         assert!(title.contains("当前") && hint.contains("应用内玻璃"));
         draft.contrast = true;
         let (title, hint) = material_status(&glass, &draft, false);
-        assert!(title.contains("待应用") && hint.contains("高对比度"));
+        assert!(title.contains("预览中") && hint.contains("高对比度"));
         draft.contrast = false;
         for index in 1..=3 {
             draft.material = index;
