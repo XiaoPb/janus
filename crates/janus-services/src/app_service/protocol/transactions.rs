@@ -2,7 +2,7 @@
 use super::*;
 use crate::{RequestId, SessionKey, TransportEvent, TransportState};
 use janus_protocols::{
-    capabilities::{self, Gh3220Command, TypedRequest},
+    capabilities::{self, Gh3220Command, GhRpcCommand, TypedRequest},
     session::{BinaryMessage, StructuredEvent},
 };
 
@@ -38,6 +38,7 @@ pub struct TypedPreview {
     kind: Option<u8>,
     invoke: u8,
     gh3220: Option<Gh3220Command>,
+    gh_rpc: Option<GhRpcCommand>,
     request: TypedRequest,
 }
 impl TypedPreview {
@@ -198,6 +199,11 @@ impl Transactions {
             p.finish(TypedPhase::TimedOut);
             return;
         }
+        if let Some(value) = p.request.matcher.rejection(message) {
+            p.status.value = Some(value);
+            p.finish(TypedPhase::Rejected);
+            return;
+        }
         if let Some(reply) = p.request.matcher.matches(message) {
             let phase = if p.request.matcher.is_status()
                 && reply.value.first().is_some_and(|value| *value != 0)
@@ -229,14 +235,21 @@ impl AppService {
         id: &str,
         kind: Option<u8>,
     ) -> Result<TypedPreview, Error> {
-        self.prepare_command(binding, id, kind, None)
+        self.prepare_command(binding, id, kind, None, None)
     }
 
     /// These staged families may only run on the explicitly opted-in local
     /// COM9 session. The four established read-only queries do not use this gate.
     pub fn can_prepare_gh3220(&self, binding: StreamBinding) -> bool {
-        binding.protocol.id == "gh-uprotocol"
-            && self.stream_binding(binding.device_id).ok() == Some(binding)
+        binding.protocol.id == "gh-uprotocol" && self.virtual_protocol_binding(binding)
+    }
+
+    pub fn can_prepare_gh_rpc(&self, binding: StreamBinding) -> bool {
+        binding.protocol.id == "gh-rpc" && self.virtual_protocol_binding(binding)
+    }
+
+    fn virtual_protocol_binding(&self, binding: StreamBinding) -> bool {
+        self.stream_binding(binding.device_id).ok() == Some(binding)
             && self.session_key(binding.device_id).is_some_and(|session| {
                 self.virtual_protocol_session == Some(session)
                     && self
@@ -314,7 +327,18 @@ impl AppService {
             return Err(denied());
         }
         self.validate_gh3220_operation(binding, command)?;
-        self.prepare_command(binding, command.id(), None, Some(command))
+        self.prepare_command(binding, command.id(), None, Some(command), None)
+    }
+
+    pub fn prepare_gh_rpc(
+        &mut self,
+        binding: StreamBinding,
+        command: &GhRpcCommand,
+    ) -> Result<TypedPreview, Error> {
+        if !self.can_prepare_gh_rpc(binding) {
+            return Err(denied());
+        }
+        self.prepare_command(binding, command.id(), None, None, Some(command))
     }
 
     fn prepare_command(
@@ -323,6 +347,7 @@ impl AppService {
         id: &str,
         kind: Option<u8>,
         gh3220: Option<&Gh3220Command>,
+        gh_rpc: Option<&GhRpcCommand>,
     ) -> Result<TypedPreview, Error> {
         let profile = self.bound_profile(binding)?;
         let route = self.protocol_route(binding)?;
@@ -344,9 +369,11 @@ impl AppService {
             1
         };
         let serial = tx.serial;
-        let request = match gh3220 {
-            Some(command) => capabilities::preview_gh3220(&profile, command),
-            None => capabilities::preview(&profile, id, kind, invoke),
+        let request = match (gh3220, gh_rpc) {
+            (Some(command), None) => capabilities::preview_gh3220(&profile, command),
+            (None, Some(command)) => capabilities::preview_gh_rpc(&profile, command, invoke),
+            (None, None) => capabilities::preview(&profile, id, kind, invoke),
+            _ => return Err(denied()),
         }
         .map_err(Error::InvalidConfiguration)?;
         Ok(TypedPreview {
@@ -361,24 +388,25 @@ impl AppService {
             kind,
             invoke,
             gh3220: gh3220.cloned(),
+            gh_rpc: gh_rpc.cloned(),
             request,
         })
     }
     pub fn submit_typed(&mut self, ticket: TypedPreview) -> Result<RequestId, Error> {
         let b = ticket.binding;
-        if b.protocol.id != "gh-uprotocol" {
-            return Err(Error::InvalidConfiguration(
-                "GH3036 secure reply contract is preview-only".into(),
-            ));
-        }
         let profile = self.bound_profile(b)?;
-        let expected = match &ticket.gh3220 {
-            Some(command) if self.can_prepare_gh3220(b) => {
+        let expected = match (&ticket.gh3220, &ticket.gh_rpc) {
+            (Some(command), None) if self.can_prepare_gh3220(b) => {
                 self.validate_gh3220_operation(b, command)?;
                 capabilities::preview_gh3220(&profile, command)
             }
-            Some(_) => return Err(denied()),
-            None => capabilities::preview(&profile, &ticket.id, ticket.kind, ticket.invoke),
+            (None, Some(command)) if self.can_prepare_gh_rpc(b) => {
+                capabilities::preview_gh_rpc(&profile, command, ticket.invoke)
+            }
+            (None, None) if b.protocol.id == "gh-uprotocol" => {
+                capabilities::preview(&profile, &ticket.id, ticket.kind, ticket.invoke)
+            }
+            _ => return Err(denied()),
         }
         .map_err(Error::InvalidConfiguration)?;
         if !Arc::ptr_eq(&self.connections[&b.device_id].generation(), &ticket.owner)
@@ -408,6 +436,11 @@ impl AppService {
         }
         let started = Instant::now();
         stream.history.last_command = Some(started);
+        if ticket.gh_rpc.is_some() {
+            // Do not reuse an invoke byte on one live stream, including after a
+            // rebind; otherwise a late final reply could validate a newer send.
+            tx.invoke = ticket.invoke;
+        }
         let bytes = ticket.request.bytes.clone();
 
         // Register before enqueue. Transport notifications cannot be pumped until
@@ -604,6 +637,11 @@ mod protocol_transaction {
     #[test]
     fn disconnect_retires_pending_and_rpc_is_preview_only() {
         let (mut app, b, _peer) = connect("gh-rpc");
+        assert!(!app.can_prepare_gh_rpc(b));
+        assert!(
+            app.prepare_gh_rpc(b, &GhRpcCommand::Version { kind: 1 })
+                .is_err()
+        );
         let rpc = app.prepare_typed(b, "gh3036.version", Some(1)).unwrap();
         assert!(app.submit_typed(rpc).is_err());
         assert_eq!(app.devices_stats(b.device_id).unwrap().1, 0);
