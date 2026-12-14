@@ -28,6 +28,8 @@ use std::{
 mod profile_form;
 #[path = "scenes.rs"]
 mod scenes;
+#[path = "uart_picker.rs"]
+mod uart_picker;
 struct Editor {
     opts: Profile,
     values: Vec<(&'static str, Entity<InputState>)>,
@@ -150,6 +152,7 @@ pub struct DeviceWorkspace {
     mock: Mock,
     editors: BTreeMap<(&'static str, usize), Editor>,
     wide_ports: bool,
+    port_picker: Option<uart_picker::Picker>,
     search_language: Option<Language>,
     expanded_examples: BTreeMap<&'static str, bool>,
     searches: BTreeMap<&'static str, Entity<InputState>>,
@@ -168,7 +171,8 @@ impl DeviceWorkspace {
         let language_changed = self.search_language.replace(language) != Some(language);
         let placeholder = tr(language == Language::English, "搜索名称、端口或地址");
         self.wide_ports = window.viewport_size().width >= px(1160.);
-        for k in ["uart", "ble", "tcp", "mqtt"] {
+        uart_picker::sync(self, window, cx);
+        for k in ["ble", "tcp", "mqtt"] {
             if let Some(input) = self.searches.get(k) {
                 if language_changed {
                     input.update(cx, |state, cx| {
@@ -1185,9 +1189,8 @@ fn landing(
     let mut bar = heading(list[en as usize], icon)
         .gap(px(12.))
         .child(div().flex_1());
-    let wide_ports = k == "uart" && ui.wide_ports;
     if k == "uart" && !l.empty {
-        bar = bar.child(text(if en { "Enumerated" } else { "已枚举" }, t.ok));
+        bar = uart_picker::picker(ui, en, busy, t, l.selected);
     }
     if matches!(k, "uart" | "ble") {
         bar = bar.child(
@@ -1282,7 +1285,7 @@ fn landing(
         }
     }
     if let Some(e) = ui.searches.get(k)
-        && !(k == "uart" && l.empty)
+        && k != "uart"
     {
         page = page.child(
             profile_form::parameter_input(e)
@@ -1398,45 +1401,38 @@ fn landing(
     } else {
         col().gap_3()
     };
-    let mut rows = spacing.flex_shrink_0().child(
-        line()
-            .bg(rgb(t.background))
-            .rounded_md()
-            .px_2()
-            .py_1()
-            .child(text(
-                if en {
-                    "Target / Device"
-                } else {
-                    "目标 / 设备"
-                },
-                t.ink_muted,
-            ))
-            .child(div().flex_1())
-            .children(wide_ports.then(|| text("VID : PID", t.ink_muted).w(px(110.))))
-            .child(text(if en { "Status" } else { "状态" }, t.ink_muted).w(px(70.))),
-    );
-    for (i, target) in targets(k).iter().enumerate() {
-        if !visible(i) || !matches_query(target, &l.query) {
-            continue;
-        }
-        let mut parts = target.detail.split(" · ");
-        let device = parts.next().unwrap_or(target.detail);
-        let vid_pid = parts.next().filter(|v| v.contains(':')).unwrap_or("—");
-        let identity = if k == "uart" || compact {
-            div().flex().items_center().gap_2()
-        } else {
-            col().gap_1().items_start()
-        };
-        rows =
-            rows.child(
+    let mut rows = spacing.flex_shrink_0();
+    if k != "uart" {
+        rows = rows.child(
+            line()
+                .bg(rgb(t.background))
+                .rounded_md()
+                .px_2()
+                .py_1()
+                .child(text(
+                    if en {
+                        "Target / Device"
+                    } else {
+                        "目标 / 设备"
+                    },
+                    t.ink_muted,
+                ))
+                .child(div().flex_1())
+                .child(text(if en { "Status" } else { "状态" }, t.ink_muted).w(px(70.))),
+        );
+        for (i, target) in targets(k).iter().enumerate() {
+            if !visible(i) || !matches_query(target, &l.query) {
+                continue;
+            }
+            let identity = if compact {
+                div().flex().items_center().gap_2()
+            } else {
+                col().gap_1().items_start()
+            };
+            rows = rows.child(
                 line()
                     .px_2()
-                    .py(px(t.density.padding(if k == "uart" || compact {
-                        2.
-                    } else {
-                        8.
-                    })))
+                    .py(px(t.density.padding(if compact { 2. } else { 8. })))
                     .rounded_md()
                     .bg(rgb(if l.selected == i {
                         t.accent_soft
@@ -1449,17 +1445,13 @@ fn landing(
                             .min_w_0()
                             .flex_1()
                             .child(pick(k, i, target.name, busy, cx).ghost().flex_shrink_0())
-                            .child(div().text_xs().text_color(rgb(t.ink_muted)).child(
-                                if wide_ports {
-                                    device
-                                } else if k == "uart" {
-                                    target_identity(target.detail)
-                                } else {
-                                    tr(en, target.detail)
-                                },
-                            )),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(t.ink_muted))
+                                    .child(tr(en, target.detail)),
+                            ),
                     )
-                    .children(wide_ports.then(|| text(vid_pid, t.ink).w(px(110.))))
                     .child(
                         text(
                             if target.failure.is_some() {
@@ -1476,32 +1468,30 @@ fn landing(
                         .w(px(70.)),
                     ),
             )
+        }
     }
     let target = &targets(k)[l.selected];
-    let mut details = card()
-        .w(px(394.))
-        .flex_shrink_0()
-        .child(
-            heading(summary[en as usize], IconId::Settings)
-                .pb_2()
-                .border_b_1()
-                .border_color(rgb(t.line)),
-        )
-        .child(
-            div()
-                .text_lg()
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(rgb(t.ink))
-                .child(tr(en, target.name)),
-        )
-        .child(text(
-            if k == "uart" {
-                target_identity(target.detail)
-            } else {
-                tr(en, target.detail)
-            },
-            t.ink_muted,
-        ));
+    let mut details = if k == "uart" {
+        col().gap_3().flex_shrink_0()
+    } else {
+        card()
+            .w(px(394.))
+            .flex_shrink_0()
+            .child(
+                heading(summary[en as usize], IconId::Settings)
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(rgb(t.line)),
+            )
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(rgb(t.ink))
+                    .child(tr(en, target.name)),
+            )
+            .child(text(tr(en, target.detail), t.ink_muted))
+    };
     let editor = ui.editors.get(&(k, l.selected));
     let mut brief = None;
     if let Some(editor) = editor {
@@ -1530,26 +1520,21 @@ fn landing(
                 editor, k, l.selected, busy, en, cx,
             ));
         }
+    } else if k == "uart" {
+        let p = configured_profile(k, l.selected, preferences);
+        for pair in uart_picker::summary(&p, en).chunks(2) {
+            let mut row = profile_form::row();
+            for (label, value) in pair {
+                row = row.child(profile_form::field(
+                    label,
+                    text(value.clone(), t.ink).font_weight(gpui_kit::FontWeight::SEMIBOLD),
+                ));
+            }
+            details = details.child(row);
+        }
     } else {
         let p = configured_profile(k, l.selected, preferences);
         let summary = match k {
-            "uart" => vec![
-                (["波特率", "Baud"], p.baud.clone()),
-                (["数据 / 校验 / 停止", "Frame"], p.frame_shorthand()),
-                (
-                    ["流控", "Flow control"],
-                    [["无", "None"][en as usize], "RTS/CTS", "XON/XOFF"][p.flow].to_owned(),
-                ),
-                (
-                    ["接收分帧", "RX framing"],
-                    if p.line_rx {
-                        ["按行 · LF", "Line · LF"][en as usize]
-                    } else {
-                        ["原始块", "Raw chunks"][en as usize]
-                    }
-                    .to_string(),
-                ),
-            ],
             "tcp" => vec![
                 (
                     ["接收分帧", "RX framing"],
@@ -1675,6 +1660,29 @@ fn landing(
             },
         )
     });
+    if k == "uart" {
+        // Only the content scrolls; even a short window keeps the actions visible.
+        page = page.flex_none().w_full().children(notice).child(details);
+        if !l.recent.is_empty() {
+            page = page.child(rows);
+        }
+        return col()
+            .size_full()
+            .gap_0()
+            .child(root.flex_1().min_h_0().child(page.child(footer)))
+            .child(
+                line()
+                    .flex_shrink_0()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(rgb(t.line))
+                    .child(configure)
+                    .child(div().flex_1())
+                    .child(action),
+            )
+            .into_any_element();
+    }
     if let Some(brief) = brief {
         let strip = line()
             .gap(px(12.))
