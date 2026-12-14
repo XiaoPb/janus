@@ -1811,7 +1811,7 @@ fn chart_canvas(
         .relative()
         .w_full()
         .h(px(if overview { 16. } else { c.height }))
-        .bg(rgb(if overview { t.accent_soft } else { t.surface }))
+        .bg(rgb(if overview { t.background } else { t.surface }))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |app, e: &MouseDownEvent, window, cx| {
@@ -2727,16 +2727,16 @@ fn render_chart(
         .gap(px(8.))
         .min_h(px(28.))
         .border_1()
-        .border_color(rgb(t.accent))
+        .border_color(rgb(t.line))
         .py(px(4.))
         .px_2()
         .rounded_md()
         .text_size(px(11.))
         .w_full()
-        .bg(rgb(t.accent_soft));
+        .bg(rgb(t.background));
     let offset_rail = div().flex_none().flex().flex_col().gap(px(4.)).child(
         div()
-            .text_color(rgb(t.accent))
+            .text_color(rgb(t.ink))
             .font_weight(FontWeight::SEMIBOLD)
             .child(format!(
                 "{} {} · X / {}",

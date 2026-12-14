@@ -195,11 +195,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
                     .flex_1()
                     .h(px(if roomy { 74. } else { 64. }))
                     .rounded_lg()
-                    .bg(rgb(if route == Route::Plot {
-                        t.accent_soft
-                    } else {
-                        t.background
-                    }))
+                    .bg(rgb(t.background))
                     .px(px(if roomy {
                         14.
                     } else if wide {

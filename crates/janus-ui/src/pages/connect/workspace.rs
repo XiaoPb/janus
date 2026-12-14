@@ -1787,10 +1787,11 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
             ("FFF0", "FFF1", "FFF2")
         };
         let section = |title: String| {
-            text(title, t.accent)
+            text(title, t.ink)
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .px_2()
                 .py_1()
-                .bg(rgb(t.accent_soft))
+                .bg(rgb(t.background))
                 .rounded_md()
         };
         content = content
