@@ -265,6 +265,12 @@ fn live_mqtt_view_observes_ack_and_independent_publications() {
     let mut app = AppService::new();
     let key = app.connect_mqtt(addr, "j1", WAIT).unwrap();
     app.execute(key, Control::Subscribe("a".into())).unwrap();
+    // Neither rejection may enqueue a SUBSCRIBE: the broker expects PUBLISH next.
+    assert!(app.execute(key, Control::Subscribe("a".into())).is_err());
+    assert!(
+        app.execute(key, Control::Subscribe("x".repeat(65536)))
+            .is_err()
+    );
     let queued = app.mqtt_snapshot(key).unwrap();
     assert_eq!(queued.pending, ["a"]);
     assert!(queued.subscriptions.is_empty());

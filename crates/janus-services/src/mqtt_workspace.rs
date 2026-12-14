@@ -40,6 +40,12 @@ struct View {
 }
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ROWS: usize = 5000;
+// Include both pending and confirmed UTF-8 topic names in the same budget.
+// Keeps even a full refresh of the Vec<String> compatibility API small.
+const TOPIC_BYTES: usize = 64 * 1024;
+const TOTAL_TOPIC_BYTES: usize = 16 * TOPIC_BYTES;
+const TOPIC_COUNT: usize = 1024;
+const TOTAL_TOPIC_COUNT: usize = 16 * TOPIC_COUNT;
 impl MqttMessage {
     fn cost(&self) -> usize {
         self.payload.len() + self.topic.len() + size_of::<Self>() + 64
@@ -68,13 +74,36 @@ impl View {
 }
 impl Views {
     pub(crate) fn validate(&self, key: SessionKey, topic: &str) -> Result<(), Error> {
-        if let Some(v) = self.sessions.get(&key)
-            && v.pending.len() + v.subscriptions.len() >= 1024
-            && !v.subscriptions.contains(topic)
+        let mut total_bytes = 0;
+        let mut total_count = 0;
+        for (session, v) in &self.sessions {
+            let count = v.pending.len() + v.subscriptions.len();
+            let bytes = v
+                .pending
+                .values()
+                .chain(v.subscriptions.iter())
+                .map(String::len)
+                .sum::<usize>();
+            total_bytes += bytes;
+            total_count += count;
+            if *session == key {
+                if v.subscriptions.contains(topic) || v.pending.values().any(|t| t == topic) {
+                    return Err(Error::Operation(
+                        "MQTT topic already subscribed or pending".into(),
+                    ));
+                }
+                if count >= TOPIC_COUNT || bytes.saturating_add(topic.len()) > TOPIC_BYTES {
+                    return Err(Error::Operation(
+                        "MQTT session topic capacity exceeded".into(),
+                    ));
+                }
+            }
+        }
+        if topic.len() > TOPIC_BYTES
+            || total_bytes.saturating_add(topic.len()) > TOTAL_TOPIC_BYTES
+            || total_count >= TOTAL_TOPIC_COUNT
         {
-            return Err(Error::Operation(
-                "MQTT subscription capacity exceeded".into(),
-            ));
+            return Err(Error::Operation("MQTT topic capacity exceeded".into()));
         }
         Ok(())
     }
@@ -290,6 +319,39 @@ mod tests {
         assert_eq!(views.sessions[&key(5)].messages.len(), 1);
         views.observe(key(5), 6001, &large);
         assert_eq!(views.sessions[&key(5)].evicted, 1);
+    }
+    #[test]
+    fn topic_quota_includes_pending_and_confirmed_across_epochs() {
+        let mut views = Views::default();
+        let long = "x".repeat(TOPIC_BYTES - 1);
+        for id in 1..=16 {
+            let k = key(id);
+            views.validate(k, &long).unwrap();
+            views.pending(k, 1, long.clone());
+            assert!(views.validate(k, &long).is_err());
+            views.observe(
+                k,
+                1,
+                &TransportEvent::CommandCompleted {
+                    request_id: 1,
+                    result: Ok(()),
+                },
+            );
+            assert!(views.validate(k, &long).is_err());
+            views.validate(k, "y").unwrap();
+            views.pending(k, 2, "y".into());
+            assert!(views.validate(k, "z").is_err());
+            assert_eq!(views.sessions[&k].subscriptions.len(), 1);
+        }
+        assert!(views.validate(key(17), "a").is_err());
+        views.observe(
+            key(1),
+            2,
+            &TransportEvent::Closed {
+                reason: "done".into(),
+            },
+        );
+        views.validate(key(17), "a").unwrap();
     }
     #[test]
     fn completion_must_match_and_succeed() {
