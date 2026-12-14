@@ -48,6 +48,7 @@ pub struct Preferences {
     summary: bool,
     about_scroll: ScrollHandle,
     category_focus: std::cell::OnceCell<[FocusHandle; SECTIONS.len()]>,
+    frame_options_focus: std::cell::OnceCell<FocusHandle>,
     diagnostic_focus: std::cell::OnceCell<FocusHandle>,
     transfer: Option<&'static str>,
     license: bool,
@@ -1071,9 +1072,9 @@ pub fn render(
             || (section == Appearance && prefs.artwork.picked.is_some());
         let result = if invalid {
             Err(if locale == "en" {
-                "Use 10–24 px, #RRGGBB or 0–100% opacity."
+                "Use 10–24 px, #RRGGBB or 0–100% frame overlay strength."
             } else {
-                "字号限 10–24，颜色用 #RRGGBB，不透明度限 0–100 的整数。"
+                "字号限 10–24，颜色用 #RRGGBB，外框覆盖强度限 0–100 的整数。"
             })
         } else {
             state.draft.validate(section)

@@ -795,8 +795,28 @@ fn material_field(p: &Preferences, t: Tokens, en: bool, cx: &mut Cx<'_>) -> Div 
             .current(visual.material, visual.contrast)
             .description(en);
     }
-    // One material setting, with a subordinate tint row. Match copy()'s
-    // 16 px glyph and scalable gap so both labels align at any font size.
+    let w = |zh, english| word(en, zh, english);
+    let v = &p.state.draft;
+    let open = p.edits.frame_options_open();
+    let focus = p
+        .frame_options_focus
+        .get_or_init(|| cx.focus_handle())
+        .clone();
+    // Align all subordinate rows to the material label, not its glyph.
+    let row = |name: &'static str| {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(div().w(px(16.)).flex_none())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(rgb(t.ink_muted))
+                    .child(name),
+            )
+    };
     div()
         .flex()
         .flex_col()
@@ -814,21 +834,67 @@ fn material_field(p: &Preferences, t: Tokens, en: bool, cx: &mut Cx<'_>) -> Div 
                 .child(copy(&t, IconId::WindowMaximize, label, description))
                 .child(appearance::picker(true, p, en, cx)),
         )
+        .child(row(w("外框色调", "Frame tint")).child(appearance::tint_picker(p, en, cx)))
+        .when(v.tint_choice() == preferences::Tint::Custom, |el| {
+            el.child(
+                row(w("自定义色调", "Custom tint"))
+                    .child(
+                        div()
+                            .size(px(16.))
+                            .rounded_full()
+                            .bg(rgb(v.custom_background.unwrap_or(0x808080)))
+                            .border_1()
+                            .border_color(rgb(t.line)),
+                    )
+                    .child(appearance::entry(
+                        2,
+                        w("自定义色调 #RRGGBB", "Background #RRGGBB"),
+                        p,
+                        t,
+                        cx,
+                    )),
+            )
+        })
         .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(div().w(px(16.)).flex_none())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_color(rgb(t.ink_muted))
-                        .child(word(en, "外框色调", "Frame tint")),
-                )
-                .child(appearance::tint_picker(p, en, cx)),
+            div().flex().items_center().child(
+                Button::new("frame-options")
+                    .track_focus(&focus)
+                    .aria_expanded(open)
+                    .ghost()
+                    .child(glyph(
+                        if open { IconId::Expand } else { IconId::Right },
+                        t.ink_muted,
+                    ))
+                    .label(w("高级选项", "Advanced options"))
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        if let Some(input) = app.preferences.edits.toggle_frame_options() {
+                            let editor = input.read(cx).focus_handle(cx);
+                            window.focus(&editor, cx);
+                        } else {
+                            window.focus(&focus, cx);
+                        }
+                        cx.notify();
+                    })),
+            ),
         )
+        .when(open, |el| {
+            el.child(
+                row(w("外框覆盖强度", "Frame overlay strength")).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(appearance::entry(
+                            3,
+                            w("外框覆盖强度 %", "Frame overlay strength %"),
+                            p,
+                            t,
+                            cx,
+                        ))
+                        .child("%"),
+                ),
+            )
+        })
 }
 
 #[inline(never)]
@@ -1313,66 +1379,16 @@ fn step_size(inc: bool, cx: &mut Cx<'_>) -> Button {
 fn custom_colors(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
     let w = |a, b| word(en, a, b);
     let v = &p.state.draft;
-    let mut colors = div().flex().flex_wrap().gap_3().py_2();
-    if v.tint_choice() == preferences::Tint::Custom {
-        let label = w("自定义色调", "Custom tint");
-        let c = v.custom_background.unwrap_or(0x808080);
-        colors = colors.child(
-            div().flex().flex_col().gap_1().child(label).child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .size(px(16.))
-                            .rounded_full()
-                            .bg(rgb(c))
-                            .border_1()
-                            .border_color(rgb(t.line)),
-                    )
-                    .child(appearance::entry(
-                        2,
-                        w("自定义色调 #RRGGBB", "Background #RRGGBB"),
-                        p,
-                        t,
-                        cx,
-                    )),
-            ),
-        );
-    }
-    colors = colors.child(
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(w("不透明度", "Opacity"))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(appearance::entry(
-                        3,
-                        w("不透明度 %", "Background opacity %"),
-                        p,
-                        t,
-                        cx,
-                    ))
-                    .child("%"),
-            ),
-    );
     let contrast_label = w("高对比度", "High contrast");
     group(&t)
         .child(palette(p, en, t, cx))
         .child(material_field(p, t, en, cx))
-        .child(colors)
         .when(v.contrast, |el| {
             el.child(help(
                 &t,
                 w(
-                    "高对比度下停用外框色调。",
-                    "Frame tint is disabled in high contrast.",
+                    "高对比度下停用外框色调和覆盖强度。",
+                    "Frame tint and overlay strength are disabled in high contrast.",
                 ),
             ))
         })

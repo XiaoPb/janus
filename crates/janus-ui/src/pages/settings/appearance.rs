@@ -89,10 +89,23 @@ fn wash(base: Tokens, color: u32, span: i32) -> u32 {
 #[derive(Default)]
 pub(super) struct Edits {
     pub(super) hue_drag: bool,
+    frame_options: bool,
     input: [Option<Entity<InputState>>; 4],
     bad: [bool; 4],
 }
 impl Edits {
+    pub(super) fn frame_options_open(&self) -> bool {
+        self.frame_options || self.bad[3]
+    }
+    // The editor is live: keep partial input visible and editable, and never
+    // clear the last valid draft merely because the group is collapsed.
+    pub(super) fn toggle_frame_options(&mut self) -> Option<&Entity<InputState>> {
+        if self.bad[3] {
+            return self.input[3].as_ref();
+        }
+        self.frame_options = !self.frame_options;
+        None
+    }
     pub(super) fn invalid(&self) -> bool {
         self.bad.contains(&true)
     }
@@ -228,6 +241,9 @@ pub(super) fn entry(
         .outline()
         .w(width)
         .label(label.clone())
+        .when(i == 3, |button| {
+            button.accessibility_label(format!("{accessible_name}: {label}"))
+        })
         .on_click(cx.listener(move |app, _, window, cx| {
             let input = cx.new(|cx| InputState::new(window, cx).default_value(label.clone()));
             cx.subscribe_in(
@@ -292,6 +308,23 @@ pub(super) fn picker(
 #[cfg(test)]
 mod tests {
     use super::{Appearance, Tokens, Values};
+    #[test]
+    fn frame_options_are_transient_and_invalid_input_stays_visible() {
+        let mut edits = super::Edits::default();
+        assert!(!edits.frame_options_open());
+        edits.toggle_frame_options();
+        assert!(edits.frame_options_open());
+        edits.bad[3] = true;
+        edits.toggle_frame_options();
+        assert!(edits.frame_options_open() && edits.invalid());
+        edits.bad[3] = false;
+        edits.bad[0] = true;
+        edits.toggle_frame_options();
+        assert!(!edits.frame_options_open() && edits.invalid());
+        edits.toggle_frame_options();
+        assert!(edits.frame_options_open());
+        assert!(!super::Edits::default().frame_options_open());
+    }
     #[test]
     fn density_migrates_and_controls_row_spacing_without_recoloring() {
         use crate::ui::ListDensity;
