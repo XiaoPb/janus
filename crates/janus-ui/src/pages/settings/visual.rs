@@ -164,14 +164,101 @@ fn field(
         .child(copy(t, id, title, desc))
         .child(control)
 }
+// Draw one miniature Janus window. The System tile clips two equal-size
+// windows instead of shrinking two illustrations into half the available width.
+fn mode_thumbnail(i: usize, v: &Values) -> Div {
+    let window = |base: Tokens| {
+        let t = v.appearance_tokens(base);
+        let shell = v.tinted_shell(t);
+        let line = |fraction: f32, color: u32| {
+            div()
+                .h(px(3.))
+                .w(relative(fraction))
+                .rounded_full()
+                .bg(rgb(color))
+        };
+        let rail = div()
+            .w(relative(0.20))
+            .flex()
+            .flex_col()
+            .pt(px(4.))
+            .gap(px(5.))
+            .child(line(0.92, t.ink_muted))
+            .child(line(0.64, t.ink_muted))
+            .child(line(0.8, t.ink_muted));
+        let paper = div()
+            .flex_1()
+            .min_w_0()
+            .rounded_sm()
+            .p(px(4.))
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .bg(rgb(t.surface))
+            .child(
+                div()
+                    .bg(rgb(t.accent_soft))
+                    .rounded_sm()
+                    .p(px(2.))
+                    .child(line(0.59, t.accent)),
+            )
+            .child(line(0.79, t.line))
+            .child(line(0.46, t.line))
+            .child(
+                div().flex().justify_end().child(
+                    div()
+                        .w(px(13.))
+                        .h(px(6.))
+                        .rounded_full()
+                        .bg(rgb(t.accent))
+                        .flex()
+                        .justify_end()
+                        .p(px(1.))
+                        .child(div().size(px(4.)).rounded_full().bg(rgb(t.accent_ink))),
+                ),
+            );
+        div()
+            .size_full()
+            .flex()
+            .p(px(5.))
+            .gap(px(5.))
+            .bg(rgb(shell.background))
+            .child(rail)
+            .child(paper)
+    };
+    let frame = div()
+        .relative()
+        .w_full()
+        .h(px(46.))
+        .flex_none()
+        .rounded_sm()
+        .overflow_hidden();
+    match i {
+        1 => frame.child(window(Tokens::LIGHT)),
+        2 => frame.child(window(Tokens::DARK)),
+        _ => frame.child(window(Tokens::LIGHT)).child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .w(relative(0.5))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .absolute()
+                        .right_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(relative(2.))
+                        .child(window(Tokens::DARK)),
+                ),
+        ),
+    }
+}
 #[inline(never)]
-fn preview(
-    i: usize,
-    title: &'static str,
-    selected: bool,
-    t: Tokens,
-    cx: &mut Cx<'_>,
-) -> AnyElement {
+fn preview(i: usize, title: &'static str, v: &Values, t: Tokens, cx: &mut Cx<'_>) -> AnyElement {
+    let selected = v.theme == i;
     let choose = move |app: &mut JanusApp, cx: &mut Cx<'_>| {
         app.preferences.state.draft.theme = i;
         app.preferences.state.note = None;
@@ -181,7 +268,7 @@ fn preview(
         .id(("scheme", i))
         .flex_1()
         .min_w_0()
-        .h(px(32.))
+        .min_h(px(80.))
         .justify_center()
         .rounded_md()
         .p_1()
@@ -204,9 +291,20 @@ fn preview(
                 cx.stop_propagation()
             }
         }))
+        .child(mode_thumbnail(i, v))
         .child(
             div()
-                .text_center()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(4.))
+                .when(selected, |s| {
+                    s.child(
+                        Icon::new(IconId::Success)
+                            .size(px(14.))
+                            .text_color(rgb(t.accent)),
+                    )
+                })
                 .text_size(gpui_kit::rems(12. / 14.))
                 .font_weight(if selected {
                     FontWeight::BOLD
@@ -415,18 +513,13 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
     let en = locale == "en";
     let w = |z, e| word(en, z, e);
     let l = |k| labels(locale, k);
-    let mut strip = div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .py_2()
-        .child(caption(w("模式", "Mode")));
+    let mut strip = div().flex().gap_2().py_2();
     for (i, name) in [
         (1, l("prefs_light")),
         (2, l("prefs_dark")),
-        (0, l("prefs_system")),
+        (0, w("跟随系统", "System")),
     ] {
-        strip = strip.child(preview(i, name, v.theme == i, t, cx));
+        strip = strip.child(preview(i, name, v, t, cx));
     }
     let theme = group(&t).child(strip).child(preset_grid(p, en, t, cx));
     let size = div()
