@@ -497,12 +497,20 @@ impl JanusApp {
                 .values()
                 .any(|s| s.online && s.kind == "ble")
             {
-                net.errors
-                    .insert(route, "GH3220 already connected / 已连接".into());
+                net.errors.insert(
+                    route,
+                    if self.language == Language::English {
+                        "Device already connected"
+                    } else {
+                        "设备已连接"
+                    }
+                    .into(),
+                );
                 net.busy.remove(&route);
                 cx.notify();
                 return;
             }
+            let device_name = device.name.clone().unwrap_or_else(|| "BLE".into());
             cx.notify();
             cx.spawn(async move |this, cx| {
                 let ready = cx
@@ -519,7 +527,7 @@ impl JanusApp {
                             let mut s = Session::new(id, "ble", 0);
                             s.hardware = true;
                             s.epoch = key.epoch;
-                            let mut link = Link::new(key, "GH3220_Nordic".into());
+                            let mut link = Link::new(key, device_name);
                             link.gh = Some(Default::default());
                             s.network = Some(link);
                             s.route = 1;
