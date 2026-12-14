@@ -71,12 +71,57 @@ pub(crate) fn select<T: Clone + Eq + 'static>(
     )
 }
 
+/// A searchable closed list; text typed in the search box is never committed.
+pub(crate) fn searchable_select<T: Clone + Eq + 'static>(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    placeholder: impl Into<SharedString>,
+    selected: Option<T>,
+    options: Vec<(T, String)>,
+    change: impl Fn(&mut JanusApp, T, &mut Window, &mut Context<JanusApp>) + 'static,
+    cx: &mut Context<JanusApp>,
+) -> Div {
+    build_select(
+        id,
+        label,
+        placeholder,
+        selected,
+        (
+            options.into_iter().map(|(k, v)| (k, v, false)).collect(),
+            true,
+        ),
+        change,
+        cx,
+    )
+}
+
 pub(crate) fn select_with_disabled<T: Clone + Eq + 'static>(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     placeholder: impl Into<SharedString>,
     selected: Option<T>,
     options: Vec<(T, String, bool)>,
+    change: impl Fn(&mut JanusApp, T, &mut Window, &mut Context<JanusApp>) + 'static,
+    cx: &mut Context<JanusApp>,
+) -> Div {
+    let search = options.len() > 12;
+    build_select(
+        id,
+        label,
+        placeholder,
+        selected,
+        (options, search),
+        change,
+        cx,
+    )
+}
+
+fn build_select<T: Clone + Eq + 'static>(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    placeholder: impl Into<SharedString>,
+    selected: Option<T>,
+    (options, search): (Vec<(T, String, bool)>, bool),
     change: impl Fn(&mut JanusApp, T, &mut Window, &mut Context<JanusApp>) + 'static,
     cx: &mut Context<JanusApp>,
 ) -> Div {
@@ -108,7 +153,7 @@ pub(crate) fn select_with_disabled<T: Clone + Eq + 'static>(
                 |window, cx: &mut Context<Binding<T>>| {
                     let state = cx.new(|cx| {
                         SelectState::new(Items::new(items.clone()), index, window, cx)
-                            .searchable(items.len() > 12)
+                            .searchable(search)
                     });
                     let subscription = cx.subscribe_in(
                         &state,
