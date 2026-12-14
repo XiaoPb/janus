@@ -46,31 +46,28 @@ pub(super) fn reference(t: &Tokens, locale: &str) -> Div {
         .flex_col()
         .gap_2()
         .min_w_0()
-        .child(note(t, labels(locale, "prefs_keys_read_only")));
+        .pb_4()
+        .child(visual::help(t, labels(locale, "prefs_keys_read_only")));
     for &(group, entries) in SCOPE {
-        let mut section = div().flex().flex_col().flex_none().min_w_0().child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_size(gpui_kit::rems(13. / 14.))
-                .py_1()
-                .child(labels(locale, group)),
-        );
+        body = body.child(visual::caption(labels(locale, group)).pt_1());
+        let mut section = Vec::new();
         for &(key, action) in entries {
-            section = section.child(
+            section.push(
                 div()
                     .flex()
                     .items_center()
                     .flex_wrap()
                     .gap_2()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(rgb(t.line))
+                    .flex_none()
+                    .min_h(px(53.))
+                    .py(px(8.))
+                    .border_b_1()
+                    .border_color(rgba((t.ink_muted << 8) | 0x50))
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(145.))
-                            .text_size(gpui_kit::rems(13. / 14.))
-                            .child(labels(locale, action)),
+                            .child(visual::caption(labels(locale, action))),
                     )
                     .child(
                         div()
@@ -86,7 +83,7 @@ pub(super) fn reference(t: &Tokens, locale: &str) -> Div {
                     ),
             );
         }
-        body = body.child(section);
+        body = body.child(visual::rows(t, section));
     }
     body
 }

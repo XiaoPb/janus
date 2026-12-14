@@ -257,6 +257,7 @@ fn choice(
         .collect();
     crate::state::keyboard_smoke::trigger(Button::new(id), id, cx)
         .outline()
+        .min_h(px(34.))
         .label(names[current].clone())
         .child(Icon::new(IconId::Expand).size(px(14.)))
         .accessibility_label(format!("{title}: {}", names[current]))
@@ -469,11 +470,9 @@ pub fn render(
     let section = state.section;
     // The page receives applied tokens; never blend draft opacity twice.
     let nav = visual::rail(locale, *t, prefs, viewport_width, cx);
-    let mut body = if matches!(section, Terminal | Connection | Plot | Storage) {
-        visual::group(t)
-    } else {
-        div().flex().flex_col().gap_2()
-    };
+    use crate::components::app_icon::IconId;
+    let w = |zh, en| visual::word(locale == "en", zh, en);
+    let mut body = Vec::new();
     let mut head = div().flex().items_center().justify_between().child(
         div()
             .text_size(gpui_kit::rems(22. / 14.))
@@ -520,15 +519,21 @@ pub fn render(
         );
     }
     macro_rules! options {
-        ($field:ident,$title:expr,[$($val:expr),+]) => {{
-            body=body.child(row(t,$title,choice(stringify!($field),$title,&[$($val),+],v.$field,cx,|p,i|p.state.draft.$field=i)));
+        ($field:ident,$icon:ident,$title:expr,$help:expr,[$($val:expr),+]) => {{
+            body.push(visual::field(
+                t, IconId::$icon, $title, $help,
+                choice(stringify!($field), $title, &[$($val),+], v.$field, cx,
+                    |p, i| p.state.draft.$field = i),
+            ));
         }};
     }
     macro_rules! pair {
-        ($field:ident,$title:expr,$on:expr,$off:expr) => {{
-            body = body.child(row(
+        ($field:ident,$icon:ident,$title:expr,$help:expr,$on:expr,$off:expr) => {{
+            body.push(visual::field(
                 t,
+                IconId::$icon,
                 $title,
+                $help,
                 choice(
                     stringify!($field),
                     $title,
@@ -541,10 +546,12 @@ pub fn render(
         }};
     }
     macro_rules! toggle {
-        ($kind:ident,$field:ident,$title:expr) => {{
-            body = body.child(row(
+        ($kind:ident,$field:ident,$icon:ident,$title:expr,$help:expr) => {{
+            body.push(visual::field(
                 t,
+                IconId::$icon,
                 $title,
+                $help,
                 $kind::new(stringify!($field))
                     .accessibility_label($title)
                     .checked(v.$field)
@@ -557,24 +564,35 @@ pub fn render(
         }};
     }
     macro_rules! step {
-        ($field:ident,$title:expr,$min:expr,$max:expr,$step:expr) => {{
+        ($field:ident,$icon:ident,$title:expr,$help:expr,$min:expr,$max:expr,$step:expr) => {{
             let a = change(concat!(stringify!($field), "-"), "−", cx, |d| {
                 d.$field = d.$field.saturating_sub($step).max($min)
             })
+            .min_w(px(34.))
+            .min_h(px(34.))
             .disabled(v.$field <= $min);
             let b = change(concat!(stringify!($field), "+"), "+", cx, |d| {
                 d.$field = d.$field.saturating_add($step).min($max)
             })
+            .min_w(px(34.))
+            .min_h(px(34.))
             .disabled(v.$field >= $max);
-            body = body.child(row(
+            body.push(visual::field(
                 t,
+                IconId::$icon,
                 $title,
+                $help,
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
                     .child(a)
-                    .child(v.$field.to_string())
+                    .child(
+                        div()
+                            .min_w(gpui_kit::rems(4.))
+                            .text_center()
+                            .child(v.$field.to_string()),
+                    )
                     .child(b),
             ));
         }};
@@ -585,45 +603,122 @@ pub fn render(
         Terminal => render_section(|| {
             options!(
                 font,
+                Terminal,
                 l("prefs_monospace_font"),
+                w(
+                    "只用于收发记录和输入框。",
+                    "Applies to the log and message input."
+                ),
                 ["Cascadia Mono", "Consolas", l("prefs_system_monospace")]
             );
-            step!(terminal_size, l("prefs_terminal_font_size_px"), 10, 24, 1);
-            pair!(hex, l("prefs_display_format"), "HEX", l("prefs_text"));
+            step!(
+                terminal_size,
+                Zoom,
+                l("prefs_terminal_font_size_px"),
+                w(
+                    "独立于界面字号，范围10–24。",
+                    "Separate from the interface font, 10–24 px."
+                ),
+                10,
+                24,
+                1
+            );
+            let font = body;
+            body = Vec::new();
+            pair!(
+                hex,
+                Code,
+                l("prefs_display_format"),
+                w(
+                    "按文本或十六进制显示数据。",
+                    "Display bytes as text or hexadecimal."
+                ),
+                "HEX",
+                l("prefs_text")
+            );
             options!(
                 ending,
+                Send,
                 l("prefs_text_send_line_ending"),
+                w(
+                    "发送文本时自动追加的字符。",
+                    "Append these characters to outgoing text."
+                ),
                 ["LF", "CRLF", l("prefs_none"), "CR"]
             );
-            toggle!(Switch, timestamp, l("prefs_timestamps"));
+            toggle!(
+                Switch,
+                timestamp,
+                Time,
+                l("prefs_timestamps"),
+                w(
+                    "在记录前显示采集时间。",
+                    "Show capture time before each entry."
+                )
+            );
             pair!(
                 rx_only,
+                History,
                 l("prefs_log_scope"),
+                w(
+                    "筛选记录，不影响实际收发。",
+                    "Filter the log without changing traffic."
+                ),
                 l("prefs_receive_only"),
                 l("prefs_receive_and_send")
             );
-            toggle!(Switch, wrap, l("prefs_wrap_lines"));
-            toggle!(Switch, scroll, l("prefs_auto_scroll"));
+            toggle!(
+                Switch,
+                wrap,
+                Density,
+                l("prefs_wrap_lines"),
+                w(
+                    "过长的行按窗口宽度折行。",
+                    "Wrap long lines to fit the window."
+                )
+            );
+            toggle!(
+                Switch,
+                scroll,
+                Expand,
+                l("prefs_auto_scroll"),
+                w(
+                    "新记录到达时跟随到末尾。",
+                    "Follow the latest entry as it arrives."
+                )
+            );
             div()
                 .flex()
                 .flex_col()
                 .gap_2()
+                .pb_4()
                 .child(visual::help(t, l("prefs_new_terminal_help")))
                 .child(visual::defaults_heading(
                     t,
-                    crate::components::app_icon::IconId::Terminal,
+                    IconId::Terminal,
+                    w("字体与大小", "Font and size"),
+                ))
+                .child(visual::rows(t, font))
+                .child(visual::defaults_heading(
+                    t,
+                    IconId::History,
                     l("prefs_log_and_input"),
                 ))
-                .child(body)
+                .child(visual::rows(t, body))
                 .child(visual::help(t, l("prefs_terminal_bytes_help")))
         }),
         Connection => render_section(|| {
             let rates = baud_options(v.baud);
             let names = rates.iter().map(u32::to_string).collect::<Vec<_>>();
             let title = l("prefs_uart_baud_rate");
-            body = body.child(row(
+            body.push(visual::field(
                 t,
+                IconId::Pulse,
                 title,
+                w(
+                    "串口每秒传输的符号数。",
+                    "Serial transfer rate in symbols per second.",
+                ),
                 choice(
                     "baud",
                     title,
@@ -634,9 +729,11 @@ pub fn render(
                 ),
             ));
             let bits = l("data_bits");
-            body = body.child(row(
+            body.push(visual::field(
                 t,
+                IconId::Code,
                 bits,
+                w("每帧包含 5–8 个数据位。", "Use 5–8 data bits per frame."),
                 choice(
                     "data_bits",
                     bits,
@@ -648,31 +745,74 @@ pub fn render(
             ));
             options!(
                 parity,
+                Hash,
                 l("parity"),
+                w(
+                    "与设备的校验方式保持一致。",
+                    "Match the parity used by the device."
+                ),
                 [l("parity_none"), l("parity_even"), l("parity_odd")]
             );
             let stop = l("stop_bits");
-            body = body.child(row(
+            body.push(visual::field(
                 t,
+                IconId::Time,
                 stop,
+                w("可选值取决于数据位。", "Options depend on the data bits."),
                 choice("stop_bits", stop, v.stop_options(), v.stop, cx, |p, i| {
                     p.state.draft.stop = i
                 }),
             ));
             options!(
                 flow,
+                Channels,
                 l("prefs_flow_control"),
+                w(
+                    "按设备要求选择硬件或软件流控。",
+                    "Use hardware or software flow control as needed."
+                ),
                 [l("prefs_none"), "RTS/CTS", "XON/XOFF"]
             );
             let serial = body;
-            body = visual::group(t);
-            step!(ble, l("prefs_ble_scan_sec"), 1, 60, 1);
-            step!(tcp, l("prefs_tcp_timeout_sec"), 1, 120, 1);
-            step!(mqtt, l("prefs_mqtt_keep_alive_sec"), 5, 600, 5);
+            body = Vec::new();
+            step!(
+                ble,
+                Ble,
+                l("prefs_ble_scan_sec"),
+                w(
+                    "每次搜索设备的时长，1–60秒。",
+                    "Scan for devices for 1–60 seconds."
+                ),
+                1,
+                60,
+                1
+            );
+            step!(
+                tcp,
+                Tcp,
+                l("prefs_tcp_timeout_sec"),
+                w(
+                    "建立连接的等待时间，1–120秒。",
+                    "Wait 1–120 seconds for a connection."
+                ),
+                1,
+                120,
+                1
+            );
+            step!(
+                mqtt,
+                Mqtt,
+                l("prefs_mqtt_keep_alive_sec"),
+                w("保活间隔，5–600秒。", "Keep-alive interval, 5–600 seconds."),
+                5,
+                600,
+                5
+            );
             div()
                 .flex()
                 .flex_col()
                 .gap_2()
+                .pb_4()
                 .child(visual::help(
                     t,
                     l("prefs_existing_connections_are_unchanged_credentials_are_not_saved"),
@@ -682,82 +822,172 @@ pub fn render(
                     crate::components::app_icon::IconId::Uart,
                     l("prefs_new_serial"),
                 ))
-                .child(serial)
+                .child(visual::rows(t, serial))
                 .child(visual::defaults_heading(
                     t,
                     crate::components::app_icon::IconId::Connection,
                     l("prefs_new_other_connections"),
                 ))
-                .child(body)
+                .child(visual::rows(t, body))
         }),
         Plot => render_section(|| {
-            use crate::components::app_icon::IconId;
-            let w = |zh, en| visual::word(locale == "en", zh, en);
             pair!(
                 header,
+                Csv,
                 l("prefs_csv_header"),
+                w(
+                    "用跳过说明后的第一行作为列名。",
+                    "Use the first remaining row as column names."
+                ),
                 l("prefs_present"),
                 l("prefs_none")
             );
-            step!(skip, l("prefs_skip_rows"), 0, 10000, 1);
+            step!(
+                skip,
+                Queue,
+                l("prefs_skip_rows"),
+                w(
+                    "从文件开头略过0–10,000行说明。",
+                    "Ignore up to 10,000 leading metadata rows."
+                ),
+                0,
+                10000,
+                1
+            );
             let csv = body;
-            body = visual::group(t);
-            toggle!(Switch, stats, l("prefs_show_statistics"));
+            body = Vec::new();
+            toggle!(
+                Switch,
+                stats,
+                Pulse,
+                l("prefs_show_statistics"),
+                w(
+                    "显示最小值、最大值、均值和差值。",
+                    "Show minimum, maximum, mean and difference."
+                )
+            );
             pair!(
                 linked,
+                Zoom,
                 l("prefs_x_viewports"),
+                w(
+                    "同步或独立缩放、平移各图。",
+                    "Zoom and pan charts together or separately."
+                ),
                 l("prefs_linked"),
                 l("prefs_independent")
             );
-            step!(window, l("prefs_live_window_sec"), 1, 3600, 1);
+            step!(
+                window,
+                Time,
+                l("prefs_live_window_sec"),
+                w(
+                    "实时图表的显示时长，1–3,600秒。",
+                    "Show 1–3,600 seconds of live data."
+                ),
+                1,
+                3600,
+                1
+            );
             div().flex().flex_col().gap_2().pb_4()
                 .child(visual::help(t,
                     l("prefs_for_new_plots_and_import_previews_existing_column_selections_offsets_and_views_are_unchanged"),
                 ))
                 .child(visual::defaults_heading(t,IconId::Csv,w("CSV 导入", "CSV import")))
-                .child(csv)
-                .child(visual::help(t,w("先跳过说明行，再判断下一行是否为表头。","Skip metadata rows before reading the optional header.")))
+                .child(visual::rows(t,csv))
                 .child(visual::defaults_heading(t,IconId::Plot,w("图表显示","Chart display")))
-                .child(body)
+                .child(visual::rows(t,body))
                 .child(visual::help(t,w("统计使用可视范围内的有效原始样本。仅同一文档内共用 X 轴基准的图表联动缩放和平移。","Statistics use valid raw samples in view. Linked zoom and pan apply only to charts sharing this document’s X axis.")))
         }),
         Storage => render_section(|| {
-            use crate::components::app_icon::IconId;
-            let w = |zh, en| visual::word(locale == "en", zh, en);
-            body = body.child(if let Some(input) = prefs.path.as_ref() {
-                row(
+            body.push(if let Some(input) = prefs.path.as_ref() {
+                visual::field(
                     t,
+                    IconId::OpenFolder,
                     l("prefs_recording_folder"),
-                    div()
-                        .w(px(330.))
-                        .child(Input::new(input).aria_label(l("prefs_recording_folder"))),
+                    w(
+                        "新录制文件的默认保存位置。",
+                        "Default folder for new recordings.",
+                    ),
+                    div().w(px(290.)).max_w(relative(0.55)).child(
+                        Styled::h(Input::new(input), px(34.))
+                            .aria_label(l("prefs_recording_folder")),
+                    ),
                 )
             } else {
-                row(
+                visual::field(
                     t,
+                    IconId::OpenFolder,
                     l("prefs_recording_folder"),
+                    w(
+                        "新录制文件的默认保存位置。",
+                        "Default folder for new recordings.",
+                    ),
                     Button::new("path")
-                        .label(v.path.clone())
+                        .min_h(px(34.))
+                        .max_w(relative(0.55))
+                        .tooltip(v.path.clone())
+                        .child(div().min_w_0().truncate().child(v.path.clone()))
+                        .accessibility_label(l("prefs_recording_folder"))
                         .outline()
                         .on_click(cx.listener(|this, _, window, cx| editor(this, window, cx))),
                 )
             });
-            step!(lines, l("prefs_display_budget_lines"), 500, 100000, 500);
-            step!(mib, l("prefs_segment_size_mib"), 16, 1024, 16);
+            step!(
+                lines,
+                Density,
+                l("prefs_display_budget_lines"),
+                w(
+                    "屏幕保留500–100,000行记录。",
+                    "Keep 500–100,000 lines on screen."
+                ),
+                500,
+                100000,
+                500
+            );
+            step!(
+                mib,
+                Save,
+                l("prefs_segment_size_mib"),
+                w(
+                    "单个录制分段的大小，16–1,024 MiB。",
+                    "MiB per recording segment (16–1,024)."
+                ),
+                16,
+                1024,
+                16
+            );
             let storage = body;
-            body = visual::group(t);
-            toggle!(Checkbox, raw, l("prefs_raw_binary"));
-            toggle!(Checkbox, text, l("prefs_utf_8_text"));
+            body = Vec::new();
+            toggle!(
+                Checkbox,
+                raw,
+                Code,
+                l("prefs_raw_binary"),
+                w(
+                    "按原始字节保存，便于后续解析。",
+                    "Keep the original bytes for later decoding."
+                )
+            );
+            toggle!(
+                Checkbox,
+                text,
+                Language,
+                l("prefs_utf_8_text"),
+                w(
+                    "生成便于阅读和检索的文本记录。",
+                    "Write a readable, searchable text log."
+                )
+            );
             div().flex().flex_col().gap_2().pb_4()
                 .child(visual::defaults_heading(t,IconId::OpenFolder,w("记录与分段","Recording and segments")))
-                .child(storage)
-                .child(visual::help(t,w("行数限制用于屏幕显示，分段大小用于录制文件。","The line limit applies to the display. Segment size applies to files.")))
+                .child(visual::rows(t,storage))
                 .child(visual::defaults_heading(t,IconId::Save,w("预选录制格式 · 可多选","Recording formats · select one or both")))
-                .child(body)
+                .child(visual::rows(t,body))
                 .child(visual::help(t,
                     l("prefs_the_recording_directory_format_is_checked_without_accessing_it_preselecting_does_not_start_or_move_recordings"),
                 ))
-                .child(visual::group(t).py_2().flex_shrink_0().child(sharing::panel(t,&prefs.sharing,locale=="en",cx)))
+                .child(visual::group(t).py_3().flex_shrink_0().child(sharing::panel(t,&prefs.sharing,locale=="en",cx)))
         }),
         Shortcuts => render_section(|| shortcuts::reference(t, locale)),
         About => render_section(|| {
@@ -770,7 +1000,7 @@ pub fn render(
             let mut body = div().flex().flex_col().gap_2().flex_none().child(updates);
             if prefs.summary {
                 body = body
-                        .child(note(t, summary.clone()))
+                        .child(note(t, summary.clone()).pt_2())
                         .child(note(
                             t,
                             l("prefs_the_summary_is_handed_to_the_system_clipboard_only_when_you_click_nothing_is_sent"),
@@ -797,6 +1027,7 @@ pub fn render(
                 .flex()
                 .flex_col()
                 .gap_2()
+                .pb_4()
                 .child(header.flex_none())
                 .child(body)
                 .child(visual::locations(prefs, *t, locale, cx).flex_none())
@@ -804,8 +1035,7 @@ pub fn render(
     };
     let contents = match section {
         About => body,
-        Appearance | Language | Terminal | Connection | Plot | Storage => div().child(body),
-        _ => div().child(card(t, None, body.into_any_element())),
+        _ => div().child(body),
     };
     let mut content = div()
         .flex_1()
@@ -874,6 +1104,7 @@ pub fn render(
                 div()
                     .flex()
                     .justify_end()
+                    .flex_wrap()
                     .flex_shrink_0()
                     .gap_2()
                     .child(

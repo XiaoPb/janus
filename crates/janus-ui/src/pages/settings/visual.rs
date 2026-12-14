@@ -175,11 +175,21 @@ pub(super) fn group(t: &Tokens) -> Div {
         .rounded_lg()
         .px_3()
 }
+/// Use the same paper, inset and divider as Appearance, without a second
+/// stroke against the card's bottom edge.
+pub(super) fn rows(t: &Tokens, mut fields: Vec<Div>) -> Div {
+    let last = fields.pop();
+    group(t)
+        .flex_none()
+        .children(fields)
+        .children(last.map(|row| row.border_b(px(0.))))
+}
 pub(super) fn defaults_heading(t: &Tokens, icon: IconId, text: &'static str) -> Div {
     div()
         .flex()
         .items_center()
         .gap_2()
+        .pt_1()
         .child(glyph(icon, t.ink_muted))
         .child(caption(text))
 }
@@ -215,7 +225,7 @@ fn copy(t: &Tokens, id: IconId, title: &'static str, desc: &'static str) -> Div 
         )
 }
 #[inline(never)]
-fn field(
+pub(super) fn field(
     t: &Tokens,
     id: IconId,
     title: &'static str,
@@ -967,76 +977,83 @@ pub(super) fn language(v: &Values, t: Tokens, locale: &'static str, cx: &mut Cx<
             )
         };
     }
-    let lang = group(&t).child(field(
+    let lang = rows(
         &t,
-        IconId::Language,
-        l("prefs_display_language"),
-        w("应用后更新界面。", "Changes after you apply."),
-        picker!(
-            english,
+        vec![field(
+            &t,
+            IconId::Language,
             l("prefs_display_language"),
-            "English",
-            l("prefs_simplified_chinese")
-        ),
-    ));
-    let date = group(&t)
-        .child(field(
-            &t,
-            IconId::History,
-            w("日期格式", "Date format"),
-            w(
-                "不改 CSV 的源列或原始索引。",
-                "CSV columns and indices stay unchanged.",
-            ),
+            w("应用后更新界面。", "Changes after you apply."),
             picker!(
-                slash,
+                english,
+                l("prefs_display_language"),
+                "English",
+                l("prefs_simplified_chinese")
+            ),
+        )],
+    );
+    let date = rows(
+        &t,
+        vec![
+            field(
+                &t,
+                IconId::History,
                 w("日期格式", "Date format"),
-                "YYYY/MM/DD",
-                "YYYY-MM-DD"
+                w(
+                    "不改 CSV 的源列或原始索引。",
+                    "CSV columns and indices stay unchanged.",
+                ),
+                picker!(
+                    slash,
+                    w("日期格式", "Date format"),
+                    "YYYY/MM/DD",
+                    "YYYY-MM-DD"
+                ),
             ),
-        ))
-        .child(field(
-            &t,
-            IconId::Time,
-            w("时间制", "Clock"),
-            w("只改变显示格式。", "Affects display only."),
-            picker!(
-                twelve,
+            field(
+                &t,
+                IconId::Time,
                 w("时间制", "Clock"),
-                l("prefs_12_hour"),
-                l("prefs_24_hour")
+                w("只改变显示格式。", "Affects display only."),
+                picker!(
+                    twelve,
+                    w("时间制", "Clock"),
+                    l("prefs_12_hour"),
+                    l("prefs_24_hour")
+                ),
             ),
-        ))
-        .child(field(
-            &t,
-            IconId::World,
-            w("日志显示时区", "Log time zone"),
-            w(
-                "模拟日志的本地时间固定为 UTC+8。",
-                "Mock logs use UTC+8 for local time.",
-            ),
-            picker!(
-                utc,
+            field(
+                &t,
+                IconId::World,
                 w("日志显示时区", "Log time zone"),
-                "UTC",
-                l("prefs_local")
+                w(
+                    "模拟日志的本地时间固定为 UTC+8。",
+                    "Mock logs use UTC+8 for local time.",
+                ),
+                picker!(
+                    utc,
+                    w("日志显示时区", "Log time zone"),
+                    "UTC",
+                    l("prefs_local")
+                ),
             ),
-        ))
-        .child(field(
-            &t,
-            IconId::Time,
-            w("显示精度", "Precision"),
-            w(
-                "原始时间精度不会被截断。",
-                "Original precision is preserved.",
-            ),
-            picker!(
-                millis,
+            field(
+                &t,
+                IconId::Time,
                 w("显示精度", "Precision"),
-                l("prefs_milliseconds"),
-                l("prefs_seconds")
+                w(
+                    "原始时间精度不会被截断。",
+                    "Original precision is preserved.",
+                ),
+                picker!(
+                    millis,
+                    w("显示精度", "Precision"),
+                    l("prefs_milliseconds"),
+                    l("prefs_seconds")
+                ),
             ),
-        ));
+        ],
+    );
     let sample = v.example();
     div()
         .flex()
@@ -1055,11 +1072,16 @@ pub(super) fn language(v: &Values, t: Tokens, locale: &'static str, cx: &mut Cx<
         .child(caption(w("日期与时间", "Date and time")))
         .child(date)
         .child(caption(l("prefs_format_preview")))
-        .child(group(&t).child(div().py_2().child(kv_row(
+        .child(rows(
             &t,
-            w("采集时间样例", "Sample timestamp"),
-            sample,
-        ))))
+            vec![field(
+                &t,
+                IconId::Time,
+                w("采集时间样例", "Sample timestamp"),
+                w("按当前选择预览。", "Preview the selected format."),
+                div().text_sm().child(sample),
+            )],
+        ))
 }
 #[inline(never)]
 pub(super) fn about(
@@ -1172,7 +1194,7 @@ pub(super) fn about(
             ),
     ));
     let info = if p.update_info {
-        info.child(note(&t, l("prefs_unavailable_latest_version_not_checked")))
+        info.child(note(&t, l("prefs_unavailable_latest_version_not_checked")).py_2())
     } else {
         info
     };
@@ -1287,7 +1309,7 @@ pub(super) fn locations(p: &Preferences, t: Tokens, locale: &'static str, cx: &m
                 })),
         ));
     if p.uninstall {
-        fields=fields.child(note(&t,w("安装版请在 Windows 设置 → 应用 → 已安装的应用中管理。此处不会卸载应用或删除记录。","For installed builds, use Windows Settings → Apps → Installed apps. No data is removed here.")));
+        fields=fields.child(note(&t,w("安装版请在 Windows 设置 → 应用 → 已安装的应用中管理。此处不会卸载应用或删除记录。","For installed builds, use Windows Settings → Apps → Installed apps. No data is removed here.")).py_2());
     }
     div()
         .flex()
