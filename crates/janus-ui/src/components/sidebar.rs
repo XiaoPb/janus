@@ -1,7 +1,7 @@
 //! The rail, the expanded Home slot and the fixed entry share one route action.
 use crate::state::shell_input::module_target;
 use crate::{JanusApp, Route, components::app_icon::Icon, state::navigation::*, ui::Tokens};
-use gpui_kit::*;
+use gpui_kit::{component::tooltip::Tooltip, *};
 
 pub fn item(
     route: Route,
@@ -151,9 +151,16 @@ pub fn render(app: &JanusApp, t: Tokens, cx: &Context<JanusApp>) -> AnyElement {
                 .child(nav(Route::Settings)),
         );
     if !compact {
+        let hint = if app.language == janus_services::Language::English {
+            "Drag to resize the sidebar. Double-click to fit labels."
+        } else {
+            "拖动调整侧栏宽度，双击恢复自动宽度"
+        };
         pane = pane.child(
             div()
                 .id("rail-resize")
+                .aria_label(hint)
+                .tooltip(move |w, cx| Tooltip::new(hint).build(w, cx))
                 .w(px(RAIL_HANDLE))
                 .flex_shrink_0()
                 .h_full()
@@ -161,7 +168,12 @@ pub fn render(app: &JanusApp, t: Tokens, cx: &Context<JanusApp>) -> AnyElement {
                 .hover(move |s| s.bg(rgb(t.accent)))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, _| this.rail.resizing = true),
+                    cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                        if !this.shell_locked() {
+                            this.rail.start_resize(e.click_count == 2);
+                            cx.notify();
+                        }
+                    }),
                 ),
         );
     }

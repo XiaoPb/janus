@@ -117,6 +117,13 @@ impl Rail {
         self.compact = !self.compact;
         self.resizing = false;
     }
+    pub fn start_resize(&mut self, double_click: bool) {
+        self.resizing = !self.compact && !double_click;
+        if double_click && !self.compact {
+            // Drop only the override. Keep the measured font and localized label metrics.
+            self.manual = None;
+        }
+    }
     pub fn resize(&mut self, width: f32) {
         if !self.compact && width.is_finite() {
             self.manual = (width > self.fitted).then_some(width.min(self.fitted * 2.));
@@ -175,6 +182,25 @@ mod tests {
         assert_eq!(r.width(), 242.);
         assert_eq!((TITLE_ROW - TAB_HEIGHT) / 2., 7.);
         assert_eq!(TITLE_ROW * 1.5, 72.);
+    }
+    #[test]
+    fn double_click_releases_drag_and_tracks_future_label_widths() {
+        let mut rail = Rail::default();
+        rail.start_resize(false);
+        assert!(rail.resizing);
+        rail.resize(220.);
+        rail.fitted = 180.;
+        rail.start_resize(true);
+        assert!(!rail.resizing);
+        assert_eq!(rail.width(), 180.);
+        rail.fitted = 130.;
+        assert_eq!(rail.width(), 130.);
+        rail.start_resize(false);
+        rail.resize(205.);
+        rail.toggle();
+        rail.start_resize(true);
+        rail.toggle();
+        assert_eq!(rail.width(), 205.);
     }
     #[test]
     fn expanded_toggle_stays_near_edge_without_covering_brand() {

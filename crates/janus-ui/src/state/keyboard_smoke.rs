@@ -48,7 +48,6 @@ pub(crate) fn exercise(app: &Entity<JanusApp>, window: &mut Window, cx: &mut App
         (Some(fitted + 32.), fitted + 32.),
         (None, 56.),
         (None, fitted + 32.),
-        (Some(0.), fitted),
     ] {
         if let Some(width) = width {
             app.update(cx, |m, cx| {
@@ -95,6 +94,34 @@ pub(crate) fn exercise(app: &Entity<JanusApp>, window: &mut Window, cx: &mut App
             .as_ref()
             .unwrap()
             .check_toggle(window, expected, m.rail.compact);
+    }
+    {
+        use gpui_kit::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, point, px};
+        let position = point(px(app.read(cx).rail.width() - 2.), px(120.));
+        for click_count in [1, 2] {
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: Default::default(),
+                    click_count,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            assert_eq!(app.read(cx).rail.resizing, click_count == 1);
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: Default::default(),
+                    click_count,
+                }),
+                cx,
+            );
+            draw(window, cx);
+        }
+        assert_eq!(app.read(cx).rail.width(), fitted);
     }
     for compact in [false, true] {
         app.update(cx, |m, cx| {
