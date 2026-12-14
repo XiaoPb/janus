@@ -198,6 +198,15 @@ impl DeviceWorkspace {
             .and_then(|id| self.mock.sessions.get(&id))
             .is_some_and(|s| s.panel.is_some())
     }
+    // A delayed backdrop click must never close another panel or confirm a discard.
+    fn can_dismiss_backdrop(&self, id: u64, epoch: u64) -> bool {
+        self.mock.sessions.get(&id).is_some_and(|s| {
+            self.active_tab(s.kind) == Some(id)
+                && s.epoch == epoch
+                && s.panel == Some(Panel::Config)
+                && !s.discard
+        })
+    }
     pub fn escape_modal(
         &mut self,
         kind: &str,
@@ -2005,6 +2014,9 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                 .child(content_body),
         );
     } else if s.panel == Some(Panel::Config) {
+        // Protect the entire card (padding included), not its full-width centering
+        // wrapper. Wheel events still reach the viewport on short windows.
+        content = content.block_mouse_except_scroll();
         let (field, note) = match s.kind {
             "uart" => (
                 "波特率 · 1–4000000",
@@ -3340,14 +3352,27 @@ fn terminal(
                 .overflow_y_scroll()
                 .child(div().flex().justify_center().child(dialog))
         };
-        root = root.child(
-            div()
-                .absolute()
-                .inset_0()
-                .occlude()
-                .bg(gpui_kit::rgba(0x13243b66))
-                .child(viewport),
-        );
+        let scrim = div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(gpui_kit::rgba(0x13243b66))
+            .child(viewport);
+        root = if s.panel == Some(Panel::Config) {
+            let (id, epoch) = (s.id, s.epoch);
+            root.child(scrim.id(("config-backdrop", id)).on_click(cx.listener(
+                move |app, _, window, cx| {
+                    cx.stop_propagation();
+                    if app.devices_ui.can_dismiss_backdrop(id, epoch) {
+                        app.devices_ui
+                            .action(id, epoch, Action::Dismiss, window, cx);
+                        cx.notify();
+                    }
+                },
+            )))
+        } else {
+            root.child(scrim)
+        };
     }
     root.into_any_element()
 }
@@ -3408,6 +3433,27 @@ fn history_boundary(key: &str, line: usize, rows: usize) -> bool {
 #[cfg(test)]
 mod defaults_tests {
     use super::*;
+
+    #[test]
+    fn backdrop_only_cancels_the_active_device_config_and_never_confirms_discard() {
+        for (kind, target) in [("uart", 0), ("ble", 0), ("ble", 3), ("tcp", 0), ("mqtt", 0)] {
+            let mut ui = DeviceWorkspace::default();
+            let mut s = Session::new(7, kind, target);
+            let epoch = s.epoch;
+            s.panel = Some(Panel::Config);
+            ui.mock.sessions.insert(7, s);
+            assert!(!ui.can_dismiss_backdrop(7, epoch));
+            ui.select_tab(kind, Some(7));
+            assert!(ui.can_dismiss_backdrop(7, epoch));
+            assert!(!ui.can_dismiss_backdrop(7, epoch + 1));
+            ui.mock.sessions.get_mut(&7).unwrap().discard = true;
+            assert!(!ui.can_dismiss_backdrop(7, epoch));
+            let s = ui.mock.sessions.get_mut(&7).unwrap();
+            s.discard = false;
+            s.panel = Some(Panel::Recorder);
+            assert!(!ui.can_dismiss_backdrop(7, epoch));
+        }
+    }
 
     #[test]
     fn rejected_network_target_has_no_tab_and_clears_inspection_on_retarget() {
