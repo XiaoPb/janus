@@ -485,6 +485,44 @@ fn staged_ble_scan_holds_until_pause_then_resumes_and_restarts() {
 }
 
 #[test]
+fn ble_completed_empty_scan_is_not_a_pause_or_filter_and_retry_is_fresh() {
+    let mut mock = Mock::default();
+    let l = mock.land.entry("ble".into()).or_default();
+    l.toggle_scan();
+    let held = l.scan_gen;
+    l.hold_scan = true;
+    l.results = 3;
+    l.message = "stale failure";
+    l.set_ble_empty(true);
+    assert!(!l.discovered(held));
+    assert!(!l.hold_scan && !l.scan && !l.scan_paused() && l.message.is_empty());
+    assert_eq!(l.scan_label(true), "Scan complete · 0 found");
+    assert_eq!(l.scan_label(false), "扫描完成 · 已发现 0 项");
+    assert_eq!(mock.begin("ble"), None);
+    assert!(mock.sessions.is_empty());
+    let l = mock.land.get_mut("ble").unwrap();
+    let finished = l.scan_gen;
+    l.filter_targets("ble", "BLE UART".into());
+    l.toggle_scan();
+    assert!(l.scan && !l.empty && l.results == 0);
+    assert!(!l.discovered(held) && !l.discovered(finished));
+    assert_eq!(l.selected, 1);
+    l.toggle_scan();
+    assert!(l.scan_paused());
+    l.toggle_scan();
+    assert!(l.discovered(l.scan_gen));
+    assert_eq!(l.scan_label(true), "Scanning · 1 found");
+    l.set_ble_empty(true);
+    l.set_ble_empty(false);
+    assert_eq!(l.scan_label(true), "Scan complete · 4 found");
+    assert_eq!(l.query, "BLE UART");
+    let id = mock.begin("ble").unwrap();
+    let l = mock.land.get_mut("ble").unwrap();
+    l.set_ble_empty(true);
+    assert!(!l.empty && l.pending == Some((id, 1)));
+}
+
+#[test]
 fn config_diagnostics_are_not_terminal_notices() {
     let mut s = Session::new(1, "uart", 0);
     s.panel = Some(Panel::Config);

@@ -773,8 +773,24 @@ impl Landing {
                 matches_query(target, &self.query) && target.failure == Some(self.message)
             })
     }
+    // Inject a *completed* Mock result, not a filtered list or a paused
+    // scan. Invalidate callbacks from earlier scans, including held fixtures.
+    pub fn set_ble_empty(&mut self, empty: bool) {
+        if self.pending.is_some() {
+            return;
+        }
+        self.scan_gen += 1;
+        self.hold_scan = false;
+        self.scan = false;
+        self.results = if empty { 0 } else { BLE.len() };
+        self.empty = empty;
+        self.message = "";
+        if !empty {
+            self.filter_targets("ble", self.query.clone());
+        }
+    }
     pub fn scan_paused(&self) -> bool {
-        self.scan_gen > 0 && !self.scan && self.results < BLE.len()
+        !self.empty && self.scan_gen > 0 && !self.scan && self.results < BLE.len()
     }
     pub fn scan_label(&self, en: bool) -> String {
         let state = if self.scan {
@@ -799,7 +815,10 @@ impl Landing {
             if !resume {
                 self.results = 0;
             }
-            self.empty = false;
+            if self.empty {
+                self.empty = false;
+                self.filter_targets("ble", self.query.clone());
+            }
         }
         // Scan progress lives in the list header, not the connection error slot.
         self.message = "";

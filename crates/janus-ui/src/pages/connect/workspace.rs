@@ -225,6 +225,9 @@ impl DeviceWorkspace {
         if l.pending.is_some() {
             return false;
         }
+        if kind == "ble" && l.empty {
+            l.set_ble_empty(false);
+        }
         l.selected = i;
         l.active = None;
         l.message = "";
@@ -1053,6 +1056,7 @@ fn pick(k: &'static str, n: usize, label: &str, disabled: bool, cx: &mut Cx<'_>)
                         land.message = "已回填，尚未连接"
                     }
                 }
+                104 if k == "ble" => land.set_ble_empty(!land.empty),
                 104 => {
                     land.empty = !land.empty;
                     land.selected = 0;
@@ -1194,6 +1198,8 @@ fn landing(
         104,
         if l.empty {
             "恢复列表"
+        } else if k == "ble" {
+            ["模拟零发现", "Simulate zero devices"][en as usize]
         } else {
             "模拟空列表"
         },
@@ -1303,7 +1309,7 @@ fn landing(
         ))
         .child(div().flex_1())
         .child(toggle);
-    if more || (l.empty && k != "uart") {
+    if more || (l.empty && !matches!(k, "uart" | "ble")) {
         footer = footer.child(examples);
     }
     if !busy && count == 0 {
@@ -1341,9 +1347,14 @@ fn landing(
             .child(
                 page.w_full()
                     .child(footer)
-                    .children((k != "uart" && l.empty).then(|| text(tr(en, l.message), t.danger)))
+                    .children((l.empty && !l.message.is_empty()).then(|| text(tr(en, l.message), t.danger)))
                     .child(text(
-                        if k == "ble" && l.scan {
+                        if k == "ble" && l.empty {
+                            [
+                                "模拟扫描未发现设备。请重新扫描或恢复示例列表。",
+                                "No devices found in this mock scan. Scan again or restore the demo list.",
+                            ][en as usize]
+                        } else if k == "ble" && l.scan {
                             [
                                 "正在查找附近的匹配设备…",
                                 "Looking for matching devices nearby…",
