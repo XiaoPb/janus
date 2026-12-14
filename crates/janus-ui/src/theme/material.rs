@@ -331,7 +331,7 @@ impl Resolution {
 
 // The glass frame uses only the explicit frame tint and neutral frost,
 // never an implicit wash derived from button colours.
-fn glass_stops(t: &crate::ui::Tokens, opacity: u8) -> [u32; 2] {
+pub(crate) fn glass_stops(t: &crate::ui::Tokens, opacity: u8) -> [u32; 2] {
     use crate::ui::mix_rgb;
     // Both endpoints are blends of already budgeted opaque frame surfaces.
     // Keep a small neutral glint even with zero tint or frame == paper.

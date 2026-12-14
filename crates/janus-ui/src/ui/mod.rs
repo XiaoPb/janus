@@ -145,6 +145,11 @@ impl Tokens {
         self.shell_stops = self.shell_stops.map(|bg| mix_rgb(bg, self.surface, weight));
     }
 
+    #[cfg(test)]
+    pub(crate) fn shell_stops(&self) -> [u32; 2] {
+        self.shell_stops
+    }
+
     /// The only exterior paint layer. Do not restart the gradient on either
     /// title row, the navigation rail, or the gutters around the workspace.
     pub(crate) fn shell_backdrop(&self) -> gpui_kit::Background {

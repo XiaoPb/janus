@@ -310,6 +310,147 @@ pub(super) fn picker(
 #[cfg(test)]
 mod tests {
     use super::{Appearance, Tokens, Values};
+
+    // Exercise the live tint menu, not just the portable family schema.
+    #[test]
+    fn material_matrix() {
+        use super::{TINTS, Tint, recipes, visual};
+        use crate::theme::material::{Material, PICKER, glass_stops, resolve};
+        use crate::ui::{contrast, mix_rgb};
+
+        for (tint, id) in [
+            (Tint::Mist, "azure"),
+            (Tint::Jade, "jade"),
+            (Tint::Lilac, "violet"),
+            (Tint::Sand, "amber"),
+            (Tint::Slate, "slate"),
+        ] {
+            let v = Values {
+                tint: Some(tint),
+                ..Default::default()
+            };
+            let expected = recipes::tint_rgb(id, u32::MAX);
+            assert_ne!(expected, u32::MAX);
+            assert_eq!(v.hue(), Some(expected));
+        }
+
+        let mut minima = [f64::INFINITY; 3];
+        let mut cases = 0;
+        let mut verify = |v: Values, base: Tokens| {
+            let Values {
+                material,
+                contrast: high,
+                dark_gray,
+                opacity,
+                tint,
+                ..
+            } = v;
+            let kind = PICKER[material];
+            let t = v.appearance_tokens(base);
+            let resolved = resolve(material, high);
+            let shell = resolved.shell_tokens(v.tinted_shell(t));
+            let paint = resolved.backdrop(&shell, opacity);
+            let stops = if !high && kind == Material::Glass {
+                assert_ne!(paint, shell.shell_backdrop());
+                assert_ne!(resolved.frame(&shell), shell.line);
+                glass_stops(&shell, opacity)
+            } else {
+                // Without a verified compositor even native requests are opaque.
+                assert_eq!(paint, shell.shell_backdrop());
+                assert_eq!(resolved.frame(&shell), shell.line);
+                shell.shell_stops()
+            };
+            let mut check = |fg, bg, slot: usize| {
+                let ratio = contrast(fg, bg);
+                minima[slot] = minima[slot].min(ratio);
+                assert!(
+                    ratio >= [4.5, 7., 3.][slot],
+                    "{kind:?} {tint:?} high={high} gray={dark_gray} opacity={opacity} #{fg:06x} / #{bg:06x}: {ratio}"
+                );
+            };
+            for step in [0, 25, 50, 75, 100] {
+                let bg = mix_rgb(stops[0], stops[1], step);
+                for fg in [shell.ink, shell.ink_muted, shell.accent] {
+                    check(fg, bg, high as usize);
+                }
+            }
+            for bg in [
+                t.surface,
+                t.status_surface(),
+                t.overlay(),
+                t.accent_soft,
+                t.surface_hover,
+            ] {
+                for fg in [t.ink, t.ink_muted, t.accent] {
+                    check(fg, bg, high as usize);
+                }
+            }
+            check(t.accent_ink, t.accent, high as usize);
+            check(t.control_border(), t.surface, 2);
+            for channel in t.chart_colors() {
+                check(channel, t.surface, 2);
+            }
+            cases += 1;
+        };
+        for (base, dark_gray) in [
+            (Tokens::LIGHT, false),
+            (Tokens::DARK, false),
+            (Tokens::DARK, true),
+        ] {
+            for high in [false, true] {
+                for material in 0..PICKER.len() {
+                    for tint in TINTS {
+                        for opacity in [0, 50, 100] {
+                            for accent in 0..visual::COLORS.len() {
+                                let v = Values {
+                                    material,
+                                    dark_gray,
+                                    contrast: high,
+                                    accent,
+                                    opacity,
+                                    tint: Some(tint),
+                                    custom_background: Some(0xff0088),
+                                    follow_windows_accent: false,
+                                    custom_accent: None,
+                                    ..Default::default()
+                                };
+                                verify(v, base);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Portable packages are not picker entries. Project just their RGB
+        // inputs through the same custom controls, not a separate loader.
+        for family in crate::theme::family::builtins().unwrap().into_values() {
+            let rgb = |s: &str| u32::from_str_radix(&s[1..], 16).unwrap();
+            for (base, variant) in [
+                (Tokens::LIGHT, family.variants.light),
+                (Tokens::DARK, family.variants.dark),
+            ] {
+                for material in 0..PICKER.len() {
+                    for contrast in [false, true] {
+                        verify(
+                            Values {
+                                material,
+                                contrast,
+                                opacity: 100,
+                                tint: Some(Tint::Custom),
+                                custom_background: Some(rgb(&variant.background)),
+                                custom_accent: Some(rgb(&variant.accent)),
+                                follow_windows_accent: false,
+                                ..Default::default()
+                            },
+                            base,
+                        );
+                    }
+                }
+            }
+        }
+        eprintln!("{cases} material cases: minimum text / high / non-text {minima:?}");
+    }
+
     #[test]
     fn frame_options_are_transient_and_invalid_input_stays_visible() {
         let mut edits = super::Edits::default();
