@@ -36,6 +36,16 @@ pub(crate) struct DeviceHandle {
     ble: bool,
 }
 
+/// Status for one exact transport epoch, not its reconnectable device profile.
+/// Byte counters are L0 payload totals; they may lead queued display events.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveSession {
+    pub state: crate::TransportState,
+    pub capabilities: Capabilities,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+}
+
 /// Owns each live session and translates its ordered L0 stream for legacy consumers.
 pub struct SessionManager {
     devices: HashMap<DeviceId, DeviceHandle>,
@@ -299,6 +309,17 @@ impl SessionManager {
         ids.sort_unstable();
         ids
     }
+    pub(crate) fn live_session(&self, key: SessionKey) -> Option<LiveSession> {
+        let h = self.devices.get(&key.session_id).filter(|h| h.key == key)?;
+        let (rx_bytes, tx_bytes) = h.session.stats();
+        Some(LiveSession {
+            state: h.session.state(),
+            capabilities: h.session.capabilities().clone(),
+            rx_bytes,
+            tx_bytes,
+        })
+    }
+
     pub fn stats(&self, id: DeviceId) -> Option<(u64, u64)> {
         self.devices.get(&id).map(|h| h.session.stats())
     }

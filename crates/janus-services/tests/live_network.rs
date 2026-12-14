@@ -74,9 +74,40 @@ fn roundtrip(target: NetworkTarget, topic: Option<String>) {
         service.lock().unwrap().devices_stats(key.session_id),
         Some((8, 8))
     );
-    service.lock().unwrap().request_disconnect(key).unwrap();
+    {
+        let mut app = service.lock().unwrap();
+        let live = app.live_session(key).unwrap();
+        assert_eq!((live.rx_bytes, live.tx_bytes), (8, 8));
+        assert_eq!(live.state, janus_services::TransportState::Open);
+        assert_eq!(live.capabilities.topics, matches!(route, Route::Topic(_)));
+        if !live.capabilities.topics {
+            assert_eq!(live.capabilities.boundary, janus_services::Boundary::Stream);
+            assert!(
+                app.send_request(key, SendRequest::topic("x", vec![1]))
+                    .is_err()
+            );
+            assert!(app.execute(key, Control::Subscribe("x".into())).is_err());
+        }
+        app.request_disconnect(key).unwrap();
+        assert_ne!(
+            app.live_session(key).unwrap().state,
+            janus_services::TransportState::Open
+        );
+        assert!(
+            app.send_request(
+                key,
+                SendRequest {
+                    route: route.clone(),
+                    payload: vec![1].into(),
+                    retain: false
+                }
+            )
+            .is_err()
+        );
+    }
     assert_eq!(next(), TransportEvent::Closing);
     assert!(matches!(next(), TransportEvent::Closed { .. }));
+    assert!(service.lock().unwrap().live_session(key).is_none());
     println!(
         "{}: independent TX + matching RX, 8 bytes, closed",
         if matches!(route, Route::Topic(_)) {

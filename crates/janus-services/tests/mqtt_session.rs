@@ -220,6 +220,16 @@ fn facade_keeps_topics_separate_and_retires_epochs() {
     );
     let fresh = app.mqtt_submit(denied, Request::Reconnect).unwrap();
     assert_eq!(fresh.epoch, key.epoch + 2);
+    assert!(app.live_session(key).is_none());
+    assert!(app.live_session(denied).is_none());
+    assert!(app.request_disconnect(key).is_err());
+    let current = app.live_session(fresh).unwrap();
+    assert!(current.capabilities.topics);
+    assert_eq!(
+        current.capabilities.boundary,
+        janus_services::Boundary::Message
+    );
+    assert_eq!((current.rx_bytes, current.tx_bytes), (0, 0));
     assert_eq!(poll(&mut app, fresh).result.unwrap(), Reply::Complete);
     app.mqtt_submit(fresh, Request::Receive).unwrap();
     assert!(app.disconnect_mqtt(fresh).unwrap());

@@ -545,6 +545,13 @@ impl AppService {
             .or_else(|| self.mqtt_sessions.get(&id).map(|a| a.key))
     }
 
+    /// Look up an exact session, never another epoch or a retired MQTT actor.
+    /// Closing/closed transports remain visible until their final events drain.
+    /// This is a UI hint, not a guarantee that a subsequent request is accepted.
+    pub fn live_session(&self, key: crate::SessionKey) -> Option<crate::LiveSession> {
+        self.devices.live_session(key)
+    }
+
     pub fn capabilities(&self, id: DeviceId) -> Option<&crate::Capabilities> {
         self.devices.capabilities(id)
     }

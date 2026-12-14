@@ -87,6 +87,16 @@ fn service_routes_notifications_and_confirmed_writes_then_drains_close() {
         thread::yield_now()
     };
     let id = app.attach_ble(ready).unwrap();
+    let live = app.live_session(app.session_key(id).unwrap()).unwrap();
+    assert_eq!(
+        live.capabilities.boundary,
+        janus_services::Boundary::Notification
+    );
+    assert!(matches!(
+        live.capabilities.rx,
+        janus_services::Route::Gatt { .. }
+    ));
+    assert!(!live.capabilities.topics);
     assert!(
         matches!(events.recv_timeout(WAIT).unwrap(),AppEvent::Connected{device_id,transport:TransportType::BleNative} if device_id==id)
     );

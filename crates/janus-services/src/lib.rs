@@ -16,7 +16,7 @@ pub use app_service::{
     AppService, NetworkTarget, PreparedNetwork, RpcBatch, STUB_CHANNEL, ServiceMode, StreamBinding,
     TEXT_CHANNEL, parse_key_value, validate_params,
 };
-pub use device_manager::{DeviceEvent, DeviceManager, SessionManager};
+pub use device_manager::{DeviceEvent, DeviceManager, LiveSession, SessionManager};
 pub use event_bus::{
     AppEvent, AppEventKind, BoundedRecvError, BoundedSubscription, EventBus, EventFilter,
 };
