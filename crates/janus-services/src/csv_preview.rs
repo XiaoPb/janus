@@ -28,12 +28,7 @@ fn local_absolute_path(path: &Path) -> bool {
     }
 }
 
-/// Read an explicitly selected, local UTF-8 file up to the preview budget.
-///
-/// This function blocks: call it on a worker, not the GPUI event thread.
-/// A rejected input leaves any currently opened dataset unchanged. Returning a
-/// string here does not attest that its contents are valid CSV.
-pub fn read_csv_preview(path: &Path) -> Result<String, String> {
+pub(super) fn open_csv(path: &Path) -> Result<File, String> {
     if !local_absolute_path(path) {
         return Err("Select an absolute local CSV file.".into());
     }
@@ -47,16 +42,29 @@ pub fn read_csv_preview(path: &Path) -> Result<String, String> {
     let resolved =
         fs::canonicalize(path).map_err(|_| "Could not resolve the selected CSV file.")?;
     if !local_absolute_path(&resolved) {
-        return Err("CSV preview does not open network shares.".into());
+        return Err("CSV reader does not open network shares.".into());
     }
     let info = fs::metadata(&resolved).map_err(|_| "Could not inspect the selected CSV file.")?;
     if !info.is_file() {
         return Err("The selected path is not a regular file.".into());
     }
+    let input = File::open(&resolved).map_err(|_| "Could not open the selected CSV file.")?;
+    Ok(input)
+}
+
+/// Read an explicitly selected, local UTF-8 file up to the preview budget.
+///
+/// This function blocks: call it on a worker, not the GPUI event thread.
+/// A rejected input leaves any currently opened dataset unchanged. Returning a
+/// string here does not attest that its contents are valid CSV.
+pub fn read_csv_preview(path: &Path) -> Result<String, String> {
+    let input = open_csv(path)?;
+    let info = input
+        .metadata()
+        .map_err(|_| "Could not inspect the selected CSV file.")?;
     if info.len() > MAX_CSV_PREVIEW_BYTES as u64 {
         return Err("CSV exceeds the 1 MiB preview limit.".into());
     }
-    let input = File::open(&resolved).map_err(|_| "Could not open the selected CSV file.")?;
     let mut bytes = Vec::with_capacity(info.len() as usize);
     input
         .take(MAX_CSV_PREVIEW_BYTES as u64 + 1)
