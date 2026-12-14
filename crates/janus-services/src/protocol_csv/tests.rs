@@ -1,0 +1,136 @@
+use super::*;
+use janus_protocols::{gh_rpc::Sample, profile, session::SessionRegistry};
+use std::{fs, thread};
+fn profile() -> Arc<Profile> {
+    Arc::new(profile::builtin("gh-rpc").unwrap())
+}
+fn temp(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "janus-csv-{}-{}-{name}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    dir
+}
+fn binding() -> StreamBinding {
+    StreamBinding {
+        device_id: 1,
+        generation: 1,
+        transport: crate::TransportType::Tcp,
+        protocol: *SessionRegistry::DESCRIPTORS
+            .iter()
+            .find(|p| p.id == "gh-rpc")
+            .unwrap(),
+    }
+}
+fn row(n: u32) -> StructuredEvent {
+    StructuredEvent::RpcSample(Sample {
+        id: Some(1),
+        frame_cnt: n,
+        timestamp: Some(u64::MAX),
+        rawdata: vec![0, -22],
+        ..Default::default()
+    })
+}
+fn finish(m: &Monitor) -> ProtocolCsvStatus {
+    let start = Instant::now();
+    while !m.finished() {
+        assert!(start.elapsed() < Duration::from_secs(3));
+        thread::yield_now();
+    }
+    m.status()
+}
+#[test]
+fn rpc_integer_round_trip_layout_and_crash_tail_salvage() {
+    let dir = temp("rpc");
+    let p = profile();
+    let (mut sink, m) = Sink::start(&dir, binding(), p.clone(), &[1]).unwrap();
+    sink.offer(&StructuredEvent::RpcSample(Sample::default()), 0);
+    sink.offer(&row(u32::MAX), 0);
+    let mut change = row(0);
+    if let StructuredEvent::RpcSample(ref mut s) = change {
+        s.rawdata.push(42)
+    }
+    sink.offer(&change, 1);
+    sink.stop(None);
+    let result = finish(&m);
+    assert_eq!((result.files.len(), result.synced), (2, 2));
+    let original = fs::read_to_string(&result.files[0]).unwrap();
+    let cells = original
+        .lines()
+        .nth(2)
+        .unwrap()
+        .split(',')
+        .collect::<Vec<_>>();
+    assert_eq!(cells.len(), 176);
+    assert_eq!(cells[0], u64::MAX.to_string());
+    assert_eq!(cells[1], u32::MAX.to_string());
+    assert_eq!(&cells[77..80], ["0", "-22", ""]);
+    let partial = dir.join("input.csv.partial");
+    let output = dir.join("recovered.csv");
+    let broken = format!("{original}123,2,");
+    fs::write(&partial, &broken).unwrap();
+    let plan = &p.functions.iter().find(|f| f.id == 1).unwrap().csv;
+    assert_eq!(recover_complete_rows(&partial, &output, plan).unwrap(), 1);
+    assert_eq!(fs::read_to_string(&output).unwrap(), original);
+    assert_eq!(fs::read_to_string(&partial).unwrap(), broken);
+    assert!(recover_complete_rows(&partial, &output, plan).is_err());
+    fs::remove_file(&output).unwrap();
+    fs::write(&partial, format!("{original}1,=1+2\r\n")).unwrap();
+    assert!(recover_complete_rows(&partial, &output, plan).is_err());
+    assert!(!output.exists());
+    fs::remove_file(partial).unwrap();
+    for file in result.files {
+        fs::remove_file(file).unwrap();
+    }
+    fs::remove_dir(dir).unwrap();
+}
+#[test]
+fn saturated_channel_closes_at_first_gap_and_never_blocks() {
+    let (tx, rx) = flume::bounded(1);
+    let state = Arc::new(Mutex::new(ProtocolCsvStatus {
+        active: true,
+        ..Default::default()
+    }));
+    let mut sink = Sink {
+        tx: Some(tx),
+        state: state.clone(),
+        profile: profile(),
+        selected: vec![1],
+        since: Instant::now(),
+    };
+    for i in 0..3 {
+        sink.offer(&row(i), 0)
+    }
+    let status = state.lock().unwrap();
+    assert_eq!(
+        (status.queued, status.first_gap, status.active),
+        (1, Some(2), false)
+    );
+    assert!(status.error.is_some());
+    assert_eq!(rx.len(), 1);
+    assert!(
+        Row::reserve(
+            0,
+            0,
+            Vec::with_capacity(MAX_BYTES / size_of::<Option<i128>>())
+        )
+        .is_none()
+    );
+}
+#[test]
+fn missing_directory_after_start_reports_failure_without_publish() {
+    let dir = temp("failed");
+    let (mut sink, m) = Sink::start(&dir, binding(), profile(), &[1]).unwrap();
+    fs::remove_dir(dir).unwrap();
+    sink.offer(&row(7), 0);
+    sink.stop(None);
+    let result = finish(&m);
+    assert!(result.error.is_some());
+    assert!(result.files.is_empty());
+    assert_eq!(result.first_gap, Some(1));
+}

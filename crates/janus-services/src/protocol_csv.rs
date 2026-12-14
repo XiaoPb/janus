@@ -1,5 +1,9 @@
 //! Recording side channel. No file operations on the packet dispatcher.
 pub mod naming;
+mod recovery;
+pub use recovery::recover_complete_rows;
+#[cfg(test)]
+mod tests;
 use crate::StreamBinding;
 use janus_protocols::{profile::Profile, session::StructuredEvent};
 use std::{
@@ -98,6 +102,11 @@ impl Sink {
         profile: Arc<Profile>,
         selected: &[u8],
     ) -> io::Result<(Self, Monitor)> {
+        #[cfg(windows)]
+        if !matches!(root.components().next(),Some(std::path::Component::Prefix(p)) if matches!(p.kind(),std::path::Prefix::Disk(_)))
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         if !root.is_absolute()
             || root
                 .components()
@@ -118,24 +127,7 @@ impl Sink {
             .filter(|s| selected.contains(&s.id))
         {
             let p = &spec.csv;
-            if !(1..=512).contains(&p.columns.len()) || !(1..=1024).contains(&p.data_start_row) {
-                return Err(io::ErrorKind::InvalidInput.into());
-            }
-            let mut header = String::new();
-            for n in 1..p.data_start_row {
-                if n == p.info_row {
-                    header.push_str(&escape(&p.info)?);
-                }
-                if n == p.header_row {
-                    for (i, name) in p.columns.iter().enumerate() {
-                        if i != 0 {
-                            header.push(',')
-                        }
-                        header.push_str(&escape(name)?);
-                    }
-                }
-                header.push_str("\r\n");
-            }
+            let header = header_for(p)?;
             headers.insert(spec.id, (spec.name.clone(), header));
         }
         if headers.len() != selected.len() {
@@ -253,6 +245,28 @@ impl Drop for Sink {
     fn drop(&mut self) {
         self.stop(None)
     }
+}
+fn header_for(p: &janus_protocols::csv_projection::ColumnPlan) -> io::Result<String> {
+    if !(1..=512).contains(&p.columns.len()) || !(1..=1024).contains(&p.data_start_row) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut header = String::new();
+    for n in 1..p.data_start_row {
+        if n == p.info_row {
+            header.push_str(&escape(&p.info)?);
+        }
+        if n == p.header_row {
+            for (i, name) in p.columns.iter().enumerate() {
+                if i != 0 {
+                    header.push(',')
+                }
+                header.push_str(&escape(name)?);
+            }
+        }
+        header.push_str("\r\n");
+    }
+
+    Ok(header)
 }
 fn escape(s: &str) -> io::Result<String> {
     if s.chars().any(char::is_control) || s.trim_start().starts_with(['=', '+', '-', '@']) {
