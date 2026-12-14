@@ -172,57 +172,6 @@ fn preview(
     t: Tokens,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
-    let is_dark = i == 2;
-    let left = if is_dark { 0x202935 } else { 0xe8eff7 };
-    let right = if i == 1 { left } else { 0x202935 };
-    let image = div()
-        .relative()
-        .flex()
-        .h(px(42.))
-        .rounded_md()
-        .overflow_hidden()
-        .child(div().flex_1().bg(rgb(left)))
-        .child(div().flex_1().bg(rgb(right)))
-        .child(
-            div()
-                .absolute()
-                .top(px(6.))
-                .left(px(7.))
-                .w(px(24.))
-                .h(px(30.))
-                .rounded_sm()
-                .bg(rgb(if is_dark { 0x526171 } else { 0xd6e0ed })),
-        )
-        .child(
-            div()
-                .absolute()
-                .top(px(8.))
-                .left(px(38.))
-                .w(px(35.))
-                .h(px(4.))
-                .rounded_md()
-                .bg(rgb(0x6694bd)),
-        )
-        .child(
-            div()
-                .absolute()
-                .top(px(18.))
-                .left(px(38.))
-                .w(px(44.))
-                .h(px(3.))
-                .rounded_md()
-                .bg(rgb(0x8192a5)),
-        )
-        .child(
-            div()
-                .absolute()
-                .bottom(px(6.))
-                .right(px(8.))
-                .w(px(16.))
-                .h(px(6.))
-                .rounded_md()
-                .bg(rgb(t.accent)),
-        );
     let choose = move |app: &mut JanusApp, cx: &mut Cx<'_>| {
         app.preferences.state.draft.theme = i;
         app.preferences.state.note = None;
@@ -232,7 +181,8 @@ fn preview(
         .id(("scheme", i))
         .flex_1()
         .min_w_0()
-        .max_w(px(112.))
+        .h(px(32.))
+        .justify_center()
         .rounded_md()
         .p_1()
         .gap_1()
@@ -254,7 +204,6 @@ fn preview(
                 cx.stop_propagation()
             }
         }))
-        .child(image)
         .child(
             div()
                 .text_center()
@@ -439,16 +388,12 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
     let en = locale == "en";
     let w = |z, e| word(en, z, e);
     let l = |k| labels(locale, k);
-    if p.advanced {
-        return custom(p, en, t, cx);
-    }
     let mut strip = div()
         .flex()
+        .items_center()
         .gap_2()
-        .pl(px(24.))
-        .pb_2()
-        .border_b_1()
-        .border_color(rgb(t.line));
+        .py_2()
+        .child(caption(w("模式", "Mode")));
     for (i, name) in [
         (1, l("prefs_light")),
         (2, l("prefs_dark")),
@@ -456,32 +401,7 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
     ] {
         strip = strip.child(preview(i, name, v.theme == i, t, cx));
     }
-    let theme = group(&t)
-        .child(field(
-            &t,
-            section_icon(Appearance),
-            w("主题", "Theme"),
-            w(
-                "预览浅色、深色与跟随系统。",
-                "Preview the light, dark and system themes.",
-            ),
-            Button::new("advanced-theme")
-                .disabled(p.edits.invalid())
-                .label(if p.advanced {
-                    w("收起 ›", "Less ›")
-                } else {
-                    w("主题预设与自定义 ›", "Customize ›")
-                })
-                .ghost()
-                .on_click(cx.listener(|app, _, _, cx| {
-                    app.preferences.advanced = true;
-
-                    cx.notify()
-                })),
-        ))
-        .child(strip)
-        .child(palette(v, en, t, cx))
-        .child(material_field(p, t, en, cx));
+    let theme = group(&t).child(strip).child(preset_grid(p, en, t, cx));
     let size = div()
         .flex()
         .items_center()
@@ -527,15 +447,10 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
         .flex()
         .flex_col()
         .gap_2()
-        .child(help(
-            &t,
-            w(
-                "主题、强调色、字号、密度与可访问性",
-                "Theme, color, size, density and accessibility",
-            ),
-        ))
-        .child(caption(w("主题和颜色", "Theme and colors")))
+        .child(caption(w("主题预设", "Theme presets")))
         .child(theme)
+        .child(caption(w("颜色与背景", "Colors and background")))
+        .child(custom_colors(p, en, t, cx))
         .child(caption(w("字体与大小", "Font and size")))
         .child(font)
 }
@@ -904,60 +819,95 @@ fn step_size(inc: bool, cx: &mut Cx<'_>) -> Button {
         }))
 }
 #[inline(never)]
-fn custom(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
-    let w = |a, b| word(en, a, b);
+fn preset_grid(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
     let v = &p.state.draft;
-    let mut presets = div().flex().flex_wrap().gap_2().py_2();
-    for (i, recipe) in recipes::all().iter().enumerate() {
-        let label = recipe.label(en);
-        let mut sample = v.clone();
-        recipe.stage(&mut sample);
-        let mode = crate::resolve_theme(
-            sample.theme_mode(),
-            if t.ink == Tokens::DARK.ink {
-                ThemeMode::Dark
-            } else {
-                ThemeMode::Light
-            },
-        );
-        let preview = sample.appearance_tokens(Tokens::for_theme(mode));
-        let bg = preview.background;
-        presets =
-            presets.child(
+    let mut grid = div().flex().flex_col().gap_1().pb_2();
+    // Keep three short rows at the minimum window size. The entire tile,
+    // including its sample, is the same keyboard and pointer hit target.
+    for (row_index, recipes) in recipes::all().chunks(3).enumerate() {
+        let mut row = div().flex().gap_2();
+        for (col, recipe) in recipes.iter().enumerate() {
+            let label = recipe.label(en);
+            let mut sample = v.clone();
+            recipe.stage(&mut sample);
+            let selected = sample == *v;
+            let mode = crate::resolve_theme(
+                sample.theme_mode(),
+                if t.ink == Tokens::DARK.ink {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                },
+            );
+            let preview = sample.appearance_tokens(Tokens::for_theme(mode));
+            let choose = move |app: &mut JanusApp, cx: &mut Cx<'_>| {
+                let p = &mut app.preferences;
+                recipe.stage(&mut p.state.draft);
+                p.edits.clear(1);
+                p.edits.clear(2);
+                p.state.note = None;
+                cx.notify()
+            };
+            row = row.child(
                 div()
-                    .w(px(101.))
+                    .id(("preset", 3 * row_index + col))
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(36.))
                     .flex()
-                    .flex_col()
+                    .items_center()
                     .gap_1()
+                    .px_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(if selected { t.accent } else { t.line }))
+                    .bg(rgb(if selected { t.accent_soft } else { t.surface }))
+                    .role(Role::RadioButton)
+                    .aria_label(label)
+                    .aria_selected(selected)
+                    .cursor_pointer()
+                    .tab_index(0)
+                    .focus(move |s| s.border_color(rgb(t.ink)))
+                    .hover(move |s| s.border_color(rgb(t.accent)))
+                    .on_click(cx.listener(move |app, _, _, cx| choose(app, cx)))
+                    .on_key_down(cx.listener(move |app, e: &KeyDownEvent, _, cx| {
+                        if active_key(e) {
+                            choose(app, cx);
+                            cx.stop_propagation()
+                        }
+                    }))
                     .child(
                         div()
-                            .h(px(26.))
-                            .bg(rgb(bg))
-                            .rounded_md()
-                            .border_2()
-                            .border_color(rgb(if sample == *v { t.accent } else { t.line }))
-                            .p_2()
+                            .w(px(25.))
+                            .h(px(22.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(rgb(preview.background))
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(rgb(preview.line))
                             .child(
                                 div()
                                     .h(px(5.))
-                                    .w(px(43.))
+                                    .w(px(15.))
                                     .bg(rgb(preview.accent))
-                                    .rounded_md(),
+                                    .rounded_sm(),
                             ),
                     )
-                    .child(Button::new(("preset", i)).outline().label(label).on_click(
-                        cx.listener(move |app, _, _, cx| {
-                            let p = &mut app.preferences;
-                            let v = &mut p.state.draft;
-                            recipe.stage(v);
-                            p.edits.clear(1);
-                            p.edits.clear(2);
-                            p.state.note = None;
-                            cx.notify()
-                        }),
-                    )),
+                    .child(div().min_w_0().truncate().text_size(px(12.)).child(label)),
             );
+        }
+        grid = grid.child(row);
     }
+    grid
+}
+
+#[inline(never)]
+fn custom_colors(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
+    let w = |a, b| word(en, a, b);
+    let v = &p.state.draft;
     let mut colors = div().flex().flex_wrap().gap_3().py_2();
     for (i, label, c) in [
         (1, w("强调色", "Accent"), v.accent_rgb()),
@@ -1000,13 +950,32 @@ fn custom(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
                     .child("%"),
             ),
     );
-    div().flex().flex_col().gap_2().child(div().flex().items_center().justify_between().child(caption(w("主题预设","Theme presets")))
-        .child(Button::new("back-appearance").outline().label(w("返回外观","Back to appearance")).disabled(p.edits.bad_custom()).on_click(cx.listener(|app,_,_,cx|{app.preferences.advanced=false;cx.notify()}))))
-        .child(group(&t).child(presets))
-        .child(caption(w("自定义 · 颜色与背景","Custom colors and background")))
-        .child(group(&t).child(colors).child(help(&t,w("不透明度仅混合应用内底色，不影响系统窗口。高对比时使用默认底色。","Opacity blends the app background only. High contrast uses the default background.")))
-        .child(material_field(p,t,en,cx))
-        .child(field(&t,IconId::Contrast,w("高对比度","High contrast"),w("增强文字与边框对比度。","Increase text and border contrast."),switch(w("高对比度","High contrast"),v.contrast,t,|d|d.contrast = !d.contrast,cx))))
+    let contrast_label = w("高对比度", "High contrast");
+    let opacity_help = w(
+        "不透明度仅混合应用内底色，不影响系统窗口。高对比时使用默认底色。",
+        "Opacity blends the app background only. High contrast uses the default background.",
+    );
+    group(&t)
+        .child(palette(v, en, t, cx))
+        .child(colors)
+        .child(help(&t, opacity_help))
+        .child(material_field(p, t, en, cx))
+        .child(field(
+            &t,
+            IconId::Contrast,
+            contrast_label,
+            w(
+                "增强文字与边框对比度。",
+                "Increase text and border contrast.",
+            ),
+            switch(
+                contrast_label,
+                v.contrast,
+                t,
+                |d| d.contrast = !d.contrast,
+                cx,
+            ),
+        ))
 }
 
 #[cfg(test)]

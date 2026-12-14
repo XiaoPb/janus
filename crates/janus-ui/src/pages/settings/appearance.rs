@@ -6,10 +6,6 @@ pub(super) struct Edits {
     bad: [bool; 4],
 }
 impl Edits {
-    pub(super) fn bad_custom(&self) -> bool {
-        self.bad[1..].contains(&true)
-    }
-
     pub(super) fn invalid(&self) -> bool {
         self.bad.contains(&true)
     }

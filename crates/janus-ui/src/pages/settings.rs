@@ -35,7 +35,6 @@ pub struct Preferences {
     state: Drafts,
     revision: u64,
     path: Option<Entity<InputState>>,
-    advanced: bool,
     edits: appearance::Edits,
     version_copied: bool,
     summary: bool,
@@ -108,7 +107,6 @@ impl Preferences {
             _ => return false,
         };
         self.sharing.open = false;
-        self.advanced = scene == "settings-custom";
         self.summary = false;
         self.license = false;
         self.update_info = false;
@@ -392,13 +390,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
         div()
             .text_size(px(22.))
             .font_weight(FontWeight::BOLD)
-            .child(if section == Appearance && prefs.advanced {
-                if locale == "en" {
-                    "Theme and material"
-                } else {
-                    "主题与材质"
-                }
-            } else if section == About {
+            .child(if section == About {
                 if locale == "en" {
                     "About & updates"
                 } else {
@@ -739,10 +731,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut Context<JanusApp>) -> AnyEleme
         .child(head.flex_shrink_0())
         .child(
             contents
-                .id((
-                    "settings-body",
-                    section as usize * 2 + usize::from(prefs.advanced),
-                ))
+                .id(("settings-body", section as usize))
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
@@ -883,7 +872,7 @@ mod localization_tests {
     }
 
     #[test]
-    fn capture_routes_include_preset_editor() {
+    fn capture_routes_share_inline_appearance_without_resetting_draft() {
         let mut prefs = super::Preferences::default();
         for (slug, section) in [
             "settings",
@@ -901,8 +890,14 @@ mod localization_tests {
             assert!(prefs.stage_scene(slug));
             assert_eq!(prefs.state.section, section);
         }
-        assert!(prefs.stage_scene("settings-custom"));
-        assert!(prefs.advanced);
+        prefs.state.draft.custom_accent = Some(0x733abc);
+        let applied = prefs.applied().clone();
+        for scene in ["settings-custom", "settings"] {
+            assert!(prefs.stage_scene(scene));
+            assert_eq!(prefs.state.section, super::Appearance);
+            assert_eq!(prefs.state.draft.custom_accent, Some(0x733abc));
+            assert_eq!(prefs.applied(), &applied);
+        }
         assert!(!prefs.stage_scene("settings-unknown"));
         assert_eq!(prefs.state.section, super::Appearance);
     }

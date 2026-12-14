@@ -3,16 +3,16 @@
   "presets": [
     {
       "id": "light",
-      "zh": "浅色",
-      "en": "Light",
+      "zh": "初雪",
+      "en": "Snow",
       "mode": 1,
       "swatch": 0,
       "background": "#f2f5fa"
     },
     {
       "id": "dark",
-      "zh": "深色",
-      "en": "Dark",
+      "zh": "墨夜",
+      "en": "Ink",
       "mode": 2,
       "swatch": 0,
       "background": "#182331"
