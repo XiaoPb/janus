@@ -122,10 +122,10 @@ impl JanusApp {
         window: &mut Window,
         cx: &mut Context<Self>,
         mut service: AppService,
-        smoke: bool,
+        fixture_mode: bool,
     ) -> Self {
-        let preferences = if smoke {
-            pages::settings::Preferences::default()
+        let preferences = if fixture_mode {
+            pages::settings::Preferences::fixture()
         } else {
             pages::settings::Preferences::load_local()
         };
@@ -675,10 +675,9 @@ impl JanusApp {
     }
 
     pub fn set_language_choice(&mut self, language: Language, cx: &mut Context<Self>) {
-        self.language = language;
-        let settings = self.service.settings_mut();
-        settings.set_language(language);
-        settings.save();
+        self.preferences.sync_language(language);
+        self.language = self.preferences.applied().language();
+        self.service.settings_mut().set_language(self.language);
         cx.notify();
     }
 

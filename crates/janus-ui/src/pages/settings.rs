@@ -38,6 +38,7 @@ pub struct Preferences {
     pub(crate) interface_fonts: Vec<String>,
     pub(crate) backdrop: crate::theme::material::Backdrop,
     state: Drafts,
+    memory_only: bool,
     artwork: artwork::Cache,
     revision: u64,
     // Section changes and session-only actions must not dismiss a failed startup restore.
@@ -105,6 +106,30 @@ impl Preferences {
         self.state.applied.theme = index;
     }
 
+    /// Like the theme menu, the title bar applies a session preference.
+    /// A separate draft date format must not prevent the locale from following it.
+    pub(crate) fn sync_language(&mut self, language: AppLanguage) {
+        let state = &mut self.state;
+        if state.applied.language() == language {
+            // Preserve a pending locale, and feedback from Settings Apply/Save.
+            return;
+        }
+        if state.draft.english == state.applied.english {
+            state.draft.english = language == AppLanguage::English;
+        }
+        state.applied.english = language == AppLanguage::English;
+        if matches!(state.note, Some(Feedback::Message(_))) {
+            state.note = None;
+        }
+    }
+
+    pub(crate) fn fixture() -> Self {
+        Self {
+            memory_only: true,
+            ..Self::default()
+        }
+    }
+
     fn toggle_diagnostics(&mut self) {
         self.summary = !self.summary;
         self.transfer = None;
@@ -158,6 +183,9 @@ impl Preferences {
         &mut self,
         target: Option<Result<std::path::PathBuf, &'static str>>,
     ) -> Result<(), &'static str> {
+        // Smoke, parity and material probes start from defaults. Never let a
+        // fixture overwrite the real profile, even via a synthetic save action.
+        let target = target.filter(|_| !self.memory_only);
         let persist = target.is_some();
         let result = match target {
             Some(path) => path.and_then(|path| self.save_to(path)),
@@ -319,7 +347,6 @@ fn select(this: &mut JanusApp, section: Section, cx: &mut Context<JanusApp>) {
     cx.notify();
 }
 fn apply(this: &mut JanusApp, cx: &mut Context<JanusApp>, persist: bool) {
-    let persist = persist && !crate::theme::material::probe_enabled();
     let p = &mut this.preferences;
     if p.state.section == Appearance && p.edits.invalid() {
         return;
@@ -346,14 +373,7 @@ fn apply(this: &mut JanusApp, cx: &mut Context<JanusApp>, persist: bool) {
                 cx,
             );
         }
-        Language => this.set_language_choice(
-            if v.english {
-                AppLanguage::English
-            } else {
-                AppLanguage::SimplifiedChinese
-            },
-            cx,
-        ),
+        Language => this.set_language_choice(v.language(), cx),
         Storage => this.service.settings_mut().set_data_path(v.path),
         _ => {}
     }
@@ -1118,7 +1138,7 @@ pub fn render(
                         Button::new("save-prefs")
                             .label(l("prefs_save_locally"))
                             .outline()
-                            .disabled(loading || result.is_err())
+                            .disabled(prefs.memory_only || loading || result.is_err())
                             .on_click(cx.listener(|this, _, _, cx| apply(this, cx, true))),
                     )
                     .child(
@@ -1191,6 +1211,29 @@ mod localization_tests {
         assert_eq!(prefs.state.section, super::About);
         assert_eq!(prefs.state.draft, before);
     }
+    #[test]
+    fn quick_language_tracks_only_clean_locale_and_discard_uses_live_choice() {
+        use super::{AppLanguage::*, Language, Preferences};
+        let mut p = Preferences::default();
+        p.state.section = Language;
+        let slash = p.state.draft.slash;
+        p.state.draft.slash = !slash;
+        p.sync_language(English);
+        assert_eq!(p.state.draft.language(), English);
+        assert_eq!(p.applied().language(), English);
+        assert_eq!(p.state.draft.slash, !slash);
+        assert_eq!(p.applied().slash, slash);
+        p.state.draft.english = false;
+        p.sync_language(English);
+        assert_eq!(p.state.draft.language(), SimplifiedChinese);
+        p.state.discard();
+        assert_eq!(p.state.draft.language(), English);
+        assert_eq!(p.state.draft.slash, slash);
+        p.sync_language(SimplifiedChinese);
+        assert_eq!(p.state.draft.language(), SimplifiedChinese);
+        assert!(!p.state.dirty(Language));
+    }
+
     #[test]
     fn header_theme_tracks_applied_but_preserves_other_drafts() {
         let mut p = super::Preferences::default();
@@ -1300,6 +1343,50 @@ mod localization_tests {
 mod recovery_tests {
     use super::{Appearance, Preferences, Terminal, Values, localized_feedback, storage};
     use std::fs;
+
+    #[test]
+    fn quick_language_restarts_only_after_explicit_save_without_other_drafts() {
+        use super::{AppLanguage::*, Language};
+        let dir = std::env::temp_dir().join(format!(
+            "janus-lang-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("preferences-v1.json");
+        let reopen = || Preferences::restore(storage::read(&path));
+        let mut p = reopen();
+        p.state.section = Language;
+        p.state.draft.size = 23;
+        p.sync_language(English);
+        assert!(!p.state.dirty(Language));
+        assert!(!path.exists());
+        assert_eq!(reopen().applied().language(), SimplifiedChinese);
+        p.commit(Some(Ok(path.clone()))).unwrap();
+        assert_eq!(reopen().applied().language(), English);
+        assert_eq!(reopen().applied().size, Values::default().size);
+        assert_eq!(p.state.draft.size, 23);
+        p.state.draft.english = false;
+        p.commit(None).unwrap();
+        p.sync_language(SimplifiedChinese);
+        assert_eq!(p.applied().language(), SimplifiedChinese);
+        assert_eq!(reopen().applied().language(), English);
+        p.commit(Some(Ok(path.clone()))).unwrap();
+        assert_eq!(reopen().applied().language(), SimplifiedChinese);
+        assert_eq!(reopen().revision, 2);
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(path.with_extension("lock")).unwrap();
+        let mut fixture = Preferences::fixture();
+        fixture.state.section = Language;
+        fixture.state.draft.english = true;
+        fixture.commit(Some(Ok(path.clone()))).unwrap();
+        assert_eq!(fixture.applied().language(), English);
+        assert!(!path.exists());
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn corrupt_startup_warning_survives_edits_until_explicit_recovery() {
