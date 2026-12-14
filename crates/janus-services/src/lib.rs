@@ -6,6 +6,7 @@ mod app_service;
 mod device_manager;
 mod event_bus;
 mod facade;
+pub mod mqtt;
 mod plot_pipeline;
 mod settings;
 
