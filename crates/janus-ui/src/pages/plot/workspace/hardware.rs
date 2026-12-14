@@ -200,6 +200,36 @@ impl JanusApp {
         }
     }
     pub(crate) fn sync_uart_plot(&mut self) {
+        self.sync_function_tabs();
+        if !self.plot_workspace.functions.is_empty()
+            && self
+                .plot_workspace
+                .uart
+                .as_ref()
+                .is_none_or(|u| u.feed.is_none())
+        {
+            // A background UART tab keeps its own original binding. Never steal
+            // focus or follow some different terminal merely because it was selected.
+            let w = &mut self.plot_workspace;
+            if let (Some(b), Some(doc)) = (&mut w.uart, &mut w.live)
+                && !b.closed
+                && !doc.stale
+            {
+                if let Some(view) = self.views.get(&b.device)
+                    && b.matches(b.device, view)
+                    && self.service.stream_binding(b.device).is_ok_and(|s| {
+                        s.generation == b.generation && s.protocol.id == "plain-text"
+                    })
+                    && let Some(series) = view.channels.channel(&b.name).filter(|s| !s.is_empty())
+                {
+                    b.refresh(doc, series);
+                } else {
+                    doc.stale = true;
+                    doc.queued = None;
+                }
+            }
+            return;
+        }
         if let Some(b) = self
             .plot_workspace
             .uart
@@ -309,6 +339,11 @@ impl JanusApp {
                 "协议数据源"
             })
             .child(manage(en, cx));
+        for binding in self.service.protocol_bindings() {
+            if binding.protocol.id == "gh-uprotocol" {
+                content = content.child(self.function_buttons(binding, en, cx));
+            }
+        }
         if let Some(b) = &w.uart {
             if b.feed.is_some() {
                 return div()
@@ -352,7 +387,7 @@ impl JanusApp {
     }
 }
 
-fn manage(en: bool, cx: &mut Cx<'_>) -> Button {
+pub(super) fn manage(en: bool, cx: &mut Cx<'_>) -> Button {
     Button::new("live-manage-source")
         .label(if en {
             "Select protocol source"

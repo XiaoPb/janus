@@ -516,7 +516,8 @@ impl JanusApp {
                 let ready = cx
                     .background_executor()
                     .spawn(async move {
-                        if std::env::args().any(|a| a == "--smoke-gh3220") {
+                        if crate::real_gh_plot() || std::env::args().any(|a| a == "--smoke-gh3220")
+                        {
                             device.open_gh3220_for_smoke()
                         } else {
                             device.open_gh3220()
@@ -841,6 +842,41 @@ impl JanusApp {
         };
         let s = &ui.mock.sessions[&id];
         let gh = s.network.as_ref().unwrap().gh.as_ref().unwrap();
+        #[cfg(debug_assertions)]
+        if crate::real_gh_plot() {
+            let (online, closing, limited) = (
+                s.online,
+                s.disconnect_after_flush,
+                gh.notifications >= 1024 || s.rx >= 262144,
+            );
+            if !online {
+                eprintln!("JANUS_GH_PLOT disconnected=true");
+                return true;
+            }
+            if closing {
+                return false;
+            }
+            if let Some(start) = sent {
+                let finished = limited || start.elapsed() >= Duration::from_secs(8);
+                self.check_function_plot(id, finished);
+                if finished {
+                    self.goto(Route::Ble);
+                    self.close_network(id, false);
+                }
+            } else {
+                *sent = Some(Instant::now());
+                if self
+                    .service
+                    .stream_binding(id)
+                    .and_then(|b| self.service.bind_protocol(b, "gh-uprotocol", 1, None))
+                    .is_err()
+                {
+                    eprintln!("JANUS_GH_PLOT binding=false");
+                    self.close_network(id, false);
+                }
+            }
+            return false;
+        }
         if !s.online {
             eprintln!("GH3220 closed rx={} tx={} {gh:?}", s.rx, s.tx);
             return true;

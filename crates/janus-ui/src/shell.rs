@@ -293,7 +293,13 @@ impl JanusApp {
         let message = parts.next().unwrap_or_default().to_owned();
         let metrics: Vec<_> = parts.map(str::to_owned).collect();
         let show_detail = !metrics.is_empty();
-        let mode = if self.is_mock() { "Mock" } else { "Hardware" };
+        let mode = if crate::synthetic_gh_plot() {
+            "Synthetic"
+        } else if self.is_mock() {
+            "Mock"
+        } else {
+            "Hardware"
+        };
         div()
             .id("janus-shell")
             .track_focus(&self.input.shell)

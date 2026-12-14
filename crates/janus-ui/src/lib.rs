@@ -265,14 +265,15 @@ impl JanusApp {
 
         // Enumerate once for the explicit hardware landing page. Never open an endpoint.
         // Offline previews and fixtures still perform no discovery on startup.
-        let (available_ports, scan_error) = if offline || protocol_probe_enabled() {
-            (Vec::new(), None)
-        } else {
-            match service.scan_serial_checked() {
-                Ok(ports) => (ports, None),
-                Err(error) => (Vec::new(), Some(error.to_string())),
-            }
-        };
+        let (available_ports, scan_error) =
+            if offline || protocol_probe_enabled() || synthetic_gh_plot() || real_gh_plot() {
+                (Vec::new(), None)
+            } else {
+                match service.scan_serial_checked() {
+                    Ok(ports) => (ports, None),
+                    Err(error) => (Vec::new(), Some(error.to_string())),
+                }
+            };
         let active_port = available_ports
             .first()
             .map(|p| p.port_name.clone())
@@ -1111,12 +1112,31 @@ fn smoke_variant(value: Option<&str>) -> Result<Option<(Language, ThemeMode)>, &
     Ok(Some(choices))
 }
 
+fn synthetic_gh_plot() -> bool {
+    cfg!(debug_assertions) && std::env::args().any(|a| a == "--smoke-gh-plot-local")
+}
+fn real_gh_plot() -> bool {
+    cfg!(debug_assertions)
+        && std::env::args().any(|a| a == "--smoke-gh3220-plot")
+        && std::env::var("JANUS_TEST_GH3220").as_deref() == Ok("GH3220_Nordic")
+}
 fn protocol_probe_enabled() -> bool {
     cfg!(debug_assertions) && std::env::args().any(|a| a == "--smoke-protocol-local")
 }
 pub fn run() {
-    let gh_smoke = std::env::args().any(|a| a == "--smoke-gh3220")
-        && std::env::var("JANUS_TEST_GH3220").as_deref() == Ok("GH3220_Nordic");
+    if std::env::args().any(|a| a == "--smoke-gh3220-plot" || a == "--smoke-gh-plot-local")
+        && ((!real_gh_plot() && !synthetic_gh_plot())
+            || std::env::args()
+                .filter(|a| a.starts_with("--smoke") || a.starts_with("--parity"))
+                .count()
+                != 1)
+    {
+        eprintln!("Unavailable or conflicting GH plot diagnostics");
+        std::process::exit(2);
+    }
+    let gh_smoke = real_gh_plot()
+        || std::env::args().any(|a| a == "--smoke-gh3220")
+            && std::env::var("JANUS_TEST_GH3220").as_deref() == Ok("GH3220_Nordic");
     let live_smoke = gh_smoke || std::env::args().any(|arg| arg == "--smoke-hardware");
     let smoke = std::env::args().any(|arg| arg == "--smoke-mock");
     let parity = std::env::args().find_map(|arg| arg.strip_prefix("--parity=").map(str::to_owned));
@@ -1162,7 +1182,7 @@ pub fn run() {
             // The app draws its own title bar: the window keeps a transparent
             // client-side decoration so dragging, resizing and the window controls
             // stay native, while the look is fully ours.
-            let (width,height)=state::layout::initial_size(fixture_mode || protocol_probe_enabled(),std::env::var("JANUS_SMOKE_SIZE").ok().as_deref());
+            let (width,height)=state::layout::initial_size(fixture_mode || protocol_probe_enabled() || synthetic_gh_plot(),std::env::var("JANUS_SMOKE_SIZE").ok().as_deref());
             let options = WindowOptions {
                 show: !smoke && !live_smoke,
                 focus: !smoke && !live_smoke,
@@ -1202,6 +1222,22 @@ pub fn run() {
                             }
                         })
                     }).expect("failed to configure the Janus window root");
+                }
+                #[cfg(debug_assertions)]
+                if synthetic_gh_plot() && mode==ServiceMode::Hardware && !fixture_mode {
+                    if let Ok(Some((language,theme)))=smoke_variant(std::env::var("JANUS_SMOKE_VARIANT").ok().as_deref()){
+                        cx.update(|cx| app.update(cx,|a,cx|{a.set_language_choice(language,cx);a.set_theme_mode(theme,cx);}));
+                    }
+                    let seconds=std::env::var("JANUS_PROTOCOL_REVIEW_SECS").ok().and_then(|s|s.parse::<u64>().ok()).unwrap_or(15).clamp(10,45);
+                    for step in 1..=seconds*20{
+                        cx.background_executor().timer(Duration::from_millis(50)).await;
+                        if cx.update(|cx|handle.update(cx,|_,window,cx|{
+                            app.update(cx,|model,cx|{model.synthetic_functions(step,seconds*20);cx.notify();});
+                            window.refresh();window.draw(cx).clear(cx);
+                        }).is_err()){break}
+                    }
+                    cx.update(|cx|cx.quit());
+                    return;
                 }
                 #[cfg(debug_assertions)]
                 if protocol_probe_enabled() && !live_smoke && !fixture_mode && mode==ServiceMode::Hardware {

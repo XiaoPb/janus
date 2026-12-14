@@ -26,6 +26,7 @@ mod add_chart;
 mod choices;
 mod first_frame;
 mod fixed;
+mod functions;
 mod hardware;
 mod parity;
 mod protocol_source;
@@ -155,6 +156,7 @@ pub struct PlotWorkspace {
     csv: CsvTabs,
     live: Option<Document>,
     uart: Option<hardware::Binding>,
+    functions: BTreeMap<usize, functions::FunctionTab>,
     file: Import,
     title: String,
     preview: Preview,
@@ -243,6 +245,7 @@ impl PlotWorkspace {
             csv: CsvTabs::default(),
             live: None,
             uart: None,
+            functions: BTreeMap::new(),
             file,
             title: "Demo · Optical.csv".into(),
             preview: Preview::default(),
@@ -339,11 +342,17 @@ impl PlotWorkspace {
                 items.push(stream_tab(doc, en));
             }
         }
+        items.extend(
+            self.functions
+                .iter()
+                .map(|(&id, f)| (id as u64, f.title(en))),
+        );
         items
     }
     pub fn select_tab(&mut self, index: usize) {
         if index == 0
             || index == LIVE_TAB && self.live.is_some()
+            || self.functions.contains_key(&index)
             || self.csv.documents.contains_key(&index)
         {
             if index != 0 {
@@ -362,6 +371,26 @@ impl PlotWorkspace {
         }
     }
     pub fn close_tab(&mut self, index: usize) {
+        if let Some(f) = self.functions.get(&index) {
+            if f.doc.saving {
+                return;
+            }
+            self.functions.remove(&index);
+            let next = self
+                .functions
+                .keys()
+                .next_back()
+                .copied()
+                .or(self.live.as_ref().map(|_| LIVE_TAB))
+                .or_else(|| self.csv.documents.keys().next_back().copied());
+            if self.last_document == Some(index) {
+                self.last_document = next;
+            }
+            if self.active == index {
+                self.select_tab(next.unwrap_or_default());
+            }
+            return;
+        }
         let saving = if index == LIVE_TAB {
             self.live.as_ref().is_some_and(|d| d.saving)
         } else {
@@ -396,6 +425,8 @@ impl PlotWorkspace {
     fn current(&self) -> Option<&Document> {
         if self.active == LIVE_TAB {
             self.live.as_ref()
+        } else if let Some(tab) = self.functions.get(&self.active) {
+            Some(&tab.doc)
         } else {
             self.csv.documents.get(&self.active).map(|(_, doc)| doc)
         }
@@ -403,6 +434,8 @@ impl PlotWorkspace {
     fn current_mut(&mut self) -> Option<&mut Document> {
         if self.active == LIVE_TAB {
             self.live.as_mut()
+        } else if let Some(tab) = self.functions.get_mut(&self.active) {
+            Some(&mut tab.doc)
         } else {
             self.csv.documents.get_mut(&self.active).map(|(_, doc)| doc)
         }
@@ -614,6 +647,8 @@ impl PlotWorkspace {
                 let w = &mut app.plot_workspace;
                 let doc = if tab == LIVE_TAB {
                     w.live.as_mut()
+                } else if let Some(f) = w.functions.get_mut(&tab) {
+                    Some(&mut f.doc)
                 } else {
                     w.csv.documents.get_mut(&tab).map(|(_, doc)| doc)
                 };
@@ -871,7 +906,7 @@ fn unit(axis: &Axis, en: bool) -> &'static str {
     match axis {
         Axis::Time { .. } => "ms",
         Axis::Index => "rows",
-        Axis::Regular { .. } => "samples",
+        Axis::Regular { .. } | Axis::Samples { .. } => "samples",
     }
 }
 fn csv_status(issue: &CsvIssue, en: bool) -> String {
@@ -1128,6 +1163,8 @@ fn choose_sources(t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
 
 fn preview_axis(axis: &Axis, en: bool) -> &'static str {
     match (axis, en) {
+        (Axis::Samples { .. }, true) => "Sample index",
+        (Axis::Samples { .. }, false) => "样本序号",
         (Axis::Index, true) => "Row index",
         (Axis::Index, false) => "行号",
         (Axis::Regular { .. }, true) => "Seconds (sample rate)",
@@ -2131,7 +2168,7 @@ fn tick_label(axis: &Axis, x: i64) -> String {
     match axis {
         Axis::Time { unix: true, .. } => axis.display(x).trim_start_matches("UTC ").to_owned(),
         Axis::Time { .. } => format!("{}s", concise(x as f64 / 1e9)),
-        Axis::Index => x.to_string(),
+        Axis::Index | Axis::Samples { .. } => x.to_string(),
         Axis::Regular { hz } => format!("{}s", concise(x as f64 / hz)),
     }
 }
@@ -3133,7 +3170,10 @@ pub fn render(
     let Some(d) = w.current() else {
         return root.child(source_page(w, t, en, cx)).into_any_element();
     };
-    let source_actions = if let Some(u) = &w.uart {
+    let function = w.functions.get(&w.active);
+    let source_actions = if function.is_some() {
+        action_group().child(hardware::manage(en, cx))
+    } else if let Some(u) = &w.uart {
         action_group().child(hardware::selector(u, en, cx))
     } else {
         action_group()
@@ -3159,7 +3199,9 @@ pub fn render(
         .border_color(rgb(t.line))
         .child(source_actions);
     let mut details = toolbar().text_size(px(11.)).text_color(rgb(t.ink_muted));
-    if let Some(u) = &w.uart {
+    if let Some(f) = function {
+        details = details.child(f.description(en));
+    } else if let Some(u) = &w.uart {
         details = details.child(format!(
             "{} · {} · {}   {} {}",
             u.port,
@@ -3231,7 +3273,7 @@ pub fn render(
         } else {
             "绑定已变更 · 视图已冻结"
         })));
-    } else if w.active == LIVE_TAB {
+    } else if w.active == LIVE_TAB || function.is_some() {
         let (tone, state, action, hint) = match (d.paused, en) {
             (true, true) => (
                 crate::ui::BadgeTone::Warn,
@@ -3287,6 +3329,7 @@ pub fn render(
             Axis::Regular { hz } => format!("{} Hz", concise(hz)),
             Axis::Time { unix: true, .. } => "Timestamp · UTC".into(),
             Axis::Time { .. } => "Time · s".into(),
+            Axis::Samples { .. } => preview_axis(&d.data.axis, en).into(),
             Axis::Index => {
                 if en {
                     "Row index".to_owned()

@@ -7,21 +7,29 @@ const NS: i64 = 1_000_000_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Axis {
+    Samples {
+        breaks: std::collections::BTreeSet<i64>,
+    },
     Index,
-    Regular { hz: f64 },
-    Time { unix: bool, quantum: i64 },
+    Regular {
+        hz: f64,
+    },
+    Time {
+        unix: bool,
+        quantum: i64,
+    },
 }
 impl Axis {
     pub fn unit(&self) -> &'static str {
         match self {
             Self::Index => "行",
-            Self::Regular { .. } => "点",
+            Self::Regular { .. } | Self::Samples { .. } => "点",
             Self::Time { .. } => "ms",
         }
     }
     pub fn display(&self, x: i64) -> String {
         match self {
-            Self::Index => x.to_string(),
+            Self::Index | Self::Samples { .. } => x.to_string(),
             Self::Regular { hz } => format!("{:.4} s", x as f64 / hz),
             Self::Time { unix, .. } => format!(
                 "{}{}{}.{:09} s",
@@ -137,6 +145,11 @@ impl Dataset {
                 continue;
             };
             let x = shift(self.x[row]) as i64;
+            if let Axis::Samples { breaks } = &self.axis
+                && breaks.contains(&self.x[row])
+            {
+                gap = true;
+            }
             output.points.push((x, v, gap));
             gap = false;
             output.stats.push(v);
@@ -165,6 +178,7 @@ impl Dataset {
             Axis::Time { unix: true, .. } => "Timestamp",
             Axis::Time { .. } => "Time",
             Axis::Index => "Index",
+            Axis::Samples { .. } => "Sample",
             Axis::Regular { .. } => "Time",
         };
         let mut s = format!("{axis},\"{}\"\n", self.names[column].replace('"', "\"\""));
@@ -174,7 +188,7 @@ impl Dataset {
                 continue;
             }
             let key = match self.axis {
-                Axis::Index => x.to_string(),
+                Axis::Index | Axis::Samples { .. } => x.to_string(),
                 Axis::Regular { hz } => (x as f64 / hz).to_string(),
                 Axis::Time { .. } => format!(
                     "{}{}.{:09}",
@@ -913,7 +927,7 @@ impl Document {
             return None;
         }
         match self.data.axis {
-            Axis::Index => None,
+            Axis::Index | Axis::Samples { .. } => None,
             Axis::Time { .. } => Some(NS as f64),
             Axis::Regular { hz } => Some(hz),
         }

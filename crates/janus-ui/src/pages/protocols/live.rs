@@ -509,6 +509,25 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
     }
     let mut root = stack().w_full().gap_3().child(card);
     if let Some(b) = active
+        && b.protocol.id == "gh-uprotocol"
+    {
+        let mut functions = panel(t).child(heading(w("实时功能", "Live functions")));
+        if let Ok(s) = app.service.protocol_summary(b) {
+            functions = functions.child(hint(
+                format!(
+                    "{} {} · {} {} · {} {}",
+                    w("记录", "Records"),
+                    s.records,
+                    w("控制帧", "Control"),
+                    s.replies,
+                    w("错误", "Errors"),
+                    s.errors
+                ),
+                t,
+            ));
+        }
+        root = root.child(functions.child(app.function_buttons(b, lang == Language::English, cx)));
+    } else if let Some(b) = active
         && let Ok(s) = app.service.protocol_snapshot(b, 0)
     {
         let fields = route_fields(&s);
