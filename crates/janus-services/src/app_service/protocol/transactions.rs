@@ -56,6 +56,9 @@ impl TypedPreview {
     pub fn route(&self) -> &str {
         &self.route
     }
+    pub fn expects_reply(&self) -> bool {
+        self.request.matcher.expects_reply()
+    }
     pub fn timeout_ms(&self) -> u64 {
         self.request.timeout_ms
     }
