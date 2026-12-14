@@ -24,6 +24,7 @@ pub struct TypedRequest {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplyMatcher {
+    operation: Option<operations::Response>,
     op: u8,
     kind: Option<u8>,
     invoke: Option<u8>,
@@ -188,6 +189,7 @@ pub fn preview(
             return Ok(TypedRequest {
                 bytes,
                 matcher: ReplyMatcher {
+                    operation: None,
                     op: 0,
                     kind,
                     invoke: Some(invoke),
@@ -201,6 +203,7 @@ pub fn preview(
     Ok(TypedRequest {
         bytes,
         matcher: ReplyMatcher {
+            operation: None,
             op,
             kind,
             invoke: None,
@@ -210,6 +213,9 @@ pub fn preview(
 }
 impl ReplyMatcher {
     pub fn matches(&self, message: &BinaryMessage) -> Option<DecodedReply> {
+        if let Some(response) = &self.operation {
+            return response.decode(self.op, message);
+        }
         let value = match message {
             BinaryMessage::UProtocol { cmd, payload }
                 if self.invoke.is_none() && *cmd == self.op =>
@@ -269,3 +275,6 @@ impl ReplyMatcher {
 
 #[cfg(test)]
 mod typed_command;
+
+mod operations;
+pub use operations::{Gh3220Command, preview_gh3220};
