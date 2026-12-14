@@ -5,7 +5,7 @@
 ## P0 · 现状与决定
 
 - L0 仅输出有序字节与路由元数据；串口读取、TCP read、BLE Notify 都不是帧。BLE 按外设和特征，TCP 按连接和 peer 隔离。MQTT 按会话与实际 topic 隔离，一条消息即一个输入边界，不跨消息拼接；若该传输尚无适配，禁止在 UI 假报可绑定。
-- L1 crates/janus-protocols/src/session.rs 的 SessionRegistry::open(id, version, mapping) 返回 Session::Lines 或 Rpc；已有 plain-text、json-lines（NumericMapping.pointer/channel）、rpc v1。gh3220.rs 的 Decoder::push 只给 FrameKind，不能当成样本解析成功。保留 version_query 和现有统计兼容性。
+- L1 crates/janus-protocols/src/session.rs 的 SessionRegistry::open(id, version, mapping) 返回 Session::Lines 或 Rpc；已有 plain-text、json-lines（NumericMapping.pointer/channel）、rpc v1。gh3220/mod.rs 的 Decoder::push 只给 FrameKind，不能当成样本解析成功。保留 version_query 和现有统计兼容性。
 - L2 crates/janus-services/src/app_service/binding.rs 已有 stream_binding、bind_protocol、drain_rpc、RpcBatch（256 帧，另计 dropped）；ble_scan.rs 的 GhStats 只统计。L3 crates/janus-ui/src/live_network.rs 有专用真机通路，pages/plot/workspace/protocol_source.rs 仍引用 protocol_mock::TARGETS，不能据此认定真实曲线可用。
 - 两种二进制头同为 AA 11，但第三字节一个为命令，一个为长度。必须显式绑定，不自动探测，不把 GH3220 当作 RPC，不改变 rpc v1 现有行为。注册版本是 Janus 适配器版本而非固件版本。新增 gh-uprotocol、gh-rpc、line-delimited、line-regex 各 v1；未知 id、版本、配置组合拒绝且保留旧绑定。新增解析器靠注册工厂扩展，用户规则不执行脚本。
 
@@ -13,19 +13,19 @@
 
 集成人单独持有 lib.rs、session.rs、codec.rs、Cargo.toml 和 Cargo.lock，先加模块入口与 regex 依赖，按模块到位顺序启用；其他人只改本节各自路径和模块内测试。建议合同：各解码器独立持有状态，feed(&mut self, bytes: &[u8]) 输出按顺序的事件或错误列表，finish 报残帧并复位；共用层适配具体类型，不强迫二进制实现文本 Codec。SessionRegistry::open_config 接收类型化配置，旧 open 保留代理。事件区分记录、命令回复、未知帧、错误，原始字节只走原有记录路径。每次输入按块驱动，避免为无限流构造无界 Vec。
 
-### A · gh3220.rs 与 gh3220/：µProtocol
+### A · gh3220/：µProtocol
 
 1. 对照 gh-uprotocol/src/{frame,crc8,cmd,event}.rs。AA 11 | cmd:u8 | len:u8 | payload ≤233 | CRC8，整帧 ≤238，CRC 覆盖头至载荷，初值 FF、多项式 07、MSB 优先。复用一个流式找头器，错长/错 CRC 逐字节重同步，保留末尾 AA；避免统计与解码两次消费。命令编码检查长度。GET_VER(19, FW=01) 黄金字节 AA 11 19 01 01 EC；按子类型关联回复。16 事件解为事件码与 id，禁止自动 ACK；未知 cmd 只分类。
 2. 0B NEW_STRUCT_RAWDATA 去外帧后送 DataDecoder::feed。优先在许可允许下移植旧 data/、agc、压缩依赖的纯算法并标注出处；无法搬移时依据独立 fixture 重写。保留 PacketHeader.function_id/data_type/channel_mask/package_type/data_len，检查 splice 顺序、结束、FIFO、zip 基线、丢帧与回绕；拼接最高 64 KiB，异常丢弃未完成包并重置依赖状态，禁止拿上次有效值冒充当前值。
 3. Record → 元数据 function_id、frame_id、slot_cfg、flags；字段 raw[n]、agc[n]、gs/gyro[x,y,z]、cap/temp[n]、algo[id]，路径按功能号分组。核对掩码与实际槽位，无法确定只用记录序号。单位未知保持原整数，不将计数标为温度或生理量。缺失字段不补零。对齐旧库逐字段比较非压缩、压缩、拼接、截断和坏包后恢复。
 
-### B · gh_rpc.rs 与 gh_rpc/：protocol_rust
+### B · gh_rpc/：protocol_rust
 
-1. 不复制旧 rpc/core 全局调度器。复用本仓 rpc.rs 的 RpcDecoder::feed/finish、RpcFrame::command/encode。与旧 rpc/src/{frame,types,package,unpacker}.rs 双向对照：AA 11 | body 长 | TypeKey | key | 可选 invoke | 非 FIN 的 index | params | body 累加和 mod 256。保留 type_key 位域、key 原字节、invoke、index 和 params；secure 位不等于已认证。TX ≤240，RX ≤259，key 按现有 ≤31 字节，覆盖旧 32 边界拒绝。
+1. 不复制旧 rpc/core 全局调度器。复用本仓 rpc/mod.rs 的 RpcDecoder::feed/finish、RpcFrame::command/encode。与旧 rpc/src/{frame,types,package,unpacker}.rs 双向对照：AA 11 | body 长 | TypeKey | key | 可选 invoke | 非 FIN 的 index | params | body 累加和 mod 256。保留 type_key 位域、key 原字节、invoke、index 和 params；secure 位不等于已认证。TX ≤240，RX ≤259，key 按现有 ≤31 字节，覆盖旧 32 边界拒绝。
 2. gh-rpc/src/{commands,executor,frame_decoder,types}.rs 以 key 分派，GH3X_GetVersion、Event、F、FW 和未知 key 保留类型及参数；G 单独解包 PackHeader、varint、zigzag，拒绝溢出和截断。GhFuncFrame.id/frame_cnt/timestamp 为元数据；gsensor_data.acc、GhFrameData.rawdata/ipd_pa 为字段，flag/agc_info 单独保留。遵守 32 通道、6 GS、32 算法项限制。分片按路由、key、invoke 隔离，非连续索引拒绝，FIN 完成；组包 ≤64 KiB、至多 16 个在途、超时 5 秒清理，不自动重发。未验证的 key 不做推测性数值转换。
 3. 以旧库独立构造的固定包验证参数类型、数组、空参数、索引、校验、分片乱序/重复/过期及 G 字段。不能仅做本端编码后本端解码。仅离线验证，不向 GH3220 发送 RPC。
 
-### C · line_rules.rs 与 line_rules/：通用字符串
+### C · line_rules/：通用字符串
 
 - 沿用 MAX_PENDING_BYTES=64 KiB，LF 结束，去紧邻 LF 的单个 CR；UTF-8 完整行后严格验证，跨块字符合法。非法行报 InvalidUtf8；超长仅报一次，丢至下个 LF 后恢复；EOF 残行报 IncompleteFrame。空行不发样本。保留 plain-text 原语义。
 - 分隔符默认逗号，允许 Tab、分号或 1–16 字节非空字面串，不含 CR/LF。按字面切分，保留首尾/连续空列，最多 256 列；UI 第 1 列映射内部 0。引号无转义含义，不支持 RFC CSV 引号内逗号或多行，完整 CSV 另走文件导入。样例 1,,3, → 四列，第 3 列仍为 3。

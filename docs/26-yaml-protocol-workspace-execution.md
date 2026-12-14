@@ -100,7 +100,7 @@ commands:
 ```
 
 - 模板名仅引用本地已编译的列方案，不解析路径。字段缺省继承能力定义；声明只能改显示、排序、进一步限制可选值和范围。编译成不可变 Profile、FunctionSpec、ColumnPlan、CommandSpec，绑定固定修订摘要。导入展示差异、兼容警告、列预览及不可用项；手动应用才换代，失败保留上一份。禁脚本、表达式、URL、环境变量、任意路径、裸包、任意 RPC key、自动执行/重试及修改风险等级。拒绝重复键、标签、锚点/别名、多文档、越界数值、未知能力、递归引用、危险文件名。建议上限 256 KiB、深度 16、256 功能、128 命令、每表 512 列，展开前检查总量；返回行列和字段路径。
-- GH3220 ID 0–19 依次 ADT、HR、HRV、HSM、FPBP、PWA、SPO2、ECG、PWTT、SOFT_ADT_GREEN、BT、RESP、AF、TEST1、TEST2、SOFT_ADT_IR、RS0、RS1、RS2、LEAD_DET（旧 src/devices/catalog/gh3220.functionNames.ts，Janus crates/janus-protocols/src/gh3220.rs:75）。GH3036 ID 0–16 对应 ADT、HR、SPO2、HRV、GNADT、IRNADT、TEST1、TEST2、PPG_CFG0…7、CAP_CFG；6 是 AlgoMax/Test1 别名，17 是边界非功能（旧 gh3036/types.rs:68–111 与 libs/protocol_rust/gh-rpc/src/types.rs:153）。命名空间禁止共享数字表；无 ID 不归入 ADT。
+- GH3220 ID 0–19 依次 ADT、HR、HRV、HSM、FPBP、PWA、SPO2、ECG、PWTT、SOFT_ADT_GREEN、BT、RESP、AF、TEST1、TEST2、SOFT_ADT_IR、RS0、RS1、RS2、LEAD_DET（旧 src/devices/catalog/gh3220.functionNames.ts，Janus `gh3220::function_name`）。GH3036 ID 0–16 对应 ADT、HR、SPO2、HRV、GNADT、IRNADT、TEST1、TEST2、PPG_CFG0…7、CAP_CFG；6 是 AlgoMax/Test1 别名，17 是边界非功能（旧 gh3036/types.rs:68–111 与 libs/protocol_rust/gh-rpc/src/types.rs:153）。命名空间禁止共享数字表；无 ID 不归入 ADT。
 - 两个 v1 均 UTF-8、逗号、信息行 1（Version: GH3036 或 Version: GH3220）、表头 2、数据从 3 开始。行号从 1 起，header_row=0 无表头；行位置冲突或数据早于元信息报错。列按清单顺序，花括号为十进制闭区间，不按字母排序；拒绝逆序、溢出、重复列和空列名。下列范围为 **1-based 文件位置**，名称后缀从原声明起算。
 
 |模板|顺序与列号|
@@ -114,10 +114,10 @@ commands:
 
 ## 4. 分层实施与边界
 
-1. **L1 只定义语义**：在 crates/janus-protocols/src/ 新增 profile、capabilities、csv_projection 模块，接 session.rs。GH3220 从 gh3220.rs::Sample 取 frame_id、flags、gs/gyro、raw、agc、amb、cap、temp、按算法 ID 取 algo；raw 使用紧凑序号，0x33 的 4 列不是 6 个物理槽，FIFO ID 不写 CH。AGC 原字不作曲线，未提供的 FLAG/参考列留空。GH3036 取 gh_rpc/samples.rs::Sample 的 frame_cnt、id、timestamp、rawdata、ipd_pa、gs、flags、algo、agc_info；先从原 decoder 核实 AGC/LED 对顺序和轴定义，不只使用 fields()（当前仅部分字段）。保留整数宽度，缺失值 Option，未核实映射留空并统计。旧 gh3220/csv_writer.rs:193 是动态 raw/AGC 宽表，不等同附件，禁止照搬其补零和截位。
-2. **L1 命令**：现有 session.rs::preview_command 对 µProtocol 仅 VersionQuery，gh3220.rs::classify 只保留版本类型与长度，需增加应答原文与严格解析。gh_rpc.rs::known 仅 GH3X_GetVersion/Event/F/FW/G，扩展类型表及回执解包，不能把通用 RpcFrame 的任意 bytes 当作 typed 参数。新增 TypedRequest、ReplyMatcher、DecodedReply，覆盖字节序、长度、分片、CRC、数组计数、版本子类型、读写方向；对不可核定项返回 Unsupported。L1 无文件 IO、无 GPUI、不能自行发送。
-3. **L2 写入**：在 crates/janus-services/src/app_service/protocol.rs 解析成功后、History 驱逐与 UI 降采样之前分流至独立 protocol_csv worker。每路由/功能/布局/修订独立文件，显式开启后首条合法样本创建，一条解码记录一行，不合并通知。TimeStamp 默认只接真实设备字段，3220 无采样时钟则空；3036 先核单位，否则保留原值与未定单位说明。主机到达时间、解码序号、按声明帧率估算秒数只能另列，禁止冒充设备时间。静态表头，缺失写空、真实 0 保留、数值使用不依赖区域的格式；新布局或超宽标记并分卷，未映射列可见计数，不静默截断。元数据禁止换行和公式注入，正确 CSV 转义；不改现有 bin/txt 录制。
-4. **L0 文件 / L2 管理**：仅写设置页已生效的本地保存根目录，按安全功能短名建立一层子目录；协议工作区不另选目录。录制开始时锁定路径，设置后续变更只影响下一次；使用匿名设备序号和分段号，拒绝路径穿越，排他创建同目录 .partial，定期 flush（建议 1 s）、分卷和停止时 sync 后同目录无覆盖发布；显示已排队/已写/已同步行数。建议全局最多 8192 行且 16 MiB，任一超限即停止该记录流并上报首个缺口，不堵塞 RX；磁盘满、权限变化、断连与退出有明确错误和排空期限。崩溃恢复仅检查完整记录边界，保留残片另存，绝不覆盖原件。原始数据、UID、MAC、路径和寄存器内容不默认上传或进入诊断报告。
+1. **L1 只定义语义**：在 crates/janus-protocols/src/ 新增 profile、capabilities、csv_projection 模块，接 session.rs。GH3220 从 `gh3220::Sample` 取 frame_id、flags、gs/gyro、raw、agc、amb、cap、temp、按算法 ID 取 algo；raw 使用紧凑序号，0x33 的 4 列不是 6 个物理槽，FIFO ID 不写 CH。AGC 原字不作曲线，未提供的 FLAG/参考列留空。GH3036 取 gh_rpc/samples.rs::Sample 的 frame_cnt、id、timestamp、rawdata、ipd_pa、gs、flags、algo、agc_info；先从原 decoder 核实 AGC/LED 对顺序和轴定义，不只使用 fields()（当前仅部分字段）。保留整数宽度，缺失值 Option，未核实映射留空并统计。旧 gh3220/csv_writer.rs:193 是动态 raw/AGC 宽表，不等同附件，禁止照搬其补零和截位。
+2. **L1 命令**：现有 session.rs::preview_command 对 µProtocol 仅 VersionQuery，`gh3220::classify` 只保留版本类型与长度，需增加应答原文与严格解析。`gh_rpc::known` 仅 GH3X_GetVersion/Event/F/FW/G，扩展类型表及回执解包，不能把通用 RpcFrame 的任意 bytes 当作 typed 参数。新增 TypedRequest、ReplyMatcher、DecodedReply，覆盖字节序、长度、分片、CRC、数组计数、版本子类型、读写方向；对不可核定项返回 Unsupported。L1 无文件 IO、无 GPUI、不能自行发送。
+3. **L2 写入**：在 crates/janus-services/src/app_service/protocol.rs 解析成功后、History 驱逐与 UI 降采样之前分流至独立 protocol_csv worker。每路由/功能/布局/修订独立文件，显式开启后首条合法样本创建，一条解码记录一行，不合并通知。TimeStamp 只接真实设备字段；GH3220 无采样时钟时用 `0` 表示缺失，不视为设备时钟值。GH3036 先核单位，否则保留原值并注明单位未核实。主机到达时间、解码序号、按声明帧率估算秒数只能另列，禁止冒充设备时间。静态表头；写盘时所有缺失数据单元格（含 TimeStamp）填 `0`，保留真实零和原始 Frame ID，数据解码和 Plot 中缺失仍是 `None`；CSV 单靠数值无法分辨真实零和填充值，数值格式不依赖区域；新布局或超宽标记并分卷，未映射列可见计数，不静默截断。元数据禁止换行和公式注入，正确 CSV 转义；不改现有 bin/txt 录制。
+4. **L0 文件 / L2 管理**：仅写设置页已生效的本地保存根目录，按安全功能短名建立一层子目录；协议工作区不另选目录。录制开始时锁定路径，设置后续变更只影响下一次；使用经过安全清洗的设备显示名、协议文件名和分段号，以无名设备序号作为回退，拒绝路径穿越，排他创建同目录 .partial，定期 flush（建议 1 s）、分卷和停止时 sync 后同目录无覆盖发布；显示已排队/已写/已同步行数。建议全局最多 8192 行且 16 MiB，任一超限即停止该记录流并上报首个缺口，不堵塞 RX；磁盘满、权限变化、断连与退出有明确错误和排空期限。崩溃恢复仅检查完整记录边界，保留残片另存，绝不覆盖原件。原始数据、UID、MAC、路径和寄存器内容不默认上传或进入诊断报告。
 5. **L2 命令**：复用 app_service/commands.rs 的 preview_command → CommandPreview → send_command_request 和 30 秒一次性票据。新增 prepare_typed/submit_typed，票据绑定会话、协议代次、路由、配置摘要、参数、状态快照和不可变字节；预览显示目标、风险、字节和期望响应。用户改值、状态变化或断开立即失效。服务层重新验范围、地址白名单、确认和权限，不能通过旧自由 RPC/裸发入口替 YAML 绕过检查。写操作无默认目标，不能靠选中菜单、定时器、导入、重连或渲染触发。
 6. **请求生命周期**：提交前登记等待项防快回包，区分已排队、传输完成、匹配回执、业务成功、拒绝、超时未知、取消。µProtocol 每条路由单在途，同码还要验证子类型、方向、地址/长度；超时后无可靠区分的新旧响应需隔离至重新同步，不能靠固定延迟误配。RPC 校验 invoke、方向、key、分片终结与格式；普通采样、事件、迟到包、回显不结单。写入无自动重试；未能证明业务成功标“设备状态未知”，不更新运行掩码。版本查询不自动串联其他请求。
 7. **L3**：在 crates/janus-ui/src/pages/protocols/live.rs 的 targets、apply_protocol、retire_live 和 live_library 接绑定列表，拆 workspace、command_form、function_list，使用 protocol_summary、protocol_snapshot 及专用事务事件；Plot 复用现有选择模型。先实现只读和预览，再开放有证据的写入；保留文本、正则、分隔符、JSON 和通用 RPC 既有非模板流程。旧 v1 文件只在用户主动选择时迁移；若已生效保存根无效则提示在设置页修正，不回退到其他目录。
@@ -127,21 +127,21 @@ commands:
 命名模块：`crates/janus-services/src/protocol_csv/naming.rs`。文件保存在 `设置 → 存储 → 保存路径/<功能短名>/*.csv`。协议工作区不提供目录选择；用户只选功能并开始/停止录制。首个有效样本时由后台建立功能子目录，未收到数据的功能不创建空文件夹。YAML 只能定义列和显示，不可指定保存路径。不要求从文件名反推身份；以下为**格式示例**，并非真机采样文件：
 
 ```text
-HR/20261214T141151000Z_dev03_gh-uprotocol_f01-HR_s0001.csv
-HR/20261214T141151000Z_dev03_gh-uprotocol_f01-HR_s0002.csv.partial
+HR/HR-GH3220_Nordic-GH-uProtocol-20261214T151013000Z.csv
+HR/HR-GH3220_Nordic-GH-uProtocol-20261214T151013000Z-s0002.csv.partial
 ```
 
 |位置|来源和生命周期|
 |---|---|
 |HR/|协议内置的稳定功能短名，大写；不是界面译名、YAML 可编辑标签或设备名。相同短名的不同协议以文件名中的协议 ID 区分。|
+|HR|大写稳定功能短名，与目录同名，不用可编辑 YAML 标签或界面译名。|
+|GH3220_Nordic|录制开启时锁定设备显示名。移除界面包装和非法文件名片段；没有可用名称时用 `Device03` 一类匿名回退。不得把 MAC、UID 或连接地址当设备名。|
+|GH-uProtocol / GH-RPC|固定协议文件名（纯 ASCII，避免 μ/µ 字符混淆）。|
 |YYYYMMDDTHHmmssSSSZ|录制开始时主机 UTC，精确至毫秒，同一次分卷沿用；不取设备时钟、通知时间、Frame ID 或本地时区。|
-|dev03|应用内匿名设备序号，十进制至少 2 位；禁止由 MAC、UID、端口、用户输入的名称或路径直接生成。跨重启不保证相同设备号。|
-|gh-uprotocol|注册的协议稳定 ID，小写；GH3036 使用 gh-rpc。|
-|f01-HR|十进制功能 ID 至少 2 位 + 已核定大写稳定键。不使用可编辑别名或随界面语言变化的标签。|
-|s0001|同名前缀下从 1 起、十进制至少 4 位。分卷从上个实际分配值 +1 开始（溢出停止），同毫秒重启或不同路由相撞同样顺延；只用于消歧，不是样本帧号或全局排序依据。|
+|-s0002|仅碰撞或续卷添加；首个候选默认无后缀，第二段起用至少四位序号。分卷按实际分配值 +1（溢出停止），同毫秒不同设备同名也不会覆盖。|
 |.csv / .csv.partial|完成态 / 写入中或待恢复；导入、统计默认忽略 partial。|
 
-1. 仅接受稳定 ASCII 键（首字符字母，后续字母、数字、下划线或短横线，共 1–32 字符）。拒绝路径分隔符、点、冒号、空格、控制字符、保留设备名和连续 12 位十六进制地址。保存根必须解析成受支持的本地绝对目录；相对默认值 `Documents/Janus` 使用已有目录解析规则，不能相对于进程工作目录。禁用父级穿越以及功能目录符号链接或重解析点；Windows 要求普通盘符路径，含临时后缀全路径不超过 259 个 UTF-16 码元。上游负责确认实际目录的本地性及访问权限，不把任意导入文本传给分配器。
+1. 功能键仅接受稳定 ASCII 键（首字符字母，后续字母、数字、下划线或短横线，共 1–32 字符）。设备显示名是文件名片段而不是路径，保留合法中文，经清洗后禁止路径分隔符、控制字符、实际连接地址；最终文件名必须符合 Windows 保留名称限制。保存根必须解析成受支持的本地绝对目录；相对默认值 `Documents/Janus` 使用已有目录解析规则，不能相对于进程工作目录。禁用父级穿越以及功能目录符号链接或重解析点；Windows 要求普通盘符路径，含临时后缀全路径不超过 259 个 UTF-16 码元。上游负责确认实际目录的本地性及访问权限，不把任意导入文本传给分配器。
 2. reserve 用 create_new 排他创建 .csv.partial；已存在最终文件或残片均跳过，创建后复查最终名以处理并发发布窗口。最多探测 1000 个序号，不回绕，不清理旧文件，权限和容量错误立即报告。写入失败保留残片。
 3. 写入方完成 flush、sync_all、关闭文件后，publish 在同目录通过 hard_link 原子创建最终文件名，再去掉临时名。晚到的同名目标、卷不支持硬链接或权限不足：保留 partial 并提示原因，不回退到覆盖式 rename 或直接复制。第二步清理失败时两个名字指向同一份完整内容，报告“已发布，残片未清理”，不能重写任一文件。此为单文件发布，不承诺目录级断电事务或跨功能同时提交。
 4. 兼容证据：旧仓 src-tauri/src/gh3036/csv_writer.rs:178 与 gh3220/csv_writer.rs:184–190 均按功能目录，文件名为 gh3036_功能名_YYYYMMDD-HHmmss_序号.csv 或 gh3220_功能名_YYYYMMDD-HHmmss_序号.csv（本地时间，秒级）。旧文件只读，不能将其时间推断为 UTC；不批量重命名，不沿用旧 CSV 信息行中的设备地址。两份用户 YAML 均**未规定文件命名**，以上新增规则属于 Janus。
@@ -178,5 +178,5 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 - 已实现：内置 GH3220/GH3036 声明、校验后显式应用本地 YAML、按设备打开协议标签、功能名称与 Plot 入口、沿用设置页保存路径的分功能 CSV、手动预览和确认的类型化查询。BLE 新会话未绑定时仅展示原始字节。
 - GH3220 开放已核定的版本、最大包长、已启动功能和调试状态查询，分别显示 TX、匹配回包和超时；GH3036 的新 SALL 请求仅能预览，旧固件的关联契约未核实。寄存器及启停命令的旧库字节向量只用于离线测试，写寄存器、启停、复位和产测均未解锁或在真机运行。
-- Windows 正式 Release 在隔离会话通过真实 `GH3220_Nordic` 验收。先在设置页应用本次测试目录，再在协议标签勾选 ADT 和 HR 后启停，工作区没有选目录步骤。成功在 `ADT/`、`HR/` 生成两个最终文件；分别 20、100 条记录，各 136 列，`FRAME_ID` 每行有值且保留独立序号，无设备时钟则 `TimeStamp` 留空。共同步 120 行，无残片；设备未收到应用层命令，验后断开。
+- 上一版（2026-12-14 22:55，CSV 缺失值仍留空，文件命名亦为上一版）Windows 正式 Release 在隔离会话通过真实 `GH3220_Nordic` 验收。先在设置页应用本次测试目录，再在协议标签勾选 ADT 和 HR 后启停，工作区没有选目录步骤。成功在 `ADT/`、`HR/` 生成两个最终文件；分别 20、100 条记录，各 136 列，`FRAME_ID` 每行有值且保留独立序号，无设备时钟则 `TimeStamp` 留空。共同步 120 行，无残片；设备未收到应用层命令，验后断开。
 - 自动验收：全工作区所有特性离线测试 577 通过、10 项按设计忽略；fmt、严格 Clippy 通过。GH3036 的 176 列、64 位整数及残片另存使用离线样例检验，没有 GH3036 真机验收。异常退出时残片保留，当前恢复入口在服务层，未加正式界面按钮。

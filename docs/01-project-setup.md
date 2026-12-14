@@ -132,7 +132,7 @@ rust-i18n = "4.2"
 | `src-tauri/src/protocol/lua_engine.rs` | `janus-protocols/src/lua/engine.rs` |
 | `src-tauri/src/service/event_bus.rs` | `janus-services/src/event_bus.rs` |
 | `src-tauri/src/gh3036/*.rs` | `janus-protocols/src/gh3036.rs` |
-| `src-tauri/src/gh3220/*.rs` | `janus-protocols/src/gh3220.rs` |
+| `src-tauri/src/gh3220/*.rs` | `janus-protocols/src/gh3220/` |
 | `src-tauri/src/ota/protocol/goodix/*.rs` | `janus-tools/src/ota.rs` |
 | `src-tauri/src/factory/*.rs` | `janus-tools/src/factory.rs` |
 | `libs/gh-uprotocol` | `crates/gh-uprotocol` 或并入 `janus-protocols` |

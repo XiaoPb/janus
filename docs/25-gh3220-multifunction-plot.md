@@ -18,7 +18,7 @@
 
 L2 每个绑定的共享历史最多 256 条记录，且按记录估算成本限制为 1 MiB，先到者触发驱逐。一次按组增量读取至多得到该历史中尚存的 256 条，不是每个功能各有 256 条。丢弃量为本组游标增量减本组可读记录数，不是无线丢包数。L3 同时最多打开 16 个功能 Tab，每个滚动数据窗口最多 2,048 行，超限分批移除旧行；暂停时可另有待显示窗口。以上不是全进程内存上限，也不保证无损落盘。
 
-标签依据 ComBridge 的 `src-tauri/src/gh3220/types.rs::function_name`，由 `src/devices/catalog/gh3220.functionNames.ts` 镜像。Janus 在 `janus-protocols/src/gh3220.rs` 统一映射；未知值显示数字 ID，不套用其他芯片的功能位掩码。
+标签依据 ComBridge 的 `src-tauri/src/gh3220/types.rs::function_name`，由 `src/devices/catalog/gh3220.functionNames.ts` 镜像。Janus 在 `janus-protocols/src/gh3220/mod.rs` 统一映射；未知值显示数字 ID，不套用其他芯片的功能位掩码。
 
 | ID 范围 | 按 ID 递增的名称 |
 |---|---|

@@ -59,7 +59,7 @@
 | `src-tauri/src/protocol/plugin_manager.rs` | `crates/janus-protocols/src/registry.rs` | 改为 ProtocolRegistry |
 | `src-tauri/src/protocol/hook_executor.rs` | `crates/janus-protocols/src/hook.rs` | 保留钩子逻辑 |
 | `src-tauri/src/gh3036/*.rs` | `crates/janus-protocols/src/gh3036.rs` | 合并为一个模块 |
-| `src-tauri/src/gh3220/*.rs` | `crates/janus-protocols/src/gh3220.rs` | 合并为一个模块 |
+| `src-tauri/src/gh3220/*.rs` | `crates/janus-protocols/src/gh3220/` | 按协议归档；沿用独立协议入口 |
 | `src-tauri/src/waveform/*.rs` | `crates/janus-services/src/plot_pipeline.rs` | 波形缓冲上移 L2 |
 
 ### 2.4 L2 服务层映射
