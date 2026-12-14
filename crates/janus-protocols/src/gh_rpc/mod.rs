@@ -50,7 +50,28 @@ impl GhRpcMessage {
     }
 }
 fn known(key: &[u8]) -> bool {
-    matches!(key, b"GH3X_GetVersion" | b"Event" | b"F" | b"FW" | b"G")
+    matches!(
+        key,
+        b"GH3X_GetVersion"
+            | b"Event"
+            | b"F"
+            | b"FW"
+            | b"G"
+            | b"GH3X_RegsReadCmd"
+            | b"get_chip_link_status"
+            | b"F_GetMode"
+    ) || secure_key(key)
+}
+fn secure_key(key: &[u8]) -> bool {
+    matches!(
+        key,
+        b"GH3X_RegsWriteCmd"
+            | b"GH3X_RegBitFieldWriteCmd"
+            | b"GH3X_ChipCtrl"
+            | b"GHSetWorkModeCmd"
+            | b"GH3X_SwFunctionCmd"
+            | b"F_SetMode"
+    )
 }
 
 // The rollback implementation and pinned command must address the same key.
@@ -154,7 +175,14 @@ pub fn unpack(mut p: &[u8]) -> Result<Vec<Parameter>, GhRpcError> {
 }
 
 fn decode(frame: RpcFrame, indices: Vec<u8>) -> Result<GhRpcMessage, GhRpcError> {
-    let parameters = if known(&frame.key) {
+    // Empty secure Return and errors have two non-final scalars (legacy
+    // rpc/core.rs control frames); do not relax general parameter parsing.
+    let parameters = if secure_key(&frame.key)
+        && frame.type_key == 0x9e
+        && matches!(frame.params.as_slice(), [0x19, 1..=3, 0x19, 1..=255])
+    {
+        None
+    } else if known(&frame.key) {
         Some(unpack(&frame.params)?)
     } else {
         unpack(&frame.params).ok()

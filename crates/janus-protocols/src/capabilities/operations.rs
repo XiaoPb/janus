@@ -94,6 +94,7 @@ pub(super) enum Response {
 impl ReplyMatcher {
     pub fn expects_reply(&self) -> bool {
         !matches!(self.operation, Some(Response::EchoOnly))
+            && self.rpc.as_ref().is_none_or(|r| r.expects_reply())
     }
     pub fn is_echo_measurement(&self) -> bool {
         matches!(self.operation, Some(Response::Data(_)))
@@ -220,6 +221,7 @@ pub fn preview_gh3220(profile: &Profile, cmd: &Gh3220Command) -> Result<TypedReq
             op: req.cmd,
             kind: None,
             invoke: None,
+            rpc: None,
             operation: Some(response),
         },
         timeout_ms: 2000,

@@ -24,6 +24,7 @@ pub struct TypedRequest {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplyMatcher {
+    rpc: Option<rpc_operations::RpcResponse>,
     operation: Option<operations::Response>,
     op: u8,
     kind: Option<u8>,
@@ -189,6 +190,7 @@ pub fn preview(
             return Ok(TypedRequest {
                 bytes,
                 matcher: ReplyMatcher {
+                    rpc: None,
                     operation: None,
                     op: 0,
                     kind,
@@ -203,6 +205,7 @@ pub fn preview(
     Ok(TypedRequest {
         bytes,
         matcher: ReplyMatcher {
+            rpc: None,
             operation: None,
             op,
             kind,
@@ -213,6 +216,9 @@ pub fn preview(
 }
 impl ReplyMatcher {
     pub fn matches(&self, message: &BinaryMessage) -> Option<DecodedReply> {
+        if let Some(rpc) = &self.rpc {
+            return rpc.decode(message);
+        }
         if let Some(response) = &self.operation {
             return response.decode(self.op, message);
         }
@@ -278,3 +284,6 @@ mod typed_command;
 
 mod operations;
 pub use operations::{Gh3220Command, preview_gh3220};
+
+mod rpc_operations;
+pub use rpc_operations::{GhRpcCommand, preview_gh_rpc};
