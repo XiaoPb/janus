@@ -1,0 +1,200 @@
+use super::*;
+use LineEvent::*;
+use LineSource::*;
+fn field(source: LineSource, alias: &str, kind: LineKind) -> LineField {
+    LineField {
+        source,
+        alias: alias.into(),
+        kind,
+    }
+}
+fn x() -> LineField {
+    field(Column(0), "x", LineKind::Number)
+}
+fn num(value: f64) -> LineEvent {
+    Number {
+        channel: "x".into(),
+        value,
+    }
+}
+fn regex(pattern: &str, fields: Vec<LineField>) -> LineRule {
+    LineRule::Regex {
+        pattern: pattern.into(),
+        fields,
+    }
+}
+fn literal(delimiter: &str, fields: Vec<LineField>) -> LineRule {
+    LineRule::Delimited {
+        delimiter: delimiter.into(),
+        fields,
+    }
+}
+
+#[test]
+fn byte_splits_and_empty_columns() {
+    for separator in [",", ";", "\t", "分隔", "1234567890123456"] {
+        let mut decoder = LineDecoder::new(literal(
+            separator,
+            vec![
+                field(Column(0), "a", LineKind::Text),
+                field(Column(1), "b", LineKind::Text),
+                field(Column(2), "x", LineKind::Number),
+                field(Column(3), "d", LineKind::Text),
+            ],
+        ))
+        .unwrap();
+        let input = ["温度", "", " 3 ", ""].join(separator) + "\r\n";
+        let events: Vec<_> = input
+            .as_bytes()
+            .chunks(1)
+            .flat_map(|b| decoder.feed(b))
+            .collect();
+        assert_eq!(
+            events,
+            [
+                Text {
+                    channel: "a".into(),
+                    value: "温度".into()
+                },
+                Text {
+                    channel: "b".into(),
+                    value: "".into()
+                },
+                num(3.),
+                Text {
+                    channel: "d".into(),
+                    value: "".into()
+                }
+            ]
+        );
+        assert_eq!(decoder.finish(), None);
+    }
+}
+
+#[test]
+fn malformed_fields_do_not_shift_or_drop_siblings() {
+    let mut decoder = LineDecoder::new(LineRule::comma(vec![
+        field(Column(1), "bad", LineKind::Number),
+        x(),
+    ]))
+    .unwrap();
+    for bad in ["", "NaN", "Inf", "-inf", "1e999", "not-a-number"] {
+        assert_eq!(
+            decoder.feed(format!("1,{bad}\n").as_bytes()),
+            [Diagnostic(CodecError::InvalidNumber), num(1.)]
+        );
+    }
+    assert_eq!(
+        decoder.feed(b"1\n"),
+        [Diagnostic(CodecError::InvalidField), num(1.)]
+    );
+    assert_eq!(
+        decoder.feed(b"1,\"2,3\"\n"),
+        [Diagnostic(CodecError::InvalidNumber), num(1.)]
+    );
+}
+
+#[test]
+fn recover_overflow_utf8_and_eof() {
+    let mut d = LineDecoder::new(LineRule::comma(vec![x()])).unwrap();
+    for n in [MAX_PENDING_BYTES - 1, MAX_PENDING_BYTES] {
+        assert!(
+            d.feed(format!("{}1\r", " ".repeat(n - 1)).as_bytes())
+                .is_empty()
+        );
+        assert_eq!(d.feed(b"\n"), [num(1.)]);
+    }
+    assert_eq!(
+        d.feed(&vec![b'x'; MAX_PENDING_BYTES + 1]),
+        [Diagnostic(CodecError::FrameTooLong)]
+    );
+    assert_eq!(
+        d.feed_rows(b"54\n\n\r\n\xff\n2\n3\n4"),
+        [
+            vec![Diagnostic(CodecError::InvalidUtf8)],
+            vec![num(2.)],
+            vec![num(3.)]
+        ]
+    );
+    assert_eq!(d.finish(), Some(Diagnostic(CodecError::IncompleteFrame)));
+    assert_eq!(d.finish(), None);
+    assert_eq!(d.feed(b"5\n"), [num(5.)]);
+    for n in [255, 256, 257] {
+        let line = "1".to_owned() + &",".repeat(n - 1) + "\n";
+        assert_eq!(
+            d.feed(line.as_bytes()),
+            [if n <= 256 {
+                num(1.)
+            } else {
+                Diagnostic(CodecError::InvalidField)
+            }]
+        );
+    }
+}
+
+#[test]
+fn named_and_indexed_only_first_match() {
+    let mut d = LineDecoder::new(regex(
+        r"T=(?<t>-?[0-9.]+)(C)?",
+        vec![
+            field(Name("t".into()), "x", LineKind::Number),
+            field(Group(2), "unit", LineKind::Text),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(
+        d.feed(b"ignored\nT=-1.5C T=4C\nT=2\n"),
+        [
+            Unmatched,
+            num(-1.5),
+            Text {
+                channel: "unit".into(),
+                value: "C".into()
+            },
+            num(2.),
+            Diagnostic(CodecError::InvalidField)
+        ]
+    );
+}
+
+#[test]
+fn configuration_bounds() {
+    let group = || field(Group(1), "t", LineKind::Number);
+    for rule in [
+        literal("", vec![x()]),
+        literal("\r", vec![x()]),
+        literal("\n", vec![x()]),
+        literal(&"字".repeat(6), vec![x()]),
+        literal(",", vec![x(), x()]),
+        literal(",", vec![field(Column(256), "x", LineKind::Text)]),
+        literal(",", vec![group()]),
+        regex("(", vec![group()]),
+        regex("(a)(?=b)", vec![group()]),
+        regex(r"(a)\1", vec![group()]),
+        regex("(a)", vec![field(Group(0), "x", LineKind::Text)]),
+        regex(
+            "(a)",
+            vec![field(Name("missing".into()), "x", LineKind::Text)],
+        ),
+        regex("(a)", vec![field(Group(2), "x", LineKind::Text)]),
+        regex("(a)", vec![x()]),
+        regex(r"(\w{10000})", vec![group()]),
+    ] {
+        assert!(matches!(
+            LineDecoder::new(rule),
+            Err(CodecError::InvalidField)
+        ));
+    }
+    for n in [4095, 4096, 4097] {
+        assert_eq!(
+            LineDecoder::new(regex(&format!("({})", "a".repeat(n - 2)), vec![group()])).is_ok(),
+            n <= 4096
+        );
+    }
+    for n in [31, 32, 33] {
+        let fields = (0..n)
+            .map(|i| field(Group(1), &format!("x{i}"), LineKind::Text))
+            .collect();
+        assert_eq!(LineDecoder::new(regex("(a)", fields)).is_ok(), n <= 32);
+    }
+}
