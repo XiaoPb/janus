@@ -49,6 +49,9 @@ pub enum Tint {
 pub struct Values {
     pub theme: usize,
     pub accent: usize,
+    // The Windows RGB itself is transient. Keep the manual selection for fallback.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow_windows_accent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_accent: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -111,6 +114,7 @@ impl Default for Values {
         Self {
             theme: 0,
             accent: 0,
+            follow_windows_accent: false,
             custom_accent: None,
             custom_background: None,
             tint: None,
@@ -182,6 +186,7 @@ impl Values {
             Appearance => copy!(
                 theme,
                 accent,
+                follow_windows_accent,
                 custom_accent,
                 custom_background,
                 tint,

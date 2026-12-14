@@ -184,6 +184,7 @@ impl Values {
             }
             let color = u32::from_str_radix(hex, 16).ok()?;
             if i == 1 {
+                self.follow_windows_accent = false;
                 self.custom_accent = Some(color)
             } else {
                 self.tint = Some(Tint::Custom);
@@ -205,7 +206,7 @@ pub(super) fn entry(
     let label = match i {
         0 => v.size.to_string(),
         3 => v.opacity.to_string(),
-        1 => format!("#{:06X}", v.accent_rgb()),
+        1 => format!("#{:06X}", v.manual_accent_rgb()),
         _ => format!("#{:06X}", v.custom_background.unwrap_or(0x808080)),
     };
     let width = px(if i == 0 || i == 3 { 66. } else { 114. });

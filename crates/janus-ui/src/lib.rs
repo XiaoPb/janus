@@ -176,6 +176,11 @@ impl JanusApp {
                     let show_clock = (view.route.is_device()
                         || view.preferences.backdrop.polling())
                         && second != view.status_second;
+                    if second != view.status_second
+                        && view.preferences.applied().refresh_system_accent()
+                    {
+                        view.refresh_effective_theme(cx);
+                    }
                     view.status_second = second;
                     if view.drain_events() | view.devices_ui.tick() | show_clock {
                         cx.notify();

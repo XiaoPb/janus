@@ -1,5 +1,6 @@
 //! One persistent settings tab. Changes are staged until explicitly applied.
 mod appearance;
+mod system_accent;
 mod preferences;
 mod recipes;
 mod sharing;
@@ -65,7 +66,7 @@ impl Values {
             AppLanguage::SimplifiedChinese
         }
     }
-    pub fn accent_rgb(&self) -> u32 {
+    pub fn manual_accent_rgb(&self) -> u32 {
         self.custom_accent.unwrap_or(visual::COLORS[self.accent])
     }
 }
