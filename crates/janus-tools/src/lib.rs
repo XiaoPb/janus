@@ -1,1 +1,2 @@
-//! janus-tools — Phase 0 crate shell; implementation follows the project plan.
+//! Backend tools; no device or network is contacted implicitly.
+pub mod loopback;
