@@ -1,6 +1,6 @@
 # Windows 原生材质实验验收（默认关闭）
 
-只对本进程设置 `JANUS_NATIVE_BACKDROP_PROBE=1` 和 `JANUS_BACKEND=mock`，正常启动 Janus（不要加隐藏窗口的 smoke 参数），将标准错误重定向到临时文件。该模式使用默认偏好，「保存」也只应用于内存。关闭实验窗口后，正常启动不带实验变量的进程。不要修改系统设置、注册表或用户配置文件。
+只对本进程设置 `JANUS_NATIVE_BACKDROP_PROBE=1` 和 `JANUS_BACKEND=mock`，使用 `--probe-native-backdrop` 启动 Janus（不要加隐藏窗口的 smoke 参数），将标准错误重定向到临时文件。该模式使用默认偏好，「保存」也只应用于内存。关闭实验窗口后，正常启动不带实验变量的进程。不要修改系统设置、注册表或用户配置文件。
 
 - 仅使用 GPUI 提供的当前窗口句柄。锁定版本 gpui-pre-windows / gpui-pre-d3d11 0.3.16 将 WS_EX_NOREDIRECTIONBITMAP 与 DirectComposition 绑定使用同一开关；绑定失败会中止创建。此样式是版本相关的间接证据，不是通用交换链查询。升级时须重审；不要靠强设样式通过检测。
 - 必须通过 DWM 合成、系统高对比关闭、高级效果开启、属性可读写与回读匹配、壳层文字对比度预算。SYSTEMBACKDROP_TYPE 是 Windows 11 build 22621+ 的能力；按属性支持判定而非猜版本。任一条件失败，按不透明底色绘制。Glass 保持应用内效果，不开启系统透明。

@@ -115,12 +115,13 @@ pub struct JanusApp {
     record_picker: bool,
 }
 
-/// A smoke launch must never fall back to the system serial adapter.
-fn startup_mode(setting: Option<&str>, smoke: bool) -> Result<ServiceMode, &'static str> {
-    match (setting, smoke) {
-        (Some("mock"), true) => Ok(ServiceMode::Mock),
-        (Some("hardware") | None, false) => Ok(ServiceMode::Hardware),
-        _ => Err("Use hardware for normal startup. Mock is restricted to explicit test fixtures."),
+/// Normal launches always use real transports. Explicit fixture launches
+/// must never fall back to the system serial adapter.
+fn startup_mode(setting: Option<&str>, fixture: bool) -> Result<ServiceMode, &'static str> {
+    match (fixture, setting) {
+        (false, _) => Ok(ServiceMode::Hardware),
+        (true, Some("mock")) => Ok(ServiceMode::Mock),
+        (true, _) => Err("Explicit test fixtures require JANUS_BACKEND=mock."),
     }
 }
 
@@ -1126,6 +1127,11 @@ fn real_gh_plot() -> bool {
         && std::env::args().any(|a| a == "--smoke-gh3220-plot")
         && std::env::var("JANUS_TEST_GH3220").as_deref() == Ok("GH3220_Nordic")
 }
+fn real_gh_smoke() -> bool {
+    cfg!(windows)
+        && std::env::args().any(|a| a == "--smoke-gh3220")
+        && std::env::var("JANUS_TEST_GH3220").as_deref() == Ok("GH3220_Nordic")
+}
 fn protocol_probe_enabled() -> bool {
     cfg!(debug_assertions) && std::env::args().any(|a| a == "--smoke-protocol-local")
 }
@@ -1164,9 +1170,17 @@ pub fn run() {
         eprintln!("Unavailable or conflicting GH plot diagnostics");
         std::process::exit(2);
     }
-    let gh_smoke = real_gh_plot()
-        || std::env::args().any(|a| a == "--smoke-gh3220")
-            && std::env::var("JANUS_TEST_GH3220").as_deref() == Ok("GH3220_Nordic");
+    if std::env::args().any(|a| a == "--smoke-gh3220")
+        && (!real_gh_smoke()
+            || std::env::args()
+                .filter(|a| a.starts_with("--smoke") || a.starts_with("--parity"))
+                .count()
+                != 1)
+    {
+        eprintln!("Unavailable or conflicting GH3220 diagnostics");
+        std::process::exit(2);
+    }
+    let gh_smoke = real_gh_plot() || real_gh_smoke();
     let live_smoke = gh_smoke || std::env::args().any(|arg| arg == "--smoke-hardware");
     let smoke = std::env::args().any(|arg| arg == "--smoke-mock");
     let parity = std::env::args().find_map(|arg| arg.strip_prefix("--parity=").map(str::to_owned));
@@ -1584,9 +1598,9 @@ pub mod tests {
             Ok(ServiceMode::Hardware)
         );
         assert!(startup_mode(None, true).is_err());
-        assert!(startup_mode(Some("unknown"), false).is_err());
-        assert_eq!(startup_mode(None, false), Ok(ServiceMode::Hardware));
-        assert!(startup_mode(Some("mock"), false).is_err());
+        for inherited in [Some("unknown"), None, Some("mock")] {
+            assert_eq!(startup_mode(inherited, false), Ok(ServiceMode::Hardware));
+        }
     }
 
     #[test]

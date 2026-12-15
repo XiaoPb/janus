@@ -197,7 +197,9 @@ pub(crate) fn native_enabled() -> bool {
 pub(crate) fn probe_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        cfg!(windows) && std::env::var("JANUS_NATIVE_BACKDROP_PROBE").as_deref() == Ok("1")
+        cfg!(windows)
+            && std::env::args().any(|arg| arg == "--probe-native-backdrop")
+            && std::env::var("JANUS_NATIVE_BACKDROP_PROBE").as_deref() == Ok("1")
     })
 }
 
