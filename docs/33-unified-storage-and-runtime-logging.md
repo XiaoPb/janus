@@ -10,7 +10,9 @@
 | 收发记录 | `log/<uart、ble、tcp、mqtt>/` |
 | 应用诊断 | `log/app/` |
 
-存储设置展示三个只读派生目录，应用日志目录旁提供“打开”。屏幕上不显示运行日志正文。沿用原配置的 `path` 字段，显式选择的目录按原值作为根目录；旧版直接写在自选根目录下的 CSV 不移动、不删除，只有新录制使用 `data`。原先通过 `Documents/...` 保存的旧相对路径仍解析到用户主目录；不允许相对路径逃逸。已启动的录制沿用开始时的路径，切换根目录只影响下一次录制。手动另存保留文件选择功能。
+存储设置展示三个只读派生目录，各自提供“打开”。屏幕上不显示运行日志正文。沿用原配置的 `path` 字段，显式选择的目录按原值作为根目录；旧版直接写在自选根目录下的 CSV 不移动、不删除，只有新录制使用 `data`。原先通过 `Documents/...` 保存的旧相对路径仍解析到用户主目录；不允许相对路径逃逸。已启动的录制沿用开始时的路径，切换根目录只影响下一次录制。手动另存保留文件选择功能。
+
+BLE 收发记录的 `.ble.tsv` 依次为 `ms`、`direction`、`length`、`service`、`characteristic`、`data`。前五列不变；新 `data` 列保存完整连续大写 HEX，每字节两位、无空格，零字节载荷保留空字段。此文件属于用户主动开启的设备录制，与不包含载荷的运行日志分开。
 
 ## 应用日志实现
 
@@ -21,6 +23,12 @@
 - 不写入原始串口、BLE、MQTT 载荷、主题、凭据、设备地址、文件路径和未过滤的错误消息；不记录所有数据帧。日志只写本地，不上传。
 - 有界队列 256；写不动时不阻塞窗口或通信。默认每个输出段上限 1 MiB，同一写入器最多四段，只复用它自己创建的句柄；不会自动删除以前运行的日志。失败可在设置查看，恢复后后台重试；正常退出短暂等待队列排空。
 - Mock、截图、烟测等专用入口不写用户应用日志。
+
+## 跨平台打开日志目录
+
+- Windows：先用 [ShellExecuteEx](https://learn.microsoft.com/windows/win32/api/shellapi/nf-shellapi-shellexecuteexw) 与解析后的文件夹项；系统默认文件管理器可能是第三方。若其失败，使用 Windows 的 [SHOpenFolderAndSelectItems](https://learn.microsoft.com/windows/win32/api/shlobj_core/nf-shlobj_core-shopenfolderandselectitems) 显示一个直接子项（优先最近的日志文件；空目录时在上一级选中该目录）。不写注册表，也不直接启动 explorer.exe。
+- macOS：用系统 `/usr/bin/open` 处理目录；同类原生调用是 [NSWorkspace](https://developer.apple.com/documentation/appkit/nsworkspace)。Linux 桌面使用 [xdg-open](https://portland.freedesktop.org/doc/xdg-open.html)，缺少时尝试 `gio open`；沙箱发行版可接入 [OpenDirectory portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.OpenURI.html)。
+- 创建目录、初始化桌面接口、交给处理器和进程退出分别保留诊断阶段。默认 Info 可见 `Warn open_folder_failed`，记录平台、阶段、错误类型与系统数值错误码；不写目录路径、设备数据或原始错误输出。
 
 ## 实施与验收
 

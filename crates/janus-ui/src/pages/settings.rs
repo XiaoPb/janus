@@ -18,6 +18,7 @@ mod metrics {
     pub const APP_MARK: f32 = 64.;
 }
 mod artwork;
+mod folder_open;
 mod preferences;
 mod recipes;
 mod sharing;
@@ -439,136 +440,6 @@ fn editor(this: &mut JanusApp, window: &mut Window, cx: &mut Context<JanusApp>) 
     this.preferences.path = Some(input);
     cx.notify();
 }
-fn open_app_log_directory(path: &std::path::Path) -> std::io::Result<()> {
-    open_directory_with(path, platform_open_directory)
-}
-
-fn open_directory_with(
-    path: &std::path::Path,
-    open: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    if !path.is_absolute() {
-        return Err(std::io::ErrorKind::InvalidInput.into());
-    }
-    std::fs::create_dir_all(path)?;
-    open(path)
-}
-
-#[cfg(windows)]
-fn platform_open_directory(path: &std::path::Path) -> std::io::Result<()> {
-    let path = path.to_owned();
-    // A fresh thread can always request STA instead of inheriting the
-    // background executor's apartment model.
-    std::thread::Builder::new()
-        .name("janus-open-folder".into())
-        .spawn(move || open_directory_in_sta(&path))?
-        .join()
-        .map_err(|_| std::io::Error::other("folder shell request failed"))?
-}
-
-#[cfg(windows)]
-fn open_directory_in_sta(path: &std::path::Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::{
-        Win32::{
-            System::Com::{
-                COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
-            },
-            UI::{
-                Shell::{
-                    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
-                },
-                WindowsAndMessaging::SW_SHOWNORMAL,
-            },
-        },
-        core::{PCWSTR, w},
-    };
-
-    struct Apartment;
-    impl Drop for Apartment {
-        fn drop(&mut self) {
-            // Only constructed after a successful initialization on this thread.
-            unsafe { CoUninitialize() };
-        }
-    }
-
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if wide.contains(&0) {
-        return Err(std::io::ErrorKind::InvalidInput.into());
-    }
-    wide.push(0);
-    // Invoke the registered folder verb, not a child explorer.exe. Keep
-    // error feedback in Janus and leave system security prompts enabled.
-    unsafe {
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
-            .ok()
-            .map_err(std::io::Error::other)?;
-        let _apartment = Apartment;
-        let mut info = SHELLEXECUTEINFOW {
-            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
-            lpVerb: w!("open"),
-            lpFile: PCWSTR(wide.as_ptr()),
-            nShow: SW_SHOWNORMAL.0,
-            ..Default::default()
-        };
-        ShellExecuteExW(&mut info).map_err(std::io::Error::other)
-    }
-}
-
-#[cfg(not(windows))]
-fn platform_open_directory(path: &std::path::Path) -> std::io::Result<()> {
-    let program = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    if std::process::Command::new(program)
-        .arg(path)
-        .status()?
-        .success()
-    {
-        Ok(())
-    } else {
-        Err(std::io::Error::other("file manager refused directory"))
-    }
-}
-
-#[cfg(test)]
-mod folder_tests {
-    use super::open_directory_with;
-    #[test]
-    fn file_manager_only_receives_an_absolute_directory() {
-        use std::path::Path;
-        assert_eq!(
-            open_directory_with(Path::new("relative"), |_| panic!("must not launch"))
-                .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::InvalidInput
-        );
-
-        let root = std::env::temp_dir().join(format!(
-            "janus-open-folder-{}-{}",
-            std::process::id(),
-            jiff::Timestamp::now().as_nanosecond()
-        ));
-        let path = root.join("应用日志");
-        open_directory_with(&path, |requested| {
-            assert_eq!(requested, path);
-            assert!(requested.is_dir());
-            Ok(())
-        })
-        .unwrap();
-        let err = open_directory_with(&path, |_| Err(std::io::ErrorKind::PermissionDenied.into()));
-        assert_eq!(
-            err.unwrap_err().kind(),
-            std::io::ErrorKind::PermissionDenied
-        );
-        std::fs::remove_dir(path).unwrap();
-        std::fs::remove_dir(root).unwrap();
-    }
-}
-
 fn note(t: &Tokens, s: impl Into<SharedString>) -> Div {
     let text: SharedString = s.into();
     div().text_sm().text_color(rgb(t.ink_muted)).child(text)
@@ -585,7 +456,7 @@ fn localized_feedback(message: &'static str, en: bool) -> &'static str {
         return message;
     }
     match message {
-        "无法打开应用日志目录。" => "Could not open the application log folder.",
+        "无法打开目录。" => "Could not open the folder.",
         "已应用于当前进程，未写入磁盘。" => {
             "Applied for this run. No settings were saved."
         }
@@ -1161,21 +1032,23 @@ pub fn render(
                             .build(window, cx)
                     });
                 }
-                if id == "app-log" {
+                {
                     let label = w("打开", "Open");
+                    let expected_root = v.path.clone();
                     value = value.child(
-                        regular_button(Button::new("open-app-log"))
+                        regular_button(Button::new(format!("open-{id}")))
                             .label(label)
                             .outline()
                             .disabled(path.is_none() || state.applied.path != v.path)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let Some(path) = path.clone() else { return };
-                                let original_root = this.preferences.state.applied.path.clone();
+                                if this.preferences.state.applied.path != expected_root {
+                                    return;
+                                }
+                                let original_root = expected_root.clone();
                                 cx.spawn(async move |this, cx| {
                                     if cx
-                                        .background_spawn(
-                                            async move { open_app_log_directory(&path) },
-                                        )
+                                        .background_spawn(async move { folder_open::open(&path) })
                                         .await
                                         .is_err()
                                     {
@@ -1184,9 +1057,8 @@ pub fn render(
                                                 && app.preferences.state.applied.path
                                                     == original_root
                                             {
-                                                app.preferences.state.note = Some(
-                                                    Feedback::Message("无法打开应用日志目录。"),
-                                                );
+                                                app.preferences.state.note =
+                                                    Some(Feedback::Message("无法打开目录。"));
                                                 cx.notify();
                                             }
                                         });

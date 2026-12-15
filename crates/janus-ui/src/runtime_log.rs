@@ -133,12 +133,42 @@ struct Config {
     generation: u64,
 }
 
+enum Detail {
+    Static(&'static str),
+    Folder {
+        stage: &'static str,
+        platform: &'static str,
+        kind: io::ErrorKind,
+        code: Option<i32>,
+    },
+}
+
+impl std::fmt::Display for Detail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Static(value) => f.write_str(value),
+            Self::Folder {
+                stage,
+                platform,
+                kind,
+                code,
+            } => {
+                write!(f, "platform={platform} stage={stage} kind={kind:?}")?;
+                if let Some(code) = code {
+                    write!(f, " os_code={code} os_hex=0x{:08X}", *code as u32)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 struct Entry {
     generation: u64,
     time: jiff::Timestamp,
     level: Level,
     code: &'static str,
-    detail: &'static str,
+    detail: Detail,
 }
 
 struct Runtime {
@@ -229,7 +259,43 @@ pub(crate) fn failed() -> bool {
 
 pub(crate) fn emit(event: Event) {
     let (level, code, detail) = event.fields();
-    emit_fields(level, code, detail);
+    emit_fields(level, code, Detail::Static(detail));
+}
+
+pub(crate) fn folder_open_failed(
+    stage: &'static str,
+    platform: &'static str,
+    kind: io::ErrorKind,
+    code: Option<i32>,
+) {
+    emit_fields(
+        Level::Warn,
+        "open_folder_failed",
+        folder_failure(stage, platform, kind, code),
+    );
+}
+
+fn folder_failure(
+    stage: &'static str,
+    platform: &'static str,
+    kind: io::ErrorKind,
+    code: Option<i32>,
+) -> Detail {
+    let stage = match stage {
+        "validate" | "create_directory" | "initialize_com" | "parse_pidl" | "open_pidl"
+        | "reveal_pidl" | "shell_execute" | "desktop_explore" | "launch" | "exit" => stage,
+        _ => "unknown",
+    };
+    let platform = match platform {
+        "windows" | "macos" | "linux" | "other" => platform,
+        _ => "other",
+    };
+    Detail::Folder {
+        stage,
+        platform,
+        kind,
+        code,
+    }
 }
 
 pub(crate) fn panic_marker() {
@@ -237,23 +303,29 @@ pub(crate) fn panic_marker() {
     if let Some(log) = LOGGER.get()
         && let Ok(config) = log.config.try_lock()
     {
-        push(log, &config, Level::Error, "application_panic", "-");
+        push(
+            log,
+            &config,
+            Level::Error,
+            "application_panic",
+            Detail::Static("-"),
+        );
     }
 }
 
-fn emit_fields(level: Level, code: &'static str, detail: &'static str) {
+fn emit_fields(level: Level, code: &'static str, detail: Detail) {
     if let Some(log) = LOGGER.get() {
         enqueue(log, level, code, detail);
     }
 }
 
-fn enqueue(log: &Runtime, level: Level, code: &'static str, detail: &'static str) {
+fn enqueue(log: &Runtime, level: Level, code: &'static str, detail: Detail) {
     if let Ok(config) = log.config.lock() {
         push(log, &config, level, code, detail);
     }
 }
 
-fn push(log: &Runtime, config: &Config, level: Level, code: &'static str, detail: &'static str) {
+fn push(log: &Runtime, config: &Config, level: Level, code: &'static str, detail: Detail) {
     if config.path.is_none() || !config.level.allows(level) {
         return;
     }
@@ -473,20 +545,49 @@ mod tests {
         wait_until(|| runtime.failed.load(Relaxed));
         set_config(&runtime, Some(first.clone()), Level::Info);
         wait_until(|| first.is_dir());
-        enqueue(&runtime, Level::Info, "visible_first", "-");
-        enqueue(&runtime, Level::Debug, "filtered_first", "-");
+        enqueue(&runtime, Level::Info, "visible_first", Detail::Static("-"));
+        enqueue(
+            &runtime,
+            Level::Debug,
+            "filtered_first",
+            Detail::Static("-"),
+        );
+        enqueue(
+            &runtime,
+            Level::Warn,
+            "open_folder_failed",
+            folder_failure(
+                "shell_execute",
+                "windows",
+                io::ErrorKind::PermissionDenied,
+                Some(5),
+            ),
+        );
+        wait_until(|| {
+            text(&first).contains("open_folder_failed\tplatform=windows stage=shell_execute kind=PermissionDenied os_code=5 os_hex=0x00000005")
+        });
         wait_until(|| text(&first).contains("visible_first"));
         assert!(!runtime.failed.load(Relaxed));
 
         set_config(&runtime, Some(second.clone()), Level::Debug);
-        enqueue(&runtime, Level::Debug, "visible_second", "-");
+        enqueue(
+            &runtime,
+            Level::Debug,
+            "visible_second",
+            Detail::Static("-"),
+        );
         wait_until(|| text(&second).contains("visible_second"));
         assert!(!text(&first).contains("visible_second"));
         assert!(!text(&first).contains("filtered_first"));
 
         let disabled = root.join("disabled");
         set_config(&runtime, Some(disabled.clone()), Level::Off);
-        enqueue(&runtime, Level::Error, "disabled_event", "-");
+        enqueue(
+            &runtime,
+            Level::Error,
+            "disabled_event",
+            Detail::Static("-"),
+        );
         runtime.closing.store(true, Relaxed);
         let _ = runtime.tx.try_send(None);
         handle.join().unwrap();
