@@ -1281,7 +1281,6 @@ impl JanusApp {
             }
             Action::Pause
             | Action::Clear
-            | Action::Extra
             | Action::Display(_)
             | Action::Stamp
             | Action::Scope

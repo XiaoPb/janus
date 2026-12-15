@@ -789,7 +789,6 @@ impl DeviceWorkspace {
         match act {
             Action::Pause => s.pause(),
             Action::Clear => s.clear(),
-            Action::Extra => s.extras = !s.extras,
             Action::Display(hex) => s.display_hex = hex,
             Action::Stamp => s.stamp = !s.stamp,
             Action::Scope => {
@@ -1145,7 +1144,6 @@ enum Action {
     StopRepeat,
     Pause,
     Clear,
-    Extra,
     Display(bool),
     Stamp,
     Scope,
@@ -2024,7 +2022,6 @@ fn action_with_icon(
         Action::Send => Some(IconId::Send),
         Action::HistoryList => Some(IconId::History),
         Action::Repeat => Some(IconId::Loopback),
-        Action::Extra => Some(IconId::More),
         Action::Connection if !s.online => Some(IconId::Retry),
         _ => None,
     };

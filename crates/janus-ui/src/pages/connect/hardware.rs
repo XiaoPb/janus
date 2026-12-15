@@ -285,7 +285,6 @@ impl JanusApp {
             Action::Recorder | Action::Dismiss => ui.action(id, epoch, a, w, cx),
             Action::Pause
             | Action::Clear
-            | Action::Extra
             | Action::Display(_)
             | Action::Stamp
             | Action::Scope

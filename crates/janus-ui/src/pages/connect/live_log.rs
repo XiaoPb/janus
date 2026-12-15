@@ -396,11 +396,9 @@ impl DeviceWorkspace {
             (f.log.editor.clone(), f.draft.clone())
         });
         let lh = terminal_line(app.read(cx).preferences.applied().terminal_size);
-        for expanded in [false, true] {
+        for compact in [false, true] {
             app.update(cx, |m, cx| {
-                let ui = &mut m.devices_ui;
-                let id = ui.active_tab("ble").unwrap();
-                ui.mock.sessions.get_mut(&id).unwrap().extras = expanded;
+                m.rail.compact = compact;
                 cx.notify();
             });
             let mut data = Vec::new();
@@ -420,7 +418,7 @@ impl DeviceWorkspace {
                 let height = f32::from(input.size.height);
                 let log = f32::from(editor.read(cx).input_bounds().size.height);
                 eprintln!(
-                    "JANUS_COMPOSER expanded={expanded} rows={rows} log_h={log} height={height} bottom={bottom} send_bottom={send_bottom} status_top={status}"
+                    "JANUS_COMPOSER compact={compact} rows={rows} log_h={log} height={height} bottom={bottom} send_bottom={send_bottom} status_top={status}"
                 );
                 assert!(bottom < status && (bottom - send_bottom).abs() <= 1.);
                 assert!(height <= composer_height(lh, rows) + 1. && height >= 29.);

@@ -1,7 +1,7 @@
-//! Shared icon tracks for both terminal-toolbar rows.
+//! One fixed-track terminal toolbar. Very narrow viewports can pan horizontally.
 use super::*;
 
-const TRACKS: usize = 8;
+const TRACKS: usize = 7;
 const TRACK: f32 = control::TERMINAL;
 const OPTIONS: usize = 6;
 
@@ -9,8 +9,8 @@ fn width(count: usize) -> f32 {
     TRACK * count as f32 + space::SM * count.saturating_sub(1) as f32
 }
 
-fn one_row(workspace: f32) -> bool {
-    workspace >= width(TRACKS + OPTIONS) + 2. * (space::MD + space::HAIRLINE)
+fn visible_width(workspace: f32) -> f32 {
+    (workspace - 2. * (space::MD + space::HAIRLINE)).clamp(TRACK, width(TRACKS + OPTIONS))
 }
 
 fn format_icon(hex: bool) -> IconId {
@@ -39,16 +39,16 @@ pub(super) fn send_mode(s: &Session, height: f32, en: bool, cx: &mut Cx<'_>) -> 
 
 #[derive(Default)]
 pub(super) struct ToolbarMeasurement {
-    rows: [Vec<NativeBox>; 2],
+    bounds: Vec<NativeBox>,
     timestamp: Option<FocusHandle>,
 }
 pub(super) type Probe = std::rc::Rc<std::cell::RefCell<ToolbarMeasurement>>;
 
-fn tracked_row(index: usize, probe: Option<&Probe>) -> Div {
+fn tracked_row(probe: Option<&Probe>) -> Div {
     let row = row();
     if let Some(probe) = probe.cloned() {
         row.on_children_prepainted(move |bounds, _, _| {
-            probe.borrow_mut().rows[index] = bounds.to_vec();
+            probe.borrow_mut().bounds = bounds.to_vec();
         })
     } else {
         row
@@ -92,7 +92,6 @@ pub(super) fn render(
     cx: &mut Cx<'_>,
 ) -> Div {
     let probe = ui.toolbar_probe.as_ref();
-    let single = one_row(ui.workspace_width);
     let l = |zh, english| if en { english } else { zh };
     let b = |action, label, glyph, disabled, cx: &mut Cx<'_>| {
         icon(s, action, label, glyph, disabled, cx)
@@ -186,22 +185,6 @@ pub(super) fn render(
             cx,
         ),
         b(
-            Action::Extra,
-            if s.extras {
-                l("收起选项", "Hide options")
-            } else {
-                l("显示选项", "Show options")
-            },
-            if s.extras {
-                IconId::OptionsUp
-            } else {
-                IconId::Expand
-            },
-            false,
-            cx,
-        )
-        .toggled(s.extras),
-        b(
             Action::Config,
             l("参数", "Parameters"),
             IconId::Settings,
@@ -210,169 +193,164 @@ pub(super) fn render(
         ),
         connection,
     ];
-    let action_width = width(TRACKS);
-    let mut toolbar = div().flex().flex_col().gap(px(space::XS)).max_w_full();
-    if s.extras {
-        let timestamp = b(
-            Action::Stamp,
+    let mut toolbar = div()
+        .flex()
+        .flex_col()
+        .gap(px(space::XS))
+        .min_w_0()
+        .max_w_full();
+    let timestamp = b(
+        Action::Stamp,
+        tr(
+            en,
+            if s.stamp {
+                "显示时间：开"
+            } else {
+                "显示时间：关"
+            },
+        ),
+        if s.stamp {
+            IconId::Time
+        } else {
+            IconId::TimeOff
+        },
+        false,
+        cx,
+    )
+    .accessibility_label(l("显示时间", "Show timestamps"))
+    .toggled(s.stamp);
+    let timestamp = if let Some(focus) = probe.and_then(|p| p.borrow().timestamp.clone()) {
+        timestamp.track_focus(&focus)
+    } else {
+        timestamp
+    };
+    let options = [
+        b(
+            Action::Latest,
+            l("跳到最新", "Jump to latest"),
+            IconId::Latest,
+            false,
+            cx,
+        ),
+        b(
+            Action::Display(!s.display_hex),
+            if s.display_hex {
+                l("HEX，切换为文本", "HEX, switch to text")
+            } else {
+                l("文本，切换为 HEX", "Text, switch to HEX")
+            },
+            format_icon(s.display_hex),
+            false,
+            cx,
+        )
+        .accessibility_label(l("以 HEX 显示", "Display as HEX"))
+        .toggled(s.display_hex),
+        timestamp,
+        b(
+            Action::Scope,
             tr(
                 en,
-                if s.stamp {
-                    "显示时间：开"
+                if s.rx_only {
+                    "仅接收：开"
                 } else {
-                    "显示时间：关"
+                    "仅接收：关"
                 },
             ),
-            if s.stamp {
-                IconId::Time
+            if s.rx_only {
+                IconId::Receive
             } else {
-                IconId::TimeOff
+                IconId::BothDirections
             },
             false,
             cx,
         )
-        .accessibility_label(l("显示时间", "Show timestamps"))
-        .toggled(s.stamp);
-        let timestamp = if let Some(focus) = probe.and_then(|p| p.borrow().timestamp.clone()) {
-            timestamp.track_focus(&focus)
-        } else {
-            timestamp
-        };
-        let options = [
-            b(
-                Action::Latest,
-                l("跳到最新", "Jump to latest"),
-                IconId::Latest,
-                false,
-                cx,
-            ),
-            b(
-                Action::Display(!s.display_hex),
-                if s.display_hex {
-                    l("HEX，切换为文本", "HEX, switch to text")
-                } else {
-                    l("文本，切换为 HEX", "Text, switch to HEX")
-                },
-                format_icon(s.display_hex),
-                false,
-                cx,
-            )
-            .accessibility_label(l("以 HEX 显示", "Display as HEX"))
-            .toggled(s.display_hex),
-            timestamp,
-            b(
-                Action::Scope,
-                tr(
-                    en,
-                    if s.rx_only {
-                        "仅接收：开"
-                    } else {
-                        "仅接收：关"
-                    },
-                ),
-                if s.rx_only {
-                    IconId::Receive
-                } else {
-                    IconId::BothDirections
-                },
-                false,
-                cx,
-            )
-            .accessibility_label(l("仅接收", "RX only"))
-            .toggled(s.rx_only),
-            b(
-                Action::Wrap,
-                tr(
-                    en,
-                    if s.wrap {
-                        "换行：开"
-                    } else {
-                        "换行：关"
-                    },
-                ),
+        .accessibility_label(l("仅接收", "RX only"))
+        .toggled(s.rx_only),
+        b(
+            Action::Wrap,
+            tr(
+                en,
                 if s.wrap {
-                    IconId::WrapText
+                    "换行：开"
                 } else {
-                    IconId::WrapOff
+                    "换行：关"
                 },
-                false,
-                cx,
-            )
-            .accessibility_label(l("换行", "Wrap"))
-            .toggled(s.wrap),
-            b(
-                Action::Follow,
-                tr(
-                    en,
-                    if s.scroll {
-                        "跟随：开"
-                    } else {
-                        "跟随：关"
-                    },
-                ),
+            ),
+            if s.wrap {
+                IconId::WrapText
+            } else {
+                IconId::WrapOff
+            },
+            false,
+            cx,
+        )
+        .accessibility_label(l("换行", "Wrap"))
+        .toggled(s.wrap),
+        b(
+            Action::Follow,
+            tr(
+                en,
                 if s.scroll {
-                    IconId::FollowTail
+                    "跟随：开"
                 } else {
-                    IconId::FollowOff
+                    "跟随：关"
                 },
-                false,
-                cx,
-            )
-            .accessibility_label(l("跟随", "Follow"))
-            .toggled(s.scroll),
-        ];
-        if single {
-            toolbar = toolbar.child(
-                tracked_row(0, probe)
+            ),
+            if s.scroll {
+                IconId::FollowTail
+            } else {
+                IconId::FollowOff
+            },
+            false,
+            cx,
+        )
+        .accessibility_label(l("跟随", "Follow"))
+        .toggled(s.scroll),
+    ];
+    let viewport = visible_width(ui.workspace_width);
+    toolbar = toolbar.child(
+        div()
+            .id(("terminal-actions", s.id))
+            .w(px(viewport))
+            .max_w_full()
+            .h(px(TRACK))
+            .overflow_x_scroll()
+            .child(
+                tracked_row(probe)
                     .w(px(width(TRACKS + OPTIONS)))
-                    .children(actions)
-                    .children(options),
-            );
-        } else {
-            toolbar = toolbar
-                .child(tracked_row(0, probe).w(px(action_width)).children(actions))
-                .child(tracked_row(1, probe).w(px(action_width)).children(options));
-        }
-        if let Some(rx) = s
-            .network
-            .as_ref()
-            .and_then(|link| link.rx_control(en, t, cx))
-        {
-            toolbar = toolbar.child(rx);
-        }
-        if !s.hardware {
-            toolbar = toolbar.child(
-                line()
-                    .w(px(action_width))
-                    .child(
-                        action(
-                            s,
-                            Action::Timeout,
-                            tr(
-                                en,
-                                if s.simulate_timeout {
-                                    "取消模拟超时"
-                                } else {
-                                    "模拟发送超时"
-                                },
-                            ),
-                            !s.online,
-                            cx,
-                        )
-                        .ghost(),
-                    )
-                    .child(action(s, Action::Lost, tr(en, "模拟掉线"), !s.online, cx).ghost()),
-            );
-        }
-    } else {
+                    .children(options)
+                    .children(actions),
+            ),
+    );
+    if let Some(rx) = s
+        .network
+        .as_ref()
+        .and_then(|link| link.rx_control(en, t, cx))
+    {
+        toolbar = toolbar.child(rx);
+    }
+    if !s.hardware {
         toolbar = toolbar.child(
-            tracked_row(0, probe)
-                .w(px(if single {
-                    width(TRACKS + OPTIONS)
-                } else {
-                    action_width
-                }))
-                .children(actions),
+            line()
+                .w(px(viewport))
+                .child(
+                    action(
+                        s,
+                        Action::Timeout,
+                        tr(
+                            en,
+                            if s.simulate_timeout {
+                                "取消模拟超时"
+                            } else {
+                                "模拟发送超时"
+                            },
+                        ),
+                        !s.online,
+                        cx,
+                    )
+                    .ghost(),
+                )
+                .child(action(s, Action::Lost, tr(en, "模拟掉线"), !s.online, cx).ghost()),
         );
     }
     toolbar
@@ -390,19 +368,18 @@ impl DeviceWorkspace {
         let initial_language = app.read(cx).language;
         let original = app.read(cx).layout_probe.clone().unwrap();
         for lang in [Language::SimplifiedChinese, Language::English] {
-            for single in [true, false] {
-                probe.borrow_mut().rows = Default::default();
+            for wide in [true, false] {
+                probe.borrow_mut().bounds.clear();
                 let id = app.update(cx, |model, cx| {
                     model.set_language_choice(lang, cx);
                     model.goto(crate::Route::Uart);
                     // The hidden Windows fixture can render inside a narrower region
-                    // than its OS window. Exercise the breakpoint in both languages.
+                    // than its OS window. Exercise the horizontal-scroll viewport.
                     model.layout_probe.as_mut().unwrap().1.0 =
-                        if single { original.1.0 } else { 500. };
+                        if wide { original.1.0 } else { 500. };
                     let ui = &mut model.devices_ui;
                     assert!(ui.smoke_open_session("uart", window, cx));
                     let id = ui.active_tab("uart").unwrap();
-                    ui.mock.sessions.get_mut(&id).unwrap().extras = true;
                     ui.toolbar_probe = Some(probe.clone());
                     cx.notify();
                     id
@@ -411,22 +388,17 @@ impl DeviceWorkspace {
                 window.draw(cx).clear(cx);
                 {
                     let m = probe.borrow();
-                    let [primary, options] = &m.rows;
-                    assert_eq!(
-                        primary.len(),
-                        if single { TRACKS + OPTIONS } else { TRACKS }
-                    );
-                    assert_eq!(options.len(), if single { 0 } else { OPTIONS });
-                    for b in primary.iter().chain(options) {
+                    let bounds = &m.bounds;
+                    assert_eq!(bounds.len(), TRACKS + OPTIONS);
+                    for b in bounds {
                         assert!((f32::from(b.size.width) - TRACK).abs() <= 1.);
+                        assert!(b.top() == bounds[0].top());
                     }
-                    for (a, o) in primary.iter().zip(options) {
-                        assert!((f32::from(a.left()) - f32::from(o.left())).abs() <= 1.);
-                        assert!(o.top() > a.top());
-                    }
-                    if single {
-                        assert!(primary.iter().all(|b| b.top() == primary[0].top()));
-                    }
+                    assert!(
+                        bounds
+                            .windows(2)
+                            .all(|pair| pair[0].right() <= pair[1].left())
+                    );
                 }
                 let before = app.read(cx).devices_ui.mock.sessions[&id].stamp;
                 focus.focus(window, cx);
@@ -442,7 +414,7 @@ impl DeviceWorkspace {
                 window.refresh();
                 window.draw(cx).clear(cx);
                 assert_ne!(app.read(cx).devices_ui.mock.sessions[&id].stamp, before);
-                eprintln!("JANUS_TOOLBAR_GRID_OK {lang:?} single={single} keyboard=ok");
+                eprintln!("JANUS_TOOLBAR_GRID_OK {lang:?} wide={wide} single=true keyboard=ok");
             }
         }
         app.update(cx, |model, cx| {
