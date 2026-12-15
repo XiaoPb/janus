@@ -48,6 +48,8 @@ mod hardware;
 pub(super) mod network;
 #[path = "profile_form.rs"]
 mod profile_form;
+#[path = "../tools/automation/quick_panel.rs"]
+mod quick_panel;
 #[path = "repeat.rs"]
 mod repeat;
 #[path = "scenes.rs"]
@@ -2179,6 +2181,8 @@ fn automation_button(s: &Session, expanded: bool, en: bool, cx: &mut Cx<'_>) -> 
         let model = model.read(cx);
         let items = model.automation_items(id, epoch, cx);
         let lua_available = model.automation_lua_available();
+        let saved = quick_panel::saved_actions(model, id, epoch, &items, cx);
+        menu = quick_panel::add_catalog(menu, (id, epoch), en, w, cx, app.clone());
         let categories = [
             name("定时发送", "Timer"),
             name("命令与序列", "Commands & sequences"),
@@ -2195,6 +2199,7 @@ fn automation_button(s: &Session, expanded: bool, en: bool, cx: &mut Cx<'_>) -> 
                 .cloned()
                 .collect();
             let weak = app.clone();
+            let saved = saved.clone();
             menu = menu.submenu(category, w, cx, move |mut list, _, _| {
                 if category_items.is_empty() {
                     return list.label(name("暂无已保存项目", "No saved items"));
@@ -2203,15 +2208,23 @@ fn automation_button(s: &Session, expanded: bool, en: bool, cx: &mut Cx<'_>) -> 
                 for (_, item_id, display) in &category_items {
                     let weak = weak.clone();
                     let item_id = item_id.clone();
-                    list = list.item(PopupMenuItem::new(display.clone()).on_click(
-                        move |_, w, cx| {
-                            let _ = weak.update(cx, |app, cx| {
-                                app.with_session_window(w, cx, |app, w, cx| {
+                    let intent = saved.get(&item_id).cloned();
+                    let display = if intent.is_some() {
+                        format!("{} · {}", name("运行", "Run"), display)
+                    } else {
+                        display.clone()
+                    };
+                    list = list.item(PopupMenuItem::new(display).on_click(move |_, w, cx| {
+                        let _ = weak.update(cx, |app, cx| {
+                            app.with_session_window(w, cx, |app, w, cx| {
+                                if let Some(intent) = intent.as_ref() {
+                                    quick_panel::start_saved(intent, app, cx);
+                                } else {
                                     app.open_automation_item(id, epoch, section, &item_id, w, cx);
-                                });
+                                }
                             });
-                        },
-                    ));
+                        });
+                    }));
                 }
                 list
             });
