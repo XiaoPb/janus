@@ -94,6 +94,7 @@ pub(super) struct Line {
     pub tx: bool,
     pub data: Vec<u8>,
     pub route: String,
+    pub gatt: Option<janus_services::ble::Path>,
     pub time: u64,
 }
 #[derive(Debug)]
@@ -366,6 +367,16 @@ impl Session {
         Ok(())
     }
     pub fn ingest(&mut self, epoch: u64, tx: bool, data: Vec<u8>, time: u64, route: String) {
+        self.ingest_routed(epoch, tx, data, time, (route, None));
+    }
+    pub(super) fn ingest_routed(
+        &mut self,
+        epoch: u64,
+        tx: bool,
+        data: Vec<u8>,
+        time: u64,
+        route: (String, Option<janus_services::ble::Path>),
+    ) {
         if self.epoch != epoch || !self.online {
             return;
         }
@@ -404,11 +415,17 @@ impl Session {
             if b == b'\n' || self.rx_tail.len() == 4096 {
                 let frame = std::mem::take(&mut self.rx_tail);
                 self.seq += 1;
-                self.push_line(false, frame, time, route.clone());
+                self.push_line(false, frame, time, (route.clone(), None));
             }
         }
     }
-    fn push_line(&mut self, tx: bool, data: Vec<u8>, time: u64, route: String) {
+    fn push_line(
+        &mut self,
+        tx: bool,
+        data: Vec<u8>,
+        time: u64,
+        (route, gatt): (String, Option<janus_services::ble::Path>),
+    ) {
         self.buffered += data.len();
         while self.lines.len() >= self.max_lines || self.buffered > self.max_bytes {
             let Some(old) = self.lines.pop_front() else {
@@ -426,6 +443,7 @@ impl Session {
             data,
             time,
             route,
+            gatt,
         });
     }
     pub fn pause(&mut self) {

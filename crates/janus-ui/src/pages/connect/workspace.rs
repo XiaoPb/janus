@@ -2574,7 +2574,8 @@ fn current_row(s: &Session, i: usize) -> Option<&super::device_mock::Line> {
 }
 fn log_filter(s: &Session, query: &str) -> Option<Vec<usize>> {
     let q = query.trim().to_ascii_lowercase();
-    if q.is_empty() && !s.rx_only {
+    let gatt = s.network.as_ref().and_then(network::Link::gatt_filter);
+    if q.is_empty() && !s.rx_only && gatt.is_none() {
         return None;
     }
     let count = s.paused.as_ref().map_or(s.lines.len(), Vec::len);
@@ -2595,6 +2596,9 @@ fn log_filter(s: &Session, query: &str) -> Option<Vec<usize>> {
             .filter(|&i| {
                 current_row(s, i).is_some_and(|r| {
                     if s.rx_only && r.tx {
+                        return false;
+                    }
+                    if gatt.is_some_and(|path| Some(path) != r.gatt) {
                         return false;
                     }
                     if q == "tx" || q == "rx" {
@@ -3277,7 +3281,7 @@ fn terminal(
         }
         page = page.child(routes);
     } else if let Some(link) = &s.network {
-        page = link.controls(page, t);
+        page = link.controls(page, s, t, en, cx);
     } else if s.kind == "mqtt" {
         page =
             page.child(

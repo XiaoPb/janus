@@ -1,5 +1,7 @@
 //! Real data adapters for the same discovery cards, session tabs and terminal as R6.
 //! Only explicit actions initiate I/O. A submitted request is not a wire event.
+#[path = "live_ble_terminal.rs"]
+mod ble_terminal;
 #[path = "live_mqtt.rs"]
 pub(super) mod mqtt;
 use super::*;
@@ -21,6 +23,7 @@ pub(crate) struct Link {
     ble_peer: Option<ScanDevice>,
     pub(super) gatt: Option<GattDraft>,
     pub(crate) ble_route: Option<String>,
+    gatt_session: Option<ble_terminal::GattSession>,
     gh: Option<janus_services::GhStats>,
 }
 
@@ -278,10 +281,24 @@ impl Link {
             ble_peer: None,
             gatt: None,
             ble_route: None,
+            gatt_session: None,
             gh: None,
         }
     }
-    pub(super) fn controls(&self, mut page: Div, t: &Tokens) -> Div {
+    pub(super) fn gatt_filter(&self) -> Option<janus_services::ble::Path> {
+        self.gatt_session.as_ref().and_then(|gatt| gatt.filter)
+    }
+    pub(super) fn controls(
+        &self,
+        mut page: Div,
+        s: &Session,
+        t: &Tokens,
+        en: bool,
+        cx: &mut Cx<'_>,
+    ) -> Div {
+        if let Some(gatt) = &self.gatt_session {
+            page = page.child(gatt.controls(self.key, s.online, en, t, cx));
+        }
         if let Some(gh) = &self.gh {
             page = page.child(terminal_row().child(text(
                 format!(
@@ -323,7 +340,12 @@ impl DeviceWorkspace {
         let link = s.network.as_mut().unwrap();
         match event {
             TransportEvent::Data { packet, .. } => {
+                let path = janus_services::ble::Path::from_route(&packet.route);
                 if packet.direction == Direction::Rx
+                    && link
+                        .gatt_session
+                        .as_ref()
+                        .is_none_or(|gatt| gatt.rx == path)
                     && let Some(stats) = &mut link.gh
                 {
                     stats.observe(&packet.payload);
@@ -334,21 +356,33 @@ impl DeviceWorkspace {
                         "{v} · QoS 0{}",
                         if packet.retain { " · retain" } else { "" }
                     ),
-                    janus_services::Route::Gatt { characteristic, .. } => {
+                    janus_services::Route::Gatt {
+                        service,
+                        characteristic,
+                    } => {
+                        let label = link.gatt_session.as_ref().map_or_else(
+                            || gatt_label(characteristic),
+                            |gatt| {
+                                gatt.label(janus_services::ble::Path {
+                                    service,
+                                    characteristic,
+                                })
+                            },
+                        );
                         if packet.direction == Direction::Rx {
-                            format!("Notify {}", gatt_label(characteristic))
+                            format!("Notify {label}")
                         } else {
-                            format!("Write {}", gatt_label(characteristic))
+                            format!("Write {label}")
                         }
                     }
                     _ => "stream".into(),
                 };
-                s.ingest(
+                s.ingest_routed(
                     s.epoch,
                     packet.direction == Direction::Tx,
                     packet.payload.to_vec(),
                     ms,
-                    route,
+                    (route, path),
                 );
             }
             TransportEvent::CommandCompleted { request_id, result } => {
@@ -569,6 +603,17 @@ impl JanusApp {
                 ui.create_fields(&s, w, cx);
                 ui.mock.sessions.insert(id, s);
             }
+            if k == "ble"
+                && let Some(link) = ui
+                    .mock
+                    .sessions
+                    .get_mut(&id)
+                    .filter(|s| s.online)
+                    .and_then(|s| s.network.as_mut())
+                && let Some(gatt) = &mut link.gatt_session
+            {
+                gatt.unavailable = self.service.ble_unavailable_notifications(link.key).len();
+            }
             if k != "mqtt" {
                 ui.sync_log(k, &self.preferences, w, cx);
             }
@@ -728,6 +773,14 @@ impl JanusApp {
                             link.recording_alias = device_name;
                             link.ble_peer = Some(peer);
                             link.gatt = gatt;
+                            link.gatt_session = app.service.live_session(key).map(|session| {
+                                ble_terminal::GattSession::new(
+                                    app.service.ble_channels(key),
+                                    janus_services::ble::Path::from_route(&session.capabilities.rx),
+                                    janus_services::ble::Path::from_route(&session.capabilities.tx),
+                                    app.service.ble_unavailable_notifications(key).len(),
+                                )
+                            });
                             link.ble_route = Some(format!(
                                 "Notify {} · Write {}",
                                 gatt_label(rx),
@@ -979,13 +1032,21 @@ impl JanusApp {
                         return;
                     }
                 };
-                let req = if k == "mqtt" {
+                let mut req = if k == "mqtt" {
                     let mut req = SendRequest::topic(topic, bytes);
                     req.retain = retain;
                     req
                 } else {
                     SendRequest::bytes(bytes)
                 };
+                if let Some(path) = s
+                    .network
+                    .as_ref()
+                    .and_then(|link| link.gatt_session.as_ref())
+                    .and_then(|gatt| gatt.tx)
+                {
+                    req.route = path.into();
+                }
                 match self.service.send_request(key, req) {
                     Ok(_) => {
                         s.network.as_mut().unwrap().error = None;
@@ -1180,6 +1241,7 @@ impl JanusApp {
         true
     }
 }
+
 fn ble_hint(selected: bool, can_connect: bool, en: bool) -> Option<&'static str> {
     match (selected, can_connect, en) {
         (false, _, true) => Some("Select a device"),
@@ -1464,6 +1526,73 @@ mod tests {
             },
             request_id: None,
         }
+    }
+    #[test]
+    fn ble_log_defaults_to_all_and_filters_by_service_and_characteristic() {
+        use janus_services::ble::{Channel, Path};
+        let mut ui = DeviceWorkspace::default();
+        let key = fixture(&mut ui, 2, "ble");
+        let a = Path {
+            service: 100,
+            characteristic: 3,
+        };
+        let b = Path {
+            service: 200,
+            characteristic: 3,
+        };
+        let s = ui.mock.sessions.get_mut(&2).unwrap();
+        s.online = true;
+        s.stamp = false;
+        s.network.as_mut().unwrap().gatt_session = Some(ble_terminal::GattSession::new(
+            [a, b]
+                .map(|path| Channel {
+                    path,
+                    notify: true,
+                    write: true,
+                    write_without_response: false,
+                })
+                .into(),
+            Some(a),
+            Some(a),
+            0,
+        ));
+        for (path, direction, payload) in [
+            (a, Direction::Rx, b"alpha".to_vec()),
+            (b, Direction::Rx, b"beta".to_vec()),
+            (b, Direction::Tx, b"write".to_vec()),
+        ] {
+            assert!(ui.observe_network(
+                key,
+                TransportEvent::Data {
+                    packet: Packet {
+                        route: path.into(),
+                        direction,
+                        timestamp: Instant::now(),
+                        boundary: Boundary::Message,
+                        payload: payload.into(),
+                        retain: false,
+                    },
+                    request_id: None,
+                }
+            ));
+        }
+        let s = ui.mock.sessions.get_mut(&2).unwrap();
+        assert_eq!(log_filter(s, ""), None);
+        assert_ne!(s.lines[0].route, s.lines[1].route);
+        s.pause();
+        s.network
+            .as_mut()
+            .unwrap()
+            .gatt_session
+            .as_mut()
+            .unwrap()
+            .filter = Some(b);
+        assert_eq!(log_filter(s, ""), Some(vec![1, 2]));
+        assert_eq!(log_filter(s, "tx"), Some(vec![2]));
+        assert_eq!(log_filter(s, "alpha"), Some(vec![]));
+        s.rx_only = true;
+        assert_eq!(log_filter(s, ""), Some(vec![1]));
+        assert_eq!(s.lines.len(), 3);
     }
     #[test]
     fn recording_uses_original_device_name_not_caption_endpoint_or_identifier() {

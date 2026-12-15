@@ -120,6 +120,7 @@ pub(super) struct Editor {
     by_function: bool,
     busy: bool,
     target: Option<StreamBinding>,
+    gatt: Option<(StreamBinding, [janus_services::ble::Path; 2])>,
     id: &'static str,
     pattern: Entity<InputState>,
     mapping: Entity<InputState>,
@@ -154,6 +155,7 @@ impl Editor {
             by_function: false,
             busy: false,
             target: None,
+            gatt: None,
             id: "plain-text",
             pattern: input(""),
             mapping: input(""),
@@ -313,7 +315,48 @@ impl JanusApp {
         } else {
             e.draft(cx)
         };
-        let result = if !reset && simple_schema::builtin(e.id).is_some() {
+        let result = if !reset && b.transport == janus_services::TransportType::BleNative {
+            (|| -> Result<StreamBinding, String> {
+                let paths = e
+                    .ble_paths(&self.service, b)
+                    .ok_or_else(|| "Missing BLE route".to_string())?;
+                if e.id == "json-lines" {
+                    let Rule::Json { pointer, channel } = simple_schema::parse(
+                        e.id,
+                        &e.pattern.read(cx).value(),
+                        &e.mapping.read(cx).value(),
+                    )
+                    .map_err(|err| err.to_string())?
+                    else {
+                        return Err("Invalid JSON mapping".into());
+                    };
+                    self.service
+                        .bind_ble_protocol(
+                            b,
+                            paths,
+                            ProtocolConfig {
+                                id: e.id.into(),
+                                version: 1,
+                                line: None,
+                            },
+                            Some(janus_services::NumericMapping {
+                                pointer: &pointer,
+                                channel: &channel,
+                            }),
+                            None,
+                        )
+                        .map_err(|err| err.to_string())
+                } else {
+                    let yaml = e
+                        .declaration
+                        .as_ref()
+                        .map(|d| d.profile.declaration.as_str());
+                    self.service
+                        .bind_ble_protocol(b, paths, cfg?, None, yaml)
+                        .map_err(|err| err.to_string())
+                }
+            })()
+        } else if !reset && simple_schema::builtin(e.id).is_some() {
             bind_simple(
                 &mut self.service,
                 b,
@@ -519,6 +562,68 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
                 .child(labeled(target, choose_target, t))
                 .child(labeled(protocol, choose_protocol, t)),
         );
+    if let Some(b) = active
+        && let Some(paths) = e.ble_paths(&app.service, b)
+        && let Some(key) = app.service.session_key(b.device_id)
+    {
+        let channels = app.service.ble_channels(key);
+        let mut routes = row().flex_wrap();
+        for (index, label) in [
+            w("接收 UUID · RX", "RX · Notify UUID"),
+            w("发送 UUID · TX", "TX · Write UUID"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let options = channels
+                .iter()
+                .filter(|c| {
+                    if index == 0 {
+                        c.notify
+                    } else {
+                        c.write || c.write_without_response
+                    }
+                })
+                .map(|c| {
+                    let mut label = uuid_text(c.path.characteristic);
+                    if channels.iter().any(|other| {
+                        other.path != c.path && other.path.characteristic == c.path.characteristic
+                    }) {
+                        label = format!("{label} · {}", uuid_text(c.path.service));
+                    }
+                    (c.path, label)
+                })
+                .collect();
+            let picker = crate::pages::choice::searchable_select(
+                format!("protocol-gatt-{}-{index}", b.device_id),
+                label,
+                label,
+                Some(paths[index]),
+                options,
+                move |app, path, _, cx| {
+                    if !app.binding_open(b) || app.protocol_panel.live.target != Some(b) {
+                        return;
+                    }
+                    let e = &mut app.protocol_panel.live;
+                    if let Some(mut draft) = e.ble_paths(&app.service, b) {
+                        draft[index] = path;
+                        e.gatt = Some((b, draft));
+                        e.invalidate();
+                        cx.notify();
+                    }
+                },
+                cx,
+            );
+            routes = routes.child(
+                stack()
+                    .min_w_0()
+                    .flex_1()
+                    .child(hint(label, t))
+                    .child(picker),
+            );
+        }
+        card = card.child(routes);
+    }
     if active.is_none() {
         card = card.child(hint(
             if e.target.is_some() {
@@ -919,5 +1024,40 @@ impl JanusApp {
         }
         cx.notify();
         false
+    }
+}
+
+impl Editor {
+    fn ble_paths(
+        &self,
+        service: &janus_services::AppService,
+        b: StreamBinding,
+    ) -> Option<[janus_services::ble::Path; 2]> {
+        let current = service.protocol_ble_paths(b)?;
+        Some(
+            self.gatt
+                .filter(|(target, _)| *target == b)
+                .map_or(current, |(_, paths)| paths),
+        )
+    }
+}
+fn uuid_text(id: u128) -> String {
+    if id & ((1_u128 << 96) - 1) == 0x1000_8000_0080_5f9b_34fb {
+        let assigned = id >> 96;
+        if assigned <= 0xffff {
+            format!("{assigned:04X}")
+        } else {
+            format!("{assigned:08X}")
+        }
+    } else {
+        let raw = format!("{id:032X}");
+        format!(
+            "{}-{}-{}-{}-{}",
+            &raw[..8],
+            &raw[8..12],
+            &raw[12..16],
+            &raw[16..20],
+            &raw[20..]
+        )
     }
 }

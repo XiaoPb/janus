@@ -12,6 +12,7 @@ const VIEW_BYTES: usize = 1024 * 1024;
 struct Format {
     english: bool,
     query: String,
+    characteristic: Option<janus_services::ble::Path>,
     rx_only: bool,
     hex: bool,
     clock: Option<(bool, bool, bool, bool)>,
@@ -303,6 +304,7 @@ impl DeviceWorkspace {
             format: Format {
                 english,
                 query,
+                characteristic: s.network.as_ref().and_then(network::Link::gatt_filter),
                 rx_only: s.rx_only,
                 hex: s.display_hex,
                 clock: s.stamp.then_some((p.utc, p.slash, p.twelve, p.millis)),
@@ -354,7 +356,11 @@ impl DeviceWorkspace {
             log.holding = true;
             return;
         }
-        let placeholder = match (english, key.format.query.is_empty(), s.rx_only) {
+        let placeholder = match (
+            english,
+            key.format.query.is_empty() && key.format.characteristic.is_none(),
+            s.rx_only,
+        ) {
             (true, false, _) => "No matching records",
             (false, false, _) => "无匹配记录",
             (true, true, true) => "Waiting for received data",
