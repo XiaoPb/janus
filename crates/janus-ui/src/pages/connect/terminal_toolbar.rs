@@ -63,6 +63,18 @@ fn row() -> Div {
         .flex_shrink_0()
 }
 
+fn toolbar_icon_button(s: &Session, action: Action, label: &str, glyph: Icon) -> Button {
+    Button::new(action_id(s.id, action))
+        .small()
+        .ghost()
+        .p_0()
+        .size(px(TRACK))
+        .flex_shrink_0()
+        .accessibility_label(label.to_owned())
+        .tooltip(label.to_owned())
+        .child(glyph.size(px(control::INLINE_ICON)))
+}
+
 fn icon(
     s: &Session,
     action: Action,
@@ -71,15 +83,7 @@ fn icon(
     disabled: bool,
     cx: &mut Cx<'_>,
 ) -> Button {
-    let b = Button::new(action_id(s.id, action))
-        .small()
-        .ghost()
-        .p_0()
-        .size(px(TRACK))
-        .flex_shrink_0()
-        .accessibility_label(label.to_owned())
-        .tooltip(label.to_owned())
-        .child(Icon::new(glyph).size(px(control::INLINE_ICON)));
+    let b = toolbar_icon_button(s, action, label, Icon::new(glyph));
     attach_terminal_action(b, s, action, disabled, cx)
 }
 
@@ -224,22 +228,21 @@ pub(super) fn render(
     } else {
         timestamp
     };
-    let mut ansi = b(
+    let ansi_ink = if s.display_hex {
+        t.ink_muted
+    } else if s.ansi {
+        t.accent
+    } else {
+        t.ink
+    };
+    let ansi = toolbar_icon_button(
+        s,
         Action::Ansi,
         l("ANSI 颜色", "ANSI colors"),
-        IconId::Palette,
-        s.display_hex,
-        cx,
+        Icon::new(IconId::Palette).text_color(rgb(ansi_ink)),
     )
     .toggled(s.ansi && !s.display_hex);
-    if s.ansi && !s.display_hex {
-        ansi = ansi.custom(
-            ButtonCustomVariant::new(cx)
-                .foreground(rgb(t.accent).into())
-                .hover(rgb(t.surface_hover).into())
-                .active(rgb(t.surface_hover).into()),
-        );
-    }
+    let ansi = attach_terminal_action(ansi, s, Action::Ansi, s.display_hex, cx);
     let options = [
         b(
             Action::Latest,

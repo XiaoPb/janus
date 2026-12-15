@@ -806,7 +806,11 @@ impl DeviceWorkspace {
             Action::Pause => s.pause(),
             Action::Clear => s.clear(),
             Action::Display(hex) => s.display_hex = hex,
-            Action::Ansi => s.ansi = !s.ansi,
+            Action::Ansi => {
+                if !s.display_hex {
+                    s.ansi = !s.ansi;
+                }
+            }
             Action::Stamp => s.stamp = !s.stamp,
             Action::Scope => {
                 s.rx_only = !s.rx_only;
