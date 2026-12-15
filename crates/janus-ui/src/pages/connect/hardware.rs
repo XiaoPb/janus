@@ -147,6 +147,7 @@ impl JanusApp {
         s.max_bytes = (prefs.mib.max(1) as usize).saturating_mul(1024 * 1024);
         self.devices_ui.create_fields(&s, w, cx);
         if let Some(f) = self.devices_ui.fields.get_mut(&id) {
+            f.applied_serial = self.live_configs.get(&id).cloned();
             f.capture = Some(capture::Capture::new(
                 "uart",
                 port,
@@ -163,6 +164,26 @@ impl JanusApp {
         id: u64,
         epoch: u64,
         a: Action,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
+    ) {
+        self.console_action_with_surface(id, epoch, a, false, w, cx)
+    }
+    pub(super) fn inline_serial_apply(
+        &mut self,
+        id: u64,
+        epoch: u64,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
+    ) {
+        self.console_action_with_surface(id, epoch, Action::Apply, true, w, cx);
+    }
+    fn console_action_with_surface(
+        &mut self,
+        id: u64,
+        epoch: u64,
+        a: Action,
+        inline: bool,
         w: &mut Window,
         cx: &mut Cx<'_>,
     ) {
@@ -233,7 +254,15 @@ impl JanusApp {
                 }
             }
             Action::Apply
-                if s.online && s.panel == Some(Panel::Config) && s.config_epoch == epoch =>
+                if s.online
+                    && if inline {
+                        s.panel.is_none()
+                            && ui.fields.get(&id).is_some_and(|f| {
+                                f.sidebar.visible_width(ui.workspace_width).is_some()
+                            })
+                    } else {
+                        s.panel == Some(Panel::Config) && s.config_epoch == epoch
+                    } =>
             {
                 let Some(f) = ui.fields.get_mut(&id) else {
                     return;

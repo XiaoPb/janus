@@ -19,6 +19,7 @@ struct Form {
     field: Entity<InputState>,
     busy: bool,
     advanced: bool,
+    inline: bool,
     hardware: bool,
     en: bool,
 }
@@ -38,17 +39,30 @@ pub(super) fn editor_controls(
         busy,
         hardware: false,
         advanced: true,
+        inline: false,
         en,
     }
     .render(&e.opts, None, cx)
 }
 pub(super) fn session_controls(s: &Session, f: &Fields, en: bool, cx: &mut Cx<'_>) -> Div {
+    session_form(s, f, en, false, cx)
+}
+pub(super) fn session_form(
+    s: &Session,
+    f: &Fields,
+    en: bool,
+    inline: bool,
+    cx: &mut Cx<'_>,
+) -> Div {
     Form {
+        inline,
         kind: s.kind,
         row: s.target,
         session: Some((s.id, s.epoch)),
         field: f.config.clone(),
-        busy: !s.online || s.config_epoch != s.epoch || f.tools.serial_pending.is_some(),
+        busy: !s.online
+            || (!inline && s.config_epoch != s.epoch)
+            || f.tools.serial_pending.is_some(),
         hardware: s.hardware && s.kind == "uart",
         advanced: f.tools.advanced || (s.hardware && s.kind == "uart"),
         en,
@@ -92,6 +106,7 @@ pub(super) fn hardware_controls(e: &Editor, en: bool, grid: Grid, cx: &mut Cx<'_
         field: e.values[0].1.clone(),
         busy: false,
         advanced: true,
+        inline: false,
         hardware: true,
         en,
     }
@@ -123,16 +138,26 @@ impl Form {
     ) {
         let ui = &mut app.devices_ui;
         let (k, row) = (self.kind, self.row);
-        if self.busy || ui.active_tab(k) != self.session.map(|(id, _)| id) {
+        if self.busy
+            || app.searching
+            || app.route.key() != k
+            || ui.active_tab(k) != self.session.map(|(id, _)| id)
+        {
             return;
         }
         let p = if let Some((id, epoch)) = self.session {
             let Some(s) = ui.mock.sessions.get_mut(&id) else {
                 return;
             };
-            if s.panel != Some(Panel::Config)
-                || s.epoch != epoch
-                || s.config_epoch != epoch
+            if (if self.inline {
+                s.panel.is_some()
+                    || !ui
+                        .fields
+                        .get(&id)
+                        .is_some_and(|f| f.sidebar.visible_width(ui.workspace_width).is_some())
+            } else {
+                s.panel != Some(Panel::Config) || s.config_epoch != epoch
+            }) || s.epoch != epoch
                 || !s.online
                 || s.kind != k
                 || s.target != row
@@ -359,7 +384,7 @@ impl Form {
             id: format!("profile-{:?}-{key:?}", self.field.entity_id()),
             session: self
                 .session
-                .map(|(id, epoch)| (id, epoch, Some(Panel::Config))),
+                .map(|(id, epoch)| (id, epoch, (!self.inline).then_some(Panel::Config))),
             compact: None,
             placeholder: None,
             busy: self.busy,

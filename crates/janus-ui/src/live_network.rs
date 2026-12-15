@@ -898,11 +898,37 @@ impl JanusApp {
     }
 
     pub(crate) fn connect_network(&mut self, route: Route, echo: bool, cx: &mut Cx<'_>) {
+        self.connect_network_source(route, echo, None, cx)
+    }
+    pub(super) fn connect_tcp_sidebar(&mut self, id: u64, epoch: u64, cx: &mut Cx<'_>) {
+        self.connect_network_source(Route::Tcp, false, Some((id, epoch)), cx);
+    }
+    fn connect_network_source(
+        &mut self,
+        route: Route,
+        echo: bool,
+        source: Option<(u64, u64)>,
+        cx: &mut Cx<'_>,
+    ) {
         let k = route.key();
         if self.is_mock()
             || self.route != route
             || self.searching
-            || self.devices_ui.active_tab(k).is_some()
+            || match source {
+                None => self.devices_ui.active_tab(k).is_some(),
+                Some((id, epoch)) => {
+                    route != Route::Tcp
+                        || self.devices_ui.active_tab(k) != Some(id)
+                        || !self.devices_ui.mock.sessions.get(&id).is_some_and(|s| {
+                            s.hardware && s.kind == "tcp" && s.epoch == epoch && s.panel.is_none()
+                        })
+                        || !self.devices_ui.fields.get(&id).is_some_and(|f| {
+                            f.sidebar
+                                .visible_width(self.devices_ui.workspace_width)
+                                .is_some()
+                        })
+                }
+            }
         {
             return;
         }
@@ -1027,7 +1053,16 @@ impl JanusApp {
             .detach();
             return;
         }
-        let (Some(net), Some(e)) = (&mut ui.network, ui.editors.get(&(k, 0))) else {
+        if let Some((id, _)) = source
+            && let Some(s) = ui.mock.sessions.get_mut(&id)
+        {
+            s.config_error = "";
+        }
+        let editor = match source {
+            Some((id, _)) => ui.fields.get(&id).and_then(|f| f.tcp_next.as_ref()),
+            None => ui.editors.get(&(k, 0)),
+        };
+        let (Some(net), Some(e)) = (&mut ui.network, editor) else {
             return;
         };
         if net.busy.contains(&route) {
@@ -1053,7 +1088,17 @@ impl JanusApp {
         let target = match target(k, &p, &ca, echo) {
             Ok(v) => v,
             Err(e) => {
-                net.errors.insert(route, e);
+                if let Some((id, epoch)) = source {
+                    if let Some(s) = ui.mock.sessions.get_mut(&id).filter(|s| s.epoch == epoch) {
+                        s.config_error = if self.language == Language::English {
+                            "Invalid connection parameters"
+                        } else {
+                            "连接参数无效"
+                        };
+                    }
+                } else {
+                    net.errors.insert(route, e);
+                }
                 cx.notify();
                 return;
             }
@@ -1127,7 +1172,12 @@ impl JanusApp {
                         s.max_lines = prefs.lines.max(1) as usize;
                         s.max_bytes = (prefs.mib.max(1) as usize).saturating_mul(1024 * 1024);
                         ui.mock.sessions.insert(id, s);
-                        if ui.active_tab(k).is_none() {
+                        if ui.active_tab(k).is_none()
+                            || (app.route == route
+                                && source.is_some_and(|(source_id, _)| {
+                                    ui.active_tab(k) == Some(source_id)
+                                }))
+                        {
                             ui.select_tab(k, Some(id));
                         }
                         crate::runtime_log::emit(crate::runtime_log::Event::TransportOpened(
@@ -1138,7 +1188,19 @@ impl JanusApp {
                         crate::runtime_log::emit(crate::runtime_log::Event::TransportError(
                             crate::runtime_log::Transport::network(k),
                         ));
-                        net.errors.insert(route, e);
+                        if let Some((id, epoch)) = source {
+                            if let Some(s) =
+                                ui.mock.sessions.get_mut(&id).filter(|s| s.epoch == epoch)
+                            {
+                                s.config_error = if app.language == Language::English {
+                                    "Connection failed"
+                                } else {
+                                    "连接失败"
+                                };
+                            }
+                        } else {
+                            net.errors.insert(route, e);
+                        }
                     }
                 }
                 cx.notify();
