@@ -1,4 +1,6 @@
+mod catalog;
 use super::*;
+pub use catalog::{WorkspaceFile, WorkspaceMode};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 
@@ -43,9 +45,19 @@ struct LuaIndex {
     scripts: Vec<LuaRecord>,
 }
 
+fn linked(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
 fn exists_managed(path: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => Err("workspace symlink is not supported".into()),
+        Ok(m) if linked(&m) => Err("workspace symlink is not supported".into()),
         Ok(_) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.to_string()),

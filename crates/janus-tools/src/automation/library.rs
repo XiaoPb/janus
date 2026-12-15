@@ -2,6 +2,7 @@ mod workspace;
 use super::{Matcher, Step, compile_bytes, compile_sequence};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fs, io::Write, path::Path};
+pub use workspace::{WorkspaceFile, WorkspaceMode};
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceBinding {
