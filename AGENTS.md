@@ -54,5 +54,7 @@
 
 ## 验证与交付
 
+- Windows 本地交付统一用 `cargo build --release --locked -p janus-ui --bin janus-ui` 生成 `target/release/janus-ui.exe`。重新编译前若有旧版 Janus 窗口，先正常关闭并确认已退出；不要强杀有未保存数据的进程。不要另编译或复制 `target/release/janus-ui-<提交号>.exe` 或其他带后缀的 EXE 作为替代。只要求编译时不启动窗口。
+
 - 按改动范围运行适当的检查和测试，报告实际执行结果及未验证的范围；不把原型、Mock 或历史记录当作真实设备验收结果。
 - 如果用户要求先审阅方案，再执行实际改动，先提供具体、可检查的方案，获得授权后执行。
