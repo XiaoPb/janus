@@ -120,6 +120,7 @@ pub(super) struct Session {
     pub eol: usize,
     pub stamp: bool,
     pub ansi: bool,
+    pub(super) encoding: super::workspace::TerminalEncoding,
     pub rx_only: bool,
     pub panel: Option<Panel>,
     pub recording: Recording,
@@ -213,6 +214,7 @@ impl Session {
             },
             stamp: true,
             ansi: false,
+            encoding: Default::default(),
             rx_only: false,
             panel: None,
             recording: Recording::default(),
@@ -496,8 +498,21 @@ impl Session {
         }
     }
 
+    pub(super) fn effective_encoding(&self) -> super::workspace::TerminalEncoding {
+        if self.kind == "mqtt"
+            && self
+                .network
+                .as_ref()
+                .is_some_and(|link| link.json_payload())
+        {
+            super::workspace::TerminalEncoding::Utf8
+        } else {
+            self.encoding
+        }
+    }
+
     fn payload(&self, text: &str) -> Result<Vec<u8>, &'static str> {
-        if text.len() > 4096 {
+        if text.len() > if self.send_hex { 4096 } else { 4096 * 4 } {
             return Err("单次发送最多 4096 字节");
         }
         let bytes = if self.send_hex {
@@ -505,8 +520,13 @@ impl Session {
         } else if text.is_empty() {
             vec![]
         } else {
-            [text.as_bytes(), [&b""[..], b"\n", b"\r", b"\r\n"][self.eol]].concat()
+            let mut bytes = self.effective_encoding().encode(text)?;
+            bytes.extend_from_slice([&b""[..], b"\n", b"\r", b"\r\n"][self.eol]);
+            bytes
         };
+        if bytes.len() > 4096 {
+            return Err("单次发送最多 4096 字节");
+        }
         if bytes.is_empty() {
             return Err("内容为空");
         }

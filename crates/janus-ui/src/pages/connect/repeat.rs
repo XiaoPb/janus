@@ -19,6 +19,7 @@ pub(super) struct Run {
     route: usize,
     applied: String,
     hex: bool,
+    encoding: TerminalEncoding,
     eol: usize,
     command: bool,
     qos: u8,
@@ -42,6 +43,7 @@ impl Run {
             route: s.route,
             applied: s.applied.clone(),
             hex: s.send_hex,
+            encoding: s.effective_encoding(),
             eol: s.eol,
             command: s.command,
             qos: s.publish_qos,
@@ -56,6 +58,7 @@ impl Run {
             && self.route == s.route
             && self.applied == s.applied
             && self.hex == s.send_hex
+            && (self.hex || self.encoding == s.effective_encoding())
             && self.eol == s.eol
             && self.command == s.command
             && self.qos == s.publish_qos

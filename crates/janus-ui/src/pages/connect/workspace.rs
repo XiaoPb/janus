@@ -53,6 +53,9 @@ mod repeat;
 mod scenes;
 #[path = "session_params.rs"]
 mod session_params;
+#[path = "terminal_encoding.rs"]
+mod terminal_encoding;
+pub(super) use terminal_encoding::TerminalEncoding;
 #[path = "terminal_toolbar.rs"]
 mod terminal_toolbar;
 #[path = "uart_picker.rs"]
@@ -546,7 +549,7 @@ impl DeviceWorkspace {
             return tr(en, "离线演示 · 未访问设备或网络").into();
         };
         format!(
-            "{} · {}{}{}    {}    TX {} B    {}",
+            "{} · {}{}{}    {}    TX {} B    {}    {}",
             tr(en, s.name()),
             tr(
                 en,
@@ -566,7 +569,8 @@ impl DeviceWorkspace {
             status_config::summary(s, en),
             status_config::rx_summary(s, s.rx, en),
             s.tx,
-            s.recording.summary(en)
+            s.recording.summary(en),
+            s.effective_encoding().label()
         )
     }
     pub(crate) fn tick(&mut self, cx: &Cx<'_>) -> bool {
@@ -2829,6 +2833,7 @@ fn log_filter(s: &Session, query: &str) -> Option<Vec<usize>> {
     } else {
         Vec::new()
     };
+    let mut decoder = live_log::LogDecoder::default();
     Some(
         (0..count)
             .filter(|&i| {
@@ -2843,7 +2848,10 @@ fn log_filter(s: &Session, query: &str) -> Option<Vec<usize>> {
                     if q == "tx" || q == "rx" {
                         return r.tx == (q == "tx");
                     }
+                    let decoded = (!q.is_empty() && !s.display_hex)
+                        .then(|| decoder.decode(s, r).to_ascii_lowercase());
                     q.is_empty()
+                        || decoded.is_some_and(|value| value.contains(&q))
                         || r.route.to_ascii_lowercase().contains(&q)
                         || r.data
                             .windows(q.len())

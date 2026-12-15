@@ -19,6 +19,7 @@ struct Format {
     rx_only: bool,
     hex: bool,
     ansi_dark: Option<bool>,
+    encoding: Option<TerminalEncoding>,
     clock: Option<(bool, bool, bool, bool)>,
 }
 
@@ -47,6 +48,34 @@ pub(super) fn log_text(
     clock: impl Fn(u64) -> String,
 ) -> Projection {
     project(s, query, english, false, clock)
+}
+
+type LogStreamKey<'a> = (bool, Option<janus_services::ble::Path>, &'a str);
+
+#[derive(Default)]
+pub(super) struct LogDecoder<'a> {
+    codecs: std::collections::HashMap<LogStreamKey<'a>, encoding_rs::Decoder>,
+    text: String,
+}
+impl<'a> LogDecoder<'a> {
+    pub(super) fn decode(&mut self, s: &Session, row: &'a super::super::device_mock::Line) -> &str {
+        self.text.clear();
+        let key = (row.tx, row.gatt, row.route.as_str());
+        let decoder = self.codecs.entry(key).or_insert_with(|| {
+            s.effective_encoding()
+                .codec()
+                .new_decoder_without_bom_handling()
+        });
+        let final_chunk = s.kind == "mqtt" || row.data.len() > VIEW_BYTES;
+        let input = &row.data[..row.data.len().min(VIEW_BYTES)];
+        self.text
+            .reserve(decoder.max_utf8_buffer_length(input.len()).unwrap());
+        let _ = decoder.decode_to_string(input, &mut self.text, final_chunk);
+        if final_chunk {
+            self.codecs.remove(&key);
+        }
+        &self.text
+    }
 }
 
 fn project(
@@ -128,7 +157,7 @@ fn project(
             line.push('…');
         }
         result.first = Some(row.seq);
-        tail.push((std::mem::take(&mut line), header, row));
+        tail.push((std::mem::take(&mut line), header, row, idx));
         if result.limited {
             break;
         }
@@ -136,18 +165,71 @@ fn project(
     tail.reverse();
     result.text.reserve(used.min(VIEW_BYTES));
     let mut streams = std::collections::HashMap::new();
-    for (i, (line, header, row)) in tail.into_iter().enumerate() {
+    let mut decoder = LogDecoder::default();
+    let searching = !query.trim().is_empty() && !s.display_hex;
+    let mut cursor = 0;
+    let mut scratch = String::new();
+    let mut scratch_colors = Vec::new();
+    for (i, (line, header, row, idx)) in tail.into_iter().enumerate() {
+        if searching {
+            for j in cursor..idx {
+                if let Some(hidden) = current_row(s, j) {
+                    let content = decoder.decode(s, hidden);
+                    if s.ansi {
+                        let key = (hidden.tx, hidden.gatt, hidden.route.as_str());
+                        scratch.clear();
+                        scratch_colors.clear();
+                        streams
+                            .entry(key)
+                            .or_insert_with(terminal_ansi::Stream::default)
+                            .append(content, dark, &mut scratch, &mut scratch_colors);
+                    }
+                }
+            }
+        }
+        cursor = idx + 1;
         if i != 0 {
             result.text.push('\n');
         }
-        if !s.ansi || s.display_hex || header >= line.len() {
+        if s.display_hex || header > line.len() {
             result.text.push_str(&line);
             continue;
         }
         result.text.push_str(&line[..header]);
-        let stream: &mut terminal_ansi::Stream =
-            streams.entry((row.tx, row.route.as_str())).or_default();
-        stream.append(&line[header..], dark, &mut result.text, &mut result.colors);
+        let key = (row.tx, row.gatt, row.route.as_str());
+        let content = decoder.decode(s, row);
+        let content = content
+            .strip_suffix("\r\n")
+            .or_else(|| content.strip_suffix(['\r', '\n']))
+            .unwrap_or(content);
+        let normalized;
+        let content = if content.contains('\r') {
+            normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+            &normalized
+        } else {
+            content
+        };
+        if s.ansi {
+            streams
+                .entry(key)
+                .or_insert_with(terminal_ansi::Stream::default)
+                .append(content, dark, &mut result.text, &mut result.colors);
+        } else {
+            result.text.push_str(content);
+        }
+        if result.text.len() > VIEW_BYTES || row.data.len() > VIEW_BYTES {
+            let end = result
+                .text
+                .floor_char_boundary((VIEW_BYTES - 3).min(result.text.len()));
+            result.text.truncate(end);
+            result.text.push('…');
+            result.colors.retain_mut(|span| {
+                span.range.end = span.range.end.min(end);
+                span.range.start < span.range.end
+            });
+            result.limited = true;
+            break;
+        }
     }
     result
 }
@@ -314,6 +396,7 @@ impl DeviceWorkspace {
                     .to_vec(),
                 rx_only: s.rx_only,
                 hex: s.display_hex,
+                encoding: (!s.display_hex).then(|| s.effective_encoding()),
                 ansi_dark: (s.ansi && !s.display_hex).then(|| cx.theme().is_dark()),
                 clock: s.stamp.then_some((p.utc, p.slash, p.twelve, p.millis)),
             },
@@ -701,6 +784,44 @@ mod tests {
                 assert_eq!(line, (ty.size * 1.4).ceil().max(24.));
             }
         }
+    }
+
+    #[test]
+    fn fragmented_gb18030_decodes_before_ansi_and_redecodes_retained_bytes() {
+        let mut s = Session::new(1, "uart", 0);
+        s.stamp = false;
+        s.rx_only = true;
+        s.ansi = true;
+        s.encoding = TerminalEncoding::Gb18030;
+        s.ingest(
+            s.epoch,
+            false,
+            b"\x1b[31m\x94\x39".to_vec(),
+            0,
+            String::new(),
+        );
+        let waiting = log_text(&s, "", false, |_| unreachable!());
+        assert!(!waiting.text.contains('\u{fffd}'));
+        s.ingest(
+            s.epoch,
+            false,
+            b"\xFC\x36\x1b[0m".to_vec(),
+            1,
+            String::new(),
+        );
+        let projected = log_text(&s, "", false, |_| unreachable!());
+        assert!(projected.text.ends_with("😀"));
+        assert_eq!(&projected.text[projected.colors[0].range.clone()], "😀");
+        let filtered = log_text(&s, "😀", false, |_| unreachable!());
+        assert_eq!(filtered.matches, 1);
+        assert_eq!(filtered.text, "😀");
+        assert_eq!(filtered.colors.len(), 1);
+        s.encoding = TerminalEncoding::Utf8;
+        assert_ne!(
+            log_text(&s, "", false, |_| unreachable!()).text,
+            projected.text
+        );
+        assert_eq!(&s.lines[0].data, b"\x1b[31m\x94\x39");
     }
 
     #[test]

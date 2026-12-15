@@ -3,7 +3,7 @@ use super::*;
 
 const TRACKS: usize = 7;
 const TRACK: f32 = control::TERMINAL;
-const OPTIONS: usize = 7;
+const OPTIONS: usize = 8;
 
 fn width(count: usize) -> f32 {
     TRACK * count as f32 + space::SM * count.saturating_sub(1) as f32
@@ -85,6 +85,58 @@ fn icon(
 ) -> Button {
     let b = toolbar_icon_button(s, action, label, Icon::new(glyph));
     attach_terminal_action(b, s, action, disabled, cx)
+}
+
+pub(super) fn encoding_menu(s: &Session, en: bool, cx: &mut Cx<'_>) -> AnyElement {
+    use gpui_kit::{
+        Anchor,
+        component::menu::{DropdownMenu, PopupMenuItem},
+    };
+    let id = s.id;
+    let epoch = s.epoch;
+    let current = s.effective_encoding();
+    let app = cx.weak_entity();
+    let label = if en {
+        "Character encoding"
+    } else {
+        "字符编码"
+    };
+    Button::new(("terminal-encoding", id))
+        .small()
+        .ghost()
+        .p_0()
+        .size(px(TRACK))
+        .flex_shrink_0()
+        .accessibility_label(label)
+        .tooltip(format!("{label} · {}", current.label()))
+        .child(Icon::new(IconId::Language).size(px(control::INLINE_ICON)))
+        .disabled(s.kind == "mqtt" && s.network.as_ref().is_some_and(|link| link.json_payload()))
+        .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
+            for encoding in TerminalEncoding::ALL {
+                let app = app.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(encoding.label())
+                        .checked(current == encoding)
+                        .on_click(move |_, _, cx| {
+                            let _ = app.update(cx, |app, cx| {
+                                if let Some(s) = app
+                                    .devices_ui
+                                    .mock
+                                    .sessions
+                                    .get_mut(&id)
+                                    .filter(|s| s.epoch == epoch)
+                                {
+                                    s.encoding = encoding;
+                                    s.error = "";
+                                    cx.notify();
+                                }
+                            });
+                        }),
+                );
+            }
+            menu
+        })
+        .into_any_element()
 }
 
 pub(super) fn render(
@@ -243,6 +295,7 @@ pub(super) fn render(
     )
     .toggled(s.ansi && !s.display_hex);
     let ansi = attach_terminal_action(ansi, s, Action::Ansi, s.display_hex, cx);
+    let mut encoding = Some(encoding_menu(s, en, cx));
     let options = [
         b(
             Action::Latest,
@@ -338,7 +391,17 @@ pub(super) fn render(
             .child(
                 tracked_row(probe)
                     .w(px(width(TRACKS + OPTIONS)))
-                    .children(options)
+                    .children(
+                        options
+                            .into_iter()
+                            .map(IntoElement::into_any_element)
+                            .enumerate()
+                            .flat_map(|(i, item)| {
+                                [if i == 3 { encoding.take() } else { None }, Some(item)]
+                                    .into_iter()
+                                    .flatten()
+                            }),
+                    )
                     .children(actions),
             ),
     );

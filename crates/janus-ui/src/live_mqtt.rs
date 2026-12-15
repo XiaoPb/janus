@@ -674,13 +674,19 @@ pub(super) struct View {
     pub(super) confirm_empty: Option<String>,
     pub(super) aliases: HashMap<String, String>,
 }
-fn payload(b: &[u8]) -> String {
-    std::str::from_utf8(b)
-        .map(str::to_owned)
-        .unwrap_or_else(|_| b.iter().map(|v| format!("{v:02X} ")).collect())
+fn payload(b: &[u8], encoding: TerminalEncoding) -> String {
+    encoding
+        .codec()
+        .decode_without_bom_handling_and_without_replacement(b)
+        .map(|text| text.into_owned())
+        .unwrap_or_else(|| b.iter().map(|v| format!("{v:02X} ")).collect())
 }
-fn short(b: &[u8]) -> String {
-    payload(&b[..b.len().min(100)]).replace(['\r', '\n'], " ")
+fn short(b: &[u8], encoding: TerminalEncoding) -> String {
+    payload(b, encoding)
+        .chars()
+        .take(100)
+        .collect::<String>()
+        .replace(['\r', '\n'], " ")
 }
 fn time(ms: u64) -> String {
     let s = ms / 1000;
@@ -706,24 +712,27 @@ fn mutate(app: &mut JanusApp, id: u64, change: impl FnOnce(&mut View), cx: &mut 
         cx.notify()
     }
 }
-fn matches(m: &MqttMessage, v: &View, q: &str) -> bool {
+fn matches(m: &MqttMessage, v: &View, q: &str, encoding: TerminalEncoding) -> bool {
     m.sequence > v.clear
         && (v.dir == 0 || (v.dir == 1) == (m.direction == Direction::Rx))
         && v.topic.as_ref().is_none_or(|t| *t == m.topic)
         && (q.is_empty()
             || m.topic.contains(q)
-            || std::str::from_utf8(&m.payload).is_ok_and(|s| s.contains(q)))
+            || encoding
+                .codec()
+                .decode_without_bom_handling_and_without_replacement(&m.payload)
+                .is_some_and(|s| s.contains(q)))
 }
 fn cell(s: impl Into<String>, width: f32, c: u32) -> Div {
     text(s, c).w(px(width)).flex_shrink_0().truncate()
 }
-fn visible_messages(v: &View, q: &str) -> Vec<Arc<MqttMessage>> {
+fn visible_messages(v: &View, q: &str, encoding: TerminalEncoding) -> Vec<Arc<MqttMessage>> {
     let mut rows = v
         .paused
         .as_ref()
         .unwrap_or(&v.snapshot.messages)
         .iter()
-        .filter(|m| matches(m, v, q))
+        .filter(|m| matches(m, v, q, encoding))
         .cloned()
         .collect::<Vec<_>>();
     if !v.reverse {
@@ -735,7 +744,8 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
     let l = |zh, eng| tr2(en, zh, eng);
     let id = s.id;
     let q = value(&f.query, cx);
-    let rows = Arc::new(visible_messages(v, &q));
+    let encoding = s.effective_encoding();
+    let rows = Arc::new(visible_messages(v, &q, encoding));
     let export_rows = rows.clone();
     let epoch = s.epoch;
     let mut wrap = stack().flex_1().min_h_0().overflow_hidden();
@@ -815,7 +825,7 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
                     )
                 })),
         );
-    wrap = wrap.child(bar);
+    wrap = wrap.child(bar.child(terminal_toolbar::encoding_menu(s, en, cx)));
     header = header.child(
         div().flex_1().min_w_0().child(
             profile_form::terminal_input(&f.query)
@@ -896,7 +906,12 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
                             PAYLOAD_SIZE_COLUMN,
                             muted,
                         ))
-                        .child(text(short(&m.payload), ink).flex_1().min_w_0().truncate())
+                        .child(
+                            text(short(&m.payload, encoding), ink)
+                                .flex_1()
+                                .min_w_0()
+                                .truncate(),
+                        )
                         .on_click(move |_, _, cx| {
                             let _ = weak.update(cx, |app, cx| {
                                 mutate(
@@ -939,7 +954,9 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
                         .h(px(control::TERMINAL))
                         .label(l("复制负载", "Copy payload"))
                         .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(payload(&m.payload)))
+                            cx.write_to_clipboard(ClipboardItem::new_string(payload(
+                                &m.payload, encoding,
+                            )))
                         }),
                 ),
         );
@@ -1356,13 +1373,16 @@ mod tests {
             ..Default::default()
         };
         v.snapshot.messages.push(message(6, Direction::Rx, "a"));
-        let snap = visible_messages(&v, "val");
+        let snap = visible_messages(&v, "val", TerminalEncoding::Utf8);
         assert_eq!(snap.iter().map(|m| m.sequence).collect::<Vec<_>>(), [5, 2]);
-        assert!(visible_messages(&v, "missing").is_empty());
+        assert!(visible_messages(&v, "missing", TerminalEncoding::Utf8).is_empty());
         assert_eq!(v.paused.as_ref().unwrap()[0].sequence, 1);
         assert_eq!(v.snapshot.messages[0].sequence, 6);
         v.reverse = true;
-        assert_eq!(visible_messages(&v, "")[0].sequence, 2);
+        assert_eq!(
+            visible_messages(&v, "", TerminalEncoding::Utf8)[0].sequence,
+            2
+        );
         assert_eq!(snap[0].sequence, 5);
     }
 
@@ -1377,20 +1397,20 @@ mod tests {
             retain: false,
             payload: Arc::from(&b"sample"[..]),
         };
-        assert!(matches(&m, &v, "amp"));
-        assert!(!matches(&m, &v, "absent"));
+        assert!(matches(&m, &v, "amp", TerminalEncoding::Utf8));
+        assert!(!matches(&m, &v, "absent", TerminalEncoding::Utf8));
         v.dir = 2;
-        assert!(!matches(&m, &v, ""));
+        assert!(!matches(&m, &v, "", TerminalEncoding::Utf8));
         v.dir = 1;
         v.topic = Some("a".into());
-        assert!(!matches(&m, &v, ""));
+        assert!(!matches(&m, &v, "", TerminalEncoding::Utf8));
         v.topic = None;
         v.clear = 9;
-        assert!(!matches(&m, &v, ""));
+        assert!(!matches(&m, &v, "", TerminalEncoding::Utf8));
     }
     #[test]
     fn mqttx_preview_preserves_binary_and_utc() {
-        assert_eq!(payload(&[255, 128]), "FF 80 ");
+        assert_eq!(payload(&[255, 128], TerminalEncoding::Utf8), "FF 80 ");
         assert_eq!(time(86400045), "00:00:00.045");
     }
 }

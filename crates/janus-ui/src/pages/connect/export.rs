@@ -22,7 +22,15 @@ pub(super) enum State {
 }
 impl DeviceWorkspace {
     pub(crate) fn with_export_status(&self, kind: &str, normal: String, en: bool) -> String {
-        let Some(f) = self.active_tab(kind).and_then(|id| self.fields.get(&id)) else {
+        let Some(id) = self.active_tab(kind) else {
+            return normal;
+        };
+        let normal = if let Some(s) = self.mock.sessions.get(&id) {
+            format!("{normal}    {}", s.effective_encoding().label())
+        } else {
+            normal
+        };
+        let Some(f) = self.fields.get(&id) else {
             return normal;
         };
         let label = match (&f.tools.export, en) {

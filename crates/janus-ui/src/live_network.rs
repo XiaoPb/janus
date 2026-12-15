@@ -362,6 +362,9 @@ impl Link {
             kind == "mqtt" && self.view.json,
         ))
     }
+    pub(crate) fn json_payload(&self) -> bool {
+        self.view.json
+    }
     pub(super) fn gatt_filter(&self) -> &[janus_services::ble::Path] {
         self.gatt_session
             .as_ref()
