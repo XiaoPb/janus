@@ -33,7 +33,10 @@ impl JanusApp {
             }
             Route::Plot => self.plot_workspace.tab_status(en),
             Route::Settings => self.preferences.tab_status(locale_id(self.language)),
-            Route::Tools => self.toolbox.tab_status(en, mock),
+            Route::Tools => self
+                .toolbox
+                .automation_status(&self.service, en)
+                .unwrap_or_else(|| self.toolbox.tab_status(en, mock)),
             Route::Protocols if !mock => self.protocol_panel.tab_status(self),
             Route::Protocols => title,
             _ if mock && self.devices_ui.active_tab(route.key()).is_some() => {
@@ -57,6 +60,13 @@ impl JanusApp {
                     } else {
                         status.push_str(&protocol);
                     }
+                }
+                if let Some(info) = active
+                    .and_then(|id| self.service.session_key(id))
+                    .and_then(|k| self.toolbox.automation_run_status(&self.service, k, en))
+                {
+                    status.push_str("    ");
+                    status.push_str(&info);
                 }
                 return self.devices_ui.with_export_status(route.key(), status, en);
             }

@@ -2114,6 +2114,24 @@ fn landing(
     });
     layout(page, details, rows, footer, reset, action, notice)
 }
+fn automation_button(s: &Session, expanded: bool, en: bool, cx: &mut Cx<'_>) -> Button {
+    let (id, epoch) = (s.id, s.epoch);
+    let label = if en { "Automation" } else { "自动化" };
+    let b = crate::ui::regular_button(Button::new(format!("automation-open-{id}")))
+        .ghost()
+        .disabled(!s.online)
+        .accessibility_label(label)
+        .child(Icon::new(IconId::Queue).size(px(control::INLINE_ICON)))
+        .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
+            app.open_automation(id, epoch, w, cx)
+        }));
+    if expanded {
+        b.child(label)
+    } else {
+        b.w(px(control::FORM)).tooltip(label)
+    }
+}
+
 fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) -> Button {
     action_with_icon(s, a, label, disabled, None, cx)
 }
@@ -3729,6 +3747,9 @@ fn terminal(
         after_draft.push(tx);
     }
     let l = |zh, english| if en { english } else { zh };
+    if s.hardware {
+        after_draft.push(automation_button(s, expanded, en, cx).into_any_element());
+    }
     let repeat_label = if f.repeat.is_some() {
         l("停止循环", "Stop repeat")
     } else {

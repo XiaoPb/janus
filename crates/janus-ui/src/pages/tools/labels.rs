@@ -4,6 +4,7 @@ pub(super) fn label(en: bool, key: &'static str) -> &'static str {
         return key;
     }
     match key {
+        "自动化" => "Automation",
         "SMP / MCUmgr 升级" => "SMP / MCUmgr upgrade",
         "Goodix 升级" => "Goodix upgrade",
         "SMP 固件包" => "SMP package",
@@ -215,9 +216,14 @@ mod tests {
     use super::label;
     #[test]
     fn english_tool_catalog_and_queue_keep_chinese_source_values() {
-        for (_, name, description) in CATALOG {
+        for (tool, name, description) in CATALOG {
+            assert!(!name.is_empty() && !label(true, name).is_empty());
             assert_ne!(label(true, name), name);
-            assert_ne!(label(true, description), description);
+            if tool == super::super::Tool::Automation {
+                assert!(description.is_empty());
+            } else {
+                assert_ne!(label(true, description), description);
+            }
             assert_eq!(label(false, name), name);
         }
         for job in MockJobs::default().jobs() {

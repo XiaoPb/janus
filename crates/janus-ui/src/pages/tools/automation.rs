@@ -1,0 +1,1189 @@
+//! One shared automation editor. Transport state belongs to AppService, never to a window.
+use super::*;
+use crate::pages::choice::select;
+use crate::ui::grid::{Columns, Grid};
+use gpui_kit::component::{checkbox::Checkbox, input::NumberInput};
+use janus_services::automation_plans::{
+    Command, Library, Matcher, ReplyRule, Rule, Sequence, Step, compile_sequence,
+};
+use janus_services::{
+    AppService, Route as Wire, SendRequest, SessionKey, automation::AutomationState as State,
+};
+use std::path::PathBuf;
+mod lua;
+
+const INTERVAL: usize = 1;
+const COUNT: usize = 2;
+const NAME: usize = 3;
+const GROUP: usize = 4;
+const PATTERN: usize = 5;
+const SAMPLE: usize = 6;
+const TIME: usize = 7;
+const COOL: usize = 8;
+const LIMIT: usize = 9;
+const SEQ: usize = 10;
+const QUERY: usize = 11;
+const FORMAT: &[&str] = &["Text", "HEX", "Escaped"];
+const ENCODING: &[&str] = &["UTF-8", "GBK", "GB18030", "Big5", "Shift-JIS"];
+const EOL: &[&str] = &["None", "CR", "LF", "CRLF"];
+const SUM: &[&str] = &["None", "SUM8", "XOR", "CRC16/MODBUS"];
+const MATCH: &[&str] = &["text", "hex", "wildcard", "regex"];
+const MS: f32 = control::FORM * 4.;
+type Ctx<'a> = Context<'a, JanusApp>;
+fn col() -> Div {
+    div().min_w_0().flex().flex_col().gap(px(space::SM))
+}
+fn line() -> Div {
+    div()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(space::SM))
+}
+fn bytes(data: &[u8]) -> String {
+    data.iter()
+        .map(|v| format!("{v:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+fn tr(en: bool, zh: &'static str, eng: &'static str) -> &'static str {
+    if en { eng } else { zh }
+}
+fn path() -> Option<PathBuf> {
+    crate::platform_paths::config_dir().map(|p| p.join("automation/v1/library.json"))
+}
+fn active(s: State) -> bool {
+    matches!(s, State::Running | State::Paused | State::Stopping)
+}
+fn chosen_rx(selected: Option<&Wire>, candidates: &[Wire]) -> Option<Wire> {
+    match selected {
+        Some(r) => candidates.contains(r).then(|| r.clone()),
+        None if candidates.len() == 1 => Some(candidates[0].clone()),
+        _ => None,
+    }
+}
+fn route_label(r: &Wire) -> String {
+    match r {
+        Wire::Default => "TX / RX".into(),
+        Wire::Topic(t) => t.clone(),
+        Wire::Gatt {
+            characteristic,
+            service,
+        } => format!("{characteristic:032X} · {service:032X}"),
+    }
+}
+fn status(svc: &AppService, key: SessionKey, en: bool) -> Option<String> {
+    let snap = svc.automation_snapshot(key)?;
+    let label = match snap.state {
+        State::Running => tr(en, "运行中", "Running"),
+        State::Paused => tr(en, "已暂停", "Paused"),
+        State::Stopping => tr(en, "停止中", "Stopping"),
+        State::Stopped => tr(en, "已停止", "Stopped"),
+        State::Completed => tr(en, "已完成", "Completed"),
+        State::Failed => tr(en, "失败", "Failed"),
+    };
+    Some(format!(
+        "{} · {} · TX {} · RX {}{}{}",
+        tr(en, "自动化", "Automation"),
+        label,
+        snap.written,
+        snap.matched,
+        if snap.step > 0 {
+            format!(" · {} {}", tr(en, "步骤", "Step"), snap.step)
+        } else {
+            String::new()
+        },
+        if snap.active() {
+            format!(" · {} s", snap.started_at.elapsed().as_secs())
+        } else {
+            String::new()
+        }
+    ))
+}
+
+impl Toolbox {
+    pub(crate) fn smoke_automation(&mut self, section: usize, w: &mut Window, cx: &mut Ctx<'_>) {
+        self.automation
+            .get_or_insert_with(|| Workspace::init(w, cx, None));
+        self.open(Automation, 0, w, cx);
+        if let Some(ws) = self.automation.as_mut() {
+            ws.section = section.min(if lua::available() { 3 } else { 2 });
+        }
+    }
+    pub(crate) fn automation_run_status(
+        &self,
+        service: &AppService,
+        key: SessionKey,
+        en: bool,
+    ) -> Option<String> {
+        status(service, key, en)
+    }
+    pub(crate) fn automation_status(&self, service: &AppService, en: bool) -> Option<String> {
+        if self.active != Automation {
+            return None;
+        }
+        let ws = self.automation.as_ref()?;
+        if let Some(note) = ws.notice {
+            return Some(tr(en, note.0, note.1).to_string());
+        }
+        status(service, ws.key?, en)
+    }
+}
+impl JanusApp {
+    pub(crate) fn open_automation(
+        &mut self,
+        id: u64,
+        epoch: u64,
+        w: &mut Window,
+        cx: &mut Ctx<'_>,
+    ) {
+        let Some(key) = self.service.session_key(id).filter(|k| k.epoch == epoch) else {
+            return;
+        };
+        self.goto(crate::Route::Tools);
+        self.toolbox.open(Automation, 0, w, cx);
+        let ws = self.toolbox.automation.as_mut().unwrap();
+        if ws.key != Some(key)
+            && !ws.dirty
+            && !ws
+                .key
+                .and_then(|k| self.service.automation_snapshot(k))
+                .is_some_and(|s| active(s.state))
+        {
+            ws.key = Some(key);
+            ws.rx = None;
+            ws.notice = None;
+        }
+        self.focus_tab(Some(Automation as u64), w, cx);
+    }
+}
+pub(super) struct Workspace {
+    body: Entity<gpui_kit::base::input::TextareaState>,
+    section: usize,
+    key: Option<SessionKey>,
+    rx: Option<Wire>,
+    f: [Entity<InputState>; 12],
+    choice: [usize; 5],
+    immediate: bool,
+    dirty: bool,
+    library: Library,
+    file: Option<PathBuf>,
+    steps: Vec<Step>,
+    selected: Option<usize>,
+    notice: Option<(&'static str, &'static str)>,
+    preview: Option<String>,
+    lua: lua::Editor,
+}
+impl Workspace {
+    pub(super) fn new(w: &mut Window, cx: &mut Ctx<'_>) -> Self {
+        Self::init(w, cx, path())
+    }
+    fn init(w: &mut Window, cx: &mut Ctx<'_>, file: Option<PathBuf>) -> Self {
+        let f = ["", "1000", "0", "", "", "", "", "1000", "0", "0", "", ""].map(|v| {
+            let e = cx.new(|cx| InputState::new(w, cx).default_value(v));
+            cx.subscribe_in(&e, w, |app, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    if let Some(ws) = app.toolbox.automation.as_mut() {
+                        ws.dirty = true;
+                        ws.preview = None;
+                        ws.notice = None;
+                    }
+                    cx.notify()
+                }
+            })
+            .detach();
+            e
+        });
+        let body = cx.new(|cx| {
+            gpui_kit::base::input::TextareaState::new(w, cx)
+                .auto_grow(2, 6)
+                .soft_wrap(true)
+                .submit_on_enter(false)
+        });
+        cx.subscribe_in(&body, w, |app, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                if let Some(ws) = app.toolbox.automation.as_mut() {
+                    ws.dirty = true;
+                    ws.preview = None;
+                    ws.notice = None;
+                }
+                cx.notify()
+            }
+        })
+        .detach();
+        let lib = file.as_ref().map(|p| Library::load(p)).transpose();
+        let notice = lib
+            .is_err()
+            .then_some(("命令库读取失败", "Could not load library"));
+        Self {
+            body,
+            section: 0,
+            key: None,
+            rx: None,
+            f,
+            choice: [0; 5],
+            immediate: false,
+            dirty: false,
+            library: lib.ok().flatten().unwrap_or_default(),
+            file,
+            steps: vec![],
+            selected: None,
+            notice,
+            preview: None,
+            lua: lua::Editor::new(w, cx),
+        }
+    }
+    fn val(&self, i: usize, cx: &App) -> String {
+        self.f[i].read(cx).value().to_string()
+    }
+    fn num(&self, i: usize, cx: &App) -> Result<u64, ()> {
+        self.val(i, cx).trim().parse().map_err(|_| ())
+    }
+    fn command(&self, cx: &App) -> Command {
+        Command {
+            name: self.val(NAME, cx).trim().into(),
+            group: self.val(GROUP, cx).trim().into(),
+            body: self.body.read(cx).value().to_string(),
+            format: FORMAT[self.choice[0]].into(),
+            encoding: ENCODING[self.choice[1]].into(),
+            eol: EOL[self.choice[2]].into(),
+            checksum: SUM[self.choice[3]].into(),
+            ..Default::default()
+        }
+    }
+    fn routes(&self, app: &JanusApp, cx: &App) -> Option<(SendRequest, Wire)> {
+        let key = self.key?;
+        if app.service.session_key(key.session_id) != Some(key) {
+            return None;
+        }
+        let (req, rx) = app.devices_ui.automation_routes(key, cx)?;
+        let selected = chosen_rx(self.rx.as_ref(), &rx)?;
+        Some((req, selected))
+    }
+    fn save(&mut self, lib: Library) -> bool {
+        let Some(p) = self.file.as_ref() else {
+            self.notice = Some(("命令库保存失败", "Could not save library"));
+            return false;
+        };
+        if Library::load(p).is_ok_and(|old| old == self.library) && lib.save(p).is_ok() {
+            self.library = lib;
+            self.dirty = false;
+            self.notice = Some(("已保存", "Saved"));
+            true
+        } else {
+            self.notice = Some(("命令库保存失败", "Could not save library"));
+            false
+        }
+    }
+    fn load_cmd(&mut self, c: Command, w: &mut Window, cx: &mut Ctx<'_>) {
+        self.body.update(cx, |a, cx| a.set_value(c.body, w, cx));
+        for (i, v) in [(NAME, c.name), (GROUP, c.group)] {
+            self.f[i].update(cx, |a, cx| a.set_value(v, w, cx));
+        }
+        for (i, (all, val)) in [
+            (FORMAT, c.format),
+            (ENCODING, c.encoding),
+            (EOL, c.eol),
+            (SUM, c.checksum),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            self.choice[i] = all
+                .iter()
+                .position(|a| a.eq_ignore_ascii_case(&val))
+                .unwrap_or(0);
+        }
+        self.dirty = true;
+        self.preview = None;
+    }
+    fn select_step(&mut self, i: usize, w: &mut Window, cx: &mut Ctx<'_>) {
+        let Some(step) = self.steps.get(i).cloned() else {
+            return;
+        };
+        self.selected = Some(i);
+        self.preview = None;
+        let mut write =
+            |index: usize, text: String| self.f[index].update(cx, |a, cx| a.set_value(text, w, cx));
+        match step {
+            Step::Send(data) => {
+                self.choice[..4].copy_from_slice(&[1, 0, 0, 0]);
+                self.body
+                    .update(cx, |a, cx| a.set_value(bytes(&data), w, cx));
+            }
+            Step::Wait(ms) => write(TIME, ms.to_string()),
+            Step::Expect {
+                mode,
+                pattern,
+                timeout_ms,
+            } => {
+                write(TIME, timeout_ms.to_string());
+                write(PATTERN, pattern);
+                self.choice[4] = MATCH
+                    .iter()
+                    .position(|v| v.eq_ignore_ascii_case(&mode))
+                    .unwrap_or(0);
+            }
+            Step::Label(label) => write(PATTERN, label),
+            Step::Repeat { label, total } => {
+                write(PATTERN, label);
+                write(COUNT, total.to_string());
+            }
+        }
+    }
+    fn edit(&mut self, act: &str, w: &mut Window, cx: &mut Ctx<'_>) -> Result<(), ()> {
+        let c = self.command(cx);
+        let mut lib = self.library.clone();
+        let id = || format!("auto-{}", jiff::Timestamp::now().as_nanosecond());
+        let payload = || c.compile().map_err(|_| ());
+        let mode = MATCH[self.choice[4]].to_owned();
+        let pattern = self.val(PATTERN, cx);
+        self.notice = None;
+        match act {
+            "preview" => self.preview = Some(bytes(&payload()?)),
+            "test" => {
+                let matched = Matcher::new(&mode, &pattern)
+                    .map_err(|_| ())?
+                    .find(self.val(SAMPLE, cx).as_bytes());
+                self.preview = matched.map(|m| {
+                    format!(
+                        "RX {}..{} → TX {}",
+                        m.start,
+                        m.end,
+                        bytes(&c.compile().unwrap_or_default())
+                    )
+                });
+                if self.preview.is_none() {
+                    self.notice = Some(("未命中", "No match"));
+                } else {
+                    payload()?;
+                }
+            }
+            "save" => {
+                if c.name.is_empty() {
+                    return Err(());
+                }
+                payload()?;
+                if let Some(old) = lib
+                    .commands
+                    .iter_mut()
+                    .find(|x| x.name == c.name && x.group == c.group)
+                {
+                    *old = Command {
+                        id: old.id.clone(),
+                        revision: old.revision.saturating_add(1),
+                        ..c
+                    };
+                } else {
+                    lib.commands.push(Command {
+                        id: id(),
+                        revision: 1,
+                        ..c
+                    });
+                }
+                self.save(lib);
+            }
+            "rule" => {
+                if c.name.is_empty() {
+                    return Err(());
+                }
+                let mut r = Rule {
+                    id: id(),
+                    revision: 1,
+                    name: c.name.clone(),
+                    group: c.group.clone(),
+                    enabled: true,
+                    mode,
+                    pattern,
+                    reply: payload()?,
+                    delay_ms: self.num(TIME, cx)?,
+                    cooldown_ms: self.num(COOL, cx)?,
+                    max_hits: self.num(LIMIT, cx)?,
+                };
+                if let Some(old) = lib
+                    .rules
+                    .iter_mut()
+                    .find(|x| x.name == r.name && x.group == r.group)
+                {
+                    r.id = old.id.clone();
+                    r.enabled = old.enabled;
+                    r.revision = old.revision.saturating_add(1);
+                    *old = r;
+                } else {
+                    lib.rules.push(r);
+                }
+                self.save(lib);
+            }
+            "seq" => {
+                let name = self.val(SEQ, cx).trim().to_owned();
+                if name.is_empty() {
+                    return Err(());
+                }
+                compile_sequence(&self.steps).map_err(|_| ())?;
+                if let Some(old) = lib
+                    .sequences
+                    .iter_mut()
+                    .find(|x| x.name == name && x.group == c.group)
+                {
+                    old.steps = self.steps.clone();
+                    old.revision = old.revision.saturating_add(1);
+                } else {
+                    lib.sequences.push(Sequence {
+                        id: id(),
+                        revision: 1,
+                        group: c.group,
+                        name,
+                        steps: self.steps.clone(),
+                    });
+                }
+                self.save(lib);
+            }
+            "clear" => {
+                self.steps.clear();
+                self.selected = None;
+                self.dirty = true;
+            }
+            "lines" => {
+                let step = self.num(INTERVAL, cx)?;
+                let mut list = vec![];
+                for line in c.body.lines().filter(|x| !x.is_empty()) {
+                    if !list.is_empty() {
+                        list.push(Step::Wait(step))
+                    }
+                    list.push(Step::Send(
+                        Command {
+                            body: line.into(),
+                            ..c.clone()
+                        }
+                        .compile()
+                        .map_err(|_| ())?,
+                    ));
+                }
+                compile_sequence(&list).map_err(|_| ())?;
+                self.steps = list;
+                self.selected = None;
+                self.section = 1;
+                self.dirty = true;
+            }
+            "send" | "wait" | "expect" | "label" | "repeat" | "replace" => {
+                let replacing = act == "replace";
+                let act = if replacing {
+                    match self.steps.get(self.selected.ok_or(())?).ok_or(())? {
+                        Step::Send(_) => "send",
+                        Step::Wait(_) => "wait",
+                        Step::Expect { .. } => "expect",
+                        Step::Label(_) => "label",
+                        Step::Repeat { .. } => "repeat",
+                    }
+                } else {
+                    act
+                };
+                if !replacing && self.steps.len() >= 256 {
+                    return Err(());
+                }
+                let step = match act {
+                    "send" => Step::Send(payload()?),
+                    "wait" => Step::Wait(self.num(TIME, cx)?),
+                    "expect" => Step::Expect {
+                        mode,
+                        pattern,
+                        timeout_ms: self.num(TIME, cx)?,
+                    },
+                    "label" => Step::Label(pattern),
+                    _ => Step::Repeat {
+                        label: pattern,
+                        total: self.num(COUNT, cx)?.try_into().map_err(|_| ())?,
+                    },
+                };
+                if replacing {
+                    self.steps[self.selected.take().ok_or(())?] = step;
+                } else {
+                    self.steps.push(step);
+                    self.selected = None;
+                }
+                self.dirty = true;
+            }
+            "new" => {
+                self.load_cmd(Command::default(), w, cx);
+                self.dirty = false;
+            }
+            _ => return Err(()),
+        }
+        Ok(())
+    }
+}
+
+fn field(ws: &Workspace, i: usize, label: &'static str) -> Div {
+    let d = col().flex_1().min_w(px(MS)).child(label);
+    if matches!(i, INTERVAL | COUNT | TIME | COOL | LIMIT) {
+        d.child(
+            NumberInput::new(&ws.f[i])
+                .h(px(control::FORM))
+                .accessibility_label(label)
+                .stepper(false),
+        )
+    } else {
+        d.child(regular_input(&ws.f[i]).aria_label(label).w_full())
+    }
+}
+fn pick(ws: &Workspace, i: usize, label: &'static str, cx: &mut Ctx<'_>) -> Div {
+    let opts = [FORMAT, ENCODING, EOL, SUM, MATCH][i];
+    col().flex_1().min_w(px(MS)).child(label).child(select(
+        format!("auto-choice-{i}"),
+        label,
+        "",
+        Some(ws.choice[i]),
+        opts.iter()
+            .enumerate()
+            .map(|(n, v)| (n, v.to_string()))
+            .collect(),
+        move |app, v, _, cx| {
+            let ws = app.toolbox.automation.as_mut().unwrap();
+            ws.choice[i] = v;
+            ws.preview = None;
+            ws.dirty = true;
+            ws.notice = None;
+            cx.notify()
+        },
+        cx,
+    ))
+}
+fn action(id: &'static str, label: &'static str, cx: &mut Ctx<'_>) -> Button {
+    regular_button(Button::new(format!("auto-{id}")))
+        .outline()
+        .label(label)
+        .on_click(cx.listener(move |app, _, w, cx| {
+            let ws = app.toolbox.automation.as_mut().unwrap();
+            if ws.edit(id, w, cx).is_err() {
+                ws.preview = None;
+                ws.notice = Some(("参数无效", "Invalid parameters"))
+            }
+            cx.notify()
+        }))
+}
+fn run(app: &mut JanusApp, once: bool, cx: &App) -> Result<(), ()> {
+    let ws = app.toolbox.automation.as_ref().ok_or(())?;
+    let key = ws.key.ok_or(())?;
+    let needs_rx = !once
+        && (ws.section == 2
+            || (ws.section == 1 && ws.steps.iter().any(|s| matches!(s, Step::Expect { .. }))));
+    let (mut req, rx) = if needs_rx {
+        ws.routes(app, cx).ok_or(())?
+    } else {
+        let (req, _) = app.devices_ui.automation_routes(key, cx).ok_or(())?;
+        let route = req.route.clone();
+        (req, route)
+    };
+    let now = Instant::now();
+    let result = if once {
+        let data = ws.command(cx).compile().map_err(|_| ())?;
+        app.service
+            .automation_sequence(key, req, rx, &[Step::Send(data)], now)
+    } else {
+        match ws.section {
+            0 => {
+                req.payload = ws.command(cx).compile().map_err(|_| ())?.into();
+                let count = ws.num(COUNT, cx)?;
+                app.service.automation_start(
+                    key,
+                    req,
+                    Duration::from_millis(ws.num(INTERVAL, cx)?),
+                    (count > 0).then_some(count),
+                    ws.immediate,
+                    now,
+                )
+            }
+            1 => app
+                .service
+                .automation_sequence(key, req, rx, &ws.steps, now),
+            2 => {
+                let rules = ws
+                    .library
+                    .rules
+                    .iter()
+                    .filter(|r| r.enabled)
+                    .map(ReplyRule::from)
+                    .collect::<Vec<_>>();
+                app.service.automation_reply(key, req, rx, &rules, now)
+            }
+            _ => return Err(()),
+        }
+    };
+    result.map(|_| ()).map_err(|_| ())
+}
+fn start_button(once: bool, disabled: bool, en: bool, cx: &mut Ctx<'_>) -> Button {
+    let b = regular_button(Button::new(if once { "auto-once" } else { "auto-run" }));
+    let b = if once {
+        b.outline().label(tr(en, "发送", "Send"))
+    } else {
+        b.primary().label(tr(en, "运行", "Run"))
+    };
+    b.disabled(disabled)
+        .on_click(cx.listener(move |app, _, _, cx| {
+            let err = run(app, once, cx).is_err();
+            app.toolbox.automation.as_mut().unwrap().notice =
+                err.then_some(("无法启动", "Could not start"));
+            cx.notify()
+        }))
+}
+fn toolbar(ctx: &PageContext<'_>, ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
+    let devices = crate::Route::ALL
+        .into_iter()
+        .filter(|x| x.is_device())
+        .flat_map(|r| ctx.devices_ui.recordable_tabs(r.key(), ctx.language))
+        .filter_map(|(id, label)| Some((ctx.service.session_key(id)?, label)))
+        .collect();
+    let target = tr(en, "设备", "Device");
+    let mut row = line().child(div().min_w(px(MS)).flex_1().child(select(
+        "auto-target",
+        target,
+        target,
+        ws.key,
+        devices,
+        |app, key, _, cx| {
+            let ws = app.toolbox.automation.as_mut().unwrap();
+            ws.key = Some(key);
+            ws.rx = None;
+            ws.notice = None;
+            cx.notify()
+        },
+        cx,
+    )));
+    let routes = ws.key.and_then(|k| ctx.devices_ui.automation_routes(k, cx));
+    let mut rx_ready = false;
+    if let Some((req, options)) = &routes {
+        if req.route != Wire::Default {
+            row = row.child(
+                div()
+                    .flex_1()
+                    .min_w(px(MS))
+                    .truncate()
+                    .child(format!("TX {}", route_label(&req.route))),
+            );
+        }
+        let chosen = chosen_rx(ws.rx.as_ref(), options);
+        rx_ready = chosen.is_some();
+        if req.route != Wire::Default {
+            row = row.child(
+                div().min_w(px(MS)).flex_1().child(select(
+                    "auto-rx",
+                    "RX",
+                    "RX",
+                    chosen,
+                    options
+                        .iter()
+                        .map(|r| (r.clone(), route_label(r)))
+                        .collect(),
+                    |app, v, _, cx| {
+                        app.toolbox.automation.as_mut().unwrap().rx = Some(v);
+                        cx.notify()
+                    },
+                    cx,
+                )),
+            );
+        }
+    }
+    let mut buttons = line().justify_end();
+    let snap = ws
+        .key
+        .and_then(|k| Some((k, ctx.service.automation_snapshot(k)?)))
+        .filter(|(_, s)| active(s.state));
+    if let Some((key, s)) = snap {
+        let id = s.id;
+        if ws.section != 3 {
+            let paused = s.state == State::Paused;
+            buttons = buttons.child(
+                regular_button(Button::new("auto-pause"))
+                    .outline()
+                    .label(if paused {
+                        tr(en, "继续", "Resume")
+                    } else {
+                        tr(en, "暂停", "Pause")
+                    })
+                    .disabled(s.state == State::Stopping)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if paused {
+                            app.service.automation_resume(key, id, Instant::now());
+                        } else {
+                            app.service.automation_pause(key, id, Instant::now());
+                        }
+                        cx.notify()
+                    })),
+            );
+        }
+        buttons = buttons.child(
+            regular_button(Button::new("auto-stop"))
+                .outline()
+                .label(tr(en, "停止", "Stop"))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.service.automation_stop(key, id, Instant::now());
+                    app.toolbox.automation.as_mut().unwrap().notice = None;
+                    cx.notify()
+                })),
+        );
+    } else if ws.section != 3 {
+        if ws.section == 1 {
+            buttons = buttons.child(start_button(true, routes.is_none(), en, cx))
+        }
+        let unavailable = match ws.section {
+            1 => {
+                ws.steps.is_empty()
+                    || (!rx_ready && ws.steps.iter().any(|s| matches!(s, Step::Expect { .. })))
+            }
+            2 => !rx_ready || !ws.library.rules.iter().any(|r| r.enabled),
+            _ => false,
+        };
+        buttons = buttons.child(start_button(false, routes.is_none() || unavailable, en, cx));
+    }
+    row.child(buttons)
+}
+
+fn directory(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
+    let query = ws.val(QUERY, cx).to_lowercase();
+    let mut d = col().child(field(ws, QUERY, tr(en, "搜索", "Search")));
+    let entries = ws
+        .library
+        .commands
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (0, i, &c.group, &c.name))
+        .chain(
+            ws.library
+                .sequences
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (1, i, &c.group, &c.name)),
+        )
+        .chain(
+            ws.library
+                .rules
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (2, i, &c.group, &c.name)),
+        );
+    for (kind, i, g, name) in entries {
+        let caption = if g.is_empty() {
+            name.clone()
+        } else {
+            format!("{g} / {name}")
+        };
+        if (kind == 2) != (ws.section == 2) || !caption.to_lowercase().contains(&query) {
+            continue;
+        }
+        let mut row = line().child(
+            regular_button(Button::new(format!("auto-item-{kind}-{i}")))
+                .outline()
+                .label(caption)
+                .on_click(cx.listener(move |app, _, w, cx| {
+                    let ws = app.toolbox.automation.as_mut().unwrap();
+                    ws.preview = None;
+                    ws.notice = None;
+                    match kind {
+                        0 => ws.load_cmd(ws.library.commands[i].clone(), w, cx),
+                        1 => {
+                            let s = ws.library.sequences[i].clone();
+                            ws.section = 1;
+                            ws.steps = s.steps;
+                            ws.selected = None;
+                            ws.dirty = true;
+                            for (k, v) in [(SEQ, s.name), (GROUP, s.group)] {
+                                ws.f[k].update(cx, |s, cx| s.set_value(v, w, cx));
+                            }
+                        }
+                        _ => {
+                            let r = ws.library.rules[i].clone();
+                            ws.load_cmd(
+                                Command {
+                                    name: r.name,
+                                    group: r.group,
+                                    format: "HEX".into(),
+                                    body: bytes(&r.reply),
+                                    ..Default::default()
+                                },
+                                w,
+                                cx,
+                            );
+                            ws.choice[4] = MATCH
+                                .iter()
+                                .position(|s| s.eq_ignore_ascii_case(&r.mode))
+                                .unwrap_or(0);
+                            for (k, v) in [
+                                (PATTERN, r.pattern),
+                                (TIME, r.delay_ms.to_string()),
+                                (COOL, r.cooldown_ms.to_string()),
+                                (LIMIT, r.max_hits.to_string()),
+                            ] {
+                                ws.f[k].update(cx, |s, cx| s.set_value(v, w, cx));
+                            }
+                        }
+                    }
+                    cx.notify()
+                })),
+        );
+        if kind == 2 {
+            row = row.child(
+                Checkbox::new(format!("auto-enable-{i}"))
+                    .checked(ws.library.rules[i].enabled)
+                    .on_change(cx.listener(move |app, on: &bool, _, cx| {
+                        let ws = app.toolbox.automation.as_mut().unwrap();
+                        let mut lib = ws.library.clone();
+                        lib.rules[i].enabled = *on;
+                        lib.rules[i].revision += 1;
+                        ws.save(lib);
+                        cx.notify()
+                    })),
+            );
+        }
+        d = d.child(row.child(moves(kind, i, en, cx)));
+    }
+    d
+}
+fn moves(kind: usize, i: usize, en: bool, cx: &mut Ctx<'_>) -> Div {
+    let mut d = line();
+    for (act, label) in [
+        tr(en, "上移", "Up"),
+        tr(en, "下移", "Down"),
+        tr(en, "删除", "Delete"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if kind < 2 && act != 2 {
+            continue;
+        }
+        d = d.child(
+            regular_button(Button::new(format!("auto-order-{kind}-{i}-{act}")))
+                .outline()
+                .label(label)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    fn apply<T>(v: &mut Vec<T>, i: usize, a: usize) {
+                        if i < v.len() {
+                            match a {
+                                0 if i > 0 => v.swap(i, i - 1),
+                                1 if i + 1 < v.len() => v.swap(i, i + 1),
+                                2 => {
+                                    v.remove(i);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    let ws = app.toolbox.automation.as_mut().unwrap();
+                    if kind == 3 {
+                        apply(&mut ws.steps, i, act);
+                        ws.selected = None;
+                        ws.dirty = true
+                    } else {
+                        let mut lib = ws.library.clone();
+                        match kind {
+                            0 => apply(&mut lib.commands, i, act),
+                            1 => apply(&mut lib.sequences, i, act),
+                            _ => apply(&mut lib.rules, i, act),
+                        }
+                        ws.save(lib);
+                    }
+                    cx.notify()
+                })),
+        );
+    }
+    d
+}
+fn sequence(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
+    let mut d = col()
+        .child(
+            line()
+                .child(field(ws, SEQ, tr(en, "序列", "Sequence")))
+                .child(field(
+                    ws,
+                    TIME,
+                    tr(en, "等待 / 超时 (ms)", "Wait / timeout (ms)"),
+                ))
+                .child(field(ws, COUNT, tr(en, "次数", "Count"))),
+        )
+        .child(
+            line()
+                .child(pick(ws, 4, tr(en, "匹配", "Match"), cx))
+                .child(field(ws, PATTERN, tr(en, "模式 / 标签", "Pattern / label"))),
+        )
+        .child(
+            line()
+                .justify_end()
+                .child(action("send", tr(en, "添加命令", "Add command"), cx))
+                .child(action("wait", tr(en, "等待", "Wait"), cx))
+                .child(action("expect", tr(en, "等待接收", "Expect"), cx))
+                .child(action("label", tr(en, "标签", "Label"), cx))
+                .child(action("repeat", tr(en, "循环", "Repeat"), cx)),
+        );
+    for (i, s) in ws.steps.iter().enumerate() {
+        let caption = match s {
+            Step::Send(b) => format!("TX {}", bytes(&b[..b.len().min(32)])),
+            Step::Wait(n) => format!("{n} ms"),
+            Step::Expect {
+                mode,
+                pattern,
+                timeout_ms,
+            } => format!("RX {mode} {pattern} · {timeout_ms} ms"),
+            Step::Label(l) => l.clone(),
+            Step::Repeat { label, total } => format!("{label} × {total}"),
+        };
+        d = d.child(
+            line()
+                .child(
+                    regular_button(Button::new(("auto-step", i)))
+                        .ghost()
+                        .label(format!("{}. {caption}", i + 1))
+                        .on_click(cx.listener(move |app, _, w, cx| {
+                            app.toolbox
+                                .automation
+                                .as_mut()
+                                .unwrap()
+                                .select_step(i, w, cx);
+                            cx.notify()
+                        })),
+                )
+                .child(moves(3, i, en, cx)),
+        );
+    }
+    d.child(
+        line()
+            .justify_end()
+            .when(ws.selected.is_some(), |row| {
+                row.child(action("replace", tr(en, "更新步骤", "Update step"), cx))
+            })
+            .child(action("clear", tr(en, "清空", "Clear"), cx))
+            .child(action("seq", tr(en, "保存序列", "Save sequence"), cx)),
+    )
+}
+pub(super) fn view(ctx: &PageContext<'_>, area: f32, t: Tokens, en: bool, cx: &mut Ctx<'_>) -> Div {
+    let ws = ctx.toolbox.automation.as_ref().unwrap();
+    let grid = Grid::new(area, Columns::Twelve);
+    let wide = grid.span(3) >= MS + control::FORM * 2.;
+    let mut nav = if wide { col() } else { line() };
+    for (i, title) in [
+        tr(en, "定时发送", "Timer"),
+        tr(en, "命令与序列", "Commands & sequences"),
+        tr(en, "自动回复", "Auto-reply"),
+        "Lua",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if i == 3 && !lua::available() {
+            continue;
+        }
+        let b = regular_button(Button::new(format!("auto-section-{i}"))).label(title);
+        nav = nav.child(
+            if ws.section == i {
+                b.primary()
+            } else {
+                b.outline()
+            }
+            .on_click(cx.listener(move |app, _, _, cx| {
+                let ws = app.toolbox.automation.as_mut().unwrap();
+                ws.section = i;
+                ws.notice = None;
+                ws.preview = None;
+                cx.notify()
+            })),
+        );
+    }
+    let top = toolbar(ctx, ws, en, cx);
+    let page = col().child(top);
+    let layout = |content: Div| {
+        if wide {
+            page.child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(grid.gutter()))
+                    .child(div().w(px(grid.span(3))).child(nav))
+                    .child(content.flex_1()),
+            )
+        } else {
+            page.child(nav).child(content)
+        }
+    };
+    if ws.section == 3 {
+        return layout(lua::view(
+            ctx,
+            if wide { grid.span(9) } else { area },
+            t,
+            en,
+            cx,
+        ));
+    }
+    let mut body = col();
+    if ws.section != 0 {
+        body = body.child(
+            line()
+                .child(field(ws, GROUP, tr(en, "分组", "Group")))
+                .child(field(ws, NAME, tr(en, "名称", "Name"))),
+        );
+    }
+    body = body
+        .child(
+            line()
+                .child(pick(ws, 0, tr(en, "格式", "Format"), cx))
+                .child(pick(ws, 1, tr(en, "编码", "Encoding"), cx))
+                .child(pick(ws, 2, tr(en, "行尾", "EOL"), cx))
+                .child(pick(ws, 3, tr(en, "校验", "Checksum"), cx)),
+        )
+        .child(
+            gpui_kit::component::input::Textarea::new(&ws.body)
+                .aria_label(tr(en, "发送内容", "Payload"))
+                .min_h(px(control::FORM * 2.))
+                .w_full(),
+        );
+    let mut actions = line()
+        .justify_end()
+        .child(action("preview", tr(en, "预览", "Preview"), cx));
+    if ws.section == 0 {
+        body = body.child(
+            line()
+                .child(field(ws, INTERVAL, tr(en, "间隔 (ms)", "Interval (ms)")))
+                .child(field(
+                    ws,
+                    COUNT,
+                    tr(en, "次数（0 不限）", "Count (0 unlimited)"),
+                ))
+                .child(
+                    Checkbox::new("auto-immediate")
+                        .label(tr(en, "立即发送", "Immediate"))
+                        .checked(ws.immediate)
+                        .on_change(cx.listener(|app, v: &bool, _, cx| {
+                            app.toolbox.automation.as_mut().unwrap().immediate = *v;
+                            cx.notify()
+                        })),
+                ),
+        );
+        actions = actions.child(action(
+            "lines",
+            tr(en, "按行生成序列", "Split into steps"),
+            cx,
+        ));
+    } else if ws.section == 1 {
+        actions = actions
+            .child(action("new", tr(en, "新建", "New"), cx))
+            .child(action("save", tr(en, "保存命令", "Save command"), cx));
+    } else {
+        body = body
+            .child(
+                line()
+                    .child(pick(ws, 4, tr(en, "匹配", "Match"), cx))
+                    .child(field(ws, PATTERN, tr(en, "模式", "Pattern")))
+                    .child(field(ws, SAMPLE, tr(en, "测试文本", "Test text"))),
+            )
+            .child(
+                line()
+                    .child(field(ws, TIME, tr(en, "延时 (ms)", "Delay (ms)")))
+                    .child(field(ws, COOL, tr(en, "冷却 (ms)", "Cooldown (ms)")))
+                    .child(field(
+                        ws,
+                        LIMIT,
+                        tr(en, "上限（0 不限）", "Limit (0 unlimited)"),
+                    )),
+            );
+        actions = actions
+            .child(action("test", tr(en, "测试", "Test"), cx))
+            .child(action("rule", tr(en, "保存规则", "Save rule"), cx));
+    }
+    body = body.child(actions);
+    if let Some(s) = &ws.preview {
+        body = body.child(div().truncate().child(s.clone()));
+    }
+    let mut main = col().child(card(&t, None, body.into_any_element()));
+    if ws.section == 1 {
+        main = main.child(card(&t, None, sequence(ws, en, cx).into_any_element()));
+    }
+    if ws.section == 0 {
+        return layout(main);
+    }
+
+    let list = card(
+        &t,
+        Some(
+            if ws.section == 1 {
+                tr(en, "命令库", "Library")
+            } else {
+                tr(en, "规则", "Rules")
+            }
+            .into(),
+        ),
+        directory(ws, en, cx).into_any_element(),
+    );
+    if wide {
+        layout(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(grid.gutter()))
+                .child(div().w(px(grid.span(5))).child(list))
+                .child(main.flex_1()),
+        )
+    } else {
+        layout(col().child(list).child(main))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Automation, Command, ENCODING, EOL, FORMAT, Hex, SUM, Toolbox, Wire, chosen_rx};
+    #[test]
+    fn rx_route_never_switches_to_another_subscription() {
+        let first = Wire::Topic("sensor/first".into());
+        let second = Wire::Topic("sensor/second".into());
+        assert_eq!(chosen_rx(None, &[]), None);
+        assert_eq!(chosen_rx(None, &[Wire::Default]), Some(Wire::Default));
+        assert_eq!(chosen_rx(None, &[first.clone(), second.clone()]), None);
+        assert_eq!(chosen_rx(Some(&first), std::slice::from_ref(&second)), None);
+        assert_eq!(
+            chosen_rx(Some(&second), &[first, second.clone()]),
+            Some(second)
+        );
+    }
+    #[test]
+    fn editor_options_compile_and_reject_odd_hex() {
+        for format in FORMAT {
+            for encoding in ENCODING {
+                for eol in EOL {
+                    for checksum in SUM {
+                        let c = Command {
+                            body: "0ABC".into(),
+                            format: format.to_string(),
+                            encoding: encoding.to_string(),
+                            eol: eol.to_string(),
+                            checksum: checksum.to_string(),
+                            ..Default::default()
+                        };
+                        let data = c.compile().unwrap();
+                        if *format == "HEX" {
+                            assert!(data.starts_with(&[10, 188]));
+                            assert!(
+                                Command {
+                                    body: "ABC".into(),
+                                    ..c
+                                }
+                                .compile()
+                                .is_err()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn automation_tab_is_singleton_and_survives_scope_switch() {
+        let mut tb = Toolbox::default();
+        tb.remember_tab(Automation);
+        tb.remember_tab(Automation);
+        tb.remember_tab(Hex);
+        tb.activate(Hex);
+        let old = tb.scope_tab(Automation as u64);
+        assert_eq!(tb.tabs(true).selected, Some(Automation as u64));
+        assert_eq!(tb.open_tabs, vec![Automation, Hex]);
+        tb.restore_tab(old);
+        assert_eq!(tb.active, Hex);
+    }
+}

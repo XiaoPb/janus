@@ -51,6 +51,13 @@ impl GattSession {
         }
     }
 
+    pub(super) fn automation_sources(&self) -> Vec<janus_services::Route> {
+        self.channels
+            .iter()
+            .filter(|c| c.notify)
+            .map(|c| c.path.into())
+            .collect()
+    }
     pub(super) fn writable(&self, path: Path) -> bool {
         self.channels
             .iter()

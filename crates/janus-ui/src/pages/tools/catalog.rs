@@ -31,6 +31,7 @@ pub(super) fn glyph_id(tool: Tool) -> IconId {
         Factory => IconId::Factory,
         Loopback => IconId::Loopback,
         Batch => IconId::Terminal,
+        Automation => IconId::Queue,
         Catalog => IconId::Tools,
         DeviceCatalog => IconId::Connection,
     }
@@ -385,11 +386,11 @@ pub(super) fn directory(
 const DEVICE_GATEWAY: usize = CATALOG.len();
 fn directory_order(device: bool, hardware: bool) -> &'static [usize] {
     if hardware {
-        &[0, 1, 2, 3, 4, 7, 10]
+        &[0, 1, 2, 3, 4, 7, 10, 12]
     } else if device {
         &[7, 10, 8, 9, 5, 11, 6]
     } else {
-        &[0, 1, 2, 3, 4, DEVICE_GATEWAY]
+        &[0, 1, 2, 3, 4, 12, DEVICE_GATEWAY]
     }
 }
 #[cfg(test)]
@@ -412,7 +413,7 @@ mod layout_tests {
     }
     #[test]
     fn device_demos_are_only_available_in_mock_mode() {
-        assert_eq!(directory_order(false, true), &[0, 1, 2, 3, 4, 7, 10]);
+        assert_eq!(directory_order(false, true), &[0, 1, 2, 3, 4, 7, 10, 12]);
         assert_eq!(directory_order(true, true), directory_order(false, true));
         assert!(directory_order(false, false).contains(&super::CATALOG.len()));
         assert!(directory_order(true, false).contains(&7));

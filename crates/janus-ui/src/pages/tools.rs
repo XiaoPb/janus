@@ -1,4 +1,5 @@
 //! Pinned tool catalog and independent, movable tool tabs.
+mod automation;
 mod baud;
 const RESULT_TEXT: f32 = 15.;
 mod catalog;
@@ -47,9 +48,10 @@ enum Tool {
     Factory,
     Loopback,
     Batch,
+    Automation,
 }
 use Tool::*;
-const CATALOG: [(Tool, &str, &str); 12] = [
+const CATALOG: [(Tool, &str, &str); 13] = [
     (Hex, "HEX 转换", "UTF-8 文本与十六进制互转"),
     (Crc, "CRC 校验", "CRC-16/MODBUS · 低字节先发"),
     (Rate, "波特率计算", "时钟、有效分频与目标偏差"),
@@ -62,6 +64,7 @@ const CATALOG: [(Tool, &str, &str); 12] = [
     (Loopback, "回环测试", "RTT 与丢包示例 · 未接入"),
     (Goodix, "Goodix 升级", "Goodix 双区固件"),
     (Batch, "批量命令", "有限循环预览 · 未接入"),
+    (Automation, "自动化", ""),
 ];
 impl Tool {
     fn modes(self) -> &'static [(Operation, &'static str, &'static str)] {
@@ -96,6 +99,7 @@ pub struct Toolbox {
     tick: Option<Task<()>>,
     jobs: MockJobs,
     ota: ota::Pages,
+    automation: Option<automation::Workspace>,
     sim: simulation::Sim,
     segment: Option<Segment>,
     frame: Option<usize>,
@@ -197,7 +201,7 @@ impl Toolbox {
             || (!mock
                 && !matches!(
                     self.active,
-                    Hex | Crc | Rate | Timer | Codec | Record | Ota | Goodix
+                    Hex | Crc | Rate | Timer | Codec | Record | Ota | Goodix | Automation
                 ))
         {
             return if en {
@@ -267,6 +271,10 @@ impl Toolbox {
         self.remember_tab(tool);
         self.modes_by_tool.entry(tool).or_insert(mode);
         self.activate(tool);
+        if tool == Automation {
+            self.automation
+                .get_or_insert_with(|| automation::Workspace::new(window, cx));
+        }
         if tool == Goodix {
             self.ota.init_address(window, cx);
         }
@@ -500,7 +508,7 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
         || (hardware
             && !matches!(
                 tb.active,
-                Hex | Crc | Rate | Timer | Codec | Record | Ota | Goodix
+                Hex | Crc | Rate | Timer | Codec | Record | Ota | Goodix | Automation
             ))
     {
         return catalog::directory(
@@ -727,6 +735,7 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
         Batch => {
             body = measurements::batch(t, en).child(simulation_controls(en, tb, t, cx));
         }
+        Automation => return automation::view(context, area, *t, en, cx).into_any_element(),
         Ota | Goodix => {
             return page
                 .child(ota::view(context, area, *t, cx))

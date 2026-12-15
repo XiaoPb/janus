@@ -1164,6 +1164,7 @@ pub(in super::super) fn session(
                 )),
         );
     let publish_actions = row()
+        .child(super::super::automation_button(s, false, en, cx))
         .flex_shrink_0()
         .justify_end()
         .child(crate::ui::regular_button(action(

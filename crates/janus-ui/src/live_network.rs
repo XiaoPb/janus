@@ -399,6 +399,39 @@ impl Link {
 }
 
 impl DeviceWorkspace {
+    pub(crate) fn automation_routes(
+        &self,
+        key: SessionKey,
+        cx: &gpui_kit::App,
+    ) -> Option<(SendRequest, Vec<janus_services::Route>)> {
+        use janus_services::Route as R;
+        let s = self
+            .mock
+            .sessions
+            .get(&key.session_id)
+            .filter(|s| s.hardware && s.online && s.epoch == key.epoch)?;
+        let mut req = SendRequest::bytes(Vec::new());
+        if s.kind == "uart" {
+            return Some((req, vec![R::Default]));
+        }
+        let link = s.network.as_ref().filter(|l| l.key == key)?;
+        let topic = self.fields.get(&s.id)?.config.read(cx).value();
+        let (_, route, _, _) = link.repeat_destination(s.kind, &topic)?;
+        req.route = route;
+        let rx = match s.kind {
+            "mqtt" => link
+                .view
+                .snapshot
+                .subscriptions
+                .iter()
+                .cloned()
+                .map(R::Topic)
+                .collect(),
+            "ble" => link.gatt_session.as_ref()?.automation_sources(),
+            _ => vec![R::Default],
+        };
+        Some((req, rx))
+    }
     /// Empty asks L2 to generate DeviceNN. Use the exact session, never tab captions.
     pub(crate) fn recording_name(&self, key: SessionKey) -> &str {
         self.mock
