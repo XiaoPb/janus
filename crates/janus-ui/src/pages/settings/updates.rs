@@ -123,18 +123,19 @@ pub(super) fn panel(
     } else {
         w("检查更新", "Check for updates")
     };
+    let check = regular_button(Button::new("update-check"))
+        .label(check_label)
+        .outline()
+        .disabled(state.in_flight)
+        .on_click(cx.listener(|app, _, _, cx| start_check(app, cx)));
     let mut actions = div()
+        .max_w_full()
         .flex()
         .flex_wrap()
+        .flex_shrink_0()
         .items_center()
-        .gap(px(space::SM))
-        .child(
-            regular_button(Button::new("update-check"))
-                .label(check_label)
-                .outline()
-                .disabled(state.in_flight)
-                .on_click(cx.listener(|app, _, _, cx| start_check(app, cx))),
-        );
+        .justify_end()
+        .gap(px(space::SM));
     let result = match &state.result {
         Some(Ok(Check::Available { tag, url })) => {
             let url = url.clone();
@@ -191,8 +192,20 @@ pub(super) fn panel(
                     cx.notify();
                 })),
         ))
-        .children(result.map(|value| note(t, value)))
-        .child(actions)
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(space::SM))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .children(result.map(|value| note(t, value).whitespace_normal())),
+                )
+                .child(actions.child(check)),
+        )
         .children(state.checked_at.as_ref().map(|time| {
             note(
                 t,
