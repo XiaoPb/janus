@@ -1,0 +1,26 @@
+# 规格与方案
+
+这些文件保留设计依据和阶段边界，不能把计划自动视为交付。当前用法见 [页面地图](../screens/README.md)。图标以 Tabler 为准，早期资源与主题方案仅作对照。
+
+- [01 - Janus GPUI 重构：项目启动与目录布局](01-project-setup.md)
+- [07 - Janus GPUI 重构：图标与资源方案](07-icons-assets.md)
+- [08 - Janus GPUI 重构：多语言方案](08-i18n.md)
+- [09 - Janus GPUI 重构：绘图方案](09-chart.md)
+- [10 - Janus GPUI 重构：工具箱](10-tools.md)
+- [13 - Janus GPUI 重构：主题设计与命名](13-themes.md)
+- [17 · Janus 主题系统：执行计划与放行条件](17-theme-system-execution.md)
+- [Janus 功能图标决策与验收](18-tabler-icons.md)
+- [Janus MQTT 工作区实施计划 · MQTTX 布局](23-mqttx-workspace-execution.md)
+- [24 · Janus 设备协议实施与验收计划](24-protocol-stage-execution.md)
+- [GH3220 Notify 多功能实时绘图：评估与验收边界](25-gh3220-multifunction-plot.md)
+- [26 · 设备协议工作区、命令目录与逐功能 CSV 执行计划](26-yaml-protocol-workspace-execution.md)
+- [28 · 设备协议命令工作区 Schema](28-command-workspace-schema.md)
+- [29 · GH3220 命令执行与验收矩阵](29-gh3220-command-coverage.md)
+- [30 · GH RPC / GH3036 命令覆盖与验收顺序](30-gh-rpc-command-coverage.md)
+- [31 · 通用行协议的表单与保存契约](31-simple-protocols.md)
+- [32 - Janus OTA 接入与页面布局计划](32-ota-integration-plan.md)
+- [Janus 统一存储与应用日志](33-unified-storage-and-runtime-logging.md)
+- [绘图标签独立窗口](35-plot-detach.md)
+- [更新与反馈](36-updates-and-feedback.md)
+- [Janus 设备自动化执行计划](37-automation-execution-plan.md)
+- [Janus 正式 UI 文案白名单](ui-copy-whitelist.md)

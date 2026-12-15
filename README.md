@@ -1,24 +1,18 @@
 # Janus
 
-Janus 是用 Rust 与 GPUI Kit 构建的桌面调试工具。Windows 是已验证基线；macOS 与 Linux 见[跨平台桌面验收清单](docs/34-cross-platform-desktop.md)。普通启动使用真实设备和网络会话，支持串口、BLE 扫描与 GATT 通信、TCP 客户端和 MQTT。原型和计划中的其他能力以实际接入情况为准。
+Janus 是用 Rust 与 GPUI Kit 构建的桌面调试工具。Windows 是已验证基线；macOS 与 Linux 见[跨平台桌面验收清单](docs/upgrade/34-cross-platform-desktop.md)。普通启动使用真实设备和网络会话，支持串口、BLE 扫描与 GATT 通信、TCP 客户端和 MQTT。原型和计划中的其他能力以实际接入情况为准。
+
+[English](docs/readme/en.md) · [文档总索引](docs/README.md) · [项目地图](PROJECT_STRUCTURE.md) · [参与贡献](CONTRIBUTING.md)
 
 ## 从这里开始
 
-| 想了解什么 | 文档 |
-|---|---|
-| 产品目标、页面原型和分阶段验收 | [产品需求文档（PRD）](docs/prd/PRD.md) · [v3 · R5.4 原型图谱（R6 PRD 基线）](docs/prd/prototypes/janus-v3.html) |
-| 当前阻塞、开发顺序、哪些功能后做 | [实施计划](tasks/plan.md) · [分工、顺序与测试](tasks/execution/01-execution.md) |
-| 接下来改什么、怎样算通过 | [验收清单](tasks/todo.md) |
-| 主页、紧凑侧栏、调试会话和功能页 | [UI 布局](docs/design_prototype/ui.md) · [视觉与语言](docs/design_prototype/visual-system.md) |
-| 波形交互、CSV、采样与测量 | [绘图规格](docs/design_prototype/plot.md) |
-| 应用偏好、跨会话默认值与持久化 | [设置规格](docs/design_prototype/settings.md) |
-| 数据流、设备扩展与工具 | [架构](docs/design_prototype/architecture.md) · [传输与协议](docs/design_prototype/io.md) · [工具箱](docs/design_prototype/tools.md) |
-| 本机 MCP 的配置、权限与接入 | [MCP 规格](docs/design_prototype/mcp.md) |
-| 旧版迁移、安装与更新 | [迁移对照](docs/design_prototype/migration.md) · [发布](docs/design_prototype/release.md) |
+- [首次连接与记录](docs/guides/user-guide.md)：建立会话，选择协议，查看实时图表或导入 CSV。
+- [协议用法](docs/guides/protocol-usage.md)与[实时波形](docs/guides/realtime-waveforms.md)：先选帧格式，再绑定数据源。
+- [自动化操作](docs/guides/39-automation-user-guide.md)与[Lua 脚本规则](docs/guides/38-lua-automation-guide.md)：从离线预览开始。
+- [固件升级](docs/screens/ota/README.md)：区分 SMP 与 Goodix 镜像及验收步骤。
+- [架构](docs/architecture/overview.md) · [开发](docs/guides/development.md) · [测试](docs/guides/testing.md) · [版本与验收](docs/upgrade/README.md)
 
 ## 本地验证
-
-需求、原型和执行文档包含历史基线记录；本地 PRD、设计和执行资料被 Git 忽略，不随仓库检出。集成记录见[实施进度](tasks/execution/implementation-progress.md)。
 
 使用 Visual Studio 2022 的 C++ 桌面开发工具、Windows SDK 和可用的图形驱动。Rust 版本由 [rust-toolchain.toml](rust-toolchain.toml) 固定，依赖见 [Cargo.toml](Cargo.toml)。在仓库根目录用 Developer PowerShell 运行：
 
@@ -37,7 +31,7 @@ cargo run -p janus-ui --locked
 - TCP 页可输入目标 IPv4、IPv6 或主机名和端口。“本机回显测试”是独立入口，不限制真实连接。
 - MQTT 页可配置 Broker 地址及客户端 ID，默认 TLS，使用所选 PEM CA 验证服务器。明文 TCP 须显式选择，TLS 失败不回退。支持 MQTT 3.1.1 精确 Topic、QoS 0 与可选保留发布。
 
-[传输会话与订阅方式](docs/l0-sessions.md)记录了应用接口及限制。以下命令只渲染硬件页并执行本机 TCP 回显，不打开串口、不扫描 BLE、不连接公网。
+[传输会话与订阅方式](docs/architecture/l0-sessions.md)记录了应用接口及限制。以下命令只渲染硬件页并执行本机 TCP 回显，不打开串口、不扫描 BLE、不连接公网。
 
 ```powershell
 cargo run -p janus-ui --locked -- --smoke-hardware

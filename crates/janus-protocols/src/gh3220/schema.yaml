@@ -1,4 +1,4 @@
-# GH3220 · docs/26 §2.1, gh-uprotocol cmd.rs, ComBridge gh3220CommandSchema.ts and commands/gh3220.rs.
+# GH3220 · docs/specs/26-yaml-protocol-workspace-execution.md §2.1, gh-uprotocol cmd.rs, ComBridge gh3220CommandSchema.ts and commands/gh3220.rs.
 version: 1
 protocol: gh-uprotocol
 pages:

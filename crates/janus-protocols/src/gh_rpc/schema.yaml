@@ -1,5 +1,5 @@
 # GH3036 · ComBridge 1e49bcb. Wire keys are labels, never dispatch instructions.
-# gh-rpc/src/commands.rs; gh3036/manager.rs; Gh3036RpcList.tsx; docs/26 §2.2.
+# gh-rpc/src/commands.rs; gh3036/manager.rs; Gh3036RpcList.tsx; docs/specs/26-yaml-protocol-workspace-execution.md §2.2.
 version: 1
 protocol: gh-rpc
 pages:
