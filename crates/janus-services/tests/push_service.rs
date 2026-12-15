@@ -58,7 +58,79 @@ fn headless_tcp_dispatches_without_manual_pump() {
 }
 
 #[test]
+fn flat_terminal_tcp_preserves_bytes_utf8_and_replay_across_disconnect() {
+    use janus_services::{RecordingStatus, raw_replay::RawReplay, recording::terminal_directory};
+    for name in ["uart", "ble", "tcp", "mqtt"] {
+        assert_eq!(
+            terminal_directory(name).unwrap(),
+            std::env::current_exe()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("log")
+                .join(name)
+        );
+    }
+    assert!(terminal_directory("../data").is_none());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut app = AppService::new();
+    let id = app.connect_tcp(listener.local_addr().unwrap()).unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "janus-terminal-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let base = dir.join("tcp-test");
+    assert!(
+        app.start_terminal_recording(id, std::path::Path::new("relative"), true, true)
+            .is_err()
+    );
+    app.start_terminal_recording(id, &base, true, true).unwrap();
+    let bytes = b"start\nend\x00\xff";
+    peer.write_all(bytes).unwrap();
+    drop(peer);
+    let deadline = std::time::Instant::now() + WAIT;
+    while app.recording_status(id) != Some(RecordingStatus::Finished) {
+        app.pump();
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{:?}",
+            app.recording_status(id)
+        );
+        std::thread::yield_now();
+    }
+    let mut replay = RawReplay::open(&base.with_extension("dat")).unwrap();
+    let mut data = Vec::new();
+    while let Some(frame) = replay.next_frame().unwrap() {
+        assert_eq!(frame.direction, Direction::Rx);
+        data.extend(frame.bytes);
+    }
+    drop(replay);
+    assert_eq!(data, bytes);
+    assert!(
+        std::fs::read_to_string(base.with_extension("log"))
+            .unwrap()
+            .contains("start")
+    );
+    for ext in ["dat", "idx", "log"] {
+        std::fs::remove_file(base.with_extension(ext)).unwrap();
+    }
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
 fn mqtt_push_preserves_route_and_message_boundaries_in_bus_plot_and_capture() {
+    mqtt_capture(false);
+}
+#[test]
+fn flat_terminal_mqtt_retains_topic_boundaries() {
+    mqtt_capture(true);
+}
+fn mqtt_capture(flat: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let broker = std::thread::spawn(move || {
@@ -93,8 +165,13 @@ fn mqtt_push_preserves_route_and_message_boundaries_in_bus_plot_and_capture() {
             .unwrap()
             .as_nanos()
     ));
-    app.start_recording(key.session_id, &path, true, true)
-        .unwrap();
+    if flat {
+        app.start_terminal_recording(key.session_id, &path, true, true)
+            .unwrap();
+    } else {
+        app.start_recording(key.session_id, &path, true, true)
+            .unwrap();
+    }
     let app = app.into_background().unwrap();
     app.lock()
         .unwrap()
@@ -143,6 +220,24 @@ fn mqtt_push_preserves_route_and_message_boundaries_in_bus_plot_and_capture() {
         std::thread::yield_now();
     }
     drop(app);
+    if flat {
+        assert_eq!(
+            std::fs::read(path.with_extension("dat")).unwrap(),
+            b"x=2x=3!"
+        );
+        let routes = std::fs::read_to_string(path.with_extension("mqtt.tsv")).unwrap();
+        assert_eq!(routes.lines().count(), 5);
+        assert!(routes.contains("\tRx\t2\ttrue\ta"));
+        assert!(
+            std::fs::read_to_string(path.with_extension("log"))
+                .unwrap()
+                .contains("[a] x=3")
+        );
+        for ext in ["dat", "idx", "log", "mqtt.tsv"] {
+            std::fs::remove_file(path.with_extension(ext)).unwrap();
+        }
+        return;
+    }
     assert_eq!(std::fs::read(path.join("capture.bin")).unwrap(), b"x=2x=3!");
     let records = std::fs::read_to_string(path.join("mqtt.tsv")).unwrap();
     assert_eq!(records.lines().count(), 5);

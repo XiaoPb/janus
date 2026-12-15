@@ -63,8 +63,17 @@ fn line(index: &mut BufReader<File>) -> io::Result<Option<String>> {
 
 impl RawReplay {
     pub fn open(segment: &Path) -> io::Result<Self> {
-        let mut index = BufReader::new(File::open(segment.join("capture.idx"))?);
-        let data = File::open(segment.join("capture.bin"))?;
+        let (idx, data) = if segment
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("dat"))
+            && !segment.is_dir()
+        {
+            (segment.with_extension("idx"), segment.to_owned())
+        } else {
+            (segment.join("capture.idx"), segment.join("capture.bin"))
+        };
+        let mut index = BufReader::new(File::open(idx)?);
+        let data = File::open(data)?;
         let data_len = data.metadata()?.len();
         let header = line(&mut index)?.ok_or_else(invalid)?;
         let mut fields = header.split('\t');

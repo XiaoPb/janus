@@ -7,7 +7,15 @@
 use crate::{Direction, SessionKey};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+pub fn terminal_directory(transport: &str) -> Option<PathBuf> {
+    if !matches!(transport, "uart" | "ble" | "tcp" | "mqtt") {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.join("log").join(transport)).filter(|p| p.is_absolute())
+}
 
 struct Raw {
     data: BufWriter<File>,
@@ -46,11 +54,38 @@ impl RecordingSink {
         if !binary && !text {
             return Err(invalid("no recording format selected"));
         }
-        fs::create_dir(segment)?;
-        let open = |name: &str| File::create_new(segment.join(name)).map(BufWriter::new);
+        Self::create_files(segment, session, binary, text, false)
+    }
+
+    pub(crate) fn create_files(
+        segment: &Path,
+        session: SessionKey,
+        binary: bool,
+        text: bool,
+        flat: bool,
+    ) -> io::Result<Self> {
+        if flat {
+            for ext in ["dat", "idx", "log", "mqtt.tsv", "ble.tsv"] {
+                match fs::symlink_metadata(segment.with_extension(ext)) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                    Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+                }
+            }
+        } else {
+            fs::create_dir(segment)?;
+        }
+        let open = |name: &str, ext: &str| {
+            File::create_new(if flat {
+                segment.with_extension(ext)
+            } else {
+                segment.join(name)
+            })
+            .map(BufWriter::new)
+        };
         let raw = if binary {
-            let data = open("capture.bin")?;
-            let mut index = open("capture.idx")?;
+            let data = open("capture.bin", "dat")?;
+            let mut index = open("capture.idx", "idx")?;
             writeln!(
                 index,
                 "JANUS-IDX\t1\t{}\t{}",
@@ -67,7 +102,7 @@ impl RecordingSink {
             None
         };
         let text = if text {
-            Some(open("capture.txt")?)
+            Some(open("capture.txt", "log")?)
         } else {
             None
         };

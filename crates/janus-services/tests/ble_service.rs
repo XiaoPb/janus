@@ -647,6 +647,87 @@ fn csv_dir() -> std::path::PathBuf {
     std::fs::create_dir(&path).unwrap();
     path
 }
+#[test]
+fn ble_terminal_recording_saves_exact_bytes_text_and_notify_route() {
+    let root = csv_dir();
+    let log = root.join("log");
+    let ble = log.join("ble");
+    let prefix = ble.join("fixture-RX");
+    let mut app = AppService::new();
+    let (send, stream) = notify_binding(&mut app);
+    let id = stream.device_id;
+    let events = app.subscribe(EventFilter::all());
+    let wait_rx = |app: &mut AppService, count| {
+        let deadline = Instant::now() + WAIT;
+        let mut received = 0;
+        while received < count {
+            assert!(Instant::now() < deadline);
+            app.pump();
+            for event in events.try_iter() {
+                if let AppEvent::FrameReceived { device_id, frame } = event
+                    && device_id == id
+                {
+                    received += frame.raw.len();
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    };
+    send.send(b"before\n".to_vec()).unwrap();
+    wait_rx(&mut app, 7);
+    assert!(!log.exists());
+    assert!(app.recording_status(id).is_none());
+    app.start_terminal_recording(id, &prefix, true, true)
+        .unwrap();
+    send.send(b"alpha".to_vec()).unwrap();
+    send.send(b"42\n".to_vec()).unwrap();
+    wait_rx(&mut app, 8);
+    app.stop_recording(id).unwrap();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match app.recording_status(id).unwrap() {
+            janus_services::RecordingStatus::Finished => break,
+            janus_services::RecordingStatus::Failed(error) => panic!("{error}"),
+            _ => {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+    assert_eq!(
+        std::fs::read(prefix.with_extension("dat")).unwrap(),
+        b"alpha42\n"
+    );
+    let text = std::fs::read_to_string(prefix.with_extension("log")).unwrap();
+    assert!(
+        text.lines()
+            .any(|row| row.contains("\tRX\t") && row.ends_with("] alpha"))
+    );
+    assert!(
+        text.lines()
+            .any(|row| row.contains("\tRX\t") && row.ends_with("] 42\\n"))
+    );
+    assert!(!text.contains("before"));
+    let sidecar = std::fs::read_to_string(prefix.with_extension("ble.tsv")).unwrap();
+    let route = format!("\t{:032x}\t{:032x}", RX.service, RX.characteristic);
+    assert_eq!(
+        sidecar
+            .lines()
+            .skip(1)
+            .filter(|line| line.ends_with(&route))
+            .count(),
+        2
+    );
+    assert!(prefix.with_extension("idx").is_file());
+    app.disconnect(id).unwrap();
+    for extension in ["dat", "log", "ble.tsv", "idx"] {
+        std::fs::remove_file(prefix.with_extension(extension)).unwrap();
+    }
+    for dir in [&ble, &log, &root] {
+        std::fs::remove_dir(dir).unwrap();
+    }
+}
+
 fn await_csv(
     app: &AppService,
     b: janus_services::StreamBinding,

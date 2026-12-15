@@ -35,16 +35,38 @@ struct Progress {
 struct Capture {
     packet: DataPacket,
     message: Option<(String, bool)>,
+    gatt: Option<(u128, u128)>,
+}
+
+// Keep each transport packet visible immediately, including unterminated
+// payloads. Never mix UUID streams or lose bytes to a lossy UTF-8 replacement.
+fn ascii_payload(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if (b' '..=b'~').contains(&b) && b != b'\\' {
+            out.push(char::from(b));
+        } else {
+            out.extend(std::ascii::escape_default(b).map(char::from));
+        }
+    }
+    out
 }
 
 pub(crate) struct Recorder {
+    since: Option<Instant>,
     queue: Option<SyncSender<Capture>>,
     progress: Arc<Progress>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl Recorder {
-    pub fn start(path: &Path, key: SessionKey, binary: bool, text: bool) -> io::Result<Self> {
+    pub fn start(
+        path: &Path,
+        key: SessionKey,
+        binary: bool,
+        text: bool,
+        flat: bool,
+    ) -> io::Result<Self> {
         if !binary && !text {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -53,9 +75,11 @@ impl Recorder {
         }
         let path = path.to_owned();
         let started = Instant::now();
-        Self::spawn(CAPACITY, move |rx, progress| {
-            let parent_guard = if let Some(parent) = path.parent() {
-                if crate::SettingsStore::data_directory().is_some_and(|dir| parent.starts_with(dir))
+        let mut recorder = Self::spawn(CAPACITY, move |rx, progress| {
+            let _parent_guard = if let Some(parent) = path.parent() {
+                if flat
+                    || crate::SettingsStore::data_directory()
+                        .is_some_and(|dir| parent.starts_with(dir))
                 {
                     crate::protocol_csv::naming::create_recording_directory(parent)?
                 } else {
@@ -65,15 +89,20 @@ impl Recorder {
             } else {
                 Vec::new()
             };
-            let mut sink = RecordingSink::create(&path, key, binary, text)?;
-            drop(parent_guard);
+            let mut sink = RecordingSink::create_files(&path, key, binary, text, flat)?;
             progress.opened.store(true, Ordering::Release);
             // Separate L1 state: no pre-recording partial line can leak into
             // the segment, and plot rebinding cannot reset our decoder.
             let mut decoder = PlainTextProtocol::default();
             let mut ms = 0;
             let mut routes = None;
-            for Capture { packet, message } in rx {
+            let mut ble_routes = None;
+            for Capture {
+                packet,
+                message,
+                gatt,
+            } in rx
+            {
                 ms = ms.max(
                     packet
                         .timestamp
@@ -84,11 +113,37 @@ impl Recorder {
                 if !packet.payload.is_empty() {
                     sink.chunk(key, ms, direction, &packet.payload)?;
                 }
+                if let Some((service, characteristic)) = gatt.filter(|_| flat) {
+                    if ble_routes.is_none() {
+                        let mut file = std::fs::File::create_new(path.with_extension("ble.tsv"))?;
+                        writeln!(file, "ms\tdirection\tlength\tservice\tcharacteristic")?;
+                        ble_routes = Some(file);
+                    }
+                    writeln!(
+                        ble_routes.as_mut().unwrap(),
+                        "{ms}\t{direction:?}\t{}\t{service:032x}\t{characteristic:032x}",
+                        packet.payload.len()
+                    )?;
+                    if text {
+                        let payload = ascii_payload(&packet.payload);
+                        sink.line(
+                            key,
+                            ms,
+                            direction,
+                            &format!("[{service:032x}/{characteristic:032x}] {payload}"),
+                        )?;
+                    }
+                    continue;
+                }
                 if let Some((topic, retain)) = message {
                     // Sidecar includes empty messages. Escaped topic keeps TSV
                     // unambiguous without changing the v1 raw replay format.
                     if routes.is_none() {
-                        let mut file = std::fs::File::create_new(path.join("mqtt.tsv"))?;
+                        let mut file = std::fs::File::create_new(if flat {
+                            path.with_extension("mqtt.tsv")
+                        } else {
+                            path.join("mqtt.tsv")
+                        })?;
                         writeln!(file, "ms\tdirection\tlength\tretain\ttopic")?;
                         routes = Some(file);
                     }
@@ -98,7 +153,18 @@ impl Recorder {
                         packet.payload.len(),
                         topic.escape_default()
                     )?;
-                    if text {
+                    if flat && text {
+                        sink.line(
+                            key,
+                            ms,
+                            direction,
+                            &format!(
+                                "[{}] {}",
+                                topic.escape_default(),
+                                ascii_payload(&packet.payload)
+                            ),
+                        )?;
+                    } else if text {
                         for line in String::from_utf8_lossy(&packet.payload).lines() {
                             sink.line(
                                 key,
@@ -114,7 +180,9 @@ impl Recorder {
                     }
                     continue;
                 }
-                if text {
+                if flat && text {
+                    sink.line(key, ms, direction, &ascii_payload(&packet.payload))?;
+                } else if text {
                     let mut write =
                         |line: &str| sink.line(key, ms, direction, &line.replace('\r', "\\r"));
                     match direction {
@@ -135,8 +203,14 @@ impl Recorder {
             if let Some(line) = decoder.flush() {
                 sink.line(key, ms, Direction::Rx, &line.text.replace('\r', "\\r"))?
             }
-            sink.finish()
-        })
+            sink.finish()?;
+            for file in [routes, ble_routes].into_iter().flatten() {
+                file.sync_all()?;
+            }
+            Ok(())
+        })?;
+        recorder.since = flat.then_some(started);
+        Ok(recorder)
     }
 
     fn spawn(
@@ -159,6 +233,7 @@ impl Recorder {
             })?;
         Ok(Self {
             queue: Some(queue),
+            since: None,
             worker: Some(worker),
             progress,
         })
@@ -195,12 +270,20 @@ impl Recorder {
         }
     }
     pub fn offer(&mut self, packet: &DataPacket) {
+        self.offer_route(packet, None);
+    }
+    #[cfg(feature = "ble-native")]
+    pub fn offer_gatt(&mut self, packet: &DataPacket, service: u128, characteristic: u128) {
+        self.offer_route(packet, Some((service, characteristic)));
+    }
+    fn offer_route(&mut self, packet: &DataPacket, gatt: Option<(u128, u128)>) {
         if self.queue.is_none() || packet.payload.is_empty() {
             return;
         }
         self.enqueue(Capture {
             packet: packet.clone(),
             message: None,
+            gatt,
         });
     }
     pub fn offer_message(&mut self, packet: &crate::Packet) {
@@ -217,10 +300,17 @@ impl Recorder {
                 payload: packet.payload.to_vec(),
             },
             message: Some((topic.clone(), packet.retain)),
+            gatt: None,
         });
     }
     fn enqueue(&mut self, capture: Capture) {
         let Some(queue) = &self.queue else { return };
+        if self
+            .since
+            .is_some_and(|start| capture.packet.timestamp < start)
+        {
+            return;
+        }
         if capture.packet.payload.len() > MAX_PACKET {
             self.interrupt("recording packet exceeds 64 KiB".into());
             return;
@@ -246,6 +336,54 @@ impl Drop for Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn flat_capture_excludes_queued_packets_before_start_and_never_reuses_a_prefix() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!(
+            "janus-terminal-gate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("uart-a");
+        let key = SessionKey {
+            session_id: 1,
+            epoch: 1,
+        };
+        let mut rec = Recorder::start(&path, key, true, true, true).unwrap();
+        let start = rec.since.unwrap();
+        let mut packet = DataPacket {
+            timestamp: start - std::time::Duration::from_millis(1),
+            direction: Direction::Rx,
+            payload: b"before".to_vec(),
+        };
+        rec.offer(&packet);
+        packet.timestamp = start;
+        packet.payload = b"ok\r\n\0\xff".to_vec();
+        rec.offer(&packet);
+        rec.stop();
+        drop(rec);
+        assert_eq!(
+            fs::read(path.with_extension("dat")).unwrap(),
+            packet.payload
+        );
+        assert_eq!(
+            fs::read_to_string(path.with_extension("log")).unwrap(),
+            "0\tRX\tok\\r\\n\\x00\\xff\n"
+        );
+        assert!(RecordingSink::create_files(&path, key, true, true, true).is_err());
+        assert_eq!(
+            fs::read(path.with_extension("dat")).unwrap(),
+            packet.payload
+        );
+        for ext in ["dat", "idx", "log"] {
+            fs::remove_file(path.with_extension(ext)).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn saturating_the_queue_closes_only_the_producer_and_drains_accepted_packets() {
         let (release, gate) = mpsc::channel();

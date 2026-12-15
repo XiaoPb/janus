@@ -781,7 +781,7 @@ impl AppService {
             #[cfg(feature = "ble-native")]
             DeviceEvent::GattPacket(packet, path) => {
                 if let Some(writer) = self.recordings.get_mut(&device_id) {
-                    writer.offer(&packet);
+                    writer.offer_gatt(&packet, path.service, path.characteristic);
                 }
                 // Track partial lines even on unselected paths to avoid decoding old tails on rebind.
                 if packet.direction == Direction::Rx && !packet.payload.is_empty() {
@@ -910,6 +910,43 @@ impl AppService {
         binary: bool,
         text: bool,
     ) -> std::io::Result<()> {
+        self.start_writer(id, segment, binary, text, false)
+    }
+    /// Use an absolute flat file prefix without an extension.
+    pub fn start_terminal_recording(
+        &mut self,
+        id: DeviceId,
+        segment: &std::path::Path,
+        binary: bool,
+        text: bool,
+    ) -> std::io::Result<()> {
+        if !segment.is_absolute()
+            || segment.extension().is_some()
+            || segment
+                .file_name()
+                .and_then(|v| v.to_str())
+                .is_none_or(|v| {
+                    v.is_empty()
+                        || !v
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+                })
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid log prefix",
+            ));
+        }
+        self.start_writer(id, segment, binary, text, true)
+    }
+    fn start_writer(
+        &mut self,
+        id: DeviceId,
+        segment: &std::path::Path,
+        binary: bool,
+        text: bool,
+        flat: bool,
+    ) -> std::io::Result<()> {
         if !matches!(self.connections.get(&id), Some(Connection::Hardware { .. })) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotConnected,
@@ -927,7 +964,7 @@ impl AppService {
             session_id: id,
             epoch: self.recording_epoch,
         };
-        let writer = crate::recorder::Recorder::start(segment, key, binary, text)?;
+        let writer = crate::recorder::Recorder::start(segment, key, binary, text, flat)?;
         self.recordings.insert(id, writer);
         Ok(())
     }
