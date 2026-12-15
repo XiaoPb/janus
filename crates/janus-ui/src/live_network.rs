@@ -143,17 +143,23 @@ pub(super) struct Network {
     ca_pick: Option<String>,
     scan: Scan,
 }
+#[path = "tcp_address.rs"]
+mod tcp_address;
+
 fn defaults(k: &str) -> Profile {
+    defaults_with_route(k, tcp_address::local_host)
+}
+
+fn defaults_with_route(k: &str, route: impl FnOnce() -> Option<std::net::IpAddr>) -> Profile {
     let mut p = Profile::sample(k, 0);
     p.line_rx = false;
     p.auth = false;
     p.tls = k == "mqtt";
-    p.host = if k == "mqtt" {
-        "broker.emqx.io"
-    } else {
-        "127.0.0.1"
-    }
-    .into();
+    p.host = match k {
+        "mqtt" => "broker.emqx.io".into(),
+        "tcp" => route().map(|ip| ip.to_string()).unwrap_or_default(),
+        _ => String::new(),
+    };
     p.client = format!(
         "j{:016x}",
         std::time::SystemTime::now()
@@ -165,7 +171,14 @@ fn defaults(k: &str) -> Profile {
     p
 }
 fn editor(k: &'static str, w: &mut Window, cx: &mut Cx<'_>) -> Editor {
+    // Constructed once per landing draft, or on explicit reset; never on tab changes.
     let mut e = Editor::new(k, 0, defaults(k), w, cx);
+    if k == "tcp" {
+        let hint = "IP / Host";
+        e.values[0]
+            .1
+            .update(cx, |input, cx| input.set_placeholder(hint, w, cx));
+    }
     e.values.pop(); // Hardware timeouts are fixed by the service.
     if k == "mqtt" {
         let path = String::new();
@@ -1593,11 +1606,11 @@ mod tests {
         assert!(!ui.mock.sessions.contains_key(&2));
     }
     #[test]
-    fn tcp_initial_and_reset_target_is_editable_loopback() {
-        let mut draft = defaults("tcp");
+    fn tcp_initial_and_reset_target_is_editable_route_address() {
+        let mut draft = defaults_with_route("tcp", || Some([192, 168, 10, 33].into()));
         assert!(matches!(
             target("tcp", &draft, "", false),
-            Ok(NetworkTarget::TcpHost { host, port: 9000 }) if host == "127.0.0.1"
+            Ok(NetworkTarget::TcpHost { host, port: 9000 }) if host == "192.168.10.33"
         ));
         draft.host = "example.invalid".into();
         draft.port = "9033".into();
@@ -1607,7 +1620,17 @@ mod tests {
         ));
         draft.port = "0".into();
         assert!(target("tcp", &draft, "", false).is_err());
-        assert_eq!(defaults("tcp").host, "127.0.0.1");
+        assert_eq!(
+            defaults_with_route("tcp", || Some([10, 0, 0, 7].into())).host,
+            "10.0.0.7"
+        );
+        let empty = defaults_with_route("tcp", || None);
+        assert!(empty.host.is_empty());
+        assert!(target("tcp", &empty, "", false).is_err());
+        assert_eq!(
+            defaults_with_route("mqtt", || panic!("unexpected route lookup")).host,
+            "broker.emqx.io"
+        );
     }
     #[test]
     fn configuration_is_inert_and_accepts_tcp_hostnames_and_remote_addresses() {
