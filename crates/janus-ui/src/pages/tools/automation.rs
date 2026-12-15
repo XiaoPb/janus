@@ -163,7 +163,7 @@ impl Toolbox {
             return;
         }
         if let Some(ws) = self.automation.take()
-            && ws.has_draft(cx)
+            && (ws.has_draft(cx) || !ws.catalog_scopes.entries.is_empty())
         {
             self.automation_drafts.insert(ws.file.clone(), ws);
         }
@@ -287,6 +287,7 @@ impl JanusApp {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct CatalogScope {
+    generation: u64,
     key: SessionKey,
     file: WorkspaceFile,
     tx: Wire,
@@ -295,6 +296,27 @@ struct CatalogScope {
 impl CatalogScope {
     fn matches(&self, key: SessionKey, tx: &Wire, rx: &Wire, file: &WorkspaceFile) -> bool {
         self.key == key && self.tx == *tx && self.rx == *rx && self.file == *file
+    }
+}
+const MAX_CATALOG_SCOPES: usize = 128;
+#[derive(Default)]
+struct CatalogScopes {
+    entries: Vec<CatalogScope>,
+}
+static NEXT_CATALOG_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+impl CatalogScopes {
+    fn get(&self, key: SessionKey) -> Option<&CatalogScope> {
+        self.entries.iter().find(|scope| scope.key == key)
+    }
+    fn record(&mut self, mut scope: CatalogScope, live: impl Fn(SessionKey) -> bool) {
+        self.entries
+            .retain(|old| old.key != scope.key && live(old.key));
+        if self.entries.len() >= MAX_CATALOG_SCOPES {
+            self.entries.remove(0);
+        }
+        scope.generation =
+            NEXT_CATALOG_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.entries.push(scope);
     }
 }
 pub(super) struct Workspace {
@@ -310,7 +332,7 @@ pub(super) struct Workspace {
     import: Option<(Library, usize)>,
     local_files: [Option<(WorkspaceFile, Library)>; 3],
     catalog: [Vec<WorkspaceFile>; 4],
-    catalog_scope: Option<CatalogScope>,
+    catalog_scopes: CatalogScopes,
     draft_catalog: Option<WorkspaceFile>,
     sequence_catalog: Option<WorkspaceFile>,
     local_payload: bool,
@@ -390,7 +412,7 @@ impl Workspace {
             import: None,
             local_files: [None, None, None],
             catalog: std::array::from_fn(|section| files(file.as_deref(), section)),
-            catalog_scope: None,
+            catalog_scopes: CatalogScopes::default(),
             draft_catalog: None,
             sequence_catalog: None,
             local_payload: false,
@@ -410,16 +432,22 @@ impl Workspace {
     }
     fn refresh_catalog(&mut self, section: usize) {
         self.catalog[section] = files(self.file.as_deref(), section);
+        if section == 1 {
+            self.catalog_scopes
+                .entries
+                .retain(|scope| self.catalog[1].contains(&scope.file));
+        }
         if let Some(slot) = self.local_files.get_mut(section)
             && slot
                 .as_ref()
                 .is_some_and(|(token, _)| !self.catalog[section].contains(token))
         {
             *slot = None;
-            if section == 1 {
-                self.catalog_scope = None;
-            }
         }
+    }
+    fn remember_catalog_scope(&mut self, scope: CatalogScope, service: &AppService) {
+        self.catalog_scopes
+            .record(scope, |key| service.live_device_identity(key).is_some());
     }
     fn refresh_saved_library(&mut self) {
         let Some(result) = saved_library(self.file.as_deref()) else {
@@ -1043,9 +1071,10 @@ fn run(app: &mut JanusApp, once: bool, cx: &App) -> Result<(), ()> {
             ws.sequence_catalog.as_ref()
         };
         if ws.section != 1
+            || app.preferences.applied().storage_root() != ws.file
             || !token.is_some_and(|token| {
-                ws.catalog_scope
-                    .as_ref()
+                ws.catalog_scopes
+                    .get(key)
                     .is_some_and(|scope| scope.matches(key, &req.route, &validation_rx, token))
                     && ws
                         .file
@@ -1323,17 +1352,14 @@ fn local_file_select(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
                 {
                     Ok(lib) => {
                         ws.local_files[section] = Some((file, lib));
-                        if section == 1 {
-                            ws.catalog_scope = scope;
+                        if let Some(scope) = scope {
+                            ws.remember_catalog_scope(scope, &app.service);
                         }
                     }
                     Err(()) => ws.notice = Some(("命令库读取失败", "Could not load library")),
                 }
             } else {
                 ws.local_files[section] = None;
-                if section == 1 {
-                    ws.catalog_scope = None;
-                }
             }
             cx.notify()
         },
@@ -1354,7 +1380,7 @@ fn bind_catalog_button(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Button {
                 .and_then(|(f, _)| app.command_catalog_scope(f, cx));
             if let Some(ws) = app.toolbox.automation.as_mut() {
                 if let Some(scope) = scope {
-                    ws.catalog_scope = Some(scope);
+                    ws.remember_catalog_scope(scope, &app.service);
                 } else {
                     ws.notice = Some(("会话不可用", "Session unavailable"));
                 }
@@ -1923,6 +1949,7 @@ impl JanusApp {
             .ok()?;
         load_local_file(&root, 1, file).ok()?;
         Some(CatalogScope {
+            generation: 0,
             key,
             file: file.clone(),
             tx: tx.route,
@@ -1935,8 +1962,8 @@ impl JanusApp {
         if ws.file.as_ref() != Some(&root) {
             return None;
         }
-        let scope = ws.catalog_scope.as_ref()?;
-        let candidate = &ws.local_files[1].as_ref()?.0;
+        let scope = ws.catalog_scopes.get(key)?;
+        let candidate = &scope.file;
         let (tx, rx) = scoped_routes(&self.devices_ui, key, Some(&scope.rx), cx)?;
         if !scope.matches(key, &tx.route, &rx, candidate) {
             return None;
@@ -1999,14 +2026,15 @@ impl JanusApp {
                 }
             }
         }
-        if let Some((_, catalog)) = self.scoped_command_catalog(key, cx) {
+        if let Some((scope, catalog)) = self.scoped_command_catalog(key, cx) {
             for kind in [0, 1] {
-                results.extend(
-                    catalog
-                        .entries(kind)
-                        .into_iter()
-                        .map(|(id, name, _)| (1, format!("catalog:{kind}:{id}"), name.into())),
-                );
+                results.extend(catalog.entries(kind).into_iter().map(|(id, name, _)| {
+                    (
+                        1,
+                        format!("catalog:{}:{kind}:{id}", scope.generation),
+                        name.into(),
+                    )
+                }));
             }
         }
         results
@@ -2027,20 +2055,22 @@ impl JanusApp {
         {
             return false;
         }
-        let id_for_open = id;
-        let source = item_id
-            .strip_prefix("catalog:")
-            .and_then(|key| key.split_once(':'))
-            .and_then(|(kind, id)| {
-                let kind = kind.parse::<usize>().ok().filter(|kind| *kind <= 1)?;
-                let key = SessionKey {
-                    session_id: id_for_open,
-                    epoch,
-                };
-                let (scope, lib) = self.scoped_command_catalog(key, cx)?;
-                let i = lib.entries(kind).iter().position(|x| x.0 == id)?;
-                Some((scope, lib, kind, i))
-            });
+        let source = item_id.strip_prefix("catalog:").and_then(|leaf| {
+            let (generation, item) = leaf.split_once(':')?;
+            let (kind, item_id) = item.split_once(':')?;
+            let generation = generation.parse::<u64>().ok()?;
+            let kind = kind.parse::<usize>().ok().filter(|kind| *kind <= 1)?;
+            let key = SessionKey {
+                session_id: id,
+                epoch,
+            };
+            let (scope, lib) = self.scoped_command_catalog(key, cx)?;
+            if scope.generation != generation {
+                return None;
+            }
+            let i = lib.entries(kind).iter().position(|x| x.0 == item_id)?;
+            Some((scope, lib, kind, i))
+        });
         self.open_automation(id, epoch, w, cx);
         let ws = self.toolbox.automation.as_mut().unwrap();
         if ws.key.map(|k| (k.session_id, k.epoch)) != Some((id, epoch)) || ws.has_draft(cx) {
@@ -2055,6 +2085,7 @@ impl JanusApp {
         if let Some((scope, lib, k, i)) = source {
             ws.rx = Some(scope.rx);
             ws.load_catalog_item(k, i, &scope.file, &lib, w, cx);
+            ws.local_files[1] = Some((scope.file, lib));
             ws.section = 1;
             ws.dirty = false;
             cx.notify();
@@ -2192,6 +2223,62 @@ fn binding_buttons(ws: &Workspace, k: usize, i: usize, en: bool, cx: &mut Ctx<'_
 #[cfg(test)]
 mod tests {
     #[test]
+    fn two_device_catalogs_remain_independent_and_old_menu_ids_expire() {
+        use janus_services::automation_plans::Library;
+        use janus_services::{Route, SessionKey};
+        let dir = tempfile::tempdir().unwrap();
+        Library::install_workspace_defaults(dir.path()).unwrap();
+        let a = super::files(Some(dir.path()), 1)
+            .into_iter()
+            .next()
+            .unwrap();
+        let mut library = super::load_local_file(dir.path(), 1, &a).unwrap();
+        library.commands[0].body = "AT+GMR".into();
+        std::fs::write(
+            dir.path().join("scripts/commands/com10.json"),
+            serde_json::to_vec(&library).unwrap(),
+        )
+        .unwrap();
+        let b = super::files(Some(dir.path()), 1)
+            .into_iter()
+            .find(|f| f.name == "com10.json")
+            .unwrap();
+        let com9 = SessionKey {
+            session_id: 9,
+            epoch: 4,
+        };
+        let com10 = SessionKey {
+            session_id: 10,
+            epoch: 4,
+        };
+        let scope = |key, file| super::CatalogScope {
+            generation: 0,
+            key,
+            file,
+            tx: Route::Default,
+            rx: Route::Default,
+        };
+        let live = |_| true;
+        let mut scopes = super::CatalogScopes::default();
+        scopes.record(scope(com9, a.clone()), live);
+        let previous = scopes.get(com9).unwrap().generation;
+        scopes.record(scope(com10, b.clone()), live);
+        assert_eq!(scopes.get(com9).unwrap().file, a);
+        assert_eq!(scopes.get(com10).unwrap().file, b);
+        assert!(
+            !scopes
+                .get(com9)
+                .unwrap()
+                .matches(com10, &Route::Default, &Route::Default, &a)
+        );
+        scopes.record(scope(com9, b.clone()), live);
+        assert_ne!(scopes.get(com9).unwrap().generation, previous);
+        assert_eq!(scopes.get(com10).unwrap().file, b);
+        scopes.record(scope(com9, a), |key| key != com10);
+        assert!(scopes.get(com10).is_none());
+    }
+
+    #[test]
     fn catalog_shortcut_scope_is_exact_session_epoch_routes_and_file() {
         use janus_services::automation_plans::Library;
         use janus_services::{Route, SessionKey};
@@ -2210,6 +2297,7 @@ mod tests {
             ..key
         };
         let scope = super::CatalogScope {
+            generation: 0,
             key,
             file: file.clone(),
             tx: Route::Default,

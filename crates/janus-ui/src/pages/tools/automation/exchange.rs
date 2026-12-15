@@ -155,8 +155,8 @@ fn import(_w: &Window, root: Option<std::path::PathBuf>, section: usize, cx: &mu
                             (0, "timer.json") | (1, "library.json") | (2, "rules.json")
                         );
                         ws.local_files[section] = (!canonical).then_some((file, lib));
-                        if section == 1 {
-                            ws.catalog_scope = if canonical { None } else { scope };
+                        if !canonical && let Some(scope) = scope {
+                            ws.remember_catalog_scope(scope, &app.service);
                         }
                     }
                     Ok((None, lib)) if !empty(&lib) => {
