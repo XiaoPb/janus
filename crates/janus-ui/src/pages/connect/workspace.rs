@@ -448,6 +448,13 @@ impl DeviceWorkspace {
             s.panel = Some(Panel::Recorder)
         }
     }
+    pub(crate) fn online_count(&self, kind: &str) -> usize {
+        self.mock
+            .sessions
+            .values()
+            .filter(|s| s.online && s.kind == kind)
+            .count()
+    }
     pub fn status(&self, kind: &str, language: Language) -> String {
         let en = language == Language::English;
         let Some(s) = self
@@ -3781,6 +3788,27 @@ mod defaults_tests {
         assert_eq!(group.style().flex_wrap, expected.flex_wrap);
         assert_eq!(group.style().gap.width, expected.gap.height);
         assert_eq!(group.style().flex_shrink, Some(0.));
+    }
+
+    #[test]
+    fn status_counts_only_online_sessions_of_this_transport() {
+        let mut ui = DeviceWorkspace::default();
+        for (id, kind, online) in [(1, "tcp", true), (2, "ble", true), (3, "ble", false)] {
+            let mut session = Session::new(id, kind, 0);
+            session.online = online;
+            ui.mock.sessions.insert(id, session);
+        }
+        assert_eq!(ui.online_count("ble"), 1);
+        assert_eq!(ui.online_count("mqtt"), 0);
+        ui.select_tab("tcp", Some(1));
+        ui.select_tab("ble", Some(2));
+        assert!(
+            ui.status("ble", Language::English)
+                .contains(ui.mock.sessions[&2].name())
+        );
+        ui.select_tab("ble", None);
+        assert_eq!(ui.active_tab("tcp"), Some(1));
+        assert_eq!(ui.active_tab("ble"), None);
     }
 
     #[test]

@@ -483,6 +483,36 @@ fn localized_feedback(message: &'static str, en: bool) -> &'static str {
     }
 }
 
+impl Preferences {
+    pub(crate) fn tab_status(&self, locale: &str) -> String {
+        let section = self.state.section;
+        let en = locale == "en";
+        let name = if section == About {
+            if en {
+                "About & updates"
+            } else {
+                "关于与更新"
+            }
+        } else {
+            labels(locale, section.label_key())
+        };
+        if self.state.dirty(section) {
+            format!(
+                "{name} · {}",
+                if en {
+                    "Pending changes"
+                } else {
+                    "有未应用的更改"
+                }
+            )
+        } else if section == About {
+            format!("{name} · Janus {}", env!("CARGO_PKG_VERSION"))
+        } else {
+            format!("{} · {name}", if en { "Settings" } else { "设置" })
+        }
+    }
+}
+
 fn labels(locale: &str, key: &'static str) -> &'static str {
     match rust_i18n::t!(key, locale = locale) {
         std::borrow::Cow::Borrowed(label) => label,

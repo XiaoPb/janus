@@ -116,6 +116,35 @@ impl Desk {
     }
 }
 impl ProtocolPanel {
+    pub(crate) fn tab_status(&self, app: &JanusApp) -> String {
+        let en = app.language == Language::English;
+        let Some(tab) = self.live.desk.current() else {
+            let n = app
+                .service
+                .protocol_bindings()
+                .into_iter()
+                .filter(|&b| Lease::read(app, b).is_some())
+                .count();
+            return if en {
+                format!("Bound devices · {n}")
+            } else {
+                format!("已绑定设备 · {n}")
+            };
+        };
+        let id = tab.lease.binding.protocol.id;
+        let state = if !tab.lease.valid(app) {
+            if en {
+                "Binding expired"
+            } else {
+                "绑定已失效"
+            }
+        } else {
+            tab.queries
+                .page_title(id, en)
+                .unwrap_or(if en { "Bound" } else { "已绑定" })
+        };
+        format!("{} · {id} · {state}", tab.title)
+    }
     pub(crate) fn protocol_tabs(&self) -> Tabs {
         let desk = &self.live.desk;
         Tabs::from_items(

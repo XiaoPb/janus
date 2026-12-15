@@ -315,8 +315,38 @@ impl JanusApp {
             .devices_ui
             .active_tab(k)
             .and_then(|id| self.devices_ui.mock.sessions.get(&id))
+            .filter(|s| s.kind == k)
         else {
-            return self.route.title(self.language);
+            let label = self.route.pinned(self.language);
+            let n = self.devices_ui.online_count(k);
+            let mut summary = if en {
+                format!("{label} · {n} connected")
+            } else {
+                format!("{label} · 已连接 {n}")
+            };
+            if let Some(net) = &self.devices_ui.network {
+                if net.busy.contains(&self.route) {
+                    summary.push_str(if en { " · Busy" } else { " · 处理中" });
+                } else if k == "ble" {
+                    match &net.scan.result {
+                        _ if net.scan.busy => {
+                            summary.push_str(if en { " · Scanning" } else { " · 扫描中" })
+                        }
+                        Some(Ok(rows)) => summary.push_str(&if en {
+                            format!(" · {} found", rows.len())
+                        } else {
+                            format!(" · 发现 {}", rows.len())
+                        }),
+                        Some(Err(_)) => summary.push_str(if en {
+                            " · Scan failed"
+                        } else {
+                            " · 扫描失败"
+                        }),
+                        None => {}
+                    }
+                }
+            }
+            return summary;
         };
         let state = match (s.online, s.disconnect_after_flush, en) {
             (false, _, true) => "Disconnected",

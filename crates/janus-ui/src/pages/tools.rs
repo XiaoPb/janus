@@ -94,6 +94,26 @@ pub struct Toolbox {
     frame: Option<usize>,
 }
 impl Toolbox {
+    pub(crate) fn tab_status(&self, en: bool, mock: bool) -> String {
+        if self.active == Catalog
+            || (!mock && !matches!(self.active, Hex | Crc | Rate | Timer | Codec))
+        {
+            return if en {
+                "Local tools".into()
+            } else {
+                "本地工具".into()
+            };
+        }
+        let name = CATALOG
+            .iter()
+            .find(|v| v.0 == self.active)
+            .map(|v| labels::label(en, v.1))
+            .unwrap_or(if en { "Device tools" } else { "设备工具" });
+        match self.active.modes().get(self.mode) {
+            Some((_, mode, _)) => format!("{name} · {}", labels::label(en, mode)),
+            None => name.to_owned(),
+        }
+    }
     fn select_sample(&mut self, segment: Segment) {
         if self.segment != Some(segment) {
             self.segment = Some(segment);

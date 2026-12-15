@@ -346,6 +346,21 @@ impl PlotWorkspace {
         }
     }
 
+    pub(crate) fn tab_status(&self, en: bool) -> String {
+        let Some(doc) = self.current() else {
+            return source_title(self.entry, en).into();
+        };
+        let title = if let Some(f) = self.functions.get(&self.active) {
+            f.title(en)
+        } else if let Some((name, _)) = self.csv.documents.get(&self.active) {
+            name.clone()
+        } else if let Some(u) = &self.uart {
+            format!("{} · {}", u.port, u.name)
+        } else {
+            stream_tab(doc, en).1
+        };
+        document_status(&title, doc, en)
+    }
     pub fn active_tab(&self) -> usize {
         self.active
     }
@@ -1037,15 +1052,34 @@ fn status(message: &str, en: bool) -> String {
     }
     .to_owned()
 }
-fn source_header(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> gpui_kit::Div {
-    let title = match (w.entry, en) {
+fn document_status(title: &str, doc: &Document, en: bool) -> String {
+    let n = doc.data.x.len();
+    let charts = doc.charts.len();
+    let state = match (doc.stale, doc.running, en) {
+        (true, _, true) => " · Frozen",
+        (true, _, false) => " · 已冻结",
+        (_, true, true) => " · Running",
+        (_, true, false) => " · 运行中",
+        _ => "",
+    };
+    if en {
+        format!("{title} · {n} rows · {charts} charts{state}")
+    } else {
+        format!("{title} · {n} 行 · {charts} 张图{state}")
+    }
+}
+fn source_title(entry: SourcePage, en: bool) -> &'static str {
+    match (entry, en) {
         (SourcePage::Choose, false) => "绘图数据源",
         (SourcePage::Choose, true) => "Plot sources",
         (SourcePage::Csv, false) => "CSV 文件",
         (SourcePage::Csv, true) => "CSV file",
         (SourcePage::Protocol, false) => "已绑定的协议",
         (SourcePage::Protocol, true) => "Bound protocols",
-    };
+    }
+}
+fn source_header(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> gpui_kit::Div {
+    let title = source_title(w.entry, en);
     let mut bar = row().w_full().pb_2().border_b_1().border_color(rgb(t.line));
     if w.entry != SourcePage::Choose {
         bar = bar.child(
@@ -3779,6 +3813,21 @@ mod csv_tab_tests {
     }
 
     use super::*;
+
+    #[test]
+    fn status_follows_source_and_current_chart_count() {
+        assert_eq!(source_title(SourcePage::Csv, true), "CSV file");
+        assert_eq!(source_title(SourcePage::Protocol, false), "已绑定的协议");
+        let mut tabs = CsvTabs::default();
+        let id = tabs
+            .insert("sensor.csv".into(), Import::sample().parse().unwrap())
+            .unwrap();
+        let (title, doc) = tabs.documents.get_mut(&id).unwrap();
+        doc.charts.clear();
+        assert!(document_status(title, doc, true).contains("0 charts"));
+        doc.stale = true;
+        assert!(document_status(title, doc, false).ends_with("已冻结"));
+    }
 
     #[test]
     fn offset_names_track_the_chart_channel_and_live_value() {

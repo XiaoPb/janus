@@ -7,6 +7,38 @@ use state::layout::{Part, observe_pair};
 use state::navigation::{FRAME_INSET, FRAME_RADIUS, FRAME_STROKE, STATUS_HEIGHT, Tabs};
 
 impl JanusApp {
+    fn tab_status(&self) -> String {
+        let en = self.language == Language::English;
+        let mock = self.is_mock();
+        let route = self.route;
+        let title = route.title(self.language);
+        let status = match route {
+            Route::Home => {
+                let count = ["uart", "ble", "tcp", "mqtt"]
+                    .into_iter()
+                    .map(|kind| self.devices_ui.online_count(kind))
+                    .sum::<usize>();
+                if en {
+                    format!("Janus {} · {count} connected", env!("CARGO_PKG_VERSION"))
+                } else {
+                    format!("Janus {} · 已连接 {count}", env!("CARGO_PKG_VERSION"))
+                }
+            }
+            Route::Plot => self.plot_workspace.tab_status(en),
+            Route::Settings => self.preferences.tab_status(locale_id(self.language)),
+            Route::Tools => self.toolbox.tab_status(en, mock),
+            Route::Protocols if !mock => self.protocol_panel.tab_status(self),
+            Route::Protocols => title,
+            _ if mock && self.devices_ui.active_tab(route.key()).is_some() => {
+                return self.devices_ui.status(route.key(), self.language);
+            }
+            _ if mock => route.pinned(self.language),
+            _ => return self.live_status(),
+        };
+        // User-provided names must not create extra status metrics.
+        status.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
     pub(crate) fn shell_locked(&self) -> bool {
         self.route.is_device() && self.devices_ui.is_modal(self.route.key())
     }
@@ -251,13 +283,7 @@ impl JanusApp {
         let material = material.with_tint(prefs.tinted_material(), prefs.opacity);
         let coat = prefs.tinted_shell(t);
         let shell = material.shell_tokens(coat);
-        let status = if !self.is_mock() {
-            self.live_status()
-        } else if self.route.is_device() {
-            self.devices_ui.status(self.route.key(), self.language)
-        } else {
-            self.route.title(self.language)
-        };
+        let status = self.tab_status();
         let device_clock = (self.route.is_device() && pages::workspace_width(self, window) >= 650.)
             .then(|| {
                 if !self.is_mock() {
@@ -292,7 +318,7 @@ impl JanusApp {
         let mut parts = status.split("    ");
         let message = parts.next().unwrap_or_default().to_owned();
         let metrics: Vec<_> = parts.map(str::to_owned).collect();
-        let show_detail = !metrics.is_empty();
+        let show_detail = !message.is_empty();
         let mode = if crate::synthetic_gh_plot() {
             "Synthetic"
         } else if self.is_mock() {

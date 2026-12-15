@@ -145,7 +145,13 @@ impl JanusApp {
             return format!("{} · {}    RX {rx} B    TX {tx} B", params.port_name, frame);
         }
         if self.route == Route::Uart {
-            format!("UART · {}", self.live_configs.len())
+            let ports = self.available_ports.len();
+            let active = self.live_configs.len();
+            if self.language == Language::English {
+                format!("UART · {ports} ports · {active} connected")
+            } else {
+                format!("串口 · {ports} 个端口 · 已连接 {active}")
+            }
         } else {
             self.route.title(self.language)
         }

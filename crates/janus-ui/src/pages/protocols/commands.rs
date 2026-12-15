@@ -21,6 +21,13 @@ pub(super) struct Queries {
     expanded: Option<u64>,
 }
 impl Queries {
+    pub(super) fn page_title(&self, protocol: &str, en: bool) -> Option<&'static str> {
+        let page = janus_services::command_schema::builtin(protocol)
+            .ok()?
+            .pages
+            .get(self.page)?;
+        Some(if en { &page.title_en } else { &page.title })
+    }
     pub(super) fn reset(&mut self) {
         self.focus = None;
         self.ticket = None;
