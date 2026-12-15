@@ -359,6 +359,7 @@ pub use network::{NetworkTarget, PreparedNetwork};
 /// Coordinates devices, the event bus, settings and the plot cache.
 pub struct AppService {
     pub(crate) automation: crate::automation::Manager,
+    pub(crate) automation_devices: HashMap<DeviceId, crate::automation_plans::DeviceIdentity>,
     mode: ServiceMode,
     event_bus: EventBus,
     settings: SettingsStore,
@@ -391,6 +392,7 @@ impl AppService {
         Self {
             mode,
             automation: Default::default(),
+            automation_devices: HashMap::new(),
             event_bus: EventBus::default(),
             settings: SettingsStore::load(),
             devices: DeviceManager::new(),
@@ -480,6 +482,12 @@ impl AppService {
             self.start_stub(device_id, &params.port_name)?;
         }
 
+        if self.mode == ServiceMode::Hardware {
+            self.automation_devices.insert(
+                device_id,
+                crate::automation::serial_identity(&params.port_name),
+            );
+        }
         self.settings.remember_connection(params);
         self.publish_connected(device_id, TransportType::Serial);
         Ok(device_id)
@@ -501,6 +509,12 @@ impl AppService {
             Connection::Hardware {
                 generation: Arc::new(AtomicU64::new(0)),
                 stream,
+            },
+        );
+        self.automation_devices.insert(
+            device_id,
+            crate::automation_plans::DeviceIdentity::Tcp {
+                endpoint: addr.to_string(),
             },
         );
         self.publish_connected(device_id, TransportType::Tcp);
@@ -926,6 +940,7 @@ impl AppService {
                     writer.stop();
                 }
                 self.automation.disconnected(device_id);
+                self.automation_devices.remove(&device_id);
                 self.connections.remove(&device_id);
                 self.event_bus
                     .publish(AppEvent::Disconnected { device_id, reason });

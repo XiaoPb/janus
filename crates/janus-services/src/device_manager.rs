@@ -403,6 +403,7 @@ mod ble {
     pub struct PreparedBle {
         handle: DeviceHandle,
         pub(crate) paths: [Path; 2],
+        pub(crate) peer: String,
         pub(crate) started: std::time::Instant,
     }
     impl PreparedBle {
@@ -419,6 +420,7 @@ mod ble {
         ) -> Result<Self, Error> {
             let started = std::time::Instant::now();
             let paths = [cfg.rx, cfg.tx];
+            let peer = backend.address(&cfg.id);
             let transport = BleTransport::new(backend, cfg);
             let handle = DeviceHandle::open(Session::from(if primary_only {
                 transport.primary_only()
@@ -429,6 +431,7 @@ mod ble {
             Ok(Self {
                 handle,
                 paths,
+                peer,
                 started,
             })
         }

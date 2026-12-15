@@ -110,6 +110,14 @@ impl AppService {
                 stream,
             },
         );
+        self.automation_devices.insert(
+            key.session_id,
+            crate::automation_plans::DeviceIdentity::Mqtt {
+                endpoint: endpoint.to_string(),
+                client_id: client_id.into(),
+                tls: false,
+            },
+        );
         self.publish_connected(key.session_id, TransportType::Mqtt);
         Ok(())
     }

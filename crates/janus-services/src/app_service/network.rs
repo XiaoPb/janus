@@ -34,12 +34,32 @@ pub struct PreparedNetwork {
     kind: TransportType,
     started: Instant,
     pub endpoint: String,
+    identity: Option<crate::automation_plans::DeviceIdentity>,
 }
 
 impl NetworkTarget {
     /// Blocking handshake, for use on a background executor.
     pub fn open(self) -> io::Result<PreparedNetwork> {
         let started = Instant::now();
+        use crate::automation_plans::DeviceIdentity;
+        let mqtt = match &self {
+            Self::MqttTcp {
+                host,
+                port,
+                client_id,
+            }
+            | Self::MqttTls {
+                host,
+                port,
+                client_id,
+                ..
+            } => Some(DeviceIdentity::Mqtt {
+                endpoint: format!("{host}:{port}"),
+                client_id: client_id.clone(),
+                tls: matches!(&self, Self::MqttTls { .. }),
+            }),
+            _ => None,
+        };
         let mut echo = None;
         let (session, kind, endpoint) = match self {
             Self::MqttTcp {
@@ -89,6 +109,15 @@ impl NetworkTarget {
             }
         };
         let handle = DeviceHandle::open(session)?;
+        let identity = if echo.is_some() {
+            None
+        } else {
+            mqtt.or_else(|| {
+                Some(DeviceIdentity::Tcp {
+                    endpoint: endpoint.clone(),
+                })
+            })
+        };
         if let Some(listener) = echo {
             listener.set_nonblocking(true)?;
             let (mut stream, _) = listener.accept()?;
@@ -111,6 +140,7 @@ impl NetworkTarget {
             kind,
             started,
             endpoint,
+            identity,
         })
     }
 }
@@ -134,6 +164,9 @@ impl AppService {
                 stream: PlainStream::new(if mqtt { "mqtt" } else { "tcp" }, ready.started),
             },
         );
+        if let Some(identity) = ready.identity {
+            self.automation_devices.insert(key.session_id, identity);
+        }
         self.publish_connected(key.session_id, ready.kind);
         Ok(key)
     }

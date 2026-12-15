@@ -1,9 +1,101 @@
 use super::{Matcher, Step, compile_bytes, compile_sequence};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fs, io::Write, path::Path};
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceBinding {
+    pub device: DeviceIdentity,
+    pub tx: BindingRoute,
+    pub rx: BindingRoute,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DeviceIdentity {
+    Uart {
+        port: String,
+    },
+    Ble {
+        peer: String,
+    },
+    Tcp {
+        endpoint: String,
+    },
+    Mqtt {
+        endpoint: String,
+        client_id: String,
+        tls: bool,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BindingRoute {
+    Default,
+    Gatt {
+        service: String,
+        characteristic: String,
+    },
+    Topic {
+        name: String,
+    },
+}
+
+impl DeviceBinding {
+    fn validate(&self) -> Result<(), String> {
+        let nonempty =
+            |value: &str| !value.trim().is_empty() && value.len() <= 1024 && !value.contains('\0');
+        let valid = match (&self.device, &self.tx, &self.rx) {
+            (
+                DeviceIdentity::Tcp { endpoint: value } | DeviceIdentity::Uart { port: value },
+                BindingRoute::Default,
+                BindingRoute::Default,
+            ) => nonempty(value),
+            (
+                DeviceIdentity::Ble { peer },
+                BindingRoute::Gatt {
+                    service: tx_s,
+                    characteristic: tx_c,
+                },
+                BindingRoute::Gatt {
+                    service: rx_s,
+                    characteristic: rx_c,
+                },
+            ) => {
+                nonempty(peer)
+                    && [tx_s, tx_c, rx_s, rx_c]
+                        .iter()
+                        .all(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            }
+            (
+                DeviceIdentity::Mqtt {
+                    endpoint,
+                    client_id,
+                    ..
+                },
+                BindingRoute::Topic { name: tx },
+                BindingRoute::Topic { name: rx },
+            ) => {
+                nonempty(endpoint)
+                    && nonempty(client_id)
+                    && [tx, rx]
+                        .iter()
+                        .all(|t| !t.is_empty() && t.len() <= 65535 && !t.contains(['#', '+', '\0']))
+            }
+            _ => false,
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err("invalid device binding".into())
+        }
+    }
+}
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Command {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<DeviceBinding>,
     pub id: String,
     pub revision: u64,
     pub group: String,
@@ -30,6 +122,8 @@ impl Command {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Sequence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<DeviceBinding>,
     pub id: String,
     pub revision: u64,
     pub group: String,
@@ -39,6 +133,8 @@ pub struct Sequence {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<DeviceBinding>,
     pub id: String,
     pub revision: u64,
     pub group: String,
@@ -54,6 +150,8 @@ pub struct Rule {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Script {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<DeviceBinding>,
     pub id: String,
     pub revision: u64,
     pub group: String,
@@ -108,6 +206,16 @@ impl Library {
             || self.scripts.len() > 1024
         {
             return Err("invalid library version or size".into());
+        }
+        for binding in self
+            .commands
+            .iter()
+            .filter_map(|x| x.binding.as_ref())
+            .chain(self.sequences.iter().filter_map(|x| x.binding.as_ref()))
+            .chain(self.rules.iter().filter_map(|x| x.binding.as_ref()))
+            .chain(self.scripts.iter().filter_map(|x| x.binding.as_ref()))
+        {
+            binding.validate()?;
         }
         let mut ids = HashSet::new();
         for (id, rev) in self
@@ -189,5 +297,31 @@ impl Library {
             )?;
         }
         write_atomic(path, &bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_command_is_unbound_and_local_binding_survives_save() {
+        let mut lib = Library::from_bytes(br#"{"schema_version":1,"commands":[{"id":"a","format":"text","body":"ping","encoding":"utf-8","eol":"none","checksum":"none"}],"sequences":[],"rules":[]}"#).unwrap();
+        assert!(lib.commands[0].binding.is_none());
+        lib.commands[0].binding = Some(DeviceBinding {
+            device: DeviceIdentity::Uart {
+                port: "COM9".into(),
+            },
+            tx: BindingRoute::Default,
+            rx: BindingRoute::Default,
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.json");
+        lib.save(&path).unwrap();
+        assert_eq!(Library::load(&path).unwrap(), lib);
+        lib.commands[0].binding.as_mut().unwrap().rx = BindingRoute::Topic {
+            name: "other".into(),
+        };
+        assert!(lib.save(&path).is_err());
     }
 }

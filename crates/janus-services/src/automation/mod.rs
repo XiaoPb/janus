@@ -12,6 +12,8 @@ use std::{
     },
     time::{Duration, Instant},
 };
+mod devices;
+pub(crate) use devices::serial_identity;
 mod external;
 use external::Bridge;
 pub use external::ExternalHost;

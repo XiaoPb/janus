@@ -50,7 +50,12 @@ impl AppService {
         let mut stream = PlainStream::new("ble", ready.started);
         stream.paths = Some(ready.paths);
         stream.protocol = &binding::RAW;
+        let peer = ready.peer.clone();
         self.devices.attach_ble(id, ready)?;
+        if !peer.is_empty() {
+            self.automation_devices
+                .insert(id, crate::automation_plans::DeviceIdentity::Ble { peer });
+        }
         self.next_device_id += 1;
         self.connections.insert(
             id,
