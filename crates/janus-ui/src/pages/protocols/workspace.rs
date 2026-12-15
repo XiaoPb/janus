@@ -32,6 +32,29 @@ impl Capture {
         }
     }
 
+    fn after_binding(
+        service: &mut janus_services::AppService,
+        binding: StreamBinding,
+        folder: &str,
+        name: &str,
+    ) -> Self {
+        // Only a successful new binding arms the writer. Rendering and reopening a
+        // tab must never undo a manual stop, including while the writer drains.
+        let profile = service.bound_profile(binding).ok();
+        let status = service.protocol_csv_status(binding);
+        let mut capture = Capture::initialized(profile.as_deref(), status.as_ref());
+        if !crate::protocol_probe_enabled()
+            && capture.arm_on_bind(binding.protocol.id, status.as_ref())
+        {
+            if let Some(path) = crate::pages::resolve_recording_root(folder, std::env::home_dir()) {
+                capture.start(service, binding, &path, name);
+            } else {
+                capture.feedback = Some("Invalid recording directory".into());
+            }
+        }
+        capture
+    }
+
     fn arm_on_bind(
         &self,
         protocol: &str,
@@ -166,7 +189,7 @@ fn protocol_status(mut label: String, s: &janus_services::ProtocolSummary, en: b
         ("记录", "Records", s.records, true),
         ("控制帧", "Control", s.replies, false),
         ("错误", "Errors", s.errors, false),
-        ("丢弃", "Dropped", s.dropped, false),
+        ("历史淘汰", "History evictions", s.dropped, false),
         ("未知", "Unknown", s.unknown, false),
         ("未匹配", "Unmatched", s.unmatched, false),
     ] {
@@ -269,27 +292,12 @@ pub(super) fn open_after_binding(
         .applied
         .get(&binding.device_id)
         .cloned();
-    // Only a successful new binding arms the writer. Rendering and reopening a
-    // tab must never undo a manual stop, including while the writer drains.
-    let profile = app.service.bound_profile(binding).ok();
-    let status = app.service.protocol_csv_status(binding);
-    let mut capture = Capture::initialized(profile.as_deref(), status.as_ref());
-    if !crate::protocol_probe_enabled() && capture.arm_on_bind(binding.protocol.id, status.as_ref())
-    {
-        if let Some(path) = crate::pages::resolve_recording_root(
-            &app.preferences.applied().path,
-            std::env::home_dir(),
-        ) {
-            capture.start(
-                &mut app.service,
-                binding,
-                &path,
-                app.devices_ui.recording_name(lease.session),
-            );
-        } else {
-            capture.feedback = Some("Invalid recording directory".into());
-        }
-    }
+    let capture = Capture::after_binding(
+        &mut app.service,
+        binding,
+        &app.preferences.applied().path,
+        app.devices_ui.recording_name(lease.session),
+    );
     let desk = &mut app.protocol_panel.live.desk;
     desk.rebound(lease, title);
     if let Some(tab) = desk.active.and_then(|id| desk.lookup(id)) {
@@ -588,11 +596,154 @@ fn capture(
                 ),
         );
     }
+    if let Some(status) = state.filter(|s| s.active && !s.finished && !s.active_files.is_empty()) {
+        use gpui_kit::{
+            InteractiveElement, StatefulInteractiveElement, component::tooltip::Tooltip,
+            uniform_list,
+        };
+        let rows = status
+            .active_files
+            .into_iter()
+            .map(|(code, path)| {
+                let label = profile
+                    .and_then(|p| p.functions.iter().find(|f| f.id == code))
+                    .map(|f| f.label.clone())
+                    .or_else(|| simple.as_ref().map(|s| s.function.clone()))
+                    .unwrap_or_else(|| code.to_string());
+                (label, path.display().to_string())
+            })
+            .collect::<Vec<_>>();
+        let height = rows.len().min(6) as f32 * 36.;
+        card = card.child(
+            uniform_list(("csv-live-files", id), rows.len(), move |range, _, _| {
+                range
+                    .map(|index| {
+                        let (label, path) = &rows[index];
+                        let full = path.clone();
+                        row()
+                            .w_full()
+                            .h(px(36.))
+                            .child(
+                                div()
+                                    .w(px(148.))
+                                    .flex_shrink_0()
+                                    .truncate()
+                                    .child(label.clone()),
+                            )
+                            .child(
+                                hint(path.clone(), t)
+                                    .id(("csv-live-path", index))
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .tooltip(move |win, cx| {
+                                        Tooltip::new(full.clone()).build(win, cx)
+                                    }),
+                            )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .w_full()
+            .h(px(height))
+            .flex_shrink_0(),
+        );
+    }
     card
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binding_callback_starts_lazy_recording_and_tracks_only_live_paths() {
+        use std::{
+            io::Write,
+            net::{Ipv4Addr, TcpListener},
+            time::{Duration, Instant},
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "janus-csv-bind-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let folder = dir.to_str().unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut service = janus_services::AppService::new();
+        let device = service.connect_tcp(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let b = service
+            .bind_protocol(
+                service.stream_binding(device).unwrap(),
+                "gh-uprotocol",
+                1,
+                None,
+            )
+            .unwrap();
+        let capture = Capture::after_binding(&mut service, b, folder, "Bench");
+        assert_eq!(capture.feedback, None);
+        let status = service.protocol_csv_status(b).unwrap();
+        assert!(status.active && status.active_files.is_empty() && !dir.exists());
+        assert_eq!(
+            status.selected.len(),
+            service.bound_profile(b).unwrap().functions.len()
+        );
+        // Two independently framed notifications: HR, HRV.
+        peer.write_all(&[
+            170, 17, 11, 14, 1, 0, 0, 0, 0, 1, 0, 6, 1, 0, 1, 2, 1, 0, 202, 170, 17, 11, 14, 2, 0,
+            0, 0, 0, 1, 0, 6, 1, 0, 1, 2, 1, 0, 226,
+        ])
+        .unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        let active = loop {
+            service.pump();
+            let s = service.protocol_csv_status(b).unwrap();
+            if s.active_files.len() == 2 {
+                break s;
+            }
+            assert!(Instant::now() < end, "{s:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        for (id, name) in [(1, "HR"), (2, "HRV")] {
+            let path = &active.active_files[&id];
+            assert!(
+                path.is_file()
+                    && path.starts_with(dir.join(name))
+                    && path.to_string_lossy().ends_with(".csv.partial")
+            );
+        }
+        service.stop_protocol_csv(b).unwrap();
+        assert!(
+            service
+                .protocol_csv_status(b)
+                .unwrap()
+                .active_files
+                .is_empty()
+        );
+        let published = loop {
+            let s = service.protocol_csv_status(b).unwrap();
+            if s.finished {
+                break s;
+            }
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(published.synced, 2);
+        assert_eq!(published.files.len(), 2);
+        Capture::after_binding(&mut service, b, folder, "Bench");
+        assert!(service.protocol_csv_status(b).unwrap().finished);
+        for file in published.files {
+            assert!(file.starts_with(&dir));
+            std::fs::remove_file(file).unwrap();
+        }
+        for name in ["HR", "HRV"] {
+            std::fs::remove_dir(dir.join(name)).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+        service.disconnect(device).unwrap();
+    }
 
     #[test]
     fn fresh_binding_selects_all_declared_functions_and_reopen_preserves_subset() {
@@ -636,7 +787,7 @@ mod tests {
         stats.dropped = 4;
         assert_eq!(
             protocol_status("Device".into(), &stats, true),
-            "Device · Records 13 · Control 2 · Errors 1 · Dropped 4"
+            "Device · Records 13 · Control 2 · Errors 1 · History evictions 4"
         );
     }
 

@@ -41,6 +41,8 @@ pub struct ProtocolCsvStatus {
     pub first_gap: Option<u64>,
     pub publish_failed: bool,
     pub error: Option<String>,
+    /// Actual staging files for currently recording functions, not published history.
+    pub active_files: BTreeMap<u8, PathBuf>,
     pub files: Vec<PathBuf>,
     pub by_function: BTreeMap<u8, u64>,
 }
@@ -235,6 +237,7 @@ impl Sink {
         }
         let mut s = self.state.lock().unwrap();
         s.active = false;
+        s.active_files.clear();
         if let Some(reason) = reason {
             let gap = s.queued + 1;
             s.first_gap.get_or_insert(gap);
@@ -472,6 +475,7 @@ impl Worker {
         // Keep the segment registered until sync succeeds: interleaved streams
         // can make the lowest non-durable row smaller than synced+1.
         self.open.get_mut(&id).unwrap().flush(&self.state)?;
+        self.state.lock().unwrap().active_files.remove(&id);
         self.open.remove(&id).unwrap().publish(&self.state)
     }
     fn write(&mut self, row: Row) -> io::Result<()> {
@@ -539,6 +543,11 @@ impl Worker {
         file.size += line.len() as u64;
         file.pending += 1;
         let mut s = self.state.lock().unwrap();
+        if s.active {
+            s.active_files
+                .entry(row.id)
+                .or_insert_with(|| file.partial.clone());
+        }
         s.written += 1;
         file.first_pending.get_or_insert(s.written);
         *s.by_function.entry(row.id).or_default() += 1;
@@ -570,6 +579,7 @@ impl Worker {
         let result = self.drain(rx);
         let mut s = self.state.lock().unwrap();
         s.active = false;
+        s.active_files.clear();
         if let Err(e) = result {
             let stage = if s.publish_failed {
                 "publication"

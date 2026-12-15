@@ -74,6 +74,8 @@ pub struct ProtocolSummary {
     pub replies: u64,
     pub unknown: u64,
     pub unmatched: u64,
+    /// Records no longer available in the bounded protocol history due to its
+    /// row/byte capacity. This is independent of transport errors and CSV writes.
     pub dropped: u64,
 }
 #[derive(Clone, Debug)]
@@ -373,6 +375,19 @@ mod tests {
         h.clear();
         assert!(h.function_info.is_none());
     }
+    #[test]
+    fn protocol_history_evicts_old_rows_without_counting_parser_errors() {
+        let mut history = History::default();
+        for timestamp in 0..4_113 {
+            history.record("ble/rx", timestamp, vec![], vec![]);
+        }
+        assert_eq!(history.stats.records, 4_113);
+        assert_eq!(history.stats.dropped, 3_857);
+        assert_eq!(history.stats.errors, 0);
+        assert_eq!(history.rows.len(), 256);
+        assert_eq!(history.rows.front().unwrap().seq, 3_858);
+    }
+
     #[test]
     fn text_bytes_can_evict_history_long_before_the_record_limit() {
         let mut history = History::default();
