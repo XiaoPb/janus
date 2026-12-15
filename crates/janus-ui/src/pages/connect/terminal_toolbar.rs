@@ -382,7 +382,7 @@ impl DeviceWorkspace {
                     .iter()
                     .rfind(|line| line.tx)
                     .unwrap();
-                assert_eq!(tx.data, [0xAB, 0x0C]);
+                assert_eq!(tx.data, [0x0A, 0xBC]);
                 assert!(ui.fields[&id].draft.read(cx).value().is_empty());
                 ui.action(id, epoch, Action::Format(false), window, cx);
             } else {
@@ -393,7 +393,7 @@ impl DeviceWorkspace {
             }
         });
         if verify {
-            eprintln!("JANUS_HEX_DRAFT_OK filtered=true wire=AB0C");
+            eprintln!("JANUS_HEX_DRAFT_OK filtered=true wire=0ABC");
         }
     }
 

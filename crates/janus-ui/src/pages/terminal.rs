@@ -265,14 +265,20 @@ pub enum TerminalPayload {
     Empty,
 }
 
-/// Only the terminal pads the last incomplete byte. Protocol fields use strict decoders.
+/// Terminal HEX input is padded at the high end; protocol fields stay strict.
 pub(crate) fn terminal_hex_bytes(input: &str) -> Vec<u8> {
     let mut digits = input
         .chars()
         .filter_map(|ch| ch.to_digit(16).map(|n| n as u8));
-    let mut bytes = Vec::with_capacity(input.len().div_ceil(2));
-    while let Some(first) = digits.next() {
-        bytes.push(digits.next().map_or(first, |second| first << 4 | second));
+    let count = input.bytes().filter(u8::is_ascii_hexdigit).count();
+    let mut bytes = Vec::with_capacity(count.div_ceil(2));
+    if !count.is_multiple_of(2)
+        && let Some(first) = digits.next()
+    {
+        bytes.push(first);
+    }
+    while let (Some(high), Some(low)) = (digits.next(), digits.next()) {
+        bytes.push(high << 4 | low);
     }
     bytes
 }
@@ -319,7 +325,7 @@ pub(crate) fn clean_hex_input(
     }
 }
 
-/// 文本格式保留换行语义，HEX 格式在发送时补足末尾单个半字节。
+/// 文本格式保留换行语义，HEX 格式在发送时给奇数位输入前置一个零。
 pub fn parse_payload(input: &str, format: TerminalSendFormat) -> TerminalPayload {
     match format {
         TerminalSendFormat::Text => {
@@ -955,7 +961,7 @@ mod tests {
     }
 
     #[test]
-    fn hex_payload_filters_and_pads_the_last_nibble() {
+    fn hex_payload_filters_and_pads_the_high_nibble() {
         assert_eq!(
             parse_payload("01 ff, 0A-7E", TerminalSendFormat::Hex),
             TerminalPayload::Ready(vec![0x01, 0xff, 0x0a, 0x7e])
@@ -970,7 +976,7 @@ mod tests {
         );
         assert_eq!(
             parse_payload("ABC", TerminalSendFormat::Hex),
-            TerminalPayload::Ready(vec![0xab, 0x0c])
+            TerminalPayload::Ready(vec![0x0a, 0xbc])
         );
     }
 
@@ -982,7 +988,7 @@ mod tests {
             Some(("Ab9".into(), vec![(1..2, true), (2..2, false)]))
         );
         assert_eq!(terminal_hex_bytes("!x中"), Vec::<u8>::new());
-        assert_eq!(terminal_hex_bytes("zA Gf 9"), [0xaf, 9]);
+        assert_eq!(terminal_hex_bytes("zA Gf 9"), [0x0a, 0xf9]);
     }
 
     #[test]

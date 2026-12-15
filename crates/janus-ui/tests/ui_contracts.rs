@@ -96,7 +96,7 @@ fn hex_input_filters_non_ascii_digits_and_pads_the_final_nibble() {
     for (input, expected) in [
         ("4G", vec![4]),
         ("A", vec![10]),
-        ("48 6", vec![0x48, 6]),
+        ("48 6", vec![0x04, 0x86]),
         ("48 ６９", vec![0x48]),
         ("00 🛑", vec![0]),
     ] {

@@ -529,7 +529,7 @@ mod tests {
         assert!(run.poll_live(&mut session, "41 c", "", now, &mut service));
         let mut bytes = [0; 2];
         peer.read_exact(&mut bytes).unwrap();
-        assert_eq!(bytes, [65, 12]);
+        assert_eq!(bytes, [0x04, 0x1c]);
         let first = run.live.as_ref().unwrap().pending.unwrap();
         let later = now + Duration::from_secs(1);
         assert!(run.poll_live(&mut session, "41 c", "", later, &mut service));
@@ -555,7 +555,7 @@ mod tests {
         }
         assert!(run.poll_live(&mut session, "41 c", "", later, &mut service));
         peer.read_exact(&mut bytes).unwrap();
-        assert_eq!(bytes, [65, 12]);
+        assert_eq!(bytes, [0x04, 0x1c]);
         assert_eq!(session.history.len(), 1);
         assert!(!run.poll_live(
             &mut session,
