@@ -27,6 +27,7 @@ mod choices;
 mod first_frame;
 mod fixed;
 mod functions;
+mod grid;
 mod hardware;
 mod parity;
 mod protocol_source;
@@ -182,6 +183,7 @@ pub struct PlotWorkspace {
     sources: Vec<Source>,
     source_target: usize,
     parity_sources: Option<Vec<Source>>,
+    chart_columns: Rc<Cell<usize>>,
     handles: [gpui_kit::FocusHandle; 6],
     clock: u64,
     playback: u64,
@@ -292,6 +294,7 @@ impl PlotWorkspace {
             sources: vec![],
             source_target: 0,
             parity_sources: None,
+            chart_columns: Rc::new(Cell::new(1)),
             handles: std::array::from_fn(|_| cx.focus_handle()),
             clock: 0,
             playback: 0,
@@ -2485,19 +2488,44 @@ fn render_chart(
     let axis = &d.data.axis;
     let (a, b) = c.range;
     let span = b - a;
+    let algo_waiting = if let Axis::Frames { function_id, .. } = d.data.axis {
+        let key_prefix = format!("f{function_id}.algo[");
+        let mut visible = c.lines.iter().filter(|line| line.visible).peekable();
+        visible.peek().is_some()
+            && visible.all(|line| {
+                d.data.names[line.col].starts_with(&key_prefix)
+                    && d.data.values[line.col].iter().all(Option::is_none)
+            })
+    } else {
+        false
+    };
+    let title = div()
+        .min_w_0()
+        .max_w_full()
+        .truncate()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_sm()
+        .child(title_for_chart(d, id, en));
+    let title = if algo_waiting {
+        title
+            .id(format!("{prefix}-title"))
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(if en {
+                    "No algorithm results in the current buffer."
+                } else {
+                    "当前缓冲区还没有收到算法结果。"
+                })
+                .build(window, cx)
+            })
+            .into_any_element()
+    } else {
+        title.into_any_element()
+    };
     let mut header = toolbar()
         .pb_2()
         .border_b_1()
         .border_color(rgb(t.line))
-        .child(
-            div()
-                .min_w_0()
-                .max_w_full()
-                .truncate()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_sm()
-                .child(title_for_chart(d, id, en)),
-        )
+        .child(title)
         .child(div().flex_1());
     let unit_name = axis_unit(d, c).unwrap_or_else(|| {
         if d.is_example
@@ -2826,19 +2854,6 @@ fn render_chart(
         } else {
             "没有可见曲线，请选择通道或恢复显示。"
         }));
-    } else if let Axis::Frames { function_id, .. } = d.data.axis {
-        let prefix = format!("f{function_id}.algo[");
-        let mut visible = c.lines.iter().filter(|l| l.visible);
-        if visible.all(|l| {
-            d.data.names[l.col].starts_with(&prefix)
-                && d.data.values[l.col].iter().all(Option::is_none)
-        }) {
-            body = body.child(label(if en {
-                "No algorithm results for these channels in the current buffer."
-            } else {
-                "当前缓冲区没有收到这些通道的算法结果。"
-            }));
-        }
     }
     // Only whole channel cells wrap; the action rail never moves with a value.
     let mut adjustments = row().flex_1().min_w(px(210.)).gap(px(4.));
@@ -2896,8 +2911,13 @@ fn render_chart(
     for (line, stats, tools) in traces {
         let col = line.col;
         let tag = format!("{prefix}-{col}");
-        let name = &functions::column_label(&d.data, col);
+        let name = functions::column_label(&d.data, col);
         let color = channel_color(&t, line.color);
+        let label_width = match &d.data.axis {
+            Axis::Frames { .. } if c.trace_limit == 5 => 156.,
+            Axis::Frames { .. } => 86.,
+            _ => 64.,
+        };
         let mut metric = if c.selection.is_some() {
             metric_row().gap(px(4.))
         } else if d.show_stats {
@@ -2906,7 +2926,7 @@ fn render_chart(
             div()
                 .flex()
                 .items_center()
-                .w(px(80.))
+                .w(px(label_width + 8.))
                 .max_w_full()
                 .flex_grow(1.)
         };
@@ -2917,39 +2937,53 @@ fn render_chart(
             (false, false) => "显示",
         };
         metric = metric.child(
-            div()
-                .w(px(match &d.data.axis {
-                    Axis::Frames { .. } if c.trace_limit == 5 => 156.,
-                    Axis::Frames { .. } => 86.,
-                    _ => 64.,
-                }))
-                .flex_none()
-                .truncate()
-                .child(
-                    button(
-                        &format!("{tag}-toggle"),
-                        format!("{} {}", if line.visible { "●" } else { "○" }, name),
-                        cx,
-                        move |w, _, _| {
-                            if let Some(doc) = w.current_mut()
-                                && let Some(l) =
-                                    doc.charts[id].lines.iter_mut().find(|l| l.col == col)
-                            {
-                                l.visible = !l.visible;
-                            }
-                        },
+            div().w(px(label_width)).flex_none().truncate().child(
+                Button::new(format!("analysis-{tag}-toggle"))
+                    .ghost()
+                    .accessibility_label(name.clone())
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        let w = &mut app.plot_workspace;
+                        if let Some(doc) = w.current_mut()
+                            && let Some(l) = doc.charts[id].lines.iter_mut().find(|l| l.col == col)
+                        {
+                            l.visible = !l.visible;
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1()
+                            .child({
+                                let marker = div()
+                                    .flex_none()
+                                    .size(px(8.))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(rgb(if line.visible {
+                                        color
+                                    } else {
+                                        t.ink_muted
+                                    }));
+                                if line.visible {
+                                    marker.bg(rgb(color))
+                                } else {
+                                    marker
+                                }
+                            })
+                            .child(div().min_w_0().truncate().child(name.clone())),
                     )
+                    .w_full()
                     .tooltip(format!(
                         "{visibility} {}",
                         functions::column_hint(&d.data, col, en)
                     ))
                     .with_size(Size::XSmall)
-                    .text_color(rgb(if line.visible {
-                        color
-                    } else {
-                        t.ink_muted
-                    })),
-                ),
+                    .text_color(rgb(if line.visible { color } else { t.ink_muted })),
+            ),
         );
         if let Some(range) = c.selection.filter(|_| line.visible) {
             metric = metric.child(
@@ -3047,7 +3081,7 @@ fn render_chart(
             let editing = w
                 .editor
                 .is_some_and(|edit| edit.chart == id && edit.col == col);
-            let description = offset_description(c.number, name, axis, line.delta, en);
+            let description = offset_description(c.number, &name, axis, line.delta, en);
             let hint = |zh, english| format!("{description} · {}", if en { english } else { zh });
             let mut editrow = action_group()
                 .w(px(210.))
@@ -3609,7 +3643,22 @@ pub fn render(
             }
         },
     ));
-    root = root.child(header.flex_none()).child(details.flex_none());
+    let measured = w.chart_columns.clone();
+    let columns = measured.get();
+    let header = div()
+        .w_full()
+        .min_w_0()
+        .flex_none()
+        .on_children_prepainted(move |children, window, _| {
+            if let Some(header) = children.first() {
+                let next = grid::columns(header.size.width.into());
+                if measured.replace(next) != next {
+                    window.refresh();
+                }
+            }
+        })
+        .child(header.w_full().min_w_0());
+    root = root.child(header).child(details.flex_none());
     if d.playback_tools || d.running {
         root = root.child(playback.flex_none());
     }
@@ -3643,10 +3692,19 @@ pub fn render(
             + usize::from(d.playback_tools || d.running)
             + usize::from(d.notice.is_some())
             + usize::from(w.error.is_some());
-        d.chart_scroll.scroll_to_item(prior + index);
+        d.chart_scroll.scroll_to_item(prior + index / columns);
     }
-    for id in 0..d.charts.len() {
-        root = root.child(render_chart(id, d, w, t, en, cx));
+    for ids in grid::rows(d.charts.len(), columns) {
+        let mut row = div().flex().flex_none().w_full().gap(px(grid::GAP));
+        for id in ids {
+            row = row.child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .child(render_chart(id, d, w, t, en, cx)),
+            );
+        }
+        root = root.child(row);
     }
     if let Some(output) = &d.output {
         root = root.child(
