@@ -145,7 +145,7 @@ pub(super) fn validate_root(dir: &Path) -> io::Result<()> {
     local_drive(dir)?;
     Ok(())
 }
-pub(super) fn checked_directory(dir: &Path) -> io::Result<Vec<File>> {
+pub(crate) fn checked_directory(dir: &Path) -> io::Result<Vec<File>> {
     walk(dir, false)
 }
 

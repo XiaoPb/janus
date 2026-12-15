@@ -17,6 +17,30 @@ pub fn terminal_directory(transport: &str) -> Option<PathBuf> {
     Some(exe.parent()?.join("log").join(transport)).filter(|p| p.is_absolute())
 }
 
+/// One-shot view exports never share a recorder, create directories or replace files.
+pub const MAX_TERMINAL_EXPORT: usize = 32 * 1024 * 1024;
+
+pub fn write_terminal_export(path: &Path, text: &str) -> io::Result<()> {
+    if text.is_empty()
+        || text.len() > MAX_TERMINAL_EXPORT
+        || !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+        || !path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .is_some_and(|v| !v.contains(':') && !v.chars().any(char::is_control))
+    {
+        return Err(invalid("invalid terminal export"));
+    }
+    let _guard = crate::protocol_csv::naming::checked_directory(
+        path.parent().ok_or_else(|| invalid("no local directory"))?,
+    )?;
+    let mut out = File::create_new(path)?;
+    out.write_all(text.as_bytes())?;
+    out.sync_all()
+}
+
 struct Raw {
     data: BufWriter<File>,
     index: BufWriter<File>,
@@ -207,6 +231,28 @@ mod tests {
         session_id: 9,
         epoch: 1,
     };
+
+    #[test]
+    fn terminal_export_is_local_and_never_overwrites() -> io::Result<()> {
+        let file = std::env::temp_dir().join(format!(
+            "janus-visible-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert!(write_terminal_export(Path::new("relative.txt"), "test").is_err());
+        assert!(write_terminal_export(&file.with_extension("dat"), "test").is_err());
+        assert!(write_terminal_export(&file, "").is_err());
+        write_terminal_export(&file, "RX  00 FF")?;
+        assert_eq!(
+            write_terminal_export(&file, "other").unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read_to_string(&file)?, "RX  00 FF");
+        fs::remove_file(file)
+    }
 
     #[test]
     fn dual_files_stream_without_corrupting_split_utf8_or_raw_bytes() -> io::Result<()> {
