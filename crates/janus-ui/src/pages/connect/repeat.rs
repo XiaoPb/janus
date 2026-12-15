@@ -84,9 +84,13 @@ use janus_services::{
     AppService, Direction, SendRequest, SessionKey, TransportEvent, TransportState,
 };
 
+#[cfg(test)]
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Live {
+    run_id: u64,
+    _owner: std::sync::Arc<()>,
+    submitted: u64,
     key: SessionKey,
     request: SendRequest,
     json: bool,
@@ -130,7 +134,7 @@ impl Run {
         interval: &str,
         topic: &str,
         now: Instant,
-        service: &AppService,
+        service: &mut AppService,
     ) -> Option<Self> {
         if !s.hardware {
             return None;
@@ -147,7 +151,13 @@ impl Run {
             SendRequest::bytes(s.validated_payload_for_topic(s.epoch, text, topic).ok()?);
         request.route = route;
         request.retain = retain;
+        let run_id = service
+            .automation_start(key, request.clone(), run.every, None, false, now)
+            .ok()?;
         run.live = Some(Live {
+            run_id,
+            _owner: service.automation_quick_owner(key, run_id)?,
+            submitted: 0,
             key,
             request,
             json,
@@ -161,8 +171,7 @@ impl Run {
         s: &mut Session,
         text: &str,
         topic: &str,
-        now: Instant,
-        service: &mut AppService,
+        service: &AppService,
     ) -> bool {
         if !self.matches(s, text) || !s.hardware {
             return false;
@@ -183,29 +192,21 @@ impl Run {
         {
             return false;
         }
-        // Only one request may be in flight. Completion means a transport TX, not a device reply.
-        if let Some((_, deadline)) = live.pending {
-            if now >= deadline {
-                s.error = "确认超时 · 结果未知，不自动重发";
-                return false;
-            }
-            return true;
+        let Some(snapshot) = service
+            .automation_snapshot(live.key)
+            .filter(|s| s.id == live.run_id)
+        else {
+            return false;
+        };
+        if snapshot.submitted > live.submitted {
+            live.submitted = snapshot.submitted;
+            s.remember_sent(&self.text);
         }
-        if now < self.due {
-            return true;
+        live.pending = snapshot.pending;
+        if snapshot.error.is_some() {
+            s.error = "循环发送失败 / Repeat send failed";
         }
-        match service.send_request(live.key, live.request.clone()) {
-            Ok(id) => {
-                live.pending = Some((id, now + WRITE_TIMEOUT));
-                self.due = now + self.every;
-                s.remember_sent(&self.text);
-                true
-            }
-            Err(_) => {
-                s.error = "循环发送失败 / Repeat send failed";
-                false
-            }
-        }
+        snapshot.active()
     }
 
     fn observe(&mut self, key: SessionKey, event: &TransportEvent) -> bool {
@@ -339,7 +340,7 @@ impl JanusApp {
             &f.interval.read(cx).value(),
             &f.config.read(cx).value(),
             Instant::now(),
-            &self.service,
+            &mut self.service,
         );
         f.repeat_open = f.repeat.is_none();
     }
@@ -358,8 +359,7 @@ impl JanusApp {
                         s,
                         &f.draft.read(cx).value(),
                         &f.config.read(cx).value(),
-                        now,
-                        &mut self.service,
+                        &self.service,
                     )
                 });
             if !valid {
@@ -367,7 +367,7 @@ impl JanusApp {
                 changed = true;
             }
         }
-        changed
+        changed | self.service.automation_tick(now)
     }
 }
 
@@ -484,6 +484,9 @@ mod tests {
         let mut run = Run::start(&session, "ok", "100", now).unwrap();
         run.live = Some(Live {
             key,
+            run_id: 1,
+            _owner: std::sync::Arc::new(()),
+            submitted: 0,
             request: SendRequest::bytes(b"ok".to_vec()),
             json: false,
             pending: Some((7, deadline)),
@@ -526,15 +529,17 @@ mod tests {
         session.network = Some(network::Link::new(key, "loopback".into()));
         session.send_hex = true;
         let start = Instant::now();
-        let mut run = Run::start_live(&session, "41 c", "100", "", start, &service).unwrap();
+        let mut run = Run::start_live(&session, "41 c", "100", "", start, &mut service).unwrap();
         let now = start + Duration::from_secs(3);
-        assert!(run.poll_live(&mut session, "41 c", "", now, &mut service));
+        service.automation_tick(now);
+        assert!(run.poll_live(&mut session, "41 c", "", &service));
         let mut bytes = [0; 2];
         peer.read_exact(&mut bytes).unwrap();
         assert_eq!(bytes, [0x04, 0x1c]);
         let first = run.live.as_ref().unwrap().pending.unwrap();
         let later = now + Duration::from_secs(1);
-        assert!(run.poll_live(&mut session, "41 c", "", later, &mut service));
+        service.automation_tick(later);
+        assert!(run.poll_live(&mut session, "41 c", "", &service));
         assert_eq!(run.live.as_ref().unwrap().pending, Some(first));
         let deadline = Instant::now() + Duration::from_secs(3);
         while run.live.as_ref().unwrap().pending.is_some() {
@@ -555,21 +560,17 @@ mod tests {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert!(run.poll_live(&mut session, "41 c", "", later, &mut service));
+        service.automation_tick(later);
+        assert!(run.poll_live(&mut session, "41 c", "", &service));
         peer.read_exact(&mut bytes).unwrap();
         assert_eq!(bytes, [0x04, 0x1c]);
         assert_eq!(session.history.len(), 1);
-        assert!(!run.poll_live(
-            &mut session,
-            "41 c",
-            "",
-            later + WRITE_TIMEOUT,
-            &mut service
-        ));
+        service.automation_tick(later + WRITE_TIMEOUT);
+        assert!(!run.poll_live(&mut session, "41 c", "", &service));
         assert!(!session.error.is_empty());
-        assert!(!run.poll_live(&mut session, "42 00", "", later, &mut service));
+        assert!(!run.poll_live(&mut session, "42 00", "", &service));
         session.epoch += 1;
-        assert!(!run.poll_live(&mut session, "41 c", "", later, &mut service));
+        assert!(!run.poll_live(&mut session, "41 c", "", &service));
     }
     #[test]
     fn guarded_repeat_deadlines_and_history() {
