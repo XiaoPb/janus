@@ -148,6 +148,7 @@ impl JanusApp {
         self.devices_ui.create_fields(&s, w, cx);
         if let Some(f) = self.devices_ui.fields.get_mut(&id) {
             f.capture = Some(capture::Capture::new(
+                "uart",
                 port,
                 &prefs.path,
                 prefs.raw,
@@ -219,7 +220,7 @@ impl JanusApp {
                 if s.panel == Some(Panel::Recorder)
                     && let Some(rec) = ui.fields.get_mut(&id).and_then(|f| f.capture.as_mut())
                 {
-                    rec.dispatch(id, a, &mut self.service);
+                    rec.dispatch(s, a, &mut self.service);
                 }
             }
             Action::Recorder | Action::Dismiss => ui.action(id, epoch, a, w, cx),
@@ -276,7 +277,7 @@ impl JanusApp {
             .border_1()
             .border_color(rgb(t.line))
             .bg(rgb(t.surface));
-        for r in ui.detached.values().rev() {
+        for r in ui.detached.values().rev().filter(|r| r.belongs_to("uart")) {
             form = form.child(r.summary(&t, en));
         }
         if let Some(picker) = &ui.port_picker {

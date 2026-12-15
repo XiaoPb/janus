@@ -544,6 +544,9 @@ pub(in super::super) fn landing(
             ),
         )
     }
+    for r in ui.detached.values().rev().filter(|r| r.belongs_to("mqtt")) {
+        form = form.child(r.summary(t, en));
+    }
     main = main.child(title).child(form);
     if b.blocked {
         main = main.child(text(
@@ -892,6 +895,7 @@ pub(in super::super) fn session(
     let hidden = v.collapsed.unwrap_or(false);
     let off = !s.can_send();
     let toolbar = row()
+        .flex_wrap()
         .child(
             Button::new("mqtt-rail")
                 .small()
@@ -908,7 +912,7 @@ pub(in super::super) fn session(
         .child(
             div()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(128.))
                 .child(Input::new(&f.filter).aria_label(l("订阅精确主题", "Exact topic"))),
         )
         .child(text("QoS 0", t.ink_muted))
@@ -922,6 +926,11 @@ pub(in super::super) fn session(
                 .h(px(34.))
                 .with_variant(ButtonVariant::Primary)
                 .h(px(34.)),
+        )
+        .children(
+            f.capture
+                .as_ref()
+                .map(|r| action(s, Action::Recorder, r.label(en), false, cx).h(px(34.))),
         )
         .child(
             action(

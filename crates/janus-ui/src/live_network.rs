@@ -627,6 +627,16 @@ impl JanusApp {
                 && let Some(s) = ui.mock.sessions.remove(&id)
             {
                 ui.create_fields(&s, w, cx);
+                let prefs = self.preferences.applied();
+                if let Some(fields) = ui.fields.get_mut(&id) {
+                    fields.capture = Some(capture::Capture::new(
+                        s.kind,
+                        s.name(),
+                        &prefs.path,
+                        prefs.raw,
+                        prefs.text,
+                    ));
+                }
                 ui.mock.sessions.insert(id, s);
             }
             if k == "ble"
@@ -973,6 +983,16 @@ impl JanusApp {
         }
         let key = s.network.as_ref().unwrap().key;
         match a {
+            Action::Recorder if f.capture.is_some() && s.panel.is_none() => {
+                ui.action(id, epoch, a, w, cx)
+            }
+            Action::Dismiss if s.panel == Some(Panel::Recorder) => ui.action(id, epoch, a, w, cx),
+            Action::Choose(_) | Action::Record => {
+                if let Some(rec) = &mut f.capture {
+                    rec.dispatch(s, a, &mut self.service);
+                }
+            }
+            _ if s.panel == Some(Panel::Recorder) => {}
             Action::Config | Action::Dismiss
                 if k == "ble" && s.network.as_ref().is_some_and(|l| l.gatt.is_some()) =>
             {
@@ -1307,6 +1327,9 @@ impl Network {
             _ => Route::Tcp,
         };
         let busy = self.busy.contains(&route) || k == "ble" && self.scan.busy;
+        for r in ui.detached.values().rev().filter(|r| r.belongs_to(k)) {
+            details = details.child(r.summary(t, en));
+        }
         let mut rows = col().gap_2();
         let mut footer = line()
             .flex_shrink_0()

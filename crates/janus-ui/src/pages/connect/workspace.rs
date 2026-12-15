@@ -372,8 +372,11 @@ impl DeviceWorkspace {
         }
     }
     pub fn close_tab(&mut self, kind: &str, id: u64) {
-        if self.mock.close(kind, id) {
-            self.fields.remove(&id);
+        if self.mock.close(kind, id)
+            && let Some(rec) = self.fields.remove(&id).and_then(|f| f.capture)
+            && rec.has_attempt()
+        {
+            self.detached.insert(id, rec);
         }
     }
     pub(crate) fn smoke_open_session(
@@ -936,6 +939,10 @@ impl DeviceWorkspace {
                 s.config_error = "";
                 set(&f.config, s.applied.clone(), w, cx)
             }
+            Action::Dismiss if s.panel == Some(Panel::Recorder) && s.hardware => {
+                // The MQTT alias uses f.folder; never reset it to a mock capture path.
+                s.panel = None;
+            }
             Action::Dismiss => {
                 f.tools.editing = None;
                 if s.panel == Some(Panel::Config)
@@ -984,7 +991,9 @@ impl DeviceWorkspace {
                 let handle = f.modal_focus.clone();
                 w.on_next_frame(move |window, cx| window.focus(&handle, cx));
                 s.panel = Some(Panel::Recorder);
-                s.error = ""
+                if !s.hardware {
+                    s.error = "";
+                }
             }
             Action::Choose(i) => {
                 if !s.recording.locked() {
@@ -1814,8 +1823,7 @@ fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) 
         || (s.hardware && matches!(a, Action::Repeat | Action::Preview))
         || (s.hardware
             && matches!(a, Action::Config)
-            && !s.network.as_ref().is_some_and(|link| link.gatt.is_some()))
-        || (s.network.is_some() && matches!(a, Action::Recorder));
+            && !s.network.as_ref().is_some_and(|link| link.gatt.is_some()));
     let button = Button::new(format!("terminal-{id}-{a:?}")).small();
     let icon = match a {
         Action::Pause => Some(if s.paused.is_some() {
@@ -3598,6 +3606,17 @@ fn terminal(
                 ),
         )
         .into_any_element();
+    session_with_panel(terminal, s, f, t, en, cx)
+}
+
+fn session_with_panel(
+    terminal: AnyElement,
+    s: &Session,
+    f: &Fields,
+    t: &Tokens,
+    en: bool,
+    cx: &mut Cx<'_>,
+) -> AnyElement {
     let mut root = div().relative().size_full().child(terminal);
     if s.panel.is_some() {
         let viewport = div().id("device-panel").size_full().p_3();
@@ -3669,7 +3688,7 @@ pub fn render_workspace_with_tokens(
         && let (Some(s), Some(fields)) = (ui.mock.sessions.get(&id), ui.fields.get(&id))
     {
         if k == "mqtt" && s.network.is_some() {
-            return network::mqtt::session(
+            let terminal = network::mqtt::session(
                 s,
                 fields,
                 &t,
@@ -3677,6 +3696,7 @@ pub fn render_workspace_with_tokens(
                 ui.wide_ports,
                 cx,
             );
+            return session_with_panel(terminal, s, fields, &t, language == Language::English, cx);
         }
         return terminal(
             TerminalType::applied(preferences, cx),

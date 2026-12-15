@@ -4,8 +4,59 @@ use crate::pages::resolve_recording_root as resolve;
 use janus_services::{AppService, RecordingStatus as Status};
 use std::path::PathBuf;
 
+fn terminal_dir(kind: &str, folder: &str) -> Option<PathBuf> {
+    let default = janus_services::recording::terminal_directory(kind)?;
+    if folder == janus_services::SettingsStore::DATA_ALIAS {
+        return Some(default);
+    }
+    Some(
+        resolve(folder, std::env::home_dir())?
+            .join("log")
+            .join(kind),
+    )
+}
+fn failure_hint(reason: &str, en: bool) -> &'static str {
+    let reason = reason.to_ascii_lowercase();
+    if reason.contains("queue full") {
+        if en {
+            "Recording interrupted. Reduce the data rate and restart recording."
+        } else {
+            "记录队列已满，请降低数据速率后重新记录。"
+        }
+    } else if [
+        "permission denied",
+        "access is denied",
+        "os error 5)",
+        "拒绝访问",
+        "read-only",
+    ]
+    .iter()
+    .any(|needle| reason.contains(needle))
+    {
+        if en {
+            "Choose a writable folder in settings."
+        } else {
+            "请在设置中选择有写入权限的目录。"
+        }
+    } else if reason.contains("disk full")
+        || reason.contains("os error 112)")
+        || reason.contains("no space")
+    {
+        if en {
+            "Free disk space and restart recording."
+        } else {
+            "请释放磁盘空间后重新记录。"
+        }
+    } else if en {
+        "Check the save folder and connection, then try again."
+    } else {
+        "请检查保存目录和设备连接后重试。"
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Capture {
+    kind: &'static str,
     port: String,
     directory: Option<PathBuf>,
     selected: [bool; 2],
@@ -15,10 +66,11 @@ pub(super) struct Capture {
 }
 
 impl Capture {
-    pub(super) fn new(port: &str, folder: &str, raw: bool, text: bool) -> Self {
+    pub(super) fn new(kind: &'static str, port: &str, folder: &str, raw: bool, text: bool) -> Self {
         Self {
+            kind,
             port: port.to_owned(),
-            directory: resolve(folder, std::env::home_dir()),
+            directory: terminal_dir(kind, folder),
             selected: [raw, text],
             segment: None,
             status: None,
@@ -31,14 +83,17 @@ impl Capture {
             Some(Status::Starting | Status::Active | Status::Draining)
         )
     }
+    pub(super) fn belongs_to(&self, kind: &str) -> bool {
+        self.kind == kind
+    }
     pub(super) fn has_attempt(&self) -> bool {
         self.segment.is_some() || self.request_error.is_some()
     }
-    fn enabled(&self) -> bool {
+    fn enabled(&self, online: bool) -> bool {
         if self.locked() {
             return self.status == Some(Status::Active);
         }
-        self.directory.is_some() && self.selected.contains(&true)
+        online && self.directory.is_some() && self.selected.contains(&true)
     }
     fn poll(&mut self, id: u64, service: &AppService) -> bool {
         if !self.locked() {
@@ -51,12 +106,17 @@ impl Capture {
         self.status = next;
         true
     }
-    pub(super) fn dispatch(&mut self, id: u64, a: Action, service: &mut AppService) {
+    pub(super) fn dispatch(&mut self, session: &Session, a: Action, service: &mut AppService) {
+        if !session.hardware || session.kind != self.kind || session.panel != Some(Panel::Recorder)
+        {
+            return;
+        }
+        let id = session.id;
         match a {
             Action::Choose(i) if !self.locked() && i < self.selected.len() => {
                 self.selected[i] = !self.selected[i];
             }
-            Action::Record if self.enabled() => {
+            Action::Record if self.enabled(session.online && !session.disconnect_after_flush) => {
                 let result = if self.locked() {
                     service
                         .stop_recording(id)
@@ -67,12 +127,14 @@ impl Capture {
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_nanos();
-                    let path = dir.join(format!("uart-{id}-{now}"));
+                    let path = dir.join(format!("{}-{id}-{now}", self.kind));
                     let [raw, text] = self.selected;
-                    service.start_recording(id, &path, raw, text).map(|_| {
-                        self.segment = Some(path);
-                        self.status = Some(Status::Starting);
-                    })
+                    service
+                        .start_terminal_recording(id, &path, raw, text)
+                        .map(|_| {
+                            self.segment = Some(path);
+                            self.status = Some(Status::Starting);
+                        })
                 };
                 self.request_error = result.err().map(|e| e.to_string());
             }
@@ -115,11 +177,12 @@ impl Capture {
                 t.danger,
             ));
         }
-        if let Some(Status::Failed(err)) = &self.status {
-            info = info.child(text(err, t.danger));
-        }
-        if let Some(err) = &self.request_error {
-            info = info.child(text(err, t.danger));
+        let failure = self.request_error.as_deref().or(match &self.status {
+            Some(Status::Failed(err)) => Some(err.as_str()),
+            _ => None,
+        });
+        if let Some(reason) = failure {
+            info = info.child(text(failure_hint(reason, en), t.danger));
         }
         info
     }
@@ -135,14 +198,14 @@ impl Capture {
         ));
         for (i, label) in [
             if en {
-                "Raw binary · capture.bin + capture.idx"
+                "Binary · .dat"
             } else {
-                "原始二进制 · capture.bin + capture.idx"
+                "原始二进制 · .dat"
             },
             if en {
-                "UTF-8 text · capture.txt"
+                "ASCII · .log"
             } else {
-                "字符串（UTF-8）· capture.txt"
+                "文本（ASCII）· .log"
             },
         ]
         .into_iter()
@@ -174,7 +237,7 @@ impl Capture {
                                 "开始记录"
                             },
                         ),
-                        !self.enabled(),
+                        !self.enabled(s.online && !s.disconnect_after_flush),
                         cx,
                     )
                     .with_variant(ButtonVariant::Primary),
@@ -185,11 +248,10 @@ impl Capture {
 
 impl JanusApp {
     pub(crate) fn update_recording_folder(&mut self, folder: &str) {
-        let directory = resolve(folder, std::env::home_dir());
         for fields in self.devices_ui.fields.values_mut() {
             if let Some(capture) = &mut fields.capture {
                 // The open segment owns its original path. Only new starts use this one.
-                capture.directory.clone_from(&directory);
+                capture.directory = terminal_dir(capture.kind, folder);
             }
         }
     }
@@ -206,12 +268,13 @@ impl JanusApp {
             changed |= r.poll(id, &self.service);
         }
         // Keep recent summaries on the connection page, never evict pending drains.
-        let mut finished = 0;
+        let mut finished = BTreeMap::new();
         let mut expired = Vec::new();
         for (&id, r) in ui.detached.iter().rev() {
             if !r.locked() {
-                finished += 1;
-                if finished > 3 {
+                let count = finished.entry(r.kind).or_insert(0);
+                *count += 1;
+                if *count > 3 {
                     expired.push(id);
                 }
             }
@@ -235,8 +298,18 @@ mod tests {
             .unwrap()
             .join("data");
         assert_eq!(resolve("data", None).as_ref(), Some(&expected));
-        let rec = Capture::new("fixture", "data", true, false);
-        assert_eq!(rec.directory, Some(expected));
+        for kind in ["uart", "ble", "tcp", "mqtt"] {
+            let rec = Capture::new(kind, "fixture", "data", true, false);
+            assert_eq!(
+                rec.directory,
+                Some(expected.parent().unwrap().join("log").join(kind))
+            );
+            assert_eq!(
+                terminal_dir(kind, expected.to_str().unwrap()),
+                Some(expected.join("log").join(kind))
+            );
+        }
+        assert_eq!(terminal_dir("../other", "data"), None);
         assert!(resolve("data/../private", None).is_none());
         let home = std::env::temp_dir();
         assert_eq!(
@@ -248,28 +321,103 @@ mod tests {
         assert_eq!(resolve("logs", Some(std::env::temp_dir())), None);
     }
     #[test]
+    fn recording_errors_present_actions_not_internal_diagnostics() {
+        assert!(
+            failure_hint("recording queue full; capture interrupted", true).contains("data rate")
+        );
+        assert!(failure_hint("拒绝访问。 (os error 5)", false).contains("权限"));
+        assert!(failure_hint("disk full", true).contains("disk space"));
+        assert!(!failure_hint("internal diagnostic", true).contains("internal"));
+    }
+    #[test]
+    fn terminal_recorder_dispatches_both_sinks_over_local_tcp() {
+        use std::{
+            fs,
+            io::{Read, Write},
+            net::{Ipv4Addr, TcpListener},
+        };
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut service = AppService::new();
+        let id = service.connect_tcp(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut session = Session::new(id, "tcp", 0);
+        session.hardware = true;
+        let mut recorder = Capture::new("tcp", "loopback", "data", true, true);
+        recorder.directory = Some(std::env::temp_dir());
+        recorder.dispatch(&session, Action::Record, &mut service);
+        assert!(!recorder.has_attempt());
+        session.panel = Some(Panel::Recorder);
+        recorder.dispatch(&session, Action::Record, &mut service);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let wait = |service: &mut AppService, recorder: &mut Capture, status| {
+            while recorder.status.as_ref() != Some(&status) {
+                assert!(Instant::now() < deadline, "{recorder:?}");
+                service.pump();
+                recorder.poll(id, service);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(&mut service, &mut recorder, Status::Active);
+        let events = service.subscribe(janus_services::EventFilter::all());
+        service.send(id, b"tx\n").unwrap();
+        let mut bytes = [0; 3];
+        peer.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, *b"tx\n");
+        peer.write_all(b"rx\n").unwrap();
+        // Transport counters can advance before the dispatcher delivers the bytes.
+        let mut delivered = 0;
+        while delivered < 6 {
+            assert!(Instant::now() < deadline);
+            service.pump();
+            for event in events.try_iter() {
+                if let janus_services::AppEvent::FrameReceived { frame, .. } = event {
+                    delivered += frame.raw.len();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        recorder.dispatch(&session, Action::Record, &mut service);
+        wait(&mut service, &mut recorder, Status::Finished);
+        let base = recorder.segment.unwrap();
+        let raw = fs::read(base.with_extension("dat")).unwrap();
+        let log = fs::read_to_string(base.with_extension("log")).unwrap();
+        for extension in ["log", "dat", "idx"] {
+            fs::remove_file(base.with_extension(extension)).unwrap();
+        }
+        assert_eq!(raw, b"tx\nrx\n");
+        assert!(log.contains("tx") && log.contains("rx"), "{log}");
+    }
+    #[test]
     fn capture_selection_and_locks_do_not_fabricate_a_session() {
         let mut service = AppService::with_mode(janus_services::ServiceMode::Mock);
-        let mut rec = Capture::new("fixture", "Documents/Janus", true, false);
+        let mut session = Session::new(7, "uart", 0);
+        session.hardware = true;
+        session.panel = Some(Panel::Recorder);
+        let mut rec = Capture::new("uart", "fixture", "Documents/Janus", true, false);
         rec.directory = Some(std::env::temp_dir());
-        rec.dispatch(7, Action::Choose(0), &mut service);
-        assert!(!rec.enabled());
-        rec.dispatch(7, Action::Record, &mut service);
+        rec.dispatch(&session, Action::Choose(0), &mut service);
+        assert!(!rec.enabled(true));
+        rec.dispatch(&session, Action::Record, &mut service);
         assert!(!rec.has_attempt());
-        rec.dispatch(7, Action::Choose(1), &mut service);
+        rec.dispatch(&session, Action::Choose(1), &mut service);
         assert_eq!(rec.selected, [false, true]);
-        rec.dispatch(7, Action::Choose(0), &mut service);
+        rec.dispatch(&session, Action::Choose(0), &mut service);
         assert_eq!(rec.selected, [true, true]);
+        assert!(!rec.enabled(false));
+        session.online = false;
+        rec.dispatch(&session, Action::Record, &mut service);
+        assert!(!rec.has_attempt());
         rec.status = Some(Status::Active);
-        assert!(rec.enabled());
-        rec.dispatch(7, Action::Choose(0), &mut service);
+        assert!(rec.enabled(true));
+        rec.dispatch(&session, Action::Choose(0), &mut service);
         assert_eq!(rec.selected, [true, true]);
         for status in [Status::Starting, Status::Draining] {
             rec.status = Some(status);
-            assert!(!rec.enabled());
+            assert!(!rec.enabled(true));
         }
         rec.status = Some(Status::Failed("disk".into()));
         assert_eq!(rec.label(true), "Recording error");
-        assert!(rec.enabled());
+        assert!(rec.enabled(true));
     }
 }
