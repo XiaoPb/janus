@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/janus-automation-lua",
     "crates/janus-core",
     "crates/janus-transports",
     "crates/janus-protocols",

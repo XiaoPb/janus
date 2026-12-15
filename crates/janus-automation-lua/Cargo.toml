@@ -1,0 +1,19 @@
+[package]
+name = "janus-automation-lua"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+worker = ["dep:mlua", "dep:encoding_rs"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+mlua = { version = "0.11", features = ["lua54", "vendored"], optional = true }
+encoding_rs = { version = "0.8", optional = true }
+
+[[bin]]
+name = "janus-automation-lua"
+path = "src/main.rs"
+required-features = ["worker"]
