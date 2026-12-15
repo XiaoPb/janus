@@ -196,7 +196,6 @@ impl FunctionTab {
         title(&self.group, en)
     }
     pub(super) fn description(&self, en: bool) -> String {
-        let g = &self.group;
         let n = self.group.fields.len();
         let data = &self.doc.data;
         let frame = data.x.last().copied().unwrap_or_default();
@@ -207,21 +206,27 @@ impl FunctionTab {
             .and_then(|i| data.values[i].last().copied().flatten())
             .map(|v| v.to_string())
             .unwrap_or_else(|| "—".into());
-        let seconds = (frame as f64 - 1.) / self.fps();
+        let seconds = (frame.max(1) as f64 - 1.) / self.fps();
         let lost = self.lost;
-        if en {
+        let mut status = if en {
             format!(
-                "{} · F{} · {n} signals · Frame {frame} · Frame ID {id} · ≈{seconds:.3} s · {lost} dropped",
-                self.title(en),
-                g.function_id
+                "{} · Frame ID {id} · Frame {frame} · {n} signals · ≈{seconds:.3} s",
+                self.title(en)
             )
         } else {
             format!(
-                "{} · F{} · {n} 路信号 · 第 {frame} 帧 · Frame ID {id} · ≈{seconds:.3} s · 丢弃 {lost}",
-                self.title(en),
-                g.function_id
+                "{} · Frame ID {id} · 第 {frame} 帧 · {n} 路信号 · ≈{seconds:.3} s",
+                self.title(en)
             )
+        };
+        if lost > 0 {
+            status.push_str(&if en {
+                format!(" · {lost} dropped")
+            } else {
+                format!(" · 丢弃 {lost}")
+            });
         }
+        status
     }
     fn freeze(&mut self) {
         self.doc.stale = true;

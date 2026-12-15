@@ -267,6 +267,42 @@ fn gatt_label(id: u128) -> String {
     }
 }
 
+fn ble_footer(s: &Session, en: bool) -> String {
+    let Some(link) = s.network.as_ref().filter(|l| {
+        s.kind == "ble" && s.online && l.key.session_id == s.id && l.key.epoch == s.epoch
+    }) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    if let Some(gatt) = &link.gatt_session
+        && gatt.unavailable > 0
+    {
+        out.push_str(&if en {
+            format!(" · Failed subscriptions: {}", gatt.unavailable)
+        } else {
+            format!(" · 订阅失败 {}", gatt.unavailable)
+        });
+    }
+    if let Some(gh) = &link.gh {
+        if gh.crc != 0 {
+            out.push_str(&if en {
+                format!(" · CRC errors {}", gh.crc)
+            } else {
+                format!(" · CRC 错误 {}", gh.crc)
+            });
+        }
+        out.push_str(&if en {
+            format!(
+                " · Notifications {} · Frames {}",
+                gh.notifications, gh.frames
+            )
+        } else {
+            format!(" · 通知 {} · 帧 {}", gh.notifications, gh.frames)
+        });
+    }
+    out
+}
+
 impl Link {
     fn new(key: SessionKey, label: String) -> Self {
         Self {
@@ -300,15 +336,6 @@ impl Link {
     ) -> Div {
         if let Some(gatt) = &self.gatt_session {
             page = page.child(gatt.controls(self.key, s.online, en, t, cx));
-        }
-        if let Some(gh) = &self.gh {
-            page = page.child(terminal_row().child(text(
-                format!(
-                    "RX {} · Frames {} · CRC errors {}",
-                    gh.notifications, gh.frames, gh.crc
-                ),
-                t.ink_muted,
-            )));
         }
         if let Some(e) = &self.error {
             page = page.child(text(e.clone(), t.danger).px_3());
@@ -418,6 +445,29 @@ impl DeviceWorkspace {
     }
 }
 
+fn mqtt_footer(s: &Session, en: bool) -> String {
+    let Some(link) = s.network.as_ref().filter(|l| {
+        s.kind == "mqtt" && s.hardware && l.key.session_id == s.id && l.key.epoch == s.epoch
+    }) else {
+        return String::new();
+    };
+    let messages = link.view.snapshot.messages.len();
+    let evicted = link.view.snapshot.evicted;
+    let mut summary = if en {
+        format!(" · {messages} messages")
+    } else {
+        format!(" · {messages} 条消息")
+    };
+    if evicted != 0 {
+        summary.push_str(&if en {
+            format!(" · {evicted} history evicted")
+        } else {
+            format!(" · 历史淘汰 {evicted}")
+        });
+    }
+    summary
+}
+
 impl JanusApp {
     pub(crate) fn network_route(&self) -> bool {
         matches!(self.route, Route::Ble | Route::Tcp | Route::Mqtt)
@@ -471,7 +521,7 @@ impl JanusApp {
             _ => "已连接",
         };
         format!(
-            "{} · {state}{}    RX {} B    TX {} B",
+            "{} · {state}{}{}{}    RX {} B    TX {} B",
             if !s.online || k == "ble" {
                 s.name()
             } else if k == "mqtt" {
@@ -479,6 +529,8 @@ impl JanusApp {
             } else {
                 "TCP"
             },
+            ble_footer(s, en),
+            mqtt_footer(s, en),
             status_config::summary(s, en),
             s.rx,
             s.tx
@@ -1515,6 +1567,39 @@ mod tests {
         s.network = Some(Link::new(key, format!("live-{id}")));
         ui.mock.sessions.insert(id, s);
         key
+    }
+    #[test]
+    fn ble_footer_only_reports_the_current_session_and_nonzero_errors() {
+        let mut ui = DeviceWorkspace::default();
+        fixture(&mut ui, 7, "ble");
+        fixture(&mut ui, 8, "ble");
+        let s = ui.mock.sessions.get_mut(&7).unwrap();
+        s.online = true;
+        let link = s.network.as_mut().unwrap();
+        link.gatt_session = Some(ble_terminal::GattSession::new(vec![], None, None, 1));
+        let gh = link.gh.get_or_insert_default();
+        gh.notifications = 5;
+        gh.frames = 3;
+        assert_eq!(ble_footer(s, false), " · 订阅失败 1 · 通知 5 · 帧 3");
+        s.network.as_mut().unwrap().gh.as_mut().unwrap().crc = 2;
+        assert!(ble_footer(s, true).contains("CRC errors 2"));
+        s.online = false;
+        assert!(ble_footer(s, false).is_empty());
+        s.online = true;
+        s.epoch += 1;
+        assert!(ble_footer(s, true).is_empty());
+        assert!(ble_footer(&ui.mock.sessions[&8], true).is_empty());
+    }
+    #[test]
+    fn mqtt_footer_reports_history_without_zero_or_other_session_counters() {
+        let mut ui = DeviceWorkspace::default();
+        fixture(&mut ui, 1, "mqtt");
+        let s = ui.mock.sessions.get_mut(&1).unwrap();
+        assert_eq!(mqtt_footer(s, false), " · 0 条消息");
+        s.network.as_mut().unwrap().view.snapshot.evicted = 4;
+        assert_eq!(mqtt_footer(s, false), " · 0 条消息 · 历史淘汰 4");
+        s.epoch += 1;
+        assert!(mqtt_footer(s, true).is_empty());
     }
     fn packet(dir: Direction) -> TransportEvent {
         TransportEvent::Data {

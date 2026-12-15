@@ -1255,11 +1255,7 @@ pub(super) fn about(
 pub(super) fn locations(p: &Preferences, t: Tokens, locale: &'static str, cx: &mut Cx<'_>) -> Div {
     let w = |z, e| word(locale == "en", z, e);
     let l = |k| labels(locale, k);
-    let saved = if p.revision == 0 {
-        l("prefs_not_yet_loaded_or_saved").to_owned()
-    } else {
-        format!("{} {}", l("prefs_local_preferences_revision"), p.revision)
-    };
+
     let mut fields = group(&t)
         .child(field(
             &t,
@@ -1273,7 +1269,7 @@ pub(super) fn locations(p: &Preferences, t: Tokens, locale: &'static str, cx: &m
             IconId::Save,
             l("prefs_settings_file"),
             "%LOCALAPPDATA% / Janus / preferences-v1.json",
-            note(&t, saved),
+            div(),
         ))
         .child(field(
             &t,

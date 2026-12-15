@@ -115,6 +115,25 @@ impl Desk {
         }
     }
 }
+fn protocol_status(mut label: String, s: &janus_services::ProtocolSummary, en: bool) -> String {
+    for (zh, english, value, always) in [
+        ("记录", "Records", s.records, true),
+        ("控制帧", "Control", s.replies, false),
+        ("错误", "Errors", s.errors, false),
+        ("丢弃", "Dropped", s.dropped, false),
+        ("未知", "Unknown", s.unknown, false),
+        ("未匹配", "Unmatched", s.unmatched, false),
+    ] {
+        if always || value != 0 {
+            label.push_str(" · ");
+            label.push_str(if en { english } else { zh });
+            label.push(' ');
+            label.push_str(&value.to_string());
+        }
+    }
+    label
+}
+
 impl ProtocolPanel {
     pub(crate) fn tab_status(&self, app: &JanusApp) -> String {
         let en = app.language == Language::English;
@@ -125,6 +144,12 @@ impl ProtocolPanel {
                 .into_iter()
                 .filter(|&b| Lease::read(app, b).is_some())
                 .count();
+            if let Some(binding) = self.live.target
+                && Lease::read(app, binding).is_some()
+                && let Ok(stats) = app.service.protocol_summary(binding)
+            {
+                return protocol_status(binding.protocol.name.to_string(), &stats, en);
+            }
             return if en {
                 format!("Bound devices · {n}")
             } else {
@@ -132,7 +157,8 @@ impl ProtocolPanel {
             };
         };
         let id = tab.lease.binding.protocol.id;
-        let state = if !tab.lease.valid(app) {
+        let valid = tab.lease.valid(app);
+        let state = if !valid {
             if en {
                 "Binding expired"
             } else {
@@ -143,7 +169,11 @@ impl ProtocolPanel {
                 .page_title(id, en)
                 .unwrap_or(if en { "Bound" } else { "已绑定" })
         };
-        format!("{} · {id} · {state}", tab.title)
+        let label = format!("{} · {id} · {state}", tab.title);
+        if valid && let Ok(stats) = app.service.protocol_summary(tab.lease.binding) {
+            return protocol_status(label, &stats, en);
+        }
+        label
     }
     pub(crate) fn protocol_tabs(&self) -> Tabs {
         let desk = &self.live.desk;
@@ -212,14 +242,6 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
             .map(|(_, name)| name.clone())
             .unwrap_or_else(|| format!("#{}", b.device_id));
         let display = name.clone();
-        let groups = app.service.gh_groups(b).unwrap_or_default().len();
-        let rx = app
-            .service
-            .protocol_summary(b)
-            .ok()
-            .and_then(|s| s.last_rx_ms)
-            .map(|n| format!("{n} ms"))
-            .unwrap_or_else(|| "—".into());
         let id = b.device_id;
         let csv = app.service.protocol_csv_status(b);
         let blocked = csv.as_ref().is_some_and(|s| !s.finished);
@@ -249,15 +271,7 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
                     })),
             )
             .child(hint(
-                format!(
-                    "{} v{} · {} {} · {} {}",
-                    b.protocol.name,
-                    b.protocol.version,
-                    groups,
-                    w("功能", "functions"),
-                    w("最后接收", "Last RX"),
-                    rx
-                ),
+                format!("{} v{}", b.protocol.name, b.protocol.version),
                 t,
             ))
             .child(hint(csv_text(csv.as_ref(), app.language), t))
@@ -341,14 +355,7 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
 pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
     let w = |z, e| wf(app.language, z, e);
     let b = tab.lease.binding;
-    let top = panel(t)
-        .gap_2()
-        .child(plain(tab.title.clone()))
-        .child(plain(format!(
-            "{} v{} · r{}",
-            b.protocol.name, b.protocol.version, b.generation
-        )));
-    let mut root = stack().w_full().gap_3().child(top);
+    let mut root = stack().w_full().gap_3();
     if !tab.lease.valid(app) {
         if let Some(s) = app.service.protocol_csv_status(b) {
             root = root.child(hint(csv_text(Some(&s), app.language), t));
@@ -374,21 +381,6 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
             .child(capture(app, tab, None, t, cx));
     } else if let Some(profile) = declared {
         root = root.child(capture(app, tab, Some(&profile), t, cx));
-    }
-    if let Ok(s) = app.service.protocol_summary(b) {
-        root = root.child(
-            panel(t)
-                .child(heading(w("接收统计", "Receive statistics")))
-                .child(plain(format!(
-                    "{} {} · {} {} · {} {}",
-                    w("记录", "Records"),
-                    s.records,
-                    w("控制帧", "Control"),
-                    s.replies,
-                    w("错误", "Errors"),
-                    s.errors
-                ))),
-        );
     }
     root
 }
@@ -636,6 +628,23 @@ fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protocol_footer_uses_live_counts_and_omits_empty_diagnostics() {
+        let mut stats = janus_services::ProtocolSummary::default();
+        assert_eq!(
+            protocol_status("设备".into(), &stats, false),
+            "设备 · 记录 0"
+        );
+        stats.records = 13;
+        stats.replies = 2;
+        stats.errors = 1;
+        stats.dropped = 4;
+        assert_eq!(
+            protocol_status("Device".into(), &stats, true),
+            "Device · Records 13 · Control 2 · Errors 1 · Dropped 4"
+        );
+    }
 
     #[test]
     fn capture_path_stays_locked_until_drain_finishes() {

@@ -739,18 +739,6 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
                     cx.listener(move |app, _, _, cx| mutate(app, id, |v| v.logs = !v.logs, cx)),
                 ),
         )
-        .child(
-            text(
-                format!(
-                    "{}  ·  {} {}",
-                    rows.len(),
-                    l("淘汰", "dropped"),
-                    v.snapshot.evicted
-                ),
-                t.ink_muted,
-            )
-            .truncate(),
-        )
         .child(div().flex_1())
         .child(
             Button::new("mqtt-freeze")
@@ -820,15 +808,20 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
                     .children(link.error.as_ref().map(|e| text(e.clone(), t.danger))),
             );
     }
-    wrap = wrap.child(
-        header.child(
-            div().flex_1().min_w_0().child(
-                Input::new(&f.query)
-                    .aria_label(l("过滤主题或内容", "Filter topic or payload"))
-                    .small(),
-            ),
+    header = header.child(
+        div().flex_1().min_w_0().child(
+            Input::new(&f.query)
+                .aria_label(l("过滤主题或内容", "Filter topic or payload"))
+                .small(),
         ),
     );
+    if !q.is_empty() || v.topic.is_some() || v.dir != 0 {
+        header = header.child(text(
+            format!("{} {}", l("匹配", "Matches"), rows.len()),
+            t.ink_muted,
+        ));
+    }
+    wrap = wrap.child(header);
     let muted = t.ink_muted;
     let ink = t.ink;
     let ok = t.ok;

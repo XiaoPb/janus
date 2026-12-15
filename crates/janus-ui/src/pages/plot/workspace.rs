@@ -351,11 +351,24 @@ impl PlotWorkspace {
             return source_title(self.entry, en).into();
         };
         let title = if let Some(f) = self.functions.get(&self.active) {
-            f.title(en)
+            f.description(en)
         } else if let Some((name, _)) = self.csv.documents.get(&self.active) {
             name.clone()
         } else if let Some(u) = &self.uart {
-            format!("{} · {}", u.port, u.name)
+            let latest = doc
+                .data
+                .values
+                .first()
+                .and_then(|values| values.last().copied().flatten())
+                .map(concise);
+            let mut title = format!("{} · {} · {}", u.port, u.protocol_label(en), u.name);
+            if let Some(value) = latest {
+                title.push_str(&format!(
+                    " · {} {value}",
+                    if en { "Latest" } else { "最新" }
+                ));
+            }
+            title
         } else {
             stream_tab(doc, en).1
         };
@@ -1055,11 +1068,21 @@ fn status(message: &str, en: bool) -> String {
 fn document_status(title: &str, doc: &Document, en: bool) -> String {
     let n = doc.data.x.len();
     let charts = doc.charts.len();
-    let state = match (doc.stale, doc.running, en) {
-        (true, _, true) => " · Frozen",
-        (true, _, false) => " · 已冻结",
-        (_, true, true) => " · Running",
-        (_, true, false) => " · 运行中",
+    let state = match (doc.stale, doc.paused, doc.running, en) {
+        (true, _, _, true) => " · Frozen",
+        (true, _, _, false) => " · 已冻结",
+        (_, true, _, true) => " · Paused",
+        (_, true, _, false) => " · 已暂停",
+        (_, _, true, true) => " · Running",
+        (_, _, true, false) => " · 运行中",
+        (_, _, _, true) if doc.source.is_some() || matches!(doc.data.axis, Axis::Frames { .. }) => {
+            " · Live"
+        }
+        (_, _, _, false)
+            if doc.source.is_some() || matches!(doc.data.axis, Axis::Frames { .. }) =>
+        {
+            " · 实时"
+        }
         _ => "",
     };
     if en {
@@ -3355,45 +3378,10 @@ pub fn render(
         .child(source_actions);
     let mut details = toolbar().text_size(px(11.)).text_color(rgb(t.ink_muted));
     if let Some(f) = function {
-        details = details
-            .child(f.description(en))
-            .child(functions::rate_editor(w, f, en, cx));
-    } else if let Some(u) = &w.uart {
-        details = details.child(format!(
-            "{} · {} · {}   {} {}",
-            u.port,
-            u.protocol_label(en),
-            u.name,
-            if en { "Latest" } else { "最新" },
-            d.data.values[0]
-                .last()
-                .copied()
-                .flatten()
-                .map(concise)
-                .unwrap_or_default()
-        ));
-    }
-    if let Some((title, _)) = w.csv.documents.get(&w.active) {
-        header = header.child(
-            div()
-                .flex_1()
-                .min_w(px(80.))
-                .truncate()
-                .text_size(px(11.))
-                .text_color(rgb(t.ink_muted))
-                .child(title.chars().take(28).collect::<String>()),
-        );
+        details = details.child(functions::rate_editor(w, f, en, cx));
     }
     if let Some(source) = &d.source {
-        let identity = format!(
-            "{} · {} · r{}",
-            source.endpoint,
-            protocol_source::output(source),
-            source.revision
-        );
-        details = details
-            .child(choices::binding_details(source, en))
-            .child(div().flex_1().min_w(px(96.)).truncate().child(identity));
+        details = details.child(choices::binding_details(source, en));
     }
     if w.active == LIVE_TAB
         && w.parity_sources.is_none()
@@ -3431,42 +3419,20 @@ pub fn render(
             "绑定已变更 · 视图已冻结"
         })));
     } else if w.active == LIVE_TAB || function.is_some() {
-        let (tone, state, action, hint) = match (d.paused, en) {
-            (true, true) => (
-                crate::ui::BadgeTone::Warn,
-                "Paused",
-                "Resume",
-                "Resume at the newest buffered sample",
-            ),
-            (true, false) => (
-                crate::ui::BadgeTone::Warn,
-                "已暂停",
-                "继续",
-                "恢复到最新缓存样本",
-            ),
-            (false, true) => (
-                crate::ui::BadgeTone::Ok,
-                "Live",
-                "Pause",
-                "Freeze the view while buffering incoming samples",
-            ),
-            (false, false) => (
-                crate::ui::BadgeTone::Ok,
-                "实时",
-                "暂停",
-                "冻结当前视图，继续缓存新样本",
-            ),
+        let (action, hint) = match (d.paused, en) {
+            (true, true) => ("Resume", "Resume at the newest buffered sample"),
+            (true, false) => ("继续", "恢复到最新缓存样本"),
+            (false, true) => ("Pause", "Freeze the view while buffering incoming samples"),
+            (false, false) => ("暂停", "冻结当前视图，继续缓存新样本"),
         };
-        let mut transport = action_group()
-            .child(crate::ui::badge(&t, tone, state))
-            .child(
-                button("pause", action, cx, |w, _, _| {
-                    if let Some(doc) = w.current_mut() {
-                        doc.toggle_live_pause();
-                    }
-                })
-                .tooltip(hint),
-            );
+        let mut transport = action_group().child(
+            button("pause", action, cx, |w, _, _| {
+                if let Some(doc) = w.current_mut() {
+                    doc.toggle_live_pause();
+                }
+            })
+            .tooltip(hint),
+        );
         if !d.follow && !d.paused {
             transport = transport.child(button(
                 "follow",

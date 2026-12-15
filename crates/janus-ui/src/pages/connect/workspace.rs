@@ -1840,32 +1840,12 @@ fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) 
     };
     let button = match icon {
         Some(i) => {
-            let tip = if s.network.is_some()
-                && disabled
-                && matches!(
-                    a,
-                    Action::Config
-                        | Action::Recorder
-                        | Action::Repeat
-                        | Action::Preview
-                        | Action::Connection
-                ) {
-                if s.kind == "ble" {
-                    "此蓝牙会话暂不支持该操作 / Not available for this BLE session"
-                } else if s.kind == "tcp" {
-                    "当前 TCP 仅支持手动收发，参数请在连接页设置 / TCP: manual I/O only; edit on the connection tab"
-                } else {
-                    "当前 MQTT 仅支持手动收发与订阅，参数请在连接页设置 / MQTT: manual I/O and subscribe only; edit on the connection tab"
-                }
-            } else {
-                label
-            };
+            let icon_only = matches!(a, Action::HistoryList | Action::Repeat);
             let b = button
                 .accessibility_label(label.to_owned())
-                .tooltip(tip.to_owned())
                 .child(Icon::new(i).size(px(15.)));
-            if matches!(a, Action::HistoryList | Action::Repeat) {
-                b.ghost().w(px(30.))
+            if icon_only {
+                b.ghost().w(px(30.)).tooltip(label.to_owned())
             } else {
                 b.child(label.to_owned())
             }

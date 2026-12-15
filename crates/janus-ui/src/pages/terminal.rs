@@ -27,7 +27,7 @@ use janus_services::{DeviceId, Direction};
 use rust_i18n::t;
 
 use super::PageContext;
-use crate::ui::{BadgeTone, Tokens, badge, divider, empty_state, toolbar};
+use crate::ui::{Tokens, divider, empty_state, toolbar};
 
 /// 每个设备终端日志保留的最大行数。
 pub const TERMINAL_CAPACITY: usize = 2000;
@@ -492,7 +492,7 @@ pub fn render(
         .flex()
         .flex_col()
         .gap_3()
-        .child(toolbar_row(terminal, log, device_id, &tokens, locale, cx))
+        .child(toolbar_row(terminal, device_id, locale, cx))
         .child(log_panel(terminal, log, &tokens, locale, cx))
         .child(send_panel(
             terminal,
@@ -514,30 +514,13 @@ pub fn render(
     page.into_any_element()
 }
 
-/// 工具栏：清空、自动滚动开关、RX/TX 字节计数与行数。
-fn counter_labels(
-    wire: Option<(u64, u64)>,
-    log: &TerminalLineBuffer,
-    locale: &str,
-) -> (String, String) {
-    match wire {
-        Some((rx, tx)) => (format!("{rx} B"), format!("{tx} B")),
-        None => (
-            format_bytes(log.rx_bytes(), locale),
-            format_bytes(log.tx_bytes(), locale),
-        ),
-    }
-}
-
+/// Byte counters belong to the workspace status bar, not the log toolbar.
 fn toolbar_row(
     terminal: &TerminalPageData<'_>,
-    log: &TerminalLineBuffer,
     device_id: DeviceId,
-    tokens: &Tokens,
     locale: &str,
     cx: &mut gpui_kit::Context<crate::JanusApp>,
 ) -> AnyElement {
-    let (rx, tx) = counter_labels(terminal.wire, log, locale);
     let auto_scroll = terminal.auto_scroll;
     let items: Vec<AnyElement> = vec![
         Button::new("terminal-clear")
@@ -559,29 +542,6 @@ fn toolbar_row(
                 cx.notify();
             }))
             .into_any_element(),
-        badge(
-            tokens,
-            BadgeTone::Neutral,
-            t!("terminal_rx_count", locale = locale, count = rx).to_string(),
-        )
-        .into_any_element(),
-        badge(
-            tokens,
-            BadgeTone::Neutral,
-            t!("terminal_tx_count", locale = locale, count = tx).to_string(),
-        )
-        .into_any_element(),
-        badge(
-            tokens,
-            BadgeTone::Neutral,
-            t!(
-                "terminal_line_count",
-                locale = locale,
-                count = log.lines().len()
-            )
-            .to_string(),
-        )
-        .into_any_element(),
     ];
     toolbar(items).into_any_element()
 }
@@ -898,19 +858,14 @@ mod tests {
     }
 
     #[test]
-    fn live_wire_counts_include_delimiters_and_survive_log_clear() {
+    fn visible_log_counts_exclude_wire_delimiters_and_reset_on_clear() {
         let mut log = TerminalLineBuffer::new();
         for line in ["temp=12.34", "temp=23.45", "temp=123"] {
             log.push(0, TerminalDirection::Rx, line);
         }
-        let counts = Some((31, 2048));
-        assert_eq!(counter_labels(None, &log, "en").0, "28 B");
-        assert_eq!(
-            counter_labels(counts, &log, "en"),
-            ("31 B".into(), "2048 B".into())
-        );
+        assert_eq!(log.rx_bytes(), 28);
         log.clear();
-        assert_eq!(counter_labels(counts, &log, "zh-CN").0, "31 B");
+        assert_eq!(log.rx_bytes(), 0);
     }
 
     #[test]

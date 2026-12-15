@@ -320,11 +320,11 @@ impl JanusApp {
         let metrics: Vec<_> = parts.map(str::to_owned).collect();
         let show_detail = !message.is_empty();
         let mode = if crate::synthetic_gh_plot() {
-            "Synthetic"
+            Some("Synthetic")
         } else if self.is_mock() {
-            "Mock"
+            Some("Mock")
         } else {
-            "Hardware"
+            None
         };
         div()
             .id("janus-shell")
@@ -408,7 +408,7 @@ impl JanusApp {
                                     .border_t_1()
                                     .border_color(rgb(t.line))
                                     .text_color(rgb(t.ink_muted))
-                                    .child(
+                                    .children(mode.map(|mode| {
                                         div()
                                             .flex()
                                             .items_center()
@@ -416,8 +416,8 @@ impl JanusApp {
                                             .flex_shrink_0()
                                             .text_color(rgb(t.accent))
                                             .child(Icon::new(IconId::Info).size(px(13.)))
-                                            .child(mode),
-                                    )
+                                            .child(mode)
+                                    }))
                                     .child(
                                         div()
                                             .flex()

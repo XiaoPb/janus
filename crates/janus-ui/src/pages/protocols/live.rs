@@ -676,11 +676,10 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
     if let Some(b) = active {
         actions = actions.child(hint(
             format!(
-                "{}  {} · v{} · r{}",
+                "{}  {} · v{}",
                 w("生效", "Active"),
                 b.protocol.name,
-                b.protocol.version,
-                b.generation
+                b.protocol.version
             ),
             t,
         ));
@@ -721,20 +720,6 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
                 cx,
             ));
         } else if let Some(b) = active.filter(|b| b.protocol.id == "gh-uprotocol") {
-            if let Ok(s) = app.service.protocol_summary(b) {
-                functions = functions.child(hint(
-                    format!(
-                        "{} {} · {} {} · {} {}",
-                        w("记录", "Records"),
-                        s.records,
-                        w("控制帧", "Control"),
-                        s.replies,
-                        w("错误", "Errors"),
-                        s.errors
-                    ),
-                    t,
-                ));
-            }
             functions = functions.child(app.function_buttons(b, lang == Language::English, cx));
         } else {
             functions = functions.child(hint(
@@ -788,7 +773,6 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
         root = root.child(
             panel(t)
                 .child(heading(w("实时解析", "Live decoding")))
-                .child(hint(summary(&s, lang), t))
                 .child(
                     row()
                         .child(div().flex_1().min_w_0().child(chooser))
