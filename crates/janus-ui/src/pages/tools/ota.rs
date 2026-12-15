@@ -344,7 +344,7 @@ impl FormTracks {
 }
 
 const FORM_LABEL_MIN: f32 = 3. * control::FORM;
-const ADDRESS_WIDTH: f32 = 3. * control::FORM + space::LG;
+const ADDRESS_WIDTH: f32 = 6. * control::FORM;
 
 fn stage_label(stage: &str, en: bool) -> &str {
     let (zh, eng) = match stage {
@@ -686,27 +686,14 @@ fn settings(
         }
     }
     let label = tr("写入地址", "Target address");
-    if bank == "single" {
-        fields = fields.child(
-            tracks.row(
-                label,
-                div().truncate().child(
-                    d.package
-                        .as_ref()
-                        .and_then(|pkg| pkg.info().load_address.clone())
-                        .unwrap_or_default(),
-                ),
-                true,
-            ),
-        );
-    } else if let Some(input) = &d.address {
+    if let Some(input) = &d.address {
         fields = fields.child(
             tracks.row(
                 label,
                 regular_input(input)
                     .w_full()
                     .aria_label(label)
-                    .disabled(d.busy()),
+                    .disabled(d.busy() || bank == "single"),
                 true,
             ),
         );
@@ -1034,14 +1021,14 @@ mod tests {
             for width in [280., 400., 620., 900.] {
                 let form = FormTracks::new(width, font);
                 assert!(form.address <= form.field);
-                assert!(form.address <= 152.);
+                assert!(form.address <= 232.);
                 let right_edge = form.label.map_or(0., |label| label + form.gutter) + form.field;
                 assert!((right_edge - form.inset_width).abs() < 0.001);
             }
         }
         let desktop = FormTracks::new(450., 14);
         assert!(desktop.label.is_some());
-        assert_eq!(desktop.address, 112.);
+        assert_eq!(desktop.address, 192.);
         assert!(desktop.address < desktop.field);
         assert!(FormTracks::new(260., 14).label.is_none());
     }
