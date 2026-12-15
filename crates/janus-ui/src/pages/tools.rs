@@ -100,6 +100,8 @@ pub struct Toolbox {
     jobs: MockJobs,
     ota: ota::Pages,
     automation: Option<automation::Workspace>,
+    automation_boot_root: Option<std::path::PathBuf>,
+    automation_drafts: std::collections::HashMap<Option<std::path::PathBuf>, automation::Workspace>,
     sim: simulation::Sim,
     segment: Option<Segment>,
     frame: Option<usize>,
@@ -275,10 +277,6 @@ impl Toolbox {
         self.remember_tab(tool);
         self.modes_by_tool.entry(tool).or_insert(mode);
         self.activate(tool);
-        if tool == Automation {
-            self.automation
-                .get_or_insert_with(|| automation::Workspace::new(window, cx));
-        }
         if tool == Goodix {
             self.ota.init_address(window, cx);
         }

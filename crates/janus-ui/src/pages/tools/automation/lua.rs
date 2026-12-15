@@ -115,10 +115,7 @@ impl Editor {
             !n.is_empty() || !s.is_empty()
         }
     }
-    fn choose_template(&mut self, choice: Option<usize>, w: &mut Window, cx: &mut Ctx<'_>) {
-        if self.template == choice || self.cancel.is_some() {
-            return;
-        }
+    fn stash_template_draft(&mut self, cx: &App) {
         self.drafts.insert(
             self.template,
             TemplateDraft {
@@ -130,9 +127,15 @@ impl Editor {
                 selected: self.selected.clone(),
             },
         );
+    }
+    fn choose_template(&mut self, choice: Option<usize>, w: &mut Window, cx: &mut Ctx<'_>) {
+        if self.template == choice || self.cancel.is_some() {
+            return;
+        }
+        self.stash_template_draft(cx);
         let previous = self.drafts.remove(&choice);
         if let Some(previous) = previous {
-            self.load(
+            self.replace(
                 Script {
                     name: previous.name,
                     source: previous.source,
@@ -148,7 +151,7 @@ impl Editor {
             self.command = previous.command;
             self.selected = previous.selected;
         } else if let Some((name, source)) = choice.and_then(|i| TEMPLATES.get(i)) {
-            self.load(
+            self.replace(
                 Script {
                     name: (*name).into(),
                     source: (*source).into(),
@@ -175,11 +178,31 @@ impl Editor {
         assert_eq!(self.source.read(cx).value().as_str(), TEMPLATES[1].1);
         self.choose_template(Some(0), w, cx);
         assert_eq!(self.source.read(cx).value().as_str(), "-- edited template");
+        self.load(
+            Script {
+                id: "fixture".into(),
+                name: "Saved".into(),
+                source: "return".into(),
+                revision: 1,
+                ..Default::default()
+            },
+            w,
+            cx,
+        );
+        self.choose_template(Some(0), w, cx);
+        assert_eq!(self.source.read(cx).value().as_str(), "-- edited template");
         self.drafts.remove(&Some(1));
-        self.load(Script::default(), w, cx);
+        self.drafts.remove(&Some(0));
+        self.replace(Script::default(), w, cx);
         self.choose_template(Some(0), w, cx);
     }
-    pub(super) fn load(&mut self, s: Script, w: &mut Window, cx: &mut Context<JanusApp>) {
+    pub(super) fn load(&mut self, s: Script, w: &mut Window, cx: &mut Ctx<'_>) {
+        if self.template.is_some() {
+            self.stash_template_draft(cx);
+        }
+        self.replace(s, w, cx);
+    }
+    fn replace(&mut self, s: Script, w: &mut Window, cx: &mut Context<JanusApp>) {
         self.template = None;
         self.grant = Grant::default();
         self.output.clear();
@@ -196,6 +219,7 @@ fn import_script(app: &mut JanusApp, w: &mut Window, cx: &mut Context<JanusApp>)
         return;
     };
     let before = ws.lua.source.read(cx).value().to_string();
+    let root = ws.file.clone();
     #[cfg(windows)]
     let picker = crate::pages::file_picker::pick(w, crate::pages::file_picker::Filter::Lua);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -243,7 +267,7 @@ fn import_script(app: &mut JanusApp, w: &mut Window, cx: &mut Context<JanusApp>)
             })
             .await;
         let _ = this.update_in(cx, |app, w, cx| {
-            if let Some(ws) = app.toolbox.automation.as_mut() {
+            if let Some(ws) = app.toolbox.automation.as_mut().filter(|ws| ws.file == root) {
                 if let Some(s) = script
                     && ws.lua.source.read(cx).value().as_str() == before.as_str()
                 {

@@ -143,6 +143,7 @@ impl JanusApp {
         let offline = service.mode() == ServiceMode::Mock;
         preferences.restore_artwork(cx);
         let startup = preferences.applied();
+        let automation_root = startup.storage_root();
         runtime_log::emit(runtime_log::Event::WindowReady);
         let requested_theme = startup.theme_mode();
         let system_theme = theme_for_appearance(window.appearance());
@@ -346,7 +347,7 @@ impl JanusApp {
             rail: Default::default(),
             input: state::shell_input::ShellInput::new(window, cx),
             preferences,
-            toolbox: Default::default(),
+            toolbox: pages::tools::Toolbox::with_automation_root(automation_root),
             devices_ui: Default::default(),
             protocol_panel: pages::protocols::ProtocolPanel::new(window, cx),
             plot_workspace: pages::plot::PlotWorkspace::new(window, cx, offline),
@@ -993,6 +994,9 @@ impl JanusApp {
 }
 impl Render for JanusApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.route == Route::Tools && self.toolbox.automation_open() {
+            self.ensure_automation_storage(window, cx);
+        }
         self.keep_detached_out_of_primary(cx);
         self.devices_ui.workspace_width = pages::workspace_width(self, window);
         if !self.is_mock() {

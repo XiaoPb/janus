@@ -53,6 +53,31 @@ fn merge(base: &Library, mut incoming: Library, replace: bool) -> Result<(Librar
             }
         };
     }
+    for mut item in incoming.timers {
+        item.binding = None;
+        if let Some(old) = lib
+            .timers
+            .iter_mut()
+            .find(|old| old.id == item.id || old.name == item.name)
+        {
+            conflicts += 1;
+            if replace {
+                item.id = old.id.clone();
+                item.revision = old.revision.saturating_add(1);
+                *old = item;
+                continue;
+            }
+            let original = item.name.clone();
+            let mut n = 2;
+            while lib.timers.iter().any(|old| old.name == item.name) {
+                item.name = format!("{original} ({n})");
+                n += 1;
+            }
+            item.id = format!("timer-{prefix}-{}", lib.timers.len());
+            item.revision = 1;
+        }
+        lib.timers.push(item);
+    }
     merge_group!(commands);
     merge_group!(sequences);
     merge_group!(rules);
@@ -60,7 +85,7 @@ fn merge(base: &Library, mut incoming: Library, replace: bool) -> Result<(Librar
     Ok((lib, conflicts))
 }
 
-fn import(_w: &Window, cx: &mut Ctx<'_>) {
+fn import(_w: &Window, root: Option<std::path::PathBuf>, cx: &mut Ctx<'_>) {
     #[cfg(windows)]
     let picker = crate::pages::file_picker::pick(_w, crate::pages::file_picker::Filter::Json);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -92,12 +117,15 @@ fn import(_w: &Window, cx: &mut Ctx<'_>) {
                 }
                 Library::load(&path).ok().filter(|x| {
                     x.scripts.is_empty()
-                        && !(x.commands.is_empty() && x.rules.is_empty() && x.sequences.is_empty())
+                        && !(x.timers.is_empty()
+                            && x.commands.is_empty()
+                            && x.rules.is_empty()
+                            && x.sequences.is_empty())
                 })
             })
             .await;
         let _ = this.update(cx, |app, cx| {
-            if let Some(ws) = app.toolbox.automation.as_mut() {
+            if let Some(ws) = app.toolbox.automation.as_mut().filter(|ws| ws.file == root) {
                 ws.import = incoming.and_then(|x| {
                     merge(&ws.library, x.clone(), false)
                         .map(|(_, n)| (x, n))
@@ -116,6 +144,7 @@ fn export(app: &mut JanusApp, cx: &mut Ctx<'_>) {
     };
     let mut lib = ws.library.clone();
     lib.scripts.clear();
+    lib.timers.iter_mut().for_each(|x| x.binding = None);
     lib.commands.iter_mut().for_each(|i| i.binding = None);
     lib.sequences.iter_mut().for_each(|i| i.binding = None);
     lib.rules.iter_mut().for_each(|i| {
@@ -213,7 +242,14 @@ pub(super) fn controls(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
                 .outline()
                 .label(tr(en, "导入", "Import"))
                 .disabled(ws.file.is_none())
-                .on_click(cx.listener(|_, _, w, cx| import(w, cx))),
+                .on_click(cx.listener(|app, _, w, cx| {
+                    let root = app
+                        .toolbox
+                        .automation
+                        .as_ref()
+                        .and_then(|ws| ws.file.clone());
+                    import(w, root, cx)
+                })),
         )
         .child(
             regular_button(Button::new("auto-export"))

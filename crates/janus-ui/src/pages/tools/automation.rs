@@ -5,7 +5,7 @@ use crate::ui::grid::{Columns, Grid};
 use gpui_kit::component::{checkbox::Checkbox, input::NumberInput};
 use janus_services::automation_plans::{
     Command, DeviceBinding, DeviceIdentity, Library, Matcher, ReplyRule, Rule, Sequence, Step,
-    compile_sequence,
+    TimerProfile, compile_sequence,
 };
 use janus_services::{
     AppService, Route as Wire, SendRequest, SessionKey, automation::AutomationState as State,
@@ -52,7 +52,7 @@ fn bytes(data: &[u8]) -> String {
 fn tr(en: bool, zh: &'static str, eng: &'static str) -> &'static str {
     if en { eng } else { zh }
 }
-fn path() -> Option<PathBuf> {
+fn legacy_path() -> Option<PathBuf> {
     crate::platform_paths::config_dir().map(|p| p.join("automation/v1/library.json"))
 }
 fn active(s: State) -> bool {
@@ -105,9 +105,40 @@ fn status(svc: &AppService, key: SessionKey, en: bool) -> Option<String> {
 }
 
 impl Toolbox {
+    pub(crate) fn with_automation_root(root: Option<PathBuf>) -> Self {
+        Self {
+            automation_boot_root: root,
+            ..Default::default()
+        }
+    }
+    pub(crate) fn ensure_automation(
+        &mut self,
+        root: Option<PathBuf>,
+        w: &mut Window,
+        cx: &mut Ctx<'_>,
+    ) {
+        if self.automation.as_ref().is_some_and(|ws| ws.file == root) {
+            return;
+        }
+        if let Some(ws) = self.automation.take()
+            && ws.has_draft(cx)
+        {
+            self.automation_drafts.insert(ws.file.clone(), ws);
+        }
+        let legacy = if root.is_some() && root == self.automation_boot_root {
+            legacy_path()
+        } else {
+            None
+        };
+        self.automation = self
+            .automation_drafts
+            .remove(&root)
+            .or_else(|| Some(Workspace::init(w, cx, root, legacy.as_deref())));
+    }
+
     pub(crate) fn smoke_automation(&mut self, section: usize, w: &mut Window, cx: &mut Ctx<'_>) {
         self.automation
-            .get_or_insert_with(|| Workspace::init(w, cx, None));
+            .get_or_insert_with(|| Workspace::init(w, cx, None, None));
         self.open(Automation, 0, w, cx);
         if let Some(ws) = self.automation.as_mut() {
             ws.section = section.min(if lua::available() { 3 } else { 2 });
@@ -145,6 +176,14 @@ impl Toolbox {
     }
 }
 impl JanusApp {
+    pub(crate) fn ensure_automation_storage(&mut self, w: &mut Window, cx: &mut Ctx<'_>) {
+        let root = if self.is_mock() {
+            None
+        } else {
+            self.preferences.applied().storage_root()
+        };
+        self.toolbox.ensure_automation(root, w, cx);
+    }
     pub(crate) fn open_automation(
         &mut self,
         id: u64,
@@ -157,6 +196,7 @@ impl JanusApp {
         };
         self.goto(crate::Route::Tools);
         self.toolbox.open(Automation, 0, w, cx);
+        self.ensure_automation_storage(w, cx);
         let ws = self.toolbox.automation.as_mut().unwrap();
         if ws.key != Some(key)
             && !ws.has_draft(cx)
@@ -195,10 +235,12 @@ pub(super) struct Workspace {
     lua: lua::Editor,
 }
 impl Workspace {
-    pub(super) fn new(w: &mut Window, cx: &mut Ctx<'_>) -> Self {
-        Self::init(w, cx, path())
-    }
-    fn init(w: &mut Window, cx: &mut Ctx<'_>, file: Option<PathBuf>) -> Self {
+    fn init(
+        w: &mut Window,
+        cx: &mut Ctx<'_>,
+        file: Option<PathBuf>,
+        legacy: Option<&std::path::Path>,
+    ) -> Self {
         let defaults = ["", "1000", "0", "", "", "", "", "1000", "0", "0", "", ""];
         let f = std::array::from_fn(|i| {
             let v = defaults[i];
@@ -236,7 +278,7 @@ impl Workspace {
         })
         .detach();
         let lib = if let Some(path) = &file {
-            setup_library(path)
+            setup_library(path, legacy)
         } else {
             let mut lib = Library::default();
             add_factory(&mut lib, true, true).map(|()| lib)
@@ -302,7 +344,9 @@ impl Workspace {
             self.notice = Some(("命令库保存失败", "Could not save library"));
             return false;
         };
-        if Library::load(p).is_ok_and(|old| old == self.library) && lib.save(p).is_ok() {
+        if Library::load_workspace(p, None).is_ok_and(|old| old == self.library)
+            && lib.save_workspace(p).is_ok()
+        {
             self.library = lib;
             self.dirty = false;
             self.notice = Some(("已保存", "Saved"));
@@ -373,7 +417,7 @@ impl Workspace {
             .library
             .item_id(kind, i)
             .map(|id| (kind, id.to_owned()));
-        if kind == 0 || kind == 2 {
+        if matches!(kind, 0 | 2 | 4) {
             self.payload_source = self.picked.clone();
         }
         if kind == 1 {
@@ -390,6 +434,21 @@ impl Workspace {
                 for (k, v) in [(SEQ, s.name), (GROUP, s.group)] {
                     self.f[k].update(cx, |s, cx| s.set_value(v, w, cx));
                 }
+            }
+            4 => {
+                let timer = self.library.timers[i].clone();
+                self.load_cmd(
+                    Command {
+                        name: timer.name,
+                        ..timer.command
+                    },
+                    w,
+                    cx,
+                );
+                for (idx, value) in [(INTERVAL, timer.interval_ms), (COUNT, timer.count)] {
+                    self.f[idx].update(cx, |f, cx| f.set_value(value.to_string(), w, cx));
+                }
+                self.immediate = timer.immediate;
             }
             3 => self.lua.load(self.library.scripts[i].clone(), w, cx),
             _ => {
@@ -446,6 +505,34 @@ impl Workspace {
                     self.notice = Some(("未命中", "No match"));
                 } else {
                     payload()?;
+                }
+            }
+            "timer" => {
+                if c.name.is_empty() {
+                    return Err(());
+                }
+                payload()?;
+                let mut timer = TimerProfile {
+                    id: id(),
+                    revision: 1,
+                    name: c.name.clone(),
+                    command: c,
+                    interval_ms: self.num(INTERVAL, cx)?,
+                    count: self.num(COUNT, cx)?,
+                    immediate: self.immediate,
+                    binding: None,
+                };
+                if let Some(old) = lib.timers.iter_mut().find(|x| x.name == timer.name) {
+                    timer.id = old.id.clone();
+                    timer.revision = old.revision.saturating_add(1);
+                    timer.binding = old.binding.clone();
+                    *old = timer.clone();
+                } else {
+                    lib.timers.push(timer.clone());
+                }
+                if self.save(lib) {
+                    self.picked = Some((4, timer.id.clone()));
+                    self.payload_source = self.picked.clone();
                 }
             }
             "save" => {
@@ -897,35 +984,49 @@ fn directory(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
     let query = ws.val(QUERY, cx).to_lowercase();
     let mut d = col()
         .child(exchange::controls(ws, en, cx))
-        .child(line().justify_end().child(factory_button(ws, en, cx)))
+        .when(ws.section != 0, |d| {
+            d.child(line().justify_end().child(factory_button(ws, en, cx)))
+        })
         .child(field(ws, QUERY, tr(en, "搜索", "Search")));
     let entries = ws
         .library
         .commands
         .iter()
         .enumerate()
-        .map(|(i, c)| (0, i, &c.group, &c.name))
+        .map(|(i, c)| (0, i, c.group.as_str(), c.name.as_str()))
         .chain(
             ws.library
                 .sequences
                 .iter()
                 .enumerate()
-                .map(|(i, c)| (1, i, &c.group, &c.name)),
+                .map(|(i, c)| (1, i, c.group.as_str(), c.name.as_str())),
         )
         .chain(
             ws.library
                 .rules
                 .iter()
                 .enumerate()
-                .map(|(i, c)| (2, i, &c.group, &c.name)),
+                .map(|(i, c)| (2, i, c.group.as_str(), c.name.as_str())),
+        )
+        .chain(
+            ws.library
+                .timers
+                .iter()
+                .enumerate()
+                .map(|(i, x)| (4, i, "", x.name.as_str())),
         );
     for (kind, i, g, name) in entries {
         let caption = if g.is_empty() {
-            name.clone()
+            name.to_owned()
         } else {
             format!("{g} / {name}")
         };
-        if (kind == 2) != (ws.section == 2) || !caption.to_lowercase().contains(&query) {
+        if match ws.section {
+            0 => kind != 4,
+            1 => !matches!(kind, 0 | 1),
+            _ => kind != 2,
+        } || !caption.to_lowercase().contains(&query)
+        {
             continue;
         }
         let mut row = line().child(
@@ -972,7 +1073,7 @@ fn moves(kind: usize, i: usize, en: bool, cx: &mut Ctx<'_>) -> Div {
     .into_iter()
     .enumerate()
     {
-        if kind < 2 && act != 2 {
+        if matches!(kind, 0 | 1 | 4) && act != 2 {
             continue;
         }
         d = d.child(
@@ -1002,6 +1103,7 @@ fn moves(kind: usize, i: usize, en: bool, cx: &mut Ctx<'_>) -> Div {
                         match kind {
                             0 => apply(&mut lib.commands, i, act),
                             1 => apply(&mut lib.sequences, i, act),
+                            4 => apply(&mut lib.timers, i, act),
                             _ => apply(&mut lib.rules, i, act),
                         }
                         ws.save(lib);
@@ -1089,6 +1191,7 @@ fn add_factory(lib: &mut Library, commands: bool, rules: bool) -> Result<(), Str
         .map(|x| x.id.clone())
         .chain(lib.sequences.iter().map(|x| x.id.clone()))
         .chain(lib.rules.iter().map(|x| x.id.clone()))
+        .chain(lib.timers.iter().map(|x| x.id.clone()))
         .chain(lib.scripts.iter().map(|x| x.id.clone()))
         .collect::<std::collections::HashSet<_>>();
     if commands {
@@ -1120,20 +1223,14 @@ fn add_factory(lib: &mut Library, commands: bool, rules: bool) -> Result<(), Str
     }
     lib.validate()
 }
-fn setup_library(path: &std::path::Path) -> Result<Library, String> {
-    let exists = path.try_exists().map_err(|e| e.to_string())?;
-    let mut lib = Library::load(path)?;
-    if !exists {
+fn setup_library(
+    root: &std::path::Path,
+    legacy: Option<&std::path::Path>,
+) -> Result<Library, String> {
+    let mut lib = Library::load_workspace(root, legacy)?;
+    if !Library::workspace_exists(root)? {
         add_factory(&mut lib, true, true)?;
-        if path.try_exists().map_err(|e| e.to_string())? {
-            return Library::load(path);
-        }
-        if let Err(err) = lib.save_new(path) {
-            if path.try_exists().map_err(|e| e.to_string())? {
-                return Library::load(path);
-            }
-            return Err(err);
-        }
+        lib.save_workspace(root)?;
     }
     Ok(lib)
 }
@@ -1281,6 +1378,10 @@ pub(super) fn view(ctx: &PageContext<'_>, area: f32, t: Tokens, en: bool, cx: &m
                         })),
                 ),
         );
+        body = body.child(field(ws, NAME, tr(en, "名称", "Name")));
+        actions = actions
+            .child(action("new", tr(en, "新建", "New"), cx))
+            .child(action("timer", tr(en, "保存定时任务", "Save timer"), cx));
         actions = actions.child(action(
             "lines",
             tr(en, "按行生成序列", "Split into steps"),
@@ -1320,17 +1421,14 @@ pub(super) fn view(ctx: &PageContext<'_>, area: f32, t: Tokens, en: bool, cx: &m
     if ws.section == 1 {
         main = main.child(card(&t, None, sequence(ws, en, cx).into_any_element()));
     }
-    if ws.section == 0 {
-        return layout(main);
-    }
 
     let list = card(
         &t,
         Some(
-            if ws.section == 1 {
-                tr(en, "命令库", "Library")
-            } else {
-                tr(en, "规则", "Rules")
+            match ws.section {
+                0 => tr(en, "定时发送", "Timer"),
+                1 => tr(en, "命令库", "Library"),
+                _ => tr(en, "规则", "Rules"),
             }
             .into(),
         ),
@@ -1371,6 +1469,7 @@ impl LibraryItems for Library {
             0 => get!(commands),
             1 => get!(sequences),
             2 => get!(rules),
+            4 => get!(timers),
             _ => get!(scripts),
         }
     }
@@ -1408,17 +1507,17 @@ impl JanusApp {
         let Some(key) = self.service.session_key(id).filter(|k| k.epoch == epoch) else {
             return vec![];
         };
-        let Ok(lib) = path()
-            .ok_or(())
-            .and_then(|p| Library::load(&p).map_err(|_| ()))
-        else {
+        let Some(root) = self.preferences.applied().storage_root() else {
+            return vec![];
+        };
+        let Ok(lib) = Library::load_workspace(&root, None) else {
             return vec![];
         };
         let Some((tx, rx)) = self.devices_ui.automation_routes(key, cx) else {
             return vec![];
         };
         let mut results = Vec::new();
-        for k in 0..4 {
+        for k in 0..5 {
             if k == 3 && !lua::available() {
                 continue;
             }
@@ -1443,10 +1542,12 @@ impl JanusApp {
                         .automation_validate_device_binding(key, &tx.route, rx, binding)
                         .is_ok()
                 }) {
-                    results.push((k, format!("{k}:{id}"), name.into()));
-                    if k == 0 {
-                        results.push((1, format!("{k}:{id}"), name.into()));
-                    }
+                    let section = match k {
+                        0 => 1,
+                        4 => 0,
+                        _ => k,
+                    };
+                    results.push((section, format!("{k}:{id}"), name.into()));
                 }
             }
         }
@@ -1479,6 +1580,13 @@ impl JanusApp {
             cx.notify();
             return false;
         }
+        let Some(ref root) = ws.file else {
+            return false;
+        };
+        let Ok(latest) = Library::load_workspace(root, None) else {
+            return false;
+        };
+        ws.library = latest;
         let Some((k, id)) = item_id.split_once(':') else {
             return false;
         };
@@ -1585,6 +1693,7 @@ fn binding_buttons(ws: &Workspace, k: usize, i: usize, en: bool, cx: &mut Ctx<'_
                             0 => set!(commands),
                             1 => set!(sequences),
                             2 => set!(rules),
+                            4 => set!(timers),
                             _ => set!(scripts),
                         }
                         let dirty = ws.dirty;

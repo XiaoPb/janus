@@ -137,6 +137,9 @@ impl JanusApp {
         self.devices_ui.workspace_width = pages::workspace_width(self, window);
         let live_uart = route == Route::Uart && !self.is_mock();
         let tool_cursor = (route == Route::Tools).then(|| self.toolbox.scope_tab(id));
+        if route == Route::Tools && self.toolbox.automation_open() {
+            self.ensure_automation_storage(window, cx);
+        }
         let selection = if route.is_device() {
             let kind = route.key();
             let previous = self.devices_ui.active_tab(kind);
