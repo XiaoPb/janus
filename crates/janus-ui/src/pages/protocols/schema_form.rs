@@ -518,6 +518,26 @@ impl Form<'_> {
                 "当前声明未开放此命令或参数",
                 "This command or parameter is unavailable in this profile.",
             ))
+        } else if r.capability.as_deref() == Some("gh3220.work_mode") {
+            let selected = |key: &str| {
+                q.functions
+                    .get(key)
+                    .and_then(|ids| self.app.service.protocol_function_mask(binding, ids).ok())
+                    .unwrap_or_default()
+            };
+            let draft = q
+                .choice(r, &r.controls[0])
+                .map(|mode| (mode as u8, selected("work_mode.func_mask")));
+            Some(sampling_form::guidance(
+                r,
+                self.app.service.gh3220_acknowledged_mode(binding),
+                draft,
+                selected("start.func_mask"),
+                self.last
+                    .as_ref()
+                    .is_some_and(|s| s.id == "gh3220.start" && s.phase == TypedPhase::Rejected),
+                self.en,
+            ))
         } else if self.en {
             r.note_en.clone()
         } else {
@@ -682,30 +702,6 @@ pub(in crate::pages::protocols::live::workspace) fn render(
     if let Some(page) = schema.pages.get(tab.queries.page) {
         for r in &page.rows {
             card = card.child(form.row(r, cx));
-            if r.capability.as_deref() == Some("gh3220.work_mode") {
-                let selected = |key: &str| {
-                    tab.queries
-                        .functions
-                        .get(key)
-                        .and_then(|ids| app.service.protocol_function_mask(binding, ids).ok())
-                        .unwrap_or_default()
-                };
-                let draft = tab
-                    .queries
-                    .choice(r, &r.controls[0])
-                    .map(|mode| (mode as u8, selected("work_mode.func_mask")));
-                let text = sampling_form::guidance(
-                    r,
-                    app.service.gh3220_acknowledged_mode(binding),
-                    draft,
-                    selected("start.func_mask"),
-                    form.last
-                        .as_ref()
-                        .is_some_and(|s| s.id == "gh3220.start" && s.phase == TypedPhase::Rejected),
-                    en,
-                );
-                card = card.child(hint(text, t));
-            }
         }
     }
     card.child(history(app, tab, t, cx))
