@@ -18,7 +18,7 @@ use gpui_kit::{
         input::Input,
         switch::Switch,
     },
-    div, px, rgb,
+    div, px, relative, rgb,
 };
 use std::{cell::Cell, collections::BTreeMap, rc::Rc, time::Duration};
 
@@ -183,7 +183,7 @@ pub struct PlotWorkspace {
     sources: Vec<Source>,
     source_target: usize,
     parity_sources: Option<Vec<Source>>,
-    chart_columns: Rc<Cell<usize>>,
+    legend_columns: Rc<Cell<usize>>,
     handles: [gpui_kit::FocusHandle; 6],
     clock: u64,
     playback: u64,
@@ -294,7 +294,7 @@ impl PlotWorkspace {
             sources: vec![],
             source_target: 0,
             parity_sources: None,
-            chart_columns: Rc::new(Cell::new(1)),
+            legend_columns: Rc::new(Cell::new(1)),
             handles: std::array::from_fn(|_| cx.focus_handle()),
             clock: 0,
             playback: 0,
@@ -3033,6 +3033,11 @@ fn render_chart(
         if let Some(stats) = stats {
             metric = grid.append(metric, metric_cells(stats, en), t.ink_muted);
         }
+        metric = if w.legend_columns.get() == 2 && c.selection.is_none() {
+            metric.w(relative(0.5)).flex_none()
+        } else {
+            metric.w_full().flex_none()
+        };
         legend = legend.child(metric);
         let mut bar = row()
             .child(
@@ -3677,8 +3682,7 @@ pub fn render(
             }
         },
     ));
-    let measured = w.chart_columns.clone();
-    let columns = measured.get();
+    let measured = w.legend_columns.clone();
     let header = div()
         .w_full()
         .min_w_0()
@@ -3726,19 +3730,10 @@ pub fn render(
             + usize::from(d.playback_tools || d.running)
             + usize::from(d.notice.is_some())
             + usize::from(w.error.is_some());
-        d.chart_scroll.scroll_to_item(prior + index / columns);
+        d.chart_scroll.scroll_to_item(prior + index);
     }
-    for ids in grid::rows(d.charts.len(), columns) {
-        let mut row = div().flex().flex_none().w_full().gap(px(grid::GAP));
-        for id in ids {
-            row = row.child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .child(render_chart(id, d, w, t, en, cx)),
-            );
-        }
-        root = root.child(row);
+    for id in 0..d.charts.len() {
+        root = root.child(render_chart(id, d, w, t, en, cx));
     }
     if let Some(output) = &d.output {
         root = root.child(
