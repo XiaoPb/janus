@@ -10,27 +10,16 @@ pub(super) fn panel(
     cx: &mut Cx<'_>,
 ) -> AnyElement {
     let caption = if en { "Add chart" } else { "添加图" };
-    let mut body = card(t)
-        .gap_1()
-        .child(
-            row()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
-                    "{caption} {} · {}",
-                    draft.number,
-                    if en {
-                        "Compare channels"
-                    } else {
-                        "跨通道对比"
-                    }
-                )))
-                .child(div().flex_1())
-                .child(format!("{} / 4", draft.lines.len())),
-        )
-        .child(div().text_sm().text_color(rgb(t.ink_muted)).child(if en {
-            "Reuse columns across charts. Hidden channels still use a slot."
-        } else {
-            "同一列可用于多张图表。隐藏的通道仍占用名额。"
-        }));
+    let mut body = card(t).gap_1().child(
+        row()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!("{caption} {}", draft.number)),
+            )
+            .child(div().flex_1())
+            .child(format!("{} / 4", draft.lines.len())),
+    );
 
     body = body.child(
         row()
@@ -42,12 +31,7 @@ pub(super) fn panel(
                 choices::HeightTarget::Draft(draft.number),
                 en,
                 cx,
-            ))
-            .child(div().text_sm().child(if en {
-                "Visible window · Raw samples"
-            } else {
-                "可见窗口 · 原始样本"
-            })),
+            )),
     );
     body = body.child(assignments(doc, draft, None, t, en, cx));
 

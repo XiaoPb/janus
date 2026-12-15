@@ -484,39 +484,7 @@ impl Form<'_> {
             && (rpc || register || (count.is_none() && q.eligible(r, self.p)));
         let mut middle = row().flex_1().flex_wrap().min_w(px(144.));
         let mut actions = row().flex_wrap().justify_end();
-        let note = if !enabled && r.state == RowState::RpcAction {
-            Some(tr(
-                self.en,
-                "此连接或配置不允许该 RPC 操作",
-                "RPC action unavailable on this connection or profile.",
-            ))
-        } else if local_readout::supported(binding.protocol.id, r) {
-            None
-        } else if !enabled && r.state == RowState::DeviceAction {
-            Some(tr(
-                self.en,
-                "当前连接、采样状态或配置不允许此操作",
-                "Check connection, sampling state and profile.",
-            ))
-        } else if !enabled && r.state == RowState::Sampling {
-            Some(tr(
-                self.en,
-                "请检查当前连接、采样状态和可用功能",
-                "Check connection, sampling state and available functions.",
-            ))
-        } else if !enabled && r.state == RowState::Register {
-            Some(tr(
-                self.en,
-                "此连接或配置不允许寄存器操作",
-                "Register operations are disabled for this connection or profile.",
-            ))
-        } else if !enabled && matches!(r.state, RowState::Preview | RowState::Query) {
-            Some(tr(
-                self.en,
-                "当前声明未开放此命令或参数",
-                "This command or parameter is unavailable in this profile.",
-            ))
-        } else if r.capability.as_deref() == Some("gh3220.work_mode") {
+        let note = if r.capability.as_deref() == Some("gh3220.work_mode") {
             let selected = |key: &str| {
                 q.functions
                     .get(key)
@@ -536,10 +504,8 @@ impl Form<'_> {
                     .is_some_and(|s| s.id == "gh3220.start" && s.phase == TypedPhase::Rejected),
                 self.en,
             ))
-        } else if self.en {
-            r.note_en.clone()
         } else {
-            r.note.clone()
+            None
         };
         let name = tr(self.en, &r.label, &r.label_en);
         let mut title = row()
@@ -599,24 +565,7 @@ impl Form<'_> {
             .child(row().flex_wrap().child(title).child(middle).child(actions));
         if q.focus == Some(r.id.as_str()) {
             if let Some(ticket) = &q.ticket {
-                let caption = if !ticket.expects_reply() {
-                    format!(
-                        "TX · {} · {}",
-                        tr(
-                            self.en,
-                            "无可靠回执，请另行核对",
-                            "No reliable acknowledgement; verify separately"
-                        ),
-                        hex(ticket.bytes())
-                    )
-                } else {
-                    format!(
-                        "TX · {} {} ms · {}",
-                        tr(self.en, "应答超时", "Response timeout"),
-                        ticket.timeout_ms(),
-                        hex(ticket.bytes())
-                    )
-                };
+                let caption = format!("TX · {}", hex(ticket.bytes()));
                 let mut preview = row()
                     .flex_wrap()
                     .child(hint(caption, self.t))

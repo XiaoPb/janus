@@ -11,6 +11,10 @@ fn column_numbers_start_at_one_and_preserve_empty_cells() {
         result.records[0].text,
         [("note".to_owned(), "hi".to_owned())]
     );
+    assert_eq!(
+        preview_lines(&result, Language::English),
+        ["a = 1 · c = 3 · note = hi"]
+    );
     assert!(config("line-delimited", ",", "0:bad").is_err());
 }
 #[test]

@@ -3485,75 +3485,73 @@ pub fn render(
         details = details.child(import);
     }
     let mut playback = toolbar();
-    if w.csv.documents.contains_key(&w.active) {
-        if d.time_base().is_some() {
-            header = header.child(button(
-                "playback-toggle",
-                if en { "Playback" } else { "回放" },
-                cx,
-                |w, _, _| {
-                    if let Some(doc) = w.current_mut() {
-                        doc.playback_tools = !doc.playback_tools;
-                    }
-                },
-            ));
-            playback = playback
-                .child(
-                    action_group()
-                        .child(button("seek-back", "−1 s", cx, |w, _, _| {
-                            if let Some(d) = w.current_mut() {
-                                d.seek(d.elapsed - 1.)
+    if w.csv.documents.contains_key(&w.active) && d.time_base().is_some() {
+        header = header.child(button(
+            "playback-toggle",
+            if en { "Playback" } else { "回放" },
+            cx,
+            |w, _, _| {
+                if let Some(doc) = w.current_mut() {
+                    doc.playback_tools = !doc.playback_tools;
+                }
+            },
+        ));
+        playback = playback
+            .child(
+                action_group()
+                    .child(button("seek-back", "−1 s", cx, |w, _, _| {
+                        if let Some(d) = w.current_mut() {
+                            d.seek(d.elapsed - 1.)
+                        }
+                    }))
+                    .child(label(format!("{:.2} s", d.elapsed)))
+                    .child(button("seek-forward", "+1 s", cx, |w, _, _| {
+                        if let Some(d) = w.current_mut() {
+                            d.seek(d.elapsed + 1.)
+                        }
+                    })),
+            )
+            .child(
+                action_group()
+                    .child(button(
+                        "play",
+                        if d.running {
+                            if en { "Pause" } else { "暂停" }
+                        } else {
+                            if en { "Play" } else { "回放" }
+                        },
+                        cx,
+                        |w, _, cx| w.play(cx),
+                    ))
+                    .child(button(
+                        "stop",
+                        if en { "Stop" } else { "停止" },
+                        cx,
+                        |w, _, _| {
+                            if let Some(doc) = w.current_mut() {
+                                doc.stop()
                             }
-                        }))
-                        .child(label(format!("{:.2} s", d.elapsed)))
-                        .child(button("seek-forward", "+1 s", cx, |w, _, _| {
-                            if let Some(d) = w.current_mut() {
-                                d.seek(d.elapsed + 1.)
+                        },
+                    )),
+            )
+            .child(
+                action_group()
+                    .child(choices::speed(d.speed, w.active, en, cx))
+                    .child(button(
+                        "loop",
+                        if d.repeat {
+                            if en { "Loop on" } else { "循环 · 开" }
+                        } else {
+                            if en { "Loop off" } else { "循环 · 关" }
+                        },
+                        cx,
+                        |w, _, _| {
+                            if let Some(doc) = w.current_mut() {
+                                doc.repeat = !doc.repeat
                             }
-                        })),
-                )
-                .child(
-                    action_group()
-                        .child(button(
-                            "play",
-                            if d.running {
-                                if en { "Pause" } else { "暂停" }
-                            } else {
-                                if en { "Play" } else { "回放" }
-                            },
-                            cx,
-                            |w, _, cx| w.play(cx),
-                        ))
-                        .child(button(
-                            "stop",
-                            if en { "Stop" } else { "停止" },
-                            cx,
-                            |w, _, _| {
-                                if let Some(doc) = w.current_mut() {
-                                    doc.stop()
-                                }
-                            },
-                        )),
-                )
-                .child(
-                    action_group()
-                        .child(choices::speed(d.speed, w.active, en, cx))
-                        .child(button(
-                            "loop",
-                            if d.repeat {
-                                if en { "Loop on" } else { "循环 · 开" }
-                            } else {
-                                if en { "Loop off" } else { "循环 · 关" }
-                            },
-                            cx,
-                            |w, _, _| {
-                                if let Some(doc) = w.current_mut() {
-                                    doc.repeat = !doc.repeat
-                                }
-                            },
-                        )),
-                );
-        }
+                        },
+                    )),
+            );
     }
     let zooming = !d.charts.is_empty() && d.charts.iter().all(|chart| chart.box_zoom);
     if !d.charts.is_empty() {
