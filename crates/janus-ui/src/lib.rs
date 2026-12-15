@@ -245,6 +245,7 @@ impl JanusApp {
                     }
                     view.status_second = second;
                     if view.drain_events()
+                        | (!view.is_mock() && view.poll_live_repeats(cx))
                         | (view.is_mock()
                             && view.devices_ui.tick(
                                 (!view.searching && !view.record_picker).then(|| view.route.key()),
@@ -917,6 +918,7 @@ impl JanusApp {
                     }
                 }
                 AppEvent::Transport { session, event, .. } => {
+                    changed |= self.devices_ui.observe_repeat(session, &event);
                     changed |= self.devices_ui.observe_network(session, event);
                 }
                 AppEvent::Status { .. } => {}

@@ -49,7 +49,7 @@ impl GattSession {
         }
     }
 
-    fn writable(&self, path: Path) -> bool {
+    pub(super) fn writable(&self, path: Path) -> bool {
         self.channels
             .iter()
             .any(|c| c.path == path && (c.write || c.write_without_response))
@@ -106,6 +106,7 @@ impl GattSession {
                                 && let Some(gatt) = &mut link.gatt_session
                                 && gatt.writable(path)
                             {
+                                let changed = gatt.tx != Some(path);
                                 gatt.tx = Some(path);
                                 if let Some(rx) = gatt.rx {
                                     link.ble_route = Some(format!(
@@ -113,6 +114,11 @@ impl GattSession {
                                         gatt.label(rx),
                                         gatt.label(path)
                                     ));
+                                }
+                                if changed
+                                    && let Some(f) = app.devices_ui.fields.get_mut(&key.session_id)
+                                {
+                                    f.repeat = None;
                                 }
                                 cx.notify();
                             }

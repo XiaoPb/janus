@@ -538,12 +538,19 @@ impl Session {
         epoch: u64,
         text: &str,
     ) -> Result<Vec<u8>, &'static str> {
+        self.validated_payload_for_topic(epoch, text, &self.applied)
+    }
+
+    pub(super) fn validated_payload_for_topic(
+        &self,
+        epoch: u64,
+        text: &str,
+        topic: &str,
+    ) -> Result<Vec<u8>, &'static str> {
         if epoch != self.epoch || !self.can_send() {
             return Err("会话或发送目标未就绪");
         }
-        if self.kind == "mqtt"
-            && (self.applied.is_empty() || self.applied.contains(['+', '#', '\0']))
-        {
+        if self.kind == "mqtt" && (topic.is_empty() || topic.contains(['+', '#', '\0'])) {
             return Err("发布主题不能为空或包含通配符");
         }
         self.payload(text)

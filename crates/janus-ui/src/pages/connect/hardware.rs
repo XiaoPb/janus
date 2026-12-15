@@ -170,6 +170,15 @@ impl JanusApp {
             self.devices_ui.action(id, epoch, a, w, cx);
             return;
         }
+        if matches!(a, Action::Repeat | Action::StartRepeat | Action::StopRepeat) {
+            self.live_repeat_action(id, epoch, a, w, cx);
+            return;
+        }
+        if matches!(a, Action::Send | Action::Connection)
+            && let Some(f) = self.devices_ui.fields.get_mut(&id)
+        {
+            f.repeat = None;
+        }
         if self.network_route() {
             self.network_action(id, epoch, a, w, cx);
             return;
@@ -221,6 +230,12 @@ impl JanusApp {
                     && let Some(rec) = ui.fields.get_mut(&id).and_then(|f| f.capture.as_mut())
                 {
                     rec.dispatch(s, a, &mut self.service);
+                }
+            }
+            Action::Config => {
+                if let Some(fields) = ui.fields.get_mut(&id) {
+                    fields.applied_serial = self.live_configs.get(&id).cloned();
+                    ui.action(id, epoch, a, w, cx);
                 }
             }
             Action::Recorder | Action::Dismiss => ui.action(id, epoch, a, w, cx),

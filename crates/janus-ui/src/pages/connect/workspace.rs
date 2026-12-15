@@ -25,6 +25,8 @@ use std::{
 
 #[path = "capture.rs"]
 mod capture;
+#[path = "export.rs"]
+mod export;
 #[path = "hardware.rs"]
 mod hardware;
 #[path = "../../live_network.rs"]
@@ -35,6 +37,8 @@ mod profile_form;
 mod repeat;
 #[path = "scenes.rs"]
 mod scenes;
+#[path = "session_params.rs"]
+mod session_params;
 #[path = "uart_picker.rs"]
 mod uart_picker;
 struct Editor {
@@ -131,6 +135,7 @@ impl Editor {
 
 #[derive(Default)]
 struct LogTools {
+    export: export::State,
     editing: Option<usize>,
     advanced: bool,
     ack_pending: Option<u64>,
@@ -151,6 +156,7 @@ struct Fields {
     tools: LogTools,
     query: Entity<InputState>,
     modal_focus: FocusHandle,
+    applied_serial: Option<janus_services::ConnectParams>,
     draft: Entity<TextareaState>,
     composer_limit: std::rc::Rc<std::cell::Cell<usize>>,
     filter: Entity<InputState>,
@@ -572,6 +578,18 @@ impl DeviceWorkspace {
             })
         });
         let config = cx.new(|cx| InputState::new(w, cx).default_value(fixture.applied.clone()));
+        if fixture.hardware && k == "mqtt" {
+            cx.subscribe(&config, move |app, src, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change)
+                    && let Some(f) = app.devices_ui.fields.get_mut(&id)
+                    && f.config == src
+                {
+                    f.repeat = None;
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         let folder = cx.new(|cx| {
             InputState::new(w, cx).default_value(if k == "mqtt" && fixture.hardware {
                 String::new()
@@ -632,6 +650,7 @@ impl DeviceWorkspace {
                 tools: LogTools::default(),
                 log: live_log::LiveLog::new(id, w, cx),
                 modal_focus: cx.focus_handle(),
+                applied_serial: None,
                 draft,
                 composer_limit: std::rc::Rc::new(std::cell::Cell::new(COMPOSER_MAX_ROWS)),
                 filter,
@@ -925,6 +944,16 @@ impl DeviceWorkspace {
             Action::CheckPort => {
                 self.check_uart_port(id, epoch);
                 return;
+            }
+            Action::Config if session_params::available(s) => {
+                s.panel = Some(Panel::Config);
+                s.config_epoch = s.epoch;
+                s.discard = false;
+                let handle = f.modal_focus.clone();
+                w.on_next_frame(move |window, cx| window.focus(&handle, cx));
+            }
+            Action::Dismiss if s.panel == Some(Panel::Config) && session_params::available(s) => {
+                s.panel = None;
             }
             Action::Config => {
                 f.tools.advanced = false;
@@ -1820,9 +1849,9 @@ fn landing(
 fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) -> Button {
     let (id, epoch) = (s.id, s.epoch);
     let disabled = disabled
-        || (s.hardware && matches!(a, Action::Repeat | Action::Preview))
         || (s.hardware
             && matches!(a, Action::Config)
+            && !session_params::available(s)
             && !s.network.as_ref().is_some_and(|link| link.gatt.is_some()));
     let button = Button::new(format!("terminal-{id}-{a:?}")).small();
     let icon = match a {
@@ -1860,6 +1889,10 @@ fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) 
     button
         .disabled(disabled)
         .on_click(cx.listener(move |app, _, w, cx| {
+            if matches!(a, Action::Preview) && !app.is_mock() {
+                export::terminal(app, id, epoch, cx);
+                return;
+            }
             app.console_action(id, epoch, a, w, cx);
             cx.notify()
         }))
@@ -2136,6 +2169,8 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                 .py_1()
                 .child(content_body),
         );
+    } else if s.panel == Some(Panel::Config) && session_params::available(s) {
+        content = session_params::render(content, s, f, t, en, cx);
     } else if s.panel == Some(Panel::Config)
         && let Some(link) = &s.network
         && let Some(gatt) = &link.gatt
@@ -3064,7 +3099,9 @@ fn terminal(
                     tool(
                         Action::Preview,
                         if en { "Export" } else { "导出" },
-                        false,
+                        s.hardware
+                            && (f.tools.export == export::State::Saving
+                                || f.log.editor.read(cx).value().is_empty()),
                         cx,
                     )
                     .ghost(),

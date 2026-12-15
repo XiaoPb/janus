@@ -8,6 +8,7 @@ fn interval(value: &str) -> Option<Duration> {
 }
 
 pub(super) struct Run {
+    live: Option<Live>,
     due: Instant,
     every: Duration,
     text: String,
@@ -24,9 +25,13 @@ pub(super) struct Run {
 
 impl Run {
     pub(super) fn start(s: &Session, text: &str, value: &str, now: Instant) -> Option<Self> {
-        let every = interval(value)?;
         s.validated_payload(s.epoch, text).ok()?;
+        Self::schedule(s, text, value, now)
+    }
+    fn schedule(s: &Session, text: &str, value: &str, now: Instant) -> Option<Self> {
+        let every = interval(value)?;
         Some(Self {
+            live: None,
             due: now + every,
             every,
             text: text.into(),
@@ -70,6 +75,278 @@ impl Run {
         !s.simulate_timeout
     }
 }
+use janus_services::{
+    AppService, Direction, SendRequest, SessionKey, TransportEvent, TransportState,
+};
+
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct Live {
+    key: SessionKey,
+    request: SendRequest,
+    json: bool,
+    pending: Option<(u64, Instant)>,
+}
+
+fn destination(
+    s: &Session,
+    topic: &str,
+    text: &str,
+) -> Result<(janus_services::Route, bool, bool), &'static str> {
+    match (s.kind, &s.network) {
+        ("uart", None) => Ok((janus_services::Route::Default, false, false)),
+        (_, Some(link)) => {
+            let (key, route, retain, json) =
+                link.repeat_destination(s.kind, topic)
+                    .ok_or(if s.kind == "mqtt" {
+                        "发布主题不能为空或包含通配符"
+                    } else {
+                        "会话或发送目标未就绪"
+                    })?;
+            if key.session_id != s.id
+                || key.epoch != s.epoch
+                || (s.kind == "mqtt" && s.publish_qos != 0)
+            {
+                return Err("会话或发送目标未就绪");
+            }
+            if json && serde_json::from_str::<serde_json::Value>(text).is_err() {
+                return Err("无效 JSON / Invalid JSON");
+            }
+            Ok((route, retain, json))
+        }
+        _ => Err("会话或发送目标未就绪"),
+    }
+}
+
+impl Run {
+    fn start_live(
+        s: &Session,
+        text: &str,
+        interval: &str,
+        topic: &str,
+        now: Instant,
+        service: &AppService,
+    ) -> Option<Self> {
+        if !s.hardware {
+            return None;
+        }
+        let key = service.session_key(s.id)?;
+        if service.live_session(key)?.state != TransportState::Open
+            || (s.kind != "uart" && s.epoch != key.epoch)
+        {
+            return None;
+        }
+        let (route, retain, json) = destination(s, topic, text).ok()?;
+        let mut run = Self::schedule(s, text, interval, now)?;
+        let mut request =
+            SendRequest::bytes(s.validated_payload_for_topic(s.epoch, text, topic).ok()?);
+        request.route = route;
+        request.retain = retain;
+        run.live = Some(Live {
+            key,
+            request,
+            json,
+            pending: None,
+        });
+        Some(run)
+    }
+
+    fn poll_live(
+        &mut self,
+        s: &mut Session,
+        text: &str,
+        topic: &str,
+        now: Instant,
+        service: &mut AppService,
+    ) -> bool {
+        if !self.matches(s, text) || !s.hardware {
+            return false;
+        }
+        let Some(live) = self.live.as_mut() else {
+            return false;
+        };
+        if service
+            .live_session(live.key)
+            .is_none_or(|l| l.state != TransportState::Open)
+            || destination(s, topic, text)
+                .ok()
+                .is_none_or(|(route, retain, json)| {
+                    route != live.request.route
+                        || retain != live.request.retain
+                        || json != live.json
+                })
+        {
+            return false;
+        }
+        // Only one request may be in flight. Completion means a transport TX, not a device reply.
+        if let Some((_, deadline)) = live.pending {
+            if now >= deadline {
+                s.error = "确认超时 · 结果未知，不自动重发";
+                return false;
+            }
+            return true;
+        }
+        if now < self.due {
+            return true;
+        }
+        match service.send_request(live.key, live.request.clone()) {
+            Ok(id) => {
+                live.pending = Some((id, now + WRITE_TIMEOUT));
+                self.due = now + self.every;
+                s.remember_sent(&self.text);
+                true
+            }
+            Err(_) => {
+                s.error = "循环发送失败 / Repeat send failed";
+                false
+            }
+        }
+    }
+
+    fn observe(&mut self, key: SessionKey, event: &TransportEvent) -> bool {
+        let Some(live) = self.live.as_mut().filter(|l| l.key == key) else {
+            return true;
+        };
+        match event {
+            TransportEvent::Data {
+                packet,
+                request_id: Some(id),
+            } if packet.direction == Direction::Tx => {
+                let Some((_, deadline)) = live.pending.filter(|(request, _)| request == id) else {
+                    return true;
+                };
+                // The event pump may be delayed. Compare wire completion, not UI drain time.
+                if packet.timestamp >= deadline {
+                    return false;
+                }
+                live.pending = None;
+                true
+            }
+            TransportEvent::SendFailed { request_id, .. } => !live
+                .pending
+                .is_some_and(|(request, _)| request == *request_id),
+            TransportEvent::Error(_) | TransportEvent::Closing | TransportEvent::Closed { .. } => {
+                false
+            }
+            _ => true,
+        }
+    }
+}
+
+impl DeviceWorkspace {
+    pub(crate) fn observe_repeat(&mut self, key: SessionKey, event: &TransportEvent) -> bool {
+        let Some(f) = self.fields.get_mut(&key.session_id) else {
+            return false;
+        };
+        if f.repeat
+            .as_mut()
+            .is_some_and(|run| !run.observe(key, event))
+        {
+            f.repeat = None;
+            if let Some(s) = self.mock.sessions.get_mut(&key.session_id) {
+                match event {
+                    TransportEvent::Data { .. } => s.error = "循环发送超时 / Repeat send timed out",
+                    TransportEvent::SendFailed { .. } | TransportEvent::Error(_)
+                        if s.kind == "uart" =>
+                    {
+                        s.error = "循环发送失败 / Repeat send failed";
+                    }
+                    _ => {}
+                }
+            }
+            return true;
+        }
+        false
+    }
+}
+
+impl JanusApp {
+    pub(super) fn live_repeat_action(
+        &mut self,
+        id: u64,
+        epoch: u64,
+        a: Action,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
+    ) {
+        let kind = self.route.key();
+        let ui = &mut self.devices_ui;
+        if self.searching
+            || self.record_picker
+            || ui.active_tab(kind) != Some(id)
+            || (kind == "uart" && self.live_tab != Some(id))
+        {
+            return;
+        }
+        let Some(s) = ui
+            .mock
+            .sessions
+            .get(&id)
+            .filter(|s| s.hardware && s.kind == kind && s.epoch == epoch && s.panel.is_none())
+        else {
+            return;
+        };
+        if !matches!(a, Action::StartRepeat) {
+            ui.action(id, epoch, a, w, cx);
+            return;
+        }
+        let Some(f) = ui
+            .fields
+            .get_mut(&id)
+            .filter(|f| f.repeat_open && f.repeat.is_none())
+        else {
+            return;
+        };
+        if f.draft.read(cx).is_composing() {
+            return;
+        }
+        f.repeat = Run::start_live(
+            s,
+            &f.draft.read(cx).value(),
+            &f.interval.read(cx).value(),
+            &f.config.read(cx).value(),
+            Instant::now(),
+            &self.service,
+        );
+        f.repeat_open = f.repeat.is_none();
+    }
+
+    pub(crate) fn poll_live_repeats(&mut self, cx: &Cx<'_>) -> bool {
+        let kind = self.route.key();
+        let ui = &mut self.devices_ui;
+        let active = ui.active_tab(kind);
+        let now = Instant::now();
+        let mut changed = false;
+        for (&id, f) in &mut ui.fields {
+            let Some(run) = &mut f.repeat else { continue };
+            let valid = !self.searching
+                && !self.record_picker
+                && active == Some(id)
+                && (kind != "uart" || self.live_tab == Some(id))
+                && !f.draft.read(cx).is_composing()
+                && ui
+                    .mock
+                    .sessions
+                    .get_mut(&id)
+                    .filter(|s| s.kind == kind)
+                    .is_some_and(|s| {
+                        run.poll_live(
+                            s,
+                            &f.draft.read(cx).value(),
+                            &f.config.read(cx).value(),
+                            now,
+                            &mut self.service,
+                        )
+                    });
+            if !valid {
+                f.repeat = None;
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
 impl DeviceWorkspace {
     pub(crate) fn stop_repeats(&mut self) {
         for f in self.fields.values_mut() {
@@ -138,9 +415,15 @@ pub(super) fn controls(
         "循环间隔 (ms)"
     };
     let valid = interval(&f.interval.read(cx).value()).is_some();
-    let err = s
-        .validated_payload(s.epoch, &f.draft.read(cx).value())
-        .err();
+    let draft = f.draft.read(cx).value();
+    let err = if s.hardware {
+        let topic = f.config.read(cx).value();
+        s.validated_payload_for_topic(s.epoch, &draft, &topic)
+            .and_then(|_| destination(s, &topic, &draft).map(drop))
+            .err()
+    } else {
+        s.validated_payload(s.epoch, &draft).err()
+    };
     let mut row = bar
         .child(text(label, t.ink))
         .child(
@@ -177,6 +460,105 @@ pub(super) fn controls(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tx_completion_deadline_uses_packet_time_even_when_ui_drains_late() {
+        let key = SessionKey {
+            session_id: 2,
+            epoch: 3,
+        };
+        let now = Instant::now();
+        let deadline = now - Duration::from_millis(10);
+        let session = Session::new(2, "uart", 0);
+        let mut run = Run::start(&session, "ok", "100", now).unwrap();
+        run.live = Some(Live {
+            key,
+            request: SendRequest::bytes(b"ok".to_vec()),
+            json: false,
+            pending: Some((7, deadline)),
+        });
+        let tx = |id, timestamp| TransportEvent::Data {
+            packet: janus_services::Packet {
+                route: janus_services::Route::Default,
+                direction: Direction::Tx,
+                timestamp,
+                boundary: janus_services::Boundary::Stream,
+                payload: b"ok".to_vec().into(),
+                retain: false,
+            },
+            request_id: Some(id),
+        };
+        assert!(run.observe(key, &tx(8, now)));
+        assert!(!run.observe(key, &tx(7, now)));
+        assert!(!run.observe(key, &tx(7, deadline)));
+        assert_eq!(run.live.as_ref().unwrap().pending, Some((7, deadline)));
+        assert!(run.observe(key, &tx(7, deadline - Duration::from_millis(1))));
+        assert!(run.live.as_ref().unwrap().pending.is_none());
+    }
+
+    #[test]
+    fn real_tcp_repeat_waits_for_its_own_tx_and_never_bursts_after_stalls() {
+        use std::{
+            io::Read,
+            net::{Ipv4Addr, TcpListener},
+        };
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut service = AppService::new();
+        let events = service.subscribe(janus_services::EventFilter::all());
+        let id = service.connect_tcp(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let key = service.session_key(id).unwrap();
+        let mut session = Session::new(id, "tcp", 0);
+        session.hardware = true;
+        session.epoch = key.epoch;
+        session.network = Some(network::Link::new(key, "loopback".into()));
+        session.send_hex = true;
+        let start = Instant::now();
+        let mut run = Run::start_live(&session, "41 00", "100", "", start, &service).unwrap();
+        let now = start + Duration::from_secs(3);
+        assert!(run.poll_live(&mut session, "41 00", "", now, &mut service));
+        let mut bytes = [0; 2];
+        peer.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, [65, 0]);
+        let first = run.live.as_ref().unwrap().pending.unwrap();
+        let later = now + Duration::from_secs(1);
+        assert!(run.poll_live(&mut session, "41 00", "", later, &mut service));
+        assert_eq!(run.live.as_ref().unwrap().pending, Some(first));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while run.live.as_ref().unwrap().pending.is_some() {
+            service.pump();
+            for event in events.try_iter() {
+                if let janus_services::AppEvent::Transport { session, event, .. } = event {
+                    assert!(run.observe(
+                        SessionKey {
+                            epoch: key.epoch + 1,
+                            ..session
+                        },
+                        &event
+                    ));
+                    assert_eq!(run.live.as_ref().unwrap().pending, Some(first));
+                    assert!(run.observe(session, &event));
+                }
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(run.poll_live(&mut session, "41 00", "", later, &mut service));
+        peer.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, [65, 0]);
+        assert_eq!(session.history.len(), 1);
+        assert!(!run.poll_live(
+            &mut session,
+            "41 00",
+            "",
+            later + WRITE_TIMEOUT,
+            &mut service
+        ));
+        assert!(!session.error.is_empty());
+        assert!(!run.poll_live(&mut session, "42 00", "", later, &mut service));
+        session.epoch += 1;
+        assert!(!run.poll_live(&mut session, "41 00", "", later, &mut service));
+    }
     #[test]
     fn guarded_repeat_deadlines_and_history() {
         let now = Instant::now();

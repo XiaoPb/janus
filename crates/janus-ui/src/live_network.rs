@@ -294,7 +294,7 @@ fn ble_footer(s: &Session, en: bool) -> String {
 }
 
 impl Link {
-    fn new(key: SessionKey, label: String) -> Self {
+    pub(super) fn new(key: SessionKey, label: String) -> Self {
         Self {
             key,
             label,
@@ -310,6 +310,29 @@ impl Link {
             gatt_session: None,
             gh: None,
         }
+    }
+    pub(super) fn repeat_destination(
+        &self,
+        kind: &str,
+        topic: &str,
+    ) -> Option<(SessionKey, janus_services::Route, bool, bool)> {
+        let route = match kind {
+            "ble" => {
+                let gatt = self.gatt_session.as_ref()?;
+                gatt.tx.filter(|p| gatt.writable(*p))?.into()
+            }
+            "tcp" => janus_services::Route::Default,
+            "mqtt" if exact(topic) && !topic.trim().is_empty() => {
+                janus_services::Route::Topic(topic.to_owned())
+            }
+            _ => return None,
+        };
+        Some((
+            self.key,
+            route,
+            kind == "mqtt" && self.view.retain,
+            kind == "mqtt" && self.view.json,
+        ))
     }
     pub(super) fn gatt_filter(&self) -> &[janus_services::ble::Path] {
         self.gatt_session
@@ -994,7 +1017,8 @@ impl JanusApp {
             }
             _ if s.panel == Some(Panel::Recorder) => {}
             Action::Config | Action::Dismiss
-                if k == "ble" && s.network.as_ref().is_some_and(|l| l.gatt.is_some()) =>
+                if k == "tcp"
+                    || (k == "ble" && s.network.as_ref().is_some_and(|l| l.gatt.is_some())) =>
             {
                 ui.action(id, epoch, a, w, cx)
             }
@@ -1264,7 +1288,17 @@ impl JanusApp {
         assert!(s.online && s.error.is_empty() && s.network.as_ref().unwrap().error.is_none());
         if !*sent {
             let epoch = s.epoch;
-            ui.fields[&id]
+            if s.panel.is_none() {
+                self.console_action(id, epoch, Action::Config, w, cx);
+                assert!(self.devices_ui.is_modal("tcp"));
+                return false;
+            }
+            assert!(s.panel == Some(Panel::Config) && s.rx == 0 && s.tx == 0);
+            self.console_action(id, epoch, Action::Dismiss, w, cx);
+            assert!(!self.devices_ui.is_modal("tcp"));
+            assert_eq!(self.devices_ui.active_tab("tcp"), Some(id));
+            eprintln!("JANUS_TCP_PARAMS_OK");
+            self.devices_ui.fields[&id]
                 .draft
                 .update(cx, |input, cx| input.set_value(PROBE, w, cx));
             self.console_action(id, epoch, Action::Send, w, cx);
@@ -1629,6 +1663,47 @@ mod tests {
     }
 
     #[test]
+    fn repeat_mqtt_requires_exact_topic_and_preserves_explicit_retain_and_json() {
+        let mut ui = DeviceWorkspace::default();
+        fixture(&mut ui, 1, "mqtt");
+        let link = ui
+            .mock
+            .sessions
+            .get_mut(&1)
+            .unwrap()
+            .network
+            .as_mut()
+            .unwrap();
+        for invalid in ["", "  ", "+", "a/#", "a\0b"] {
+            assert!(link.repeat_destination("mqtt", invalid).is_none());
+        }
+        link.view.retain = true;
+        link.view.json = true;
+        let (_, route, retain, json) = link.repeat_destination("mqtt", "a/b").unwrap();
+        assert_eq!(route, janus_services::Route::Topic("a/b".into()));
+        assert!(retain && json);
+        assert!(link.repeat_destination("ble", "a/b").is_none());
+        assert!(link.repeat_destination("unknown", "a/b").is_none());
+        let s = ui.mock.sessions.get_mut(&1).unwrap();
+        s.applied = "old/+/topic".into();
+        s.eol = 0;
+        assert_eq!(
+            s.validated_payload_for_topic(s.epoch, "{}", "new/topic")
+                .unwrap(),
+            b"{}"
+        );
+        for (text, topic) in [("", "new/topic"), ("{}", "#"), ("{}", "")] {
+            assert!(s.validated_payload_for_topic(s.epoch, text, topic).is_err());
+        }
+        assert_eq!(s.applied, "old/+/topic");
+        s.online = false;
+        assert!(
+            s.validated_payload_for_topic(s.epoch, "{}", "new/topic")
+                .is_err()
+        );
+    }
+
+    #[test]
     fn ble_log_defaults_to_all_and_filters_by_service_and_characteristic() {
         use janus_services::ble::{Channel, Path};
         let mut ui = DeviceWorkspace::default();
@@ -1657,6 +1732,10 @@ mod tests {
             Some(a),
             0,
         ));
+        let link = s.network.as_mut().unwrap();
+        assert_eq!(link.repeat_destination("ble", "").unwrap().1, a.into());
+        link.gatt_session.as_mut().unwrap().tx = Some(b);
+        assert_eq!(link.repeat_destination("ble", "").unwrap().1, b.into());
         for (path, direction, payload) in [
             (a, Direction::Rx, b"alpha".to_vec()),
             (b, Direction::Rx, b"beta".to_vec()),

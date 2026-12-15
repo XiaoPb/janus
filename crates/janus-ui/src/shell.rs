@@ -33,7 +33,11 @@ impl JanusApp {
                 return self.devices_ui.status(route.key(), self.language);
             }
             _ if mock => route.pinned(self.language),
-            _ => return self.live_status(),
+            _ => {
+                return self
+                    .devices_ui
+                    .with_export_status(route.key(), self.live_status(), en);
+            }
         };
         // User-provided names must not create extra status metrics.
         status.split_whitespace().collect::<Vec<_>>().join(" ")

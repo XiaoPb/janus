@@ -676,21 +676,27 @@ fn matches(m: &MqttMessage, v: &View, q: &str) -> bool {
 fn cell(s: impl Into<String>, width: f32, c: u32) -> Div {
     text(s, c).w(px(width)).flex_shrink_0().truncate()
 }
-fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'_>) -> Div {
-    let l = |zh, eng| tr2(en, zh, eng);
-    let id = s.id;
-    let q = value(&f.query, cx);
+fn visible_messages(v: &View, q: &str) -> Vec<Arc<MqttMessage>> {
     let mut rows = v
         .paused
         .as_ref()
         .unwrap_or(&v.snapshot.messages)
         .iter()
-        .filter(|m| matches(m, v, &q))
+        .filter(|m| matches(m, v, q))
         .cloned()
         .collect::<Vec<_>>();
     if !v.reverse {
         rows.reverse()
     }
+    rows
+}
+fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'_>) -> Div {
+    let l = |zh, eng| tr2(en, zh, eng);
+    let id = s.id;
+    let q = value(&f.query, cx);
+    let rows = Arc::new(visible_messages(v, &q));
+    let export_rows = rows.clone();
+    let epoch = s.epoch;
     let mut wrap = stack().flex_1().min_h_0().overflow_hidden();
     let mut header = row();
     for (i, name) in [l("全部", "All"), l("接收", "RX"), l("发布", "TX")]
@@ -735,6 +741,16 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
                         },
                         cx,
                     )
+                })),
+        )
+        .child(
+            Button::new("mqtt-export")
+                .small()
+                .ghost()
+                .label(l("导出", "Export"))
+                .disabled(rows.is_empty() || f.tools.export == export::State::Saving)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    export::mqtt(app, id, epoch, export_rows.clone(), cx);
                 })),
         )
         .child(
@@ -1008,6 +1024,9 @@ pub(in super::super) fn session(
         Some(mode),
         vec![(0, "Text".into()), (1, "HEX".into()), (2, "JSON".into())],
         move |a, v, _, cx| {
+            if let Some(f) = a.devices_ui.fields.get_mut(&id) {
+                f.repeat = None;
+            }
             mutate(a, id, |view| view.json = v == 2, cx);
             if let Some(s) = a.devices_ui.mock.sessions.get_mut(&id) {
                 s.send_hex = v == 1
@@ -1016,6 +1035,7 @@ pub(in super::super) fn session(
         cx,
     );
     let publisher = row()
+        .flex_wrap()
         .border_t_1()
         .border_color(rgb(t.line))
         .pt_2()
@@ -1023,7 +1043,7 @@ pub(in super::super) fn session(
         .child(
             div()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(112.))
                 .child(Input::new(&f.config).aria_label(l("发布主题", "Publish topic"))),
         )
         .child(text("QoS 0", t.ink_muted))
@@ -1034,6 +1054,9 @@ pub(in super::super) fn session(
                 .disabled(off)
                 .label(l("保留", "Retain"))
                 .on_change(cx.listener(move |a, checked, _, cx| {
+                    if let Some(f) = a.devices_ui.fields.get_mut(&id) {
+                        f.repeat = None;
+                    }
                     mutate(
                         a,
                         id,
@@ -1044,6 +1067,21 @@ pub(in super::super) fn session(
                         cx,
                     )
                 })),
+        )
+        .child(
+            action(
+                s,
+                Action::Repeat,
+                match (en, f.repeat.is_some()) {
+                    (true, true) => "Stop repeating",
+                    (true, false) => "Repeat send",
+                    (false, true) => "停止循环发送",
+                    (false, false) => "循环发送",
+                },
+                off && f.repeat.is_none(),
+                cx,
+            )
+            .h(px(34.)),
         )
         .child(
             action(
@@ -1090,6 +1128,7 @@ pub(in super::super) fn session(
         page = page.child(text(err, t.danger).truncate())
     }
     page.child(body)
+        .children(repeat::controls(s, f, t, en, cx))
         .child(publisher)
         .child(
             div().flex_shrink_0().capture_key_down(keyboard).child(
@@ -1216,6 +1255,42 @@ impl JanusApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn export_snapshot_uses_frozen_visible_order_without_mutating_stream() {
+        let message = |sequence, direction, topic: &str| {
+            Arc::new(MqttMessage {
+                sequence,
+                topic: topic.into(),
+                timestamp_ms: sequence,
+                direction,
+                retain: false,
+                payload: Arc::from(&b"value"[..]),
+            })
+        };
+        let mut v = View {
+            paused: Some(vec![
+                message(1, Direction::Rx, "a"),
+                message(2, Direction::Rx, "a"),
+                message(3, Direction::Tx, "a"),
+                message(4, Direction::Rx, "b"),
+                message(5, Direction::Rx, "a"),
+            ]),
+            clear: 1,
+            dir: 1,
+            topic: Some("a".into()),
+            ..Default::default()
+        };
+        v.snapshot.messages.push(message(6, Direction::Rx, "a"));
+        let snap = visible_messages(&v, "val");
+        assert_eq!(snap.iter().map(|m| m.sequence).collect::<Vec<_>>(), [5, 2]);
+        assert!(visible_messages(&v, "missing").is_empty());
+        assert_eq!(v.paused.as_ref().unwrap()[0].sequence, 1);
+        assert_eq!(v.snapshot.messages[0].sequence, 6);
+        v.reverse = true;
+        assert_eq!(visible_messages(&v, "")[0].sequence, 2);
+        assert_eq!(snap[0].sequence, 5);
+    }
+
     #[test]
     fn mqttx_direction_filter_search_and_clear_do_not_confuse_echo() {
         let mut v = View::default();
