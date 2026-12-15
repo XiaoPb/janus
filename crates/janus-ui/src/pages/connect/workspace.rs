@@ -429,6 +429,33 @@ impl DeviceWorkspace {
         self.matching_tabs(kind, language, true)
     }
 
+    pub(crate) fn automation_targets(
+        &self,
+        service: &janus_services::AppService,
+    ) -> Vec<(janus_services::SessionKey, String)> {
+        self.mock
+            .sessions
+            .values()
+            .filter(|s| s.hardware && s.online)
+            .filter_map(|s| {
+                let key = service
+                    .session_key(s.id)
+                    .filter(|key| key.epoch == s.epoch)?;
+                service
+                    .live_session(key)
+                    .filter(|live| live.state == janus_services::TransportState::Open)?;
+                let applied_link = s.network.as_ref().map(|link| link.label.as_str());
+                Some((
+                    key,
+                    automation_target_title(
+                        s.kind,
+                        service.live_device_identity(key),
+                        applied_link,
+                    )?,
+                ))
+            })
+            .collect()
+    }
     fn matching_tabs(
         &self,
         kind: &str,
@@ -2113,6 +2140,18 @@ fn landing(
         )
     });
     layout(page, details, rows, footer, reset, action, notice)
+}
+fn automation_target_title(
+    kind: &str,
+    identity: Option<&janus_services::automation_plans::DeviceIdentity>,
+    applied_link: Option<&str>,
+) -> Option<String> {
+    use janus_services::automation_plans::DeviceIdentity;
+    match (kind, identity) {
+        ("uart", Some(DeviceIdentity::Uart { port })) => Some(port.clone()),
+        ("uart", _) => None,
+        _ => applied_link.map(str::to_owned),
+    }
 }
 fn automation_button(s: &Session, expanded: bool, en: bool, cx: &mut Cx<'_>) -> AnyElement {
     use gpui_kit::{
@@ -4121,6 +4160,32 @@ fn history_boundary(key: &str, line: usize, rows: usize) -> bool {
 #[cfg(test)]
 mod defaults_tests {
     use super::*;
+    #[test]
+    fn automation_serial_labels_ignore_fixture_name_and_editable_port() {
+        use janus_services::automation_plans::DeviceIdentity;
+        let confirmed_ports = [9, 10].map(|number| format!("COM{number}"));
+        let titles = confirmed_ports.each_ref().map(|port| {
+            let mut page = Session::new(71, "uart", 0);
+            let fixture = page.name().to_owned();
+            page.staged.port = "COM77".into();
+            page.profile.port = "COM88".into();
+            assert_eq!(page.name(), fixture);
+            assert_ne!(page.name(), port);
+            automation_target_title(
+                page.kind,
+                Some(&DeviceIdentity::Uart { port: port.clone() }),
+                Some(page.name()),
+            )
+            .unwrap()
+        });
+        assert_eq!(titles, confirmed_ports);
+        assert_eq!(automation_target_title("uart", None, Some("COM3")), None);
+        assert_eq!(
+            automation_target_title("ble", None, Some("Applied peripheral")).as_deref(),
+            Some("Applied peripheral")
+        );
+        assert_eq!(automation_target_title("tcp", None, None), None);
+    }
 
     #[test]
     fn backdrop_dismisses_only_the_current_panel_and_never_confirms_discard() {

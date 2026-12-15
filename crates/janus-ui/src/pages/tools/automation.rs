@@ -285,6 +285,18 @@ impl JanusApp {
         self.focus_tab(Some(Automation as u64), w, cx);
     }
 }
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CatalogScope {
+    key: SessionKey,
+    file: WorkspaceFile,
+    tx: Wire,
+    rx: Wire,
+}
+impl CatalogScope {
+    fn matches(&self, key: SessionKey, tx: &Wire, rx: &Wire, file: &WorkspaceFile) -> bool {
+        self.key == key && self.tx == *tx && self.rx == *rx && self.file == *file
+    }
+}
 pub(super) struct Workspace {
     body: Entity<gpui_kit::base::input::TextareaState>,
     section: usize,
@@ -298,6 +310,9 @@ pub(super) struct Workspace {
     import: Option<(Library, usize)>,
     local_files: [Option<(WorkspaceFile, Library)>; 3],
     catalog: [Vec<WorkspaceFile>; 4],
+    catalog_scope: Option<CatalogScope>,
+    draft_catalog: Option<WorkspaceFile>,
+    sequence_catalog: Option<WorkspaceFile>,
     local_payload: bool,
     local_steps: bool,
 
@@ -375,6 +390,9 @@ impl Workspace {
             import: None,
             local_files: [None, None, None],
             catalog: std::array::from_fn(|section| files(file.as_deref(), section)),
+            catalog_scope: None,
+            draft_catalog: None,
+            sequence_catalog: None,
             local_payload: false,
             local_steps: false,
 
@@ -398,6 +416,9 @@ impl Workspace {
                 .is_some_and(|(token, _)| !self.catalog[section].contains(token))
         {
             *slot = None;
+            if section == 1 {
+                self.catalog_scope = None;
+            }
         }
     }
     fn refresh_saved_library(&mut self) {
@@ -543,10 +564,12 @@ impl Workspace {
         }
         if matches!(kind, 0 | 2 | 4) {
             self.local_payload = local;
+            self.draft_catalog = None;
             self.payload_source = self.picked.clone();
         }
         if kind == 1 {
             self.local_steps = local;
+            self.sequence_catalog = None;
             self.sequence_sources = self.picked.iter().cloned().collect();
         }
         match kind {
@@ -603,6 +626,22 @@ impl Workspace {
                     self.f[k].update(cx, |s, cx| s.set_value(v, w, cx));
                 }
             }
+        }
+    }
+    fn load_catalog_item(
+        &mut self,
+        kind: usize,
+        i: usize,
+        file: &WorkspaceFile,
+        source: &Library,
+        w: &mut Window,
+        cx: &mut Ctx<'_>,
+    ) {
+        self.load_from_library(kind, i, source, true, w, cx);
+        if kind == 1 {
+            self.sequence_catalog = Some(file.clone());
+        } else {
+            self.draft_catalog = Some(file.clone());
         }
     }
     fn edit(&mut self, act: &str, w: &mut Window, cx: &mut Ctx<'_>) -> Result<(), ()> {
@@ -835,6 +874,7 @@ impl Workspace {
                 self.steps = list;
                 self.sequence_sources = self.payload_source.iter().cloned().collect();
                 self.local_steps = self.local_payload;
+                self.sequence_catalog = self.draft_catalog.clone();
                 self.selected = None;
                 self.section = 1;
                 self.dirty = true;
@@ -870,6 +910,11 @@ impl Workspace {
                     },
                 };
                 if act == "send" && self.local_payload {
+                    if !self.local_steps {
+                        self.sequence_catalog = self.draft_catalog.clone();
+                    } else if self.sequence_catalog != self.draft_catalog {
+                        self.sequence_catalog = None;
+                    }
                     self.local_steps = true;
                 }
                 if act == "send"
@@ -989,10 +1034,27 @@ fn run(app: &mut JanusApp, once: bool, cx: &App) -> Result<(), ()> {
     if !source_bindings_match(&ws.library, sources, validate) {
         return Err(());
     }
-    if (once || ws.section == 0 || ws.section == 2) && ws.local_payload
-        || !once && ws.section == 1 && ws.local_steps
+    if ((once || ws.section == 0 || ws.section == 2) && ws.local_payload)
+        || (!once && ws.section == 1 && ws.local_steps)
     {
-        return Err(());
+        let token = if once {
+            ws.draft_catalog.as_ref()
+        } else {
+            ws.sequence_catalog.as_ref()
+        };
+        if ws.section != 1
+            || !token.is_some_and(|token| {
+                ws.catalog_scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.matches(key, &req.route, &validation_rx, token))
+                    && ws
+                        .file
+                        .as_deref()
+                        .is_some_and(|root| load_local_file(root, 1, token).is_ok())
+            })
+        {
+            return Err(());
+        }
     }
     let scoped_rules = ws
         .library
@@ -1054,12 +1116,7 @@ fn start_button(once: bool, disabled: bool, en: bool, cx: &mut Ctx<'_>) -> Butto
         }))
 }
 fn toolbar(ctx: &PageContext<'_>, ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> (Div, Div, Div) {
-    let devices = crate::Route::ALL
-        .into_iter()
-        .filter(|x| x.is_device())
-        .flat_map(|r| ctx.devices_ui.recordable_tabs(r.key(), ctx.language))
-        .filter_map(|(id, label)| Some((ctx.service.session_key(id)?, label)))
-        .collect();
+    let devices = ctx.devices_ui.automation_targets(ctx.service);
     let target = tr(en, "设备", "Device");
     let selector = div()
         .w(px(MS + control::FORM * 2.))
@@ -1252,6 +1309,9 @@ fn local_file_select(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
         Some(selected),
         choices,
         move |app, file, _, cx| {
+            let scope = (section == 1)
+                .then(|| file.as_ref().and_then(|f| app.command_catalog_scope(f, cx)))
+                .flatten();
             let ws = app.toolbox.automation.as_mut().unwrap();
             ws.notice = None;
             if let Some(file) = file {
@@ -1261,16 +1321,46 @@ fn local_file_select(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
                     .ok_or(())
                     .and_then(|root| load_local_file(root, section, &file).map_err(|_| ()))
                 {
-                    Ok(lib) => ws.local_files[section] = Some((file, lib)),
+                    Ok(lib) => {
+                        ws.local_files[section] = Some((file, lib));
+                        if section == 1 {
+                            ws.catalog_scope = scope;
+                        }
+                    }
                     Err(()) => ws.notice = Some(("命令库读取失败", "Could not load library")),
                 }
             } else {
                 ws.local_files[section] = None;
+                if section == 1 {
+                    ws.catalog_scope = None;
+                }
             }
             cx.notify()
         },
         cx,
     )
+}
+fn bind_catalog_button(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Button {
+    regular_button(Button::new("auto-bind-catalog"))
+        .outline()
+        .label(tr(en, "绑定当前设备", "Bind device"))
+        .disabled(ws.key.is_none())
+        .on_click(cx.listener(|app, _, _, cx| {
+            let scope = app
+                .toolbox
+                .automation
+                .as_ref()
+                .and_then(|ws| ws.local_files[1].as_ref())
+                .and_then(|(f, _)| app.command_catalog_scope(f, cx));
+            if let Some(ws) = app.toolbox.automation.as_mut() {
+                if let Some(scope) = scope {
+                    ws.catalog_scope = Some(scope);
+                } else {
+                    ws.notice = Some(("会话不可用", "Session unavailable"));
+                }
+                cx.notify()
+            }
+        }))
 }
 fn directory(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
     let query = ws.val(QUERY, cx).to_lowercase();
@@ -1349,8 +1439,8 @@ fn directory(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
                             .as_deref()
                             .and_then(|root| load_local_file(root, section, expected).ok());
                         if let Some(lib) = library {
-                            ws.load_from_library(kind, i, &lib, true, w, cx);
-                            ws.dirty = true;
+                            ws.load_catalog_item(kind, i, expected, &lib, w, cx);
+                            ws.dirty = false;
                         } else {
                             ws.local_files[section] = None;
                             ws.refresh_catalog(section);
@@ -1820,6 +1910,42 @@ impl JanusApp {
     pub(crate) fn automation_lua_available(&self) -> bool {
         lua::available()
     }
+    fn command_catalog_scope(&self, file: &WorkspaceFile, cx: &App) -> Option<CatalogScope> {
+        let ws = self.toolbox.automation.as_ref()?;
+        let root = self.preferences.applied().storage_root()?;
+        if ws.file.as_ref() != Some(&root) {
+            return None;
+        }
+        let key = ws.key?;
+        let (tx, rx) = scoped_routes(&self.devices_ui, key, ws.rx.as_ref(), cx)?;
+        self.service
+            .automation_device_binding(key, &tx.route, &rx)
+            .ok()?;
+        load_local_file(&root, 1, file).ok()?;
+        Some(CatalogScope {
+            key,
+            file: file.clone(),
+            tx: tx.route,
+            rx,
+        })
+    }
+    fn scoped_command_catalog(&self, key: SessionKey, cx: &App) -> Option<(CatalogScope, Library)> {
+        let ws = self.toolbox.automation.as_ref()?;
+        let root = self.preferences.applied().storage_root()?;
+        if ws.file.as_ref() != Some(&root) {
+            return None;
+        }
+        let scope = ws.catalog_scope.as_ref()?;
+        let candidate = &ws.local_files[1].as_ref()?.0;
+        let (tx, rx) = scoped_routes(&self.devices_ui, key, Some(&scope.rx), cx)?;
+        if !scope.matches(key, &tx.route, &rx, candidate) {
+            return None;
+        }
+        self.service
+            .automation_device_binding(key, &tx.route, &rx)
+            .ok()?;
+        Some((scope.clone(), load_local_file(&root, 1, candidate).ok()?))
+    }
     pub(crate) fn automation_items(
         &self,
         id: u64,
@@ -1873,6 +1999,16 @@ impl JanusApp {
                 }
             }
         }
+        if let Some((_, catalog)) = self.scoped_command_catalog(key, cx) {
+            for kind in [0, 1] {
+                results.extend(
+                    catalog
+                        .entries(kind)
+                        .into_iter()
+                        .map(|(id, name, _)| (1, format!("catalog:{kind}:{id}"), name.into())),
+                );
+            }
+        }
         results
     }
     pub(crate) fn open_automation_item(
@@ -1891,6 +2027,20 @@ impl JanusApp {
         {
             return false;
         }
+        let id_for_open = id;
+        let source = item_id
+            .strip_prefix("catalog:")
+            .and_then(|key| key.split_once(':'))
+            .and_then(|(kind, id)| {
+                let kind = kind.parse::<usize>().ok().filter(|kind| *kind <= 1)?;
+                let key = SessionKey {
+                    session_id: id_for_open,
+                    epoch,
+                };
+                let (scope, lib) = self.scoped_command_catalog(key, cx)?;
+                let i = lib.entries(kind).iter().position(|x| x.0 == id)?;
+                Some((scope, lib, kind, i))
+            });
         self.open_automation(id, epoch, w, cx);
         let ws = self.toolbox.automation.as_mut().unwrap();
         if ws.key.map(|k| (k.session_id, k.epoch)) != Some((id, epoch)) || ws.has_draft(cx) {
@@ -1901,6 +2051,14 @@ impl JanusApp {
             });
             cx.notify();
             return false;
+        }
+        if let Some((scope, lib, k, i)) = source {
+            ws.rx = Some(scope.rx);
+            ws.load_catalog_item(k, i, &scope.file, &lib, w, cx);
+            ws.section = 1;
+            ws.dirty = false;
+            cx.notify();
+            return true;
         }
         let Some(ref root) = ws.file else {
             return false;
@@ -2033,6 +2191,67 @@ fn binding_buttons(ws: &Workspace, k: usize, i: usize, en: bool, cx: &mut Ctx<'_
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn catalog_shortcut_scope_is_exact_session_epoch_routes_and_file() {
+        use janus_services::automation_plans::Library;
+        use janus_services::{Route, SessionKey};
+        let dir = tempfile::tempdir().unwrap();
+        Library::install_workspace_defaults(dir.path()).unwrap();
+        let file = super::files(Some(dir.path()), 1)
+            .into_iter()
+            .next()
+            .unwrap();
+        let key = SessionKey {
+            session_id: 41,
+            epoch: 8,
+        };
+        let other = SessionKey {
+            session_id: 42,
+            ..key
+        };
+        let scope = super::CatalogScope {
+            key,
+            file: file.clone(),
+            tx: Route::Default,
+            rx: Route::Default,
+        };
+        assert!(scope.matches(key, &Route::Default, &Route::Default, &file));
+        assert!(!scope.matches(other, &Route::Default, &Route::Default, &file));
+        assert!(!scope.matches(
+            SessionKey {
+                epoch: key.epoch + 1,
+                ..key
+            },
+            &Route::Default,
+            &Route::Default,
+            &file
+        ));
+        assert!(!scope.matches(
+            key,
+            &Route::Topic("different".into()),
+            &Route::Default,
+            &file
+        ));
+        assert!(!scope.matches(
+            key,
+            &Route::Default,
+            &Route::Topic("different".into()),
+            &file
+        ));
+        let mut lib = super::load_local_file(dir.path(), 1, &file).unwrap();
+        lib.commands[0].body = "AT+GMR".into();
+        std::fs::write(
+            dir.path().join("scripts/commands").join(&file.name),
+            serde_json::to_vec(&lib).unwrap(),
+        )
+        .unwrap();
+        let replaced = super::files(Some(dir.path()), 1)
+            .into_iter()
+            .next()
+            .unwrap();
+        assert!(!scope.matches(key, &Route::Default, &Route::Default, &replaced));
+    }
+
     #[test]
     fn refreshed_file_catalog_rejects_the_old_row_token() {
         use janus_services::automation_plans::Library;

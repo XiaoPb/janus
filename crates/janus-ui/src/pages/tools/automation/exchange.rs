@@ -131,6 +131,15 @@ fn import(_w: &Window, root: Option<std::path::PathBuf>, section: usize, cx: &mu
             })
             .await;
         let _ = this.update(cx, |app, cx| {
+            let scope = if section == 1 {
+                incoming
+                    .as_ref()
+                    .ok()
+                    .and_then(|(file, _)| file.as_ref())
+                    .and_then(|f| app.command_catalog_scope(f, cx))
+            } else {
+                None
+            };
             if let Some(ws) = app
                 .toolbox
                 .automation
@@ -146,6 +155,9 @@ fn import(_w: &Window, root: Option<std::path::PathBuf>, section: usize, cx: &mu
                             (0, "timer.json") | (1, "library.json") | (2, "rules.json")
                         );
                         ws.local_files[section] = (!canonical).then_some((file, lib));
+                        if section == 1 {
+                            ws.catalog_scope = if canonical { None } else { scope };
+                        }
                     }
                     Ok((None, lib)) if !empty(&lib) => {
                         ws.import = merge(&ws.library, lib.clone(), false)
@@ -245,7 +257,10 @@ pub(super) fn controls(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
                 .min_w(px(MS))
                 .child(local_file_select(ws, en, cx)),
         )
-        .child(refresh_file_button(ws, en, cx));
+        .child(refresh_file_button(ws, en, cx))
+        .when(ws.section == 1 && ws.local_files[1].is_some(), |row| {
+            row.child(bind_catalog_button(ws, en, cx))
+        });
     if let Some((x, n)) = &ws.import {
         let counts = format!(
             "{} {} · {} {} · {} {} · {} {}",

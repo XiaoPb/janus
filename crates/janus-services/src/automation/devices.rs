@@ -27,6 +27,13 @@ fn route_id(route: &Route) -> BindingRoute {
 }
 
 impl AppService {
+    /// Identity captured from the actual connection, never the current configuration form.
+    pub fn live_device_identity(&self, key: SessionKey) -> Option<&DeviceIdentity> {
+        self.live_session(key)
+            .filter(|s| s.state == TransportState::Open)?;
+        self.automation_devices.get(&key.session_id)
+    }
+
     pub fn automation_device_binding(
         &self,
         key: SessionKey,
@@ -111,6 +118,15 @@ mod tests {
             .insert(a.session_id, serial_identity("COM9"));
         app.automation_devices
             .insert(b.session_id, serial_identity("COM10"));
+        assert_eq!(app.live_device_identity(a), Some(&serial_identity("COM9")));
+        assert_eq!(app.live_device_identity(b), Some(&serial_identity("COM10")));
+        assert_eq!(
+            app.live_device_identity(SessionKey {
+                epoch: a.epoch + 1,
+                ..a
+            }),
+            None
+        );
         let binding = app.automation_device_binding(a, route, route).unwrap();
         assert!(
             app.automation_validate_device_binding(a, route, route, Some(&binding))
