@@ -1,5 +1,6 @@
-// Keep enough room for the plot, legend, and grouped chart controls in each card.
-const MIN_CARD: f32 = 600.;
+// Allow roughly 585 logical pixels for the widest Algo statistics row,
+// plus the card's lateral padding, border, and a little breathing room.
+const MIN_CARD: f32 = 624.;
 pub(super) const GAP: f32 = 12.;
 
 pub(super) fn columns(width: f32) -> usize {
@@ -19,7 +20,7 @@ mod tests {
 
     #[test]
     fn resize_keeps_document_order_and_reveal_targets() {
-        for (width, expected) in [(0., 1), (1211.9, 1), (1212., 2), (3000., 2), (800., 1)] {
+        for (width, expected) in [(0., 1), (1259.9, 1), (1260., 2), (3000., 2), (800., 1)] {
             let n = columns(width);
             assert_eq!(n, expected);
             for count in 0..=6 {
