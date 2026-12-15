@@ -2114,22 +2114,83 @@ fn landing(
     });
     layout(page, details, rows, footer, reset, action, notice)
 }
-fn automation_button(s: &Session, expanded: bool, en: bool, cx: &mut Cx<'_>) -> Button {
+fn automation_button(s: &Session, expanded: bool, en: bool, cx: &mut Cx<'_>) -> AnyElement {
+    use gpui_kit::{
+        Anchor,
+        component::menu::{DropdownMenu, PopupMenuItem},
+    };
     let (id, epoch) = (s.id, s.epoch);
-    let label = if en { "Automation" } else { "自动化" };
-    let b = crate::ui::regular_button(Button::new(format!("automation-open-{id}")))
+    let name = move |zh, english| if en { english } else { zh };
+    let label = name("自动化", "Automation");
+    let app = cx.weak_entity();
+    let b = crate::ui::regular_button(Button::new(format!("automation-open-{id}-{epoch}")))
         .ghost()
         .disabled(!s.online)
         .accessibility_label(label)
-        .child(Icon::new(IconId::Queue).size(px(control::INLINE_ICON)))
-        .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
-            app.open_automation(id, epoch, w, cx)
-        }));
-    if expanded {
+        .child(Icon::new(IconId::Queue).size(px(control::INLINE_ICON)));
+    let b = if expanded {
         b.child(label)
     } else {
         b.w(px(control::FORM)).tooltip(label)
-    }
+    };
+    b.dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, w, cx| {
+        let Some(model) = app.upgrade() else {
+            return menu;
+        };
+        let model = model.read(cx);
+        let items = model.automation_items(id, epoch, cx);
+        let lua_available = model.automation_lua_available();
+        let categories = [
+            name("定时发送", "Timer"),
+            name("命令与序列", "Commands & sequences"),
+            name("自动回复", "Auto reply"),
+            name("Lua 脚本", "Lua scripts"),
+        ];
+        for (section, category) in categories.into_iter().enumerate() {
+            if section == 3 && !lua_available {
+                continue;
+            }
+            let category_items: Vec<_> = items
+                .iter()
+                .filter(|(kind, _, _)| *kind == section)
+                .cloned()
+                .collect();
+            let weak = app.clone();
+            menu = menu.submenu(category, w, cx, move |mut list, _, _| {
+                if category_items.is_empty() {
+                    return list.label(name("暂无已保存项目", "No saved items"));
+                }
+                list = list.max_h(px(control::FORM * 8.)).scrollable(true);
+                for (_, item_id, display) in &category_items {
+                    let weak = weak.clone();
+                    let item_id = item_id.clone();
+                    list = list.item(PopupMenuItem::new(display.clone()).on_click(
+                        move |_, w, cx| {
+                            let _ = weak.update(cx, |app, cx| {
+                                app.with_session_window(w, cx, |app, w, cx| {
+                                    app.open_automation_item(id, epoch, section, &item_id, w, cx);
+                                });
+                            });
+                        },
+                    ));
+                }
+                list
+            });
+        }
+        let weak = app.clone();
+        menu.separator().item(
+            PopupMenuItem::new(name("添加或管理自动化", "Add or manage automation")).on_click(
+                move |_, w, cx| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.with_session_window(w, cx, |app, w, cx| {
+                            app.open_automation(id, epoch, w, cx)
+                        });
+                    });
+                },
+            ),
+        )
+    })
+    .into_any_element()
 }
 
 fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) -> Button {
@@ -3748,7 +3809,7 @@ fn terminal(
     }
     let l = |zh, english| if en { english } else { zh };
     if s.hardware {
-        after_draft.push(automation_button(s, expanded, en, cx).into_any_element());
+        after_draft.push(automation_button(s, expanded, en, cx));
     }
     let repeat_label = if f.repeat.is_some() {
         l("停止循环", "Stop repeat")
