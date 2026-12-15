@@ -40,6 +40,19 @@ const TEMPLATES: &[(&str, &str)] = &[
         include_str!("../../../../../janus-tools/assets/automation/preview-binary.lua"),
     ),
 ];
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ScriptChoice {
+    Original,
+    Managed(String, u64),
+    File(WorkspaceFile),
+}
+fn script_choice_key(choice: &ScriptChoice) -> String {
+    match choice {
+        ScriptChoice::Original => String::new(),
+        ScriptChoice::Managed(id, rev) => format!("version:{id}:{rev}"),
+        ScriptChoice::File(file) => format!("file:{}", file.name),
+    }
+}
 struct TemplateDraft {
     name: String,
     source: String,
@@ -50,6 +63,8 @@ struct TemplateDraft {
 }
 pub(super) struct Editor {
     template: Option<usize>,
+    local_file: Option<WorkspaceFile>,
+    file_drafts: std::collections::HashMap<String, TemplateDraft>,
     drafts: std::collections::HashMap<Option<usize>, TemplateDraft>,
     name: Entity<InputState>,
     source: Entity<TextareaState>,
@@ -90,6 +105,8 @@ impl Editor {
         .detach();
         Self {
             template: None,
+            local_file: None,
+            file_drafts: Default::default(),
             drafts: Default::default(),
             parameters,
             command: None,
@@ -100,6 +117,72 @@ impl Editor {
             grant: Grant::default(),
             cancel: None,
             output: vec![],
+        }
+    }
+    fn file_choice(&self) -> ScriptChoice {
+        if let Some(file) = &self.local_file {
+            ScriptChoice::File(file.clone())
+        } else if let Some((id, rev)) = &self.selected {
+            ScriptChoice::Managed(id.clone(), *rev)
+        } else {
+            ScriptChoice::Original
+        }
+    }
+    fn choose_file(
+        &mut self,
+        choice: ScriptChoice,
+        script: Script,
+        w: &mut Window,
+        cx: &mut Ctx<'_>,
+    ) {
+        if self.cancel.is_some() || self.file_choice() == choice {
+            return;
+        }
+        let current = script_choice_key(&self.file_choice());
+        self.file_drafts.insert(
+            current,
+            TemplateDraft {
+                name: self.name.read(cx).value().to_string(),
+                source: self.source.read(cx).value().to_string(),
+                sample: self.sample.read(cx).value().to_string(),
+                parameters: self.parameters.read(cx).value().to_string(),
+                command: self.command.clone(),
+                selected: self.selected.clone(),
+            },
+        );
+        if let Some(old) = self.file_drafts.remove(&script_choice_key(&choice)) {
+            self.load(
+                Script {
+                    name: old.name,
+                    source: old.source,
+                    ..Default::default()
+                },
+                w,
+                cx,
+            );
+            self.sample
+                .update(cx, |e, cx| e.set_value(old.sample, w, cx));
+            self.parameters
+                .update(cx, |e, cx| e.set_value(old.parameters, w, cx));
+            self.command = old.command;
+            self.selected = old.selected;
+        } else {
+            self.load(script, w, cx);
+            self.sample.update(cx, |e, cx| {
+                e.set_value(
+                    if matches!(&choice,ScriptChoice::File(f) if f.name=="preview-ping.lua") {
+                        "PING\n"
+                    } else {
+                        ""
+                    },
+                    w,
+                    cx,
+                )
+            });
+        }
+        if let ScriptChoice::File(file) = choice {
+            self.local_file = Some(file);
+            self.selected = None;
         }
     }
     pub(super) fn reset_grant(&mut self) {
@@ -170,6 +253,21 @@ impl Editor {
         self.template = choice;
         cx.notify();
     }
+    pub(super) fn smoke_file(
+        &mut self,
+        lib: Library,
+        file: WorkspaceFile,
+        w: &mut Window,
+        cx: &mut Ctx<'_>,
+    ) {
+        let script = lib.scripts.into_iter().next().expect("editable local Lua");
+        let name = script.name.clone();
+        let source = script.source.clone();
+        self.choose_file(ScriptChoice::File(file), script, w, cx);
+        assert_eq!(self.name.read(cx).value().as_str(), name);
+        assert_eq!(self.source.read(cx).value().as_str(), source);
+        assert!(self.selected.is_none() && !self.grant.read && !self.grant.write);
+    }
     pub(super) fn smoke_template(&mut self, w: &mut Window, cx: &mut Ctx<'_>) {
         self.choose_template(Some(0), w, cx);
         assert_eq!(self.source.read(cx).value().as_str(), TEMPLATES[0].1);
@@ -207,6 +305,7 @@ impl Editor {
     }
     fn replace(&mut self, s: Script, w: &mut Window, cx: &mut Context<JanusApp>) {
         self.template = None;
+        self.local_file = None;
         self.grant = Grant::default();
         self.output.clear();
         self.command = None;
@@ -247,11 +346,23 @@ fn import_script(app: &mut JanusApp, w: &mut Window, cx: &mut Context<JanusApp>)
         let Some(path) = paths.into_iter().next() else {
             return;
         };
+        let selected_root = root.clone();
         let script = cx
             .background_spawn(async move {
                 use std::io::Read;
                 if !is_lua(&path) || !path.is_file() {
                     return None;
+                }
+                if let Some(root) = &selected_root
+                    && let Some(file) =
+                        Library::workspace_file_from_path(root, WorkspaceMode::Lua, &path).ok()?
+                {
+                    let script = load_local_file(root, 3, &file)
+                        .ok()?
+                        .scripts
+                        .into_iter()
+                        .next()?;
+                    return Some((Some(file), script));
                 }
                 let mut source = String::new();
                 std::fs::File::open(&path)
@@ -262,19 +373,27 @@ fn import_script(app: &mut JanusApp, w: &mut Window, cx: &mut Context<JanusApp>)
                 if source.len() > 262144 {
                     return None;
                 }
-                Some(Script {
-                    name: path.file_stem()?.to_string_lossy().into_owned(),
-                    source: source.trim_start_matches('\u{feff}').to_owned(),
-                    ..Default::default()
-                })
+                Some((
+                    None,
+                    Script {
+                        name: path.file_stem()?.to_string_lossy().into_owned(),
+                        source: source.trim_start_matches('\u{feff}').to_owned(),
+                        ..Default::default()
+                    },
+                ))
             })
             .await;
         let _ = this.update_in(cx, |app, w, cx| {
             if let Some(ws) = app.toolbox.automation.as_mut().filter(|ws| ws.file == root) {
-                if let Some(s) = script
+                if let Some((file, script)) = script
                     && ws.lua.source.read(cx).value().as_str() == before.as_str()
                 {
-                    ws.lua.load(s, w, cx);
+                    if let Some(file) = file {
+                        ws.refresh_catalog(3);
+                        ws.lua.choose_file(ScriptChoice::File(file), script, w, cx);
+                    } else {
+                        ws.lua.load(script, w, cx);
+                    }
                     ws.notice = None;
                 } else {
                     ws.notice = Some(("导入失败", "Import failed"));
@@ -372,6 +491,7 @@ fn save(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
     });
     if ws.save(lib) {
         ws.lua.selected = Some((id, revision));
+        ws.lua.local_file = None;
     }
     cx.notify();
 }
@@ -641,7 +761,7 @@ pub(super) fn run_button(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Button {
 }
 pub(super) fn view(
     ctx: &PageContext<'_>,
-    area: f32,
+    _area: f32,
     t: Tokens,
     en: bool,
     cx: &mut Context<JanusApp>,
@@ -661,36 +781,60 @@ pub(super) fn view(
             .items_center()
             .gap(px(space::SM))
     };
-    let list = ws
-        .library
-        .scripts
-        .iter()
-        .filter(|s| !s.archived)
-        .rev()
-        .map(|s| {
-            (
-                (s.id.clone(), s.revision),
-                format!("{} · v{}", s.name, s.revision),
-            )
-        })
-        .collect();
-    let selector = crate::pages::choice::select(
-        "lua-versions",
-        tr("脚本版本", "Script version"),
-        "",
-        e.selected.clone(),
-        list,
-        |app, id, w, cx| {
-            if let Some(ws) = app.toolbox.automation.as_mut()
-                && let Some(s) = ws
+    let entries = std::iter::once((
+        ScriptChoice::Original,
+        tr("原草稿", "Original draft").into(),
+    ))
+    .chain(
+        ws.library
+            .scripts
+            .iter()
+            .filter(|s| !s.archived)
+            .rev()
+            .map(|s| {
+                (
+                    ScriptChoice::Managed(s.id.clone(), s.revision),
+                    format!("{} · v{}", s.name, s.revision),
+                )
+            }),
+    )
+    .chain(
+        ws.catalog[3]
+            .iter()
+            .cloned()
+            .map(|f| (ScriptChoice::File(f.clone()), f.name)),
+    )
+    .collect();
+    let label = tr("脚本文件", "Script file");
+    let selector = select(
+        "lua-files",
+        label,
+        label,
+        Some(e.file_choice()),
+        entries,
+        |app, choice, w, cx| {
+            let ws = app.toolbox.automation.as_mut().unwrap();
+            let source = match &choice {
+                ScriptChoice::Original => Some(Script::default()),
+                ScriptChoice::Managed(id, rev) => ws
                     .library
                     .scripts
                     .iter()
-                    .find(|s| s.id == id.0 && s.revision == id.1)
-                    .cloned()
-            {
-                ws.lua.load(s, w, cx);
+                    .find(|s| &s.id == id && s.revision == *rev && !s.archived)
+                    .cloned(),
+                ScriptChoice::File(file) => ws
+                    .file
+                    .as_deref()
+                    .and_then(|root| load_local_file(root, 3, file).ok())
+                    .and_then(|lib| lib.scripts.into_iter().next()),
+            };
+            if let Some(s) = source {
+                ws.lua.choose_file(choice, s, w, cx);
+                ws.notice = None;
+            } else {
+                ws.notice = Some(("导入失败", "Import failed"));
             }
+            cx.notify()
         },
         cx,
     );
@@ -720,7 +864,10 @@ pub(super) fn view(
                 .disabled(blank)
                 .on_click(cx.listener(|app, _, _, cx| save(app, cx))),
         );
-    let controls = controls
+    let file_row = row()
+        .justify_end()
+        .child(div().flex_1().min_w(px(MS)).child(selector))
+        .child(refresh_file_button(ws, en, cx))
         .child(
             regular_button(Button::new("lua-import"))
                 .outline()
@@ -825,41 +972,12 @@ pub(super) fn view(
         },
         cx,
     );
-    let template_label = tr("脚本模板", "Script template");
-    let templates = select(
-        "lua-templates",
-        template_label,
-        template_label,
-        Some(e.template),
-        std::iter::once((None, tr("原草稿", "Original draft").into()))
-            .chain(
-                TEMPLATES
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (name, _))| (Some(i), (*name).into())),
-            )
-            .collect(),
-        |app, choice, w, cx| {
-            if let Some(ws) = app.toolbox.automation.as_mut() {
-                ws.lua.choose_template(choice, w, cx);
-            }
-        },
-        cx,
-    );
     let mut page = div()
         .min_w_0()
         .flex()
         .flex_col()
         .gap(px(space::MD))
-        .child(form_row(
-            area - (space::LG + space::HAIRLINE) * 2.,
-            [
-                col().child(template_label).child(templates),
-                col()
-                    .child(tr("脚本版本", "Script version"))
-                    .child(selector),
-            ],
-        ))
+        .child(file_row)
         .child(controls)
         .child(
             Textarea::new(&e.source)

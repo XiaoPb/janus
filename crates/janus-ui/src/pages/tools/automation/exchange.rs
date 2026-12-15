@@ -85,7 +85,7 @@ fn merge(base: &Library, mut incoming: Library, replace: bool) -> Result<(Librar
     Ok((lib, conflicts))
 }
 
-fn import(_w: &Window, root: Option<std::path::PathBuf>, cx: &mut Ctx<'_>) {
+fn import(_w: &Window, root: Option<std::path::PathBuf>, section: usize, cx: &mut Ctx<'_>) {
     #[cfg(windows)]
     let picker = crate::pages::file_picker::pick(_w, crate::pages::file_picker::Filter::Json);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -110,40 +110,87 @@ fn import(_w: &Window, root: Option<std::path::PathBuf>, cx: &mut Ctx<'_>) {
         let Some(path) = paths.into_iter().next() else {
             return;
         };
+        let selected_root = root.clone();
         let incoming = cx
             .background_spawn(async move {
                 if !json(&path) || !path.is_file() {
-                    return None;
+                    return Err(());
                 }
-                Library::load(&path).ok().filter(|x| {
-                    x.scripts.is_empty()
-                        && !(x.timers.is_empty()
-                            && x.commands.is_empty()
-                            && x.rules.is_empty()
-                            && x.sequences.is_empty())
-                })
+                if let Some(root) = &selected_root
+                    && let Some(file) =
+                        Library::workspace_file_from_path(root, mode(section), &path)
+                            .map_err(|_| ())?
+                {
+                    return load_local_file(root, section, &file)
+                        .map(|lib| (Some(file), lib))
+                        .map_err(|_| ());
+                }
+                Library::load(&path)
+                    .map(|lib| (None, mode_export(lib, section)))
+                    .map_err(|_| ())
             })
             .await;
         let _ = this.update(cx, |app, cx| {
-            if let Some(ws) = app.toolbox.automation.as_mut().filter(|ws| ws.file == root) {
-                ws.import = incoming.and_then(|x| {
-                    merge(&ws.library, x.clone(), false)
-                        .map(|(_, n)| (x, n))
-                        .ok()
-                });
-                ws.notice = ws.import.is_none().then_some(("导入失败", "Import failed"));
-                cx.notify();
+            if let Some(ws) = app
+                .toolbox
+                .automation
+                .as_mut()
+                .filter(|ws| ws.file == root && ws.section == section)
+            {
+                ws.notice = None;
+                ws.import = None;
+                match incoming {
+                    Ok((Some(file), lib)) => {
+                        let canonical = matches!(
+                            (section, file.name.as_str()),
+                            (0, "timer.json") | (1, "library.json") | (2, "rules.json")
+                        );
+                        ws.local_files[section] = (!canonical).then_some((file, lib));
+                    }
+                    Ok((None, lib)) if !empty(&lib) => {
+                        ws.import = merge(&ws.library, lib.clone(), false)
+                            .ok()
+                            .map(|(_, n)| (lib, n))
+                    }
+                    _ => ws.notice = Some(("导入失败", "Import failed")),
+                }
+                cx.notify()
             }
         });
     })
     .detach()
 }
+fn empty(lib: &Library) -> bool {
+    lib.timers.is_empty()
+        && lib.commands.is_empty()
+        && lib.sequences.is_empty()
+        && lib.rules.is_empty()
+}
+fn mode_export(mut lib: Library, section: usize) -> Library {
+    if section != 0 {
+        lib.timers.clear()
+    }
+    if section != 1 {
+        lib.commands.clear();
+        lib.sequences.clear()
+    }
+    if section != 2 {
+        lib.rules.clear()
+    }
+    lib.scripts.clear();
+    lib
+}
 fn export(app: &mut JanusApp, cx: &mut Ctx<'_>) {
     let Some(ws) = app.toolbox.automation.as_ref() else {
         return;
     };
-    let mut lib = ws.library.clone();
-    lib.scripts.clear();
+    let mut lib = mode_export(
+        ws.local_files[ws.section]
+            .as_ref()
+            .map_or(&ws.library, |(_, lib)| lib)
+            .clone(),
+        ws.section,
+    );
     lib.timers.iter_mut().for_each(|x| x.binding = None);
     lib.commands.iter_mut().for_each(|i| i.binding = None);
     lib.sequences.iter_mut().for_each(|i| i.binding = None);
@@ -190,7 +237,15 @@ fn export(app: &mut JanusApp, cx: &mut Ctx<'_>) {
     .detach()
 }
 pub(super) fn controls(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
-    let mut row = line().justify_end();
+    let mut row = line()
+        .justify_end()
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(MS))
+                .child(local_file_select(ws, en, cx)),
+        )
+        .child(refresh_file_button(ws, en, cx));
     if let Some((x, n)) = &ws.import {
         let counts = format!(
             "{} {} · {} {} · {} {} · {} {}",
@@ -248,7 +303,8 @@ pub(super) fn controls(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
                         .automation
                         .as_ref()
                         .and_then(|ws| ws.file.clone());
-                    import(w, root, cx)
+                    let section = app.toolbox.automation.as_ref().map_or(0, |ws| ws.section);
+                    import(w, root, section, cx)
                 })),
         )
         .child(
@@ -258,7 +314,6 @@ pub(super) fn controls(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
                 .disabled(ws.file.is_none())
                 .on_click(cx.listener(|app, _, _, cx| export(app, cx))),
         )
-        .when(ws.section != 0, |row| row.child(factory_button(ws, en, cx)))
     }
 }
 #[cfg(test)]

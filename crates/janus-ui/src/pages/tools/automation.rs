@@ -5,7 +5,7 @@ use crate::ui::grid::{Columns, Grid};
 use gpui_kit::component::{checkbox::Checkbox, input::NumberInput};
 use janus_services::automation_plans::{
     Command, DeviceBinding, DeviceIdentity, Library, Matcher, ReplyRule, Rule, Sequence, Step,
-    TimerProfile, compile_sequence,
+    TimerProfile, WorkspaceFile, WorkspaceMode, compile_sequence,
 };
 use janus_services::{
     AppService, Route as Wire, SendRequest, SessionKey, automation::AutomationState as State,
@@ -197,6 +197,33 @@ impl Toolbox {
                         .iter()
                         .all(|r| !r.enabled && r.binding.is_none())
             );
+            if let Some(root) = std::env::var_os("JANUS_AUTOMATION_SMOKE_ROOT").map(PathBuf::from) {
+                let section = ws.section;
+                let wanted = [
+                    "default-timers.json",
+                    "commands.json",
+                    "reply-rules.json",
+                    "preview-ping.lua",
+                ][section];
+                let catalog = files(Some(&root), section);
+                let file = catalog
+                    .iter()
+                    .find(|f| f.name == wanted)
+                    .expect("selectable per-mode file")
+                    .clone();
+                let source = load_local_file(&root, section, &file).expect("load local file");
+                ws.catalog[section] = catalog;
+                if section == 3 {
+                    ws.lua.smoke_file(source, file, w, cx);
+                } else {
+                    let kind = [4, 0, 2][section];
+                    ws.load_from_library(kind, 0, &source, true, w, cx);
+                    assert!(!ws.body.read(cx).value().is_empty());
+                    assert!(ws.local_payload && ws.picked.is_none());
+                    ws.local_files[section] = Some((file, source));
+                }
+                return;
+            }
             if ws.section == 3 {
                 ws.lua.smoke_template(w, cx);
             }
@@ -269,6 +296,10 @@ pub(super) struct Workspace {
     dirty: bool,
     library: Library,
     import: Option<(Library, usize)>,
+    local_files: [Option<(WorkspaceFile, Library)>; 3],
+    catalog: [Vec<WorkspaceFile>; 4],
+    local_payload: bool,
+    local_steps: bool,
 
     picked: Option<(usize, String)>,
     payload_source: Option<(usize, String)>,
@@ -342,6 +373,10 @@ impl Workspace {
             immediate: false,
             dirty: false,
             import: None,
+            local_files: [None, None, None],
+            catalog: std::array::from_fn(|section| files(file.as_deref(), section)),
+            local_payload: false,
+            local_steps: false,
 
             picked: None,
             payload_source: None,
@@ -354,6 +389,9 @@ impl Workspace {
             preview: None,
             lua: lua::Editor::new(w, cx),
         }
+    }
+    fn refresh_catalog(&mut self, section: usize) {
+        self.catalog[section] = files(self.file.as_deref(), section);
     }
     fn refresh_saved_library(&mut self) {
         let Some(result) = saved_library(self.file.as_deref()) else {
@@ -481,20 +519,33 @@ impl Workspace {
         }
     }
     fn load_item(&mut self, kind: usize, i: usize, w: &mut Window, cx: &mut Ctx<'_>) {
-        self.picked = self
-            .library
-            .item_id(kind, i)
-            .map(|id| (kind, id.to_owned()));
+        self.load_from_library(kind, i, &self.library.clone(), false, w, cx);
+    }
+    fn load_from_library(
+        &mut self,
+        kind: usize,
+        i: usize,
+        source: &Library,
+        local: bool,
+        w: &mut Window,
+        cx: &mut Ctx<'_>,
+    ) {
+        self.picked = source.item_id(kind, i).map(|id| (kind, id.to_owned()));
+        if local {
+            self.picked = None;
+        }
         if matches!(kind, 0 | 2 | 4) {
+            self.local_payload = local;
             self.payload_source = self.picked.clone();
         }
         if kind == 1 {
+            self.local_steps = local;
             self.sequence_sources = self.picked.iter().cloned().collect();
         }
         match kind {
-            0 => self.load_cmd(self.library.commands[i].clone(), w, cx),
+            0 => self.load_cmd(source.commands[i].clone(), w, cx),
             1 => {
-                let s = self.library.sequences[i].clone();
+                let s = source.sequences[i].clone();
                 self.section = 1;
                 self.steps = s.steps;
                 self.selected = None;
@@ -504,7 +555,7 @@ impl Workspace {
                 }
             }
             4 => {
-                let timer = self.library.timers[i].clone();
+                let timer = source.timers[i].clone();
                 self.load_cmd(
                     Command {
                         name: timer.name,
@@ -518,9 +569,9 @@ impl Workspace {
                 }
                 self.immediate = timer.immediate;
             }
-            3 => self.lua.load(self.library.scripts[i].clone(), w, cx),
+            3 => self.lua.load(source.scripts[i].clone(), w, cx),
             _ => {
-                let r = self.library.rules[i].clone();
+                let r = source.rules[i].clone();
                 self.load_cmd(
                     Command {
                         name: r.name,
@@ -548,7 +599,22 @@ impl Workspace {
         }
     }
     fn edit(&mut self, act: &str, w: &mut Window, cx: &mut Ctx<'_>) -> Result<(), ()> {
-        let c = self.command(cx);
+        let mut c = self.command(cx);
+        if self.local_payload {
+            c.name = local_copy_name(&c.name, |name| match act {
+                "timer" => self.library.timers.iter().any(|x| x.name == name),
+                "rule" => self
+                    .library
+                    .rules
+                    .iter()
+                    .any(|x| x.name == name && x.group == c.group),
+                _ => self
+                    .library
+                    .commands
+                    .iter()
+                    .any(|x| x.name == name && x.group == c.group),
+            });
+        }
         let mut lib = self.library.clone();
         let id = || format!("auto-{}", jiff::Timestamp::now().as_nanosecond());
         let payload = || c.compile().map_err(|_| ());
@@ -599,11 +665,15 @@ impl Workspace {
                     lib.timers.push(timer.clone());
                 }
                 if self.save(lib) {
+                    self.f[NAME].update(cx, |f, cx| f.set_value(timer.name, w, cx));
                     self.picked = Some((4, timer.id.clone()));
                     self.payload_source = self.picked.clone();
+                    self.local_payload = false;
+                    self.local_files[self.section.min(2)] = None;
                 }
             }
             "save" => {
+                let final_name = c.name.clone();
                 if c.name.is_empty() {
                     return Err(());
                 }
@@ -633,8 +703,11 @@ impl Workspace {
                     });
                 }
                 if self.save(lib) {
+                    self.f[NAME].update(cx, |f, cx| f.set_value(final_name, w, cx));
                     self.picked = Some((0, mark.clone()));
                     self.payload_source = Some((0, mark));
+                    self.local_payload = false;
+                    self.local_files[self.section.min(2)] = None;
                 }
             }
             "rule" => {
@@ -655,6 +728,7 @@ impl Workspace {
                     max_hits: self.num(LIMIT, cx)?,
                     binding: None,
                 };
+                let saved_name = r.name.clone();
                 if let Some(old) = lib
                     .rules
                     .iter_mut()
@@ -668,10 +742,30 @@ impl Workspace {
                 } else {
                     lib.rules.push(r);
                 }
-                self.save(lib);
+                let saved = lib
+                    .rules
+                    .iter()
+                    .find(|x| x.name == saved_name && x.group == c.group)
+                    .map(|x| x.id.clone());
+                if self.save(lib) {
+                    self.picked = saved.map(|id| (2, id));
+                    self.payload_source = self.picked.clone();
+                    self.local_payload = false;
+                    self.local_files[2] = None;
+                    self.f[NAME].update(cx, |f, cx| f.set_value(saved_name, w, cx));
+                }
             }
             "seq" => {
                 let name = self.val(SEQ, cx).trim().to_owned();
+                let name = if self.local_steps {
+                    local_copy_name(&name, |n| {
+                        lib.sequences
+                            .iter()
+                            .any(|x| x.name == n && x.group == c.group)
+                    })
+                } else {
+                    name
+                };
                 if name.is_empty() {
                     return Err(());
                 }
@@ -694,19 +788,23 @@ impl Workspace {
                         id: mark.clone(),
                         revision: 1,
                         group: c.group,
-                        name,
+                        name: name.clone(),
                         steps: self.steps.clone(),
                         binding: None,
                     });
                 }
                 if self.save(lib) {
+                    self.f[SEQ].update(cx, |f, cx| f.set_value(name, w, cx));
                     self.picked = Some((1, mark.clone()));
                     self.sequence_sources = vec![(1, mark)];
+                    self.local_steps = false;
+                    self.local_files[1] = None;
                 }
             }
             "clear" => {
                 self.steps.clear();
                 self.sequence_sources.clear();
+                self.local_steps = false;
                 self.selected = None;
                 self.dirty = true;
             }
@@ -729,6 +827,7 @@ impl Workspace {
                 compile_sequence(&list).map_err(|_| ())?;
                 self.steps = list;
                 self.sequence_sources = self.payload_source.iter().cloned().collect();
+                self.local_steps = self.local_payload;
                 self.selected = None;
                 self.section = 1;
                 self.dirty = true;
@@ -763,6 +862,9 @@ impl Workspace {
                         total: self.num(COUNT, cx)?.try_into().map_err(|_| ())?,
                     },
                 };
+                if act == "send" && self.local_payload {
+                    self.local_steps = true;
+                }
                 if act == "send"
                     && let Some(owner) = &self.payload_source
                     && !self.sequence_sources.contains(owner)
@@ -780,6 +882,7 @@ impl Workspace {
             "new" => {
                 self.picked = None;
                 self.payload_source = None;
+                self.local_payload = false;
                 self.load_cmd(Command::default(), w, cx);
                 self.dirty = false;
             }
@@ -877,6 +980,11 @@ fn run(app: &mut JanusApp, once: bool, cx: &App) -> Result<(), ()> {
         &[]
     };
     if !source_bindings_match(&ws.library, sources, validate) {
+        return Err(());
+    }
+    if (once || ws.section == 0 || ws.section == 2) && ws.local_payload
+        || !once && ws.section == 1 && ws.local_steps
+    {
         return Err(());
     }
     let scoped_rules = ws
@@ -1060,6 +1168,103 @@ fn toolbar(ctx: &PageContext<'_>, ws: &Workspace, en: bool, cx: &mut Ctx<'_>) ->
     (selector, row, buttons)
 }
 
+fn local_copy_name(base: &str, unused: impl Fn(&str) -> bool) -> String {
+    if !unused(base) {
+        return base.into();
+    }
+    let mut n = 2;
+    loop {
+        let name = format!("{base} ({n})");
+        if !unused(&name) {
+            return name;
+        }
+        n += 1;
+    }
+}
+fn mode(section: usize) -> WorkspaceMode {
+    match section {
+        0 => WorkspaceMode::Timer,
+        1 => WorkspaceMode::Commands,
+        2 => WorkspaceMode::Rules,
+        _ => WorkspaceMode::Lua,
+    }
+}
+fn files(root: Option<&std::path::Path>, section: usize) -> Vec<WorkspaceFile> {
+    root.and_then(|root| Library::catalog_workspace(root, mode(section)).ok())
+        .unwrap_or_default()
+}
+fn refresh_file_button(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Button {
+    use crate::components::app_icon::{Icon, IconId};
+    let section = ws.section;
+    let label = tr(en, "刷新文件", "Refresh files");
+    regular_button(Button::new(format!("automation-refresh-{section}")))
+        .ghost()
+        .w(px(control::FORM))
+        .child(Icon::new(IconId::Retry).size(px(control::INLINE_ICON)))
+        .tooltip(label)
+        .accessibility_label(label)
+        .disabled(ws.file.is_none())
+        .on_click(cx.listener(move |app, _, _, cx| {
+            if let Some(ws) = app.toolbox.automation.as_mut() {
+                ws.refresh_catalog(section);
+                cx.notify();
+            }
+        }))
+}
+fn load_local_file(
+    root: &std::path::Path,
+    section: usize,
+    file: &WorkspaceFile,
+) -> Result<Library, String> {
+    Library::load_workspace_file(root, mode(section), file)
+}
+fn local_file_select(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
+    let section = ws.section;
+    let standard = match section {
+        0 => "timer.json",
+        1 => "library.json",
+        _ => "rules.json",
+    };
+    let selected = ws.local_files[section]
+        .as_ref()
+        .map(|(file, _)| file.clone());
+    let choices = std::iter::once((None, tr(en, "当前库", "Active library").into()))
+        .chain(
+            ws.catalog[section]
+                .iter()
+                .filter(|file| file.name != standard)
+                .cloned()
+                .map(|file| (Some(file.clone()), file.name)),
+        )
+        .collect();
+    let label = tr(en, "文件", "File");
+    select(
+        format!("auto-source-{section}"),
+        label,
+        label,
+        Some(selected),
+        choices,
+        move |app, file, _, cx| {
+            let ws = app.toolbox.automation.as_mut().unwrap();
+            ws.notice = None;
+            if let Some(file) = file {
+                match ws
+                    .file
+                    .as_deref()
+                    .ok_or(())
+                    .and_then(|root| load_local_file(root, section, &file).map_err(|_| ()))
+                {
+                    Ok(lib) => ws.local_files[section] = Some((file, lib)),
+                    Err(()) => ws.notice = Some(("命令库读取失败", "Could not load library")),
+                }
+            } else {
+                ws.local_files[section] = None;
+            }
+            cx.notify()
+        },
+        cx,
+    )
+}
 fn directory(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
     let query = ws.val(QUERY, cx).to_lowercase();
     let mut d = col().child(exchange::controls(ws, en, cx)).child(field(
@@ -1067,33 +1272,33 @@ fn directory(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
         QUERY,
         tr(en, "搜索", "Search"),
     ));
-    let entries = ws
-        .library
+    let local = ws.local_files[ws.section].as_ref();
+    let lib = local.map_or(&ws.library, |(_, lib)| lib);
+    let entries = lib
         .commands
         .iter()
         .enumerate()
         .map(|(i, c)| (0, i, c.group.as_str(), c.name.as_str()))
         .chain(
-            ws.library
-                .sequences
+            lib.sequences
                 .iter()
                 .enumerate()
                 .map(|(i, c)| (1, i, c.group.as_str(), c.name.as_str())),
         )
         .chain(
-            ws.library
-                .rules
+            lib.rules
                 .iter()
                 .enumerate()
                 .map(|(i, c)| (2, i, c.group.as_str(), c.name.as_str())),
         )
         .chain(
-            ws.library
-                .timers
+            lib.timers
                 .iter()
                 .enumerate()
                 .map(|(i, x)| (4, i, "", x.name.as_str())),
         );
+    let section = ws.section;
+    let browsing_local = local.is_some();
     for (kind, i, g, name) in entries {
         let caption = if g.is_empty() {
             name.to_owned()
@@ -1119,11 +1324,27 @@ fn directory(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
                     let ws = app.toolbox.automation.as_mut().unwrap();
                     ws.preview = None;
                     ws.notice = None;
-                    ws.load_item(kind, i, w, cx);
-                    ws.dirty = false;
+                    if browsing_local {
+                        if ws.has_draft(cx) {
+                            ws.notice = Some(("请先保存草稿", "Save the draft first"));
+                            cx.notify();
+                            return;
+                        }
+                        if let Some((_, lib)) = ws.local_files[section].clone() {
+                            ws.load_from_library(kind, i, &lib, true, w, cx);
+                            ws.dirty = true;
+                        }
+                    } else {
+                        ws.load_item(kind, i, w, cx);
+                        ws.dirty = false;
+                    }
                     cx.notify()
                 })),
         );
+        if browsing_local {
+            d = d.child(title);
+            continue;
+        }
         let mut actions = line().justify_end().max_w_full();
         if kind == 2 {
             actions = actions.child(
@@ -1324,30 +1545,8 @@ fn setup_library(
         add_factory(&mut lib, true, true)?;
         lib.save_workspace(root)?;
     }
+    Library::install_workspace_defaults(root)?;
     Ok(lib)
-}
-pub(super) fn factory_button(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Button {
-    let rules = ws.section == 2;
-    regular_button(Button::new("auto-load-defaults"))
-        .outline()
-        .label(tr(en, "导入默认项", "Import defaults"))
-        .disabled(ws.file.is_none())
-        .on_click(cx.listener(move |app, _, _, cx| {
-            let ws = app.toolbox.automation.as_mut().unwrap();
-            let mut lib = ws.library.clone();
-            if add_factory(&mut lib, !rules, rules).is_ok() {
-                if lib != ws.library {
-                    let dirty = ws.dirty;
-                    ws.save(lib);
-                    ws.dirty = dirty;
-                } else {
-                    ws.notice = Some(("已导入默认项", "Defaults already imported"));
-                }
-            } else {
-                ws.notice = Some(("导入失败", "Import failed"));
-            }
-            cx.notify()
-        }))
 }
 pub(super) fn view(ctx: &PageContext<'_>, area: f32, t: Tokens, en: bool, cx: &mut Ctx<'_>) -> Div {
     let ws = ctx.toolbox.automation.as_ref().unwrap();
@@ -1390,6 +1589,7 @@ pub(super) fn view(ctx: &PageContext<'_>, area: f32, t: Tokens, en: bool, cx: &m
             .on_click(cx.listener(move |app, _, _, cx| {
                 let ws = app.toolbox.automation.as_mut().unwrap();
                 ws.section = i;
+                ws.refresh_catalog(i);
 
                 ws.notice = None;
                 ws.preview = None;
@@ -1811,6 +2011,57 @@ fn binding_buttons(ws: &Workspace, k: usize, i: usize, en: bool, cx: &mut Ctx<'_
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn per_mode_file_choices_load_editable_data_without_writing() {
+        use janus_services::automation_plans::Library;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        Library::install_workspace_defaults(root).unwrap();
+        let fixtures = [
+            "timer/default-timers.json",
+            "commands/commands.json",
+            "rules/reply-rules.json",
+            "lua/preview-ping.lua",
+        ];
+        for (section, path) in fixtures.into_iter().enumerate() {
+            let before = std::fs::read(root.join("scripts").join(path)).unwrap();
+            let token = super::files(Some(root), section)
+                .into_iter()
+                .find(|file| path.ends_with(&file.name))
+                .unwrap();
+            let source = super::load_local_file(root, section, &token).unwrap();
+            match section {
+                0 => assert!(source.timers.iter().any(|x| x.interval_ms > 0
+                    && x.command.compile().is_ok()
+                    && x.binding.is_none())),
+                1 => assert!(
+                    source
+                        .commands
+                        .iter()
+                        .any(|x| x.name == "AT" && x.compile().is_ok())
+                ),
+                2 => assert!(
+                    source
+                        .rules
+                        .iter()
+                        .any(|x| !x.enabled && !x.reply.is_empty() && x.binding.is_none())
+                ),
+                _ => assert!(
+                    source
+                        .scripts
+                        .iter()
+                        .any(|x| x.source.contains("PING") && x.binding.is_none())
+                ),
+            }
+            assert_eq!(
+                std::fs::read(root.join("scripts").join(path)).unwrap(),
+                before
+            );
+        }
+        assert!(!Library::workspace_exists(root).unwrap());
+        assert_eq!(super::local_copy_name("AT", |name| name == "AT"), "AT (2)");
+    }
+
     #[test]
     fn automation_grid_reflows_without_subminimum_form_tracks() {
         use super::{Columns, Grid, MS, form_columns, side_by_side, space};
