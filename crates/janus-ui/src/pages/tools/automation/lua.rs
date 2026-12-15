@@ -641,7 +641,7 @@ pub(super) fn run_button(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Button {
 }
 pub(super) fn view(
     ctx: &PageContext<'_>,
-    _area: f32,
+    area: f32,
     t: Tokens,
     en: bool,
     cx: &mut Context<JanusApp>,
@@ -695,8 +695,9 @@ pub(super) fn view(
         cx,
     );
     let controls = row()
+        .justify_end()
         .child(
-            div().min_w_0().flex_1().child(
+            div().min_w(px(MS)).flex_1().child(
                 regular_input(&e.name)
                     .aria_label(tr("脚本名称", "Script name"))
                     .w_full(),
@@ -736,7 +737,7 @@ pub(super) fn view(
                 .disabled(blank)
                 .on_click(cx.listener(|app, _, _, cx| export_script(app, cx))),
         );
-    let mut actions = row();
+    let mut actions = row().justify_end();
     for (id, label, write) in [
         ("lua-read", tr("读取", "Read"), false),
         ("lua-write", tr("写入", "Write"), true),
@@ -850,8 +851,15 @@ pub(super) fn view(
         .flex()
         .flex_col()
         .gap(px(space::MD))
-        .child(templates)
-        .child(selector)
+        .child(form_row(
+            area - (space::LG + space::HAIRLINE) * 2.,
+            [
+                col().child(template_label).child(templates),
+                col()
+                    .child(tr("脚本版本", "Script version"))
+                    .child(selector),
+            ],
+        ))
         .child(controls)
         .child(
             Textarea::new(&e.source)

@@ -43,6 +43,48 @@ fn line() -> Div {
         .items_center()
         .gap(px(space::SM))
 }
+// Intrinsic toolbar buttons wrap as a group; forms use stable twelve-column tracks.
+fn form_row<const N: usize>(width: f32, fields: [Div; N]) -> Div {
+    let grid = Grid::new(width, Columns::Twelve);
+    let columns = form_columns(grid, N);
+    let mut rows = col();
+    let mut fields = fields.into_iter();
+    loop {
+        let Some(first) = fields.next() else { break };
+        let track = |f: Div| {
+            div()
+                .min_w_0()
+                .flex_shrink_0()
+                .w(px(grid.span(12 / columns)))
+                .child(f)
+        };
+        let mut row = div()
+            .min_w_0()
+            .flex()
+            .items_end()
+            .gap(px(grid.gutter()))
+            .child(track(first));
+        for field in (&mut fields).take(columns - 1) {
+            row = row.child(track(field));
+        }
+        rows = rows.child(row);
+    }
+    rows
+}
+fn side_by_side(grid: Grid) -> bool {
+    grid.fits(&[(5, MS * 2.), (7, MS * 3. + space::LG * 2.)])
+}
+fn form_columns(grid: Grid, wanted: usize) -> usize {
+    [4, 3, 2, 1]
+        .into_iter()
+        .find(|count| {
+            *count <= wanted && !(wanted == 4 && *count == 3) && grid.span(12 / count) >= MS
+        })
+        .unwrap_or(1)
+}
+fn label_action_row() -> Div {
+    line()
+}
 fn bytes(data: &[u8]) -> String {
     data.iter()
         .map(|v| format!("{v:02X}"))
@@ -1020,12 +1062,11 @@ fn toolbar(ctx: &PageContext<'_>, ws: &Workspace, en: bool, cx: &mut Ctx<'_>) ->
 
 fn directory(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
     let query = ws.val(QUERY, cx).to_lowercase();
-    let mut d = col()
-        .child(exchange::controls(ws, en, cx))
-        .when(ws.section != 0, |d| {
-            d.child(line().justify_end().child(factory_button(ws, en, cx)))
-        })
-        .child(field(ws, QUERY, tr(en, "搜索", "Search")));
+    let mut d = col().child(exchange::controls(ws, en, cx)).child(field(
+        ws,
+        QUERY,
+        tr(en, "搜索", "Search"),
+    ));
     let entries = ws
         .library
         .commands
@@ -1067,10 +1108,13 @@ fn directory(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
         {
             continue;
         }
-        let mut row = line().child(
+        let title = div().flex_1().min_w(px(MS)).max_w_full().child(
             regular_button(Button::new(format!("auto-item-{kind}-{i}")))
                 .outline()
-                .label(caption)
+                .w_full()
+                .accessibility_label(caption.clone())
+                .tooltip(caption.clone())
+                .child(div().min_w_0().w_full().truncate().child(caption))
                 .on_click(cx.listener(move |app, _, w, cx| {
                     let ws = app.toolbox.automation.as_mut().unwrap();
                     ws.preview = None;
@@ -1080,8 +1124,9 @@ fn directory(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
                     cx.notify()
                 })),
         );
+        let mut actions = line().justify_end().max_w_full();
         if kind == 2 {
-            row = row.child(
+            actions = actions.child(
                 Checkbox::new(format!("auto-enable-{i}"))
                     .checked(ws.library.rules[i].enabled)
                     .on_change(cx.listener(move |app, on: &bool, _, cx| {
@@ -1095,8 +1140,11 @@ fn directory(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
             );
         }
         d = d.child(
-            row.child(binding_buttons(ws, kind, i, en, cx))
-                .child(moves(kind, i, en, cx)),
+            label_action_row().child(title).child(
+                actions
+                    .child(binding_buttons(ws, kind, i, en, cx))
+                    .child(moves(kind, i, en, cx)),
+            ),
         );
     }
     d
@@ -1152,32 +1200,36 @@ fn moves(kind: usize, i: usize, en: bool, cx: &mut Ctx<'_>) -> Div {
     }
     d
 }
-fn sequence(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
+fn sequence(ws: &Workspace, width: f32, en: bool, cx: &mut Ctx<'_>) -> Div {
+    let toolbar = line()
+        .justify_end()
+        .child(action("send", tr(en, "添加命令", "Add command"), cx))
+        .child(action("wait", tr(en, "等待", "Wait"), cx))
+        .child(action("expect", tr(en, "等待接收", "Expect"), cx))
+        .child(action("label", tr(en, "标签", "Label"), cx))
+        .child(action("repeat", tr(en, "循环", "Repeat"), cx))
+        .when(ws.selected.is_some(), |row| {
+            row.child(action("replace", tr(en, "更新步骤", "Update step"), cx))
+        })
+        .child(action("clear", tr(en, "清空", "Clear"), cx))
+        .child(action("seq", tr(en, "保存序列", "Save sequence"), cx));
     let mut d = col()
-        .child(
-            line()
-                .child(field(ws, SEQ, tr(en, "序列", "Sequence")))
-                .child(field(
-                    ws,
-                    TIME,
-                    tr(en, "等待 / 超时 (ms)", "Wait / timeout (ms)"),
-                ))
-                .child(field(ws, COUNT, tr(en, "次数", "Count"))),
-        )
-        .child(
-            line()
-                .child(pick(ws, 4, tr(en, "匹配", "Match"), cx))
-                .child(field(ws, PATTERN, tr(en, "模式 / 标签", "Pattern / label"))),
-        )
-        .child(
-            line()
-                .justify_end()
-                .child(action("send", tr(en, "添加命令", "Add command"), cx))
-                .child(action("wait", tr(en, "等待", "Wait"), cx))
-                .child(action("expect", tr(en, "等待接收", "Expect"), cx))
-                .child(action("label", tr(en, "标签", "Label"), cx))
-                .child(action("repeat", tr(en, "循环", "Repeat"), cx)),
-        );
+        .child(form_row(
+            width,
+            [
+                field(ws, SEQ, tr(en, "序列", "Sequence")),
+                field(ws, TIME, tr(en, "等待 / 超时 (ms)", "Wait / timeout (ms)")),
+                field(ws, COUNT, tr(en, "次数", "Count")),
+            ],
+        ))
+        .child(form_row(
+            width,
+            [
+                pick(ws, 4, tr(en, "匹配", "Match"), cx),
+                field(ws, PATTERN, tr(en, "模式 / 标签", "Pattern / label")),
+            ],
+        ))
+        .child(toolbar);
     for (i, s) in ws.steps.iter().enumerate() {
         let caption = match s {
             Step::Send(b) => format!("TX {}", bytes(&b[..b.len().min(32)])),
@@ -1191,32 +1243,34 @@ fn sequence(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
             Step::Repeat { label, total } => format!("{label} × {total}"),
         };
         d = d.child(
-            line()
+            label_action_row()
                 .child(
-                    regular_button(Button::new(("auto-step", i)))
-                        .ghost()
-                        .label(format!("{}. {caption}", i + 1))
-                        .on_click(cx.listener(move |app, _, w, cx| {
-                            app.toolbox
-                                .automation
-                                .as_mut()
-                                .unwrap()
-                                .select_step(i, w, cx);
-                            cx.notify()
-                        })),
+                    div().flex_1().min_w_0().child(
+                        regular_button(Button::new(("auto-step", i)))
+                            .ghost()
+                            .w_full()
+                            .accessibility_label(format!("{}. {caption}", i + 1))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .w_full()
+                                    .truncate()
+                                    .child(format!("{}. {caption}", i + 1)),
+                            )
+                            .on_click(cx.listener(move |app, _, w, cx| {
+                                app.toolbox
+                                    .automation
+                                    .as_mut()
+                                    .unwrap()
+                                    .select_step(i, w, cx);
+                                cx.notify()
+                            })),
+                    ),
                 )
                 .child(moves(3, i, en, cx)),
         );
     }
-    d.child(
-        line()
-            .justify_end()
-            .when(ws.selected.is_some(), |row| {
-                row.child(action("replace", tr(en, "更新步骤", "Update step"), cx))
-            })
-            .child(action("clear", tr(en, "清空", "Clear"), cx))
-            .child(action("seq", tr(en, "保存序列", "Save sequence"), cx)),
-    )
+    d
 }
 const FACTORY_COMMANDS: &str =
     include_str!("../../../../janus-tools/assets/automation/commands.json");
@@ -1272,7 +1326,7 @@ fn setup_library(
     }
     Ok(lib)
 }
-fn factory_button(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Button {
+pub(super) fn factory_button(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Button {
     let rules = ws.section == 2;
     regular_button(Button::new("auto-load-defaults"))
         .outline()
@@ -1298,7 +1352,8 @@ fn factory_button(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Button {
 pub(super) fn view(ctx: &PageContext<'_>, area: f32, t: Tokens, en: bool, cx: &mut Ctx<'_>) -> Div {
     let ws = ctx.toolbox.automation.as_ref().unwrap();
     let grid = Grid::new(area, Columns::Twelve);
-    let wide = grid.span(4) >= MS + control::FORM;
+    let wide = side_by_side(grid);
+    let form_width = grid.span(if wide { 7 } else { 12 }) - (space::LG + space::HAIRLINE) * 2.;
     let compact = area < control::FORM * 20.;
     let mut nav = div()
         .flex()
@@ -1374,20 +1429,24 @@ pub(super) fn view(ctx: &PageContext<'_>, area: f32, t: Tokens, en: bool, cx: &m
     }
     let mut body = col();
     if ws.section != 0 {
-        body = body.child(
-            line()
-                .child(field(ws, GROUP, tr(en, "分组", "Group")))
-                .child(field(ws, NAME, tr(en, "名称", "Name"))),
-        );
+        body = body.child(form_row(
+            form_width,
+            [
+                field(ws, GROUP, tr(en, "分组", "Group")),
+                field(ws, NAME, tr(en, "名称", "Name")),
+            ],
+        ));
     }
     body = body
-        .child(
-            line()
-                .child(pick(ws, 0, tr(en, "格式", "Format"), cx))
-                .child(pick(ws, 1, tr(en, "编码", "Encoding"), cx))
-                .child(pick(ws, 2, tr(en, "行尾", "EOL"), cx))
-                .child(pick(ws, 3, tr(en, "校验", "Checksum"), cx)),
-        )
+        .child(form_row(
+            form_width,
+            [
+                pick(ws, 0, tr(en, "格式", "Format"), cx),
+                pick(ws, 1, tr(en, "编码", "Encoding"), cx),
+                pick(ws, 2, tr(en, "行尾", "EOL"), cx),
+                pick(ws, 3, tr(en, "校验", "Checksum"), cx),
+            ],
+        ))
         .child(
             gpui_kit::component::input::Textarea::new(&ws.body)
                 .aria_label(tr(en, "发送内容", "Payload"))
@@ -1398,25 +1457,24 @@ pub(super) fn view(ctx: &PageContext<'_>, area: f32, t: Tokens, en: bool, cx: &m
         .justify_end()
         .child(action("preview", tr(en, "预览", "Preview"), cx));
     if ws.section == 0 {
-        body = body.child(
-            line()
-                .child(field(ws, INTERVAL, tr(en, "间隔 (ms)", "Interval (ms)")))
-                .child(field(
-                    ws,
-                    COUNT,
-                    tr(en, "次数（0 不限）", "Count (0 unlimited)"),
-                ))
-                .child(
-                    Checkbox::new("auto-immediate")
-                        .label(tr(en, "立即发送", "Immediate"))
-                        .checked(ws.immediate)
-                        .on_change(cx.listener(|app, v: &bool, _, cx| {
-                            app.toolbox.automation.as_mut().unwrap().immediate = *v;
-                            cx.notify()
-                        })),
-                ),
+        let immediate = col().justify_end().h(px(control::FORM)).child(
+            Checkbox::new("auto-immediate")
+                .label(tr(en, "立即发送", "Immediate"))
+                .checked(ws.immediate)
+                .on_change(cx.listener(|app, v: &bool, _, cx| {
+                    app.toolbox.automation.as_mut().unwrap().immediate = *v;
+                    cx.notify();
+                })),
         );
-        body = body.child(field(ws, NAME, tr(en, "名称", "Name")));
+        body = body.child(form_row(
+            form_width,
+            [
+                field(ws, NAME, tr(en, "名称", "Name")),
+                field(ws, INTERVAL, tr(en, "间隔 (ms)", "Interval (ms)")),
+                field(ws, COUNT, tr(en, "次数（0 不限）", "Count (0 unlimited)")),
+                immediate,
+            ],
+        ));
         actions = actions
             .child(action("new", tr(en, "新建", "New"), cx))
             .child(action("timer", tr(en, "保存定时任务", "Save timer"), cx));
@@ -1431,22 +1489,22 @@ pub(super) fn view(ctx: &PageContext<'_>, area: f32, t: Tokens, en: bool, cx: &m
             .child(action("save", tr(en, "保存命令", "Save command"), cx));
     } else {
         body = body
-            .child(
-                line()
-                    .child(pick(ws, 4, tr(en, "匹配", "Match"), cx))
-                    .child(field(ws, PATTERN, tr(en, "模式", "Pattern")))
-                    .child(field(ws, SAMPLE, tr(en, "测试文本", "Test text"))),
-            )
-            .child(
-                line()
-                    .child(field(ws, TIME, tr(en, "延时 (ms)", "Delay (ms)")))
-                    .child(field(ws, COOL, tr(en, "冷却 (ms)", "Cooldown (ms)")))
-                    .child(field(
-                        ws,
-                        LIMIT,
-                        tr(en, "上限（0 不限）", "Limit (0 unlimited)"),
-                    )),
-            );
+            .child(form_row(
+                form_width,
+                [
+                    pick(ws, 4, tr(en, "匹配", "Match"), cx),
+                    field(ws, PATTERN, tr(en, "模式", "Pattern")),
+                    field(ws, SAMPLE, tr(en, "测试文本", "Test text")),
+                ],
+            ))
+            .child(form_row(
+                form_width,
+                [
+                    field(ws, TIME, tr(en, "延时 (ms)", "Delay (ms)")),
+                    field(ws, COOL, tr(en, "冷却 (ms)", "Cooldown (ms)")),
+                    field(ws, LIMIT, tr(en, "上限（0 不限）", "Limit (0 unlimited)")),
+                ],
+            ));
         actions = actions
             .child(action("test", tr(en, "测试", "Test"), cx))
             .child(action("rule", tr(en, "保存规则", "Save rule"), cx));
@@ -1457,7 +1515,11 @@ pub(super) fn view(ctx: &PageContext<'_>, area: f32, t: Tokens, en: bool, cx: &m
     }
     let mut main = col().child(card(&t, None, body.into_any_element()));
     if ws.section == 1 {
-        main = main.child(card(&t, None, sequence(ws, en, cx).into_any_element()));
+        main = main.child(card(
+            &t,
+            None,
+            sequence(ws, form_width, en, cx).into_any_element(),
+        ));
     }
 
     let list = card(
@@ -1678,7 +1740,7 @@ fn binding_buttons(ws: &Workspace, k: usize, i: usize, en: bool, cx: &mut Ctx<'_
             DeviceIdentity::Ble { peer } => peer,
             DeviceIdentity::Tcp { endpoint } | DeviceIdentity::Mqtt { endpoint, .. } => endpoint,
         };
-        buttons = buttons.child(div().truncate().child(text.clone()));
+        buttons = buttons.child(div().max_w(px(MS)).truncate().child(text.clone()));
     }
     for clear in [false, true] {
         if clear && bound.is_none() {
@@ -1749,6 +1811,38 @@ fn binding_buttons(ws: &Workspace, k: usize, i: usize, en: bool, cx: &mut Ctx<'_
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn automation_grid_reflows_without_subminimum_form_tracks() {
+        use super::{Columns, Grid, MS, form_columns, side_by_side, space};
+        for window in [880., 1280.] {
+            // The workspace excludes the caption frame and navigation rail.
+            let content = window - MS - (space::LG + space::HAIRLINE) * 2.;
+            let grid = Grid::new(content, Columns::Twelve);
+            let wide = side_by_side(grid);
+            assert_eq!(wide, window == 1280.);
+            let editor = Grid::new(
+                grid.span(if wide { 7 } else { 12 }) - space::LG * 2.,
+                Columns::Twelve,
+            );
+            for field_count in [2, 3, 4] {
+                let tracks = form_columns(editor, field_count);
+                assert!(editor.span(12 / tracks) >= MS);
+                // Every equal-width track lines up from both card edges.
+                assert!(
+                    (editor.span(12 / tracks) * tracks as f32
+                        + editor.gutter() * (tracks - 1) as f32
+                        - editor.width())
+                    .abs()
+                        < 0.01
+                );
+            }
+        }
+        assert_eq!(
+            form_columns(Grid::new(MS + space::LG, Columns::Twelve), 4),
+            1
+        );
+    }
+
     #[test]
     fn cached_project_cannot_launch_stale_rules_after_a_b_a_root_switch() {
         use janus_services::automation_plans::{Library, Rule};

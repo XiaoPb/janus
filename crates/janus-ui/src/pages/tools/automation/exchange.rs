@@ -258,6 +258,7 @@ pub(super) fn controls(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
                 .disabled(ws.file.is_none())
                 .on_click(cx.listener(|app, _, _, cx| export(app, cx))),
         )
+        .when(ws.section != 0, |row| row.child(factory_button(ws, en, cx)))
     }
 }
 #[cfg(test)]
