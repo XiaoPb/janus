@@ -1,4 +1,5 @@
 mod catalog;
+mod defaults;
 use super::*;
 pub use catalog::{WorkspaceFile, WorkspaceMode};
 use sha2::{Digest, Sha256};

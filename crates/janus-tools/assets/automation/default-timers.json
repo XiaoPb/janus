@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "timers": [
+    {
+      "id": "builtin-timer-ping",
+      "revision": 1,
+      "name": "PING",
+      "command": {
+        "body": "PING",
+        "format": "text",
+        "encoding": "UTF-8",
+        "eol": "lf",
+        "checksum": "none"
+      },
+      "interval_ms": 1000,
+      "count": 1,
+      "immediate": false
+    }
+  ]
+}
