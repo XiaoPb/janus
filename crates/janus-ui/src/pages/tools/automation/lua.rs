@@ -26,7 +26,31 @@ impl Grant {
         key.is_some() && key == self.key && source == self.source
     }
 }
+const TEMPLATES: &[(&str, &str)] = &[
+    (
+        "PING/PONG",
+        include_str!("../../../../../janus-tools/assets/automation/preview-ping.lua"),
+    ),
+    (
+        "Parameters",
+        include_str!("../../../../../janus-tools/assets/automation/preview-parameters.lua"),
+    ),
+    (
+        "Binary",
+        include_str!("../../../../../janus-tools/assets/automation/preview-binary.lua"),
+    ),
+];
+struct TemplateDraft {
+    name: String,
+    source: String,
+    sample: String,
+    parameters: String,
+    command: Option<Command>,
+    selected: Option<(String, u64)>,
+}
 pub(super) struct Editor {
+    template: Option<usize>,
+    drafts: std::collections::HashMap<Option<usize>, TemplateDraft>,
     name: Entity<InputState>,
     source: Entity<TextareaState>,
     sample: Entity<TextareaState>,
@@ -65,6 +89,8 @@ impl Editor {
         })
         .detach();
         Self {
+            template: None,
+            drafts: Default::default(),
             parameters,
             command: None,
             name: cx.new(|cx| InputState::new(w, cx)),
@@ -89,7 +115,72 @@ impl Editor {
             !n.is_empty() || !s.is_empty()
         }
     }
+    fn choose_template(&mut self, choice: Option<usize>, w: &mut Window, cx: &mut Ctx<'_>) {
+        if self.template == choice || self.cancel.is_some() {
+            return;
+        }
+        self.drafts.insert(
+            self.template,
+            TemplateDraft {
+                name: self.name.read(cx).value().to_string(),
+                source: self.source.read(cx).value().to_string(),
+                sample: self.sample.read(cx).value().to_string(),
+                parameters: self.parameters.read(cx).value().to_string(),
+                command: self.command.clone(),
+                selected: self.selected.clone(),
+            },
+        );
+        let previous = self.drafts.remove(&choice);
+        if let Some(previous) = previous {
+            self.load(
+                Script {
+                    name: previous.name,
+                    source: previous.source,
+                    ..Default::default()
+                },
+                w,
+                cx,
+            );
+            self.sample
+                .update(cx, |field, cx| field.set_value(previous.sample, w, cx));
+            self.parameters
+                .update(cx, |field, cx| field.set_value(previous.parameters, w, cx));
+            self.command = previous.command;
+            self.selected = previous.selected;
+        } else if let Some((name, source)) = choice.and_then(|i| TEMPLATES.get(i)) {
+            self.load(
+                Script {
+                    name: (*name).into(),
+                    source: (*source).into(),
+                    ..Default::default()
+                },
+                w,
+                cx,
+            );
+            self.sample.update(cx, |field, cx| {
+                field.set_value(if choice == Some(0) { "PING\n" } else { "" }, w, cx)
+            });
+        }
+        self.template = choice;
+        cx.notify();
+    }
+    pub(super) fn smoke_template(&mut self, w: &mut Window, cx: &mut Ctx<'_>) {
+        self.choose_template(Some(0), w, cx);
+        assert_eq!(self.source.read(cx).value().as_str(), TEMPLATES[0].1);
+        assert_eq!(self.name.read(cx).value().as_str(), TEMPLATES[0].0);
+        assert!(self.selected.is_none() && !self.grant.read && !self.grant.write);
+        self.source
+            .update(cx, |field, cx| field.set_value("-- edited template", w, cx));
+        self.choose_template(Some(1), w, cx);
+        assert_eq!(self.source.read(cx).value().as_str(), TEMPLATES[1].1);
+        self.choose_template(Some(0), w, cx);
+        assert_eq!(self.source.read(cx).value().as_str(), "-- edited template");
+        self.drafts.remove(&Some(1));
+        self.load(Script::default(), w, cx);
+        self.choose_template(Some(0), w, cx);
+    }
     pub(super) fn load(&mut self, s: Script, w: &mut Window, cx: &mut Context<JanusApp>) {
+        self.template = None;
         self.grant = Grant::default();
         self.output.clear();
         self.command = None;
@@ -515,7 +606,7 @@ pub(super) fn run_button(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Button {
 pub(super) fn view(
     ctx: &PageContext<'_>,
     _area: f32,
-    _t: Tokens,
+    t: Tokens,
     en: bool,
     cx: &mut Context<JanusApp>,
 ) -> Div {
@@ -697,11 +788,33 @@ pub(super) fn view(
         },
         cx,
     );
+    let template_label = tr("脚本模板", "Script template");
+    let templates = select(
+        "lua-templates",
+        template_label,
+        template_label,
+        Some(e.template),
+        std::iter::once((None, tr("原草稿", "Original draft").into()))
+            .chain(
+                TEMPLATES
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (name, _))| (Some(i), (*name).into())),
+            )
+            .collect(),
+        |app, choice, w, cx| {
+            if let Some(ws) = app.toolbox.automation.as_mut() {
+                ws.lua.choose_template(choice, w, cx);
+            }
+        },
+        cx,
+    );
     let mut page = div()
         .min_w_0()
         .flex()
         .flex_col()
         .gap(px(space::MD))
+        .child(templates)
         .child(selector)
         .child(controls)
         .child(
@@ -730,7 +843,7 @@ pub(super) fn view(
     for v in e.output.iter().take(64) {
         page = page.child(div().min_w_0().truncate().child(v.clone()));
     }
-    page
+    card(&t, None, page.into_any_element())
 }
 
 #[cfg(test)]

@@ -111,6 +111,18 @@ impl Toolbox {
         self.open(Automation, 0, w, cx);
         if let Some(ws) = self.automation.as_mut() {
             ws.section = section.min(if lua::available() { 3 } else { 2 });
+            assert!(ws.library.commands.iter().any(|item| item.name == "AT"));
+            assert!(
+                !ws.library.rules.is_empty()
+                    && ws
+                        .library
+                        .rules
+                        .iter()
+                        .all(|r| !r.enabled && r.binding.is_none())
+            );
+            if ws.section == 3 {
+                ws.lua.smoke_template(w, cx);
+            }
         }
     }
     pub(crate) fn automation_run_status(
@@ -171,7 +183,7 @@ pub(super) struct Workspace {
     dirty: bool,
     library: Library,
     import: Option<(Library, usize)>,
-    builtin: Option<usize>,
+
     picked: Option<(usize, String)>,
     payload_source: Option<(usize, String)>,
     sequence_sources: Vec<(usize, String)>,
@@ -223,7 +235,12 @@ impl Workspace {
             }
         })
         .detach();
-        let lib = file.as_ref().map(|p| Library::load(p)).transpose();
+        let lib = if let Some(path) = &file {
+            setup_library(path)
+        } else {
+            let mut lib = Library::default();
+            add_factory(&mut lib, true, true).map(|()| lib)
+        };
         let notice = lib
             .is_err()
             .then_some(("命令库读取失败", "Could not load library"));
@@ -237,11 +254,11 @@ impl Workspace {
             immediate: false,
             dirty: false,
             import: None,
-            builtin: None,
+
             picked: None,
             payload_source: None,
             sequence_sources: Vec::new(),
-            library: lib.ok().flatten().unwrap_or_default(),
+            library: lib.unwrap_or_default(),
             file,
             steps: vec![],
             selected: None,
@@ -878,11 +895,10 @@ fn toolbar(ctx: &PageContext<'_>, ws: &Workspace, en: bool, cx: &mut Ctx<'_>) ->
 
 fn directory(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
     let query = ws.val(QUERY, cx).to_lowercase();
-    let mut d = col().child(exchange::controls(ws, en, cx)).child(field(
-        ws,
-        QUERY,
-        tr(en, "搜索", "Search"),
-    ));
+    let mut d = col()
+        .child(exchange::controls(ws, en, cx))
+        .child(line().justify_end().child(factory_button(ws, en, cx)))
+        .child(field(ws, QUERY, tr(en, "搜索", "Search")));
     let entries = ws
         .library
         .commands
@@ -1062,57 +1078,87 @@ fn sequence(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
             .child(action("seq", tr(en, "保存序列", "Save sequence"), cx)),
     )
 }
-const BUILTIN: &[(&str, &str)] = &[
-    (
-        "commands.json",
-        include_str!("../../../../janus-tools/assets/automation/commands.json"),
-    ),
-    (
-        "reply-rules.json",
-        include_str!("../../../../janus-tools/assets/automation/reply-rules.json"),
-    ),
-    (
-        "preview-ping.lua",
-        include_str!("../../../../janus-tools/assets/automation/preview-ping.lua"),
-    ),
-    (
-        "preview-parameters.lua",
-        include_str!("../../../../janus-tools/assets/automation/preview-parameters.lua"),
-    ),
-    (
-        "preview-binary.lua",
-        include_str!("../../../../janus-tools/assets/automation/preview-binary.lua"),
-    ),
-];
-fn builtins(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
-    let choices: &[usize] = match ws.section {
-        0 | 1 => &[0],
-        2 => &[1],
-        _ => &[2, 3, 4],
-    };
-    let label = tr(en, "内置文件", "Built-in files");
-    let selected = ws.builtin.filter(|i| choices.contains(i));
-    let row = line().child(select(
-        "auto-builtin",
-        label,
-        label,
-        Some(selected),
-        std::iter::once((None, tr(en, "无", "None").into()))
-            .chain(choices.iter().map(|i| (Some(*i), BUILTIN[*i].0.into())))
-            .collect(),
-        |app, item, _, cx| {
-            app.toolbox.automation.as_mut().unwrap().builtin = item;
-            cx.notify()
-        },
-        cx,
-    ));
-    if let Some(i) = selected {
-        col()
-            .child(row)
-            .child(div().whitespace_normal().child(BUILTIN[i].1))
-    } else {
-        row
+const FACTORY_COMMANDS: &str =
+    include_str!("../../../../janus-tools/assets/automation/commands.json");
+const FACTORY_RULES: &str =
+    include_str!("../../../../janus-tools/assets/automation/reply-rules.json");
+fn add_factory(lib: &mut Library, commands: bool, rules: bool) -> Result<(), String> {
+    let mut seen = lib
+        .commands
+        .iter()
+        .map(|x| x.id.clone())
+        .chain(lib.sequences.iter().map(|x| x.id.clone()))
+        .chain(lib.rules.iter().map(|x| x.id.clone()))
+        .chain(lib.scripts.iter().map(|x| x.id.clone()))
+        .collect::<std::collections::HashSet<_>>();
+    if commands {
+        for mut item in Library::from_bytes(FACTORY_COMMANDS.as_bytes())?.commands {
+            if seen.insert(item.id.clone())
+                && !lib
+                    .commands
+                    .iter()
+                    .any(|x| x.group == item.group && x.name == item.name)
+            {
+                item.binding = None;
+                lib.commands.push(item);
+            }
+        }
     }
+    if rules {
+        for mut item in Library::from_bytes(FACTORY_RULES.as_bytes())?.rules {
+            if seen.insert(item.id.clone())
+                && !lib
+                    .rules
+                    .iter()
+                    .any(|x| x.group == item.group && x.name == item.name)
+            {
+                item.binding = None;
+                item.enabled = false;
+                lib.rules.push(item);
+            }
+        }
+    }
+    lib.validate()
+}
+fn setup_library(path: &std::path::Path) -> Result<Library, String> {
+    let exists = path.try_exists().map_err(|e| e.to_string())?;
+    let mut lib = Library::load(path)?;
+    if !exists {
+        add_factory(&mut lib, true, true)?;
+        if path.try_exists().map_err(|e| e.to_string())? {
+            return Library::load(path);
+        }
+        if let Err(err) = lib.save_new(path) {
+            if path.try_exists().map_err(|e| e.to_string())? {
+                return Library::load(path);
+            }
+            return Err(err);
+        }
+    }
+    Ok(lib)
+}
+fn factory_button(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Button {
+    let rules = ws.section == 2;
+    regular_button(Button::new("auto-load-defaults"))
+        .outline()
+        .label(tr(en, "导入默认项", "Import defaults"))
+        .disabled(ws.file.is_none())
+        .on_click(cx.listener(move |app, _, _, cx| {
+            let ws = app.toolbox.automation.as_mut().unwrap();
+            let mut lib = ws.library.clone();
+            if add_factory(&mut lib, !rules, rules).is_ok() {
+                if lib != ws.library {
+                    let dirty = ws.dirty;
+                    ws.save(lib);
+                    ws.dirty = dirty;
+                } else {
+                    ws.notice = Some(("已导入默认项", "Defaults already imported"));
+                }
+            } else {
+                ws.notice = Some(("导入失败", "Import failed"));
+            }
+            cx.notify()
+        }))
 }
 pub(super) fn view(ctx: &PageContext<'_>, area: f32, t: Tokens, en: bool, cx: &mut Ctx<'_>) -> Div {
     let ws = ctx.toolbox.automation.as_ref().unwrap();
@@ -1189,13 +1235,9 @@ pub(super) fn view(ctx: &PageContext<'_>, area: f32, t: Tokens, en: bool, cx: &m
         )
     };
     if ws.section == 3 {
-        return layout(
-            col()
-                .child(builtins(ws, en, cx))
-                .child(lua::view(ctx, area, t, en, cx)),
-        );
+        return layout(col().child(lua::view(ctx, area, t, en, cx)));
     }
-    let mut body = col().child(builtins(ws, en, cx));
+    let mut body = col();
     if ws.section != 0 {
         body = body.child(
             line()
@@ -1560,6 +1602,38 @@ fn binding_buttons(ws: &Workspace, k: usize, i: usize, en: bool, cx: &mut Ctx<'_
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn seeding_uses_editable_records_and_never_overwrites_user_ids() {
+        use janus_services::automation_plans::{Command, Library};
+        let mut lib = Library::default();
+        lib.commands.push(Command {
+            id: "builtin-at".into(),
+            name: "My AT".into(),
+            body: "USER".into(),
+            ..Default::default()
+        });
+        super::add_factory(&mut lib, true, true).unwrap();
+        let snapshot = lib.clone();
+        super::add_factory(&mut lib, true, true).unwrap();
+        assert_eq!(snapshot, lib);
+        assert_eq!(
+            lib.commands
+                .iter()
+                .find(|c| c.id == "builtin-at")
+                .unwrap()
+                .body,
+            "USER"
+        );
+        assert!(
+            lib.commands
+                .iter()
+                .any(|c| c.name == "*IDN?" && c.compile().unwrap() == b"*IDN?\n")
+        );
+        assert!(
+            !lib.rules.is_empty() && lib.rules.iter().all(|r| !r.enabled && r.binding.is_none())
+        );
+    }
+
     #[test]
     fn shared_editor_sources_reject_other_ports_even_for_reply_payload() {
         use janus_services::automation_plans::{

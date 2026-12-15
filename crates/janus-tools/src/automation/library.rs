@@ -181,7 +181,7 @@ impl Default for Library {
     }
 }
 const MAX_FILE: usize = 8 * 1024 * 1024;
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+fn write_atomic(path: &Path, bytes: &[u8], replace: bool) -> Result<(), String> {
     let parent = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
@@ -194,7 +194,12 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if fs::read(temp.path()).map_err(|e| e.to_string())? != bytes {
         return Err("write verification failed".into());
     }
-    temp.persist(path).map_err(|e| e.error.to_string())?;
+    if replace {
+        temp.persist(path).map_err(|e| e.error.to_string())?;
+    } else {
+        temp.persist_noclobber(path)
+            .map_err(|e| e.error.to_string())?;
+    }
     Ok(())
 }
 impl Library {
@@ -281,6 +286,15 @@ impl Library {
             Err(e) => Err(e.to_string()),
         }
     }
+    /// Atomically initialize a new library without replacing any existing file.
+    pub fn save_new(&self, path: &Path) -> Result<(), String> {
+        self.validate()?;
+        let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        if bytes.len() > MAX_FILE {
+            return Err("library too large".into());
+        }
+        write_atomic(path, &bytes, false)
+    }
     pub fn save(&self, path: &Path) -> Result<(), String> {
         self.validate()?;
         let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
@@ -294,14 +308,32 @@ impl Library {
             write_atomic(
                 Path::new(&backup),
                 &serde_json::to_vec(&prev).map_err(|e| e.to_string())?,
+                true,
             )?;
         }
-        write_atomic(path, &bytes)
+        write_atomic(path, &bytes, true)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn factory_initialization_does_not_clobber_a_racing_library() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("library.json");
+        let mut other = Library::default();
+        other.commands.push(Command {
+            id: "user".into(),
+            name: "My command".into(),
+            body: "AT".into(),
+            ..Default::default()
+        });
+        other.save_new(&path).unwrap();
+        assert!(Library::default().save_new(&path).is_err());
+        assert_eq!(Library::load(&path).unwrap(), other);
+        assert!(!folder.path().join("library.json.bak").exists());
+    }
+
     use super::*;
 
     #[test]
