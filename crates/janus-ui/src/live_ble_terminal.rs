@@ -2,6 +2,13 @@
 //! changing the terminal destination never changes a protocol binding.
 use super::*;
 use crate::pages::choice;
+use gpui_kit::{
+    App, RenderOnce, SharedString, Subscription, WeakEntity,
+    component::{
+        combobox::{Combobox, ComboboxEvent, ComboboxState},
+        searchable_list::{SearchableListItem, SearchableVec},
+    },
+};
 use janus_services::ble::{Channel, Path};
 
 #[derive(Debug)]
@@ -9,7 +16,7 @@ pub(super) struct GattSession {
     channels: Vec<Channel>,
     pub(super) rx: Option<Path>,
     pub(super) tx: Option<Path>,
-    pub(super) filter: Option<Path>,
+    pub(super) filter: Vec<Path>,
     pub(super) unavailable: usize,
 }
 
@@ -24,7 +31,7 @@ impl GattSession {
             channels,
             rx,
             tx,
-            filter: None,
+            filter: Vec::new(),
             unavailable,
         }
     }
@@ -57,56 +64,32 @@ impl GattSession {
         cx: &mut Cx<'_>,
     ) -> Div {
         let tx_label = if en { "Send to" } else { "发送到" };
-        let filter_label = if en { "Log UUID" } else { "记录 UUID" };
-        let all = if en { "All UUIDs" } else { "全部 UUID" };
+        let filter_label = "RX UUID";
         let tx = self
             .channels
             .iter()
             .filter(|c| c.write || c.write_without_response)
             .map(|c| (c.path, self.label(c.path)))
             .collect::<Vec<_>>();
-        let mut filters = vec![(None, all.to_owned())];
-        filters.extend(
-            self.channels
-                .iter()
-                .filter(|c| c.notify || c.write || c.write_without_response)
-                .map(|c| (Some(c.path), self.label(c.path))),
-        );
-        let mut row = terminal_row().justify_end();
-        if self.unavailable > 0 {
-            row = row.child(text(
-                if en {
-                    format!("{} notifications unavailable", self.unavailable)
-                } else {
-                    format!("{} 个通知未能订阅", self.unavailable)
-                },
-                t.ink_muted,
-            ));
-        }
-        row = row.child(
+        let items = self
+            .channels
+            .iter()
+            .filter(|c| c.notify)
+            .map(|c| RxItem {
+                path: c.path,
+                label: self.label(c.path).into(),
+            })
+            .collect();
+        let mut row = terminal_row().justify_end().child(
             control_group()
                 .child(text(filter_label, t.ink_muted))
-                .child(
-                    choice::select(
-                        format!("ble-log-{}-{}", key.session_id, key.epoch),
-                        filter_label,
-                        all,
-                        Some(self.filter),
-                        filters,
-                        move |app, filter, _, cx| {
-                            if let Some(link) = selected(app, key)
-                                && let Some(gatt) = &mut link.gatt_session
-                                && filter
-                                    .is_none_or(|path| gatt.channels.iter().any(|c| c.path == path))
-                            {
-                                gatt.filter = filter;
-                                cx.notify();
-                            }
-                        },
-                        cx,
-                    )
-                    .w(px(175.)),
-                ),
+                .child(RxPicker {
+                    key,
+                    items,
+                    values: self.filter.clone(),
+                    app: cx.weak_entity(),
+                    en,
+                }),
         );
         if online && !tx.is_empty() {
             row = row.child(
@@ -154,4 +137,101 @@ fn selected(app: &mut JanusApp, key: SessionKey) -> Option<&mut Link> {
         .network
         .as_mut()
         .filter(|link| link.key == key)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RxItem {
+    path: Path,
+    label: SharedString,
+}
+
+impl SearchableListItem for RxItem {
+    type Value = Path;
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+    fn value(&self) -> &Path {
+        &self.path
+    }
+}
+
+type RxItems = SearchableVec<RxItem>;
+
+struct RxState {
+    state: Entity<ComboboxState<RxItems>>,
+    _subscription: Subscription,
+}
+
+#[derive(IntoElement)]
+struct RxPicker {
+    key: SessionKey,
+    items: Vec<RxItem>,
+    values: Vec<Path>,
+    app: WeakEntity<JanusApp>,
+    en: bool,
+}
+
+impl RenderOnce for RxPicker {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            key,
+            items,
+            values,
+            app,
+            en,
+        } = self;
+        // A session epoch owns an immutable catalog. A reconnect creates a fresh picker.
+        let blocked = items.is_empty();
+        let local = window.use_keyed_state(
+            format!("ble-log-{}-{}", key.session_id, key.epoch),
+            cx,
+            move |w, cx: &mut Context<RxState>| {
+                let state = cx.new(|cx| {
+                    ComboboxState::new(SearchableVec::new(items), vec![], w, cx)
+                        .multiple(true)
+                        .searchable(true)
+                });
+                let subscription = cx.subscribe_in(
+                    &state,
+                    w,
+                    move |_, _, event: &ComboboxEvent<RxItems>, _, cx| {
+                        let ComboboxEvent::Change(paths) = event else {
+                            return;
+                        };
+                        let _ = app.update(cx, |app, cx| {
+                            if let Some(link) = selected(app, key)
+                                && let Some(gatt) = &mut link.gatt_session
+                                && paths
+                                    .iter()
+                                    .all(|p| gatt.channels.iter().any(|c| c.notify && c.path == *p))
+                            {
+                                gatt.filter.clone_from(paths);
+                                cx.notify();
+                            }
+                        });
+                    },
+                );
+                RxState {
+                    state,
+                    _subscription: subscription,
+                }
+            },
+        );
+        let state = local.read(cx).state.clone();
+        if state.read(cx).selected_values() != values {
+            state.update(cx, |s, cx| s.set_selected_values(&values, window, cx));
+        }
+        div().w(px(175.)).min_w_0().h(px(34.)).child(
+            Combobox::new(&state)
+                .cleanable(true)
+                .highlight_matches(true)
+                .disabled(blocked)
+                .placeholder(if en { "All UUIDs" } else { "全部 UUID" })
+                .search_placeholder(if en { "Search UUIDs" } else { "搜索 UUID" })
+                .menu_width(px(360.))
+                .menu_max_h(px(258.))
+                .w_full()
+                .h(px(34.)),
+        )
+    }
 }

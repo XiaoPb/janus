@@ -12,7 +12,7 @@ const VIEW_BYTES: usize = 1024 * 1024;
 struct Format {
     english: bool,
     query: String,
-    characteristic: Option<janus_services::ble::Path>,
+    rx_paths: Vec<janus_services::ble::Path>,
     rx_only: bool,
     hex: bool,
     clock: Option<(bool, bool, bool, bool)>,
@@ -304,7 +304,12 @@ impl DeviceWorkspace {
             format: Format {
                 english,
                 query,
-                characteristic: s.network.as_ref().and_then(network::Link::gatt_filter),
+                rx_paths: s
+                    .network
+                    .as_ref()
+                    .map(network::Link::gatt_filter)
+                    .unwrap_or_default()
+                    .to_vec(),
                 rx_only: s.rx_only,
                 hex: s.display_hex,
                 clock: s.stamp.then_some((p.utc, p.slash, p.twelve, p.millis)),
@@ -358,7 +363,7 @@ impl DeviceWorkspace {
         }
         let placeholder = match (
             english,
-            key.format.query.is_empty() && key.format.characteristic.is_none(),
+            key.format.query.is_empty() && key.format.rx_paths.is_empty(),
             s.rx_only,
         ) {
             (true, false, _) => "No matching records",

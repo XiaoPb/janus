@@ -2574,8 +2574,12 @@ fn current_row(s: &Session, i: usize) -> Option<&super::device_mock::Line> {
 }
 fn log_filter(s: &Session, query: &str) -> Option<Vec<usize>> {
     let q = query.trim().to_ascii_lowercase();
-    let gatt = s.network.as_ref().and_then(network::Link::gatt_filter);
-    if q.is_empty() && !s.rx_only && gatt.is_none() {
+    let gatt = s
+        .network
+        .as_ref()
+        .map(network::Link::gatt_filter)
+        .unwrap_or_default();
+    if q.is_empty() && !s.rx_only && gatt.is_empty() {
         return None;
     }
     let count = s.paused.as_ref().map_or(s.lines.len(), Vec::len);
@@ -2598,7 +2602,8 @@ fn log_filter(s: &Session, query: &str) -> Option<Vec<usize>> {
                     if s.rx_only && r.tx {
                         return false;
                     }
-                    if gatt.is_some_and(|path| Some(path) != r.gatt) {
+                    if !r.tx && !gatt.is_empty() && !r.gatt.is_some_and(|path| gatt.contains(&path))
+                    {
                         return false;
                     }
                     if q == "tx" || q == "rx" {

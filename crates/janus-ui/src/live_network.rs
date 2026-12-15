@@ -285,8 +285,10 @@ impl Link {
             gh: None,
         }
     }
-    pub(super) fn gatt_filter(&self) -> Option<janus_services::ble::Path> {
-        self.gatt_session.as_ref().and_then(|gatt| gatt.filter)
+    pub(super) fn gatt_filter(&self) -> &[janus_services::ble::Path] {
+        self.gatt_session
+            .as_ref()
+            .map_or(&[], |gatt| gatt.filter.as_slice())
     }
     pub(super) fn controls(
         &self,
@@ -1586,12 +1588,26 @@ mod tests {
             .gatt_session
             .as_mut()
             .unwrap()
-            .filter = Some(b);
+            .filter = vec![b];
         assert_eq!(log_filter(s, ""), Some(vec![1, 2]));
         assert_eq!(log_filter(s, "tx"), Some(vec![2]));
         assert_eq!(log_filter(s, "alpha"), Some(vec![]));
+        let set_rx = |s: &mut Session, paths| {
+            let link = s.network.as_mut().unwrap();
+            link.gatt_session.as_mut().unwrap().filter = paths;
+        };
+        set_rx(s, vec![a]);
+        assert_eq!(log_filter(s, ""), Some(vec![0, 2]));
+        set_rx(s, vec![a, b]);
+        assert_eq!(log_filter(s, ""), Some(vec![0, 1, 2]));
+        assert_eq!(log_filter(s, "beta"), Some(vec![1]));
         s.rx_only = true;
+        assert_eq!(log_filter(s, ""), Some(vec![0, 1]));
+        set_rx(s, vec![b]);
         assert_eq!(log_filter(s, ""), Some(vec![1]));
+        set_rx(s, vec![]);
+        s.rx_only = false;
+        assert_eq!(log_filter(s, ""), None);
         assert_eq!(s.lines.len(), 3);
     }
     #[test]
