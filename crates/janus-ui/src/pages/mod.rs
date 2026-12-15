@@ -6,14 +6,10 @@
 
 use std::path::{Path, PathBuf};
 
-/// Resolve the portable default and preserve existing Documents aliases; never use CWD.
+/// Resolve the platform default and preserve existing Documents aliases; never use CWD.
 pub(crate) fn resolve_recording_root(folder: &str, home: Option<PathBuf>) -> Option<PathBuf> {
     if folder.trim().is_empty() || folder == janus_services::SettingsStore::DATA_ALIAS {
-        return std::env::current_exe()
-            .ok()?
-            .parent()
-            .filter(|path| path.is_absolute())
-            .map(Path::to_path_buf);
+        return crate::platform_paths::default_recording_root();
     }
     let path = Path::new(folder);
     if path

@@ -9,6 +9,7 @@ pub mod components;
 
 mod live_uart;
 pub mod pages;
+mod platform_paths;
 mod runtime_log;
 pub mod state;
 pub mod theme;

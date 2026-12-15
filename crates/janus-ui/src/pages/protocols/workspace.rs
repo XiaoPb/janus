@@ -780,6 +780,7 @@ mod tests {
         std::fs::remove_dir(dir).unwrap();
     }
 
+    #[cfg(windows)]
     #[test]
     #[ignore = "copy this test binary to a fresh JANUS_TEST_EXE_DIR, then run from a different CWD"]
     fn portable_binding_saves_beside_the_executable() {

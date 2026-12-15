@@ -11,10 +11,8 @@ const DENIED: &str = "设置目录不可写或目标只读。未覆盖原件。"
 const STALE: &str = "已有更新的设置，请重启后核对再保存。";
 const IO: &str = "写入或同步失败，原设置和草稿已保留。";
 pub fn location() -> Result<PathBuf, &'static str> {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .map(|p| p.join("Janus").join("preferences-v1.json"))
+    crate::platform_paths::config_dir()
+        .map(|dir| dir.join("preferences-v1.json"))
         .ok_or("未找到本地应用数据目录。")
 }
 #[derive(Serialize, Deserialize, Debug)]

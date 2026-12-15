@@ -404,12 +404,8 @@ impl JanusApp {
 mod tests {
     use super::*;
     #[test]
-    fn recording_resolves_portable_explicit_and_documents_paths() {
-        let expected = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .to_path_buf();
+    fn recording_resolves_platform_explicit_and_documents_paths() {
+        let expected = crate::platform_paths::default_recording_root().unwrap();
         assert_eq!(resolve("data", None).as_ref(), Some(&expected));
         assert_eq!(resolve("", None).as_ref(), Some(&expected));
         assert_eq!(resolve(" ", None).as_ref(), Some(&expected));

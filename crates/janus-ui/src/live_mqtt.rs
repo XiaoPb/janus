@@ -54,10 +54,7 @@ fn set(i: &Entity<InputState>, s: &str, w: &mut Window, cx: &mut Cx<'_>) {
     i.update(cx, |i, cx| i.set_value(s.to_owned(), w, cx));
 }
 fn path() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .map(|p| p.join("Janus").join("mqtt-profiles-v1.json"))
+    crate::platform_paths::config_dir().map(|dir| dir.join("mqtt-profiles-v1.json"))
 }
 fn stack() -> Div {
     div().flex().flex_col().gap(px(space::SM)).min_w_0()

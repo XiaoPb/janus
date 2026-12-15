@@ -4,10 +4,7 @@ use gpui_kit::AppContext;
 use janus_services::TransportType;
 
 fn storage_path() -> Option<std::path::PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .filter(|v| v.is_absolute())
-        .map(|v| v.join("Janus").join("protocol-profiles-v1.json"))
+    crate::platform_paths::config_dir().map(|dir| dir.join("protocol-profiles-v1.json"))
 }
 
 fn editor_values(config: &ProtocolConfig) -> Option<(String, String)> {

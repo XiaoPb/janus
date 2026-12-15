@@ -632,14 +632,16 @@ mod tests {
         assert!(!p.dirty(Storage));
     }
     #[test]
-    fn portable_default_follows_binary_but_explicit_folders_survive_reload() {
+    fn platform_default_and_explicit_folders_survive_reload() {
         let mut p = Drafts {
             section: Storage,
             ..Default::default()
         };
-        let exe = std::env::current_exe().unwrap();
-        let expected = exe.parent().unwrap();
-        assert_eq!(std::path::Path::new(&p.draft.displayed_folder()), expected);
+        let expected = crate::platform_paths::default_recording_root().unwrap();
+        assert_eq!(
+            std::path::Path::new(&p.draft.displayed_folder()),
+            expected.as_path()
+        );
         for path in [
             "Documents/Janus",
             if cfg!(windows) {
@@ -659,7 +661,7 @@ mod tests {
         assert_eq!(p.applied.path, "data");
         assert_eq!(
             std::path::Path::new(&p.applied.displayed_folder()),
-            expected
+            expected.as_path()
         );
         assert!(!valid_directory("data/private"));
     }

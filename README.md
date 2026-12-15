@@ -1,6 +1,6 @@
 # Janus
 
-Janus 是用 Rust 与 GPUI Kit 构建的 Windows 桌面调试工具。普通启动使用真实设备和网络会话，支持串口、BLE 扫描与 GATT 通信、TCP 客户端和 MQTT。原型和计划中的其他能力以实际接入情况为准。
+Janus 是用 Rust 与 GPUI Kit 构建的桌面调试工具。Windows 是已验证基线；macOS 与 Linux 见[跨平台桌面验收清单](docs/34-cross-platform-desktop.md)。普通启动使用真实设备和网络会话，支持串口、BLE 扫描与 GATT 通信、TCP 客户端和 MQTT。原型和计划中的其他能力以实际接入情况为准。
 
 ## 从这里开始
 
