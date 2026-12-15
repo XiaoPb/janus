@@ -42,3 +42,9 @@
 Windows 回环验收仅使用 127.0.0.1 的临时 TCP 夹具，覆盖同会话互斥、旧 RX 排除、分片匹配和双会话隔离；不是物理设备刷写证明。Lua 的命令示例以离线 Worker 运行，真实序列须以设备文档和现有会话配置为准。三平台打包路径有离线结构测试；尚未实装的平台不记为通过。
 
 首版序列运行原始字节，不调用 L1 注册事务或显示协议 ACK；BLE 以单条 GATT 通知为匹配边界，不开启跨通知重组；状态只显示每个连接的最新运行，不持久化完整运行历史。脚本的协议帧回调和脚本绘图不在本次交付中。
+
+## 内置草稿和导入
+
+顶部一行选择已连接会话和四项自动化功能，窄窗时缩短功能名称，下方独立滚动。Windows、Linux 和 macOS 的导入对话框分别过滤 .json（命令库）和 .lua（脚本）；选择后在各平台均校验扩展名。Linux 文件选择要求桌面会话已运行 xdg-desktop-portal 和相应桌面后端，不依赖应用内 GTK。
+
+AT、AT+GMR 和 *IDN? 是可编辑草稿，不会自动保存或发送。参见 [Espressif 基础 AT 指令](https://docs.espressif.com/projects/esp-at/en/latest/esp32/AT_Command_Set/Basic_AT_Commands.html) 和 [Keysight 编程指南](https://docs.keysight.com/kkbopen/files/589741815/647187753/1/1617894796000/1000_series_prog_guide.pdf#page=61)。PING/PONG 是本地测试样本；新建回复规则默认关闭，启用和启动需要分别操作。
