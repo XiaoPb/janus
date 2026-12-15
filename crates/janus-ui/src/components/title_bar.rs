@@ -16,7 +16,6 @@ use gpui_kit::{
     base::Disableable,
     component::{
         button::{Button, ButtonVariants},
-        menu::{DropdownMenu, PopupMenuItem},
         tooltip::Tooltip,
     },
     prelude::FluentBuilder,
@@ -87,12 +86,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
         .layout_probe
         .as_ref()
         .map_or_else(|| f32::from(window.viewport_size().width), |p| p.1.0);
-    let (detailed, search_width, search_left) = search_geometry(width, caption_width, compact);
-    let menu_width = if detailed {
-        shell::CAPTION_MENU_WIDE
-    } else {
-        shell::CAPTION_MENU_TIGHT
-    };
+    let (search_width, search_left) = search_geometry(width, caption_width, compact);
     let toggle = || {
         control(
             "rail-toggle",
@@ -183,69 +177,35 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             )
             .child(toggle());
     }
-    let menu_button = |id: &'static str, label: String, glyph| {
+    let quick_button = |id: &'static str, label: &'static str, glyph| {
         Button::new(id)
             .ghost()
-            .w(px(menu_width))
-            .accessibility_label(label.clone())
-            .tooltip(label.clone())
+            .w(px(shell::CAPTION_QUICK_WIDTH))
+            .accessibility_label(label)
+            .tooltip(label)
             .disabled(locked)
             .child(Icon::new(glyph).size(px(shell::CAPTION_ICON)))
-            .children(detailed.then(|| div().min_w_0().truncate().child(label)))
-            .children(detailed.then(|| Icon::new(IconId::Expand).size(px(shell::CAPTION_CARET))))
     };
-    let lang_view = cx.entity().downgrade();
-    let lang_menu = menu_button(
+    let language = next_language(app.language);
+    let language_button = quick_button(
         "header-language",
-        word("简体中文", "English").into(),
+        word("切换到英语", "Switch to Simplified Chinese"),
         IconId::Language,
     )
-    .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
-        for (label, chosen) in [
-            ("简体中文", Language::SimplifiedChinese),
-            ("English", Language::English),
-        ] {
-            let view = lang_view.clone();
-            menu = menu.item(
-                PopupMenuItem::new(label)
-                    .checked((chosen == Language::English) == en)
-                    .on_click(move |_, _, cx| {
-                        let _ = view.update(cx, |app, cx| app.set_language_choice(chosen, cx));
-                    }),
-            );
-        }
-        menu
-    });
-    let theme_view = cx.entity().downgrade();
-    let requested = app.preferences.appearance_for(app.route).theme_mode();
-    let theme_menu = menu_button(
+    .on_click(cx.listener(move |app, _, _, cx| app.set_language_choice(language, cx)));
+    let (mode, icon) = theme_toggle(app.theme);
+    let theme_button = quick_button(
         "header-appearance",
-        if requested == ThemeMode::System {
-            word("跟随系统", "System").into()
+        if mode == ThemeMode::Dark {
+            word("切换到深色", "Switch to dark mode")
         } else {
-            crate::theme_name(app.theme, crate::locale_id(app.language))
+            word("切换到浅色", "Switch to light mode")
         },
-        IconId::Theme,
+        icon,
     )
-    .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
-        for (label, chosen) in [
-            (word("跟随系统", "System"), ThemeMode::System),
-            (word("浅色", "Light"), ThemeMode::Light),
-            (word("深色", "Dark"), ThemeMode::Dark),
-        ] {
-            let view = theme_view.clone();
-            menu = menu.item(
-                PopupMenuItem::new(label)
-                    .checked(chosen == requested)
-                    .on_click(move |_, _, cx| {
-                        let _ = view.update(cx, |app, cx| app.set_theme_mode(chosen, cx));
-                    }),
-            );
-        }
-        menu
-    });
+    .on_click(cx.listener(move |app, _, _, cx| app.set_theme_mode(mode, cx)));
     // GPUI picks the first registered control in the mouse hit chain. Occlude
-    // the caption under each button (including menu triggers), not under the
+    // the caption under each button (including quick switches), not under the
     // brand or spacers. A closing modal must not expose a drag target either.
     let row = observe_header(app.layout_probe.as_ref())
         .relative()
@@ -283,8 +243,18 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                 .flex()
                 .items_center()
                 .h_full()
-                .child(div().occlude().w(px(menu_width)).child(lang_menu))
-                .child(div().occlude().w(px(menu_width)).child(theme_menu))
+                .child(
+                    div()
+                        .occlude()
+                        .w(px(shell::CAPTION_QUICK_WIDTH))
+                        .child(language_button),
+                )
+                .child(
+                    div()
+                        .occlude()
+                        .w(px(shell::CAPTION_QUICK_WIDTH))
+                        .child(theme_button),
+                )
                 .child(controls(
                     "window-min",
                     word("最小化", "Minimize"),
@@ -525,16 +495,9 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
 
 // Anchor the search to the whole client area. Reserve only enough room for
 // the independent caption groups; shrink to icon form before clamping.
-fn search_geometry(width: f32, brand: f32, compact: bool) -> (bool, f32, f32) {
-    let right = |menu| 2. * menu + 3. * shell::CAPTION_BUTTON_WIDTH + space::SM;
+fn search_geometry(width: f32, brand: f32, compact: bool) -> (f32, f32) {
     let left = brand + space::SM;
-    let detailed = !compact
-        && (width - shell::SEARCH_WIDE_WIDTH) / 2. >= left.max(right(shell::CAPTION_MENU_WIDE));
-    let reserved = right(if detailed {
-        shell::CAPTION_MENU_WIDE
-    } else {
-        shell::CAPTION_MENU_TIGHT
-    });
+    let reserved = 2. * shell::CAPTION_QUICK_WIDTH + 3. * shell::CAPTION_BUTTON_WIDTH + space::SM;
     let size = if !compact && (width - shell::SEARCH_WIDE_WIDTH) / 2. >= left.max(reserved) {
         shell::SEARCH_WIDE_WIDTH
     } else {
@@ -548,7 +511,7 @@ fn search_geometry(width: f32, brand: f32, compact: bool) -> (bool, f32, f32) {
             .max(left.min(safe_right))
             .min(safe_right)
     };
-    (detailed, size, x)
+    (size, x)
 }
 
 fn module_tab_width(english: bool) -> f32 {
@@ -567,5 +530,51 @@ mod tab_width_tests {
     fn module_tab_width_keeps_the_original_pinned_sizes() {
         assert_eq!(module_tab_width(false), 132.);
         assert_eq!(module_tab_width(true), 160.);
+    }
+}
+
+fn next_language(current: Language) -> Language {
+    match current {
+        Language::English => Language::SimplifiedChinese,
+        Language::SimplifiedChinese => Language::English,
+    }
+}
+
+fn theme_toggle(effective: ThemeMode) -> (ThemeMode, IconId) {
+    if effective == ThemeMode::Dark {
+        (ThemeMode::Light, IconId::Moon)
+    } else {
+        (ThemeMode::Dark, IconId::Sun)
+    }
+}
+
+#[cfg(test)]
+mod quick_switch_tests {
+    use super::{IconId, Language, ThemeMode, next_language, theme_toggle};
+
+    #[test]
+    fn switches_between_supported_languages() {
+        assert_eq!(
+            next_language(Language::English),
+            Language::SimplifiedChinese
+        );
+        assert_eq!(
+            next_language(Language::SimplifiedChinese),
+            Language::English
+        );
+    }
+
+    #[test]
+    fn icon_shows_effective_theme_and_click_selects_its_opposite() {
+        for system in [ThemeMode::Light, ThemeMode::Dark] {
+            let effective = crate::resolve_theme(ThemeMode::System, system);
+            let (mode, icon) = theme_toggle(effective);
+            if system == ThemeMode::Dark {
+                assert_eq!((mode, icon), (ThemeMode::Light, IconId::Moon));
+            } else {
+                assert_eq!((mode, icon), (ThemeMode::Dark, IconId::Sun));
+            }
+            assert_eq!(theme_toggle(mode).0, effective);
+        }
     }
 }

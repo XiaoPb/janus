@@ -419,6 +419,18 @@
       "name": "player-stop",
       "upstreamPath": "icons/filled/player-stop.svg",
       "sha256": "9fdd02782b295185b89cfc1514fb149eb1f633c8d1bcd9bb4035c3dd559cdbac"
+    },
+    {
+      "key": "Sun",
+      "name": "sun",
+      "upstreamPath": "icons/outline/sun.svg",
+      "sha256": "6677490605af8987d55d6e4185b1f6c241eced65b63ccfece68cadb7ce90fbb5"
+    },
+    {
+      "key": "Moon",
+      "name": "moon",
+      "upstreamPath": "icons/outline/moon.svg",
+      "sha256": "7cabaae40eea65310da478d3cad30b23cf1d7e99adad56378f82824338079668"
     }
   ]
 }

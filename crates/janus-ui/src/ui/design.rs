@@ -67,10 +67,8 @@ pub(crate) mod shell {
     pub const TAB_WIDTH_EN: f32 = 160.;
     pub const INACTIVE_SHELL_OPACITY: f32 = 0.85;
     pub const CAPTION_BUTTON_WIDTH: f32 = 46.;
-    pub const CAPTION_MENU_TIGHT: f32 = control::COMFORTABLE;
-    pub const CAPTION_MENU_WIDE: f32 = 112.;
+    pub const CAPTION_QUICK_WIDTH: f32 = control::COMFORTABLE;
     pub const CAPTION_ICON: f32 = 17.;
-    pub const CAPTION_CARET: f32 = 13.;
     pub const SEARCH_TIGHT_WIDTH: f32 = 38.;
     pub const SEARCH_WIDE_WIDTH: f32 = 190.;
     pub const SEARCH_DIALOG_WIDTH: f32 = 464.;
