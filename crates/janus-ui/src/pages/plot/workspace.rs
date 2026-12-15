@@ -362,6 +362,19 @@ impl PlotWorkspace {
         }
     }
 
+    fn toolbar_identity(&self, doc: &Document, en: bool) -> Option<String> {
+        if let Some(tab) = self.functions.get(&self.active) {
+            return Some(tab.title(en));
+        }
+        if let Some((name, _)) = self.csv.documents.get(&self.active) {
+            return csv_display_name(name).map(str::to_owned);
+        }
+        if let Some(binding) = &self.uart {
+            return Some(format!("{} · {}", binding.name, binding.port));
+        }
+        doc.source.as_ref().map(|_| live_source_name(doc, en))
+    }
+
     pub(crate) fn tab_status(&self, en: bool) -> String {
         let Some(doc) = self.current() else {
             if self.entry == SourcePage::Csv
@@ -1377,6 +1390,10 @@ fn document_status(title: &str, doc: &Document, en: bool) -> String {
         format!("{title}{samples} · {charts} 张图{state}")
     }
 }
+fn csv_display_name(name: &str) -> Option<&str> {
+    name.rsplit(['/', '\\']).next().filter(|s| !s.is_empty())
+}
+
 fn live_source_name(doc: &Document, en: bool) -> String {
     if let Some(source) = &doc.source {
         return format!(
@@ -3807,6 +3824,25 @@ fn render_content(
             }
         },
     ));
+    // Use the committed source, not the picker draft or clipped tab caption.
+    // An intrinsic-width item moves intact to the next toolbar line before
+    // ellipsizing a name that exceeds even the full workspace width.
+    if let Some(identity) = w.toolbar_identity(d, en) {
+        header = header.child(
+            div()
+                .id("plot-source-identity")
+                .flex_none()
+                .max_w_full()
+                .min_w_0()
+                .truncate()
+                .font_weight(FontWeight::MEDIUM)
+                .text_sm()
+                .child(identity.clone())
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(identity.clone()).build(window, cx)
+                }),
+        );
+    }
     let measured = w.legend_columns.clone();
     let header = div()
         .w_full()
@@ -3933,6 +3969,15 @@ mod csv_tab_tests {
     }
 
     use super::*;
+
+    #[test]
+    fn toolbar_keeps_the_full_csv_basename_but_never_its_directory() {
+        let name = "传感器_实验_2026-08-11_09-35-42_long_session_第二次.csv";
+        for prefix in ["", r"F:\private\logs\", "/home/private/"] {
+            assert_eq!(csv_display_name(&format!("{prefix}{name}")), Some(name));
+        }
+        assert_eq!(csv_display_name(""), None);
+    }
 
     #[test]
     fn source_and_toolbar_share_button_metrics_without_changing_chart_actions() {
