@@ -42,7 +42,6 @@ pages:
         wire: "25"
         state: "query"
         controls:
-          - {id: "max_len", widget: "read_only", label: "最大长度", label_en: "Maximum length", bind: "max_len", format: "u8", source: {offset: 0, length: 1, encoding: u8}}
           - {id: "func_mask", widget: "read_only", label: "开启的功能", label_en: "Active functions", bind: "func_mask", format: "function_mask", source: {offset: 1, length: 4, encoding: be_u32}}
           - {id: "action", widget: "button", label: "查询", label_en: "Query"}
       - id: "debug_status"
