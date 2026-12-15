@@ -17,6 +17,12 @@ encoding_rs = "0.8"
 jiff = "0.2.46"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 png = "0.18.1"
+semver = "1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12", "native-tokio"] }
+http-body-util = "0.1"
+tokio = { version = "1", features = ["rt", "time", "net"] }
 serde_json.workspace = true
 serde.workspace = true
 anyhow.workspace = true
