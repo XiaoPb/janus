@@ -424,7 +424,11 @@ impl DeviceWorkspace {
                     link.pending.clear();
                     link.view.snapshot.subscriptions.clear();
                     link.view.snapshot.pending.clear();
-                    link.error.get_or_insert(reason);
+                    // L0 emits this exact sentinel on clean shutdown. The footer
+                    // reports disconnection; keep any prior actionable error.
+                    if reason != "closed" {
+                        link.error.get_or_insert(reason);
+                    }
                     s.lost();
                     s.disconnect_after_flush = false;
                 }
@@ -1562,6 +1566,45 @@ mod tests {
             request_id: None,
         }
     }
+    #[test]
+    fn clean_close_is_not_an_error_or_a_filter_on_received_payloads() {
+        let mut ui = DeviceWorkspace::default();
+        for (id, reason, previous, expected) in [
+            (1, "closed", None, None),
+            (2, "closed", Some("send failed"), Some("send failed")),
+            (3, "link lost", None, Some("link lost")),
+        ] {
+            let key = fixture(&mut ui, id, "ble");
+            let mut data = packet(Direction::Rx);
+            if let TransportEvent::Data { packet, .. } = &mut data {
+                packet.payload = b"closed".to_vec().into();
+                packet.route = janus_services::Route::Gatt {
+                    service: 1,
+                    characteristic: 2,
+                };
+            }
+            assert!(ui.observe_network(key, data));
+            ui.mock
+                .sessions
+                .get_mut(&id)
+                .unwrap()
+                .network
+                .as_mut()
+                .unwrap()
+                .error = previous.map(str::to_owned);
+            assert!(ui.observe_network(
+                key,
+                TransportEvent::Closed {
+                    reason: reason.into()
+                }
+            ));
+            let session = &ui.mock.sessions[&id];
+            assert!(!session.online);
+            assert_eq!(session.network.as_ref().unwrap().error.as_deref(), expected);
+            assert_eq!(session.lines[0].data, b"closed");
+        }
+    }
+
     #[test]
     fn ble_log_defaults_to_all_and_filters_by_service_and_characteristic() {
         use janus_services::ble::{Channel, Path};

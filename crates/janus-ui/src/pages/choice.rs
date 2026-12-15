@@ -4,7 +4,7 @@
 use crate::JanusApp;
 use gpui_kit::{
     component::{
-        IndexPath,
+        IndexPath, Sizable,
         select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
     },
     *,
@@ -48,6 +48,8 @@ impl RenderOnce for Field {
     }
 }
 
+const FIELD_HEIGHT: f32 = 34.;
+
 pub(crate) fn select<T: Clone + Eq + 'static>(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
@@ -57,15 +59,40 @@ pub(crate) fn select<T: Clone + Eq + 'static>(
     change: impl Fn(&mut JanusApp, T, &mut Window, &mut Context<JanusApp>) + 'static,
     cx: &mut Context<JanusApp>,
 ) -> Div {
-    select_with_disabled(
+    select_at_height(
+        FIELD_HEIGHT,
         id,
         label,
         placeholder,
         selected,
-        options
-            .into_iter()
-            .map(|(value, text)| (value, text, false))
-            .collect(),
+        options,
+        change,
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_at_height<T: Clone + Eq + 'static>(
+    height: f32,
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    placeholder: impl Into<SharedString>,
+    selected: Option<T>,
+    options: Vec<(T, String)>,
+    change: impl Fn(&mut JanusApp, T, &mut Window, &mut Context<JanusApp>) + 'static,
+    cx: &mut Context<JanusApp>,
+) -> Div {
+    let search = options.len() > 12;
+    let options = options
+        .into_iter()
+        .map(|(value, text)| (value, text, false))
+        .collect();
+    build_select(
+        id,
+        label,
+        placeholder,
+        selected,
+        (options, search, height),
         change,
         cx,
     )
@@ -89,28 +116,8 @@ pub(crate) fn searchable_select<T: Clone + Eq + 'static>(
         (
             options.into_iter().map(|(k, v)| (k, v, false)).collect(),
             true,
+            FIELD_HEIGHT,
         ),
-        change,
-        cx,
-    )
-}
-
-pub(crate) fn select_with_disabled<T: Clone + Eq + 'static>(
-    id: impl Into<SharedString>,
-    label: impl Into<SharedString>,
-    placeholder: impl Into<SharedString>,
-    selected: Option<T>,
-    options: Vec<(T, String, bool)>,
-    change: impl Fn(&mut JanusApp, T, &mut Window, &mut Context<JanusApp>) + 'static,
-    cx: &mut Context<JanusApp>,
-) -> Div {
-    let search = options.len() > 12;
-    build_select(
-        id,
-        label,
-        placeholder,
-        selected,
-        (options, search),
         change,
         cx,
     )
@@ -121,7 +128,7 @@ fn build_select<T: Clone + Eq + 'static>(
     label: impl Into<SharedString>,
     placeholder: impl Into<SharedString>,
     selected: Option<T>,
-    (options, search): (Vec<(T, String, bool)>, bool),
+    (options, search, height): (Vec<(T, String, bool)>, bool, f32),
     change: impl Fn(&mut JanusApp, T, &mut Window, &mut Context<JanusApp>) + 'static,
     cx: &mut Context<JanusApp>,
 ) -> Div {
@@ -140,7 +147,7 @@ fn build_select<T: Clone + Eq + 'static>(
     div()
         .w_full()
         .min_w_0()
-        .h(px(34.))
+        .h(px(height))
         .child(Field(Box::new(move |window, cx| {
             let index = items
                 .iter()
@@ -201,7 +208,13 @@ fn build_select<T: Clone + Eq + 'static>(
                 binding.state.clone()
             });
             crate::state::keyboard_smoke::select_trigger(&id, &state, cx);
-            Select::new(&state)
+            let trigger = Select::new(&state);
+            let trigger = if height < FIELD_HEIGHT {
+                trigger.small()
+            } else {
+                trigger
+            };
+            trigger
                 .id(id)
                 .placeholder(placeholder)
                 .search_placeholder("")
@@ -209,7 +222,7 @@ fn build_select<T: Clone + Eq + 'static>(
                 .accessibility_label(label)
                 .disabled(blocked)
                 .menu_max_h(px(240.))
-                .h(px(34.))
+                .h(px(height))
                 .w_full()
                 .into_any_element()
         })))

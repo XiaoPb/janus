@@ -381,9 +381,6 @@ pub(super) fn tr(english: bool, v: &str) -> &str {
         "仅模拟，不写磁盘。原始数据和文本可能包含敏感内容。" => {
             "Simulation only, no disk writes. Payloads may contain private data."
         }
-        "已断开 · 保留日志与发送草稿，重连不自动补发。" => {
-            "Disconnected. Draft preserved; no automatic resend."
-        }
         _ => v,
     }
 }

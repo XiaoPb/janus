@@ -2831,9 +2831,9 @@ fn session_choice(
         };
     let compact = match (panel, field) {
         (Some(Panel::Gatt | Panel::Config), _) => None,
-        (_, Field::Route) => Some((180., 28.)),
-        (_, Field::Display) => Some((82., 28.)),
-        _ => Some((118., 28.)),
+        (_, Field::Route) => Some((180., TERMINAL_TOOL_HEIGHT)),
+        (_, Field::Display) => Some((82., TERMINAL_TOOL_HEIGHT)),
+        _ => Some((118., TERMINAL_TOOL_HEIGHT)),
     };
     profile_form::session_select(s, panel, key, label, value, options, blocked, compact, cx)
 }
@@ -2901,6 +2901,9 @@ fn send_selector(s: &Session, lh: f32, endings: bool, en: bool, cx: &mut Cx<'_>)
 mod live_log;
 #[cfg(test)]
 use live_log::log_text;
+
+const TERMINAL_TOOL_HEIGHT: f32 = 28.;
+
 // Every optional row shares the header inset. Wrap groups before splitting
 // related controls, and let the session scroll rather than squeezing the log.
 fn terminal_row() -> Div {
@@ -2969,14 +2972,14 @@ fn terminal(
     cx: &mut Cx<'_>,
 ) -> AnyElement {
     let b = |act, n: &str, off, cx: &mut Cx<'_>| action(s, act, tr(en, n), off, cx);
-    let tool = |act, n: &str, off, cx: &mut Cx<'_>| b(act, n, off, cx).h(px(28.));
+    let tool = |act, n: &str, off, cx: &mut Cx<'_>| b(act, n, off, cx).h(px(TERMINAL_TOOL_HEIGHT));
     let bar = terminal_row()
         .pt_2()
         .items_start()
         .justify_end()
         .child(
             control_group()
-                .min_h(px(28.))
+                .min_h(px(TERMINAL_TOOL_HEIGHT))
                 .child(
                     Icon::new(IconId::Terminal)
                         .size(px(16.))
@@ -3099,13 +3102,18 @@ fn terminal(
     if s.extras {
         let (id, epoch) = (s.id, s.epoch);
         let toggle = |act: Action, label: &'static str, checked: bool, cx: &mut Cx<'_>| {
-            Checkbox::new(format!("log-{id}-{act:?}"))
+            let checkbox = Checkbox::new(format!("log-{id}-{act:?}"))
                 .label(tr(en, label))
                 .checked(checked)
                 .on_change(cx.listener(move |app, _, w, cx| {
                     app.devices_ui.action(id, epoch, act, w, cx);
                     cx.notify();
-                }))
+                }));
+            if s.kind == "ble" {
+                checkbox.h(px(TERMINAL_TOOL_HEIGHT))
+            } else {
+                checkbox
+            }
         };
         rail = rail.child(
             line()
@@ -3413,14 +3421,6 @@ fn terminal(
                 .child(text(tr(en, reason), t.danger))
                 .child(tool(Action::CheckCertificate, "检查证书", false, cx)),
         );
-    } else if !s.online {
-        page = page.child(
-            text(
-                tr(en, "已断开 · 保留日志与发送草稿，重连不自动补发。").to_owned(),
-                t.danger,
-            )
-            .px_3(),
-        )
     }
     if !s.receipt.is_empty() {
         let notice = text(

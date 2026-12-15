@@ -94,7 +94,8 @@ impl GattSession {
         if online && !tx.is_empty() {
             row = row.child(
                 control_group().child(text(tx_label, t.ink_muted)).child(
-                    choice::select(
+                    choice::select_at_height(
+                        TERMINAL_TOOL_HEIGHT,
                         format!("ble-tx-{}-{}", key.session_id, key.epoch),
                         tx_label,
                         if en { "Write UUID" } else { "发送 UUID" },
@@ -221,18 +222,23 @@ impl RenderOnce for RxPicker {
         if state.read(cx).selected_values() != values {
             state.update(cx, |s, cx| s.set_selected_values(&values, window, cx));
         }
-        div().w(px(175.)).min_w_0().h(px(34.)).child(
-            Combobox::new(&state)
-                .cleanable(true)
-                .highlight_matches(true)
-                .disabled(blocked)
-                .placeholder(if en { "All UUIDs" } else { "全部 UUID" })
-                .search_placeholder("")
-                .empty(|_, _| div())
-                .menu_width(px(360.))
-                .menu_max_h(px(258.))
-                .w_full()
-                .h(px(34.)),
-        )
+        div()
+            .w(px(175.))
+            .min_w_0()
+            .h(px(TERMINAL_TOOL_HEIGHT))
+            .child(
+                Combobox::new(&state)
+                    .small()
+                    .cleanable(true)
+                    .highlight_matches(true)
+                    .disabled(blocked)
+                    .placeholder(if en { "All UUIDs" } else { "全部 UUID" })
+                    .search_placeholder("")
+                    .empty(|_, _| div())
+                    .menu_width(px(360.))
+                    .menu_max_h(px(258.))
+                    .w_full()
+                    .h(px(TERMINAL_TOOL_HEIGHT)),
+            )
     }
 }
