@@ -321,7 +321,6 @@ pub struct AppService {
     pub(crate) mqtt_views: crate::mqtt_workspace::Views,
     mqtt_sessions: HashMap<DeviceId, mqtt_service::Actor>,
     next_device_id: DeviceId,
-    virtual_protocol_session: Option<crate::SessionKey>,
 }
 
 impl Default for AppService {
@@ -352,7 +351,6 @@ impl AppService {
             mqtt_views: Default::default(),
             mqtt_sessions: HashMap::new(),
             next_device_id: 1,
-            virtual_protocol_session: None,
         }
     }
 
@@ -430,15 +428,6 @@ impl AppService {
             self.start_stub(device_id, &params.port_name)?;
         }
 
-        // Only a real serial session explicitly opened on the authorized pair
-        // is eligible for newly staged command families. Never infer it from a
-        // display name, protocol profile, logical route, or another transport.
-        if self.mode == ServiceMode::Hardware
-            && params.port_name.eq_ignore_ascii_case("COM9")
-            && std::env::var("JANUS_TEST_PAIR").as_deref() == Ok("COM9:COM10")
-        {
-            self.virtual_protocol_session = self.session_key(device_id);
-        }
         self.settings.remember_connection(params);
         self.publish_connected(device_id, TransportType::Serial);
         Ok(device_id)
@@ -530,12 +519,6 @@ impl AppService {
     }
 
     pub fn disconnect(&mut self, device_id: DeviceId) -> Result<(), Error> {
-        if self
-            .virtual_protocol_session
-            .is_some_and(|s| s.session_id == device_id)
-        {
-            self.virtual_protocol_session = None;
-        }
         if self.mode == ServiceMode::Hardware {
             if let Some(a) = self.mqtt_sessions.get(&device_id) {
                 let key = a.key;

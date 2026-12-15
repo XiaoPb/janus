@@ -89,7 +89,7 @@ fn extra() -> Vec<Vector> {
                 regs: vec![(0x1234, 0x5678), (0x9abc, 0xfedc)],
             },
             op: 0xa1,
-            tx: &[52, 18, 120, 86, 188, 154, 220, 254],
+            tx: &[18, 52, 86, 120, 154, 188, 254, 220],
             rx: &[0],
         },
         Vector {
@@ -293,7 +293,7 @@ fn peer(ready: std::sync::mpsc::Sender<()>, interactive: bool) {
                 match (vector.op, payload) {
                     (0xa1, pairs) => {
                         for pair in pairs.as_chunks::<4>().0 {
-                            bank.insert((pair[1], pair[0]), [pair[3], pair[2]]);
+                            bank.insert((pair[0], pair[1]), [pair[2], pair[3]]);
                         }
                     }
                     (0x10, [7]) => {

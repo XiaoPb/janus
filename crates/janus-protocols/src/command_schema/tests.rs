@@ -118,7 +118,7 @@ fn version_limits_and_yaml_features_are_checked_before_loading() {
 
 #[test]
 fn editable_function_masks_can_only_come_from_the_semantic_catalog() {
-    for (protocol, expected) in [("gh-uprotocol", 4), ("gh-rpc", 2)] {
+    for (protocol, expected) in [("gh-uprotocol", 5), ("gh-rpc", 2)] {
         let schema = builtin(protocol).unwrap();
         let options = schema
             .pages

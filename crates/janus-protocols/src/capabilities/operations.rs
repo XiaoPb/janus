@@ -162,7 +162,16 @@ pub fn preview_gh3220(profile: &Profile, cmd: &Gh3220Command) -> Result<TypedReq
             response = Response::EchoOnly;
             Request::reg_write(addr, values)
         }
-        LoadRegList { ref regs } if (1..=50).contains(&regs.len()) => Request::load_reg_list(regs),
+        LoadRegList { ref regs } if (1..=50).contains(&regs.len()) => {
+            // GH3220 SDK GH3X2X_UprotocolHandleLoadRegListCmd swaps each
+            // network-order word before reading STGh3x2xReg on Nordic LE.
+            // The frozen helper writes LE16. Adapt A1 only, before framing.
+            let mut request = Request::load_reg_list(regs);
+            for word in request.payload.chunks_exact_mut(2) {
+                word.swap(0, 1);
+            }
+            request
+        }
         WorkMode {
             mode: mode @ 0..=6,
             mask,
@@ -271,7 +280,7 @@ mod tests {
         });
         assert_eq!(
             t.bytes,
-            [170, 17, 161, 8, 52, 18, 120, 86, 188, 154, 220, 254, 144]
+            [170, 17, 161, 8, 18, 52, 86, 120, 154, 188, 254, 220, 163]
         );
         assert!(t.matcher.is_status());
         assert_eq!(t.matcher.matches(&msg(0xa1, &[1])).unwrap().value, [1]);

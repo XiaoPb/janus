@@ -473,7 +473,8 @@ impl WorkspaceSchema {
                         }
                         (Chip::Gh3220, "stop", Some("gh3220.stop"), [label, func, action]) => {
                             label.widget == Widget::Label
-                                && func.widget == Widget::ReadOnly
+                                && func.widget == Widget::Combobox
+                                && func.options_from.as_deref() == Some("protocol_functions")
                                 && func.id == "func_mask"
                                 && func.source.is_none()
                                 && action.widget == Widget::Button

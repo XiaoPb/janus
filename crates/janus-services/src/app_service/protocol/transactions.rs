@@ -280,24 +280,22 @@ impl AppService {
         self.prepare_command(binding, id, kind, None, None)
     }
 
-    /// These staged families may only run on the explicitly opted-in local
-    /// COM9 session. The four established read-only queries do not use this gate.
+    /// Eligibility follows the open hardware binding, never a port name.
     pub fn can_prepare_gh3220(&self, binding: StreamBinding) -> bool {
-        binding.protocol.id == "gh-uprotocol" && self.virtual_protocol_binding(binding)
+        binding.protocol.id == "gh-uprotocol" && self.open_protocol_binding(binding)
     }
 
     pub fn can_prepare_gh_rpc(&self, binding: StreamBinding) -> bool {
-        binding.protocol.id == "gh-rpc" && self.virtual_protocol_binding(binding)
+        binding.protocol.id == "gh-rpc" && self.open_protocol_binding(binding)
     }
 
-    fn virtual_protocol_binding(&self, binding: StreamBinding) -> bool {
-        self.stream_binding(binding.device_id).ok() == Some(binding)
-            && self.session_key(binding.device_id).is_some_and(|session| {
-                self.virtual_protocol_session == Some(session)
-                    && self
-                        .live_session(session)
-                        .is_some_and(|s| s.state == TransportState::Open)
-            })
+    fn open_protocol_binding(&self, binding: StreamBinding) -> bool {
+        self.mode == ServiceMode::Hardware
+            && self.stream_binding(binding.device_id).ok() == Some(binding)
+            && self
+                .session_key(binding.device_id)
+                .and_then(|key| self.live_session(key))
+                .is_some_and(|s| s.state == TransportState::Open)
     }
 
     pub fn gh3220_started_mask(&self, binding: StreamBinding) -> Option<u32> {
@@ -346,18 +344,9 @@ impl AppService {
         if matches!(command, MptEnter | ChipCtrl { .. }) && tx.gh3220_running.is_some() {
             return Err(Error::InvalidConfiguration("stop sampling first".into()));
         }
-        let running = tx.gh3220_running;
-        match command {
-            Gh3220Command::Start { .. } if running.is_some() => Err(Error::InvalidConfiguration(
-                "sampling is already active on this protocol session".into(),
-            )),
-            Gh3220Command::Stop { mask } if running != Some(*mask) => {
-                Err(Error::InvalidConfiguration(
-                    "stop must use the functions acknowledged by this session".into(),
-                ))
-            }
-            _ => Ok(()),
-        }
+        // Devices can be sampling before the host connects. The device
+        // decides which function combinations and transitions are valid.
+        Ok(())
     }
 
     pub fn prepare_gh3220(
@@ -560,8 +549,12 @@ impl AppService {
             route: ticket.route,
             started,
             sampling_change: match ticket.gh3220 {
-                Some(Gh3220Command::Start { mask, .. }) => Some(Some(mask)),
-                Some(Gh3220Command::Stop { .. }) => Some(None),
+                Some(Gh3220Command::Start { mask, .. }) => {
+                    Some(Some(tx.gh3220_running.unwrap_or_default() | mask))
+                }
+                Some(Gh3220Command::Stop { mask }) => {
+                    Some(tx.gh3220_running.map(|m| m & !mask).filter(|&m| m != 0))
+                }
                 _ => None,
             },
             factory_change: match &ticket.gh3220 {
@@ -675,7 +668,7 @@ mod protocol_transaction {
     fn tx_and_notifications_are_not_ack_and_invalid_previews_never_transmit() {
         let (mut app, b, mut peer) = connect("gh-uprotocol");
         assert!(app.prepare_typed(b, "gh3220.reg_write", None).is_err());
-        assert!(!app.can_prepare_gh3220(b));
+        assert!(app.can_prepare_gh3220(b));
         assert!(
             app.prepare_gh3220(
                 b,
@@ -684,7 +677,7 @@ mod protocol_transaction {
                     count: 1,
                 }
             )
-            .is_err()
+            .is_ok()
         );
         assert!(app.prepare_typed(b, "gh3220.version", Some(0xff)).is_err());
         let old = version(&mut app, b);
@@ -719,6 +712,52 @@ mod protocol_transaction {
         assert_eq!(app.typed_status(b).unwrap().value, Some(vec![42]));
         assert_eq!(app.devices_stats(b.device_id).unwrap().1, 6);
     }
+    #[test]
+    fn active_binding_allows_external_stop_and_tracks_only_acknowledged_masks() {
+        use Gh3220Command::{Start, Stop};
+        let (mut app, b, mut peer) = connect("gh-uprotocol");
+        for (command, status, expected) in [
+            (Stop { mask: 2 }, 0, None),
+            (
+                Start {
+                    mask: 2,
+                    slot_en: 0,
+                },
+                0,
+                Some(2),
+            ),
+            (
+                Start {
+                    mask: 64,
+                    slot_en: 0,
+                },
+                0,
+                Some(66),
+            ),
+            (Stop { mask: 64 }, 1, Some(66)),
+            (Stop { mask: 64 }, 0, Some(2)),
+            (Stop { mask: 2 }, 0, None),
+        ] {
+            app.checked_stream(b).unwrap().history.last_command = None;
+            let ticket = app.prepare_gh3220(b, &command).unwrap();
+            app.submit_typed(ticket.clone()).unwrap();
+            let mut received = vec![0; ticket.bytes().len()];
+            peer.read_exact(&mut received).unwrap();
+            assert_eq!(received, ticket.bytes());
+            peer.write_all(&janus_protocols::gh3220::encode_command(0x0c, &[status]).unwrap())
+                .unwrap();
+            wait(&mut app, |app| {
+                app.typed_status(b).unwrap().phase
+                    == if status == 0 {
+                        TypedPhase::Matched
+                    } else {
+                        TypedPhase::Rejected
+                    }
+            });
+            assert_eq!(app.gh3220_started_mask(b), expected);
+        }
+    }
+
     #[test]
     fn timeout_then_late_reply_quarantines_even_after_rebind() {
         let (mut app, b, _peer) = connect("gh-uprotocol");
@@ -757,8 +796,6 @@ mod protocol_transaction {
     #[test]
     fn rpc_config_reserves_completion_and_quarantines_an_interrupted_begin() {
         let (mut app, b, _peer) = connect("gh-rpc");
-        // Internal fixture opt-in only; production callers cannot mark TCP.
-        app.virtual_protocol_session = app.session_key(b.device_id);
         app.checked_stream(b).unwrap().history.transactions.invoke = 253;
         assert!(app.prepare_gh_rpc(b, &GhRpcCommand::DownloadBegin).is_err());
         let read = app
@@ -791,17 +828,23 @@ mod protocol_transaction {
     }
 
     #[test]
-    fn disconnect_retires_pending_and_rpc_is_preview_only() {
+    fn disconnect_retires_pending_and_legacy_rpc_preview_cannot_bypass_typed_path() {
         let (mut app, b, _peer) = connect("gh-rpc");
-        assert!(!app.can_prepare_gh_rpc(b));
+        assert!(app.can_prepare_gh_rpc(b));
         assert!(
             app.prepare_gh_rpc(b, &GhRpcCommand::Version { kind: 1 })
-                .is_err()
+                .is_ok()
         );
         let rpc = app.prepare_typed(b, "gh3036.version", Some(1)).unwrap();
         assert!(app.submit_typed(rpc).is_err());
         assert_eq!(app.devices_stats(b.device_id).unwrap().1, 0);
         let next = app.bind_protocol(b, "gh-uprotocol", 1, None).unwrap();
+        assert!(!app.can_prepare_gh_rpc(b));
+        assert!(!app.can_prepare_gh3220(b));
+        assert!(
+            app.prepare_gh3220(next, &Gh3220Command::Stop { mask: 2 })
+                .is_ok()
+        );
         let stale = version(&mut app, next);
         let next = app.bind_protocol(next, "gh-uprotocol", 1, None).unwrap();
         assert!(app.submit_typed(stale).is_err());

@@ -13,8 +13,6 @@ pages:
         capability: "gh3036.version"
         wire: "GH3X_GetVersion"
         state: "preview"
-        note: "预览请求。仅在连接允许时可确认发送。"
-        note_en: "Preview requests. Confirm only on permitted connections."
         controls:
           - {id: "kind", widget: "select", label: "版本类型", label_en: "Version type", bind: "kind", format: "u8", options: [
               {value: 1, label: "固件", label_en: "Firmware"},
@@ -28,7 +26,7 @@ pages:
               {value: 10, label: "演示程序", label_en: "Demo"}
             ]}
           - {id: "version_value", widget: "read_only", label: "返回版本", label_en: "Version reply", bind: "version", format: "bytes", source: {offset: 0, encoding: utf8_or_hex}}
-          - {id: "action", widget: "button", label: "预览", label_en: "Preview"}
+          - {id: "action", widget: "button", label: "查询", label_en: "Query"}
       - id: "algorithm_versions"
         label: "算法版本"
         label_en: "Algorithm versions"

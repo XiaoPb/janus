@@ -113,8 +113,8 @@ pages:
           - {id: "values", widget: "input", label: "16 位值列表", label_en: "16-bit values", bind: "values", format: "list"}
           - {id: "action", widget: "button", label: "写入", label_en: "Write"}
       - id: "load_reg_list"
-        label: "加载寄存器表"
-        label_en: "Load register table"
+        label: "加载寄存器表 (BE16)"
+        label_en: "Load register table (BE16)"
         capability: "gh3220.load_reg_list"
         wire: "A1"
         state: "device_action"
@@ -171,7 +171,7 @@ pages:
         state: "sampling"
         controls:
           - {id: "mode", widget: "label", label: "模式 0 · 槽位 0", label_en: "Mode 0 · Slot 0"}
-          - {id: "func_mask", widget: "read_only", label: "启动时的功能", label_en: "Started functions", bind: "func_mask", format: "function_mask"}
+          - {id: "func_mask", widget: "combobox", label: "功能", label_en: "Functions", bind: "func_mask", format: "function_mask", options_from: "protocol_functions"}
           - {id: "action", widget: "button", label: "停止", label_en: "Stop"}
       - id: "switch_slot_func"
         label: "切换槽位功能"
