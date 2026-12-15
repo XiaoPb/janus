@@ -95,7 +95,7 @@ impl Editor {
             for (column, (label, e)) in row.enumerate() {
                 let caption = tr(en, label);
                 let mut field = col().min_w_0().flex_1().gap(px(6.));
-                if k == "mqtt" && column == 1 && *label != "CA" {
+                if matches!(k, "tcp" | "mqtt") && column == 1 && *label == "端口" {
                     field = field.flex_none().w(px(126.));
                 }
                 fields = fields.child(
@@ -1300,7 +1300,7 @@ fn landing(
         "tcp" => (
             IconId::Tcp,
             ["连接配置", "Profiles"],
-            ["端点设置", "Endpoint"],
+            ["TCP 客户端", "TCP client"],
         ),
         _ => (
             IconId::Mqtt,
@@ -1366,6 +1366,20 @@ fn landing(
                 root.child(page.min_h_0().child(rows).child(footer))
                     .child(details.children(notice))
             }
+        } else if k == "tcp" && ui.network.is_some() {
+            // Show the editable endpoint first even when there are no saved sessions.
+            // Do not let an empty list occupy the primary pane of a new connection.
+            let mut content =
+                root.child(details.w_full().flex_none().children(notice).child(footer));
+            if ui
+                .mock
+                .sessions
+                .values()
+                .any(|s| s.kind == k && s.network.is_some())
+            {
+                content = content.child(page.w_full().flex_none().mt_3().child(rows));
+            }
+            content
         } else if k == "uart" {
             page = page.flex_none().w_full().children(notice).child(details);
             if !l.recent.is_empty() {

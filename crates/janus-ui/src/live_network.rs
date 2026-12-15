@@ -1182,20 +1182,15 @@ impl Network {
                 .values()
                 .filter(|s| s.kind == k && s.network.is_some());
             count = profiles.clone().count();
-            rows = rows.child(text(
-                if k == "tcp" {
-                    w(
-                        "TCP 客户端 · 可连接主机名或 IP，暂不支持监听",
-                        "TCP client · connect by hostname or IP, no listener",
-                    )
-                } else {
+            if k == "mqtt" {
+                rows = rows.child(text(
                     w(
                         "MQTT 3.1.1 · TCP / TLS · 暂不支持账户认证",
                         "MQTT 3.1.1 · TCP / TLS · no account authentication",
-                    )
-                },
-                t.ink_muted,
-            ));
+                    ),
+                    t.ink_muted,
+                ));
+            }
             for s in profiles {
                 let id = s.id;
                 rows = rows.child(
@@ -1209,7 +1204,7 @@ impl Network {
                 );
             }
             if let Some(e) = ui.editors.get(&(k, 0)) {
-                let rows: &[usize] = if k == "mqtt" { &[2, 1, 1] } else { &[1, 1] };
+                let rows: &[usize] = if k == "mqtt" { &[2, 1, 1] } else { &[2] };
                 details = e.parameter_rows(details, k, rows, busy, en, t);
             }
             if k == "tcp" {
@@ -1486,6 +1481,23 @@ mod tests {
             }
         ));
         assert!(!ui.mock.sessions.contains_key(&2));
+    }
+    #[test]
+    fn tcp_initial_and_reset_target_is_editable_loopback() {
+        let mut draft = defaults("tcp");
+        assert!(matches!(
+            target("tcp", &draft, "", false),
+            Ok(NetworkTarget::TcpHost { host, port: 9000 }) if host == "127.0.0.1"
+        ));
+        draft.host = "example.invalid".into();
+        draft.port = "9033".into();
+        assert!(matches!(
+            target("tcp", &draft, "", false),
+            Ok(NetworkTarget::TcpHost { host, port: 9033 }) if host == "example.invalid"
+        ));
+        draft.port = "0".into();
+        assert!(target("tcp", &draft, "", false).is_err());
+        assert_eq!(defaults("tcp").host, "127.0.0.1");
     }
     #[test]
     fn configuration_is_inert_and_accepts_tcp_hostnames_and_remote_addresses() {
