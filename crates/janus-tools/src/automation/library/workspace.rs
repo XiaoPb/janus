@@ -165,7 +165,15 @@ impl Workspace {
     }
 
     fn save(&self, lib: &Library) -> Result<(), String> {
-        self.load()?;
+        self.save_with(lib, write_atomic)
+    }
+
+    fn save_with(
+        &self,
+        lib: &Library,
+        mut write: impl FnMut(&Path, &[u8], bool) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let previous = self.load()?;
         lib.validate()?;
         if lib
             .scripts
@@ -224,13 +232,62 @@ impl Workspace {
             schema_version: 1,
             scripts,
         })?;
-        for (path, body) in files {
-            write_atomic(&path, body, false)?;
+        let mut updates = Vec::new();
+        for (path, bytes, changed) in [
+            (
+                self.dir.join("timer/timer.json"),
+                timers,
+                previous.timers != lib.timers,
+            ),
+            (
+                self.dir.join("commands/library.json"),
+                commands,
+                previous.commands != lib.commands || previous.sequences != lib.sequences,
+            ),
+            (
+                self.dir.join("rules/rules.json"),
+                rules,
+                previous.rules != lib.rules,
+            ),
+            (
+                lua.join("index.json"),
+                index,
+                previous.scripts != lib.scripts,
+            ),
+        ] {
+            let old = read_file(&path, MAX_FILE)?;
+            if changed || old.is_none() {
+                updates.push((path, bytes, old));
+            }
         }
-        write_atomic(&self.dir.join("timer/timer.json"), &timers, true)?;
-        write_atomic(&self.dir.join("commands/library.json"), &commands, true)?;
-        write_atomic(&self.dir.join("rules/rules.json"), &rules, true)?;
-        write_atomic(&lua.join("index.json"), &index, true)
+        for (path, body) in files {
+            write(&path, body, false)?;
+        }
+        for (i, (path, bytes, old)) in updates.iter().enumerate() {
+            if let Err(error) = write(path, bytes, old.is_some()) {
+                let failures: Vec<_> = updates[..i]
+                    .iter()
+                    .rev()
+                    .filter_map(|(path, _, previous)| {
+                        match previous {
+                            Some(bytes) => write_atomic(path, bytes, true),
+                            None => fs::remove_file(path).map_err(|e| e.to_string()),
+                        }
+                        .err()
+                        .map(|err| format!("{}: {err}", path.display()))
+                    })
+                    .collect();
+                return Err(if failures.is_empty() {
+                    error
+                } else {
+                    format!(
+                        "{error}; workspace partially saved, rollback failed: {}",
+                        failures.join("; ")
+                    )
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -366,6 +423,41 @@ mod tests {
             .count();
         assert_eq!(blob_count, 1);
         assert_eq!(Library::load_workspace(dir.path(), None).unwrap(), lib);
+    }
+
+    #[test]
+    fn timer_update_skips_other_modes_and_rolls_back_if_second_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let original = sample();
+        workspace.save(&original).unwrap();
+        let mut updated = original.clone();
+        updated.timers[0].interval_ms += 100;
+        workspace
+            .save_with(&updated, |path, bytes, replace| {
+                assert!(path.ends_with("timer/timer.json"));
+                write_atomic(path, bytes, replace)
+            })
+            .unwrap();
+        let before = fs::read(workspace.dir.join("timer/timer.json")).unwrap();
+        let mut second = updated.clone();
+        second.timers[0].interval_ms += 100;
+        second.commands[0].name = "renamed".into();
+        assert!(
+            workspace
+                .save_with(&second, |path, bytes, replace| {
+                    if path.ends_with("commands/library.json") {
+                        return Err("injected write fault".into());
+                    }
+                    write_atomic(path, bytes, replace)
+                })
+                .is_err()
+        );
+        assert_eq!(
+            fs::read(workspace.dir.join("timer/timer.json")).unwrap(),
+            before
+        );
+        assert_eq!(workspace.load().unwrap(), updated);
     }
 
     #[test]
