@@ -189,7 +189,7 @@ impl Workspace {
             schema_version: 1,
             rules: lib.rules.clone(),
         })?;
-        let mut files = Vec::new();
+        let mut files = std::collections::BTreeMap::new();
         let lua = self.dir.join("lua");
         let scripts = lib
             .scripts
@@ -201,7 +201,12 @@ impl Workspace {
                     Some(old) if old != script.source.as_bytes() => {
                         return Err("Lua source checksum mismatch".into());
                     }
-                    None => files.push((path, script.source.as_bytes())),
+                    None => {
+                        let body = files.entry(path).or_insert(script.source.as_bytes());
+                        if *body != script.source.as_bytes() {
+                            return Err("Lua source checksum collision".into());
+                        }
+                    }
                     _ => {}
                 }
                 Ok(LuaRecord {
@@ -342,6 +347,25 @@ mod tests {
         assert!(Library::load_workspace(dir.path(), None).is_err());
         assert!(lib.save_workspace(dir.path()).is_err());
         assert_eq!(fs::read_to_string(&source).unwrap(), "corrupt");
+    }
+
+    #[test]
+    fn identical_sources_share_one_blob_on_first_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lib = sample();
+        let mut same = lib.scripts[0].clone();
+        same.revision += 1;
+        lib.scripts.push(same.clone());
+        same.id = "other-script".into();
+        lib.scripts.push(same);
+        lib.save_workspace(dir.path()).unwrap();
+        let blob_count = fs::read_dir(dir.path().join("scripts/lua"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().and_then(|ext| ext.to_str()) == Some("lua"))
+            .count();
+        assert_eq!(blob_count, 1);
+        assert_eq!(Library::load_workspace(dir.path(), None).unwrap(), lib);
     }
 
     #[test]
