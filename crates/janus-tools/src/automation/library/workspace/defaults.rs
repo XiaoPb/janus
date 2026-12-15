@@ -27,6 +27,25 @@ const ASSETS: &[(&str, &[u8])] = &[
     ),
 ];
 
+macro_rules! at_assets {
+    ($($stem:literal),+ $(,)?) => {
+        &[
+            $(
+                (concat!("commands/", $stem, "-commands.json"), include_bytes!(concat!("../../../../assets/automation/", $stem, "-commands.json"))),
+                (concat!("rules/", $stem, "-rules.json"), include_bytes!(concat!("../../../../assets/automation/", $stem, "-rules.json"))),
+            )+
+        ]
+    };
+}
+const AT_ASSETS: &[(&str, &[u8])] = at_assets!(
+    "at-esp8266-esp-at-v2.2.0.0",
+    "at-esp32-esp-at-v4.1.0.0",
+    "at-sim800-v1.12",
+    "at-sim7600-v3.00",
+    "at-quectel-ec25-v1.3",
+    "at-quectel-bg96-v2.3",
+);
+
 fn path_taken(path: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -40,26 +59,31 @@ impl Library {
     /// Call after loading/migrating the user's managed workspace.
     pub fn install_workspace_defaults(root: &Path) -> Result<(), String> {
         let workspace = Workspace::new(root)?;
-        let marker = workspace.dir.join(".defaults-v1");
-        if exists_managed(&marker)? {
-            return Ok(());
-        }
-        for &(relative, body) in ASSETS {
-            let target = workspace.dir.join(relative);
-            if !path_taken(&target)?
-                && let Err(error) = write_atomic(&target, body, false)
-                && !path_taken(&target)?
-            {
-                return Err(error);
-            }
-        }
-        if let Err(error) = write_atomic(&marker, b"1\n", false)
-            && !exists_managed(&marker)?
+        install(&workspace, ".defaults-v1", ASSETS)?;
+        install(&workspace, ".at-defaults-v1", AT_ASSETS)
+    }
+}
+
+fn install(workspace: &Workspace, marker: &str, assets: &[(&str, &[u8])]) -> Result<(), String> {
+    let marker = workspace.dir.join(marker);
+    if exists_managed(&marker)? {
+        return Ok(());
+    }
+    for &(relative, body) in assets {
+        let target = workspace.dir.join(relative);
+        if !path_taken(&target)?
+            && let Err(error) = write_atomic(&target, body, false)
+            && !path_taken(&target)?
         {
             return Err(error);
         }
-        Ok(())
     }
+    if let Err(error) = write_atomic(&marker, b"1\n", false)
+        && !exists_managed(&marker)?
+    {
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -73,8 +97,8 @@ mod tests {
         Library::install_workspace_defaults(root).unwrap();
         for (mode, count) in [
             (WorkspaceMode::Timer, 1),
-            (WorkspaceMode::Commands, 1),
-            (WorkspaceMode::Rules, 1),
+            (WorkspaceMode::Commands, 7),
+            (WorkspaceMode::Rules, 7),
             (WorkspaceMode::Lua, 3),
         ] {
             let catalog = Library::catalog_workspace(root, mode).unwrap();
@@ -94,13 +118,118 @@ mod tests {
     }
 
     #[test]
+    fn existing_root_gets_at_upgrade_without_recreating_generic_defaults() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let workspace = Workspace::new(root).unwrap();
+        install(&workspace, ".defaults-v1", ASSETS).unwrap();
+        let removed_generic = workspace.dir.join("rules/reply-rules.json");
+        fs::remove_file(&removed_generic).unwrap();
+
+        Library::install_workspace_defaults(root).unwrap();
+        assert!(!removed_generic.exists());
+        let command_files = Library::catalog_workspace(root, WorkspaceMode::Commands).unwrap();
+        let rule_files = Library::catalog_workspace(root, WorkspaceMode::Rules).unwrap();
+        assert_eq!(command_files.len(), 7);
+        assert_eq!(rule_files.len(), 6);
+        for &(path, bytes) in AT_ASSETS {
+            let (dir, name) = path.split_once('/').unwrap();
+            assert_eq!(fs::read(workspace.dir.join(path)).unwrap(), bytes);
+            let (mode, files, other) = if dir == "commands" {
+                (WorkspaceMode::Commands, &command_files, &rule_files)
+            } else {
+                (WorkspaceMode::Rules, &rule_files, &command_files)
+            };
+            assert!(!other.iter().any(|entry| entry.name == name));
+            let entry = files.iter().find(|entry| entry.name == name).unwrap();
+            let lib = Library::load_workspace_file(root, mode, entry).unwrap();
+            if mode == WorkspaceMode::Rules {
+                assert!(
+                    !lib.rules.is_empty()
+                        && lib
+                            .rules
+                            .iter()
+                            .all(|item| !item.enabled && item.binding.is_none())
+                );
+            } else {
+                assert!(
+                    !lib.commands.is_empty()
+                        && lib.commands.iter().all(|item| item.binding.is_none())
+                );
+            }
+        }
+        assert_eq!(
+            Library::load_workspace(root, None).unwrap(),
+            Library::default()
+        );
+
+        let removed = workspace.dir.join(AT_ASSETS[0].0);
+        let edited = workspace.dir.join(AT_ASSETS[1].0);
+        fs::remove_file(&removed).unwrap();
+        fs::write(&edited, b"my edits").unwrap();
+        Library::install_workspace_defaults(root).unwrap();
+        assert!(!removed.exists());
+        assert_eq!(fs::read(edited).unwrap(), b"my edits");
+    }
+
+    #[test]
+    fn at_fixture_rules_match_one_shipped_query_and_never_their_own_output() {
+        for pair in AT_ASSETS.as_chunks::<2>().0 {
+            let commands = Library::from_bytes(pair[0].1).unwrap();
+            let rules = Library::from_bytes(pair[1].1).unwrap();
+            let matchers: Vec<_> = rules
+                .rules
+                .iter()
+                .map(|r| Matcher::new(&r.mode, &r.pattern).unwrap())
+                .collect();
+            let mut hits = vec![0; matchers.len()];
+            for c in commands.commands {
+                let wire = c.compile().unwrap();
+                let indices: Vec<_> = matchers
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, m)| m.find(&wire).is_some().then_some(i))
+                    .collect();
+                assert!(
+                    indices.len() <= 1,
+                    "{} matched overlapping rules: {}",
+                    pair[0].0,
+                    c.name
+                );
+                let no_end = wire.trim_ascii_end();
+                assert!(
+                    matchers.iter().all(|m| m.find(no_end).is_none()),
+                    "{} matched without EOL: {}",
+                    pair[0].0,
+                    c.name
+                );
+                for i in indices {
+                    hits[i] += 1;
+                }
+            }
+            for (i, r) in rules.rules.iter().enumerate() {
+                assert_eq!(hits[i], 1, "{}: {}", pair[1].0, r.name);
+                assert!(
+                    matchers.iter().all(|m| m.find(&r.reply).is_none()),
+                    "fixture reply retriggers {}: {}",
+                    pair[1].0,
+                    r.name
+                );
+            }
+        }
+    }
+
+    #[test]
     fn user_conflicts_and_managed_workspace_are_never_overwritten() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         Library::default().save_workspace(root).unwrap();
         let target = root.join("scripts/commands/commands.json");
         fs::write(&target, b"user content").unwrap();
+        let at = root.join("scripts").join(AT_ASSETS[0].0);
+        fs::write(&at, b"user AT content").unwrap();
         Library::install_workspace_defaults(root).unwrap();
+        assert_eq!(fs::read(&at).unwrap(), b"user AT content");
         assert_eq!(fs::read(&target).unwrap(), b"user content");
         assert_eq!(
             Library::load_workspace(root, None).unwrap(),
