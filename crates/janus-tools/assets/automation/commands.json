@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "commands": [
+    {
+      "id": "builtin-at",
+      "revision": 1,
+      "group": "AT",
+      "name": "AT",
+      "body": "AT",
+      "format": "text",
+      "encoding": "UTF-8",
+      "eol": "crlf",
+      "checksum": "none",
+      "note": "",
+      "shortcut": ""
+    },
+    {
+      "id": "builtin-at-version",
+      "revision": 1,
+      "group": "AT",
+      "name": "AT+GMR",
+      "body": "AT+GMR",
+      "format": "text",
+      "encoding": "UTF-8",
+      "eol": "crlf",
+      "checksum": "none",
+      "note": "",
+      "shortcut": ""
+    },
+    {
+      "id": "builtin-scpi-idn",
+      "revision": 1,
+      "group": "SCPI",
+      "name": "*IDN?",
+      "body": "*IDN?",
+      "format": "text",
+      "encoding": "UTF-8",
+      "eol": "lf",
+      "checksum": "none",
+      "note": "",
+      "shortcut": ""
+    },
+    {
+      "id": "builtin-ping",
+      "revision": 1,
+      "group": "Local fixture",
+      "name": "PING",
+      "body": "PING",
+      "format": "text",
+      "encoding": "UTF-8",
+      "eol": "lf",
+      "checksum": "none",
+      "note": "",
+      "shortcut": ""
+    }
+  ],
+  "sequences": [],
+  "rules": [],
+  "scripts": []
+}

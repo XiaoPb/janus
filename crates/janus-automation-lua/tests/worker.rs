@@ -150,3 +150,39 @@ janus.send("never")
     assert!(test("janus.send_command('other')", &options, &mut host, &cancel).is_err());
     assert_eq!(host.tx, [vec![0, 255]]);
 }
+
+#[test]
+fn shipped_samples_execute_without_transmitting() {
+    let options = Options {
+        read: true,
+        write: false,
+        params: [("count".into(), serde_json::json!(4))].into(),
+        ..Default::default()
+    };
+    let cancel = AtomicBool::new(false);
+    for (src, key, expected) in [
+        (
+            include_str!("../../janus-tools/assets/automation/preview-ping.lua"),
+            "reply",
+            serde_json::json!("PONG"),
+        ),
+        (
+            include_str!("../../janus-tools/assets/automation/preview-parameters.lua"),
+            "double_count",
+            serde_json::json!(8),
+        ),
+        (
+            include_str!("../../janus-tools/assets/automation/preview-binary.lua"),
+            "crc",
+            serde_json::json!(0x4B37),
+        ),
+    ] {
+        let mut preview = Preview {
+            rx: b"PING".to_vec().into(),
+            tx: vec![],
+        };
+        let result = test(src, &options, &mut preview, &cancel).unwrap();
+        assert_eq!(result.results[key], expected);
+        assert!(preview.tx.is_empty());
+    }
+}
