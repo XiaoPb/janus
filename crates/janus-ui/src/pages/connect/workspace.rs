@@ -2938,8 +2938,11 @@ fn terminal(
     let tool = |act, n: &str, off, cx: &mut Cx<'_>| b(act, n, off, cx).h(px(28.));
     let bar = terminal_row()
         .pt_2()
+        .items_start()
+        .justify_end()
         .child(
             control_group()
+                .min_h(px(28.))
                 .child(
                     Icon::new(IconId::Terminal)
                         .size(px(16.))
@@ -2969,7 +2972,10 @@ fn terminal(
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD),
                 ),
         )
-        .child(div().flex_1())
+        .child(div().flex_1());
+    let actions = line()
+        .gap_x_3()
+        .gap_y_2()
         .child(
             control_group()
                 .child(tool(
@@ -3047,6 +3053,80 @@ fn terminal(
                     cx,
                 )),
         );
+    // Share one intrinsic-width rail: expanded options start under Record,
+    // even when labels or font metrics change. Wrap only between groups.
+    let mut rail = div()
+        .flex()
+        .flex_col()
+        .max_w_full()
+        .min_w_0()
+        .gap_2()
+        .child(actions);
+    if s.extras {
+        let (id, epoch) = (s.id, s.epoch);
+        let toggle = |act: Action, label: &'static str, checked: bool, cx: &mut Cx<'_>| {
+            Checkbox::new(format!("log-{id}-{act:?}"))
+                .label(tr(en, label))
+                .checked(checked)
+                .on_change(cx.listener(move |app, _, w, cx| {
+                    app.devices_ui.action(id, epoch, act, w, cx);
+                    cx.notify();
+                }))
+        };
+        rail = rail.child(
+            line()
+                .gap_x_3()
+                .gap_y_2()
+                .child(
+                    control_group()
+                        .child(tool(Action::Latest, "最新", false, cx).ghost())
+                        .child(selector(s, Field::Display, en, cx)),
+                )
+                .child(
+                    control_group()
+                        .child(toggle(Action::Stamp, "显示时间", s.stamp, cx))
+                        .child(toggle(Action::Scope, "仅接收", s.rx_only, cx)),
+                )
+                .child(
+                    control_group()
+                        .child(tool(
+                            Action::Wrap,
+                            if s.wrap {
+                                "换行：开"
+                            } else {
+                                "换行：关"
+                            },
+                            false,
+                            cx,
+                        ))
+                        .child(tool(
+                            Action::Follow,
+                            if s.scroll {
+                                "跟随：开"
+                            } else {
+                                "跟随：关"
+                            },
+                            false,
+                            cx,
+                        )),
+                )
+                .children((!s.hardware).then(|| {
+                    control_group()
+                        .child(tool(
+                            Action::Timeout,
+                            if s.simulate_timeout {
+                                "取消模拟超时"
+                            } else {
+                                "模拟发送超时"
+                            },
+                            !s.online,
+                            cx,
+                        ))
+                        .child(tool(Action::Lost, "模拟掉线", !s.online, cx))
+                })),
+        );
+    }
+    let bar = bar.child(rail);
     let card = || {
         col()
             .gap_0()
@@ -3100,68 +3180,6 @@ fn terminal(
                     )
                     .ghost(),
                 ),
-        );
-    }
-    if s.extras {
-        let (id, epoch) = (s.id, s.epoch);
-        let toggle = |act: Action, label: &'static str, checked: bool, cx: &mut Cx<'_>| {
-            Checkbox::new(format!("log-{id}-{act:?}"))
-                .label(tr(en, label))
-                .checked(checked)
-                .on_change(cx.listener(move |app, _, w, cx| {
-                    app.devices_ui.action(id, epoch, act, w, cx);
-                    cx.notify();
-                }))
-        };
-        page = page.child(
-            terminal_row()
-                .child(
-                    control_group()
-                        .child(tool(Action::Latest, "最新", false, cx).ghost())
-                        .child(selector(s, Field::Display, en, cx)),
-                )
-                .child(
-                    control_group()
-                        .child(toggle(Action::Stamp, "显示时间", s.stamp, cx))
-                        .child(toggle(Action::Scope, "仅接收", s.rx_only, cx)),
-                )
-                .child(
-                    control_group()
-                        .child(tool(
-                            Action::Wrap,
-                            if s.wrap {
-                                "换行：开"
-                            } else {
-                                "换行：关"
-                            },
-                            false,
-                            cx,
-                        ))
-                        .child(tool(
-                            Action::Follow,
-                            if s.scroll {
-                                "跟随：开"
-                            } else {
-                                "跟随：关"
-                            },
-                            false,
-                            cx,
-                        )),
-                )
-                .children((!s.hardware).then(|| {
-                    control_group()
-                        .child(tool(
-                            Action::Timeout,
-                            if s.simulate_timeout {
-                                "取消模拟超时"
-                            } else {
-                                "模拟发送超时"
-                            },
-                            !s.online,
-                            cx,
-                        ))
-                        .child(tool(Action::Lost, "模拟掉线", !s.online, cx))
-                })),
         );
     }
     if s.network.is_none() && (s.native_ble() || s.listener()) {
