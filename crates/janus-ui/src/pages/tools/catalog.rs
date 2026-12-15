@@ -4,8 +4,8 @@ use crate::components::app_icon::{Icon, IconId};
 use crate::ui::grid::{Columns, Grid};
 const CRC_VIOLET: usize = 3;
 const CODEC_TEAL: usize = 5;
-const JOB_MIN_WIDTH: f32 = 280.;
-const JOB_FONT_GROWTH: f32 = 8.;
+pub(super) const JOB_MIN_WIDTH: f32 = 280.;
+pub(super) const JOB_FONT_GROWTH: f32 = 8.;
 const TILE_MIN_EN: f32 = 348.;
 const TILE_MIN_ZH: f32 = 304.;
 const TILE_FONT_GROWTH: f32 = 6.;
@@ -25,7 +25,7 @@ fn glyph(tool: Tool) -> Icon {
         Codec => Icon::new(IconId::Barcode),
         Record => Icon::new(IconId::History),
         Queue => Icon::new(IconId::Queue),
-        Ota => Icon::new(IconId::Ota),
+        Ota | Goodix => Icon::new(IconId::Ota),
         Factory => Icon::new(IconId::Factory),
         Loopback => Icon::new(IconId::Loopback),
         Batch => Icon::new(IconId::Terminal),
@@ -361,7 +361,7 @@ pub(super) fn directory(
     for line in directory_order(device, hardware).chunks(columns) {
         let mut row = div().flex().flex_shrink_0().gap(px(gap));
         for &index in line {
-            let item = if index == 11 {
+            let item = if index == CATALOG.len() {
                 gateway(en, t, cx).into_any_element()
             } else {
                 tile(index, en, t, hardware, cx)
@@ -456,13 +456,14 @@ pub(super) fn local_navigation(
     })
 }
 
+const DEVICE_GATEWAY: usize = CATALOG.len();
 fn directory_order(device: bool, hardware: bool) -> &'static [usize] {
     if hardware {
-        &[0, 1, 2, 3, 4]
+        &[0, 1, 2, 3, 4, 7, 10]
     } else if device {
-        &[7, 8, 9, 5, 10, 6]
+        &[7, 10, 8, 9, 5, 11, 6]
     } else {
-        &[0, 1, 2, 3, 4, 11]
+        &[0, 1, 2, 3, 4, DEVICE_GATEWAY]
     }
 }
 #[cfg(test)]
@@ -485,9 +486,9 @@ mod layout_tests {
     }
     #[test]
     fn device_demos_are_only_available_in_mock_mode() {
-        assert_eq!(directory_order(false, true), &[0, 1, 2, 3, 4]);
+        assert_eq!(directory_order(false, true), &[0, 1, 2, 3, 4, 7, 10]);
         assert_eq!(directory_order(true, true), directory_order(false, true));
-        assert!(directory_order(false, false).contains(&11));
+        assert!(directory_order(false, false).contains(&super::CATALOG.len()));
         assert!(directory_order(true, false).contains(&7));
     }
     #[test]

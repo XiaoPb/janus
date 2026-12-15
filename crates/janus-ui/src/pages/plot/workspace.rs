@@ -31,7 +31,7 @@ mod choices;
 mod csv_dialog;
 mod csv_open;
 #[cfg(windows)]
-mod csv_picker;
+use crate::pages::file_picker::{Filter, pick};
 mod detached;
 mod detached_view;
 mod first_frame;
@@ -764,7 +764,7 @@ impl PlotWorkspace {
         let token = self.pane.preview.revision;
         let anchor = (self.pane.active, self.pane.entry);
         #[cfg(windows)]
-        let picker = csv_picker::pick(window, text);
+        let picker = pick(window, if text { Filter::Text } else { Filter::Csv });
         #[cfg(not(windows))]
         let picker = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
             files: true,

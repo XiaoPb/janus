@@ -29,6 +29,9 @@ pub(crate) fn resolve_recording_root(folder: &str, home: Option<PathBuf>) -> Opt
 
 pub(crate) mod choice;
 pub mod connect;
+#[cfg(windows)]
+#[path = "plot/workspace/csv_picker.rs"]
+mod file_picker;
 pub mod plot;
 pub mod settings;
 pub mod terminal;
@@ -60,6 +63,7 @@ pub(crate) fn workspace_width(app: &crate::JanusApp, window: &gpui_kit::Window) 
 pub struct PageContext<'a> {
     pub preferences: &'a settings::Preferences,
     pub toolbox: &'a tools::Toolbox,
+    pub(crate) devices_ui: &'a connect::DeviceWorkspace,
     pub service: &'a AppService,
     pub active: &'a DeviceTab,
     pub view: Option<&'a DeviceView>,

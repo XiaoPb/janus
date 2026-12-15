@@ -23,7 +23,14 @@ const CSV_TYPES: [COMDLG_FILTERSPEC; 1] = [COMDLG_FILTERSPEC {
     pszSpec: w!("*.csv"),
 }];
 
-pub(super) fn pick(window: &Window, text: bool) -> oneshot::Receiver<Selection> {
+#[derive(Clone, Copy)]
+pub(crate) enum Filter {
+    Csv,
+    Text,
+    Smp,
+    Goodix,
+}
+pub(crate) fn pick(window: &Window, filter: Filter) -> oneshot::Receiver<Selection> {
     let (tx, rx) = oneshot::channel();
     if let Ok(handle) = HasWindowHandle::window_handle(window)
         && let RawWindowHandle::Win32(raw) = handle.as_raw()
@@ -32,16 +39,16 @@ pub(super) fn pick(window: &Window, text: bool) -> oneshot::Receiver<Selection> 
         // A fresh STA keeps the modal message loop off GPUI's executor. On failure
         // the sender drops, using the same error path as a cancelled GPUI task.
         let _ = std::thread::Builder::new()
-            .name("csv-picker".into())
+            .name("file-picker".into())
             .spawn(move || {
-                let _ = tx.send(show(owner, text));
+                let _ = tx.send(show(owner, filter));
             });
     }
     rx
 }
 
-fn with_csv_dialog<T>(
-    text: bool,
+fn with_file_dialog<T>(
+    filter: Filter,
     use_dialog: impl FnOnce(&IFileOpenDialog) -> Result<T>,
 ) -> Result<T> {
     struct Apartment;
@@ -65,22 +72,24 @@ fn with_csv_dialog<T>(
                 | FOS_FORCEFILESYSTEM
                 | FOS_NOCHANGEDIR,
         )?;
-        if text {
-            dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
-                pszName: w!("TXT (*.txt)"),
-                pszSpec: w!("*.txt"),
-            }])?;
-        } else {
-            dialog.SetFileTypes(&CSV_TYPES)?;
-        }
+        let (name, spec, ext) = match filter {
+            Filter::Csv => (CSV_TYPES[0].pszName, CSV_TYPES[0].pszSpec, w!("csv")),
+            Filter::Text => (w!("TXT (*.txt)"), w!("*.txt"), w!("txt")),
+            Filter::Smp => (w!("SMP (*.zip)"), w!("*.zip"), w!("zip")),
+            Filter::Goodix => (w!("Goodix (*.bin;*.zip)"), w!("*.bin;*.zip"), w!("bin")),
+        };
+        dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+            pszName: name,
+            pszSpec: spec,
+        }])?;
         dialog.SetFileTypeIndex(1)?;
-        dialog.SetDefaultExtension(if text { w!("txt") } else { w!("csv") })?;
+        dialog.SetDefaultExtension(ext)?;
         use_dialog(&dialog)
     }
 }
 
-fn show(owner: isize, text: bool) -> Selection {
-    with_csv_dialog(text, |dialog| {
+fn show(owner: isize, filter: Filter) -> Selection {
+    with_file_dialog(filter, |dialog| {
         // SAFETY: We pass the GPUI owner only as a native window handle. The
         // selected path remains owned by the shell allocator until freed here.
         unsafe {
@@ -105,7 +114,7 @@ mod tests {
     #[test]
     #[ignore = "requires Windows Shell, does not open a dialog"]
     fn native_dialog_configures_csv_as_the_only_type() {
-        with_csv_dialog(false, |dialog| {
+        with_file_dialog(Filter::Csv, |dialog| {
             // SAFETY: The dialog belongs to this test's initialized apartment.
             unsafe {
                 assert_eq!(dialog.GetFileTypeIndex()?, 1);

@@ -6,6 +6,7 @@ mod jobs;
 mod labels;
 mod local;
 mod measurements;
+mod ota;
 mod results;
 mod simulation;
 use super::PageContext;
@@ -23,10 +24,7 @@ use gpui_kit::{
         Disableable,
         input::{InputEvent, InputState},
     },
-    component::{
-        button::{Button, ButtonVariants},
-        checkbox::Checkbox,
-    },
+    component::button::{Button, ButtonVariants},
     *,
 };
 use jobs::{JobApi, MockJobs, Segment};
@@ -45,12 +43,13 @@ enum Tool {
     Record,
     Queue,
     Ota,
+    Goodix,
     Factory,
     Loopback,
     Batch,
 }
 use Tool::*;
-const CATALOG: [(Tool, &str, &str); 11] = [
+const CATALOG: [(Tool, &str, &str); 12] = [
     (Hex, "HEX 转换", "UTF-8 文本与十六进制互转"),
     (Crc, "CRC 校验", "CRC-16/MODBUS · 低字节先发"),
     (Rate, "波特率计算", "时钟、有效分频与目标偏差"),
@@ -58,9 +57,10 @@ const CATALOG: [(Tool, &str, &str); 11] = [
     (Codec, "文本编解码", "UTF-8 ↔ Base64 · HEX 与二进制预览"),
     (Record, "记录与回放", "会话记录入口 · 只读虚拟源"),
     (Queue, "任务队列", "模拟进度、日志与安全取消"),
-    (Ota, "固件升级", "模拟预检 · 未接入"),
+    (Ota, "SMP / MCUmgr 升级", "SMP 固件包"),
     (Factory, "产测", "分项结果示例 · 未接入"),
     (Loopback, "回环测试", "RTT 与丢包示例 · 未接入"),
+    (Goodix, "Goodix 升级", "Goodix 双区固件"),
     (Batch, "批量命令", "有限循环预览 · 未接入"),
 ];
 impl Tool {
@@ -92,6 +92,7 @@ pub struct Toolbox {
     clock: Stopwatch,
     tick: Option<Task<()>>,
     jobs: MockJobs,
+    ota: ota::Pages,
     sim: simulation::Sim,
     segment: Option<Segment>,
     frame: Option<usize>,
@@ -99,7 +100,7 @@ pub struct Toolbox {
 impl Toolbox {
     pub(crate) fn tab_status(&self, en: bool, mock: bool) -> String {
         if self.active == Catalog
-            || (!mock && !matches!(self.active, Hex | Crc | Rate | Timer | Codec))
+            || (!mock && !matches!(self.active, Hex | Crc | Rate | Timer | Codec | Ota | Goodix))
         {
             return if en {
                 "Local tools".into()
@@ -141,7 +142,8 @@ impl Toolbox {
             "tools-codec" => Codec,
             "tools-record" => Record,
             "tools-queue" => Queue,
-            "tools-ota" => Ota,
+            "tools-ota" | "tools-ota-smp" => Ota,
+            "tools-ota-goodix" => Goodix,
             "tools-factory" => Factory,
             "tools-loopback" => Loopback,
             "tools-batch" => Batch,
@@ -315,32 +317,6 @@ fn simulation_controls(en: bool, tb: &Toolbox, t: &Tokens, cx: &mut Context<Janu
         t,
         tr("独立模拟 · 仅在此窗口推演，不发送命令或生成文件。"),
     ));
-    if tool == Ota {
-        let mut checks = div().flex().flex_wrap().gap(px(space::SM));
-        for (i, title) in [
-            tr("文件有效"),
-            tr("型号匹配"),
-            tr("协议支持"),
-            tr("供电正常"),
-            tr("MTU 达标"),
-            tr("可恢复"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            checks = checks.child(
-                Checkbox::new(("preflight", i))
-                    .label(title)
-                    .checked(tb.sim.checks[i])
-                    .on_change(cx.listener(move |app, checked: &bool, _, cx| {
-                        app.toolbox.sim.checks[i] = *checked;
-                        app.toolbox.sim.status = None;
-                        cx.notify();
-                    })),
-            );
-        }
-        panel = panel.child(checks);
-    }
     if tool == Batch {
         panel = panel.child(super::choice::choice(
             "rounds",
@@ -425,7 +401,7 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
     let mut page = div().flex().flex_col().gap(px(space::MD));
     let hardware = context.service.mode() == janus_services::ServiceMode::Hardware;
     if matches!(tb.active, Catalog | DeviceCatalog)
-        || (hardware && !matches!(tb.active, Hex | Crc | Rate | Timer | Codec))
+        || (hardware && !matches!(tb.active, Hex | Crc | Rate | Timer | Codec | Ota | Goodix))
     {
         return catalog::directory(
             tb.active == DeviceCatalog && !hardware,
@@ -447,7 +423,12 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
             .flex_wrap()
             .items_center()
             .child(
-                if matches!(tb.active, Ota | Factory | Loopback | Record | Queue | Batch) {
+                if !hardware
+                    && matches!(
+                        tb.active,
+                        Ota | Goodix | Factory | Loopback | Record | Queue | Batch
+                    )
+                {
                     go(
                         "back-tools",
                         0,
@@ -674,25 +655,10 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
         Batch => {
             body = measurements::batch(t, en).child(simulation_controls(en, tb, t, cx));
         }
-        Ota => {
-            let entries: &[(&str, &str)] = &[
-                (tr("目标"), tr("模拟板 01")),
-                (tr("样本固件"), tr("demo.bin · 测试板 A")),
-                (tr("模拟协议 / MTU"), tr("示例通道 · 247")),
-                (tr("模拟供电 / 恢复"), tr("USB · 支持回退")),
-                (
-                    tr("预检"),
-                    if tb.sim.eligible(Ota) {
-                        tr("通过 · 仅允许模拟")
-                    } else {
-                        tr("请逐项确认下方条件")
-                    },
-                ),
-            ];
-            for &(k, v) in entries {
-                body = body.child(kv_row(t, k, v));
-            }
-            body = body.child(simulation_controls(en, tb, t, cx));
+        Ota | Goodix => {
+            return page
+                .child(ota::view(context, area, *t, cx))
+                .into_any_element();
         }
         Catalog | DeviceCatalog => {}
     }

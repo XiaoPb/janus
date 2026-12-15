@@ -4,6 +4,10 @@ pub(super) fn label(en: bool, key: &'static str) -> &'static str {
         return key;
     }
     match key {
+        "SMP / MCUmgr 升级" => "SMP / MCUmgr upgrade",
+        "Goodix 升级" => "Goodix upgrade",
+        "SMP 固件包" => "SMP package",
+        "Goodix 双区固件" => "Goodix dual-bank firmware",
         "HEX 转换" => "HEX converter",
         "UTF-8 文本与十六进制互转" => "Convert between UTF-8 text and hex bytes",
         "CRC 校验" => "CRC checksum",

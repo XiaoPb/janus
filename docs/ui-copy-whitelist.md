@@ -24,3 +24,4 @@
 - Toolbox: 选择记录会话 / Choose a recording session; 返回工具箱 / Back to tools.
 - BLE 扫描：扫描时长 / Scan duration；停止扫描 / Stop scan；当前时长及发现设备的实际数量。
 - 存储：存储根目录 / Storage root；选择 / Choose；选择存储根目录 / Choose storage root；无法选择目录 / Could not choose the folder；数据目录 / Data folder；日志目录 / Log folder；应用日志目录 / Application log folder；应用日志级别 / Application log level；等级 Off / Error / Warn / Info / Debug / Trace；打开 / Open；应用日志无法写入 / Cannot write application logs；无法打开目录 / Could not open the folder。
+- OTA：SMP / MCUmgr 升级、Goodix 升级、固件、选择固件、读取中、BLE 设备、协议、升级、仅离线检查、设备、扫描与连接、镜像大小、目标板、固件版本、SHA-256；实际包格式、文件名、元数据、协议模式和已发现的会话；固件读取失败、固件过大、固件包格式错误、存在多个可用镜像、镜像无效、校验失败、协议错误。显式 Mock 专用：模拟升级、模拟完成、模拟已取消、取消、实际传输字节计数。支持对应英文。

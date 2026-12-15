@@ -977,6 +977,7 @@ impl JanusApp {
         let context = pages::PageContext {
             preferences: &self.preferences,
             toolbox: &self.toolbox,
+            devices_ui: &self.devices_ui,
             service: &self.service,
             active: self.active_device(),
             view: self.views.get(&self.active_device().device_id),
@@ -1226,7 +1227,8 @@ pub fn run() {
     let gh_smoke = real_gh_plot() || real_gh_smoke();
     let live_smoke = gh_smoke || std::env::args().any(|arg| arg == "--smoke-hardware");
     let focused_smoke = std::env::args().any(|arg| arg == "--smoke-plot-terminal");
-    let smoke = focused_smoke || std::env::args().any(|arg| arg == "--smoke-mock");
+    let ota_smoke = std::env::args().any(|arg| arg == "--smoke-ota");
+    let smoke = ota_smoke || focused_smoke || std::env::args().any(|arg| arg == "--smoke-mock");
     let parity = std::env::args().find_map(|arg| arg.strip_prefix("--parity=").map(str::to_owned));
     if parity
         .as_deref()
@@ -1592,6 +1594,38 @@ pub fn run() {
                         std::process::exit(2);
                     }
                 }
+                if ota_smoke {
+                    cx.update(|cx| {
+                        assert!(app.read(cx).is_mock());
+                        handle.update(cx, |_, window, cx| {
+                            if let Some((language, mode)) = variant {
+                                app.update(cx, |model, cx| {
+                                    model.set_language_choice(language, cx);
+                                    model.set_theme_mode(mode, cx);
+                                });
+                            }
+                                let previous=app.read(cx).route;
+                                for (scene, expected) in [("tools-ota-smp","SMP / MCUmgr upgrade"),("tools-ota-goodix","Goodix upgrade")] {
+                                    app.update(cx,|model,cx|{
+                                        model.goto(Route::Tools);
+                                        assert!(model.toolbox.stage_scene(scene,window,cx));
+                                        assert_eq!(model.toolbox.tab_status(true,true),expected);
+                                    });
+                                    window.refresh();
+                                    window.draw(cx).clear(cx);
+                                }
+                                app.update(cx,|model,cx|{
+                                    assert!(model.toolbox.stage_scene("tools",window,cx));
+                                    model.goto(previous);
+                                });
+                                window.refresh();
+                                window.draw(cx).clear(cx);
+                                eprintln!("JANUS_OTA_PAGES_OK smp goodix");
+                        }).expect("hidden OTA pages");
+                        cx.quit();
+                    });
+                    return;
+                }
                 if smoke {
                     #[cfg(windows)]
                     if std::env::var("JANUS_SMOKE_AX").as_deref() == Ok("1") {
@@ -1696,7 +1730,7 @@ pub fn run() {
                                     });
                                 }
                                 if route == Route::Tools {
-                                    for index in 0..11 {
+                                    for index in 0..12 {
                                         handle.update(cx, |_, window, cx| {
                                             app.update(cx, |model, cx| {
                                                 assert!(model.toolbox.smoke_select_tool(index, window, cx));
@@ -1725,7 +1759,7 @@ pub fn run() {
                                 }
                             }
                         }
-                        assert_eq!(draws, 78);
+                        assert_eq!(draws, 80);
                         handle.update(cx, |_, window, cx| {
                             app.update(cx, |model, cx| model.smoke_repeat_navigation(window, cx));
                         }).expect("repeat continues across navigation");

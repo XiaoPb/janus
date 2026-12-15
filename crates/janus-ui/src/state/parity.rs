@@ -48,8 +48,8 @@ fn fixture(id: &str) -> Option<Fixture> {
             })
         }
         "tools-hex" | "tools-crc" | "tools-baud" | "tools-timer" | "tools-codec"
-        | "tools-record" | "tools-queue" | "tools-ota" | "tools-factory" | "tools-loopback"
-        | "tools-batch" | "tools-device" => Tool,
+        | "tools-record" | "tools-queue" | "tools-ota" | "tools-ota-smp" | "tools-ota-goodix"
+        | "tools-factory" | "tools-loopback" | "tools-batch" | "tools-device" => Tool,
         "settings-language" => Setting(1),
         "settings-terminal" => Setting(2),
         "settings-serial" => Setting(3),

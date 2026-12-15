@@ -5,6 +5,13 @@ fn main() {
         return;
     }
 
+    // Native GPUI event dispatch can reenter layout on this thread; the
+    // MSVC default 1 MiB reserve is too small for some terminal interactions.
+    // Reserve address space only; keep the linker default initial commit.
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bin=janus-ui=/STACK:8388608");
+    }
+
     println!("cargo:rerun-if-changed=janus.rc");
     println!("cargo:rerun-if-changed=../../assets/icons/app_icon.ico");
 
