@@ -1225,7 +1225,11 @@ pub fn run() {
     let live_smoke = gh_smoke || std::env::args().any(|arg| arg == "--smoke-hardware");
     let focused_smoke = std::env::args().any(|arg| arg == "--smoke-plot-terminal");
     let ota_smoke = std::env::args().any(|arg| arg == "--smoke-ota");
-    let smoke = ota_smoke || focused_smoke || std::env::args().any(|arg| arg == "--smoke-mock");
+    let automation_smoke = std::env::args().any(|arg| arg == "--smoke-automation");
+    let smoke = ota_smoke
+        || automation_smoke
+        || focused_smoke
+        || std::env::args().any(|arg| arg == "--smoke-mock");
     let parity = std::env::args().find_map(|arg| arg.strip_prefix("--parity=").map(str::to_owned));
     if parity
         .as_deref()
@@ -1590,6 +1594,39 @@ pub fn run() {
                     if !ok {
                         std::process::exit(2);
                     }
+                }
+                if automation_smoke {
+                    cx.update(|cx| {
+                        assert!(app.read(cx).is_mock());
+                        handle.update(cx, |_, window, cx| {
+                            app.update(cx, |model, cx| {
+                                model.layout_probe = Some(state::layout::LayoutProbe::new(width, height));
+                                if let Some((language, mode)) = variant {
+                                    model.set_language_choice(language, cx);
+                                    model.set_theme_mode(mode, cx);
+                                }
+                                model.goto(Route::Tools);
+                            });
+                            let mut tab = None;
+                            for section in [0, 1, 2, 3, 0] {
+                                app.update(cx, |model, cx| {
+                                    model.toolbox.smoke_automation(section, window, cx);
+                                    let tabs = model.tabs();
+                                    assert_eq!(tabs.items.len(), 1, "only one automatic workspace tab");
+                                    let current = tabs.selected.expect("automation tab is active");
+                                    assert_eq!(*tab.get_or_insert(current), current, "refocus existing tab");
+                                });
+                                window.refresh();
+                                window.draw(cx).clear(cx);
+                            }
+                        }).expect("hidden automation workspace");
+                    });
+                    Box::pin(session_windows::smoke_automation_tab(&app, handle, cx)).await;
+                    cx.update(|cx| {
+                        eprintln!("JANUS_AUTOMATION_UI_OK periodic library reply one_tab tearoff redock");
+                        cx.quit();
+                    });
+                    return;
                 }
                 if ota_smoke {
                     cx.update(|cx| {

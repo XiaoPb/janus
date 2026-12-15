@@ -572,6 +572,31 @@ pub(super) async fn smoke_tools(
     eprintln!("JANUS_TOOL_TABS_OK separate reuse close redock");
 }
 
+pub(super) async fn smoke_automation_tab(
+    app: &Entity<JanusApp>,
+    primary: AnyWindowHandle,
+    cx: &mut gpui_kit::AsyncApp,
+) {
+    let (tab, child) = smoke_drag(app, primary, cx, Route::Tools).await;
+    cx.update(|cx| {
+        child
+            .update(cx, |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .expect("draw the detached automation tool");
+        let main = app.read(cx);
+        assert!(main.tabs().items.is_empty());
+        assert!(main.session_windows.away(Route::Tools, tab.1));
+    });
+    smoke_redock(app, cx, tab, child).await;
+    cx.update(|cx| {
+        let main = app.read(cx);
+        assert_eq!(main.tabs().items.len(), 1);
+        assert!(main.tabs().items.iter().any(|(id, _)| *id == tab.1));
+    });
+}
+
 async fn smoke_redock(
     app: &Entity<JanusApp>,
     cx: &mut gpui_kit::AsyncApp,
