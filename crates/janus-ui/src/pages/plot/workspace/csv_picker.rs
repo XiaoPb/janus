@@ -23,7 +23,7 @@ const CSV_TYPES: [COMDLG_FILTERSPEC; 1] = [COMDLG_FILTERSPEC {
     pszSpec: w!("*.csv"),
 }];
 
-pub(super) fn pick(window: &Window) -> oneshot::Receiver<Selection> {
+pub(super) fn pick(window: &Window, text: bool) -> oneshot::Receiver<Selection> {
     let (tx, rx) = oneshot::channel();
     if let Ok(handle) = HasWindowHandle::window_handle(window)
         && let RawWindowHandle::Win32(raw) = handle.as_raw()
@@ -34,13 +34,16 @@ pub(super) fn pick(window: &Window) -> oneshot::Receiver<Selection> {
         let _ = std::thread::Builder::new()
             .name("csv-picker".into())
             .spawn(move || {
-                let _ = tx.send(show(owner));
+                let _ = tx.send(show(owner, text));
             });
     }
     rx
 }
 
-fn with_csv_dialog<T>(use_dialog: impl FnOnce(&IFileOpenDialog) -> Result<T>) -> Result<T> {
+fn with_csv_dialog<T>(
+    text: bool,
+    use_dialog: impl FnOnce(&IFileOpenDialog) -> Result<T>,
+) -> Result<T> {
     struct Apartment;
     impl Drop for Apartment {
         fn drop(&mut self) {
@@ -62,15 +65,22 @@ fn with_csv_dialog<T>(use_dialog: impl FnOnce(&IFileOpenDialog) -> Result<T>) ->
                 | FOS_FORCEFILESYSTEM
                 | FOS_NOCHANGEDIR,
         )?;
-        dialog.SetFileTypes(&CSV_TYPES)?;
+        if text {
+            dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+                pszName: w!("TXT (*.txt)"),
+                pszSpec: w!("*.txt"),
+            }])?;
+        } else {
+            dialog.SetFileTypes(&CSV_TYPES)?;
+        }
         dialog.SetFileTypeIndex(1)?;
-        dialog.SetDefaultExtension(w!("csv"))?;
+        dialog.SetDefaultExtension(if text { w!("txt") } else { w!("csv") })?;
         use_dialog(&dialog)
     }
 }
 
-fn show(owner: isize) -> Selection {
-    with_csv_dialog(|dialog| {
+fn show(owner: isize, text: bool) -> Selection {
+    with_csv_dialog(text, |dialog| {
         // SAFETY: We pass the GPUI owner only as a native window handle. The
         // selected path remains owned by the shell allocator until freed here.
         unsafe {
@@ -95,7 +105,7 @@ mod tests {
     #[test]
     #[ignore = "requires Windows Shell, does not open a dialog"]
     fn native_dialog_configures_csv_as_the_only_type() {
-        with_csv_dialog(|dialog| {
+        with_csv_dialog(false, |dialog| {
             // SAFETY: The dialog belongs to this test's initialized apartment.
             unsafe {
                 assert_eq!(dialog.GetFileTypeIndex()?, 1);

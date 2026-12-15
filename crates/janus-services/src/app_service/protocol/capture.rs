@@ -102,7 +102,13 @@ impl AppService {
         }
         let stream = self.checked_stream(binding)?;
         // The binding already skips its previous partial line when needed.
-        let partial = stream.partial && !stream.skip_tail;
+        let partial = match &stream.codec {
+            Session::Structured(codec) => match codec.as_ref() {
+                janus_protocols::session::StructuredDecoder::Wave(wave) => wave.partial(),
+                _ => stream.partial && !stream.skip_tail,
+            },
+            _ => stream.partial && !stream.skip_tail,
+        };
         let (sink, monitor) = Sink::start_simple(root, binding, display_name, partial)
             .map_err(|e| Error::Operation(format!("CSV start failed: {:?}", e.kind())))?;
         self.checked_stream(binding)?.history.csv = Some(sink);

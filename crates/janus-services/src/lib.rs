@@ -41,9 +41,11 @@ pub use settings::{Language, SettingsStore, ThemeMode, WindowBounds};
 
 mod csv_preview;
 pub mod csv_replay;
+mod wave_table;
 pub use csv_preview::{
     MAX_CSV_PREVIEW_BYTES, MAX_PLOT_CSV_BYTES, read_csv_preview, read_plot_csv, write_plot_export,
 };
+pub use wave_table::{WaveTable, read_wave_text};
 pub mod protocol_mock;
 pub mod recording;
 
@@ -71,5 +73,6 @@ mod protocol_profiles;
 pub use protocol_profiles::{list_protocol_profiles, load_protocol_profile, save_protocol_profile};
 
 pub mod protocol_csv;
+pub use janus_protocols::waveform::supported as is_waveform;
 pub use janus_protocols::{command_schema, function_mask, profile, simple_schema};
 pub use protocol_csv::ProtocolCsvStatus;

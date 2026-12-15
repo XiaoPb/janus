@@ -143,7 +143,11 @@ pub(super) fn render(
             form.title.as_str()
         }))
         .child(fields(form, &d.pattern, &d.mapping, lang, t));
-    let sample = w("样本行", "Sample line");
+    let sample = if matches!(b.protocol.id, "justfloat" | "wave-binary") {
+        "HEX"
+    } else {
+        w("样本行", "Sample line")
+    };
     let mut actions = row()
         .flex_wrap()
         .child(labeled(
@@ -187,7 +191,13 @@ pub(super) fn render(
     }
     if let Ok(s) = app.service.protocol_snapshot(b, 0) {
         let fields = route_fields(&s);
-        let selected = d.field.clone().filter(|f| fields.contains(f));
+        let selected = d.field.clone().filter(|f| fields.contains(f)).or_else(|| {
+            if janus_services::is_waveform(b.protocol.id) {
+                fields.first().cloned()
+            } else {
+                None
+            }
+        });
         let name = tab.title.clone();
         if !fields.is_empty() {
             let chooser = select(
@@ -234,6 +244,10 @@ mod tests {
     #[test]
     fn defaults_preview_all_registered_forms() {
         for (id, sample) in [
+            ("wave-text", "42"),
+            ("wave-regex", "T=42C"),
+            ("wave-binary", "2A 00 00 00 00 00 00 00 00 00"),
+            ("justfloat", "00 00 80 7F 00 00 28 42 00 00 80 7F"),
             ("plain-text", "abc"),
             ("line-delimited", "42"),
             ("line-regex", "42"),

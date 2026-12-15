@@ -755,13 +755,16 @@ impl PlotWorkspace {
     }
 
     pub(crate) fn choose_csv(&mut self, window: &Window, cx: &mut Cx<'_>) {
+        self.choose_source(false, window, cx)
+    }
+    fn choose_source(&mut self, text: bool, window: &Window, cx: &mut Cx<'_>) {
         if self.pane.pending {
             return;
         }
         let token = self.pane.preview.revision;
         let anchor = (self.pane.active, self.pane.entry);
         #[cfg(windows)]
-        let picker = csv_picker::pick(window);
+        let picker = csv_picker::pick(window, text);
         #[cfg(not(windows))]
         let picker = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
             files: true,
@@ -772,6 +775,20 @@ impl PlotWorkspace {
         self.pane.pending = true;
         cx.spawn_in(window, async move |this, cx| {
             let selection = picker.await;
+            let wave = if text
+                && let Ok(Ok(Some(paths))) = &selection
+                && let Some(path) = paths.first().cloned()
+            {
+                Some(
+                    cx.background_spawn(async move {
+                        janus_services::read_wave_text(&path)
+                            .map(|table| hardware::wave_data(&table))
+                    })
+                    .await,
+                )
+            } else {
+                None
+            };
             let _ = this.update_in(cx, |app, window, cx| {
                 pane::apply(app, window, cx, |app, window, cx| {
                     let w = &mut app.plot_workspace;
@@ -787,7 +804,34 @@ impl PlotWorkspace {
                     match selection {
                         Ok(Ok(Some(paths))) => {
                             if let Some(path) = paths.into_iter().next() {
-                                w.reopen(path, window, cx);
+                                if let Some(result) = wave {
+                                    if let Some(id) = w.open_csv_tab(&path) {
+                                        w.navigate_to(id);
+                                    } else {
+                                        let title = path
+                                            .file_name()
+                                            .unwrap_or_default()
+                                            .to_string_lossy()
+                                            .into_owned();
+                                        match result.and_then(|data| {
+                                            w.csv.insert(title, data).map_err(str::to_owned)
+                                        }) {
+                                            Ok(id) => {
+                                                if let Some((_, doc)) = w.csv.documents.get_mut(&id)
+                                                {
+                                                    w.defaults.apply(doc);
+                                                }
+                                                w.origins.insert(id, path);
+                                                w.select_tab(id);
+                                            }
+                                            Err(err) => {
+                                                w.pane.preview.error = Some(CsvIssue::Message(err));
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    w.reopen(path, window, cx);
+                                }
                             }
                         }
                         Ok(Ok(None)) => {}
@@ -1913,7 +1957,17 @@ fn csv_file_button(en: bool, reselect: bool, cx: &mut Cx<'_>) -> Button {
 }
 
 fn csv_source_card(t: Tokens, en: bool, cx: &mut Cx<'_>) -> gpui_kit::Div {
-    card(t).child(row().child(csv_file_button(en, false, cx).primary()))
+    card(t).child(
+        row().child(csv_file_button(en, false, cx).primary()).child(
+            button(
+                "open-txt",
+                if en { "Open TXT" } else { "打开 TXT" },
+                cx,
+                |w, window, cx| w.choose_source(true, window, cx),
+            )
+            .outline(),
+        ),
+    )
 }
 
 fn csv_field_spans(width: f32) -> [usize; 4] {

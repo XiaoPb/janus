@@ -1,4 +1,4 @@
-//! Built-in receive-only text form descriptors. No paths, scripts or TX templates.
+//! Built-in receive-only form descriptors. No paths, scripts or TX templates.
 use crate::{
     CodecError::{self, InvalidField, UnknownProtocol},
     json_lines::JsonLines,
@@ -41,6 +41,10 @@ fn load(yaml: &str) -> Option<Vec<Form>> {
     let mut seen = std::collections::BTreeSet::new();
     for form in &forms {
         let (name, limits): (_, &[usize]) = match form.id.as_str() {
+            "wave-text" => ("WaveText", &[]),
+            "wave-regex" => ("WaveRegex", &[4096]),
+            "justfloat" => ("JustFloat", &[]),
+            "wave-binary" => ("WaveBinary", &[256, 64]),
             "plain-text" => ("PlainText", &[]),
             "line-delimited" => ("Delimited", &[16, 4096]),
             "line-regex" => ("Regex", &[4096, 4096]),
@@ -69,7 +73,7 @@ fn load(yaml: &str) -> Option<Vec<Form>> {
             }
         }
     }
-    (forms.len() == 4).then_some(forms)
+    (forms.len() == 8).then_some(forms)
 }
 pub fn builtin(id: &str) -> Option<&'static Form> {
     static CACHE: OnceLock<Option<Vec<Form>>> = OnceLock::new();
@@ -84,7 +88,20 @@ pub fn builtin(id: &str) -> Option<&'static Form> {
 /// and regex groups start at one. Plain text has no draft fields.
 pub fn parse(id: &str, pattern: &str, mapping: &str) -> Result<Rule, CodecError> {
     let form = builtin(id).ok_or(UnknownProtocol)?;
-    if id == "plain-text" {
+    if matches!(id, "wave-regex" | "wave-binary") {
+        crate::waveform::Decoder::new(id, pattern, mapping)?;
+        return Ok(Rule::Line(if id == "wave-regex" {
+            LineRule::WaveRegex {
+                pattern: pattern.into(),
+            }
+        } else {
+            LineRule::WaveBinary {
+                layout: pattern.into(),
+                sync: mapping.into(),
+            }
+        }));
+    }
+    if form.fields.is_empty() {
         return if pattern.is_empty() && mapping.is_empty() {
             Ok(Rule::Plain)
         } else {
@@ -162,7 +179,16 @@ mod tests {
     use super::*;
     #[test]
     fn all_forms_open_registered_decoders() {
-        for id in ["plain-text", "line-delimited", "line-regex", "json-lines"] {
+        for id in [
+            "wave-text",
+            "wave-regex",
+            "justfloat",
+            "wave-binary",
+            "plain-text",
+            "line-delimited",
+            "line-regex",
+            "json-lines",
+        ] {
             let form = builtin(id).unwrap();
             let draft = |idx: usize| form.fields.get(idx).map_or("", |f| f.default.as_str());
             match parse(id, draft(0), draft(1)).unwrap() {

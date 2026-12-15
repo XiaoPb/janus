@@ -290,6 +290,7 @@ pub(super) fn reserve_named(
                 .filter(|form| form.function == function_key)
                 .ok_or_else(|| invalid("unknown CSV protocol or group"))?;
             let label = match id {
+                "wave-text" | "wave-regex" | "wave-binary" | "justfloat" => form.function.as_str(),
                 "plain-text" => "Plain-text",
                 "line-delimited" => "Delimited",
                 "line-regex" => "Regex",

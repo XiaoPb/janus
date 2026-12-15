@@ -12,6 +12,8 @@ fn editor_values(config: &ProtocolConfig) -> Option<(String, String)> {
         return Some(defaults(&config.id));
     };
     let (pattern, fields) = match line {
+        LineRule::WaveRegex { pattern } => return Some((pattern.clone(), String::new())),
+        LineRule::WaveBinary { layout, sync } => return Some((layout.clone(), sync.clone())),
         LineRule::Delimited { delimiter, fields } => (
             if delimiter == "\t" {
                 r"\t".into()

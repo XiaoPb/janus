@@ -10,18 +10,80 @@ struct Feed {
     route: String,
     cursor: u64,
     series: ChannelSeries,
+    wave: janus_services::WaveTable,
     stale: bool,
 }
+pub(super) fn wave_data(table: &janus_services::WaveTable) -> Dataset {
+    let mut values = (0..table.names.len())
+        .map(|_| Vec::with_capacity(table.rows.len()))
+        .collect::<Vec<_>>();
+    let mut x = Vec::with_capacity(table.rows.len());
+    let mut blank_cells = 0;
+    for (frame, row) in &table.rows {
+        x.push(*frame as i64);
+        for (i, col) in values.iter_mut().enumerate() {
+            let v = row.get(i).copied().flatten();
+            blank_cells += usize::from(v.is_none());
+            col.push(v)
+        }
+    }
+    Dataset {
+        axis: Axis::Regular { hz: 25. },
+        x,
+        names: table.names.clone(),
+        values,
+        blank_cells,
+        na_cells: 0,
+    }
+}
 impl Feed {
+    fn cached(&self) -> usize {
+        if janus_services::is_waveform(self.binding.protocol.id) {
+            self.wave.rows.len()
+        } else {
+            self.series.len()
+        }
+    }
+    fn samples(&self) -> u64 {
+        if janus_services::is_waveform(self.binding.protocol.id) {
+            self.cursor
+        } else {
+            self.series.samples()
+        }
+    }
+
+    fn data(&self, name: &str) -> Dataset {
+        if janus_services::is_waveform(self.binding.protocol.id) {
+            wave_data(&self.wave)
+        } else {
+            snapshot(name, &self.series)
+        }
+    }
     fn consume(&mut self, s: ProtocolSnapshot, field: &str) {
         if self.stale || s.binding != self.binding || s.cursor < self.cursor {
             return;
         }
         if s.dropped > 0 {
             self.series.clear();
+            self.wave.rows.clear();
         }
         for r in s.records {
             if r.route != self.route || r.seq <= self.cursor {
+                continue;
+            }
+            if janus_services::is_waveform(self.binding.protocol.id) {
+                // Track one counter tick per complete row, not per channel or transport read.
+                if self.wave.names.is_empty() && !field.is_empty() {
+                    self.wave.names.push(field.to_owned())
+                }
+                if r.fields.is_empty() {
+                    continue;
+                }
+
+                if self.wave.rows.len() >= 8192 {
+                    self.wave.rows.pop_front();
+                }
+                self.wave.push(r.seq, r.fields);
                 continue;
             }
             for (k, v) in r.fields {
@@ -87,7 +149,7 @@ impl Binding {
         // Protocol snapshots may contain other fields/routes: count only the
         // selected numeric stream, never the global record sequence.
         let (cached, total) = match &self.feed {
-            Some(feed) => (feed.series.len(), feed.series.samples()),
+            Some(feed) => (feed.cached(), feed.samples()),
             None => (doc.queued.as_ref().unwrap_or(&doc.data).x.len(), self.seen),
         };
         // Generic protocol snapshots contain only retained history plus subsequent
@@ -139,10 +201,11 @@ impl JanusApp {
             route,
             cursor: 0,
             series: ChannelSeries::new(0),
+            wave: Default::default(),
             stale: false,
         };
         feed.consume(s, &name);
-        if feed.series.is_empty() {
+        if feed.cached() == 0 {
             return;
         }
         let w = &mut self.plot_workspace;
@@ -183,13 +246,13 @@ impl JanusApp {
             return;
         }
         if (self.route != crate::Route::Plot && !w.dock.away(LIVE_TAB))
-            || feed.series.is_empty()
-            || src.seen == feed.series.samples()
+            || feed.cached() == 0
+            || src.seen == feed.samples()
         {
             return;
         }
         if let Some(doc) = w.live.as_mut() {
-            let data = snapshot(&src.name, &feed.series);
+            let data = feed.data(&src.name);
             if doc.paused {
                 doc.queued = Some(data);
             } else {
@@ -198,13 +261,13 @@ impl JanusApp {
                     doc.latest();
                 }
             }
-            src.seen = feed.series.samples();
+            src.seen = feed.samples();
         } else {
-            let mut doc = Document::build(snapshot(&src.name, &feed.series));
+            let mut doc = Document::build(feed.data(&src.name));
             doc.uart = true;
             w.defaults.apply(&mut doc);
             doc.latest();
-            src.seen = feed.series.samples();
+            src.seen = feed.samples();
             w.live = Some(doc);
             w.select_tab(LIVE_TAB);
         }
@@ -495,6 +558,7 @@ mod tests {
             route: s.records[0].route.clone(),
             cursor: 0,
             series: ChannelSeries::new(0),
+            wave: Default::default(),
             stale: false,
         };
         f.consume(s.clone(), "a");
@@ -521,6 +585,33 @@ mod tests {
         gap.records[0].route.clone_from(&f.route);
         f.consume(gap, "a");
         assert_eq!((f.series.len(), f.series.samples()), (1, 1));
+    }
+    #[test]
+    fn sparse_wave_rows_are_aligned_and_survive_new_channels() {
+        let s = janus_services::preview_protocol(
+            janus_services::ProtocolConfig {
+                id: "wave-text".into(),
+                version: 1,
+                line: None,
+            },
+            b"a:1,b:2\rb:5,c:8\na:7\n",
+        )
+        .unwrap();
+        let mut feed = Feed {
+            binding: s.binding,
+            route: s.records[0].route.clone(),
+            cursor: 0,
+            series: ChannelSeries::new(0),
+            wave: Default::default(),
+            stale: false,
+        };
+        feed.consume(s, "a");
+        let data = feed.data("a");
+        assert_eq!(data.x, [1, 2, 3]);
+        assert_eq!(data.names, ["a", "b", "c"]);
+        assert_eq!(data.values[0], [Some(1.), None, Some(7.)]);
+        assert_eq!(data.values[2], [None, Some(8.), None]);
+        assert_eq!(data.blank_cells, 4);
     }
     #[test]
     fn uart_dataset_preserves_duplicate_read_timestamps_and_alignment() {

@@ -196,6 +196,7 @@ impl RenderOnce for Picker {
                 && selection.iter().filter(|id| new_tabs.contains(id)).count() <= free
         } else {
             matches!(selection.as_slice(), [Value::Field(_)])
+                || (janus_services::is_waveform(source.binding.protocol.id) && !empty)
         };
         let can_all = !empty && new_tabs.len() <= free;
         let all = app.clone();
@@ -253,7 +254,18 @@ impl RenderOnce for Picker {
                                     app.open_plot_groups(b, requested, cx);
                                 }
                             } else if app.plot_workspace.live.is_none()
-                                && let [Value::Field(field)] = selection.as_slice()
+                                && let Some(Value::Field(field)) =
+                                    selection.first().cloned().or_else(|| {
+                                        janus_services::is_waveform(b.protocol.id)
+                                            .then(|| {
+                                                source
+                                                    .fields(app)
+                                                    .into_iter()
+                                                    .next()
+                                                    .map(Value::Field)
+                                            })
+                                            .flatten()
+                                    })
                                 && let Some(port) = source.name(app)
                             {
                                 app.open_protocol_plot(

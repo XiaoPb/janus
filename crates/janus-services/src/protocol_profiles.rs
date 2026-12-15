@@ -34,6 +34,13 @@ struct Draft {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind", deny_unknown_fields)]
 enum Rule {
+    WaveRegex {
+        pattern: String,
+    },
+    WaveBinary {
+        layout: String,
+        sync: String,
+    },
     Delimited {
         delimiter: String,
         fields: Vec<Field>,
@@ -88,6 +95,13 @@ fn decode(fields: &[Field]) -> Vec<LineField> {
 impl Draft {
     fn config(&self) -> ProtocolConfig {
         let line = self.line.as_ref().map(|rule| match rule {
+            Rule::WaveRegex { pattern } => LineRule::WaveRegex {
+                pattern: pattern.clone(),
+            },
+            Rule::WaveBinary { layout, sync } => LineRule::WaveBinary {
+                layout: layout.clone(),
+                sync: sync.clone(),
+            },
             Rule::Delimited { delimiter, fields } => LineRule::Delimited {
                 delimiter: delimiter.clone(),
                 fields: decode(fields),
@@ -197,6 +211,13 @@ pub fn save_protocol_profile(
         return Err(invalid());
     }
     let line = config.line.as_ref().map(|r| match r {
+        LineRule::WaveRegex { pattern } => Rule::WaveRegex {
+            pattern: pattern.clone(),
+        },
+        LineRule::WaveBinary { layout, sync } => Rule::WaveBinary {
+            layout: layout.clone(),
+            sync: sync.clone(),
+        },
         LineRule::Delimited { delimiter, fields } => Rule::Delimited {
             delimiter: delimiter.clone(),
             fields: encode(fields),

@@ -300,11 +300,17 @@ impl Sink {
         self.enqueue(row, 0);
     }
 
+    pub fn skip_partial_wave(&mut self, partial: bool) {
+        self.simple_skip_tail = partial;
+    }
     pub fn offer(&mut self, event: &StructuredEvent, ms: u64) {
         if self.tx.is_none() {
             return;
         }
         let Some(profile) = &self.profile else {
+            if std::mem::take(&mut self.simple_skip_tail) {
+                return;
+            }
             if let StructuredEvent::Line { fields, text } = event {
                 for (k, v) in fields {
                     self.offer_numbers(ms, k, *v);

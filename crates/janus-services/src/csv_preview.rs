@@ -30,15 +30,18 @@ fn local_absolute_path(path: &Path) -> bool {
 }
 
 pub(super) fn open_csv(path: &Path) -> Result<File, String> {
+    open_local(path, "csv")
+}
+pub(super) fn open_local(path: &Path, extension: &str) -> Result<File, String> {
     if !local_absolute_path(path) {
         return Err("Select an absolute local CSV file.".into());
     }
     if path
         .extension()
         .and_then(|x| x.to_str())
-        .is_none_or(|x| !x.eq_ignore_ascii_case("csv"))
+        .is_none_or(|x| !x.eq_ignore_ascii_case(extension))
     {
-        return Err("Select a file with the .csv extension.".into());
+        return Err(format!("Select a file with the .{extension} extension."));
     }
     let resolved =
         fs::canonicalize(path).map_err(|_| "Could not resolve the selected CSV file.")?;

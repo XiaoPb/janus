@@ -28,3 +28,31 @@
   fields:
     - { id: pattern, label: JSON 指针, label_en: JSON Pointer, default: '/value', max_bytes: 1024 }
     - { id: mapping, label: 数值通道, label_en: Numeric channel, default: value, max_bytes: 128 }
+
+- id: wave-text
+  version: 1
+  title: 波形文本
+  title_en: Wave Text
+  function: WaveText
+  fields: []
+- id: wave-regex
+  version: 1
+  title: 波形正则
+  title_en: Wave Regex
+  function: WaveRegex
+  fields:
+    - { id: pattern, label: 正则表达式, label_en: Regular expression, default: '-?\d+\.?\d*', max_bytes: 4096 }
+- id: justfloat
+  version: 1
+  title: JustFloat
+  title_en: JustFloat
+  function: JustFloat
+  fields: []
+- id: wave-binary
+  version: 1
+  title: 二进制波形
+  title_en: Wave Binary
+  function: WaveBinary
+  fields:
+    - { id: pattern, label: 记录格式, label_en: Record layout, default: '<hhHf', max_bytes: 256 }
+    - { id: mapping, label: 同步头, label_en: Sync bytes, default: '', max_bytes: 64 }

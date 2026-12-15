@@ -18,6 +18,7 @@ pub mod json_lines;
 pub mod line_rules;
 pub mod rpc;
 pub mod session;
+pub mod waveform;
 
 pub mod capabilities;
 pub mod command_schema;

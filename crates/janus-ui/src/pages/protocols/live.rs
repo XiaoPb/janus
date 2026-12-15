@@ -20,10 +20,16 @@ fn defaults(id: &str) -> (String, String) {
     let Some(form) = simple_schema::builtin(id) else {
         return Default::default();
     };
-    let [pattern, mapping] = form.fields.as_slice() else {
+    let Some(pattern) = form.fields.first() else {
         return Default::default();
     };
-    (pattern.default.clone(), mapping.default.clone())
+    (
+        pattern.default.clone(),
+        form.fields
+            .get(1)
+            .map(|f| f.default.clone())
+            .unwrap_or_default(),
+    )
 }
 fn bind_simple(
     service: &mut janus_services::AppService,
@@ -64,6 +70,11 @@ fn preview_line(
     if sample.is_empty() || sample.len() > MAX_PREVIEW_TEXT {
         return Err("1–4096 B".into());
     }
+    if matches!(id, "justfloat" | "wave-binary") {
+        let bytes = decode_hex(sample).map_err(|e| e.to_string())?;
+        return janus_services::preview_protocol(config(id, pattern, mapping)?, &bytes)
+            .map_err(|err| err.to_string());
+    }
     let mut bytes = if id == "json-lines" {
         sample.as_bytes().to_vec()
     } else {
@@ -86,7 +97,10 @@ fn preview_line(
     }
 }
 fn config(id: &str, pattern: &str, mapping: &str) -> Result<ProtocolConfig, String> {
-    let line = if matches!(id, "line-delimited" | "line-regex") {
+    let line = if matches!(
+        id,
+        "line-delimited" | "line-regex" | "wave-regex" | "wave-binary"
+    ) {
         let Rule::Line(rule) =
             simple_schema::parse(id, pattern, mapping).map_err(|err| err.to_string())?
         else {
@@ -264,7 +278,10 @@ impl ProtocolPanel {
     }
 }
 fn binary(id: &str) -> bool {
-    matches!(id, "rpc" | "gh-rpc" | "gh-uprotocol")
+    matches!(
+        id,
+        "rpc" | "gh-rpc" | "gh-uprotocol" | "justfloat" | "wave-binary"
+    )
 }
 fn preview_lines(snap: &ProtocolSnapshot, _lang: Language) -> Vec<String> {
     let mut lines = Vec::new();
@@ -489,6 +506,10 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
             ("line-delimited", w("分隔符", "Delimited")),
             ("line-regex", w("正则表达式", "Regular expression")),
             ("json-lines", "JSON Lines"),
+            ("wave-text", w("波形文本", "Wave Text")),
+            ("wave-regex", w("波形正则", "Wave Regex")),
+            ("justfloat", "JustFloat"),
+            ("wave-binary", w("二进制波形", "Wave Binary")),
             ("gh-uprotocol", "GH µProtocol"),
             ("gh-rpc", "GH RPC"),
             ("rpc", "RPC"),
@@ -752,6 +773,7 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
     root = root.child(preview);
     if let Some(b) = active
         && b.protocol.id == e.id
+        && !janus_services::is_waveform(e.id)
         && !matches!(
             b.protocol.id,
             "raw" | "gh-uprotocol" | "gh-rpc" | "json-lines"

@@ -230,6 +230,17 @@ impl PlainStream {
         if *self.protocol == binding::RAW {
             return;
         }
+        // Wave decoders own their boundaries (CR, binary length, sentinel).
+        // Never split binary bytes at a coincidental LF for CSV capture.
+        if crate::is_waveform(self.protocol.id) {
+            let offer = self
+                .history
+                .csv
+                .as_ref()
+                .is_some_and(|sink| packet.timestamp >= sink.since);
+            self.decode_received(bytes, packet, (device_id, generation), bus, pipeline, offer);
+            return;
+        }
         let excluded = self.history.csv.as_mut().map_or(0, |sink| {
             sink.simple_excluded_prefix(bytes, packet.timestamp)
         });
@@ -271,6 +282,12 @@ impl PlainStream {
                         .observe(&route, packet.timestamp, &event);
                     self.history.event(&route, time_ms, event);
                 });
+                if !offer
+                    && let janus_protocols::session::StructuredDecoder::Wave(wave) = codec.as_ref()
+                    && let Some(sink) = &mut self.history.csv
+                {
+                    sink.skip_partial_wave(wave.partial());
+                }
                 return;
             }
             Session::Rpc(codec) => {

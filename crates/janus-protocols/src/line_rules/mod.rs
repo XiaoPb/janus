@@ -31,6 +31,13 @@ pub const LINE_REGEX_V1: ProtocolDescriptor = ProtocolDescriptor {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LineRule {
+    WaveRegex {
+        pattern: String,
+    },
+    WaveBinary {
+        layout: String,
+        sync: String,
+    },
     Delimited {
         delimiter: String,
         fields: Vec<LineField>,
@@ -43,6 +50,8 @@ pub enum LineRule {
 impl LineRule {
     pub fn descriptor(&self) -> ProtocolDescriptor {
         match self {
+            Self::WaveRegex { .. } => crate::waveform::REGEX,
+            Self::WaveBinary { .. } => crate::waveform::BINARY,
             Self::Delimited { .. } => LINE_DELIMITED_V1,
             Self::Regex { .. } => LINE_REGEX_V1,
         }
@@ -100,6 +109,7 @@ impl LineDecoder {
     pub fn new(rule: LineRule) -> Result<Self, CodecError> {
         let invalid = CodecError::InvalidField;
         let (extractor, fields) = match rule {
+            LineRule::WaveRegex { .. } | LineRule::WaveBinary { .. } => return Err(invalid),
             LineRule::Delimited { delimiter, fields } => {
                 if !(1..=16).contains(&delimiter.len())
                     || delimiter.contains(['\r', '\n'])

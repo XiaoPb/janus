@@ -102,6 +102,7 @@ pub fn preview_command(
 }
 
 pub enum StructuredDecoder {
+    Wave(crate::waveform::Decoder),
     Lines(LineDecoder),
     UProtocol(gh3220::Decoder),
     GhRpc(gh_rpc::GhRpcDecoder),
@@ -125,6 +126,7 @@ impl StructuredDecoder {
         };
         for chunk in bytes.chunks(chunk_size) {
             match self {
+                Self::Wave(d) => d.feed_into(chunk, &mut emit),
                 Self::Lines(d) => {
                     for row in d.feed_rows(chunk) {
                         let mut fields = Vec::new();
@@ -215,6 +217,7 @@ impl StructuredDecoder {
 
     pub fn finish(&mut self) -> Option<StructuredEvent> {
         let err = match self {
+            Self::Wave(d) => d.finish()?,
             Self::Lines(d) => match d.finish()? {
                 LineEvent::Diagnostic(err) => err,
                 _ => CodecError::IncompleteFrame,
@@ -243,6 +246,10 @@ impl SessionRegistry {
         GH_RPC_V1,
         LINE_DELIMITED_V1,
         LINE_REGEX_V1,
+        crate::waveform::TEXT,
+        crate::waveform::FLOAT,
+        crate::waveform::REGEX,
+        crate::waveform::BINARY,
     ];
     pub fn descriptor(id: &str, version: u16) -> Result<ProtocolDescriptor, CodecError> {
         Self::DESCRIPTORS
@@ -259,6 +266,14 @@ impl SessionRegistry {
     ) -> Result<Session, CodecError> {
         let descriptor = Self::descriptor(id, version)?;
         match config {
+            Some(LineRule::WaveRegex { pattern }) if descriptor == crate::waveform::REGEX => {
+                Self::wave(id, &pattern, "")
+            }
+            Some(LineRule::WaveBinary { layout, sync })
+                if descriptor == crate::waveform::BINARY =>
+            {
+                Self::wave(id, &layout, &sync)
+            }
             Some(rule) if rule.descriptor() == descriptor => Ok(Session::Structured(Box::new(
                 StructuredDecoder::Lines(LineDecoder::new(rule)?),
             ))),
@@ -267,6 +282,11 @@ impl SessionRegistry {
         }
     }
 
+    fn wave(id: &str, pattern: &str, mapping: &str) -> Result<Session, CodecError> {
+        Ok(Session::Structured(Box::new(StructuredDecoder::Wave(
+            crate::waveform::Decoder::new(id, pattern, mapping)?,
+        ))))
+    }
     /// No implicit version downgrade or guessed channel. A mapping is required
     /// for JSON Lines and rejected by codecs without pointer selection.
     pub fn open(
@@ -276,6 +296,7 @@ impl SessionRegistry {
     ) -> Result<Session, CodecError> {
         let descriptor = Self::descriptor(id, version)?;
         match (descriptor, mapping) {
+            (crate::waveform::TEXT | crate::waveform::FLOAT, None) => Self::wave(id, "", ""),
             (PLAIN_TEXT_V1, None) => Ok(Session::Lines(Box::<TextCodec>::default())),
             (JSON_LINES_V1, Some(m)) => Ok(Session::Lines(Box::new(JsonLines::new(
                 m.pointer, m.channel,
