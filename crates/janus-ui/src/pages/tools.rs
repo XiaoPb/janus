@@ -1,8 +1,5 @@
 //! Single-tab tools directory; mock jobs and replay never own transport handles.
 mod baud;
-const RECORD_MENU_HEIGHT: f32 = 216.;
-const RECORD_MENU_WIDTH: f32 = 320.;
-const RECORD_CARET: f32 = 14.;
 const RESULT_TEXT: f32 = 15.;
 mod catalog;
 mod jobs;
@@ -29,7 +26,6 @@ use gpui_kit::{
     component::{
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
-        menu::{DropdownMenu, PopupMenuItem},
     },
     *,
 };
@@ -224,56 +220,91 @@ fn go(
         .on_click(cx.listener(move |this, _, window, cx| this.toolbox.open(tool, 0, window, cx)))
 }
 #[inline(never)]
+pub(crate) fn render_record_picker(
+    app: &JanusApp,
+    t: Tokens,
+    cx: &mut Context<JanusApp>,
+) -> AnyElement {
+    let en = app.language == janus_services::Language::English;
+    let word = |zh, en_text| if en { en_text } else { zh };
+    let mut sessions = div().flex().flex_col().gap(px(space::SM));
+    let mut count = 0;
+    for route in crate::Route::ALL
+        .into_iter()
+        .filter(|route| route.is_device())
+    {
+        let tabs = if !app.is_mock() && route == crate::Route::Uart {
+            app.live_configs
+                .iter()
+                .map(|(&id, choice)| (id, choice.port_name.clone()))
+                .collect()
+        } else {
+            app.devices_ui.recordable_tabs(route.key(), app.language)
+        };
+        for (id, label) in tabs {
+            count += 1;
+            sessions = sessions.child(
+                regular_button(Button::new(format!("record-session-{}-{id}", route.key())))
+                    .label(format!("{} · {label}", route.title(app.language)))
+                    .outline()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.goto(route);
+                        this.select_tab(Some(id));
+                        if !this.devices_ui.open_record_target(route.key(), id)
+                            && !this.is_mock()
+                            && route == crate::Route::Uart
+                        {
+                            this.devices_ui.open_record_panel(route.key());
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+    }
+    if count == 0 {
+        let mut links = div().flex().flex_wrap().gap(px(space::SM));
+        for route in crate::Route::ALL
+            .into_iter()
+            .filter(|route| route.is_device())
+        {
+            links = links.child(
+                regular_button(Button::new(("record-connect", route as usize)))
+                    .label(route.title(app.language))
+                    .ghost()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.goto(route);
+                        cx.notify();
+                    })),
+            );
+        }
+        sessions = sessions.child(links);
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(space::MD))
+        .child(
+            regular_button(Button::new("cancel-record-picker"))
+                .label(word("返回工具箱", "Back to tools"))
+                .ghost()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.goto(crate::Route::Tools);
+                    cx.notify();
+                })),
+        )
+        .child(card(
+            &t,
+            Some(word("选择记录会话", "Choose a recording session").into()),
+            sessions.into_any_element(),
+        ))
+        .into_any_element()
+}
 fn record_picker(en: bool, cx: &mut Context<JanusApp>) -> Div {
-    use crate::components::app_icon::{Icon, IconId};
-    let view = cx.entity().downgrade();
     div().flex().child(
         regular_button(Button::new("record-target"))
             .outline()
             .label(labels::label(en, "前往会话记录"))
-            .child(Icon::new(IconId::Expand).size(px(RECORD_CARET)))
-            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, cx| {
-                let Some(app) = view.upgrade() else {
-                    return menu;
-                };
-                let app = app.read(cx);
-                menu = menu
-                    .max_h(px(RECORD_MENU_HEIGHT))
-                    .max_w(px(RECORD_MENU_WIDTH))
-                    .scrollable(true);
-                let mut empty = true;
-                for route in crate::Route::ALL.into_iter().filter(|r| r.is_device()) {
-                    for (id, label) in app.devices_ui.tabs(route.key(), app.language) {
-                        empty = false;
-                        let view = view.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(format!("{} · {label}", route.title(app.language)))
-                                .on_click(move |_, _, cx| {
-                                    let _ = view.update(cx, |app, cx| {
-                                        let kind = route.key();
-                                        if app.devices_ui.open_record_target(kind, id) {
-                                            app.goto(route);
-                                            cx.notify();
-                                        } else {
-                                            app.open_record_panel(cx);
-                                        }
-                                    });
-                                }),
-                        );
-                    }
-                }
-                if empty {
-                    let view = view.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(if en { "Open picker" } else { "打开选择器" }).on_click(
-                            move |_, _, cx| {
-                                let _ = view.update(cx, |app, cx| app.open_record_panel(cx));
-                            },
-                        ),
-                    );
-                }
-                menu
-            }),
+            .on_click(cx.listener(|app, _, _, cx| app.open_record_panel(cx))),
     )
 }
 #[inline(never)]
@@ -682,6 +713,7 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
                 *t,
                 grid.span(if split { 3 } else { 12 }),
                 split,
+                !hardware,
                 cx,
             ))
             .child(content)

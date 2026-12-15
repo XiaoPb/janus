@@ -135,7 +135,7 @@ impl JanusApp {
     }
 
     pub(crate) fn open_record_panel(&mut self, cx: &mut Context<Self>) {
-        self.goto(Route::Home);
+        self.goto(Route::Tools);
         self.record_picker = true;
         cx.notify();
     }
@@ -260,6 +260,7 @@ impl JanusApp {
                     })
                     .into_any_element();
             }
+            Route::Tools if self.record_picker => pages::tools::render_record_picker(self, t, cx),
             Route::Tools => self.with_page_context(|context| {
                 pages::tools::render(context, workspace_content_width(self, window), cx)
             }),

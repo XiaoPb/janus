@@ -387,6 +387,7 @@ pub(super) fn local_navigation(
     t: Tokens,
     width: f32,
     split: bool,
+    show_device_jobs: bool,
     cx: &mut Context<JanusApp>,
 ) -> Div {
     let mut rail = div()
@@ -437,20 +438,22 @@ pub(super) fn local_navigation(
         }
         rail = rail.child(item);
     }
-    rail.child(
-        go(
-            "switch-device",
-            0,
-            DeviceCatalog,
-            if en {
-                "Device jobs ›"
-            } else {
-                "浏览设备任务 ›"
-            },
-            cx,
+    rail.when(show_device_jobs, |rail| {
+        rail.child(
+            go(
+                "switch-device",
+                0,
+                DeviceCatalog,
+                if en {
+                    "Device jobs ›"
+                } else {
+                    "浏览设备任务 ›"
+                },
+                cx,
+            )
+            .ghost(),
         )
-        .ghost(),
-    )
+    })
 }
 
 fn directory_order(device: bool, hardware: bool) -> &'static [usize] {

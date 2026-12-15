@@ -53,11 +53,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
     let word = |zh: &'static str, eg: &'static str| if en { eg } else { zh };
     let paths = app.plot_workspace.recent_paths();
     let no_recents = paths.is_empty() && app.input.recent.is_empty();
-    let heading = if app.record_picker {
-        word("选择记录会话", "Choose a recording session")
-    } else {
-        "Janus"
-    };
+    let heading = "Janus";
     let section = |title: &'static str| {
         div()
             .min_w_0()
@@ -88,7 +84,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
         .gap(px(space::LG));
     // Keep the example above wrapped shortcut rows on short or narrow windows.
     let compact_example = !wide || window.viewport_size().height < px(COMPACT_HEIGHT);
-    let mut example_link = (app.is_mock() && no_recents && !app.record_picker).then(|| {
+    let mut example_link = (app.is_mock() && no_recents).then(|| {
         let open_example = |this: &mut JanusApp, cx: &mut Context<JanusApp>| {
             this.goto(Route::Plot);
             this.plot_workspace.open_example();
@@ -155,7 +151,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
         Route::Mqtt,
         Route::Plot,
     ];
-    let count = if app.record_picker { 4 } else { routes.len() };
+    let count = routes.len();
     let shortcut_grid = Grid::new(
         area - 2. * (space::MD + welcome_pad + space::HAIRLINE),
         Columns::Twelve,
@@ -259,28 +255,24 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
         shortcuts = shortcuts.child(row);
     }
     pane = pane.child(welcome.child(shortcuts));
-    let mut sessions = if app.record_picker {
-        section(word("当前会话", "Open sessions"))
-    } else {
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(space::SM))
-            .pt(px(space::SM))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(t.ink_muted))
-                    .child(word("继续会话", "Resume")),
-            )
-    }
-    .when(app.preferences.has_artwork(Route::Home), |el| {
-        el.bg(rgb(t.surface))
-            .rounded(crate::ui::design::corner::LG)
-            .p(px(space::SM))
-    })
-    .flex_shrink_0();
+    let mut sessions = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(space::SM))
+        .pt(px(space::SM))
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(t.ink_muted))
+                .child(word("继续会话", "Resume")),
+        )
+        .when(app.preferences.has_artwork(Route::Home), |el| {
+            el.bg(rgb(t.surface))
+                .rounded(crate::ui::design::corner::LG)
+                .p(px(space::SM))
+        })
+        .flex_shrink_0();
     let mut count = 0;
     for route in Route::ALL.into_iter().filter(|r| r.is_device()) {
         let tabs = if !app.is_mock() && route == Route::Uart {
@@ -292,7 +284,6 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
             app.devices_ui.tabs(route.key(), app.language)
         };
         for (id, label) in tabs {
-            let record = app.record_picker;
             sessions = sessions.child(crate::components::title_bar::action(
                 format!("resume-{}-{id}", route.key()),
                 format!("{} · {label}", route.title(app.language)),
@@ -303,31 +294,11 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
                 cx.listener(move |this, _, _, cx| {
                     this.goto(route);
                     this.select_tab(Some(id));
-                    if record {
-                        this.devices_ui.open_record_panel(route.key())
-                    }
                     cx.notify();
                 }),
             ));
             count += 1;
         }
-    }
-    if app.record_picker {
-        return pane
-            .when(count > 0, |page| page.child(sessions))
-            .child(crate::components::title_bar::action(
-                "cancel-record-picker",
-                word("返回工具箱", "Back to tools").into(),
-                Route::Tools.icon(),
-                true,
-                false,
-                t,
-                cx.listener(|this, _, _, cx| {
-                    this.goto(Route::Tools);
-                    cx.notify();
-                }),
-            ))
-            .into_any_element();
     }
     // Reuse one keyboard-accessible list row for MRU and common actions.
     let row = |id: String, glyph: IconId, name: String, detail: String| {

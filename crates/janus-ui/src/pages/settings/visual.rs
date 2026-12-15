@@ -980,6 +980,17 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
             l("prefs_interface_font_size_px"),
             "",
             size,
+        ));
+    let readability = group(&t)
+        .child(toggle_field!(
+            Switch,
+            contrast,
+            Contrast,
+            w("高对比度", "High contrast"),
+            "",
+            &t,
+            v,
+            cx
         ))
         .child(field(
             &t,
@@ -1008,6 +1019,8 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
         .child(custom_colors(p, en, t, cx))
         .child(caption(w("字体与大小", "Font and size")))
         .child(font)
+        .child(caption(w("可读性与动效", "Readability and motion")))
+        .child(readability)
 }
 #[inline(never)]
 pub(super) fn language(v: &Values, t: Tokens, locale: &'static str, cx: &mut Cx<'_>) -> Div {
@@ -1264,22 +1277,9 @@ fn step_size(inc: bool, cx: &mut Cx<'_>) -> Button {
 }
 #[inline(never)]
 fn custom_colors(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
-    let w = |a, b| word(en, a, b);
-    let v = &p.state.draft;
-    let contrast_label = w("高对比度", "High contrast");
     group(&t)
         .child(palette(p, en, t, cx))
         .child(material_field(p, t, en, cx))
-        .child(toggle_field!(
-            Switch,
-            contrast,
-            Contrast,
-            contrast_label,
-            "",
-            &t,
-            v,
-            cx
-        ))
         .child(artwork::panel(p, en, t, cx))
 }
 

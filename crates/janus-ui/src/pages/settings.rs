@@ -1198,18 +1198,18 @@ pub fn render(
                             })),
                     )
                     .child(
-                        regular_button(Button::new("save-prefs"))
-                            .label(l("prefs_save_locally"))
-                            .outline()
-                            .disabled(prefs.memory_only || loading || result.is_err())
-                            .on_click(cx.listener(|this, _, _, cx| apply(this, cx, true))),
-                    )
-                    .child(
                         regular_button(Button::new("apply"))
-                            .label(l("prefs_apply"))
-                            .primary()
+                            .label(w("仅本次应用", "Apply for this run"))
+                            .outline()
                             .disabled(loading || !dirty || result.is_err())
                             .on_click(cx.listener(|this, _, _, cx| apply(this, cx, false))),
+                    )
+                    .child(
+                        regular_button(Button::new("save-prefs"))
+                            .label(w("保存并应用", "Save and apply"))
+                            .primary()
+                            .disabled(prefs.memory_only || loading || result.is_err())
+                            .on_click(cx.listener(|this, _, _, cx| apply(this, cx, true))),
                     ),
             );
     }
