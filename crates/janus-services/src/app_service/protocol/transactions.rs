@@ -114,10 +114,12 @@ pub(in crate::app_service) struct Transactions {
     rpc_config_uncertain: bool,
 }
 fn rpc_invoke_exhausted() -> Error {
-    Error::InvalidConfiguration("RPC request numbers exhausted; reconnect the test peer".into())
+    Error::InvalidConfiguration("RPC request numbers exhausted; reconnect the device".into())
 }
 fn denied() -> Error {
-    Error::InvalidConfiguration("stale, unconfirmed or busy protocol request".into())
+    Error::InvalidConfiguration(
+        "protocol request expired, no longer matches the session, or the session is busy".into(),
+    )
 }
 impl Transactions {
     pub(super) fn reset(&mut self) {
@@ -394,7 +396,7 @@ impl AppService {
         let tx = &self.protocol_history(binding)?.transactions;
         if tx.rpc_config_uncertain {
             return Err(Error::InvalidConfiguration(
-                "configuration transfer did not finish; reconnect the test peer".into(),
+                "configuration transfer did not finish; reconnect the device".into(),
             ));
         }
         // Consume secure SEND IDs exactly once, leaving room for completion
