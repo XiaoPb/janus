@@ -1,6 +1,7 @@
 //! Opt-in GH3220_Nordic native BLE command acceptance, without changing device settings.
 //! Windows: set JANUS_TEST_GH3220=GH3220_Nordic, then run
 //! cargo run -p janus-services --features ble-native --example gh3220_ble_queries -- --smoke-gh3220
+//! Add --observe-samples to count already-streaming algorithm fields without sending commands.
 
 #[cfg(not(all(windows, feature = "ble-native")))]
 fn main() {
@@ -19,8 +20,10 @@ fn main() -> Result<(), String> {
         time::{Duration, Instant},
     };
 
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let passive = args == ["--smoke-gh3220", "--observe-samples"];
     if std::env::var("JANUS_TEST_GH3220").as_deref() != Ok("GH3220_Nordic")
-        || !std::env::args().skip(1).eq(["--smoke-gh3220"])
+        || !(passive || args == ["--smoke-gh3220"])
     {
         return Err("Requires the dedicated GH3220_Nordic acceptance opt-in.".into());
     }
@@ -57,6 +60,48 @@ fn main() -> Result<(), String> {
         let binding = app
             .bind_protocol(base, "gh-uprotocol", 1, None)
             .map_err(|_| "Could not bind GH3220 protocol")?;
+
+        if passive {
+            let deadline = Instant::now() + Duration::from_secs(24);
+            let mut counts = std::collections::BTreeMap::<
+                u8,
+                (u64, usize, u64, std::collections::BTreeSet<String>),
+            >::new();
+            while Instant::now() < deadline {
+                app.pump();
+                for group in app
+                    .gh_groups(binding)
+                    .map_err(|_| "Could not read live function list")?
+                {
+                    let state = counts.entry(group.function_id).or_default();
+                    let batch = app
+                        .gh_records(&group, state.0)
+                        .map_err(|_| "Could not read live function rows")?;
+                    state.0 = batch.cursor;
+                    state.1 = group.fields.len();
+                    for row in batch.records {
+                        let mut has_algo = false;
+                        for (key, _) in row.fields.iter() {
+                            if let Some((_, index)) = key.split_once(".algo[") {
+                                has_algo = true;
+                                state.3.insert(index.trim_end_matches(']').to_owned());
+                            }
+                        }
+                        state.2 += u64::from(has_algo);
+                    }
+                }
+                sleep(Duration::from_millis(20));
+            }
+            if counts.is_empty() {
+                println!("No parsed frames arrived in the passive window");
+            }
+            for (id, (frames, fields, algo_rows, indices)) in counts {
+                println!(
+                    "F{id}: frames={frames}, fields={fields}, algo_rows={algo_rows}, slots={indices:?}"
+                );
+            }
+            return Ok(0);
+        }
 
         let events = app.subscribe(EventFilter::all());
         let mut decoder = Decoder::default();

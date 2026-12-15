@@ -2,7 +2,7 @@
 //! from the decoded record; no label is ever parsed to recover an ID.
 
 /// ComBridge src/pages/Gh3220/monitorChartData.ts (RAW, AGC, ACC);
-/// src-tauri/src/gh3220/csv_writer.rs (cap/temp); protocol §5.2 (gyro/amb).
+/// src-tauri/src/gh3220/csv_writer.rs (cap/temp); protocol 搂5.2 (gyro/amb).
 pub fn field_label(function_id: u8, key: &str) -> Option<String> {
     let suffix = key.strip_prefix(&format!("f{function_id}."))?;
     let (kind, value) = suffix.strip_suffix(']')?.split_once('[')?;
@@ -20,15 +20,16 @@ pub fn field_label(function_id: u8, key: &str) -> Option<String> {
         }
         "cap" | "temp" if index < 4 => Some(format!("{}{index}", kind.to_ascii_uppercase())),
         "fifo_id" if index == 0 => Some("FIFO ID".into()),
-        "algo" if index < 128 => Some(
-            algorithm_label(function_id, index)
-                .map_or_else(|| format!("ALGO{index}"), str::to_owned),
-        ),
+        "algo" if index < 128 => Some(algorithm_label(function_id, index).map_or_else(
+            || format!("ALGO{index}"),
+            |name| format!("ALGO{index} · {name}"),
+        )),
         _ => None,
     }
 }
 
-/// Short labels derived from src/devices/catalog/gh3220.metrics.ts. Slot
+/// Labels checked against app_output_data_format_20241105.xlsx, result_format,
+/// ALGO_RESULT0..15, and ComBridge gh3220.metrics.ts. Slot
 /// identity is local to the function. No conversion, scale or unit is implied.
 fn algorithm_label(function: u8, index: u8) -> Option<&'static str> {
     let labels: &[&str] = match function {
@@ -97,9 +98,9 @@ fn labels_require_exact_function_and_index_and_never_imply_units() {
         (1, "f1.amb[0]", "AMB0"),
         (1, "f1.cap[3]", "CAP3"),
         (1, "f1.temp[2]", "TEMP2"),
-        (1, "f1.algo[0]", "HBA HR"),
-        (6, "f6.algo[0]", "SpO2"),
-        (2, "f2.algo[0]", "RRI0"),
+        (1, "f1.algo[0]", "ALGO0 · HBA HR"),
+        (6, "f6.algo[0]", "ALGO0 · SpO2"),
+        (2, "f2.algo[0]", "ALGO0 · RRI0"),
         (1, "f1.algo[3]", "ALGO3"),
         (250, "f250.algo[98]", "ALGO98"),
     ] {

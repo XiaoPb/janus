@@ -768,3 +768,44 @@ fn protocol_csv_real_files_per_session_function_and_layout_without_a_plot() {
     std::fs::remove_dir(root).unwrap();
     app.disconnect(a.device_id).unwrap();
 }
+
+#[test]
+fn spo2_sparse_result_tags_reach_live_columns_at_their_own_frame() {
+    // Old SDK gh_uprotocol.c/gh_zip.c: only updated results appear as
+    // (0x80 | result_index, little-endian signed value). Gaps aren't zero.
+    let mut app = AppService::new();
+    let (send, binding) = notify_binding(&mut app);
+    let frame = |id: u8, results: &[(u8, i32)]| {
+        let mut body = vec![id, 0, 1, 0, 2, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5];
+        body.push((results.len() * 5) as u8);
+        for &(index, value) in results {
+            body.push(0x80 | index);
+            body.extend(value.to_le_bytes());
+        }
+        let mut payload = vec![6, 3, 0, 0, 0, 3, 0, body.len() as u8];
+        payload.extend(body);
+        janus_protocols::gh3220::encode_command(11, &payload).unwrap()
+    };
+    send.send(frame(1, &[])).unwrap();
+    wait_rows(&mut app, binding, 1);
+    let initial = app.gh_groups(binding).unwrap().remove(0);
+    assert_eq!(initial.fields.len(), 5); // 2 raw + 3 acceleration
+    let values = [(0, 98), (1, 700), (2, 85), (3, -1), (4, 72), (5, 0)];
+    let packet = frame(2, &values);
+    send.send(packet[..20].to_vec()).unwrap();
+    send.send([packet[20..].to_vec(), frame(3, &[])].concat())
+        .unwrap();
+    wait_rows(&mut app, binding, 3);
+    let updated = app.gh_groups(binding).unwrap().remove(0);
+    assert_eq!(updated.revision, initial.revision);
+    let rows = app.gh_records(&initial, 1).unwrap().records;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].gh.unwrap().frame_id, 2);
+    for (index, value) in values {
+        let key = format!("f6.algo[{index}]");
+        assert!(updated.fields.contains(&key));
+        assert!(rows[0].fields.contains(&(key.clone(), f64::from(value))));
+        assert!(!rows[1].fields.iter().any(|(k, _)| k == &key));
+    }
+    app.disconnect(binding.device_id).unwrap();
+}
