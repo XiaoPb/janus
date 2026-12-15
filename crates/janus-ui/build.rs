@@ -1,9 +1,37 @@
+use std::{env, fs, path::PathBuf};
+
 fn main() {
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        println!("cargo:rerun-if-changed=janus.rc");
-        println!("cargo:rerun-if-changed=../../assets/icons/app_icon.ico");
-        embed_resource::compile("janus.rc", embed_resource::NONE)
-            .manifest_required()
-            .expect("failed to compile and embed the Janus Windows application icon");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
     }
+
+    println!("cargo:rerun-if-changed=janus.rc");
+    println!("cargo:rerun-if-changed=../../assets/icons/app_icon.ico");
+
+    let version = env::var("CARGO_PKG_VERSION").expect("missing Cargo package version");
+    let [major, minor, patch] = [
+        env::var("CARGO_PKG_VERSION_MAJOR"),
+        env::var("CARGO_PKG_VERSION_MINOR"),
+        env::var("CARGO_PKG_VERSION_PATCH"),
+    ]
+    .map(|part| {
+        part.expect("missing Cargo version component")
+            .parse::<u16>()
+            .expect("Windows version components must fit in 16 bits")
+    });
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("missing Cargo output directory"));
+    fs::write(
+        out.join("janus-version.h"),
+        format!(
+            "#define JANUS_VERSION_NUM {major},{minor},{patch},0\n#define JANUS_VERSION_TEXT \"{version}\"\n"
+        ),
+    )
+    .expect("failed to write Windows version resource header");
+
+    embed_resource::compile(
+        "janus.rc",
+        embed_resource::ParamsIncludeDirs([out.as_path()]),
+    )
+    .manifest_required()
+    .expect("failed to compile and embed Janus Windows resources");
 }
