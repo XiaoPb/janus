@@ -342,7 +342,7 @@ impl JanusApp {
             toolbox: Default::default(),
             devices_ui: Default::default(),
             protocol_panel: pages::protocols::ProtocolPanel::new(window, cx),
-            plot_workspace: pages::plot::PlotWorkspace::new(window, cx),
+            plot_workspace: pages::plot::PlotWorkspace::new(window, cx, offline),
             searching: false,
             search,
             record_picker: false,
@@ -1353,6 +1353,57 @@ pub fn run() {
                     return;
                 }
                 if live_smoke {
+                    if let Some(path) = std::env::var_os("JANUS_SMOKE_CSV") {
+                        let path = std::path::PathBuf::from(path);
+                        let mut first = None;
+                        // Drive the same local loader used by the welcome page and
+                        // picker. Reopening the exact file must select the same tab.
+                        let paths = [path.clone(), path].into_iter().chain(
+                            std::env::var_os("JANUS_SMOKE_CSV_SECOND").map(std::path::PathBuf::from),
+                        );
+                        for (attempt, path) in paths.enumerate() {
+                            cx.update(|cx| handle.update(cx, |_,window,cx| {
+                                app.update(cx, |a,cx| {
+                                    a.goto(Route::Plot);
+                                    a.plot_workspace.reopen(path.clone(),window,cx);
+                                    cx.notify();
+                                });
+                                window.refresh();
+                                window.draw(cx).clear(cx);
+                            }).expect("CSV preview window"));
+                            let deadline = Instant::now() + Duration::from_secs(15);
+                            let result = loop {
+                                cx.background_executor().timer(Duration::from_millis(25)).await;
+                                let found = cx.update(|cx| handle.update(cx, |_,window,cx| {
+                                    let found = app.update(cx, |a,cx| {
+                                        let found = a.plot_workspace.smoke_csv_result();
+                                        if found.as_ref().is_ok_and(Option::is_some) {cx.notify();}
+                                        found
+                                    }).expect("read local CSV");
+                                    window.refresh();
+                                    window.draw(cx).clear(cx);
+                                    found
+                                }).expect("CSV plot window"));
+                                if let Some(ready) = found {break ready;}
+                                assert!(Instant::now() < deadline, "CSV import timed out");
+                            };
+                            let [tab, tabs, rows, columns] = result;
+                            assert_eq!(tabs, if attempt < 2 { 1 } else { 2 });
+                            assert!(rows > 0 && columns > 0);
+                            if attempt < 2 {
+                                assert_eq!(*first.get_or_insert(tab),tab);
+                            } else {
+                                assert_ne!(first, Some(tab));
+                            }
+                            cx.update(|cx| app.update(cx, |a,cx| {
+                                a.goto(Route::Home);
+                                a.goto(Route::Plot);
+                                assert_eq!(a.plot_workspace.active_tab(), tab);
+                                cx.notify();
+                            }));
+                            eprintln!("JANUS_CSV_OK tabs={tabs} rows={rows} columns={columns}");
+                        }
+                    }
                     cx.update(|cx| {
                         assert!(!app.read(cx).is_mock());
                         for route in [Route::Home, Route::Protocols, Route::Tools, Route::Plot, Route::Uart, Route::Ble, Route::Mqtt, Route::Tcp] {

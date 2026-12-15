@@ -259,7 +259,9 @@ impl JanusApp {
         let Some((device, config, view)) = selected else {
             w.uart = None;
             w.live = None;
-            w.select_tab(0);
+            if w.active == LIVE_TAB {
+                w.select_tab(0);
+            }
             return;
         };
         let channels = view.channels.channels();
@@ -271,7 +273,9 @@ impl JanusApp {
         let Some(first) = names.first() else {
             w.uart = None;
             w.live = None;
-            w.select_tab(0);
+            if w.active == LIVE_TAB {
+                w.select_tab(0);
+            }
             return;
         };
         if !w
@@ -308,7 +312,9 @@ impl JanusApp {
             doc.latest();
             b.seen = series.samples();
             w.live = Some(doc);
-            w.select_tab(LIVE_TAB);
+            if w.active == 0 && w.entry != SourcePage::Csv {
+                w.select_tab(LIVE_TAB);
+            }
         }
     }
 
@@ -322,7 +328,7 @@ impl JanusApp {
 
     pub(crate) fn render_uart_plot(&self, cx: &mut Cx<'_>) -> AnyElement {
         let w = &self.plot_workspace;
-        if w.current().is_some() {
+        if w.current().is_some() || w.entry == SourcePage::Csv {
             let y = YRangeInputs {
                 min: None,
                 max: None,
@@ -332,14 +338,11 @@ impl JanusApp {
         }
         let t = self.ui_tokens();
         let en = self.language == janus_services::Language::English;
-        let mut content = card(t)
-            .gap_3()
-            .child(if en {
-                "Protocol source"
-            } else {
-                "协议数据源"
-            })
-            .child(manage(en, cx));
+        let mut content = card(t).gap_3().child(
+            toolbar()
+                .child(open_csv_button(en, cx))
+                .child(manage(en, cx)),
+        );
         for binding in self.service.protocol_bindings() {
             if binding.protocol.id == "gh-uprotocol" {
                 content = content.child(self.function_buttons(binding, en, cx));
