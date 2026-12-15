@@ -5,6 +5,7 @@
 | 用途 | 文档 |
 | --- | --- |
 | 上手与运行 | [README](../README.md)、[项目初始化](01-project-setup.md)、[构建打包](12-build-packaging.md) |
+| 设备协议 | [八种通用解析格式：选型、配置、试解样本与绘图](protocol-usage.md) |
 | 产品与交互 | [PRD](prd/PRD.md)、[UI 与原型](design_prototype/ui.md)、[视觉规范](design_prototype/visual-system.md)、[MCP 设计](design_prototype/mcp.md)、[MCP 策略示例](examples/mcp-policy.example.json) |
 | 设计边界 | [分层架构](02-architecture.md)、[传输](03-transport.md)、[协议](04-protocol.md)、[应用服务](05-services.md)、[UI 框架](06-ui-framework.md)、[多语言](08-i18n.md)、[绘图](09-chart.md)、[工具箱](10-tools.md) |
 | 更新与反馈 | [检查更新、反馈与发布边界](36-updates-and-feedback.md) |
