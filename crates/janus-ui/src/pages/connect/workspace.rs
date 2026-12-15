@@ -213,6 +213,7 @@ struct LogTools {
     snapshot: Option<(usize, String)>,
 }
 struct Fields {
+    tcp_next: Option<Editor>,
     sidebar: session_sidebar::Sidebar,
     capture: Option<capture::Capture>,
     repeat_open: bool,
@@ -794,6 +795,8 @@ impl DeviceWorkspace {
         self.fields.insert(
             id,
             Fields {
+                tcp_next: (fixture.hardware && k == "tcp")
+                    .then(|| Editor::new(k, idx, fixture.profile.clone(), w, cx)),
                 sidebar: Default::default(),
                 capture: None,
                 repeat_open: false,
@@ -3334,17 +3337,7 @@ fn terminal(
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD),
                 ),
         );
-    let mut bar = bar;
-    if supported && !expanded {
-        bar = session_sidebar::observe_toggle(bar, 1).child(session_sidebar::toggle(
-            s,
-            false,
-            ui.workspace_width,
-            en,
-            cx,
-        ));
-    }
-    bar = bar.child(div().flex_1());
+    let mut bar = bar.child(div().flex_1());
     if !expanded {
         bar = bar.child(terminal_toolbar::render(s, f, t, en, ui, cx));
     }
@@ -3723,55 +3716,71 @@ fn terminal(
             window.refresh();
         }
     });
-    let before_draft = vec![
-        terminal_toolbar::send_mode(s, composer_height(lh, 1), en, cx).into_any_element(),
-        send_ending(s, lh, en, cx),
-    ];
+    let format =
+        terminal_toolbar::send_mode(s, composer_height(lh, 1), en, expanded, cx).into_any_element();
+    let ending = send_ending(s, lh, en, cx);
     let mut after_draft = Vec::new();
-    if let Some(tx) = s
-        .network
-        .as_ref()
-        .and_then(|link| link.tx_control(s.online, composer_height(lh, 1), en, cx))
+    if !expanded
+        && let Some(tx) = s
+            .network
+            .as_ref()
+            .and_then(|link| link.tx_control(s.online, composer_height(lh, 1), en, cx))
     {
         after_draft.push(tx);
     }
-    after_draft.push(
-        compose_button(
-            Action::Repeat,
-            match (en, f.repeat.is_some()) {
-                (true, true) => "Stop repeating",
-                (true, false) => "Repeat send",
-                (false, true) => "停止循环发送",
-                (false, false) => "循环发送",
-            },
-            false,
-            cx,
-        )
-        .into_any_element(),
-    );
-    after_draft.push(
-        compose_button(
+    let l = |zh, english| if en { english } else { zh };
+    let repeat_label = if f.repeat.is_some() {
+        l("停止循环", "Stop repeat")
+    } else {
+        l("循环发送", "Repeat")
+    };
+    let history_label = l("发送历史", "History");
+    let forward_label = l("下条", "Next");
+    for (act, label, glyph, off) in [
+        (Action::Repeat, repeat_label, IconId::Loopback, false),
+        (
             Action::HistoryList,
-            if en { "Send history" } else { "发送历史" },
+            history_label,
+            IconId::History,
             s.history.is_empty(),
-            cx,
-        )
-        .into_any_element(),
-    );
-    if s.history_idx.is_some() {
-        after_draft.push(compose_button(Action::Forward, "下条", false, cx).into_any_element());
+        ),
+    ]
+    .into_iter()
+    .chain(
+        s.history_idx
+            .map(|_| (Action::Forward, forward_label, IconId::Right, false)),
+    ) {
+        after_draft.push(
+            if expanded {
+                terminal_toolbar::sidebar_action(s, act, label, label, glyph, off, cx)
+            } else {
+                compose_button(act, label, off, cx)
+            }
+            .into_any_element(),
+        );
     }
     let (inline_before, inline_after, send_tools) = if expanded {
+        send_details.insert(
+            0,
+            line()
+                .flex_wrap()
+                .justify_between()
+                .child(
+                    control_group()
+                        .child(Icon::new(IconId::WrapText).size(px(control::INLINE_ICON)))
+                        .child(text(l("结束符", "Line ending"), t.ink).min_w_0().truncate()),
+                )
+                .child(ending),
+        );
         (
             Vec::new(),
             Vec::new(),
-            before_draft
-                .into_iter()
+            std::iter::once(format)
                 .chain(after_draft)
                 .collect::<Vec<_>>(),
         )
     } else {
-        (before_draft, after_draft, Vec::new())
+        (vec![format, ending], after_draft, Vec::new())
     };
     let repeat = repeat::controls(s, f, t, en, cx);
     let inline_repeat = if expanded {
@@ -3780,12 +3789,12 @@ fn terminal(
     } else {
         repeat
     };
-    let terminal = div()
+    let terminal = session_sidebar::observe_terminal(div())
         .when(!expanded, |element| element.w_full())
         .flex_1()
         .min_w_0()
         .h_full()
-        .p(px(space::SM))
+        .when(!supported, |element| element.p(px(space::SM)))
         .flex()
         .flex_col()
         .gap(px(space::SM))
@@ -3841,26 +3850,36 @@ fn terminal(
                 ),
         )
         .into_any_element();
-    let terminal = if let Some(width) = width.filter(|_| expanded) {
-        let groups = terminal_toolbar::sidebar_groups(s, f, t, en, ui, cx);
-        let protocol = host
-            .app
-            .map(|app| crate::pages::protocols::protocol_sidebar(app, s.id, *t, cx));
-        session_sidebar::layout(
-            terminal,
+    let terminal = if supported {
+        let sections = width.map(|width| {
+            let grid = session_sidebar::ActionGrid::new(width, en);
+            let groups = terminal_toolbar::sidebar_groups(s, f, t, en, ui, grid, cx);
+            let protocol = host
+                .app
+                .map(|app| crate::pages::protocols::protocol_sidebar(app, s.id, *t, cx));
+            let tx = s
+                .network
+                .as_ref()
+                .and_then(|link| link.sidebar_tx_control(s.online, en, cx));
             session_sidebar::Sections {
                 groups,
                 routes: sidebar_routes,
                 send_tools,
                 send_details,
                 protocol,
-            },
+                tx,
+                grid,
+                width,
+            }
+        });
+        session_sidebar::layout(
+            terminal,
+            sections,
             session_sidebar::PanelSpec {
                 session: s,
                 fields: f,
                 tokens: t,
                 en,
-                width,
                 workspace: ui.workspace_width,
             },
             cx,

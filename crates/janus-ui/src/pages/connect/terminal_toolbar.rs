@@ -9,32 +9,45 @@ fn width(count: usize) -> f32 {
     TRACK * count as f32 + space::SM * count.saturating_sub(1) as f32
 }
 
-fn visible_width(workspace: f32) -> f32 {
-    (workspace - 2. * (space::MD + space::HAIRLINE)).clamp(TRACK, width(TRACKS + OPTIONS))
+fn visible_width(workspace: f32, count: usize) -> f32 {
+    (workspace - 2. * (space::MD + space::HAIRLINE)).clamp(TRACK, width(count))
 }
 
 fn format_icon(hex: bool) -> IconId {
     if hex { IconId::Hash } else { IconId::TextMode }
 }
 
-pub(super) fn send_mode(s: &Session, height: f32, en: bool, cx: &mut Cx<'_>) -> Button {
+pub(super) fn send_mode(
+    s: &Session,
+    height: f32,
+    en: bool,
+    named: bool,
+    cx: &mut Cx<'_>,
+) -> Button {
     let tooltip = match (s.send_hex, en) {
         (true, true) => "Send HEX, switch to text",
         (false, true) => "Send text, switch to HEX",
         (true, false) => "发送 HEX，切换为文本",
         (false, false) => "发送文本，切换为 HEX",
     };
-    icon(
-        s,
-        Action::Format(!s.send_hex),
-        tooltip,
-        format_icon(s.send_hex),
-        false,
-        cx,
-    )
-    .h(px(height))
-    .accessibility_label(if en { "Send as HEX" } else { "以 HEX 发送" })
-    .toggled(s.send_hex)
+    let action = Action::Format(!s.send_hex);
+    let caption = if s.send_hex {
+        "HEX"
+    } else if en {
+        "Text"
+    } else {
+        "文本"
+    };
+    let b = toolbar_icon_button(s, action, tooltip);
+    let b = if named {
+        named_contents(b, Icon::new(format_icon(s.send_hex)), caption)
+    } else {
+        compact_contents(b, Icon::new(format_icon(s.send_hex)))
+    };
+    attach_terminal_action(b, s, action, false, cx)
+        .h(px(height))
+        .accessibility_label(if en { "Send as HEX" } else { "以 HEX 发送" })
+        .toggled(s.send_hex)
 }
 
 #[derive(Default)]
@@ -63,16 +76,46 @@ fn row() -> Div {
         .flex_shrink_0()
 }
 
-fn toolbar_icon_button(s: &Session, action: Action, label: &str, glyph: Icon) -> Button {
+fn toolbar_icon_button(s: &Session, action: Action, label: &str) -> Button {
     Button::new(action_id(s.id, action))
         .small()
         .ghost()
         .p_0()
-        .size(px(TRACK))
-        .flex_shrink_0()
+        .h(px(TRACK))
         .accessibility_label(label.to_owned())
         .tooltip(label.to_owned())
+}
+
+fn compact_contents(button: Button, glyph: Icon) -> Button {
+    button
+        .size(px(TRACK))
+        .flex_shrink_0()
         .child(glyph.size(px(control::INLINE_ICON)))
+}
+
+pub(super) fn named_contents(button: Button, glyph: Icon, label: &str) -> Button {
+    button
+        .w_full()
+        .h(px(TRACK))
+        .min_w_0()
+        .px(px(space::SM))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(space::XS))
+                .child(glyph.size(px(control::INLINE_ICON)).flex_shrink_0())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .child(label.to_owned()),
+                ),
+        )
 }
 
 fn icon(
@@ -83,11 +126,35 @@ fn icon(
     disabled: bool,
     cx: &mut Cx<'_>,
 ) -> Button {
-    let b = toolbar_icon_button(s, action, label, Icon::new(glyph));
-    attach_terminal_action(b, s, action, disabled, cx)
+    let glyph = Icon::new(glyph);
+    let b = toolbar_icon_button(s, action, label);
+    attach_terminal_action(compact_contents(b, glyph), s, action, disabled, cx)
+}
+
+pub(super) fn sidebar_action(
+    s: &Session,
+    action: Action,
+    label: &str,
+    caption: &str,
+    glyph: IconId,
+    disabled: bool,
+    cx: &mut Cx<'_>,
+) -> Button {
+    let b = toolbar_icon_button(s, action, label);
+    attach_terminal_action(
+        named_contents(b, Icon::new(glyph), caption),
+        s,
+        action,
+        disabled,
+        cx,
+    )
 }
 
 pub(super) fn encoding_menu(s: &Session, en: bool, cx: &mut Cx<'_>) -> AnyElement {
+    encoding_control(s, en, false, cx)
+}
+
+fn encoding_control(s: &Session, en: bool, named: bool, cx: &mut Cx<'_>) -> AnyElement {
     use gpui_kit::{
         Anchor,
         component::menu::{DropdownMenu, PopupMenuItem},
@@ -101,15 +168,20 @@ pub(super) fn encoding_menu(s: &Session, en: bool, cx: &mut Cx<'_>) -> AnyElemen
     } else {
         "字符编码"
     };
-    Button::new(("terminal-encoding", id))
+    let button = Button::new(("terminal-encoding", id))
         .small()
         .ghost()
         .p_0()
-        .size(px(TRACK))
-        .flex_shrink_0()
         .accessibility_label(label)
-        .tooltip(format!("{label} · {}", current.label()))
-        .child(Icon::new(IconId::Language).size(px(control::INLINE_ICON)))
+        .tooltip(format!("{label} · {}", current.label()));
+    let glyph = Icon::new(IconId::Language);
+    let button = if named {
+        let caption = if en { "Encoding" } else { "字符编码" };
+        named_contents(button, glyph, caption)
+    } else {
+        compact_contents(button, glyph)
+    };
+    button
         .disabled(s.kind == "mqtt" && s.network.as_ref().is_some_and(|link| link.json_payload()))
         .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
             for encoding in TerminalEncoding::ALL {
@@ -151,12 +223,35 @@ fn controls(
     t: &Tokens,
     en: bool,
     ui: &DeviceWorkspace,
+    named: bool,
     cx: &mut Cx<'_>,
 ) -> Controls {
     let probe = ui.toolbar_probe.as_ref();
     let l = |zh, english| if en { english } else { zh };
     let b = |action, label, glyph, disabled, cx: &mut Cx<'_>| {
-        icon(s, action, label, glyph, disabled, cx)
+        if !named {
+            return icon(s, action, label, glyph, disabled, cx);
+        }
+        let caption = match action {
+            Action::Latest => l("跳到最新", "Latest"),
+            Action::Display(_) if s.display_hex => "HEX",
+            Action::Display(_) => l("文本", "Text"),
+            Action::Stamp => l("时间戳", "Timestamps"),
+            Action::Scope => l("仅接收", "RX only"),
+            Action::Wrap => l("换行", "Wrap"),
+            Action::Follow => l("自动跟随", "Follow"),
+            Action::Recorder
+                if s.recording.phase == Phase::Live
+                    || f.capture
+                        .as_ref()
+                        .is_some_and(|c| c.toolbar_variant() == ButtonVariant::Success) =>
+            {
+                l("记录中", "Recording")
+            }
+            Action::Recorder => l("记录", "Record"),
+            _ => label,
+        };
+        sidebar_action(s, action, label, caption, glyph, disabled, cx)
     };
     let paused = s.paused.is_some();
     let searching = f.tools.finding;
@@ -287,14 +382,21 @@ fn controls(
     } else {
         t.ink
     };
-    let ansi = toolbar_icon_button(
+    let ansi_label = l("ANSI 颜色", "ANSI colors");
+    let ansi = toolbar_icon_button(s, Action::Ansi, ansi_label);
+    let glyph = Icon::new(IconId::Palette).text_color(rgb(ansi_ink));
+    let ansi = if named {
+        named_contents(ansi, glyph, ansi_label)
+    } else {
+        compact_contents(ansi, glyph)
+    };
+    let ansi = attach_terminal_action(
+        ansi.toggled(s.ansi && !s.display_hex),
         s,
         Action::Ansi,
-        l("ANSI 颜色", "ANSI colors"),
-        Icon::new(IconId::Palette).text_color(rgb(ansi_ink)),
-    )
-    .toggled(s.ansi && !s.display_hex);
-    let ansi = attach_terminal_action(ansi, s, Action::Ansi, s.display_hex, cx);
+        s.display_hex,
+        cx,
+    );
     let options = [
         b(
             Action::Latest,
@@ -382,7 +484,7 @@ fn controls(
     Controls {
         options,
         actions,
-        encoding: encoding_menu(s, en, cx),
+        encoding: encoding_control(s, en, named, cx),
     }
 }
 
@@ -398,7 +500,7 @@ pub(super) fn render(
         options,
         actions,
         encoding,
-    } = controls(s, f, t, en, ui, cx);
+    } = controls(s, f, t, en, ui, false, cx);
     let probe = ui.toolbar_probe.as_ref();
     let mut encoding = Some(encoding);
     let mut toolbar = div()
@@ -407,7 +509,11 @@ pub(super) fn render(
         .gap(px(space::XS))
         .min_w_0()
         .max_w_full();
-    let viewport = visible_width(ui.workspace_width);
+    // The splitter is the sole entry to inline connection parameters.
+    // MQTT retains its existing protocol-specific workspace controls.
+    let has_legacy_dialog = !session_sidebar::supported(s.kind);
+    let count = TRACKS + OPTIONS - usize::from(!has_legacy_dialog);
+    let viewport = visible_width(ui.workspace_width, count);
     toolbar = toolbar.child(
         div()
             .id(("terminal-actions", s.id))
@@ -417,7 +523,7 @@ pub(super) fn render(
             .overflow_x_scroll()
             .child(
                 tracked_row(probe)
-                    .w(px(width(TRACKS + OPTIONS)))
+                    .w(px(width(count)))
                     .children(
                         options
                             .into_iter()
@@ -429,7 +535,14 @@ pub(super) fn render(
                                     .flatten()
                             }),
                     )
-                    .children(actions),
+                    .children(
+                        actions
+                            .into_iter()
+                            .enumerate()
+                            .filter_map(|(index, button)| {
+                                (has_legacy_dialog || index != 5).then_some(button)
+                            }),
+                    ),
             ),
     );
     if let Some(rx) = s
@@ -477,40 +590,33 @@ pub(super) fn sidebar_groups(
     t: &Tokens,
     en: bool,
     ui: &DeviceWorkspace,
+    grid: session_sidebar::ActionGrid,
     cx: &mut Cx<'_>,
 ) -> SidebarGroups {
     let Controls {
         options,
-        actions: [record, pause, clear, find, export, config, connection],
+        actions: [record, pause, clear, find, export, _config, connection],
         encoding,
-    } = controls(s, f, t, en, ui, cx);
+    } = controls(s, f, t, en, ui, true, cx);
     let [latest, display, ansi, stamp, scope, wrap, follow] = options;
-    let receive = col()
-        .min_w_0()
-        .child(
-            row()
-                .flex_wrap()
-                .child(display)
-                .child(ansi)
-                .child(encoding)
-                .child(stamp)
-                .child(scope)
-                .child(wrap)
-                .child(follow)
-                .child(latest)
-                .child(record)
-                .child(pause)
-                .child(clear)
-                .child(find)
-                .child(export),
-        )
-        .children(
-            s.network
-                .as_ref()
-                .and_then(|link| link.rx_control(en, t, cx)),
+    let actions = [display, ansi]
+        .into_iter()
+        .map(IntoElement::into_any_element)
+        .chain(std::iter::once(encoding))
+        .chain(
+            [
+                stamp, scope, wrap, follow, latest, record, pause, clear, find, export,
+            ]
+            .into_iter()
+            .map(IntoElement::into_any_element),
         );
+    let receive = col().min_w_0().child(grid.render(actions)).children(
+        s.network
+            .as_ref()
+            .and_then(|link| link.sidebar_rx_control(en, t, cx)),
+    );
     SidebarGroups {
-        connection: row().flex_wrap().child(config).child(connection),
+        connection: grid.render([connection.into_any_element()]),
         receive,
     }
 }
@@ -588,7 +694,7 @@ impl DeviceWorkspace {
                 {
                     let m = probe.borrow();
                     let bounds = &m.bounds;
-                    assert_eq!(bounds.len(), TRACKS + OPTIONS);
+                    assert_eq!(bounds.len(), TRACKS + OPTIONS - 1);
                     for b in bounds {
                         assert!((f32::from(b.size.width) - TRACK).abs() <= 1.);
                         assert!(b.top() == bounds[0].top());

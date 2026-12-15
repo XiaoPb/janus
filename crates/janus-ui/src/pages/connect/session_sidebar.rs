@@ -1,10 +1,10 @@
 use super::*;
-use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
+use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Role};
 
 const MIN_WIDTH: f32 = 192.;
 const DEFAULT_WIDTH: f32 = 240.;
 const MAX_WIDTH: f32 = 384.;
-const KEEP_TERMINAL: f32 = 248.;
+const KEEP_TERMINAL: f32 = 240.;
 const COLLAPSE_SLOP: f32 = space::XL;
 const DIVIDER: f32 = space::SM;
 
@@ -17,6 +17,7 @@ struct Drag {
     pointer: f32,
     start: f32,
     next: f32,
+    from_open: bool,
 }
 
 #[derive(Debug)]
@@ -47,34 +48,52 @@ impl Sidebar {
         (self.open && Self::fits(workspace))
             .then(|| self.width.clamp(MIN_WIDTH, Self::max_width(workspace)))
     }
-    fn toggle(&mut self) {
-        self.open = !self.open;
-        self.drag = None;
-    }
     fn begin(&mut self, pointer: f32, workspace: f32) {
-        if let Some(start) = self.visible_width(workspace) {
+        if Self::fits(workspace) {
+            let visible = self.visible_width(workspace);
+            let start = visible.unwrap_or_default();
             self.drag = Some(Drag {
                 pointer,
                 start,
                 next: start,
+                from_open: visible.is_some(),
             });
         }
     }
     fn preview(&mut self, pointer: f32, workspace: f32) {
         if let Some(drag) = self.drag.as_mut() {
             drag.next = drag.start + pointer - drag.pointer;
-            if Self::fits(workspace) {
+            if drag.from_open && Self::fits(workspace) {
                 self.width = drag.next.clamp(MIN_WIDTH, Self::max_width(workspace));
             }
         }
     }
     fn finish(&mut self, pointer: f32, workspace: f32) {
         self.preview(pointer, workspace);
-        if let Some(drag) = self.drag.take()
-            && drag.next <= MIN_WIDTH - COLLAPSE_SLOP
-        {
-            self.open = false;
-            self.width = drag.start;
+        if let Some(drag) = self.drag.take() {
+            if drag.from_open && drag.next <= MIN_WIDTH - COLLAPSE_SLOP {
+                self.open = false;
+                self.width = drag.start;
+            } else if !drag.from_open && Self::fits(workspace) && drag.next >= COLLAPSE_SLOP {
+                self.open = true;
+                if drag.next >= MIN_WIDTH {
+                    self.width = drag.next.min(Self::max_width(workspace));
+                }
+            }
+        }
+    }
+    fn nudge(&mut self, wider: bool, workspace: f32) {
+        if !Self::fits(workspace) {
+            return;
+        }
+        match (self.visible_width(workspace), wider) {
+            (None, true) => self.open = true,
+            (Some(w), false) if w <= MIN_WIDTH => self.open = false,
+            (Some(w), _) => {
+                let change = if wider { space::XL } else { -space::XL };
+                self.width = (w + change).clamp(MIN_WIDTH, Self::max_width(workspace));
+            }
+            _ => {}
         }
     }
 }
@@ -100,39 +119,7 @@ fn active_panel<'a>(
     Some(&mut ui.fields.get_mut(&id)?.sidebar)
 }
 
-pub(super) fn toggle(s: &Session, open: bool, workspace: f32, en: bool, cx: &mut Cx<'_>) -> Button {
-    let (kind, id, epoch) = (s.kind, s.id, s.epoch);
-    let label = match (open, en) {
-        (true, true) => "Hide options",
-        (false, true) => "Show options",
-        (true, false) => "收起选项",
-        (false, false) => "显示选项",
-    };
-    Button::new(("device-sidebar-toggle", id))
-        .ghost()
-        .small()
-        .p_0()
-        .size(px(control::TERMINAL))
-        .child(
-            Icon::new(if open {
-                IconId::ToggleSidebar
-            } else {
-                IconId::ExpandSidebar
-            })
-            .size(px(control::INLINE_ICON)),
-        )
-        .accessibility_label(label)
-        .tooltip(label)
-        .disabled(!Sidebar::fits(workspace))
-        .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
-            if let Some(sidebar) = active_panel(app, kind, id, epoch) {
-                sidebar.toggle();
-                cx.notify();
-            }
-        }))
-}
-
-fn parameters(s: &Session, f: &Fields, en: bool) -> Vec<(&'static str, String)> {
+pub(super) fn parameters(s: &Session, f: &Fields, en: bool) -> Vec<(&'static str, String)> {
     let l = |zh, english| if en { english } else { zh };
     match s.kind {
         "uart" if f.applied_serial.is_none() && !s.hardware => vec![
@@ -169,68 +156,83 @@ fn caption(label: &str, t: &Tokens) -> Div {
         .text_sm()
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ActionGrid {
+    grid: Grid,
+    per_row: usize,
+}
+impl ActionGrid {
+    pub(super) fn new(panel_width: f32, en: bool) -> Self {
+        let grid = Grid::new(
+            panel_width - 2. * (space::MD + space::HAIRLINE),
+            Columns::Twelve,
+        );
+        let min = if en { 105. } else { 88. };
+        let per_row = if grid.fits(&[(6, min), (6, min)]) {
+            2
+        } else {
+            1
+        };
+        Self { grid, per_row }
+    }
+    pub(super) fn render(self, items: impl IntoIterator<Item = AnyElement>) -> Div {
+        let item_width = self.grid.span(12 / self.per_row);
+        let mut grid = col().gap(px(space::XS)).w_full().min_w_0();
+        let mut items = items.into_iter().peekable();
+        while items.peek().is_some() {
+            grid = grid.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(self.grid.gutter()))
+                    .children(
+                        items
+                            .by_ref()
+                            .take(self.per_row)
+                            .map(|item| div().w(px(item_width)).min_w_0().child(item)),
+                    ),
+            );
+        }
+        grid
+    }
+}
+
 pub(super) struct Sections {
     pub(super) groups: terminal_toolbar::SidebarGroups,
     pub(super) routes: Option<Div>,
     pub(super) send_tools: Vec<AnyElement>,
     pub(super) send_details: Vec<Div>,
     pub(super) protocol: Option<Div>,
+    pub(super) tx: Option<AnyElement>,
+    pub(super) grid: ActionGrid,
+    pub(super) width: f32,
 }
 pub(super) struct PanelSpec<'a> {
     pub(super) session: &'a Session,
     pub(super) fields: &'a Fields,
     pub(super) tokens: &'a Tokens,
     pub(super) en: bool,
-    pub(super) width: f32,
     pub(super) workspace: f32,
 }
 
-pub(super) fn layout(
-    terminal: AnyElement,
+fn render_panel(
     sections: Sections,
-    spec: PanelSpec<'_>,
+    spec: &PanelSpec<'_>,
     cx: &mut Cx<'_>,
-) -> AnyElement {
+) -> impl IntoElement + use<> {
     let PanelSpec {
         session: s,
         fields: f,
         tokens: t,
         en,
-        width,
-        workspace,
-    } = spec;
-    let (kind, id, epoch) = (s.kind, s.id, s.epoch);
+        ..
+    } = *spec;
     let label = |zh, english| if en { english } else { zh };
     let section = || col().min_w_0().gap(px(space::SM)).flex_shrink_0();
     let params = section()
-        .child(
-            line()
-                .justify_between()
-                .child(caption(label("连接参数", "Connection parameters"), t))
-                .child(toggle(s, true, workspace, en, cx)),
-        )
-        .children(
-            parameters(s, f, en)
-                .into_iter()
-                .filter(|(_, v)| !v.is_empty())
-                .map(|(key, value)| {
-                    line()
-                        .items_start()
-                        .child(text(key, t.ink_muted).flex_shrink_0())
-                        .child(
-                            text(value.clone(), t.ink)
-                                .id(key)
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_right()
-                                .tooltip(move |w, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(value.clone())
-                                        .build(w, cx)
-                                }),
-                        )
-                }),
-        )
+        .child(caption(label("连接参数", "Connection parameters"), t))
+        .child(session_params::sidebar(s, f, t, en, cx))
+        .children(sections.tx)
         .child(sections.groups.connection);
     let receive = section()
         .border_t_1()
@@ -244,12 +246,11 @@ pub(super) fn layout(
         .border_color(rgb(t.line))
         .pt(px(space::SM))
         .child(caption(label("发送设置", "Send settings"), t))
-        .child(line().flex_wrap().children(sections.send_tools))
+        .child(sections.grid.render(sections.send_tools))
         .children(sections.send_details);
-
-    let sidebar = div()
-        .id(("device-sidebar", id))
-        .w(px(width))
+    div()
+        .id(("device-sidebar", s.id))
+        .w(px(sections.width))
         .h_full()
         .flex_shrink_0()
         .min_h_0()
@@ -275,16 +276,58 @@ pub(super) fn layout(
                         .pt(px(space::SM))
                         .child(form)
                 })),
-        );
+        )
+}
+
+pub(super) fn layout(
+    terminal: AnyElement,
+    sections: Option<Sections>,
+    spec: PanelSpec<'_>,
+    cx: &mut Cx<'_>,
+) -> AnyElement {
+    let (kind, id, epoch) = (spec.session.kind, spec.session.id, spec.session.epoch);
+    let t = spec.tokens;
+    let expanded = sections.is_some();
+    let sidebar = sections.map(|sections| render_panel(sections, &spec, cx));
+    let fits = Sidebar::fits(spec.workspace);
+    let label = match (expanded, spec.en) {
+        (true, true) => "Resize device sidebar",
+        (false, true) => "Drag to open device sidebar",
+        (true, false) => "调整设备侧栏宽度",
+        (false, false) => "拖动展开设备侧栏",
+    };
     let hover = t.shell_item_hover();
     let divider = div()
         .id(("device-sidebar-sash", id))
         .w(px(DIVIDER))
-        .h_full()
         .flex_shrink_0()
-        .cursor_col_resize()
-        .relative()
-        .hover(move |d| d.bg(hover))
+        .tab_index(0)
+        .tab_stop(fits)
+        .role(Role::Splitter)
+        .aria_label(label)
+        .when(expanded, |e| e.relative().h_full())
+        .when(!expanded, |e| {
+            e.absolute()
+                .left_0()
+                .top(px(space::SM))
+                .bottom(px(space::SM))
+        })
+        .when(fits, |e| e.cursor_col_resize().hover(move |d| d.bg(hover)))
+        .on_key_down(JanusApp::window_listener(
+            cx,
+            move |app, e: &KeyDownEvent, _, cx| {
+                let key = e.keystroke.key.as_str();
+                if !matches!(key, "left" | "right") {
+                    return;
+                }
+                let available = app.devices_ui.workspace_width;
+                if let Some(sidebar) = active_panel(app, kind, id, epoch) {
+                    sidebar.nudge(key == "right", available);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            },
+        ))
         .child(
             div()
                 .absolute()
@@ -316,8 +359,9 @@ pub(super) fn layout(
     });
     // Unlike labels or tabs, the drag surface stays alive until release, even
     // below minimum width. This avoids losing the final event while collapsing.
-    observe_sash(div(), 1)
+    observe_layout(div(), expanded)
         .id(("device-sidebar-layout", id))
+        .relative()
         .size_full()
         .flex()
         .min_w_0()
@@ -351,7 +395,7 @@ pub(super) fn layout(
                 }
             }),
         )
-        .child(sidebar)
+        .children(sidebar)
         .child(divider)
         .child(terminal)
         .into_any_element()
@@ -359,33 +403,40 @@ pub(super) fn layout(
 
 #[derive(Clone, Copy, Default)]
 struct Probe {
-    toggle: Option<gpui_kit::Point<gpui_kit::Pixels>>,
     sash: Option<gpui_kit::Point<gpui_kit::Pixels>>,
+    side: Option<NativeBox>,
+    recv: Option<NativeBox>,
+    send: Option<NativeBox>,
 }
 
 thread_local! {
     static PROBE: std::cell::Cell<Option<Probe>> = const { std::cell::Cell::new(None) };
 }
 
-pub(super) fn observe_toggle(div: Div, index: usize) -> Div {
+fn observe_layout(div: Div, expanded: bool) -> Div {
     if PROBE.get().is_none() {
         return div;
     }
     div.on_children_prepainted(move |bounds, _, _| {
         if let Some(mut probe) = PROBE.get() {
-            probe.toggle = bounds.get(index).map(|b| b.center());
+            probe.sash = bounds.get(usize::from(expanded)).map(|b| b.center());
+            probe.side = if expanded {
+                bounds.first().copied()
+            } else {
+                None
+            };
             PROBE.set(Some(probe));
         }
     })
 }
-
-fn observe_sash(div: Div, index: usize) -> Div {
+pub(super) fn observe_terminal(div: Div) -> Div {
     if PROBE.get().is_none() {
         return div;
     }
     div.on_children_prepainted(move |bounds, _, _| {
         if let Some(mut probe) = PROBE.get() {
-            probe.sash = bounds.get(index).map(|b| b.center());
+            probe.recv = bounds.first().copied();
+            probe.send = bounds.last().copied();
             PROBE.set(Some(probe));
         }
     })
@@ -401,6 +452,29 @@ impl DeviceWorkspace {
             .expect("local test controls")
             .sidebar;
         sidebar.open = true;
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn smoke_stage_next_tcp(
+        app: &mut JanusApp,
+        id: u64,
+        destination: std::net::SocketAddr,
+        window: &mut Window,
+        cx: &mut Cx<'_>,
+    ) {
+        assert!(destination.ip().is_loopback() && app.is_workspace_fixture(id));
+        let ui = &mut app.devices_ui;
+        let fields = ui.fields.get(&id).expect("TCP fixture fields");
+        let editor = fields.tcp_next.as_ref().expect("inline TCP profile");
+        for ((_, input), value) in editor
+            .values
+            .iter()
+            .zip([destination.ip().to_string(), destination.port().to_string()])
+        {
+            input.update(cx, |state, cx| state.set_value(value, window, cx));
+        }
+        let epoch = ui.mock.sessions[&id].epoch;
+        app.connect_tcp_sidebar(id, epoch, cx);
     }
 
     pub(crate) fn smoke_device_sidebar(
@@ -464,11 +538,21 @@ impl DeviceWorkspace {
                 id
             });
             let closed = draw(window, cx);
-            let toggle = closed.toggle.expect("device sidebar toggle");
-            assert!(closed.sash.is_none());
-            gesture(window, cx, toggle, toggle, false);
+            let left = closed.sash.expect("collapsed sidebar drag divider");
+            assert!(closed.side.is_none());
+            gesture(window, cx, left, left, false);
+            assert!(
+                draw(window, cx).side.is_none(),
+                "a click alone must not open the sidebar"
+            );
+            gesture(window, cx, left, point(left.x + px(64.), left.y), true);
             let opened = draw(window, cx);
             assert!(app.read(cx).devices_ui.fields[&id].sidebar.open);
+            let side = opened.side.expect("expanded sidebar");
+            let recv = opened.recv.expect("receive card");
+            let send = opened.send.expect("send card");
+            assert!((f32::from(side.top() - recv.top())).abs() <= 1.);
+            assert!((f32::from(side.bottom() - send.bottom())).abs() <= 1.);
             let sash = opened.sash.expect("device sidebar drag divider");
             let resized = point(sash.x + px(32.), sash.y);
             gesture(window, cx, sash, resized, true);
@@ -477,7 +561,7 @@ impl DeviceWorkspace {
             let collapsed = point(after.x - px(150.), after.y);
             gesture(window, cx, after, collapsed, true);
             let closed = draw(window, cx);
-            assert!(closed.sash.is_none() && closed.toggle.is_some());
+            assert!(closed.sash.is_some() && closed.side.is_none());
             assert!(!app.read(cx).devices_ui.fields[&id].sidebar.open);
         }
         eprintln!("JANUS_DEVICE_SIDEBAR_OK UART BLE TCP");
@@ -492,7 +576,8 @@ mod tests {
     fn default_compact_drag_resize_collapse_and_reopen() {
         let mut pane = Sidebar::default();
         assert_eq!(pane.visible_width(900.), None);
-        pane.toggle();
+        pane.begin(0., 900.);
+        pane.finish(64., 900.);
         assert_eq!(pane.visible_width(900.), Some(DEFAULT_WIDTH));
         pane.begin(300., 900.);
         pane.finish(340., 900.);
@@ -502,17 +587,35 @@ mod tests {
         assert_eq!(pane.visible_width(900.), Some(MIN_WIDTH));
         pane.finish(150., 900.);
         assert_eq!(pane.visible_width(900.), None);
-        pane.toggle();
+        pane.begin(0., 900.);
+        pane.finish(64., 900.);
         assert_eq!(pane.visible_width(900.), Some(DEFAULT_WIDTH + 40.));
+    }
+
+    #[test]
+    fn labeled_commands_use_equal_tracks_and_switch_before_captions_clip() {
+        for (width, en, expected) in [
+            (192., false, 1),
+            (240., false, 2),
+            (240., true, 1),
+            (280., true, 2),
+        ] {
+            let grid = ActionGrid::new(width, en);
+            assert_eq!(grid.per_row, expected);
+            let span = grid.grid.span(12 / expected);
+            let rendered = span * expected as f32 + grid.grid.gutter() * (expected - 1) as f32;
+            assert!((rendered - grid.grid.width()).abs() < 0.01);
+        }
     }
 
     #[test]
     fn narrow_window_preserves_editor_width_and_does_not_forget_sidebar() {
         let mut pane = Sidebar::default();
-        pane.toggle();
+        pane.begin(0., 900.);
+        pane.finish(64., 900.);
         assert_eq!(pane.visible_width(430.), None);
-        assert_eq!(pane.visible_width(460.), None);
-        assert_eq!(pane.visible_width(476.), Some(204.));
+        assert_eq!(pane.visible_width(455.), None);
+        assert_eq!(pane.visible_width(462.), Some(198.));
         assert_eq!(pane.visible_width(1000.), Some(DEFAULT_WIDTH));
         assert!(supported("uart") && supported("ble") && supported("tcp"));
         assert!(!supported("mqtt"));

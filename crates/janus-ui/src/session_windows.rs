@@ -568,6 +568,65 @@ pub(super) async fn smoke_protocol(
     width: f32,
     height: f32,
 ) {
+    if std::env::var_os("JANUS_SMOKE_DEVICE_PROTOCOL").is_some() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        cx.update(|cx| {
+            primary
+                .update(cx, |_, window, cx| {
+                    app.update(cx, |app, cx| {
+                        app.goto(Route::Tcp);
+                        cx.notify();
+                    });
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    app.update(cx, |app, cx| {
+                        app.devices_ui.stage_sidebar_test("tcp");
+                        pages::connect::DeviceWorkspace::smoke_stage_next_tcp(
+                            app,
+                            binding.device_id,
+                            address,
+                            window,
+                            cx,
+                        );
+                    });
+                })
+                .expect("apply inline TCP connection parameters")
+        });
+        let until = Instant::now() + Duration::from_secs(4);
+        loop {
+            let ready = cx.update(|cx| {
+                let app = app.read(cx);
+                assert_eq!(
+                    app.service.stream_binding(binding.device_id).unwrap(),
+                    binding
+                );
+                app.tabs()
+                    .items
+                    .iter()
+                    .any(|(id, _)| *id != binding.device_id)
+            });
+            if ready {
+                break;
+            }
+            assert!(
+                Instant::now() < until,
+                "TCP sidebar did not open a second session"
+            );
+            cx.background_executor()
+                .timer(Duration::from_millis(20))
+                .await;
+        }
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.devices_ui.select_tab("tcp", Some(binding.device_id));
+                cx.notify();
+            })
+        });
+        eprintln!("JANUS_DEVICE_SIDEBAR_TCP_INLINE_OK existing session preserved");
+        // Keep the listener alive until the second session has been published.
+        drop(listener);
+    }
     let binding = cx.update(|cx| {
         primary
             .update(cx, |_, window, cx| {

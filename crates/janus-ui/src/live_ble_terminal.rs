@@ -57,25 +57,28 @@ impl GattSession {
             .any(|c| c.path == path && (c.write || c.write_without_response))
     }
 
+    fn rx_picker(&self, key: SessionKey, en: bool, cx: &mut Cx<'_>) -> RxPicker {
+        RxPicker {
+            key,
+            items: self
+                .channels
+                .iter()
+                .filter(|c| c.notify)
+                .map(|c| RxItem {
+                    path: c.path,
+                    label: self.label(c.path).into(),
+                })
+                .collect(),
+            values: self.filter.clone(),
+            app: cx.weak_entity(),
+            en,
+        }
+    }
+
     pub(super) fn rx_control(&self, key: SessionKey, en: bool, t: &Tokens, cx: &mut Cx<'_>) -> Div {
-        let items = self
-            .channels
-            .iter()
-            .filter(|c| c.notify)
-            .map(|c| RxItem {
-                path: c.path,
-                label: self.label(c.path).into(),
-            })
-            .collect();
         control_group()
             .child(text("RX UUID", t.ink_muted))
-            .child(RxPicker {
-                key,
-                items,
-                values: self.filter.clone(),
-                app: cx.weak_entity(),
-                en,
-            })
+            .child(self.rx_picker(key, en, cx))
     }
 
     pub(super) fn tx_control(
@@ -83,6 +86,17 @@ impl GattSession {
         key: SessionKey,
         height: f32,
         en: bool,
+        cx: &mut Cx<'_>,
+    ) -> Option<AnyElement> {
+        self.tx_picker(key, height, en, false, cx)
+    }
+
+    fn tx_picker(
+        &self,
+        key: SessionKey,
+        height: f32,
+        en: bool,
+        named: bool,
         cx: &mut Cx<'_>,
     ) -> Option<AnyElement> {
         use gpui_kit::{
@@ -101,15 +115,22 @@ impl GattSession {
         }
         let current = self.tx;
         let app = cx.weak_entity();
-        Some(
-            Button::new(format!("ble-tx-{}-{}", key.session_id, key.epoch))
-                .ghost()
+        let button = Button::new(format!("ble-tx-{}-{}", key.session_id, key.epoch))
+            .ghost()
+            .h(px(height))
+            .p_0()
+            .tooltip(label)
+            .accessibility_label(label);
+        let glyph = Icon::new(IconId::Settings);
+        let button = if named {
+            terminal_toolbar::named_contents(button, glyph, label)
+        } else {
+            button
                 .w(px(control::ICON_COMPACT))
-                .h(px(height))
-                .p_0()
-                .child(Icon::new(IconId::Settings).size(px(control::INLINE_ICON)))
-                .tooltip(label)
-                .accessibility_label(label)
+                .child(glyph.size(px(control::INLINE_ICON)))
+        };
+        Some(
+            button
                 .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
                     menu = menu
                         .scrollable(true)
@@ -156,6 +177,35 @@ impl GattSession {
                 })
                 .into_any_element(),
         )
+    }
+}
+
+impl Link {
+    pub(crate) fn sidebar_rx_control(&self, en: bool, t: &Tokens, cx: &mut Cx<'_>) -> Option<Div> {
+        let gatt = self.gatt_session.as_ref()?;
+        Some(
+            line()
+                .flex_wrap()
+                .justify_between()
+                .child(
+                    control_group()
+                        .child(Icon::new(IconId::Receive).size(px(control::INLINE_ICON)))
+                        .child(text("RX UUID", t.ink_muted)),
+                )
+                .child(gatt.rx_picker(self.key, en, cx)),
+        )
+    }
+
+    pub(crate) fn sidebar_tx_control(
+        &self,
+        online: bool,
+        en: bool,
+        cx: &mut Cx<'_>,
+    ) -> Option<AnyElement> {
+        self.gatt_session
+            .as_ref()
+            .filter(|_| online)
+            .and_then(|gatt| gatt.tx_picker(self.key, control::TERMINAL, en, true, cx))
     }
 }
 
