@@ -10,6 +10,7 @@ use janus_services::{
     AppService, Route as Wire, SendRequest, SessionKey, automation::AutomationState as State,
 };
 use std::path::PathBuf;
+mod exchange;
 mod lua;
 
 const INTERVAL: usize = 1;
@@ -168,6 +169,7 @@ pub(super) struct Workspace {
     immediate: bool,
     dirty: bool,
     library: Library,
+    import: Option<(Library, usize)>,
     file: Option<PathBuf>,
     steps: Vec<Step>,
     selected: Option<usize>,
@@ -225,6 +227,7 @@ impl Workspace {
             choice: [0; 5],
             immediate: false,
             dirty: false,
+            import: None,
             library: lib.ok().flatten().unwrap_or_default(),
             file,
             steps: vec![],
@@ -741,7 +744,11 @@ fn toolbar(ctx: &PageContext<'_>, ws: &Workspace, en: bool, cx: &mut Ctx<'_>) ->
 
 fn directory(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
     let query = ws.val(QUERY, cx).to_lowercase();
-    let mut d = col().child(field(ws, QUERY, tr(en, "搜索", "Search")));
+    let mut d = col().child(exchange::controls(ws, en, cx)).child(field(
+        ws,
+        QUERY,
+        tr(en, "搜索", "Search"),
+    ));
     let entries = ws
         .library
         .commands
