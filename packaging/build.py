@@ -36,9 +36,36 @@ def licenses(dst):
     put(ICON / "tabler/LICENSE", dst / "Tabler-LICENSE")
 
 
+def windows_signing():
+    mode = os.getenv("JANUS_WINDOWS_SIGNING", "unsigned")
+    if mode not in {"unsigned", "development", "release"}:
+        raise ValueError("Invalid JANUS_WINDOWS_SIGNING")
+    if os.getenv("GITHUB_REF_TYPE") == "tag" and mode != "release":
+        raise ValueError("Windows version-tag packages require trusted release signing")
+    if mode == "unsigned":
+        return None
+    thumbprint = os.getenv("JANUS_WINDOWS_SIGNING_THUMBPRINT", "")
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", thumbprint):
+        raise ValueError("Set JANUS_WINDOWS_SIGNING_THUMBPRINT to a certificate in CurrentUser/My")
+    cmd = ["pwsh", "-NoProfile", "-File", ROOT / "packaging/sign-windows.ps1"]
+    options = ["-Thumbprint", thumbprint]
+    if mode == "development":
+        options.append("-Development")
+    else:
+        timestamp = os.getenv("JANUS_WINDOWS_TIMESTAMP_URL", "")
+        if not timestamp.startswith("https://"):
+            raise ValueError("Set JANUS_WINDOWS_TIMESTAMP_URL to an HTTPS timestamp authority")
+        options.extend(["-TimestampServer", timestamp])
+    return lambda artifact: subprocess.run([*cmd, "-Path", artifact, *options], check=True)
+
+
 def windows(tmp):
+    sign = windows_signing()
     source = tmp / "Janus"
-    put(BINARY, source / BINARY.name)
+    staged_exe = source / BINARY.name
+    put(BINARY, staged_exe)
+    if sign:
+        sign(staged_exe)
     licenses(source)
     archive = OUT / f"{STEM}-portable.zip"
     shutil.make_archive(str(archive.with_suffix("")), "zip", tmp, "Janus")
@@ -49,6 +76,8 @@ def windows(tmp):
     subprocess.run(["makensis", "/V2", f"/DSOURCE={source}", f"/DOUTPUT={installer}",
                     f"/DVERSION={VERSION}", f"/DNUMERIC={NUMERIC}",
                     f"/DICONFILE={ICON / 'app_icon.ico'}", ROOT / "packaging/windows.nsi"], check=True)
+    if sign:
+        sign(installer)
     return archive, installer
 
 

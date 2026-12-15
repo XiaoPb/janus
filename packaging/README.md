@@ -5,7 +5,10 @@ In GitHub Actions, open **Desktop checks**, choose **Run workflow**, and enable
 matching the workspace version (e.g. v0.1.0) runs the same packaging jobs.
 Branch pushes and pull requests only run tests. All three platform tests must
 pass before packaging starts. The workflow only uploads Actions artifacts; it
-does not push commits, create a GitHub Release, or access signing keys.
+does not push commits or create a GitHub Release. Hosted runners do not
+currently have a provisioned signing identity. Windows version-tag packaging
+fails closed until a release signer is configured; manual builds on a fresh
+hosted runner produce unsigned Windows artifacts.
 
 | Runner | Portable | Installer |
 | --- | --- | --- |
@@ -16,8 +19,8 @@ does not push commits, create a GitHub Release, or access signing keys.
 Each Actions artifact contains both formats plus SHA256SUMS. After extracting the
 Actions wrapper, verify with sha256sum -c *-SHA256SUMS (macOS: shasum -a 256 -c)
 or compare Get-FileHash -Algorithm SHA256 on Windows. Hashes detect corruption,
-not publisher identity. Windows and PKG installers are unsigned; macOS .app uses
-ad hoc signing only, not Developer ID or notarization. No auto-install authorization.
+not publisher identity. PKG installers are unsigned; macOS .app uses ad hoc
+signing only, not Developer ID or notarization. No auto-install authorization.
 
 ## Local reproduction
 
@@ -38,6 +41,40 @@ NSIS updates only the application executable, licenses, shortcut and uninstall
 metadata. Close Janus before upgrading. Uninstall uses explicit filenames and
 removes the program directory only when empty; recordings, logs and preferences
 remain. The Linux and macOS packages contain no cleanup scripts.
+
+## Windows Authenticode
+
+For a **local development build**, with a dedicated development code-signing
+certificate in the current Windows user's Personal store:
+
+    pwsh -NoProfile -File scripts/build-windows-signed.ps1 -Thumbprint <thumbprint>
+
+The wrapper signs the standard output, `target/release/janus-ui.exe`, after
+Cargo succeeds. Plain `cargo build` does not sign and can replace that file.
+Close any running Janus instance before rebuilding. The development signer
+must be the self-signed `CN=Janus Local Development`. Keep the private key
+non-exportable and out of Git and CI. Development signing does not change trust
+stores and does not remove SmartScreen warnings.
+
+To locally exercise signed packaging, set `JANUS_WINDOWS_SIGNING=development`
+and `JANUS_WINDOWS_SIGNING_THUMBPRINT` to the development certificate thumbprint
+before running `python packaging/build.py`. The portable ZIP contains the signed
+EXE; the NSIS setup EXE is signed after assembly. Development signatures are not
+for distribution. With no signing mode configured, the packager adds no
+signatures.
+
+For a **Windows release**, first provision an externally issued code-signing
+certificate with its signing key accessible to the Windows build account in
+`Cert:\CurrentUser\My` (for example through a supported hardware key provider).
+On that signing host set `JANUS_WINDOWS_SIGNING=release`,
+`JANUS_WINDOWS_SIGNING_THUMBPRINT`, and `JANUS_WINDOWS_TIMESTAMP_URL` to the
+HTTPS URL supplied by the timestamp authority. The packager aborts if the
+signer is missing, untrusted, self-signed, expired, or either executable lacks a
+verifiable timestamped signature. Signed files are hashed after signing. Windows
+version-tag builds enforce the same policy and cannot use development mode.
+Hosted release runs need the real signing identity provisioned before pushing
+a version tag; a thumbprint alone cannot provision a private key. The generated
+NSIS uninstaller is not signed separately.
 
 ## Acceptance before distribution
 
