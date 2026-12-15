@@ -246,6 +246,9 @@ impl JanusApp {
                     {
                         view.refresh_effective_theme(cx);
                     }
+                    if second != view.status_second {
+                        pages::settings::check_if_due(view, cx);
+                    }
                     view.status_second = second;
                     if view.drain_events()
                         | (!view.is_mock() && view.poll_live_repeats(cx))

@@ -17,13 +17,16 @@ mod metrics {
     pub const APP_MARK: f32 = 64.;
 }
 mod artwork;
+mod feedback;
 mod folder_open;
 mod preferences;
 mod recipes;
+mod release_feed;
 mod sharing;
 mod shortcuts;
 mod storage;
 mod system_accent;
+mod updates;
 // Use the same Kit controls and draft-only mutations in every settings section.
 macro_rules! toggle_field {
     ($kind:ident, $field:ident, $icon:ident, $title:expr, $help:expr, $t:expr, $v:expr, $cx:expr) => {
@@ -83,6 +86,8 @@ pub struct Preferences {
     edits: appearance::Edits,
     version_copied: bool,
     update_info: bool,
+    updates: updates::State,
+    feedback: feedback::State,
     uninstall: bool,
     summary: bool,
     about_scroll: ScrollHandle,
@@ -113,7 +118,7 @@ impl Values {
     }
 }
 // The About scroll container has three direct children: product header,
-// updates/feedback (including its optional preview), and file locations.
+// the shared card containing both disclosures, and file locations.
 const ABOUT_FEEDBACK: usize = 1;
 
 impl Preferences {
@@ -324,6 +329,21 @@ impl Preferences {
         true
     }
 }
+
+fn disclosure_body(t: &Tokens) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(space::SM))
+        .px(px(space::SM))
+        .py(px(space::MD))
+        .border_t_1()
+        .border_color(rgb(t.line))
+}
+
+pub(crate) use updates::check_if_due;
 
 fn choice(
     id: &'static str,
@@ -1260,45 +1280,14 @@ pub fn render(
                 std::env::consts::OS,
                 context.mock(),
             );
-            let (header, updates) = visual::about(prefs, *t, locale, summary.clone(), cx);
-            let mut body = div()
-                .flex()
-                .flex_col()
-                .gap(px(space::SM))
-                .flex_none()
-                .child(updates);
-            if prefs.summary {
-                body = body
-                        .child(note(t, summary.clone()).pt(px(space::SM)))
-                        .child(note(
-                            t,
-                            l("prefs_the_summary_is_handed_to_the_system_clipboard_only_when_you_click_nothing_is_sent"),
-                        ))
-                        .child(
-                            regular_button(Button::new("copy-diagnostics"))
-                                .label(l("prefs_copy_diagnostics_summary"))
-                                .outline()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    // This is a user-initiated write, not part of startup,
-                                    // render smoke, or the in-memory diagnostics tests.
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        summary.clone(),
-                                    ));
-                                    this.preferences.transfer = Some(l("prefs_copy_requested"));
-                                    cx.notify();
-                                })),
-                        );
-                if let Some(status) = prefs.transfer {
-                    body = body.child(note(t, status));
-                }
-            }
+            let (header, updates) = visual::about(prefs, *t, locale, summary, cx);
             div()
                 .flex()
                 .flex_col()
                 .gap(px(space::SM))
                 .pb(px(space::LG))
                 .child(header.flex_none())
-                .child(body)
+                .child(updates.flex_none())
                 .child(visual::locations(prefs, *t, locale, cx).flex_none())
         }),
     };

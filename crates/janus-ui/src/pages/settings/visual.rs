@@ -1211,7 +1211,7 @@ pub(super) fn about(
                     "设备调试、协议解析与波形分析",
                     "Device debugging, protocol decoding, and waveform analysis.",
                 )))
-                .child(note(&t, summary))
+                .child(note(&t, summary.clone()))
                 .child(
                     div()
                         .w_full()
@@ -1259,20 +1259,9 @@ pub(super) fn about(
             cx.notify()
         })),
     );
-    let info = if p.update_info {
-        info.child(
-            note(
-                &t,
-                w(
-                    "暂不支持在线检查更新。",
-                    "Online update checks are unavailable.",
-                ),
-            )
-            .py(px(space::SM)),
-        )
-    } else {
-        info
-    };
+    let info = info.when(p.update_info, |card| {
+        card.child(disclosure_body(&t).child(updates::panel(p, &t, locale, cx)))
+    });
     let info = info
         .child(field(
             &t,
@@ -1306,6 +1295,9 @@ pub(super) fn about(
                 cx.notify()
             })),
         );
+    let info = info.when(p.summary, |card| {
+        card.child(disclosure_body(&t).child(feedback::panel(&t, locale, summary, p, cx)))
+    });
     (
         result.child(caption(w("更新与帮助", "Updates and help"))),
         info,
@@ -1317,13 +1309,6 @@ pub(super) fn locations(p: &Preferences, t: Tokens, locale: &'static str, cx: &m
     let l = |k| labels(locale, k);
 
     let mut fields = group(&t)
-        .child(field(
-            &t,
-            IconId::World,
-            w("更新网络", "Update network"),
-            w("暂不支持在线更新。", "Online updates are unavailable."),
-            note(&t, w("未启用", "Disabled")),
-        ))
         .child(field(
             &t,
             IconId::Save,
@@ -1376,7 +1361,7 @@ pub(super) fn locations(p: &Preferences, t: Tokens, locale: &'static str, cx: &m
         .flex()
         .flex_col()
         .gap(px(space::SM))
-        .child(caption(w("网络与文件位置", "Network and files")))
+        .child(caption(w("文件位置", "File locations")))
         .child(fields)
 }
 

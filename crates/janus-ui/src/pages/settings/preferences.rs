@@ -131,6 +131,10 @@ pub struct Values {
     pub path: String,
     #[serde(default)]
     pub(crate) app_log_level: crate::runtime_log::Level,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) update_channel: Option<super::release_feed::Channel>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) auto_check_updates: bool,
     pub lines: u32,
     pub mib: u32,
     pub raw: bool,
@@ -190,6 +194,8 @@ impl Default for Values {
             window: 10,
             path: janus_services::SettingsStore::DATA_ALIAS.into(),
             app_log_level: crate::runtime_log::Level::default(),
+            update_channel: None,
+            auto_check_updates: false,
             lines: 2000,
             mib: 64,
             raw: true,

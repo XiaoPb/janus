@@ -177,6 +177,43 @@ struct Runtime {
     failed: AtomicBool,
     closing: AtomicBool,
     dropped: AtomicU64,
+    recent: Mutex<Recent>,
+}
+
+// Only retain successfully written event codes. Never read arbitrary files or include Detail.
+#[derive(Clone, Default)]
+pub(crate) struct Recent {
+    generation: u64,
+    pub(crate) filename: String,
+    pub(crate) lines: std::collections::VecDeque<String>,
+}
+impl Recent {
+    fn record(&mut self, generation: u64, filename: String, line: String) {
+        if self.generation != generation {
+            self.lines.clear();
+        }
+        self.generation = generation;
+        self.filename = filename;
+        if self.lines.len() >= 64 {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(line);
+    }
+}
+
+pub(crate) fn recent() -> Recent {
+    let Some(log) = LOGGER.get() else {
+        return Recent::default();
+    };
+    let Ok(config) = log.config.lock() else {
+        return Recent::default();
+    };
+    log.recent
+        .lock()
+        .ok()
+        .filter(|r| r.generation == config.generation && config.level != Level::Off)
+        .map(|r| r.clone())
+        .unwrap_or_default()
 }
 
 static LOGGER: OnceLock<Arc<Runtime>> = OnceLock::new();
@@ -197,6 +234,7 @@ pub(crate) fn start() -> Option<RunGuard> {
         failed: AtomicBool::new(false),
         closing: AtomicBool::new(false),
         dropped: AtomicU64::new(0),
+        recent: Mutex::default(),
     });
     let background = Arc::clone(&log);
     if std::thread::Builder::new()
@@ -421,6 +459,15 @@ fn worker(log: &Runtime, rx: &mpsc::Receiver<Option<Entry>>) {
                     entry.detail
                 ))
             })();
+            if result.is_ok()
+                && let Ok(mut recent) = log.recent.lock()
+            {
+                recent.record(
+                    config.generation,
+                    format!("{}-{:02}.log", file.prefix, file.index + 1),
+                    format!("{} {} {}", local_time, entry.level.label(), entry.code),
+                );
+            }
             if result.is_err() {
                 set_status(log, config.generation, true);
                 sink = None;
@@ -508,6 +555,19 @@ impl Segmented {
 mod tests {
     use super::*;
     #[test]
+    fn feedback_recent_is_bounded_and_isolates_storage_generations() {
+        let mut r = Recent::default();
+        for i in 0..70 {
+            r.record(1, "janus-01.log".into(), i.to_string());
+        }
+        assert_eq!(r.lines.len(), 64);
+        assert_eq!(r.lines.front().unwrap(), "6");
+        r.record(2, "janus-02.log".into(), "Info application_started".into());
+        assert_eq!(r.lines.len(), 1);
+        assert_eq!(r.filename, "janus-02.log");
+    }
+
+    #[test]
     fn runtime_timestamp_applies_the_local_offset_to_each_event() {
         let event: jiff::Timestamp = "2026-12-15T20:01:02.345Z".parse().unwrap();
         assert_eq!(
@@ -565,6 +625,7 @@ mod tests {
             failed: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             dropped: AtomicU64::new(0),
+            recent: Mutex::default(),
         });
         let background = Arc::clone(&runtime);
         let handle = std::thread::spawn(move || worker(&background, &rx));
