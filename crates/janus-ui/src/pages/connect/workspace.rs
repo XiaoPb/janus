@@ -12,7 +12,7 @@ use gpui_kit::{
     base::input::{InputEvent, InputState, TextareaState},
     component::{
         Disableable, Sizable,
-        button::{Button, ButtonVariant, ButtonVariants},
+        button::{Button, ButtonCustomVariant, ButtonVariant, ButtonVariants},
         checkbox::Checkbox,
         input::{Input, Textarea},
     },
@@ -58,7 +58,6 @@ const SUBSCRIPTION_QOS_WIDTH: f32 = 62.;
 const SUBSCRIPTION_STATE_WIDTH: f32 = 98.;
 const SUBSCRIPTION_RESULTS_HEIGHT: f32 = 2. * (control::TERMINAL + space::SM);
 const ROUTE_SELECT_WIDTH: f32 = 180.;
-const DISPLAY_SELECT_WIDTH: f32 = 82.;
 const MODE_SELECT_WIDTH: f32 = 118.;
 const EOL_SELECT_WIDTH: f32 = 86.;
 const FORMAT_SELECT_WIDTH: f32 = 78.;
@@ -1988,9 +1987,12 @@ fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) 
             && matches!(a, Action::Config)
             && !session_params::available(s)
             && !s.network.as_ref().is_some_and(|link| link.gatt.is_some()));
-    let button = Button::new(format!("terminal-{id}-{a:?}"))
-        .small()
-        .h(px(control::TERMINAL));
+    let action_key = if matches!(a, Action::Display(_)) {
+        format!("terminal-{id}-Display")
+    } else {
+        format!("terminal-{id}-{a:?}")
+    };
+    let button = Button::new(action_key).small().h(px(control::TERMINAL));
     let icon = match a {
         Action::Pause => Some(if s.paused.is_some() {
             IconId::Resume
@@ -2873,7 +2875,6 @@ enum Field {
     Rx,
     StageWrite(bool),
     StageRx(bool),
-    Display,
     Request,
     Publish,
 }
@@ -2960,19 +2961,6 @@ fn session_choice(
                     ],
                 )
             }
-            Field::Display => {
-                let plain = if en { "Text" } else { "文本" };
-                (
-                    "display",
-                    if en { "Display" } else { "显示格式" },
-                    if s.display_hex { "HEX" } else { plain }.into(),
-                    false,
-                    vec![
-                        (plain.into(), Action::Display(false)),
-                        ("HEX".into(), Action::Display(true)),
-                    ],
-                )
-            }
             Field::Request | Field::Publish => {
                 let request = matches!(field, Field::Request);
                 let label = match (request, en) {
@@ -3017,7 +3005,6 @@ fn selector_dimensions(panel: Option<Panel>, field: Field) -> Option<(f32, f32)>
         (Some(Panel::Subscriptions), _) => Some((MODE_SELECT_WIDTH, control::FORM)),
         (Some(_), _) => None,
         (_, Field::Route) => Some((ROUTE_SELECT_WIDTH, control::TERMINAL)),
-        (_, Field::Display) => Some((DISPLAY_SELECT_WIDTH, control::TERMINAL)),
         _ => Some((MODE_SELECT_WIDTH, control::TERMINAL)),
     }
 }
@@ -3266,16 +3253,29 @@ fn terminal(
             control_group()
                 .gap_x(px(space::MD))
                 .child(tool(Action::Config, "参数", false, cx))
-                .child(tool(
-                    Action::Connection,
-                    if s.network.is_some() && !s.online {
-                        if en { "Disconnected" } else { "已断开" }
+                .child({
+                    let disabled = s.disconnect_after_flush || (s.network.is_some() && !s.online);
+                    let button = tool(
+                        Action::Connection,
+                        if s.network.is_some() && !s.online {
+                            if en { "Disconnected" } else { "已断开" }
+                        } else {
+                            connection_action(s)
+                        },
+                        disabled,
+                        cx,
+                    );
+                    if s.online && !s.listener() && !disabled {
+                        button.custom(
+                            ButtonCustomVariant::new(cx)
+                                .foreground(rgb(t.danger).into())
+                                .hover(rgb(t.surface_hover).into())
+                                .active(rgb(t.surface_hover).into()),
+                        )
                     } else {
-                        connection_action(s)
-                    },
-                    s.disconnect_after_flush || (s.network.is_some() && !s.online),
-                    cx,
-                )),
+                        button
+                    }
+                }),
         );
     // Share one intrinsic-width rail: expanded options start under Record,
     // even when labels or font metrics change. Wrap only between groups.
@@ -3297,7 +3297,13 @@ fn terminal(
                 .child(
                     control_group()
                         .child(tool(Action::Latest, "最新", false, cx))
-                        .child(selector(s, Field::Display, en, cx)),
+                        .child(toggle(
+                            Action::Display(!s.display_hex),
+                            s.display_hex,
+                            "显示 HEX",
+                            "显示文本",
+                            cx,
+                        )),
                 )
                 .child(
                     control_group()
@@ -4038,13 +4044,7 @@ mod defaults_tests {
 
     #[test]
     fn selector_geometry_tracks_the_host_row_instead_of_the_device_kind() {
-        for field in [
-            Field::Display,
-            Field::Request,
-            Field::Route,
-            Field::Write,
-            Field::Rx,
-        ] {
+        for field in [Field::Request, Field::Route, Field::Write, Field::Rx] {
             let (_, height) = selector_dimensions(None, field).unwrap();
             assert_eq!(height, control::TERMINAL);
             for panel in [Panel::Gatt, Panel::Config] {
