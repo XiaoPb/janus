@@ -18,6 +18,14 @@ UninstPage instfiles
 Section
   SetOutPath "$INSTDIR"
   File "${SOURCE}\janus-ui.exe"
+!ifdef WITH_LUA
+  File "${SOURCE}\janus-automation-lua.exe"
+  File "${SOURCE}\Lua-LICENSE"
+!else
+  ; Remove the previous bundled worker when downgrading to a core-only build.
+  Delete "$INSTDIR\janus-automation-lua.exe"
+  Delete "$INSTDIR\Lua-LICENSE"
+!endif
   File "${SOURCE}\LICENSE"
   File "${SOURCE}\Tabler-LICENSE"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
@@ -31,6 +39,8 @@ SectionEnd
 Section "Uninstall"
   Delete "$SMPROGRAMS\Janus.lnk"
   Delete "$INSTDIR\janus-ui.exe"
+  Delete "$INSTDIR\janus-automation-lua.exe"
+  Delete "$INSTDIR\Lua-LICENSE"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\Tabler-LICENSE"
   Delete "$INSTDIR\Uninstall.exe"

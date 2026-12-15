@@ -8,6 +8,10 @@ on:
         description: Build portable and installer artifacts after tests
         type: boolean
         default: false
+      with_lua:
+        description: Include the optional Lua automation worker in both desktop packages
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -45,6 +49,8 @@ jobs:
         os: [windows-latest, ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
+    env:
+      JANUS_WITH_LUA: ${{ inputs.with_lua && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -66,6 +72,10 @@ jobs:
           $nsis >> $env:GITHUB_PATH
       - run: rustup show
       - run: cargo build --locked --release -p janus-ui --bin janus-ui
+      - name: Build optional Lua worker
+        if: env.JANUS_WITH_LUA == 'true'
+        run: cargo build --locked --release -p janus-automation-lua --features worker --bin janus-automation-lua
+      - run: python packaging/test_build.py
       - run: python packaging/build.py
       - uses: actions/upload-artifact@v4
         with:

@@ -42,6 +42,24 @@ metadata. Close Janus before upgrading. Uninstall uses explicit filenames and
 removes the program directory only when empty; recordings, logs and preferences
 remain. The Linux and macOS packages contain no cleanup scripts.
 
+## Optional Lua worker
+
+Manual Actions builds can enable **Include the optional Lua automation worker**
+together with **Build portable and installer artifacts**. The default and tag
+packages exclude the worker even when an old binary exists in target/release.
+For local packaging, build the UI as above, then run:
+
+    cargo build --locked --release -p janus-automation-lua --features worker --bin janus-automation-lua
+
+Set `JANUS_WITH_LUA=true` for `python packaging/build.py`. The packager rejects
+missing or empty binaries. It stages the worker beside the UI: Janus/ in the
+portable Windows and Linux archives, the Windows install directory, /usr/bin
+in the DEB, and Janus.app/Contents/MacOS in the macOS ZIP and PKG. The worker
+receives the same Windows signing policy as the UI; macOS signs the helper
+before signing the bundle. Extract portable builds into a fresh directory so
+a previously extracted worker cannot persist. Packaging does not run scripts
+or grant a device capability. Test staging with `python packaging/test_build.py`.
+
 ## Windows Authenticode
 
 For a **local development build**, with a dedicated development code-signing

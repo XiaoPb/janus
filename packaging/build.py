@@ -31,7 +31,33 @@ def put(src, dst):
     shutil.copy2(src, dst)
 
 
+def with_lua():
+    flag = os.getenv("JANUS_WITH_LUA", "false")
+    if flag not in {"true", "false"}:
+        raise ValueError("JANUS_WITH_LUA must be true or false")
+    return flag == "true"
+
+
+def stage_executables(dst, sign=None):
+    sources = [BINARY]
+    if with_lua():
+        sources.append(BINARY.with_name("janus-automation-lua" + BINARY.suffix))
+    for src in sources:
+        if src.is_symlink() or not src.is_file() or not src.stat().st_size:
+            raise ValueError(f"Missing or invalid release executable: {src}")
+    staged = []
+    for src in sources:
+        exe = dst / src.name
+        put(src, exe)
+        if sign:
+            sign(exe)
+        staged.append(exe)
+    return staged
+
+
 def licenses(dst):
+    if with_lua():
+        put(ROOT / "packaging/Lua-LICENSE", dst / "Lua-LICENSE")
     put(ROOT / "LICENSE", dst / "LICENSE")
     put(ICON / "tabler/LICENSE", dst / "Tabler-LICENSE")
 
@@ -62,19 +88,16 @@ def windows_signing():
 def windows(tmp):
     sign = windows_signing()
     source = tmp / "Janus"
-    staged_exe = source / BINARY.name
-    put(BINARY, staged_exe)
-    if sign:
-        sign(staged_exe)
+    staged = stage_executables(source, sign)
     licenses(source)
     archive = OUT / f"{STEM}-portable.zip"
     shutil.make_archive(str(archive.with_suffix("")), "zip", tmp, "Janus")
     with zipfile.ZipFile(archive) as z:
-        if z.testzip() or "Janus/janus-ui.exe" not in z.namelist():
+        if z.testzip() or any(f"Janus/{exe.name}" not in z.namelist() for exe in staged):
             raise ValueError("Invalid portable ZIP")
     installer = OUT / f"{STEM}-setup.exe"
     subprocess.run(["makensis", "/V2", f"/DSOURCE={source}", f"/DOUTPUT={installer}",
-                    f"/DVERSION={VERSION}", f"/DNUMERIC={NUMERIC}",
+                    *(["/DWITH_LUA"] if with_lua() else []), f"/DVERSION={VERSION}", f"/DNUMERIC={NUMERIC}",
                     f"/DICONFILE={ICON / 'app_icon.ico'}", ROOT / "packaging/windows.nsi"], check=True)
     if sign:
         sign(installer)
@@ -85,7 +108,7 @@ def macos(tmp):
     app = tmp / "Janus.app"
     contents = app / "Contents"
     resources = contents / "Resources"
-    put(BINARY, contents / "MacOS/janus-ui")
+    staged = stage_executables(contents / "MacOS")
     licenses(resources)
     iconset = tmp / "Janus.iconset"
     iconset.mkdir()
@@ -103,6 +126,9 @@ def macos(tmp):
                 NSBluetoothPeripheralUsageDescription="Connect to Bluetooth devices selected in Janus.")
     (contents / "Info.plist").write_bytes(plistlib.dumps(info))
     run("plutil", "-lint", contents / "Info.plist")
+    for helper in staged[1:]:
+        run("codesign", "--force", "--sign", "-", helper)
+        run("codesign", "--verify", "--strict", helper)
     run("codesign", "--force", "--sign", "-", app)
     run("codesign", "--verify", "--strict", app)
     archive = OUT / f"{STEM}-portable.zip"
@@ -111,21 +137,21 @@ def macos(tmp):
     run("unzip", "-tq", archive)
     run("pkgbuild", "--component", app, "--identifier", bundle_id, "--version", NUMERIC,
         "--install-location", "/Applications", installer)
-    if "Janus.app/Contents/MacOS/janus-ui" not in run("pkgutil", "--payload-files", installer):
+    payload = run("pkgutil", "--payload-files", installer)
+    if any(f"Janus.app/Contents/MacOS/{exe.name}" not in payload for exe in staged):
         raise ValueError("Missing executable in PKG")
     return archive, installer
 
 
 def linux(tmp):
     portable = tmp / "Janus"
-    put(BINARY, portable / "janus-ui")
+    stage_executables(portable)
     licenses(portable)
     archive = OUT / f"{STEM}-portable.tar.gz"
     run("tar", "-czf", archive, "-C", tmp, "Janus")
     run("tar", "-tzf", archive)
     root = tmp / "pkg"
-    exe = root / "usr/bin/janus-ui"
-    put(BINARY, exe)
+    staged = stage_executables(root / "usr/bin")
     licenses(root / "usr/share/doc/janus-ui")
     put(ICON / "app_icon_128.png", root / "usr/share/icons/hicolor/128x128/apps/janus-ui.png")
     desktop = root / "usr/share/applications/janus-ui.desktop"
@@ -134,7 +160,7 @@ def linux(tmp):
                        "Icon=janus-ui\nTerminal=false\nCategories=Development;\n")
     (tmp / "debian").mkdir()
     (tmp / "debian/control").write_text("Source: janus-ui\n\nPackage: janus-ui\nArchitecture: any\n")
-    deps = run("dpkg-shlibdeps", "-O", "-e" + str(exe), cwd=tmp).strip().removeprefix("shlibs:Depends=")
+    deps = run("dpkg-shlibdeps", "-O", *("-e" + str(exe) for exe in staged), cwd=tmp).strip().removeprefix("shlibs:Depends=")
     if not deps or "\n" in deps:
         raise ValueError("Invalid Debian dependency list")
     (root / "DEBIAN").mkdir()
@@ -146,7 +172,8 @@ def linux(tmp):
         "Description: Janus device communication and plotting tool\n")
     installer = OUT / f"{STEM}.deb"
     run("dpkg-deb", "--root-owner-group", "--build", root, installer)
-    if "./usr/bin/janus-ui" not in run("dpkg-deb", "--contents", installer):
+    payload = run("dpkg-deb", "--contents", installer)
+    if any(f"./usr/bin/{exe.name}" not in payload for exe in staged):
         raise ValueError("Missing executable in DEB")
     return archive, installer
 
