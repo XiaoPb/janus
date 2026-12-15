@@ -33,12 +33,33 @@ pub fn write_terminal_export(path: &Path, text: &str) -> io::Result<()> {
     {
         return Err(invalid("invalid terminal export"));
     }
-    let _guard = crate::protocol_csv::naming::checked_directory(
-        path.parent().ok_or_else(|| invalid("no local directory"))?,
-    )?;
-    let mut out = File::create_new(path)?;
-    out.write_all(text.as_bytes())?;
-    out.sync_all()
+    publish_export(path, |out| out.write_all(text.as_bytes()))
+}
+
+fn publish_export(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path.parent().ok_or_else(|| invalid("no local directory"))?;
+    let _guard = crate::protocol_csv::naming::checked_directory(parent)?;
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".janus-export-{pid}-{seq}.tmp"));
+        let mut out = match File::create_new(&tmp) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        };
+        let written = write(&mut out).and_then(|()| out.sync_all());
+        drop(out);
+        // A hard link creates the final name only for complete exports, without
+        // the check/rename race that could overwrite a concurrently saved file.
+        let result = written.and_then(|()| fs::hard_link(&tmp, path));
+        let cleanup = fs::remove_file(&tmp);
+        return result.and(cleanup);
+    }
+    Err(io::Error::other("cannot reserve export temporary"))
 }
 
 struct Raw {
@@ -234,14 +255,23 @@ mod tests {
 
     #[test]
     fn terminal_export_is_local_and_never_overwrites() -> io::Result<()> {
-        let file = std::env::temp_dir().join(format!(
-            "janus-visible-{}-{}.txt",
+        let dir = std::env::temp_dir().join(format!(
+            "janus-visible-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
+        fs::create_dir(&dir)?;
+        let file = dir.join("snapshot.txt");
+        let failure = publish_export(&file, |out| {
+            out.write_all(b"prefix")?;
+            assert!(!file.exists());
+            Err(io::Error::other("injected write failure"))
+        });
+        assert!(failure.is_err());
+        assert_eq!(fs::read_dir(&dir)?.count(), 0);
         assert!(write_terminal_export(Path::new("relative.txt"), "test").is_err());
         assert!(write_terminal_export(&file.with_extension("dat"), "test").is_err());
         assert!(write_terminal_export(&file, "").is_err());
@@ -251,7 +281,8 @@ mod tests {
             io::ErrorKind::AlreadyExists
         );
         assert_eq!(fs::read_to_string(&file)?, "RX  00 FF");
-        fs::remove_file(file)
+        fs::remove_file(file)?;
+        fs::remove_dir(dir)
     }
 
     #[test]
