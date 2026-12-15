@@ -72,6 +72,9 @@ impl Image {
             goodix,
         })
     }
+    pub fn bytes(&self) -> &[u8] {
+        &self.data
+    }
     pub fn sha256(&self) -> String {
         use std::fmt::Write;
         self.digest
@@ -88,7 +91,7 @@ impl Image {
         self.data.len()
     }
 
-    /// Only a memory peer is wired to production callers. No physical transport.
+    /// Offline simulation uses only a memory peer.
     pub fn simulate(
         &self,
         cancel: &AtomicBool,

@@ -40,9 +40,11 @@ pub(super) fn parse(data: &[u8]) -> Result<Header, OtaError> {
     let word = |i| u32::from_le_bytes([info[i], info[i + 1], info[i + 2], info[i + 3]]);
     let size = word(4) as usize;
     let address = word(12);
+    // The boot metadata may describe an unpadded image or the original
+    // image before signature data was appended. Transfer the entire file.
     if size == 0
         || index == 0
-        || (size != index && size != data.len())
+        || size > data.len()
         || address.checked_add(data.len() as u32).is_none()
     {
         return Err(InvalidImage);

@@ -432,3 +432,52 @@ fn multiple_notifications_keep_full_paths_and_address_writes_independently() {
         2
     );
 }
+
+#[test]
+fn lease_reconnect_retains_route_and_isolates_boot_traffic() {
+    use crate::session::{Event, Transport as _};
+    let fake = Fake {
+        multi: true,
+        ..Default::default()
+    };
+    let mut session = Session::from(BleTransport::new(fake.clone(), config()));
+    let events = session.take_events().unwrap();
+    let next = || events.recv_timeout(Duration::from_secs(2)).unwrap();
+    session.open().unwrap();
+    assert_eq!(next(), Event::Opening);
+    assert_eq!(next(), Event::Opened);
+    for _ in 0..2 {
+        assert!(matches!(next(), Event::Data { .. }));
+    }
+    let lease = session.lease_gatt().unwrap();
+    assert!(session.lease_gatt().is_err());
+    let mut tap = lease.subscribe(EXTRA).unwrap();
+    assert_eq!(lease.max_write_len(EXTRA), Some(20));
+    assert!(lease.write(EXTRA, &[4], Some(false)).is_err());
+    lease.write(EXTRA, &[4], Some(true)).unwrap();
+    lease.reconnect(None).unwrap();
+    lease.write(TX, &[1, 2], Some(false)).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    assert_eq!(
+        runtime
+            .block_on(async { timeout(Duration::from_secs(2), tap.recv()).await })
+            .unwrap(),
+        Some(vec![0, 255])
+    );
+    drop(lease);
+    assert!(session.lease_gatt().is_err());
+    assert_eq!(next(), Event::Closing);
+    assert!(matches!(next(), Event::Closed { .. }));
+    assert_eq!(
+        fake.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&&s| s == "connect")
+            .count(),
+        2
+    );
+}

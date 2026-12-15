@@ -1,4 +1,4 @@
-//! Offline OTA: resolve and freeze a bounded package once, then use only that
+//! OTA: resolve and freeze a bounded package once, then use only that
 //! snapshot. Metadata and an upload digest are not proof of authenticity.
 use janus_protocols::ota::{Image, MAX_IMAGE};
 pub use janus_protocols::ota::{OtaError, Progress, Protocol};
@@ -9,6 +9,12 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 mod archive;
+mod live;
+pub use live::*;
+// Retain the original driver API and constants for comparison with ComBridge.
+#[allow(dead_code, unused_imports)]
+mod goodix;
+mod smp;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackageInfo {
@@ -16,6 +22,9 @@ pub struct PackageInfo {
     pub name: String,
     pub size: usize,
     pub sha256: String,
+    pub details: Vec<(String, String)>,
+    pub dual_bank_address: Option<String>,
+    pub load_address: Option<String>,
     pub target: Option<String>,
     pub version: Option<String>,
 }
@@ -99,7 +108,10 @@ fn build(
     if expected.is_some_and(|hash| !hash.eq_ignore_ascii_case(&sha256)) {
         return Err(OtaError::Integrity);
     }
-    let info = PackageInfo {
+    let mut info = PackageInfo {
+        details: Vec::new(),
+        dual_bank_address: None,
+        load_address: None,
         protocol,
         name,
         size: image.size(),
@@ -107,6 +119,9 @@ fn build(
         target,
         version: Some(image.version().to_owned()),
     };
+    if protocol == Protocol::GoodixNormal {
+        goodix::metadata(image.bytes(), &mut info)?;
+    }
     Ok(Package { image, info })
 }
 pub fn simulate(

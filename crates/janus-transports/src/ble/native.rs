@@ -25,6 +25,7 @@ impl NativeBle {
 pub struct Connection {
     adapter: Adapter,
     device: Device,
+    indications: Vec<Path>,
     chars: Vec<(Path, Characteristic)>,
 }
 impl Connection {
@@ -39,6 +40,12 @@ impl Connection {
 impl BleBackend for NativeBle {
     type Id = DeviceId;
     type Connection = Connection;
+    fn address(&self, id: &DeviceId) -> String {
+        let raw = id.to_string();
+        raw.strip_prefix("BluetoothLE#BluetoothLE")
+            .and_then(|s| s.split_once('-'))
+            .map_or(raw.clone(), |(_, peer)| peer.to_owned())
+    }
     async fn advertisements(&self) -> Result<impl Stream<Item = Advertisement<DeviceId>> + '_> {
         Ok(self
             .0
@@ -57,13 +64,21 @@ impl BleBackend for NativeBle {
         Ok(Connection {
             adapter: self.0.clone(),
             device,
+            indications: Vec::new(),
             chars: Vec::new(),
         })
     }
 }
 impl Gatt for Connection {
+    fn indicates(&self, path: Path) -> bool {
+        self.indications.contains(&path)
+    }
+    async fn max_write_len(&self, path: Path) -> Result<usize> {
+        self.get(path)?.max_write_len_async().await.map_err(error)
+    }
     async fn discover(&mut self) -> Result<Vec<Channel>> {
         self.chars.clear();
+        self.indications.clear();
         let mut channels = Vec::new();
         for svc in self.device.discover_services().await.map_err(error)? {
             let service = svc.uuid_async().await.map_err(error)?.as_u128();
@@ -73,6 +88,9 @@ impl Gatt for Connection {
                     characteristic: c.uuid_async().await.map_err(error)?.as_u128(),
                 };
                 let props = c.properties().await.map_err(error)?;
+                if props.indicate {
+                    self.indications.push(path);
+                }
                 channels.push(Channel {
                     path,
                     notify: props.notify || props.indicate,

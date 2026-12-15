@@ -10,3 +10,14 @@ janus-protocols.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 zip = { version = "2.6.1", default-features = false, features = ["deflate"] }
+
+async-trait = "0.1"
+mcumgr-toolkit = { version = "=0.20.0", default-features = false }
+thiserror.workspace = true
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+tracing = "0.1"
+
+[dev-dependencies]
+parking_lot = "0.12"
+ciborium = "0.2.2"
+sha2 = "0.10"

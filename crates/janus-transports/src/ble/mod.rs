@@ -16,8 +16,11 @@ use tokio::{
     sync::{mpsc as channel, oneshot},
     time::timeout,
 };
+mod lease;
 mod native;
 pub use bluest::DeviceId as NativeDeviceId;
+pub use lease::GattLease;
+use lease::Port;
 pub use native::NativeBle;
 
 type Result<T> = std::result::Result<T, Error>;
@@ -66,6 +69,7 @@ pub struct Channel {
 #[derive(Default, Clone)]
 pub(crate) struct Catalog {
     pub channels: Vec<Channel>,
+    port: Option<std::sync::Arc<Port>>,
     pub unavailable: Vec<Path>,
 }
 pub(crate) type SharedCatalog = std::sync::Arc<parking_lot::Mutex<Catalog>>;
@@ -92,11 +96,20 @@ pub struct BleConfig<I> {
 pub trait BleBackend: Send + Sync + 'static {
     type Id: Clone + Send + 'static;
     type Connection: Gatt;
+    fn address(&self, _id: &Self::Id) -> String {
+        String::new()
+    }
     async fn advertisements(&self) -> Result<impl Stream<Item = Advertisement<Self::Id>> + '_>;
     async fn connect(&self, id: &Self::Id) -> Result<Self::Connection>;
 }
 #[allow(async_fn_in_trait)]
 pub trait Gatt {
+    fn indicates(&self, _path: Path) -> bool {
+        false
+    }
+    async fn max_write_len(&self, _path: Path) -> Result<usize> {
+        Ok(20)
+    }
     async fn discover(&mut self) -> Result<Vec<Channel>>;
     /// Dropping this stream must revoke the notification subscription.
     async fn subscribe(&self, rx: Path) -> Result<impl Stream<Item = Result<Vec<u8>>> + '_>;
@@ -172,7 +185,21 @@ fn validate<I>(channels: &[Channel], cfg: &BleConfig<I>) -> Result<()> {
 
 // Keep draining notifications while a write is pending. Downstream Subscribers
 // still uses unbounded queues; bounding those requires a shared loss policy.
+// The caller retains the sole strong token until the acknowledgement deadline.
+// Late dequeues must never submit an expired write to a later connection.
+struct ExplicitWrite {
+    path: Path,
+    without: bool,
+    deadline: Instant,
+    permit: std::sync::Weak<()>,
+}
+impl ExplicitWrite {
+    fn active(&self) -> bool {
+        self.permit.strong_count() != 0 && Instant::now() < self.deadline
+    }
+}
 struct Write {
+    explicit: Option<ExplicitWrite>,
     session: Option<(flume::Sender<driver::Notice>, RequestId, SendRequest)>,
     bytes: Vec<u8>,
     ack: Option<mpsc::Sender<Result<()>>>,
@@ -226,101 +253,167 @@ impl Output {
         });
     }
 }
-async fn run<B: BleBackend>(
-    backend: &B,
-    cfg: BleConfig<B::Id>,
-    mut commands: channel::Receiver<Write>,
-    cancel: oneshot::Receiver<()>,
+async fn serve<C: Gatt, I>(
+    conn: &mut C,
+    cfg: &BleConfig<I>,
+    commands: &mut channel::Receiver<Write>,
     ready: &mut Option<mpsc::Sender<Result<()>>>,
     out: &Output,
+    port: &std::sync::Arc<Port>,
+    reopened: bool,
 ) -> Result<()> {
-    let mut conn = bounded(backend.connect(&cfg.id)).await?;
-    let result = async {
-        let mut discovered=bounded(conn.discover()).await?;
-        validate(&discovered,&cfg)?;
-        discovered.sort_by_key(|c|(c.path.service,c.path.characteristic));
-        let mut catalog=Catalog::default();
-        for group in discovered.chunk_by(|a,b|a.path==b.path) {
-            if let [single]=group {
-                catalog.channels.push(*single);
-            } else if group.iter().any(|c|c.notify) {
-                catalog.unavailable.push(group[0].path);
-            }
+    let mut discovered = bounded(conn.discover()).await?;
+    if !reopened {
+        validate(&discovered, cfg)?;
+    }
+    discovered.sort_by_key(|c| (c.path.service, c.path.characteristic));
+    let mut catalog = Catalog {
+        port: Some(port.clone()),
+        ..Catalog::default()
+    };
+    for group in discovered.chunk_by(|a, b| a.path == b.path) {
+        if let [single] = group {
+            catalog.channels.push(*single);
+        } else if group.iter().any(|c| c.notify) {
+            catalog.unavailable.push(group[0].path);
         }
-        // All subscriptions share a single opening budget. A failed optional
-        // subscription remains visible as unavailable, never as active.
-        let deadline=tokio::time::Instant::now()+LIMIT;
-        let mut rx=futures_util::stream::SelectAll::new();
-        let paths=std::iter::once(cfg.rx).chain(
-            catalog.channels.iter().filter(|c|c.notify && c.path!=cfg.rx).map(|c|c.path)
-        ).collect::<Vec<_>>();
-        for path in paths {
-            if path!=cfg.rx && (out.primary_only || out.session.is_none() || tokio::time::Instant::now()>=deadline) {
-                catalog.fail(path);
-                continue;
-            }
-            let sub=tokio::time::timeout_at(deadline,conn.subscribe(path)).await
-                .map_err(|_|Error::Operation("BLE subscription timeout".into())).and_then(|r|r);
-            match sub {
-                Ok(stream)=>{
-                    let stream=futures_util::stream::unfold(Some(Box::pin(stream)),move |next|async move {
-                        let mut stream=next?;
-                        let item=stream.next().await;
-                        let next=matches!(item,Some(Ok(_))).then_some(stream);
-                        Some(((path,item),next))
+    }
+    // All subscriptions share a single opening budget. A failed optional
+    // subscription remains visible as unavailable, never as active.
+    let deadline = tokio::time::Instant::now() + LIMIT;
+    let mut rx = futures_util::stream::SelectAll::new();
+    let paths = std::iter::once(cfg.rx)
+        .filter(|_| !reopened)
+        .chain(
+            catalog
+                .channels
+                .iter()
+                .filter(|c| c.notify && (reopened || c.path != cfg.rx))
+                .map(|c| c.path),
+        )
+        .collect::<Vec<_>>();
+    for path in paths {
+        if path != cfg.rx
+            && (out.primary_only
+                || out.session.is_none()
+                || tokio::time::Instant::now() >= deadline)
+        {
+            catalog.fail(path);
+            continue;
+        }
+        let sub = tokio::time::timeout_at(deadline, conn.subscribe(path))
+            .await
+            .map_err(|_| Error::Operation("BLE subscription timeout".into()))
+            .and_then(|r| r);
+        match sub {
+            Ok(stream) => {
+                let stream =
+                    futures_util::stream::unfold(Some(Box::pin(stream)), move |next| async move {
+                        let mut stream = next?;
+                        let item = stream.next().await;
+                        let next = matches!(item, Some(Ok(_))).then_some(stream);
+                        Some(((path, item), next))
                     });
-                    rx.push(Box::pin(stream));
-                }
-                Err(e) if path==cfg.rx=>return Err(e),
-                Err(_)=>catalog.fail(path),
+                rx.push(Box::pin(stream));
             }
+            Err(e) if !reopened && path == cfg.rx => return Err(e),
+            Err(_) => catalog.fail(path),
         }
-        *out.catalog.lock()=catalog;
+    }
+    let mut limits = std::collections::HashMap::new();
+    let query_until = deadline.min(tokio::time::Instant::now() + Duration::from_millis(250));
+    for c in &catalog.channels {
+        if c.write || c.write_without_response {
+            let len = if tokio::time::Instant::now() < query_until {
+                tokio::time::timeout_at(query_until, conn.max_write_len(c.path))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or(20)
+            } else {
+                20
+            };
+            limits.insert(c.path, len);
+        }
+    }
+    port.configure(&catalog.channels, limits, |p| conn.indicates(p));
+    *out.catalog.lock() = catalog;
+    if !reopened {
         out.events.publish(&TransportEvent::Open);
-        ready
-            .take()
-            .unwrap()
-            .send(Ok(()))
-            .map_err(|_| Error::NotOpen)?;
-        // Preserve a single write future across all incoming notifications.
-        // Dropping this future cancels the pending acknowledgement exactly once.
-        let writer = async {
-            while let Some(mut req) = commands.recv().await {
-                let path=req.session.as_ref().and_then(|(_,_,r)|Path::from_route(&r.route)).unwrap_or(cfg.tx);
-                let without_response=if path==cfg.tx {cfg.without_response}
-                else if let Some(c)=discovered.iter().find(|c|c.path==path && (c.write||c.write_without_response)){!c.write}
-                else {req.complete(Err(Error::Unsupported));continue;};
-                let result = bounded(conn.write(path, &req.bytes, without_response)).await;
-                if result.is_ok() {
-                    out.packet(Direction::Tx,path, std::mem::take(&mut req.bytes));
+    }
+    ready
+        .take()
+        .unwrap()
+        .send(Ok(()))
+        .map_err(|_| Error::NotOpen)?;
+    // Preserve a single write future across all incoming notifications.
+    // Dropping this future cancels the pending acknowledgement exactly once.
+    let writer = async {
+        while let Some(mut req) = commands.recv().await {
+            let (path, without_response) = if let Some(explicit) = &req.explicit {
+                if !explicit.active() {
+                    req.complete(Err(Error::NotOpen));
+                    continue;
                 }
-                req.complete(result.clone());
-                result?;
-                tokio::task::yield_now().await;
+                (explicit.path, explicit.without)
+            } else {
+                if reopened || port.leased() {
+                    req.complete(Err(Error::Operation("GATT busy".into())));
+                    continue;
+                }
+                let path = req
+                    .session
+                    .as_ref()
+                    .and_then(|(_, _, r)| Path::from_route(&r.route))
+                    .unwrap_or(cfg.tx);
+                let without_response = if path == cfg.tx {
+                    cfg.without_response
+                } else if let Some(c) = discovered
+                    .iter()
+                    .find(|c| c.path == path && (c.write || c.write_without_response))
+                {
+                    !c.write
+                } else {
+                    req.complete(Err(Error::Unsupported));
+                    continue;
+                };
+                (path, without_response)
+            };
+            let write = conn.write(path, &req.bytes, without_response);
+            let result = if let Some(explicit) = &req.explicit {
+                tokio::time::timeout_at(explicit.deadline.into(), write)
+                    .await
+                    .unwrap_or_else(|_| Err(Error::Operation("BLE write timeout".into())))
+            } else {
+                bounded(write).await
+            };
+            if result.is_ok() && req.explicit.is_none() {
+                out.packet(Direction::Tx, path, std::mem::take(&mut req.bytes));
             }
-            Ok(())
-        };
-        tokio::pin!(writer);
-        tokio::pin!(cancel);
-        loop {
-            tokio::select! {
-                biased;
-                _ = &mut cancel => return Ok(()),
-                result = &mut writer => return result,
-                packet = rx.next() => {
-                    let (path,item)=packet.ok_or_else(||Error::Operation("BLE disconnected".into()))?;
-                    match item {
-                        Some(Ok(bytes))=>out.packet(Direction::Rx,path,bytes),
-                        _ if path!=cfg.rx =>out.catalog.lock().fail(path),
-                        Some(Err(e))=>return Err(e),
-                        None=>return Err(Error::Operation("BLE disconnected".into())),
-                    }
+            req.complete(result.clone());
+            result?;
+            tokio::task::yield_now().await;
+        }
+        Ok(())
+    };
+    tokio::pin!(writer);
+
+    loop {
+        tokio::select! {
+            biased;
+
+            result = &mut writer => return result,
+            packet = rx.next() => {
+                let (path,item)=packet.ok_or_else(||Error::Operation("BLE disconnected".into()))?;
+                match item {
+                    Some(Ok(bytes))=>{if !port.dispatch(path,&bytes)? && !reopened {out.packet(Direction::Rx,path,bytes)}},
+                    _ if path!=cfg.rx && !port.watching(path) =>out.catalog.lock().fail(path),
+                    Some(Err(e))=>return Err(e),
+                    None=>return Err(Error::Operation("BLE disconnected".into())),
                 }
             }
         }
     }
-    .await;
-    result.and(bounded(conn.disconnect()).await)
 }
 pub struct BleTransport<B: BleBackend = NativeBle> {
     backend: std::sync::Arc<B>,
@@ -372,6 +465,7 @@ impl<B: BleBackend> BleTransport<B> {
         let (tx, rx) = mpsc::channel();
         w.commands
             .try_send(Write {
+                explicit: None,
                 bytes: data.to_vec(),
                 ack: Some(tx),
                 session: None,
@@ -397,6 +491,7 @@ impl<B: BleBackend> Transport for BleTransport<B> {
         let (cancel, stop) = oneshot::channel();
         let (tx, ready) = mpsc::channel();
         let backend = self.backend.clone();
+        let queue = commands.clone();
         let cfg = self.cfg.clone();
         let out = self.out.clone();
         let task = thread::Builder::new()
@@ -407,7 +502,16 @@ impl<B: BleBackend> Transport for BleTransport<B> {
                     .enable_all()
                     .build()
                     .map_err(|e| Error::OpenFailed(e.to_string()))
-                    .and_then(|rt| rt.block_on(run(&*backend, cfg, rx, stop, &mut signal, &out)));
+                    .and_then(|rt| {
+                        rt.block_on(lease::run(
+                            &*backend,
+                            cfg,
+                            (queue, rx),
+                            stop,
+                            &mut signal,
+                            &out,
+                        ))
+                    });
                 if let Some(tx) = signal {
                     let _ = tx.send(result.clone());
                 } else {
@@ -505,7 +609,18 @@ impl<B: BleBackend> From<BleTransport<B>> for Session {
                     rx.clone(),
                     |t, id, request, out| {
                         let worker = t.worker.as_ref().ok_or(Error::NotOpen)?;
+                        if t.out
+                            .catalog
+                            .lock()
+                            .port
+                            .as_ref()
+                            .is_some_and(|p| p.leased())
+                        {
+                            out.sent(id, request, Err(Error::Operation("GATT busy".into())));
+                            return Ok(());
+                        }
                         let write = Write {
+                            explicit: None,
                             bytes: request.payload.to_vec(),
                             ack: None,
                             session: Some((t.out.session.as_ref().unwrap().clone(), id, request)),

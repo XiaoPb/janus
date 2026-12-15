@@ -11,6 +11,7 @@ const MANIFEST: usize = 64 * 1024;
 struct Manifest {
     #[serde(rename = "format-version")]
     format: Option<u32>,
+    name: Option<String>,
     files: Vec<Entry>,
 }
 #[derive(serde::Deserialize)]
@@ -85,7 +86,7 @@ pub(super) fn open(protocol: Protocol, bytes: Vec<u8>) -> Result<Package, OtaErr
         return Err(Ambiguous);
     }
     let mut names = HashSet::new();
-    let mut image = None;
+    let mut images = Vec::new();
     let mut manifest = None;
     let mut total = 0u64;
     for index in 0..n {
@@ -113,7 +114,7 @@ pub(super) fn open(protocol: Protocol, bytes: Vec<u8>) -> Result<Package, OtaErr
         if entry.is_dir() {
             continue;
         }
-        let is_manifest = key == "manifest.json";
+        let is_manifest = protocol == Protocol::Smp && key == "manifest.json";
         let limit = if is_manifest {
             MANIFEST
         } else if key.ends_with(".bin") {
@@ -137,29 +138,25 @@ pub(super) fn open(protocol: Protocol, bytes: Vec<u8>) -> Result<Package, OtaErr
             return Err(Integrity);
         }
         if is_manifest {
-            if protocol != Protocol::Smp {
-                return Err(Ambiguous);
+            if !data.iter().all(u8::is_ascii_whitespace) {
+                manifest = Some(serde_json::from_slice::<Manifest>(&data).map_err(|_| Invalid)?);
             }
-            manifest = Some(serde_json::from_slice::<Manifest>(&data).map_err(|_| Invalid)?);
-        } else if image.replace((name, data)).is_some() {
-            return Err(Ambiguous);
+        } else {
+            images.push((name, data));
         }
     }
-    let (name, data) = image.ok_or(Invalid)?;
     let Some(manifest) = manifest else {
+        if images.len() > 1 {
+            return Err(Ambiguous);
+        }
+        let (name, data) = images.pop().ok_or(Invalid)?;
         return build(protocol, name, data, None, None);
     };
     if manifest.format.is_some_and(|v| v != 1) {
         return Err(Invalid);
     }
-    // Ignore non-image metadata just as the legacy manifest reader did,
-    // but never silently discard a second declared image or duplicate role.
-    if manifest.files.iter().any(|entry| {
-        entry.r#type.as_deref() != Some("application")
-            && entry.file.to_ascii_lowercase().ends_with(".bin")
-    }) {
-        return Err(Ambiguous);
-    }
+    // A multi-image nrfutil archive may also include a bootloader. Only
+    // the one designated application is consumed by the BLE update flow.
     let mut apps = manifest
         .files
         .into_iter()
@@ -168,14 +165,29 @@ pub(super) fn open(protocol: Protocol, bytes: Vec<u8>) -> Result<Package, OtaErr
     if apps.next().is_some() {
         return Err(Ambiguous);
     }
-    if app.file != name || app.size.is_some_and(|size| size != data.len()) {
+    let (name, data) = images
+        .into_iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(&app.file))
+        .ok_or(Integrity)?;
+    if app.size.is_some_and(|size| size != data.len()) {
         return Err(Integrity);
     }
-    let target = app.board.or(app.soc);
+    let target = app.board.clone().or_else(|| app.soc.clone());
     if target.as_deref().is_some_and(|s| !safe_text(s)) {
         return Err(Invalid);
     }
-    let package = build(protocol, name, data, target, app.sha256)?;
+    let mut package = build(protocol, name, data, target, app.sha256)?;
+    for (key, value) in [
+        ("name", manifest.name),
+        ("format-version", manifest.format.map(|v| v.to_string())),
+        ("board", app.board),
+        ("soc", app.soc),
+        ("version_MCUBOOT", app.version.clone()),
+    ] {
+        if let Some(value) = value.filter(|v| safe_text(v)) {
+            package.info.details.push((key.to_owned(), value));
+        }
+    }
     if let Some(v) = app.version {
         let actual = package.info().version.as_deref().ok_or(Integrity)?;
         if v != actual && (actual.contains('+') || v != format!("{actual}+0")) {

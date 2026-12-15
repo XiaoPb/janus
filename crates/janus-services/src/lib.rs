@@ -77,3 +77,6 @@ pub mod protocol_csv;
 pub use janus_protocols::waveform::supported as is_waveform;
 pub use janus_protocols::{command_schema, function_mask, profile, simple_schema};
 pub use protocol_csv::ProtocolCsvStatus;
+
+#[cfg(feature = "ble-native")]
+pub use app_service::ota_target::{OtaEvent, OtaJob};

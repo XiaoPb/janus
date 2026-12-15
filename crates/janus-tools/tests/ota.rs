@@ -74,7 +74,10 @@ fn ota_public_entry_drives_wire_upload_after_source_replacement() {
 fn ota_goodix_bin_and_zip_identical_no_reset() {
     let data = goodix();
     let file = Fixture::new("bin", &data);
-    let zipped = zip(&[("fw.bin", &data)]);
+    let zipped = zip(&[
+        ("fw.bin", &data),
+        ("manifest.json", br#"{"unrelated":true}"#),
+    ]);
     let package = inspect(GoodixNormal, &file.0).unwrap();
     assert_eq!(package.info().version.as_deref(), Some("31"));
     assert_eq!(
@@ -119,10 +122,22 @@ fn ota_rejects_ambiguous_paths_bombs_and_bad_digests() {
     }
 }
 #[test]
-fn ota_does_not_discard_conflicting_image_declarations() {
+fn ota_distinguishes_application_from_secondary_image() {
     let data = smp();
     let manifest=br#"{"files":[{"type":"application","file":"app.bin"},{"type":"bootloader","file":"bootloader.bin"}]}"#;
-    let f = zip(&[("manifest.json", manifest), ("app.bin", &data)]);
+    let f = zip(&[
+        ("bootloader.bin", b"not-an-application"),
+        ("manifest.json", manifest),
+        ("APP.bin", &data),
+    ]);
+    let pkg = inspect(Smp, &f.0).unwrap();
+    assert_eq!(pkg.info().name, "APP.bin");
+    let conflicting =br#"{"files":[{"type":"application","file":"app.bin"},{"type":"application","file":"other.bin"}]}"#;
+    let f = zip(&[
+        ("manifest.json", conflicting),
+        ("app.bin", &data),
+        ("other.bin", &data),
+    ]);
     assert_eq!(inspect(Smp, &f.0).unwrap_err(), OtaError::Ambiguous);
 }
 #[test]
