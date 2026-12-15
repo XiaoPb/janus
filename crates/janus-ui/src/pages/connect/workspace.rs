@@ -325,12 +325,12 @@ impl DeviceWorkspace {
             .is_some_and(|s| s.panel.is_some())
     }
     // A delayed backdrop click must never close another panel or confirm a discard.
-    fn can_dismiss_backdrop(&self, id: u64, epoch: u64) -> bool {
+    fn can_dismiss_backdrop(&self, id: u64, epoch: u64, panel: Panel) -> bool {
         self.mock.sessions.get(&id).is_some_and(|s| {
             self.active_tab(s.kind) == Some(id)
                 && s.epoch == epoch
-                && s.panel == Some(Panel::Config)
-                && !s.discard
+                && s.panel == Some(panel)
+                && !(panel == Panel::Config && s.discard)
         })
     }
     pub fn escape_modal(
@@ -2069,7 +2069,9 @@ fn attach_terminal_action(
         }))
 }
 fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
+    // Shield the whole card (including padding), but let short viewports scroll.
     let mut content = col()
+        .block_mouse_except_scroll()
         .p(px(space::LG))
         .bg(rgb(t.surface))
         .border_1()
@@ -2346,7 +2348,6 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
         && let Some(gatt) = &link.gatt
     {
         content = content
-            .block_mouse_except_scroll()
             .gap(px(space::MD))
             .w_full()
             .child(text(
@@ -2376,16 +2377,13 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
     } else if s.panel == Some(Panel::Config) {
         use gpui_kit::component::{scroll::ScrollableElement, tooltip::Tooltip};
         let serial = s.kind == "uart" || (s.kind == "ble" && !s.native_ble());
-        // Protect the entire card (padding included), not its full-width centering
-        // wrapper. Wheel events still reach the viewport on short windows.
         content = content
             .max_w(px(PARAMETER_DIALOG_MAX_WIDTH))
             .px(px(space::LG))
             .py(px(space::MD))
             .gap(px(space::NAV_INSET))
             .max_h_full()
-            .min_h_0()
-            .block_mouse_except_scroll();
+            .min_h_0();
         let (field, note) = match s.kind {
             "uart" => (
                 "波特率 · 1–4000000",
@@ -3677,7 +3675,7 @@ fn session_with_panel(
     cx: &mut Cx<'_>,
 ) -> AnyElement {
     let mut root = div().relative().size_full().child(terminal);
-    if s.panel.is_some() {
+    if let Some(active_panel) = s.panel {
         let viewport = div().id("device-panel").size_full().p(px(space::MD));
         let dialog = panel(s, f, t, en, cx);
         let viewport = if matches!(s.panel, Some(Panel::Subscriptions | Panel::Config)) {
@@ -3693,21 +3691,20 @@ fn session_with_panel(
             .occlude()
             .bg(t.modal_scrim())
             .child(viewport);
-        root = if s.panel == Some(Panel::Config) {
-            let (id, epoch) = (s.id, s.epoch);
-            root.child(scrim.id(("config-backdrop", id)).on_click(cx.listener(
-                move |app, _, window, cx| {
-                    cx.stop_propagation();
-                    if app.devices_ui.can_dismiss_backdrop(id, epoch) {
-                        app.devices_ui
-                            .action(id, epoch, Action::Dismiss, window, cx);
-                        cx.notify();
-                    }
-                },
-            )))
-        } else {
-            root.child(scrim)
-        };
+        let (id, epoch, kind) = (s.id, s.epoch, s.kind);
+        root = root.child(scrim.id(("device-backdrop", id)).on_click(cx.listener(
+            move |app, _, window, cx| {
+                cx.stop_propagation();
+                if !app.searching
+                    && app.route.key() == kind
+                    && app.devices_ui.can_dismiss_backdrop(id, epoch, active_panel)
+                {
+                    app.devices_ui
+                        .action(id, epoch, Action::Dismiss, window, cx);
+                    cx.notify();
+                }
+            },
+        )));
     }
     root.into_any_element()
 }
@@ -3785,23 +3782,31 @@ mod defaults_tests {
     use super::*;
 
     #[test]
-    fn backdrop_only_cancels_the_active_device_config_and_never_confirms_discard() {
+    fn backdrop_dismisses_only_the_current_panel_and_never_confirms_discard() {
         for (kind, target) in [("uart", 0), ("ble", 0), ("ble", 3), ("tcp", 0), ("mqtt", 0)] {
             let mut ui = DeviceWorkspace::default();
             let mut s = Session::new(7, kind, target);
             let epoch = s.epoch;
-            s.panel = Some(Panel::Config);
-            ui.mock.sessions.insert(7, s);
-            assert!(!ui.can_dismiss_backdrop(7, epoch));
-            ui.select_tab(kind, Some(7));
-            assert!(ui.can_dismiss_backdrop(7, epoch));
-            assert!(!ui.can_dismiss_backdrop(7, epoch + 1));
-            ui.mock.sessions.get_mut(&7).unwrap().discard = true;
-            assert!(!ui.can_dismiss_backdrop(7, epoch));
-            let s = ui.mock.sessions.get_mut(&7).unwrap();
-            s.discard = false;
             s.panel = Some(Panel::Recorder);
-            assert!(!ui.can_dismiss_backdrop(7, epoch));
+            ui.mock.sessions.insert(7, s);
+            assert!(!ui.can_dismiss_backdrop(7, epoch, Panel::Recorder));
+            ui.select_tab(kind, Some(7));
+            for panel in [
+                Panel::Recorder,
+                Panel::Gatt,
+                Panel::Certificate,
+                Panel::Subscriptions,
+                Panel::Config,
+            ] {
+                ui.mock.sessions.get_mut(&7).unwrap().panel = Some(panel);
+                assert!(ui.can_dismiss_backdrop(7, epoch, panel));
+                assert!(!ui.can_dismiss_backdrop(7, epoch + 1, panel));
+            }
+            assert!(!ui.can_dismiss_backdrop(7, epoch, Panel::Recorder));
+            ui.mock.sessions.get_mut(&7).unwrap().discard = true;
+            assert!(!ui.can_dismiss_backdrop(7, epoch, Panel::Config));
+            ui.mock.sessions.get_mut(&7).unwrap().panel = None;
+            assert!(!ui.can_dismiss_backdrop(7, epoch, Panel::Config));
         }
     }
 

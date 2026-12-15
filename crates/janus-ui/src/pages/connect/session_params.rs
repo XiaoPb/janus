@@ -41,7 +41,7 @@ pub(super) fn render(
     cx: &mut Cx<'_>,
 ) -> Div {
     let (id, epoch, kind) = (s.id, s.epoch, s.kind);
-    card = card.block_mouse_except_scroll().gap(px(space::MD));
+    card = card.gap(px(space::MD));
     if kind == "uart" && s.online {
         let busy = f.tools.serial_pending.is_some();
         card = card
@@ -93,7 +93,9 @@ pub(super) fn render(
         .on_click(cx.listener(move |app, _, window, cx| {
             if app.searching
                 || app.route.key() != kind
-                || !app.devices_ui.can_dismiss_backdrop(id, epoch)
+                || !app
+                    .devices_ui
+                    .can_dismiss_backdrop(id, epoch, Panel::Config)
             {
                 return;
             }
