@@ -1122,7 +1122,10 @@ pub(in super::super) fn session(
                         cx,
                     )
                 })),
-        )
+        );
+    let publish_actions = row()
+        .flex_shrink_0()
+        .justify_end()
         .child(crate::ui::regular_button(action(
             s,
             Action::Repeat,
@@ -1186,20 +1189,33 @@ pub(in super::super) fn session(
         page = page.child(text(err, t.danger).truncate())
     }
     page.child(body)
-        .children(repeat::controls(s, f, t, en, cx))
         .child(publisher)
+        .children(repeat::controls(s, f, t, en, cx))
         .child(
-            div().flex_shrink_0().capture_key_down(keyboard).child(
-                Textarea::new(&f.draft)
-                    .small()
-                    .min_h(px(PAYLOAD_MIN_HEIGHT))
-                    .max_h(px(if wide {
-                        PAYLOAD_MAX_HEIGHT
-                    } else {
-                        PAYLOAD_NARROW_MAX_HEIGHT
-                    }))
-                    .aria_label(l("负载，Ctrl+Enter 发送", "Payload · Ctrl+Enter to send")),
-            ),
+            row()
+                .flex_wrap()
+                .items_end()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(TOPIC_MIN_WIDTH))
+                        .capture_key_down(keyboard)
+                        .child(
+                            Textarea::new(&f.draft)
+                                .small()
+                                .min_h(px(PAYLOAD_MIN_HEIGHT))
+                                .max_h(px(if wide {
+                                    PAYLOAD_MAX_HEIGHT
+                                } else {
+                                    PAYLOAD_NARROW_MAX_HEIGHT
+                                }))
+                                .aria_label(l(
+                                    "负载，Ctrl+Enter 发送",
+                                    "Payload · Ctrl+Enter to send",
+                                )),
+                        ),
+                )
+                .child(publish_actions),
         )
         .into_any_element()
 }

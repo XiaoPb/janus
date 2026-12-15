@@ -394,10 +394,23 @@ impl DeviceWorkspace {
         self.prefill("uart", &name)
     }
     pub fn tabs(&self, kind: &str, language: Language) -> Vec<(u64, String)> {
+        self.matching_tabs(kind, language, false)
+    }
+
+    pub(crate) fn recordable_tabs(&self, kind: &str, language: Language) -> Vec<(u64, String)> {
+        self.matching_tabs(kind, language, true)
+    }
+
+    fn matching_tabs(
+        &self,
+        kind: &str,
+        language: Language,
+        online_only: bool,
+    ) -> Vec<(u64, String)> {
         self.mock
             .sessions
             .values()
-            .filter(|s| s.kind == kind)
+            .filter(|s| s.kind == kind && (!online_only || s.online))
             .map(|s| {
                 // Only the built-in TCP listener is a UI label, not an endpoint identifier.
                 let label = tr(s.listener() && language == Language::English, s.name());
@@ -1516,11 +1529,14 @@ fn landing(
             }
             content
         } else if k == "uart" {
-            page = page.flex_none().w_full().children(notice).child(details);
-            if !l.recent.is_empty() {
-                page = page.child(rows);
-            }
-            root.child(page.child(footer))
+            page = page
+                .flex_none()
+                .w_full()
+                .children(notice)
+                .child(details)
+                .child(footer);
+            root.child(page)
+                .children((!l.recent.is_empty()).then(|| card().mt(px(grid.gutter())).child(rows)))
         } else if compact {
             root.child(
                 page.flex_none()
@@ -3331,6 +3347,11 @@ fn terminal(
                             cx,
                         )),
                 )
+                .children(
+                    s.network
+                        .as_ref()
+                        .and_then(|link| link.rx_control(en, t, cx)),
+                )
                 .children((!s.hardware).then(|| {
                     control_group()
                         .child(tool(
@@ -3447,7 +3468,7 @@ fn terminal(
         }
         page = page.child(routes);
     } else if let Some(link) = &s.network {
-        page = link.controls(page, s, t, en, cx);
+        page = link.controls(page, t);
     } else if s.kind == "mqtt" {
         page = page.child(
             terminal_row()
@@ -3740,6 +3761,11 @@ fn terminal(
                                     "发送草稿：Enter 发送，Shift+Enter 换行"
                                 }),
                         ),
+                )
+                .children(
+                    s.network
+                        .as_ref()
+                        .and_then(|link| link.tx_control(s.online, composer_height(lh, 1), en, cx)),
                 )
                 .child(compose_button(
                     Action::Repeat,
@@ -4099,6 +4125,22 @@ mod defaults_tests {
         ui.select_tab("ble", None);
         assert_eq!(ui.active_tab("tcp"), Some(1));
         assert_eq!(ui.active_tab("ble"), None);
+    }
+
+    #[test]
+    fn recording_picker_omits_disconnected_tabs_without_hiding_them_in_workspace() {
+        let mut ui = DeviceWorkspace::default();
+        for (id, kind, online) in [(1, "tcp", true), (2, "ble", true), (3, "ble", false)] {
+            let mut session = Session::new(id, kind, 0);
+            session.online = online;
+            ui.mock.sessions.insert(id, session);
+        }
+        assert_eq!(ui.tabs("ble", Language::English).len(), 2);
+        let recordable = ui.recordable_tabs("ble", Language::English);
+        assert_eq!(recordable.len(), 1);
+        assert_eq!(recordable[0].0, 2);
+        ui.mock.sessions.get_mut(&2).unwrap().online = false;
+        assert!(ui.recordable_tabs("ble", Language::English).is_empty());
     }
 
     #[test]

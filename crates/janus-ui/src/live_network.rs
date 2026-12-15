@@ -346,17 +346,24 @@ impl Link {
             .as_ref()
             .map_or(&[], |gatt| gatt.filter.as_slice())
     }
-    pub(super) fn controls(
+    pub(super) fn rx_control(&self, en: bool, t: &Tokens, cx: &mut Cx<'_>) -> Option<Div> {
+        self.gatt_session
+            .as_ref()
+            .map(|g| g.rx_control(self.key, en, t, cx))
+    }
+    pub(super) fn tx_control(
         &self,
-        mut page: Div,
-        s: &Session,
-        t: &Tokens,
+        online: bool,
+        height: f32,
         en: bool,
         cx: &mut Cx<'_>,
-    ) -> Div {
-        if let Some(gatt) = &self.gatt_session {
-            page = page.child(gatt.controls(self.key, s.online, en, t, cx));
-        }
+    ) -> Option<AnyElement> {
+        self.gatt_session
+            .as_ref()
+            .filter(|_| online)
+            .and_then(|g| g.tx_control(self.key, height, en, cx))
+    }
+    pub(super) fn controls(&self, mut page: Div, t: &Tokens) -> Div {
         if let Some(e) = &self.error {
             page = page.child(text(e.clone(), t.danger).px(px(space::MD)));
         }

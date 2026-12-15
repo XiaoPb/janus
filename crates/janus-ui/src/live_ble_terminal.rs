@@ -1,7 +1,6 @@
 //! Per-session selectors. Changing the log filter never changes subscriptions;
 //! changing the terminal destination never changes a protocol binding.
 use super::*;
-use crate::pages::choice;
 use gpui_kit::{
     App, RenderOnce, SharedString, Subscription, WeakEntity,
     component::{
@@ -58,22 +57,7 @@ impl GattSession {
             .any(|c| c.path == path && (c.write || c.write_without_response))
     }
 
-    pub(super) fn controls(
-        &self,
-        key: SessionKey,
-        online: bool,
-        en: bool,
-        t: &Tokens,
-        cx: &mut Cx<'_>,
-    ) -> Div {
-        let tx_label = if en { "Send to" } else { "发送到" };
-        let filter_label = "RX UUID";
-        let tx = self
-            .channels
-            .iter()
-            .filter(|c| c.write || c.write_without_response)
-            .map(|c| (c.path, self.label(c.path)))
-            .collect::<Vec<_>>();
+    pub(super) fn rx_control(&self, key: SessionKey, en: bool, t: &Tokens, cx: &mut Cx<'_>) -> Div {
         let items = self
             .channels
             .iter()
@@ -83,56 +67,91 @@ impl GattSession {
                 label: self.label(c.path).into(),
             })
             .collect();
-        let mut row = terminal_row().justify_end().child(
-            control_group()
-                .child(text(filter_label, t.ink_muted))
-                .child(RxPicker {
-                    key,
-                    items,
-                    values: self.filter.clone(),
-                    app: cx.weak_entity(),
-                    en,
-                }),
-        );
-        if online && !tx.is_empty() {
-            row = row.child(
-                control_group().child(text(tx_label, t.ink_muted)).child(
-                    choice::select_at_height(
-                        control::TERMINAL,
-                        format!("ble-tx-{}-{}", key.session_id, key.epoch),
-                        tx_label,
-                        if en { "Write UUID" } else { "发送 UUID" },
-                        self.tx,
-                        tx,
-                        move |app, path, _, cx| {
-                            if let Some(link) = selected(app, key)
-                                && let Some(gatt) = &mut link.gatt_session
-                                && gatt.writable(path)
-                            {
-                                let changed = gatt.tx != Some(path);
-                                gatt.tx = Some(path);
-                                if let Some(rx) = gatt.rx {
-                                    link.ble_route = Some(format!(
-                                        "Notify {} · Write {}",
-                                        gatt.label(rx),
-                                        gatt.label(path)
-                                    ));
-                                }
-                                if changed
-                                    && let Some(f) = app.devices_ui.fields.get_mut(&key.session_id)
-                                {
-                                    f.repeat = None;
-                                }
-                                cx.notify();
-                            }
-                        },
-                        cx,
-                    )
-                    .w(px(UUID_TRIGGER_WIDTH)),
-                ),
-            );
+        control_group()
+            .child(text("RX UUID", t.ink_muted))
+            .child(RxPicker {
+                key,
+                items,
+                values: self.filter.clone(),
+                app: cx.weak_entity(),
+                en,
+            })
+    }
+
+    pub(super) fn tx_control(
+        &self,
+        key: SessionKey,
+        height: f32,
+        en: bool,
+        cx: &mut Cx<'_>,
+    ) -> Option<AnyElement> {
+        use gpui_kit::{
+            Anchor,
+            component::menu::{DropdownMenu, PopupMenuItem},
+        };
+        let label = if en { "Write UUID" } else { "发送 UUID" };
+        let tx = self
+            .channels
+            .iter()
+            .filter(|c| c.write || c.write_without_response)
+            .map(|c| (c.path, self.label(c.path)))
+            .collect::<Vec<_>>();
+        if tx.is_empty() {
+            return None;
         }
-        row
+        let current = self.tx;
+        let app = cx.weak_entity();
+        Some(
+            Button::new(format!("ble-tx-{}-{}", key.session_id, key.epoch))
+                .ghost()
+                .w(px(control::ICON_COMPACT))
+                .h(px(height))
+                .p_0()
+                .child(Icon::new(IconId::Settings).size(px(control::INLINE_ICON)))
+                .tooltip(label)
+                .accessibility_label(label)
+                .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
+                    menu = menu
+                        .scrollable(true)
+                        .max_h(px(UUID_MENU_MAX_HEIGHT))
+                        .max_w(px(UUID_MENU_WIDTH));
+                    for (path, name) in &tx {
+                        let app = app.clone();
+                        let path = *path;
+                        menu = menu.item(
+                            PopupMenuItem::new(name.clone())
+                                .checked(current == Some(path))
+                                .on_click(move |_, _, cx| {
+                                    let _ = app.update(cx, |app, cx| {
+                                        if let Some(link) = selected(app, key)
+                                            && let Some(gatt) = &mut link.gatt_session
+                                            && gatt.writable(path)
+                                        {
+                                            let changed = gatt.tx != Some(path);
+                                            gatt.tx = Some(path);
+                                            if let Some(rx) = gatt.rx {
+                                                link.ble_route = Some(format!(
+                                                    "Notify {} · Write {}",
+                                                    gatt.label(rx),
+                                                    gatt.label(path)
+                                                ));
+                                            }
+                                            if changed
+                                                && let Some(f) =
+                                                    app.devices_ui.fields.get_mut(&key.session_id)
+                                            {
+                                                f.repeat = None;
+                                            }
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                        );
+                    }
+                    menu
+                })
+                .into_any_element(),
+        )
     }
 }
 
