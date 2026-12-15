@@ -14,7 +14,7 @@ fn workspace_content_width(app: &JanusApp, window: &Window) -> f32 {
 }
 
 impl JanusApp {
-    fn tab_status(&self) -> String {
+    pub(super) fn tab_status(&self) -> String {
         let en = self.language == Language::English;
         let mock = self.is_mock();
         let route = self.route;
@@ -41,9 +41,24 @@ impl JanusApp {
             }
             _ if mock => route.pinned(self.language),
             _ => {
-                return self
-                    .devices_ui
-                    .with_export_status(route.key(), self.live_status(), en);
+                let mut status = self.live_status();
+                let active = if route == Route::Uart {
+                    self.live_tab
+                } else {
+                    self.devices_ui.active_tab(route.key())
+                };
+                if let Some(name) =
+                    active.and_then(|id| pages::protocols::applied_protocol_name(self, id))
+                {
+                    let label = if en { "Protocol" } else { "协议" };
+                    let protocol = format!("    {label}: {name}");
+                    if let Some(metrics) = status.find("    ") {
+                        status.insert_str(metrics, &protocol);
+                    } else {
+                        status.push_str(&protocol);
+                    }
+                }
+                return self.devices_ui.with_export_status(route.key(), status, en);
             }
         };
         // User-provided names must not create extra status metrics.
@@ -246,14 +261,7 @@ impl JanusApp {
         let content = match self.route {
             Route::Home => return pages::home::render(self, window, cx),
             Route::Uart | Route::Ble | Route::Tcp | Route::Mqtt => {
-                return pages::connect::render_workspace_with_tokens(
-                    &self.devices_ui,
-                    self.route.key(),
-                    t,
-                    self.language,
-                    &self.preferences,
-                    cx,
-                );
+                return self.render_device_workspace(t, cx);
             }
             Route::Protocols if !self.is_mock() => {
                 pages::protocols::live_library(self, t, cx).into_any_element()

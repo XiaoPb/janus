@@ -6,7 +6,11 @@ pub(super) fn available(s: &Session) -> bool {
     s.hardware && matches!(s.kind, "uart" | "tcp")
 }
 
-fn rows(s: &Session, serial: Option<&ConnectParams>, en: bool) -> Vec<(&'static str, String)> {
+pub(super) fn rows(
+    s: &Session,
+    serial: Option<&ConnectParams>,
+    en: bool,
+) -> Vec<(&'static str, String)> {
     let l = |zh, english| if en { english } else { zh };
     match (s.kind, serial) {
         ("uart", Some(p)) => vec![

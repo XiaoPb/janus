@@ -568,14 +568,43 @@ pub(super) async fn smoke_protocol(
     width: f32,
     height: f32,
 ) {
-    cx.update(|cx| {
+    let binding = cx.update(|cx| {
         primary
             .update(cx, |_, window, cx| {
+                let sidebar = std::env::var_os("JANUS_SMOKE_DEVICE_PROTOCOL").is_some();
                 app.update(cx, |app, cx| {
                     app.layout_probe = Some(state::layout::LayoutProbe::new(width, height));
-                    app.stage_detached_protocol_test(binding, window, cx);
+                    if sidebar {
+                        app.goto(Route::Tcp);
+                    }
                     cx.notify();
                 });
+                if sidebar {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    app.update(cx, |app, cx| {
+                        app.devices_ui.stage_sidebar_test("tcp");
+                        cx.notify();
+                    });
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                }
+                app.update(cx, |app, cx| {
+                    let binding = if sidebar {
+                        let binding = app.stage_sidebar_protocol_test(binding, window, cx);
+                        assert!(app.tab_status().contains("GH µProtocol"));
+                        eprintln!(
+                            "JANUS_DEVICE_SIDEBAR_PROTOCOL_OK TCP application, registry and footer"
+                        );
+                        app.goto(Route::Protocols);
+                        binding
+                    } else {
+                        app.stage_detached_protocol_test(binding, window, cx);
+                        binding
+                    };
+                    cx.notify();
+                    binding
+                })
             })
             .expect("stage a bound protocol tab")
     });

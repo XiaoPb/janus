@@ -362,6 +362,9 @@ impl Link {
             kind == "mqtt" && self.view.json,
         ))
     }
+    pub(super) fn sidebar_address(&self) -> Option<&str> {
+        self.ble_peer.as_ref()?.mac.as_deref()
+    }
     pub(crate) fn json_payload(&self) -> bool {
         self.view.json
     }

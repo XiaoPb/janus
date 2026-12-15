@@ -6,6 +6,7 @@ use super::recording::Phase;
 use crate::components::app_icon::{Icon, IconId};
 use crate::ui::design::{control, space};
 use crate::{JanusApp, ui::Tokens};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, AppContext, Context, Div, Entity, FocusHandle, InteractiveElement, IntoElement,
     KeyDownEvent, ParentElement, StatefulInteractiveElement, Styled, Window,
@@ -53,6 +54,8 @@ mod repeat;
 mod scenes;
 #[path = "session_params.rs"]
 mod session_params;
+#[path = "session_sidebar.rs"]
+mod session_sidebar;
 #[path = "terminal_encoding.rs"]
 mod terminal_encoding;
 pub(super) use terminal_encoding::TerminalEncoding;
@@ -210,6 +213,7 @@ struct LogTools {
     snapshot: Option<(usize, String)>,
 }
 struct Fields {
+    sidebar: session_sidebar::Sidebar,
     capture: Option<capture::Capture>,
     repeat_open: bool,
     interval: Entity<InputState>,
@@ -790,6 +794,7 @@ impl DeviceWorkspace {
         self.fields.insert(
             id,
             Fields {
+                sidebar: Default::default(),
                 capture: None,
                 repeat_open: false,
                 interval,
@@ -3271,15 +3276,25 @@ fn peer_summary(s: &Session, en: bool) -> String {
 type NativeBox = gpui_kit::Bounds<gpui_kit::Pixels>;
 type ComposerProbe = std::rc::Rc<std::cell::Cell<Option<(NativeBox, NativeBox)>>>;
 
+#[derive(Clone, Copy)]
+struct SessionHost<'a> {
+    ui: &'a DeviceWorkspace,
+    app: Option<&'a JanusApp>,
+}
+
 fn terminal(
     typography: TerminalType,
     s: &Session,
     f: &Fields,
     t: &Tokens,
     en: bool,
-    ui: &DeviceWorkspace,
+    host: SessionHost<'_>,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
+    let ui = host.ui;
+    let supported = session_sidebar::supported(s.kind);
+    let width = f.sidebar.visible_width(ui.workspace_width);
+    let expanded = supported && width.is_some();
     let probe = ui.composer_probe.as_ref();
     let b = |act, n: &str, off, cx: &mut Cx<'_>| action(s, act, tr(en, n), off, cx);
     let tool = |act, n: &str, off, cx: &mut Cx<'_>| b(act, n, off, cx).ghost();
@@ -3318,9 +3333,21 @@ fn terminal(
                     )
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD),
                 ),
-        )
-        .child(div().flex_1());
-    let bar = bar.child(terminal_toolbar::render(s, f, t, en, ui, cx));
+        );
+    let mut bar = bar;
+    if supported && !expanded {
+        bar = session_sidebar::observe_toggle(bar, 1).child(session_sidebar::toggle(
+            s,
+            false,
+            ui.workspace_width,
+            en,
+            cx,
+        ));
+    }
+    bar = bar.child(div().flex_1());
+    if !expanded {
+        bar = bar.child(terminal_toolbar::render(s, f, t, en, ui, cx));
+    }
     let card = || {
         col()
             .gap_0()
@@ -3376,6 +3403,7 @@ fn terminal(
                 ),
         );
     }
+    let mut sidebar_routes = None;
     if s.network.is_none() && (s.native_ble() || s.listener()) {
         let mut routes =
             terminal_row().child(control_group().child(selector(s, Field::Route, en, cx)));
@@ -3418,7 +3446,11 @@ fn terminal(
                 cx,
             ))
         }
-        page = page.child(routes);
+        if expanded {
+            sidebar_routes = Some(routes);
+        } else {
+            page = page.child(routes);
+        }
     } else if let Some(link) = &s.network {
         page = link.controls(page, t);
     } else if s.kind == "mqtt" {
@@ -3625,6 +3657,7 @@ fn terminal(
         .gap(px(space::SM))
         .overflow_y_scroll()
         .child(page);
+    let mut send_details = Vec::new();
     if f.tools.history {
         let mut menu = card()
             .p(px(space::SM))
@@ -3655,7 +3688,11 @@ fn terminal(
                     ),
             );
         }
-        upper = upper.child(menu);
+        if expanded {
+            send_details.push(menu);
+        } else {
+            upper = upper.child(menu);
+        }
     }
     let lh = typography.line;
     let compose_button =
@@ -3664,10 +3701,18 @@ fn terminal(
     let limit = f.composer_limit.clone();
     let draft = f.draft.clone();
     let editor = f.log.editor.clone();
+    let input_index = if expanded { 0 } else { 2 };
     let composer = line().on_children_prepainted(move |children, window, cx| {
-        let Some(input) = children.get(2) else { return };
+        let Some(input) = children.get(input_index) else {
+            return;
+        };
         if let Some(probe) = &probe {
-            probe.set(children.get(2).copied().zip(children.last().copied()));
+            probe.set(
+                children
+                    .get(input_index)
+                    .copied()
+                    .zip(children.last().copied()),
+            );
         }
         // Both panes have settled here. Their combined budget automatically
         // reflects wrapping controls, locale, sidebar, DPI and window height.
@@ -3678,14 +3723,74 @@ fn terminal(
             window.refresh();
         }
     });
+    let before_draft = vec![
+        terminal_toolbar::send_mode(s, composer_height(lh, 1), en, cx).into_any_element(),
+        send_ending(s, lh, en, cx),
+    ];
+    let mut after_draft = Vec::new();
+    if let Some(tx) = s
+        .network
+        .as_ref()
+        .and_then(|link| link.tx_control(s.online, composer_height(lh, 1), en, cx))
+    {
+        after_draft.push(tx);
+    }
+    after_draft.push(
+        compose_button(
+            Action::Repeat,
+            match (en, f.repeat.is_some()) {
+                (true, true) => "Stop repeating",
+                (true, false) => "Repeat send",
+                (false, true) => "停止循环发送",
+                (false, false) => "循环发送",
+            },
+            false,
+            cx,
+        )
+        .into_any_element(),
+    );
+    after_draft.push(
+        compose_button(
+            Action::HistoryList,
+            if en { "Send history" } else { "发送历史" },
+            s.history.is_empty(),
+            cx,
+        )
+        .into_any_element(),
+    );
+    if s.history_idx.is_some() {
+        after_draft.push(compose_button(Action::Forward, "下条", false, cx).into_any_element());
+    }
+    let (inline_before, inline_after, send_tools) = if expanded {
+        (
+            Vec::new(),
+            Vec::new(),
+            before_draft
+                .into_iter()
+                .chain(after_draft)
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        (before_draft, after_draft, Vec::new())
+    };
+    let repeat = repeat::controls(s, f, t, en, cx);
+    let inline_repeat = if expanded {
+        send_details.extend(repeat.map(|row| row.px_0().flex_wrap()));
+        None
+    } else {
+        repeat
+    };
     let terminal = div()
-        .size_full()
+        .when(!expanded, |element| element.w_full())
+        .flex_1()
+        .min_w_0()
+        .h_full()
         .p(px(space::SM))
         .flex()
         .flex_col()
         .gap(px(space::SM))
         .child(upper)
-        .children(repeat::controls(s, f, t, en, cx))
+        .children(inline_repeat)
         .child(
             composer
                 .items_end()
@@ -3695,13 +3800,7 @@ fn terminal(
                 .border_1()
                 .border_color(rgb(t.line))
                 .rounded(crate::ui::design::corner::LG)
-                .child(terminal_toolbar::send_mode(
-                    s,
-                    composer_height(lh, 1),
-                    en,
-                    cx,
-                ))
-                .child(send_ending(s, lh, en, cx))
+                .children(inline_before)
                 .child(
                     div()
                         .flex_1()
@@ -3722,32 +3821,7 @@ fn terminal(
                                 }),
                         ),
                 )
-                .children(
-                    s.network
-                        .as_ref()
-                        .and_then(|link| link.tx_control(s.online, composer_height(lh, 1), en, cx)),
-                )
-                .child(compose_button(
-                    Action::Repeat,
-                    match (en, f.repeat.is_some()) {
-                        (true, true) => "Stop repeating",
-                        (true, false) => "Repeat send",
-                        (false, true) => "停止循环发送",
-                        (false, false) => "循环发送",
-                    },
-                    false,
-                    cx,
-                ))
-                .child(compose_button(
-                    Action::HistoryList,
-                    if en { "Send history" } else { "发送历史" },
-                    s.history.is_empty(),
-                    cx,
-                ))
-                .children(
-                    s.history_idx
-                        .map(|_| compose_button(Action::Forward, "下条", false, cx)),
-                )
+                .children(inline_after)
                 .child(
                     compose_button(
                         Action::Send,
@@ -3767,6 +3841,33 @@ fn terminal(
                 ),
         )
         .into_any_element();
+    let terminal = if let Some(width) = width.filter(|_| expanded) {
+        let groups = terminal_toolbar::sidebar_groups(s, f, t, en, ui, cx);
+        let protocol = host
+            .app
+            .map(|app| crate::pages::protocols::protocol_sidebar(app, s.id, *t, cx));
+        session_sidebar::layout(
+            terminal,
+            session_sidebar::Sections {
+                groups,
+                routes: sidebar_routes,
+                send_tools,
+                send_details,
+                protocol,
+            },
+            session_sidebar::PanelSpec {
+                session: s,
+                fields: f,
+                tokens: t,
+                en,
+                width,
+                workspace: ui.workspace_width,
+            },
+            cx,
+        )
+    } else {
+        terminal
+    };
     session_with_panel(terminal, s, f, t, en, cx)
 }
 
@@ -3837,6 +3938,41 @@ pub fn render_workspace_with_tokens(
     preferences: &crate::pages::settings::Preferences,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
+    render_workspace_inner(
+        SessionHost { ui, app: None },
+        kind,
+        t,
+        language,
+        preferences,
+        cx,
+    )
+}
+
+impl JanusApp {
+    pub(crate) fn render_device_workspace(&self, t: Tokens, cx: &mut Context<Self>) -> AnyElement {
+        render_workspace_inner(
+            SessionHost {
+                ui: &self.devices_ui,
+                app: Some(self),
+            },
+            self.route.key(),
+            t,
+            self.language,
+            &self.preferences,
+            cx,
+        )
+    }
+}
+
+fn render_workspace_inner(
+    host: SessionHost<'_>,
+    kind: &str,
+    t: Tokens,
+    language: Language,
+    preferences: &crate::pages::settings::Preferences,
+    cx: &mut Cx<'_>,
+) -> AnyElement {
+    let ui = host.ui;
     let k = match kind {
         "uart" => "uart",
         "ble" => "ble",
@@ -3864,7 +4000,7 @@ pub fn render_workspace_with_tokens(
             fields,
             &t,
             language == Language::English,
-            ui,
+            host,
             cx,
         );
     }

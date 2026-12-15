@@ -139,14 +139,20 @@ pub(super) fn encoding_menu(s: &Session, en: bool, cx: &mut Cx<'_>) -> AnyElemen
         .into_any_element()
 }
 
-pub(super) fn render(
+struct Controls {
+    options: [Button; TRACKS],
+    actions: [Button; OPTIONS - 1],
+    encoding: AnyElement,
+}
+
+fn controls(
     s: &Session,
     f: &Fields,
     t: &Tokens,
     en: bool,
     ui: &DeviceWorkspace,
     cx: &mut Cx<'_>,
-) -> Div {
+) -> Controls {
     let probe = ui.toolbar_probe.as_ref();
     let l = |zh, english| if en { english } else { zh };
     let b = |action, label, glyph, disabled, cx: &mut Cx<'_>| {
@@ -249,12 +255,6 @@ pub(super) fn render(
         ),
         connection,
     ];
-    let mut toolbar = div()
-        .flex()
-        .flex_col()
-        .gap(px(space::XS))
-        .min_w_0()
-        .max_w_full();
     let timestamp = b(
         Action::Stamp,
         tr(
@@ -295,7 +295,6 @@ pub(super) fn render(
     )
     .toggled(s.ansi && !s.display_hex);
     let ansi = attach_terminal_action(ansi, s, Action::Ansi, s.display_hex, cx);
-    let mut encoding = Some(encoding_menu(s, en, cx));
     let options = [
         b(
             Action::Latest,
@@ -380,6 +379,34 @@ pub(super) fn render(
         .accessibility_label(l("跟随", "Follow"))
         .toggled(s.scroll),
     ];
+    Controls {
+        options,
+        actions,
+        encoding: encoding_menu(s, en, cx),
+    }
+}
+
+pub(super) fn render(
+    s: &Session,
+    f: &Fields,
+    t: &Tokens,
+    en: bool,
+    ui: &DeviceWorkspace,
+    cx: &mut Cx<'_>,
+) -> Div {
+    let Controls {
+        options,
+        actions,
+        encoding,
+    } = controls(s, f, t, en, ui, cx);
+    let probe = ui.toolbar_probe.as_ref();
+    let mut encoding = Some(encoding);
+    let mut toolbar = div()
+        .flex()
+        .flex_col()
+        .gap(px(space::XS))
+        .min_w_0()
+        .max_w_full();
     let viewport = visible_width(ui.workspace_width);
     toolbar = toolbar.child(
         div()
@@ -437,6 +464,55 @@ pub(super) fn render(
         );
     }
     toolbar
+}
+
+pub(super) struct SidebarGroups {
+    pub(super) connection: Div,
+    pub(super) receive: Div,
+}
+
+pub(super) fn sidebar_groups(
+    s: &Session,
+    f: &Fields,
+    t: &Tokens,
+    en: bool,
+    ui: &DeviceWorkspace,
+    cx: &mut Cx<'_>,
+) -> SidebarGroups {
+    let Controls {
+        options,
+        actions: [record, pause, clear, find, export, config, connection],
+        encoding,
+    } = controls(s, f, t, en, ui, cx);
+    let [latest, display, ansi, stamp, scope, wrap, follow] = options;
+    let receive = col()
+        .min_w_0()
+        .child(
+            row()
+                .flex_wrap()
+                .child(display)
+                .child(ansi)
+                .child(encoding)
+                .child(stamp)
+                .child(scope)
+                .child(wrap)
+                .child(follow)
+                .child(latest)
+                .child(record)
+                .child(pause)
+                .child(clear)
+                .child(find)
+                .child(export),
+        )
+        .children(
+            s.network
+                .as_ref()
+                .and_then(|link| link.rx_control(en, t, cx)),
+        );
+    SidebarGroups {
+        connection: row().flex_wrap().child(config).child(connection),
+        receive,
+    }
 }
 
 impl DeviceWorkspace {

@@ -360,7 +360,10 @@ impl JanusApp {
                     f,
                     &t,
                     en,
-                    ui,
+                    SessionHost {
+                        ui,
+                        app: Some(self),
+                    },
                     cx,
                 );
             }
