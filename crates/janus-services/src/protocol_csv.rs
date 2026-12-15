@@ -24,6 +24,14 @@ const MAX_FILES: usize = 4096;
 const ROTATE: u64 = 64 << 20;
 static ROWS: AtomicUsize = AtomicUsize::new(0);
 static BYTES: AtomicUsize = AtomicUsize::new(0);
+/// Stable failure classes for the UI; never surface raw OS messages or data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CaptureFailure {
+    Io(io::ErrorKind),
+    Projection,
+    Backlog,
+    Transport,
+}
 #[derive(Clone, Debug, Default)]
 pub struct ProtocolCsvStatus {
     pub root: PathBuf,
@@ -41,6 +49,7 @@ pub struct ProtocolCsvStatus {
     pub first_gap: Option<u64>,
     pub publish_failed: bool,
     pub error: Option<String>,
+    pub failure: Option<CaptureFailure>,
     /// Actual staging files for currently recording functions, not published history.
     pub active_files: BTreeMap<u8, PathBuf>,
     pub files: Vec<PathBuf>,
@@ -231,14 +240,15 @@ impl Sink {
             monitor,
         ))
     }
-    pub fn stop(&mut self, reason: Option<&str>) {
+    pub fn stop(&mut self, reason: Option<(CaptureFailure, &str)>) {
         if self.tx.take().is_none() {
             return;
         }
         let mut s = self.state.lock().unwrap();
         s.active = false;
         s.active_files.clear();
-        if let Some(reason) = reason {
+        if let Some((failure, reason)) = reason {
+            s.failure.get_or_insert(failure);
             let gap = s.queued + 1;
             s.first_gap.get_or_insert(gap);
             s.error.get_or_insert_with(|| reason.into());
@@ -246,10 +256,9 @@ impl Sink {
     }
     pub fn transport_gap(&mut self) {
         self.stop(None);
-        self.state
-            .lock()
-            .unwrap()
-            .error
+        let mut s = self.state.lock().unwrap();
+        s.failure.get_or_insert(CaptureFailure::Transport);
+        s.error
             .get_or_insert_with(|| "Transport gap; loss unknown".into());
     }
     pub fn simple_excluded_prefix(&mut self, bytes: &[u8], at: Instant) -> usize {
@@ -286,7 +295,7 @@ impl Sink {
 
     fn offer_simple(&mut self, cell: SimpleCell) {
         let Some(row) = Row::simple(cell) else {
-            return self.stop(Some("CSV backlog limit"));
+            return self.stop(Some((CaptureFailure::Backlog, "CSV backlog limit")));
         };
         self.enqueue(row, 0);
     }
@@ -348,13 +357,13 @@ impl Sink {
             _ => return,
         };
         let Ok(projected) = result else {
-            return self.stop(Some("CSV projection failed"));
+            return self.stop(Some((CaptureFailure::Projection, "CSV projection failed")));
         };
         if projected.cells.len() != spec.csv.columns.len() {
-            return self.stop(Some("CSV width mismatch"));
+            return self.stop(Some((CaptureFailure::Projection, "CSV width mismatch")));
         }
         let Some(row) = Row::reserve(id, layout, projected.cells) else {
-            return self.stop(Some("CSV backlog limit"));
+            return self.stop(Some((CaptureFailure::Backlog, "CSV backlog limit")));
         };
         self.enqueue(row, projected.unmapped as u64);
     }
@@ -365,7 +374,7 @@ impl Sink {
         }
         if self.tx.as_ref().unwrap().try_send(row).is_err() {
             drop(s);
-            return self.stop(Some("CSV queue unavailable"));
+            return self.stop(Some((CaptureFailure::Backlog, "CSV queue unavailable")));
         }
         s.queued += 1;
         s.unmapped += unmapped;
@@ -586,6 +595,7 @@ impl Worker {
             } else {
                 "I/O"
             };
+            s.failure = Some(CaptureFailure::Io(e.kind()));
             s.error = Some(format!("CSV {stage}: {:?}", e.kind()));
             s.first_gap = self
                 .open

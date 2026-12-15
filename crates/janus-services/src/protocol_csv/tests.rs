@@ -119,6 +119,7 @@ fn saturated_channel_closes_at_first_gap_and_never_blocks() {
         (1, Some(2), false)
     );
     assert!(status.error.is_some());
+    assert_eq!(status.failure, Some(CaptureFailure::Backlog));
     assert_eq!(rx.len(), 1);
     assert!(
         Row::reserve(
@@ -141,6 +142,7 @@ fn file_in_place_of_root_reports_failure_without_publish() {
     assert!(result.error.is_some());
     assert!(result.files.is_empty());
     assert_eq!(result.first_gap, Some(1));
+    assert!(matches!(result.failure, Some(CaptureFailure::Io(_))));
     assert_eq!(fs::metadata(&dir).unwrap().len(), 0);
     fs::remove_file(dir).unwrap();
 }

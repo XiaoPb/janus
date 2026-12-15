@@ -462,13 +462,52 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
     }
     root
 }
+fn csv_failure(s: &janus_services::ProtocolCsvStatus, l: Language) -> &'static str {
+    use janus_services::protocol_csv::CaptureFailure::*;
+    use std::io::ErrorKind::*;
+    let w = |z, e| wf(l, z, e);
+    if s.publish_failed {
+        return w(
+            "文件未发布，请检查临时文件",
+            "Could not finalize file; check the partial file",
+        );
+    }
+    match s.failure {
+        Some(Io(PermissionDenied | ReadOnlyFilesystem)) => w(
+            "Janus 无法写入，请更换保存目录",
+            "Janus cannot write here; change the save folder",
+        ),
+        Some(Io(StorageFull | QuotaExceeded)) => w("请释放磁盘空间", "Free up disk space"),
+        Some(Io(InvalidInput | InvalidFilename | NotADirectory | NotFound)) => w(
+            "请检查保存目录和路径长度",
+            "Check the save folder and path length",
+        ),
+        Some(Io(AlreadyExists | ResourceBusy)) => w(
+            "文件被占用，请更换保存目录",
+            "File in use; change the save folder",
+        ),
+        Some(Projection) => w("请检查协议列映射", "Check protocol column mapping"),
+        Some(Backlog) => w(
+            "写入积压，请降低数据速率",
+            "Writer overloaded; reduce data rate",
+        ),
+        Some(Transport) => w(
+            "传输中断，请检查连接",
+            "Transfer interrupted; check the connection",
+        ),
+        _ => w(
+            "写入失败，请检查保存目录",
+            "Write failed; check the save folder",
+        ),
+    }
+}
 fn csv_text(status: Option<&janus_services::ProtocolCsvStatus>, l: Language) -> String {
     let w = |z, e| wf(l, z, e);
     let Some(s) = status else {
         return w("未录制", "Not recording").into();
     };
     let state = if s.error.is_some() {
-        w("写入失败", "Write failed")
+        csv_failure(s, l)
     } else if s.finished {
         w("已结束", "Finished")
     } else if s.active {
@@ -653,6 +692,26 @@ fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn csv_permission_error_suggests_changing_folder_without_exposing_raw_details() {
+        let mut s = janus_services::ProtocolCsvStatus {
+            error: Some("internal diagnostic".into()),
+            failure: Some(janus_services::protocol_csv::CaptureFailure::Io(
+                std::io::ErrorKind::PermissionDenied,
+            )),
+            ..Default::default()
+        };
+        for (l, action) in [
+            (Language::SimplifiedChinese, "更换保存目录"),
+            (Language::English, "change the save folder"),
+        ] {
+            let msg = csv_text(Some(&s), l);
+            assert!(msg.contains(action) && msg.contains("Janus") && !msg.contains("internal"));
+        }
+        s.publish_failed = true;
+        assert!(csv_text(Some(&s), Language::English).contains("partial file"));
+    }
 
     #[test]
     fn binding_callback_starts_lazy_recording_and_tracks_only_live_paths() {
