@@ -127,6 +127,43 @@ fn ordered_options(p: &Profile, kind: &str, index: usize, advanced: bool) -> Vec
     keys
 }
 
+thread_local! {
+    static INLINE_PROBE: std::cell::RefCell<Option<Vec<[NativeBox; 2]>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn observe_inline_row(row: Div) -> Div {
+    if !INLINE_PROBE.with(|probe| probe.borrow().is_some()) {
+        return row;
+    }
+    row.on_children_prepainted(|bounds, _, _| {
+        if let [left, right] = bounds.as_slice() {
+            INLINE_PROBE.with(|probe| {
+                if let Some(rows) = probe.borrow_mut().as_mut() {
+                    rows.push([*left, *right]);
+                }
+            });
+        }
+    })
+}
+
+pub(super) fn smoke_inline_columns(window: &mut Window, cx: &mut App) {
+    INLINE_PROBE.with(|probe| *probe.borrow_mut() = Some(Vec::new()));
+    window.refresh();
+    window.draw(cx).clear(cx);
+    let mut rows = INLINE_PROBE.with(|probe| probe.borrow_mut().take().unwrap());
+    rows.sort_by(|a, b| a[0].top().partial_cmp(&b[0].top()).unwrap());
+    assert_eq!(rows.len(), 3);
+    for [left, right] in &rows {
+        assert!((f32::from(left.top() - right.top())).abs() <= 1.);
+        assert!((f32::from(left.size.width - right.size.width)).abs() <= 1.);
+        assert!(left.right() < right.left());
+        assert!(left.size.width >= px(64.));
+        assert!((f32::from(left.left() - rows[0][0].left())).abs() <= 1.);
+        assert!((f32::from(right.left() - rows[0][1].left())).abs() <= 1.);
+    }
+}
+
 impl Form {
     fn apply(
         &self,
@@ -203,18 +240,27 @@ impl Form {
         let mut checks = Vec::new();
         let en = self.en;
         let tr = |zh, eng| if en { eng } else { zh };
+        let frame_field = |field: Div| {
+            if self.inline {
+                // Inline UART has two equal tracks even at the splitter's
+                // minimum width; the landing form keeps its own wider minimum.
+                field.min_w_0()
+            } else {
+                field
+            }
+        };
         if matches!((self.kind, self.row), ("uart", _) | ("ble", 3)) {
             let baud = self.field.read(cx).value().parse::<u32>().ok();
             let current = BAUD_RATES.iter().position(|&n| Some(n) == baud);
             let label = tr("波特率", "Baud rate");
-            fields.push(field(
+            fields.push(frame_field(field(
                 label,
                 parameter_input(&self.field)
                     .aria_label(label)
                     .disabled(self.busy),
-            ));
+            )));
             let presets = tr("常用波特率", "Baud presets");
-            fields.push(field(
+            fields.push(frame_field(field(
                 presets,
                 self.menu(
                     None,
@@ -223,7 +269,7 @@ impl Form {
                     current,
                     cx,
                 ),
-            ));
+            )));
         }
         for key in ordered_options(p, self.kind, self.row, self.advanced) {
             if self.hardware && matches!(key, Flow | Dtr | Rts) {
@@ -310,7 +356,7 @@ impl Form {
                         )),
                 );
             } else {
-                fields.push(field(
+                fields.push(frame_field(field(
                     label,
                     self.menu(
                         Some(key),
@@ -319,7 +365,7 @@ impl Form {
                         Some(current),
                         cx,
                     ),
-                ));
+                )));
             }
         }
         let serial = matches!((self.kind, self.row), ("uart", _) | ("ble", 3));
@@ -336,24 +382,31 @@ impl Form {
                         .children(checks),
                 );
             }
-            let per_row = grid.map_or(3, |g| {
-                if g.fits(&[(4, FIELD_MIN_WIDTH); 3]) {
-                    3
-                } else if g.fits(&[(6, FIELD_MIN_WIDTH); 2]) {
-                    2
-                } else {
-                    1
-                }
-            });
+            let per_row = if self.inline {
+                2
+            } else {
+                grid.map_or(3, |g| {
+                    if g.fits(&[(4, FIELD_MIN_WIDTH); 3]) {
+                        3
+                    } else if g.fits(&[(6, FIELD_MIN_WIDTH); 2]) {
+                        2
+                    } else {
+                        1
+                    }
+                })
+            };
             let mut items = fields.into_iter();
             while let Some(first) = items.next() {
-                bar = bar.child(
-                    row()
-                        .gap(px(grid.map_or(space::FORM_GAP, Grid::gutter)))
-                        .items_end()
-                        .child(first)
-                        .children(items.by_ref().take(per_row - 1)),
-                );
+                let row = row()
+                    .gap(px(grid.map_or(space::FORM_GAP, Grid::gutter)))
+                    .items_end()
+                    .child(first)
+                    .children(items.by_ref().take(per_row - 1));
+                bar = bar.child(if self.inline {
+                    observe_inline_row(row)
+                } else {
+                    row
+                });
             }
         } else {
             let mut items = fields.into_iter();

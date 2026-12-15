@@ -553,6 +553,23 @@ impl DeviceWorkspace {
             let send = opened.send.expect("send card");
             assert!((f32::from(side.top() - recv.top())).abs() <= 1.);
             assert!((f32::from(side.bottom() - send.bottom())).abs() <= 1.);
+            if route == crate::Route::Uart {
+                // Exercise the actual inline serial controls in Mock mode
+                // without opening a COM port or applying parameters.
+                for width in [MIN_WIDTH, DEFAULT_WIDTH] {
+                    app.update(cx, |app, cx| {
+                        app.devices_ui.mock.sessions.get_mut(&id).unwrap().hardware = true;
+                        app.devices_ui.fields.get_mut(&id).unwrap().sidebar.width = width;
+                        cx.notify();
+                    });
+                    profile_form::smoke_inline_columns(window, cx);
+                }
+                app.update(cx, |app, cx| {
+                    app.devices_ui.mock.sessions.get_mut(&id).unwrap().hardware = false;
+                    cx.notify();
+                });
+                eprintln!("JANUS_UART_INLINE_TWO_COLUMNS_OK default and minimum widths");
+            }
             let sash = opened.sash.expect("device sidebar drag divider");
             let resized = point(sash.x + px(32.), sash.y);
             gesture(window, cx, sash, resized, true);
