@@ -109,6 +109,8 @@ pub(super) struct Session {
     pub lines: VecDeque<Line>,
     pub history: VecDeque<String>,
     pub rx: u64,
+    pub rx_messages: u64,
+    retained_rx: usize,
     pub tx: u64,
     pub seq: u64,
     pub dropped: u64,
@@ -195,6 +197,8 @@ impl Session {
             lines: VecDeque::new(),
             history: VecDeque::new(),
             rx: 0,
+            rx_messages: 0,
+            retained_rx: 0,
             tx: 0,
             seq: 0,
             dropped: 0,
@@ -384,6 +388,7 @@ impl Session {
         if tx {
             self.tx += data.len() as u64
         } else {
+            self.rx_messages = self.rx_messages.saturating_add(1);
             self.rx += data.len() as u64
         }
         self.recording.accept(
@@ -434,9 +439,19 @@ impl Session {
                 return;
             };
             self.buffered -= old.data.len();
+            if !old.tx {
+                self.retained_rx -= if self.kind == "mqtt" {
+                    1
+                } else {
+                    old.data.len()
+                };
+            }
             self.dropped += 1;
         }
 
+        if !tx {
+            self.retained_rx += if self.kind == "mqtt" { 1 } else { data.len() };
+        }
         self.lines.push_back(Line {
             seq: self.seq,
             tx,
@@ -445,6 +460,15 @@ impl Session {
             route,
             gatt,
         });
+    }
+    // The unfinished RX line is retained once, not again in paused/filtered copies.
+    pub fn cached_rx(&self) -> usize {
+        self.retained_rx
+            + if self.kind == "mqtt" {
+                0
+            } else {
+                self.rx_tail.len()
+            }
     }
     pub fn pause(&mut self) {
         self.paused = if self.paused.is_some() {
@@ -456,6 +480,7 @@ impl Session {
     pub fn clear(&mut self) {
         self.rx_tail.clear();
         self.lines.clear();
+        self.retained_rx = 0;
         self.buffered = 0;
         self.dropped = 0;
         if let Some(view) = &mut self.paused {
@@ -1031,6 +1056,21 @@ impl Session {
 mod framing_tests {
     use super::*;
     #[test]
+    fn rx_cache_survives_pause_but_not_eviction_or_clear() {
+        for kind in ["uart", "tcp", "ble", "mqtt"] {
+            let mut s = Session::new(1, kind, 0);
+            s.max_lines = 2;
+            s.ingest(1, false, b"abc".to_vec(), 0, String::new());
+            s.pause();
+            s.ingest(1, true, b"out".to_vec(), 1, String::new());
+            assert_eq!(s.cached_rx(), if kind == "mqtt" { 1 } else { 3 });
+            s.ingest(1, false, b"xy".to_vec(), 2, String::new());
+            assert_eq!(s.cached_rx(), if kind == "mqtt" { 1 } else { 2 });
+            s.clear();
+            assert_eq!((s.cached_rx(), s.rx, s.rx_messages, s.tx), (0, 5, 2, 3));
+        }
+    }
+    #[test]
     fn rx_delimiter_is_independent_of_tx_and_recording() {
         for kind in ["uart", "tcp"] {
             let mut s = Session::new(1, kind, 0);
@@ -1039,11 +1079,13 @@ mod framing_tests {
             s.recording.start(true).unwrap();
             s.receive_chunk(1, b"ab", 0);
             assert!(s.lines.is_empty());
+            assert_eq!(s.cached_rx(), 2);
             assert_eq!(s.recording.sinks[0].bytes, 2);
             s.receive_chunk(1, b"c\nd\ne", 1);
             assert_eq!(s.lines.len(), 2);
             assert_eq!(s.lines[0].data, b"abc\n");
             assert_eq!(s.rx, 7);
+            assert_eq!(s.cached_rx(), 7);
             let mut p = s.profile.clone();
             p.line_rx = false;
             s.configure(p);

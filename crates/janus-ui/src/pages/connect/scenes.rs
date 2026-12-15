@@ -331,6 +331,7 @@ fn retain_failed_draft(mock: &mut Mock, scene: Scene, id: u64, profile: Profile)
 fn seed(s: &mut Session, state: State) -> Option<String> {
     s.clear();
     s.rx = 0;
+    s.rx_messages = 0;
     s.tx = 0;
     s.seq = 0;
     let mut draft = String::from("AT+STATUS?");

@@ -441,21 +441,8 @@ fn mqtt_footer(s: &Session, en: bool) -> String {
     }) else {
         return String::new();
     };
-    let messages = link.view.snapshot.messages.len();
-    let evicted = link.view.snapshot.evicted;
-    let mut summary = if en {
-        format!(" · {messages} messages")
-    } else {
-        format!(" · {messages} 条消息")
-    };
-    if evicted != 0 {
-        summary.push_str(&if en {
-            format!(" · {evicted} history evicted")
-        } else {
-            format!(" · 历史淘汰 {evicted}")
-        });
-    }
-    summary
+    let snapshot = &link.view.snapshot;
+    status_config::message_summary(snapshot.cached_rx, snapshot.total_rx, en)
 }
 
 impl JanusApp {
@@ -511,7 +498,7 @@ impl JanusApp {
             _ => "已连接",
         };
         format!(
-            "{} · {state}{}{}{}{}    RX {} B    TX {} B",
+            "{} · {state}{}{}    {}    TX {} B",
             if !s.online || k == "ble" {
                 s.name()
             } else if k == "mqtt" {
@@ -520,10 +507,12 @@ impl JanusApp {
                 "TCP"
             },
             ble_footer(s, en),
-            mqtt_footer(s, en),
             status_config::summary(s, en),
-            status_config::history_summary(s, en),
-            s.rx,
+            if k == "mqtt" {
+                mqtt_footer(s, en)
+            } else {
+                status_config::rx_summary(s, s.rx, en)
+            },
             s.tx
         )
     }
@@ -1551,9 +1540,12 @@ mod tests {
         let mut ui = DeviceWorkspace::default();
         fixture(&mut ui, 1, "mqtt");
         let s = ui.mock.sessions.get_mut(&1).unwrap();
-        assert_eq!(mqtt_footer(s, false), " · 0 条消息");
+        assert_eq!(mqtt_footer(s, false), "RX 缓存 0 条 · 累计 0 条");
+        let snap = &mut s.network.as_mut().unwrap().view.snapshot;
+        snap.cached_rx = 3;
+        snap.total_rx = 6;
         s.network.as_mut().unwrap().view.snapshot.evicted = 4;
-        assert_eq!(mqtt_footer(s, false), " · 0 条消息 · 历史淘汰 4");
+        assert_eq!(mqtt_footer(s, false), "RX 缓存 3 条 · 累计 6 条");
         s.epoch += 1;
         assert!(mqtt_footer(s, true).is_empty());
     }

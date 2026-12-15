@@ -1,11 +1,23 @@
 //! Only committed settings of the open session are eligible for display.
 use super::Session;
 
-pub(super) fn history_summary(s: &Session, en: bool) -> String {
-    match (s.dropped, en) {
-        (0, _) => String::new(),
-        (n, true) => format!(" · {n} history evicted"),
-        (n, false) => format!(" · 历史淘汰 {n}"),
+pub(super) fn rx_summary(s: &Session, total: u64, en: bool) -> String {
+    if s.kind == "mqtt" {
+        return message_summary(s.cached_rx(), s.rx_messages, en);
+    }
+    let cached = s.cached_rx();
+    if en {
+        format!("RX cached {cached} B · Total {total} B")
+    } else {
+        format!("RX 缓存 {cached} B · 累计 {total} B")
+    }
+}
+
+pub(super) fn message_summary(cached: usize, total: u64, en: bool) -> String {
+    if en {
+        format!("RX cached {cached} · Total {total} messages")
+    } else {
+        format!("RX 缓存 {cached} 条 · 累计 {total} 条")
     }
 }
 

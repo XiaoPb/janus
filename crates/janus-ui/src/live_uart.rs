@@ -139,15 +139,13 @@ impl JanusApp {
         {
             let frame = pages::connect::live_frame(params, locale_id(self.language));
             let (rx, tx) = self.live_wire;
-            let history = self.devices_ui.terminal_history_status(
+            let received = self.devices_ui.terminal_rx_status(
                 "uart",
                 id,
+                rx,
                 self.language == Language::English,
             );
-            return format!(
-                "{} · {frame}{history}    RX {rx} B    TX {tx} B",
-                params.port_name
-            );
+            return format!("{} · {frame}    {received}    TX {tx} B", params.port_name);
         }
         if self.route == Route::Uart {
             let ports = self.available_ports.len();

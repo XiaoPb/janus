@@ -449,7 +449,7 @@ impl DeviceWorkspace {
             .filter(|s| s.online && s.kind == kind)
             .count()
     }
-    pub(crate) fn terminal_history_status(&self, kind: &str, id: u64, en: bool) -> String {
+    pub(crate) fn terminal_rx_status(&self, kind: &str, id: u64, total: u64, en: bool) -> String {
         if self.active_tab(kind) != Some(id) {
             return String::new();
         }
@@ -457,7 +457,7 @@ impl DeviceWorkspace {
             .sessions
             .get(&id)
             .filter(|s| s.kind == kind)
-            .map_or_else(String::new, |s| status_config::history_summary(s, en))
+            .map_or_else(String::new, |s| status_config::rx_summary(s, total, en))
     }
     pub fn status(&self, kind: &str, language: Language) -> String {
         let en = language == Language::English;
@@ -468,7 +468,7 @@ impl DeviceWorkspace {
             return tr(en, "离线演示 · 未访问设备或网络").into();
         };
         format!(
-            "{} · {}{}{}{}    RX {} B    TX {} B    {}",
+            "{} · {}{}{}    {}    TX {} B    {}",
             tr(en, s.name()),
             tr(
                 en,
@@ -486,8 +486,7 @@ impl DeviceWorkspace {
             ),
             peer_summary(s, en),
             status_config::summary(s, en),
-            status_config::history_summary(s, en),
-            s.rx,
+            status_config::rx_summary(s, s.rx, en),
             s.tx,
             s.recording.summary(en)
         )

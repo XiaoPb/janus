@@ -24,6 +24,10 @@ pub struct MqttSnapshot {
     pub pending: Vec<String>,
     pub messages: Vec<Arc<MqttMessage>>,
     pub evicted: u64,
+    /// All incoming messages for this session, independent of cursor and eviction.
+    pub total_rx: u64,
+    /// Incoming messages still in the session ring (not the filtered view).
+    pub cached_rx: usize,
 }
 #[derive(Default)]
 pub(crate) struct Views {
@@ -37,6 +41,8 @@ struct View {
     messages: VecDeque<(u64, Arc<MqttMessage>)>,
     bytes: usize,
     evicted: u64,
+    total_rx: u64,
+    cached_rx: usize,
 }
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ROWS: usize = 5000;
@@ -55,6 +61,7 @@ impl View {
     fn evict(&mut self) {
         if let Some((_, item)) = self.messages.pop_front() {
             self.bytes -= item.cost();
+            self.cached_rx -= usize::from(item.direction == Direction::Rx);
             self.evicted += 1;
         }
     }
@@ -69,6 +76,8 @@ impl View {
                 .map(|(_, m)| m.clone())
                 .collect(),
             evicted: self.evicted,
+            total_rx: self.total_rx,
+            cached_rx: self.cached_rx,
         }
     }
 }
@@ -145,11 +154,14 @@ impl Views {
                     payload: packet.payload.clone(),
                 });
                 let v = self.sessions.entry(key).or_default();
+                let rx = m.direction == Direction::Rx;
+                v.total_rx = v.total_rx.saturating_add(u64::from(rx));
                 if m.cost() > MAX_BYTES {
                     v.evicted += 1;
                     return;
                 }
                 self.ordinal += 1;
+                v.cached_rx += usize::from(rx);
                 v.bytes += m.cost();
                 v.messages.push_back((self.ordinal, m));
                 while v.bytes > MAX_BYTES || v.messages.len() > MAX_ROWS {
@@ -315,11 +327,21 @@ mod tests {
         let v = views.sessions.get(&key(1)).unwrap();
         assert_eq!(v.evicted, 1);
         assert_eq!(v.snapshot(5000).messages.len(), 1);
+        let delta = v.snapshot(5000);
+        assert_eq!((delta.cached_rx, delta.total_rx), (5000, 5001));
+        let mut tx = data(1);
+        if let TransportEvent::Data { packet, .. } = &mut tx {
+            packet.direction = Direction::Tx;
+        }
+        views.observe(key(1), 5002, &tx);
+        let mixed = views.sessions[&key(1)].snapshot(5002);
+        assert_eq!((mixed.cached_rx, mixed.total_rx), (4999, 5001));
         let large = data(7 * 1024 * 1024);
         for i in 1..=5 {
             views.observe(key(i), 6000, &large);
         }
         assert_eq!(views.sessions[&key(1)].messages.len(), 0);
+        assert_eq!(views.sessions[&key(1)].cached_rx, 0);
         assert_eq!(views.sessions[&key(5)].messages.len(), 1);
         views.observe(key(5), 6001, &large);
         assert_eq!(views.sessions[&key(5)].evicted, 1);
