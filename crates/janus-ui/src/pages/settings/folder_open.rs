@@ -188,9 +188,14 @@ fn open_in_sta(path: &Path, owner: Option<isize>) -> Result<(), Failure> {
                 Err(error) => {
                     let second_failure = hresult("shell_execute", error);
                     match open_registered_manager(&shell_path) {
-                        Ok(()) => {
-                            crate::runtime_log::folder_opened_via("registered_manager");
+                        Ok(route) => {
+                            crate::runtime_log::folder_opened_via(route);
                             return Ok(());
+                        }
+                        // The API may have queued the tab before timing out. Don't open
+                        // a second window when its result is unknown.
+                        Err(failure) if failure.stage == "arke_tab_timeout" => {
+                            return Err(failure);
                         }
                         Err(failure) => failure.report(),
                     }
@@ -285,7 +290,7 @@ fn open_in_sta(path: &Path, owner: Option<isize>) -> Result<(), Failure> {
 }
 
 #[cfg(windows)]
-fn open_registered_manager(path: &Path) -> Result<(), Failure> {
+fn open_registered_manager(path: &Path) -> Result<&'static str, Failure> {
     use std::{
         ffi::OsString,
         os::windows::ffi::OsStringExt,
@@ -349,6 +354,22 @@ fn open_registered_manager(path: &Path) -> Result<(), Failure> {
             None,
         ));
     }
+    // The Arke v1 Integration API can reuse a window even when a plain path
+    // argument follows Arke's multi-window preference. Only opt in for the
+    // currently registered executable; no install paths or registry edits.
+    if manager
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("arke.exe"))
+        && let Some(request) = arke_tab_request(path)
+    {
+        match open_arke_tab(&manager, &request) {
+            Ok(()) => return Ok("registered_manager_tab"),
+            Err(failure) if failure.stage == "arke_tab_timeout" => {
+                return Err(failure);
+            }
+            Err(failure) => failure.report(),
+        }
+    }
     // The registered GUI executable receives one literal folder argument.
     // This doesn't invoke a shell interpreter or ask for elevation.
     let mut child = Command::new(manager)
@@ -364,7 +385,7 @@ fn open_registered_manager(path: &Path) -> Result<(), Failure> {
             .try_wait()
             .map_err(|error| Failure::from_io("registered_exit", error))?
         {
-            Some(status) if status.success() => return Ok(()),
+            Some(status) if status.success() => return Ok("registered_manager"),
             Some(status) => {
                 return Err(Failure::new(
                     "registered_exit",
@@ -372,10 +393,114 @@ fn open_registered_manager(path: &Path) -> Result<(), Failure> {
                     status.code(),
                 ));
             }
-            None if Instant::now() >= until => return Ok(()),
+            None if Instant::now() >= until => return Ok("registered_manager"),
             None => std::thread::sleep(Duration::from_millis(15)),
         }
     }
+}
+
+#[cfg(windows)]
+fn arke_tab_request(path: &Path) -> Option<String> {
+    Some(
+        serde_json::json!({
+            "v": 1, "cmd": "open", "new_tab": true, "path": path.to_str()?,
+        })
+        .to_string(),
+    )
+}
+
+#[cfg(windows)]
+fn open_arke_tab(manager: &Path, request: &str) -> Result<(), Failure> {
+    use std::{ffi::OsStr, os::windows::ffi::OsStrExt};
+    use windows::{
+        Win32::{
+            Foundation::{
+                ERROR_SUCCESS, ERROR_TIMEOUT, GetLastError, LPARAM, SetLastError, WPARAM,
+            },
+            System::{
+                DataExchange::COPYDATASTRUCT,
+                Threading::{
+                    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+                    QueryFullProcessImageNameW,
+                },
+            },
+            UI::WindowsAndMessaging::{
+                FindWindowW, GetWindowThreadProcessId, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+                WM_COPYDATA,
+            },
+        },
+        core::{Owned, PCWSTR, PWSTR, w},
+    };
+    let unavailable = || Failure::new("arke_tab_target", io::ErrorKind::NotFound, None);
+    // Arke documents ArkeWindow as the class of its main windows in Z-order.
+    // Verify the window belongs to the executable Windows actually registered.
+    let window =
+        unsafe { FindWindowW(w!("ArkeWindow"), PCWSTR::null()) }.map_err(|_| unavailable())?;
+    let mut pid = 0;
+    if unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) } == 0 {
+        return Err(unavailable());
+    }
+    let handle = unsafe {
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).map(|handle| Owned::new(handle))
+    }
+    .map_err(|_| unavailable())?;
+    let mut image = vec![0u16; 32768];
+    let mut len = image.len() as u32;
+    unsafe {
+        QueryFullProcessImageNameW(
+            *handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(image.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .map_err(|_| unavailable())?;
+    let actual = String::from_utf16_lossy(&image[..len as usize]);
+    let expected = OsStr::new(manager).encode_wide().collect::<Vec<_>>();
+    if !actual.eq_ignore_ascii_case(&String::from_utf16_lossy(&expected)) {
+        return Err(unavailable());
+    }
+
+    let payload = COPYDATASTRUCT {
+        dwData: 0x454B5241, // Arke Integration API discriminator.
+        cbData: u32::try_from(request.len()).map_err(|_| unavailable())?,
+        lpData: request.as_ptr().cast_mut().cast(),
+    };
+    let mut handled = 0;
+    // Fire-and-forget JSON reply; the receiver returns TRUE for a handled
+    // request. The native test verifies that it actually displayed the tab.
+    let sent = unsafe {
+        // The API may return zero without setting the thread's last error.
+        SetLastError(ERROR_SUCCESS);
+        SendMessageTimeoutW(
+            window,
+            WM_COPYDATA,
+            WPARAM(0),
+            LPARAM((&raw const payload) as isize),
+            SMTO_ABORTIFHUNG,
+            1500,
+            Some(&mut handled),
+        )
+    };
+    if sent.0 != 0 {
+        return if handled == 0 {
+            Err(unavailable())
+        } else {
+            Ok(())
+        };
+    }
+    let code = unsafe { GetLastError() }.0 as i32;
+    if code == ERROR_SUCCESS.0 as i32 || code == ERROR_TIMEOUT.0 as i32 {
+        return Err(Failure::new(
+            "arke_tab_timeout",
+            io::ErrorKind::TimedOut,
+            Some(code),
+        ));
+    }
+    Err(Failure::from_io(
+        "arke_tab_target",
+        io::Error::from_raw_os_error(code),
+    ))
 }
 
 #[cfg(windows)]
@@ -549,6 +674,28 @@ fn platform_open(path: &Path, _: Option<isize>) -> Result<(), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an interactive Windows desktop; opens the directory named in JANUS_TEST_OPEN_FOLDER"]
+    fn native_janus_folder_open() {
+        let path = std::env::var_os("JANUS_TEST_OPEN_FOLDER").expect("set a fixture directory");
+        let path = Path::new(&path);
+        assert!(path.is_dir());
+        super::open(path, None).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn arke_tab_request_has_literal_folder_and_new_tab() {
+        let path = Path::new(r"C:\日志目录\含 空格&符号");
+        let request: serde_json::Value =
+            serde_json::from_str(&arke_tab_request(path).unwrap()).unwrap();
+        assert_eq!(request["v"], 1);
+        assert_eq!(request["cmd"], "open");
+        assert_eq!(request["new_tab"], true);
+        assert_eq!(request["path"], path.to_str().unwrap());
+    }
 
     #[cfg(windows)]
     #[test]

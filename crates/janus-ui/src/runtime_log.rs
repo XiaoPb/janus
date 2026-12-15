@@ -265,7 +265,7 @@ pub(crate) fn emit(event: Event) {
 #[cfg(windows)]
 pub(crate) fn folder_opened_via(route: &'static str) {
     let route = match route {
-        "registered_manager" | "system_folder" => route,
+        "registered_manager" | "registered_manager_tab" | "system_folder" => route,
         _ => "unknown",
     };
     if cfg!(debug_assertions) && std::env::var_os("JANUS_DEBUG_FOLDERS").is_some() {
@@ -304,6 +304,8 @@ fn folder_failure(
         | "system_folder_open"
         | "pick_folder"
         | "registered_handler"
+        | "arke_tab_target"
+        | "arke_tab_timeout"
         | "registered_launch"
         | "registered_exit"
         | "shell_execute"

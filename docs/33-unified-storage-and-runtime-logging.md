@@ -2,7 +2,7 @@
 
 ## 路径契约
 
-“设置 → 存储”用系统选择框选择一个根目录；选择只更新草稿，直到应用或保存；留空或使用旧默认值 `data` 时取可执行文件的目录，不取启动工作目录。
+“设置 → 存储”用系统选择框选择一个根目录；选择只更新草稿，直到应用或保存；留空或使用旧默认值 `data` 时取[各平台的默认根目录](34-cross-platform-desktop.md)，不取启动工作目录。
 
 | 内容 | 固定相对目录 |
 | --- | --- |
@@ -26,7 +26,7 @@ BLE 收发记录的 `.ble.tsv` 依次为 `ms`、`direction`、`length`、`servic
 
 ## 跨平台打开日志目录
 
-- Windows：先用 [ShellExecuteEx](https://learn.microsoft.com/windows/win32/api/shellapi/nf-shellapi-shellexecuteexw) 与解析后的文件夹项；系统默认文件管理器可能是第三方。若其失败，使用 Windows 的 [SHOpenFolderAndSelectItems](https://learn.microsoft.com/windows/win32/api/shlobj_core/nf-shlobj_core-shopenfolderandselectitems) 显示一个直接子项（优先最近的日志文件；空目录时在上一级选中该目录）。如果 Shell 转发失败，先通过 `AssocQueryStringW` 查询当前注册的绝对文件管理器程序，直接传入一个目录参数（不执行注册表命令行，也不提权）；再尝试机器级 Folder 类或定位直接子项，不弹文件选择框。此机器上 `opener 0.9.0` 对同一路径也返回错误 5；直接调用已注册的 Arke 则能打开。不写注册表，也不直接启动 explorer.exe。
+- Windows：先用 [ShellExecuteEx](https://learn.microsoft.com/windows/win32/api/shellapi/nf-shellapi-shellexecuteexw) 与解析后的文件夹项；系统默认文件管理器可能是第三方。若其失败，使用 Windows 的 [SHOpenFolderAndSelectItems](https://learn.microsoft.com/windows/win32/api/shlobj_core/nf-shlobj_core-shopenfolderandselectitems) 显示一个直接子项（优先最近的日志文件；空目录时在上一级选中该目录）。如果 Shell 转发失败，先通过 `AssocQueryStringW` 查询当前注册的绝对文件管理器程序，Arke 优先走[官方 v1 WM_COPYDATA API](https://github.com/Koimsurai/Arke/blob/main/docs/integration.md)请求已有窗口的新标签；Windows 拒绝请求时保持原打开回退；其他关联程序接收一个目录参数（不执行注册表命令行，也不提权）；再尝试机器级 Folder 类或定位直接子项，不弹文件选择框。此机器上 `opener 0.9.0` 对同一路径也返回错误 5；直接调用已注册的 Arke 则能打开。不写注册表，也不直接启动 explorer.exe。
 - macOS：用系统 `/usr/bin/open` 处理目录；同类原生调用是 [NSWorkspace](https://developer.apple.com/documentation/appkit/nsworkspace)。Linux 桌面使用 [xdg-open](https://portland.freedesktop.org/doc/xdg-open.html)，缺少时尝试 `gio open`；沙箱发行版可接入 [OpenDirectory portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.OpenURI.html)。
 - 创建目录、初始化桌面接口、交给处理器和进程退出分别保留诊断阶段。默认 Info 可见 `Warn open_folder_failed`，记录平台、阶段、错误类型与系统数值错误码；不写目录路径、设备数据或原始错误输出。Debug 构建设置 `JANUS_DEBUG_FOLDERS=1` 还可在 stderr 查看同一条脱敏诊断。
 
