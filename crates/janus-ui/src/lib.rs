@@ -766,6 +766,9 @@ impl JanusApp {
         self.record_picker = false;
         if self.route != route {
             self.devices_ui.stop_repeats();
+            if self.route == Route::Plot {
+                self.plot_workspace.dismiss_import();
+            }
         }
         self.route = route;
         if route == Route::Plot && !self.is_mock() {
@@ -1401,6 +1404,31 @@ pub fn run() {
                                 assert_eq!(a.plot_workspace.active_tab(), tab);
                                 cx.notify();
                             }));
+                            if attempt == 0 && std::env::var_os("JANUS_SMOKE_CSV_DIALOG").is_some() {
+                                let deadline = Instant::now() + Duration::from_secs(15);
+                                let mut phase = 0;
+                                loop {
+                                    cx.background_executor().timer(Duration::from_millis(30)).await;
+                                    let done = cx.update(|cx| handle.update(cx, |_,window,cx| {
+                                        let done = app.update(cx, |a,cx| {
+                                            let before = phase;
+                                            let done = a.plot_workspace.smoke_csv_dialog(tab,&mut phase,window,cx);
+                                            if before == 0 && phase == 1 {
+                                                a.goto(Route::Home);
+                                                a.goto(Route::Plot);
+                                                a.plot_workspace.smoke_csv_dialog_after_navigation(tab,window,cx);
+                                            }
+                                            done
+                                        });
+                                        window.refresh();
+                                        window.draw(cx).clear(cx);
+                                        done
+                                    }).expect("CSV options dialog"));
+                                    if done {break;}
+                                    assert!(Instant::now()<deadline,"CSV options timeout");
+                                }
+                                eprintln!("JANUS_CSV_DIALOG_OK");
+                            }
                             eprintln!("JANUS_CSV_OK tabs={tabs} rows={rows} columns={columns}");
                         }
                     }

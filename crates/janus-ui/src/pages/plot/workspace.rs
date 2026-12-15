@@ -23,6 +23,7 @@ use std::{cell::Cell, collections::BTreeMap, rc::Rc, time::Duration};
 
 mod add_chart;
 mod choices;
+mod csv_dialog;
 mod csv_open;
 #[cfg(windows)]
 mod csv_picker;
@@ -182,6 +183,8 @@ pub struct PlotWorkspace {
     origins: BTreeMap<usize, PathBuf>,
     recent: Vec<PathBuf>,
     draft_path: Option<PathBuf>,
+    import_owner: Option<usize>,
+    import_focus: gpui_kit::FocusHandle,
     first_frame: Option<first_frame::Pending>,
     sources: Vec<Source>,
     source_target: usize,
@@ -287,7 +290,7 @@ impl PlotWorkspace {
                 skip: 0,
                 header: true,
                 stats: true,
-                linked: false,
+                linked: true,
                 window: 10,
             },
             time,
@@ -301,6 +304,8 @@ impl PlotWorkspace {
             origins: BTreeMap::new(),
             recent: vec![],
             draft_path: None,
+            import_owner: None,
+            import_focus: cx.focus_handle(),
             first_frame: None,
             sources: vec![],
             source_target: 0,
@@ -443,6 +448,7 @@ impl PlotWorkspace {
             || self.functions.contains_key(&index)
             || self.csv.documents.contains_key(&index)
         {
+            self.dismiss_import();
             if index != 0 {
                 if self.pending {
                     self.invalidate();
@@ -587,14 +593,12 @@ impl PlotWorkspace {
         self.title = title.clone();
         self.draft_path = self.origins.get(&self.active).cloned();
         self.file = file;
-        self.select_tab(0);
-        self.entry = SourcePage::Csv;
+        self.invalidate();
+        self.import_owner = Some(self.active);
+        window.focus(&self.import_focus, cx);
         [self.skip, self.rate, self.time, self.columns] =
             Self::options_fields(&self.file, window, cx);
-        if control == 2 {
-            self.file.header = !self.file.header;
-        }
-        self.preview(window, cx);
+
         if control < 2 {
             let target = if control == 1 {
                 &self.skip
@@ -674,10 +678,11 @@ impl PlotWorkspace {
         })
     }
     fn commit_csv_preview(&mut self) -> Result<usize, CsvIssue> {
-        let existing = self
-            .draft_path
-            .as_deref()
-            .and_then(|path| self.open_csv_tab(path));
+        let existing = self.import_owner.or_else(|| {
+            self.draft_path
+                .as_deref()
+                .and_then(|path| self.open_csv_tab(path))
+        });
         if existing.is_none() && self.csv.documents.len() >= MAX_CSV_TABS {
             return Err("已达 8 个 CSV 标签上限，请先关闭一个标签".into());
         }
@@ -687,6 +692,10 @@ impl PlotWorkspace {
         {
             return Err("原图正在导出，请稍后再应用".into());
         }
+        let linked = existing
+            .and_then(|id| self.csv.documents.get(&id))
+            .map(|(_, doc)| doc.linked)
+            .unwrap_or(self.defaults.linked);
         let data = self.preview.take().ok_or("请先预览 CSV")?;
         let id = match existing {
             Some(id) => {
@@ -699,6 +708,7 @@ impl PlotWorkspace {
         };
         if let Some((_, doc)) = self.csv.documents.get_mut(&id) {
             self.defaults.apply(doc);
+            doc.linked = linked;
             if self.draft_path.is_some() {
                 doc.charts = csv_open::charts(&doc.data);
             }
@@ -763,6 +773,7 @@ impl PlotWorkspace {
     fn load(&mut self, recent: Option<PathBuf>, apply: bool, window: &Window, cx: &mut Cx<'_>) {
         self.invalidate();
         let token = self.preview.revision;
+        let owner = self.import_owner;
         let mut request = match if recent.is_some() {
             let mut picked = Import::picked(String::new());
             picked.header = self.defaults.header;
@@ -807,7 +818,16 @@ impl PlotWorkspace {
                 if w.preview.revision != token {
                     return;
                 }
-                if app.route != crate::Route::Plot || w.entry != SourcePage::Csv {
+                let current = match owner {
+                    Some(id) => {
+                        w.import_owner == Some(id)
+                            && w.active == id
+                            && w.csv.documents.contains_key(&id)
+                            && w.origins.get(&id) == w.draft_path.as_ref()
+                    }
+                    None => w.import_owner.is_none() && w.entry == SourcePage::Csv && w.active == 0,
+                };
+                if app.route != crate::Route::Plot || !current {
                     w.invalidate();
                     return;
                 }
@@ -1574,6 +1594,232 @@ fn csv_source_card(t: Tokens, en: bool, cx: &mut Cx<'_>) -> gpui_kit::Div {
     card(t).child(row().child(open_csv_button(en, cx).primary()))
 }
 
+fn csv_options(
+    w: &PlotWorkspace,
+    t: Tokens,
+    en: bool,
+    mock: bool,
+    cx: &mut Cx<'_>,
+) -> gpui_kit::Div {
+    let editing_tab = w.import_owner.is_some();
+    let mut panel = card(t);
+    if !editing_tab {
+        panel = panel.child(
+            row()
+                .children(
+                    (!w.title.is_empty())
+                        .then(|| div().truncate().min_w_0().child(w.title.clone())),
+                )
+                .child(div().flex_1())
+                .children(mock.then(|| {
+                    button(
+                        "sample",
+                        if en { "Load example" } else { "载入样例" },
+                        cx,
+                        |w, win, cx| {
+                            w.invalidate();
+                            w.file = Import::sample();
+                            w.draft_path = None;
+                            w.title = "Demo · Optical.csv".into();
+                            for (field, value) in [
+                                (&w.skip, "2"),
+                                (&w.rate, "100"),
+                                (&w.time, ""),
+                                (&w.columns, ""),
+                            ] {
+                                field.update(cx, |input, cx| input.set_value(value, win, cx));
+                            }
+                        },
+                    )
+                }))
+                .child(
+                    button(
+                        "picker",
+                        if en { "Choose CSV…" } else { "选择 CSV…" },
+                        cx,
+                        |w, win, cx| w.choose_csv(win, cx),
+                    )
+                    .primary(),
+                ),
+        );
+    }
+    panel = panel.child(
+        row()
+            .child(field(
+                if en { "Skip rows" } else { "跳过行数" },
+                &w.skip,
+                68.,
+            ))
+            .child(field(
+                if en { "Rate Hz" } else { "采样率 Hz" },
+                &w.rate,
+                84.,
+            ))
+            .child(field(if en { "Time #" } else { "时间列 #" }, &w.time, 62.))
+            .child(field(
+                if en { "Columns" } else { "数据列" },
+                &w.columns,
+                98.,
+            ))
+            .child(button(
+                "head",
+                if w.file.header {
+                    if en { "Header on" } else { "表头 · 开" }
+                } else {
+                    if en { "Header off" } else { "表头 · 关" }
+                },
+                cx,
+                |w, _, _| {
+                    w.file.header = !w.file.header;
+                    w.invalidate();
+                },
+            ))
+            .child(button(
+                "csv-time-mode",
+                match (en, w.file.auto_time) {
+                    (true, true) => "Auto time column",
+                    (true, false) => "Auto time column · Off",
+                    (false, true) => "自动识别时间列",
+                    (false, false) => "自动识别时间列 · 关",
+                },
+                cx,
+                |w, _, _| {
+                    w.file.auto_time = !w.file.auto_time;
+                    w.invalidate();
+                },
+            ))
+            .child(button(
+                "preview",
+                match (editing_tab || w.draft_path.is_some(), en) {
+                    (true, true) => "Reload",
+                    (true, false) => "重载",
+                    (false, true) => "Validate & preview",
+                    (false, false) => "校验并预览",
+                },
+                cx,
+                |w, win, cx| {
+                    w.load(
+                        None,
+                        w.import_owner.is_some() || w.draft_path.is_some(),
+                        win,
+                        cx,
+                    )
+                },
+            )),
+    );
+    if editing_tab {
+        panel = panel.child(row().justify_end().child(button(
+            "cancel-edit",
+            if en { "Cancel" } else { "取消" },
+            cx,
+            |w, _, _| w.dismiss_import(),
+        )));
+    } else if w.pending {
+        panel = panel.child(row().child(button(
+            "cancel",
+            if en { "Cancel" } else { "取消" },
+            cx,
+            |w, _, _| w.invalidate(),
+        )));
+    }
+    let fields = source_fields(&w.file).unwrap_or_default();
+    let location = w.preview.error.as_ref().and_then(csv_location);
+    if let Some(error) = &w.preview.error {
+        let mut status = csv_status(error, en);
+        if w.file.header
+            && let Some(name) = location
+                .and_then(|(_, c)| fields.get(c - 1))
+                .filter(|name| !name.trim().is_empty())
+        {
+            status.push_str(&format!(
+                " · {}",
+                name.trim().chars().take(32).collect::<String>()
+            ));
+        }
+        panel = panel.child(
+            row()
+                .child(div().text_color(rgb(t.danger)).child(label(status)))
+                .children(w.suggested_skip.map(|skip| {
+                    button(
+                        "skip-metadata",
+                        if en {
+                            format!("Skip {skip} rows and preview")
+                        } else {
+                            format!("跳过前 {skip} 行并预览")
+                        },
+                        cx,
+                        move |w, win, cx| {
+                            if w.suggested_skip != Some(skip) {
+                                return;
+                            }
+                            w.file.skip = skip.to_string();
+                            [w.skip, w.rate, w.time, w.columns] =
+                                PlotWorkspace::options_fields(&w.file, win, cx);
+                            w.preview(win, cx);
+                        },
+                    )
+                })),
+        );
+    }
+    if !w.pending && (w.file.allow_na || w.preview.error.is_some()) {
+        panel = panel.child(
+            gpui_kit::component::checkbox::Checkbox::new("csv-allow-na")
+                .label(if en { "Allow N/A" } else { "允许 N/A" })
+                .checked(w.file.allow_na)
+                .on_change(cx.listener(|app, _, window, cx| {
+                    let w = &mut app.plot_workspace;
+                    w.file.allow_na = !w.file.allow_na;
+                    if w.import_owner.is_some() {
+                        w.invalidate();
+                    } else {
+                        w.preview(window, cx);
+                    }
+                    cx.notify();
+                })),
+        );
+    }
+    if !editing_tab && let Some((_, data)) = &w.preview.ready {
+        let editing = w
+            .draft_path
+            .as_deref()
+            .and_then(|p| w.open_csv_tab(p))
+            .is_some();
+        panel = panel.child(
+            row()
+                .child(label(format!("X: {}", preview_axis(&data.axis, en))))
+                .child(button(
+                    "commit",
+                    match (editing, en) {
+                        (true, true) => "Apply",
+                        (true, false) => "应用",
+                        (false, true) => "Open in new tab",
+                        (false, false) => "打开为新 CSV 标签",
+                    },
+                    cx,
+                    |w, _, _| {
+                        if let Err(error) = w.commit_csv_preview() {
+                            w.preview.error = Some(error);
+                        }
+                    },
+                ))
+                .child(button(
+                    "discard",
+                    if en {
+                        "Discard preview"
+                    } else {
+                        "取消预览"
+                    },
+                    cx,
+                    |w, _, _| w.invalidate(),
+                )),
+        );
+    }
+    if !w.pending && !w.file.raw.is_empty() {
+        panel = panel.child(raw_table(&w.file, t, en, location, fields.len()));
+    }
+    panel
+}
+
 fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, mock: bool, cx: &mut Cx<'_>) -> AnyElement {
     let entry = div()
         .flex()
@@ -1585,202 +1831,9 @@ fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, mock: bool, cx: &mut Cx<'
         return entry.child(choose_sources(t, en, cx)).into_any_element();
     }
     if w.entry == SourcePage::Csv {
-        let mut panel = card(t)
-            .child(
-                row()
-                    .children(
-                        (!w.title.is_empty())
-                            .then(|| div().truncate().min_w_0().child(w.title.clone())),
-                    )
-                    .child(div().flex_1())
-                    .children(mock.then(|| {
-                        button(
-                            "sample",
-                            if en { "Load example" } else { "载入样例" },
-                            cx,
-                            |w, win, cx| {
-                                w.invalidate();
-                                w.file = Import::sample();
-                                w.draft_path = None;
-                                w.title = "Demo · Optical.csv".into();
-                                for (field, value) in [
-                                    (&w.skip, "2"),
-                                    (&w.rate, "100"),
-                                    (&w.time, ""),
-                                    (&w.columns, ""),
-                                ] {
-                                    field.update(cx, |input, cx| input.set_value(value, win, cx));
-                                }
-                            },
-                        )
-                    }))
-                    .child(
-                        button(
-                            "picker",
-                            if en { "Choose CSV…" } else { "选择 CSV…" },
-                            cx,
-                            |w, win, cx| w.choose_csv(win, cx),
-                        )
-                        .primary(),
-                    ),
-            )
-            .child(
-                row()
-                    .child(field(
-                        if en { "Skip rows" } else { "跳过行数" },
-                        &w.skip,
-                        68.,
-                    ))
-                    .child(field(
-                        if en { "Rate Hz" } else { "采样率 Hz" },
-                        &w.rate,
-                        84.,
-                    ))
-                    .child(field(if en { "Time #" } else { "时间列 #" }, &w.time, 62.))
-                    .child(field(
-                        if en { "Columns" } else { "数据列" },
-                        &w.columns,
-                        98.,
-                    ))
-                    .child(button(
-                        "head",
-                        if w.file.header {
-                            if en { "Header on" } else { "表头 · 开" }
-                        } else {
-                            if en { "Header off" } else { "表头 · 关" }
-                        },
-                        cx,
-                        |w, _, _| {
-                            w.file.header = !w.file.header;
-                            w.invalidate();
-                        },
-                    ))
-                    .child(button(
-                        "csv-time-mode",
-                        match (en, w.file.auto_time) {
-                            (true, true) => "Auto time column",
-                            (true, false) => "Auto time column · Off",
-                            (false, true) => "自动识别时间列",
-                            (false, false) => "自动识别时间列 · 关",
-                        },
-                        cx,
-                        |w, _, _| {
-                            w.file.auto_time = !w.file.auto_time;
-                            w.invalidate();
-                        },
-                    ))
-                    .child(button(
-                        "preview",
-                        match (w.draft_path.is_some(), en) {
-                            (true, true) => "Reload",
-                            (true, false) => "重载",
-                            (false, true) => "Validate & preview",
-                            (false, false) => "校验并预览",
-                        },
-                        cx,
-                        |w, win, cx| w.load(None, w.draft_path.is_some(), win, cx),
-                    )),
-            );
-        if w.pending {
-            panel = panel.child(row().child(button(
-                "cancel",
-                if en { "Cancel" } else { "取消" },
-                cx,
-                |w, _, _| w.invalidate(),
-            )));
-        }
-        let fields = source_fields(&w.file).unwrap_or_default();
-        let location = w.preview.error.as_ref().and_then(csv_location);
-        if let Some(error) = &w.preview.error {
-            let mut status = csv_status(error, en);
-            if w.file.header
-                && let Some(name) = location
-                    .and_then(|(_, c)| fields.get(c - 1))
-                    .filter(|name| !name.trim().is_empty())
-            {
-                status.push_str(&format!(
-                    " · {}",
-                    name.trim().chars().take(32).collect::<String>()
-                ));
-            }
-            panel = panel.child(
-                row()
-                    .child(div().text_color(rgb(t.danger)).child(label(status)))
-                    .children(w.suggested_skip.map(|skip| {
-                        button(
-                            "skip-metadata",
-                            if en {
-                                format!("Skip {skip} rows and preview")
-                            } else {
-                                format!("跳过前 {skip} 行并预览")
-                            },
-                            cx,
-                            move |w, win, cx| {
-                                if w.suggested_skip != Some(skip) {
-                                    return;
-                                }
-                                w.file.skip = skip.to_string();
-                                [w.skip, w.rate, w.time, w.columns] =
-                                    PlotWorkspace::options_fields(&w.file, win, cx);
-                                w.preview(win, cx);
-                            },
-                        )
-                    })),
-            );
-        }
-        if !w.pending && (w.file.allow_na || w.preview.error.is_some()) {
-            panel = panel.child(
-                gpui_kit::component::checkbox::Checkbox::new("csv-allow-na")
-                    .label(if en { "Allow N/A" } else { "允许 N/A" })
-                    .checked(w.file.allow_na)
-                    .on_change(cx.listener(|app, _, window, cx| {
-                        let w = &mut app.plot_workspace;
-                        w.file.allow_na = !w.file.allow_na;
-                        w.preview(window, cx);
-                        cx.notify();
-                    })),
-            );
-        }
-        if let Some((_, data)) = &w.preview.ready {
-            let editing = w
-                .draft_path
-                .as_deref()
-                .and_then(|p| w.open_csv_tab(p))
-                .is_some();
-            panel = panel.child(
-                row()
-                    .child(label(format!("X: {}", preview_axis(&data.axis, en))))
-                    .child(button(
-                        "commit",
-                        match (editing, en) {
-                            (true, true) => "Apply",
-                            (true, false) => "应用",
-                            (false, true) => "Open in new tab",
-                            (false, false) => "打开为新 CSV 标签",
-                        },
-                        cx,
-                        |w, _, _| {
-                            if let Err(error) = w.commit_csv_preview() {
-                                w.preview.error = Some(error);
-                            }
-                        },
-                    ))
-                    .child(button(
-                        "discard",
-                        if en {
-                            "Discard preview"
-                        } else {
-                            "取消预览"
-                        },
-                        cx,
-                        |w, _, _| w.invalidate(),
-                    )),
-            );
-        }
-        if !w.pending && !w.file.raw.is_empty() {
-            panel = panel.child(raw_table(&w.file, t, en, location, fields.len()));
-        }
-        return entry.child(panel).into_any_element();
+        return entry
+            .child(csv_options(w, t, en, mock, cx))
+            .into_any_element();
     }
     if let Some(wait) = &w.first_frame {
         return entry
@@ -3369,6 +3422,29 @@ fn render_chart(
         .into_any_element()
 }
 pub fn render(
+    context: &PageContext<'_>,
+    y: &YRangeInputs<'_>,
+    w: &PlotWorkspace,
+    cx: &mut Cx<'_>,
+) -> AnyElement {
+    let content = render_content(context, y, w, cx);
+    if w.import_owner != Some(w.active) {
+        return content;
+    }
+    div()
+        .relative()
+        .size_full()
+        .child(content)
+        .child(csv_dialog::dialog(
+            w,
+            context.tokens,
+            context.language == janus_services::Language::English,
+            cx,
+        ))
+        .into_any_element()
+}
+
+fn render_content(
     context: &PageContext<'_>,
     _y: &YRangeInputs<'_>,
     w: &PlotWorkspace,

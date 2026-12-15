@@ -184,7 +184,7 @@ impl Default for Values {
             header: true,
             skip: 0,
             stats: true,
-            linked: false,
+            linked: true,
             window: 10,
             path: "Documents/Janus".into(),
             lines: 2000,
@@ -584,7 +584,7 @@ mod tests {
         );
         assert_eq!(
             (v.header, v.skip, v.stats, v.linked, v.window),
-            (true, 0, true, false, 10)
+            (true, 0, true, true, 10)
         );
         p.draft.size = 20;
         p.draft.path = "D:/logs".into();
