@@ -720,6 +720,12 @@ fn ble_terminal_recording_saves_exact_bytes_text_and_notify_route() {
     );
     assert!(prefix.with_extension("idx").is_file());
     app.disconnect(id).unwrap();
+    assert_eq!(
+        app.start_terminal_recording(id, &ble.join("closed-session"), true, true)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotConnected
+    );
     for extension in ["dat", "log", "ble.tsv", "idx"] {
         std::fs::remove_file(prefix.with_extension(extension)).unwrap();
     }

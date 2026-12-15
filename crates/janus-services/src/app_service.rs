@@ -937,6 +937,16 @@ impl AppService {
                 "invalid log prefix",
             ));
         }
+        if !self
+            .session_key(id)
+            .and_then(|session| self.live_session(session))
+            .is_some_and(|session| session.state == crate::TransportState::Open)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "terminal session is not open",
+            ));
+        }
         self.start_writer(id, segment, binary, text, true)
     }
     fn start_writer(
