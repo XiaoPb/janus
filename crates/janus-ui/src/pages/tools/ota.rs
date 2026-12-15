@@ -299,6 +299,7 @@ fn actions() -> Div {
 struct FormTracks {
     label: Option<f32>,
     field: f32,
+    inset_width: f32,
     address: f32,
     gutter: f32,
 }
@@ -311,10 +312,13 @@ impl FormTracks {
         let minimum_label = FORM_LABEL_MIN + font_growth * space::XS;
         let compact_address = ADDRESS_WIDTH + font_growth * space::XS;
         let aligned = grid.fits(&[(4, minimum_label), (8, compact_address)]);
-        let field = if aligned { grid.span(8) } else { content }.min(SELECT_WIDTH);
+        let label = aligned.then(|| grid.span(4));
+        // Full-size controls and right-aligned actions share the card’s inner edge.
+        let field = label.map_or(content, |left| content - left - grid.gutter());
         Self {
-            label: aligned.then(|| grid.span(4).min(minimum_label + space::PAGE)),
+            label,
             field,
+            inset_width: content,
             address: field.min(compact_address),
             gutter: grid.gutter(),
         }
@@ -326,7 +330,8 @@ impl FormTracks {
         let input = div().min_w_0().w(px(width)).max_w_full().child(control);
         if let Some(label_width) = self.label {
             div()
-                .w_full()
+                .w(px(self.inset_width))
+                .max_w_full()
                 .flex()
                 .items_center()
                 .gap(px(self.gutter))
@@ -339,8 +344,7 @@ impl FormTracks {
 }
 
 const FORM_LABEL_MIN: f32 = 3. * control::FORM;
-const ADDRESS_WIDTH: f32 = 4. * control::FORM + space::LG;
-const SELECT_WIDTH: f32 = 8. * control::FORM;
+const ADDRESS_WIDTH: f32 = 3. * control::FORM + space::LG;
 
 fn stage_label(stage: &str, en: bool) -> &str {
     let (zh, eng) = match stage {
@@ -494,6 +498,7 @@ fn device(
     ctx: &PageContext<'_>,
     p: Protocol,
     tracks: FormTracks,
+    protocol_label: &'static str,
     en: bool,
     cx: &mut Context<JanusApp>,
 ) -> Div {
@@ -507,7 +512,8 @@ fn device(
         }
     }
     let selected = d.selected(&devices);
-    let mut panel = stack();
+    let mut panel =
+        stack().child(tracks.row(tr("协议", "Protocol"), div().child(protocol_label), false));
     let title = tr("设备", "Device");
     if d.busy() {
         if let Some((_, name)) = devices.iter().find(|(k, _)| Some(*k) == selected) {
@@ -974,7 +980,7 @@ pub(super) fn view(
             }
         }
     } else {
-        target = target.child(device(ctx, p, tracks, en, cx));
+        target = device(ctx, p, tracks, mode, en, cx);
     }
     let mut columns = div()
         .flex()
@@ -1028,14 +1034,14 @@ mod tests {
             for width in [280., 400., 620., 900.] {
                 let form = FormTracks::new(width, font);
                 assert!(form.address <= form.field);
-                assert!(form.address <= 184.);
-                if let Some(label) = form.label {
-                    assert!(label + form.gutter + form.field <= width);
-                }
+                assert!(form.address <= 152.);
+                let right_edge = form.label.map_or(0., |label| label + form.gutter) + form.field;
+                assert!((right_edge - form.inset_width).abs() < 0.001);
             }
         }
         let desktop = FormTracks::new(450., 14);
         assert!(desktop.label.is_some());
+        assert_eq!(desktop.address, 112.);
         assert!(desktop.address < desktop.field);
         assert!(FormTracks::new(260., 14).label.is_none());
     }
