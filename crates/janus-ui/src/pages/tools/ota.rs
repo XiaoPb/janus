@@ -1,5 +1,6 @@
 //! Two protocol-specific drafts. Only AppService owns a live BLE transport.
 use super::*;
+use crate::ui::grid::{Columns, Grid};
 use gpui_kit::component::checkbox::Checkbox;
 use janus_services::{OtaEvent, OtaJob, ota::UpgradeOptions};
 use janus_services::{
@@ -290,6 +291,57 @@ fn row() -> Div {
         .items_center()
         .gap(px(space::SM))
 }
+fn actions() -> Div {
+    row().w_full().justify_end()
+}
+
+#[derive(Clone, Copy)]
+struct FormTracks {
+    label: Option<f32>,
+    field: f32,
+    address: f32,
+    gutter: f32,
+}
+
+impl FormTracks {
+    fn new(card_width: f32, font_size: u8) -> Self {
+        let content = (card_width - 2. * (space::LG + space::HAIRLINE)).max(0.);
+        let grid = Grid::new(content, Columns::Twelve);
+        let font_growth = f32::from(font_size.saturating_sub(14));
+        let minimum_label = FORM_LABEL_MIN + font_growth * space::XS;
+        let compact_address = ADDRESS_WIDTH + font_growth * space::XS;
+        let aligned = grid.fits(&[(4, minimum_label), (8, compact_address)]);
+        let field = if aligned { grid.span(8) } else { content }.min(SELECT_WIDTH);
+        Self {
+            label: aligned.then(|| grid.span(4).min(minimum_label + space::PAGE)),
+            field,
+            address: field.min(compact_address),
+            gutter: grid.gutter(),
+        }
+    }
+
+    fn row(self, label: &'static str, control: impl IntoElement, compact: bool) -> Div {
+        let width = if compact { self.address } else { self.field };
+        let label_view = div().min_w_0().child(label);
+        let input = div().min_w_0().w(px(width)).max_w_full().child(control);
+        if let Some(label_width) = self.label {
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(self.gutter))
+                .child(label_view.w(px(label_width)).flex_shrink_0())
+                .child(input)
+        } else {
+            stack().gap(px(space::XS)).child(label_view).child(input)
+        }
+    }
+}
+
+const FORM_LABEL_MIN: f32 = 3. * control::FORM;
+const ADDRESS_WIDTH: f32 = 4. * control::FORM + space::LG;
+const SELECT_WIDTH: f32 = 8. * control::FORM;
+
 fn stage_label(stage: &str, en: bool) -> &str {
     let (zh, eng) = match stage {
         "preparing" => ("准备", "Preparing"),
@@ -441,7 +493,7 @@ fn start(app: &mut JanusApp, p: Protocol, probe: bool, cx: &mut Context<JanusApp
 fn device(
     ctx: &PageContext<'_>,
     p: Protocol,
-    t: &Tokens,
+    tracks: FormTracks,
     en: bool,
     cx: &mut Context<JanusApp>,
 ) -> Div {
@@ -459,29 +511,31 @@ fn device(
     let title = tr("设备", "Device");
     if d.busy() {
         if let Some((_, name)) = devices.iter().find(|(k, _)| Some(*k) == selected) {
-            panel = panel.child(kv_row(t, title, name.clone()));
+            panel = panel.child(tracks.row(title, div().truncate().child(name.clone()), false));
         }
     } else {
-        panel = panel.child(crate::pages::choice::choice(
+        let control = crate::pages::choice::select(
             if p == Protocol::Smp {
                 "ota-smp-device"
             } else {
                 "ota-goodix-device"
             },
             title,
+            "",
             selected,
             devices,
-            move |app, key| {
+            move |app, key, _, _| {
                 let d = app.toolbox.ota.edit(p);
                 if !d.busy() {
                     d.change_target(key);
                 }
             },
             cx,
-        ));
+        );
+        panel = panel.child(tracks.row(title, control, false));
     }
     panel = panel.child(
-        row()
+        actions()
             .child(
                 regular_button(Button::new("ota-ble"))
                     .label(tr("扫描与连接", "Scan and connect"))
@@ -508,7 +562,13 @@ fn device(
     panel
 }
 
-fn settings(d: &Draft, p: Protocol, en: bool, t: &Tokens, cx: &mut Context<JanusApp>) -> Div {
+fn settings(
+    d: &Draft,
+    p: Protocol,
+    en: bool,
+    tracks: FormTracks,
+    cx: &mut Context<JanusApp>,
+) -> Div {
     let tr = |zh, eng| if en { eng } else { zh };
     let o = &d.options.0;
     let check = |id: &'static str,
@@ -589,18 +649,19 @@ fn settings(d: &Draft, p: Protocol, en: bool, t: &Tokens, cx: &mut Context<Janus
         let current = choices.iter().find(|(k, _)| *k == value).copied();
         if d.busy() {
             if let Some((_, label)) = current {
-                fields = fields.child(kv_row(t, title, label));
+                fields = fields.child(tracks.row(title, div().truncate().child(label), false));
             }
         } else {
-            fields = fields.child(crate::pages::choice::choice(
+            let control = crate::pages::choice::select(
                 id,
                 title,
+                "",
                 current.map(|(k, _)| k),
                 choices
                     .into_iter()
                     .map(|(k, v)| (k, v.to_owned()))
                     .collect(),
-                move |app, v| {
+                move |app, v, _, _| {
                     let d = app.toolbox.ota.edit(p);
                     if d.busy() {
                         return;
@@ -614,25 +675,34 @@ fn settings(d: &Draft, p: Protocol, en: bool, t: &Tokens, cx: &mut Context<Janus
                     *dst = Some(v.to_owned());
                 },
                 cx,
-            ));
+            );
+            fields = fields.child(tracks.row(title, control, false));
         }
     }
     let label = tr("写入地址", "Target address");
     if bank == "single" {
-        fields = fields.child(kv_row(
-            t,
-            label,
-            d.package
-                .as_ref()
-                .and_then(|pkg| pkg.info().load_address.clone())
-                .unwrap_or_default(),
-        ));
+        fields = fields.child(
+            tracks.row(
+                label,
+                div().truncate().child(
+                    d.package
+                        .as_ref()
+                        .and_then(|pkg| pkg.info().load_address.clone())
+                        .unwrap_or_default(),
+                ),
+                true,
+            ),
+        );
     } else if let Some(input) = &d.address {
         fields = fields.child(
-            stack()
-                .gap(px(space::XS))
-                .child(label)
-                .child(regular_input(input).aria_label(label).disabled(d.busy())),
+            tracks.row(
+                label,
+                regular_input(input)
+                    .w_full()
+                    .aria_label(label)
+                    .disabled(d.busy()),
+                true,
+            ),
         );
     }
     fields.child(check(
@@ -661,6 +731,7 @@ fn progress(
                 .child(stage_label(&d.stage, en).to_owned())
                 .child(
                     regular_button(Button::new("ota-cancel"))
+                        .ml_auto()
                         .outline()
                         .label(tr("取消", "Cancel"))
                         .disabled(d.cancelling)
@@ -676,7 +747,7 @@ fn progress(
         );
     } else {
         panel = panel.child(
-            row().child(
+            actions().child(
                 regular_button(Button::new("ota-start"))
                     .primary()
                     .label(tr("开始升级", "Start upgrade"))
@@ -785,10 +856,18 @@ pub(super) fn view(
         _ => return div().into_any_element(),
     };
     let draft = ctx.toolbox.ota.get(p);
+    let grid = Grid::new(area, Columns::Twelve);
+    let font_size = ctx.service.settings().font_size();
+    let split = grid.span(6)
+        >= super::catalog::JOB_MIN_WIDTH
+            + f32::from(font_size.saturating_sub(14)) * super::catalog::JOB_FONT_GROWTH;
+    let column_width = grid.span(if split { 6 } else { 12 });
+    let tracks = FormTracks::new(column_width, font_size);
     let mut firmware = stack().child(
         row().justify_between().child(format).child(
             regular_button(Button::new("ota-file"))
                 .label(tr("选择固件", "Choose firmware"))
+                .ml_auto()
                 .primary()
                 .disabled(ctx.toolbox.ota.busy(ctx.toolbox.active))
                 .on_click(cx.listener(move |app, _, w, cx| choose(app, p, w, cx))),
@@ -848,7 +927,7 @@ pub(super) fn view(
         }
         firmware = firmware.child(hash);
     }
-    let mut target = stack().child(kv_row(&t, tr("协议", "Protocol"), mode));
+    let mut target = stack().child(tracks.row(tr("协议", "Protocol"), div().child(mode), false));
     if ctx.mock() {
         if let Some(run) = draft.running.as_ref() {
             let sent = run.sent.load(Ordering::Relaxed);
@@ -879,7 +958,7 @@ pub(super) fn view(
                 );
         } else {
             target = target.child(
-                row().child(
+                actions().child(
                     regular_button(Button::new("ota-simulate"))
                         .label(tr("模拟升级", "Simulate upgrade"))
                         .outline()
@@ -895,14 +974,8 @@ pub(super) fn view(
             }
         }
     } else {
-        target = target.child(device(ctx, p, &t, en, cx));
+        target = target.child(device(ctx, p, tracks, en, cx));
     }
-    use crate::ui::grid::{Columns, Grid};
-    let grid = Grid::new(area, Columns::Twelve);
-    let split = grid.span(6)
-        >= super::catalog::JOB_MIN_WIDTH
-            + f32::from(ctx.service.settings().font_size().saturating_sub(14))
-                * super::catalog::JOB_FONT_GROWTH;
     let mut columns = div()
         .flex()
         .items_start()
@@ -924,7 +997,7 @@ pub(super) fn view(
     {
         left = left.child(group(
             tr("升级选项", "Upgrade options"),
-            settings(draft, p, en, &t, cx),
+            settings(draft, p, en, tracks, cx),
         ));
     }
     let mut right = stack().child(group(tr("固件", "Firmware"), firmware));
@@ -935,11 +1008,7 @@ pub(super) fn view(
         ));
     }
     for column in [left, right] {
-        columns = columns.child(
-            column
-                .when(split, |c| c.flex_1())
-                .when(!split, |c| c.w_full()),
-        );
+        columns = columns.child(column.flex_shrink_0().w(px(column_width)));
     }
     stack()
         .child(columns)
@@ -951,7 +1020,25 @@ pub(super) fn view(
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, OtaError, Pages, Protocol, SessionKey, message};
+    use super::{Arc, FormTracks, OtaError, Pages, Protocol, SessionKey, message};
+
+    #[test]
+    fn goodix_address_is_compact_and_rows_fit_when_aligned_or_stacked() {
+        for font in [14, 20, 24] {
+            for width in [280., 400., 620., 900.] {
+                let form = FormTracks::new(width, font);
+                assert!(form.address <= form.field);
+                assert!(form.address <= 184.);
+                if let Some(label) = form.label {
+                    assert!(label + form.gutter + form.field <= width);
+                }
+            }
+        }
+        let desktop = FormTracks::new(450., 14);
+        assert!(desktop.label.is_some());
+        assert!(desktop.address < desktop.field);
+        assert!(FormTracks::new(260., 14).label.is_none());
+    }
     #[test]
     fn defaults_match_legacy_and_live_progress_keeps_last_byte_count() {
         let mut pages = Pages::default();
