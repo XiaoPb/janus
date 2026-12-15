@@ -341,7 +341,7 @@ pub(super) fn channels(
         .anchor(Anchor::TopLeft)
         .trigger(trigger(
             key.clone(),
-            format!("{}/4 {title}", c.lines.len()),
+            format!("{}/{} {title}", c.lines.len(), c.trace_limit),
             &format!("{title}: {summary}"),
         ))
         .open(c.channel_draft.is_some())
@@ -352,7 +352,8 @@ pub(super) fn channels(
             }
         }));
     if let Some(cols) = &c.channel_draft {
-        let full = cols.len() >= MAX_TRACES;
+        let limit = c.trace_limit;
+        let full = cols.len() >= limit;
         let total = d.data.names.len();
         let mut list = div()
             .id(format!("{key}-list"))
@@ -381,10 +382,10 @@ pub(super) fn channels(
             );
         }
         let hint = match (full, en) {
-            (true, true) => "4/4 · Uncheck a channel to swap",
-            (true, false) => "已满 4 路 · 请先取消一个勾选",
-            (_, true) => "Select 1–4 · Hidden lines count",
-            (_, false) => "选择 1–4 路 · 隐藏通道也占名额",
+            (true, true) => format!("{limit}/{limit} · Uncheck a channel to swap"),
+            (true, false) => format!("已满 {limit} 路 · 请先取消一个勾选"),
+            (_, true) => format!("Select 1–{limit} · Hidden lines count"),
+            (_, false) => format!("选择 1–{limit} 路 · 隐藏通道也占名额"),
         };
         popup = popup.child(
             div()
@@ -397,7 +398,7 @@ pub(super) fn channels(
                 .child(list)
                 .child(
                     row()
-                        .child(format!("{}/4", cols.len()))
+                        .child(format!("{}/{limit}", cols.len()))
                         .child(div().flex_1())
                         .child(button(
                             &format!("{key}-cancel"),

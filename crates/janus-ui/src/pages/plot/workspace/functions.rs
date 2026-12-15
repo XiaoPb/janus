@@ -115,6 +115,38 @@ fn append(d: &mut Dataset, g: &GhGroup, batch: GhBatch, after: u64) -> bool {
     changed
 }
 
+/// Reserve real column keys before the first frame containing optional data.
+/// Missing samples remain None, never zero. append() fills them later without
+/// changing the user's channel/offset choices or disturbing a paused snapshot.
+fn default_charts(doc: &mut Document, id: u8) {
+    let data = &mut doc.data;
+    let mut index = |suffix: &str| {
+        let key = format!("f{id}.{suffix}");
+        data.names
+            .iter()
+            .position(|n| n == &key)
+            .unwrap_or_else(|| {
+                let next = data.names.len();
+                data.names.push(key);
+                data.values.push(vec![None; data.x.len()]);
+                next
+            })
+    };
+    let raw = ["raw[0]", "raw[1]", "raw[2]", "raw[3]"].map(&mut index);
+    let acc = ["gs[x]", "gs[y]", "gs[z]"].map(&mut index);
+    let algo = ["algo[0]", "algo[1]", "algo[2]", "algo[3]", "algo[4]"].map(index);
+    doc.charts = vec![
+        Chart::new(data, raw.into_iter()),
+        Chart::new(data, acc.into_iter()).numbered(2),
+        Chart::live_algorithm(data, algo).numbered(3),
+    ];
+    for chart in &mut doc.charts {
+        for (i, trace) in chart.lines.iter_mut().enumerate() {
+            trace.color = i;
+        }
+    }
+}
+
 impl FunctionTab {
     fn create(g: GhGroup, batch: GhBatch, defaults: Defaults) -> Option<Self> {
         let mut d = empty(&g);
@@ -124,6 +156,7 @@ impl FunctionTab {
             return None;
         }
         let mut doc = Document::build(d);
+        default_charts(&mut doc, g.function_id);
         doc.uart = true;
         defaults.apply(&mut doc);
         doc.latest();
@@ -524,8 +557,7 @@ pub(super) fn rate_editor(
     .into_any_element()
 }
 
-/// A new tab is an unconfigured source. Opening a source does not decide the
-/// user's trace count. A column starts an editable chart draft, never a new tab.
+/// When all charts are removed, columns can seed a new editable chart.
 pub(super) fn available(f: &FunctionTab, t: Tokens, en: bool, cx: &mut Cx<'_>) -> gpui_kit::Div {
     let mut rows = toolbar().gap_2();
     let data = &f.doc.data;

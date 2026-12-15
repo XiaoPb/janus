@@ -5,7 +5,16 @@ use std::sync::Arc;
 
 fn fixture(function_id: u8, n: usize, ordinal: u64) -> (GhGroup, GhBatch) {
     let mut fields: Vec<_> = (0..n).map(|i| format!("f{function_id}.raw[{i}]")).collect();
-    if n == 13 {
+    if function_id == 6 && n == 12 {
+        for (i, key) in [
+            "gs[x]", "gs[y]", "gs[z]", "algo[0]", "algo[1]", "algo[2]", "algo[3]", "algo[4]",
+        ]
+        .iter()
+        .enumerate()
+        {
+            fields[i + 4] = format!("f{function_id}.{key}");
+        }
+    } else if n == 13 {
         for (i, key) in [
             "gs[x]", "gs[y]", "gs[z]", "gyro[x]", "temp[0]", "cap[0]", "algo[0]",
         ]
@@ -93,12 +102,6 @@ fn fixture(function_id: u8, n: usize, ordinal: u64) -> (GhGroup, GhBatch) {
 
 #[cfg(debug_assertions)]
 impl FunctionTab {
-    fn probe_chart(&mut self, cols: impl Iterator<Item = usize>) {
-        if self.doc.begin_chart() {
-            self.doc.draft.as_mut().unwrap().lines = Chart::new(&self.doc.data, cols).lines;
-            assert!(self.doc.commit_chart());
-        }
-    }
     /// Count plotted numeric points in a single frame-aligned document.
     /// Compare each channel to itself, never to a neighbouring channel.
     fn evidence(&mut self, finish: bool, number: usize) {
@@ -148,16 +151,11 @@ impl JanusApp {
         };
         self.open_functions(b, None);
         self.sync_function_tabs();
-        for f in self.plot_workspace.functions.values_mut() {
-            if f.doc.charts.is_empty() {
-                f.probe_chart(0..f.group.fields.len().min(4));
-            }
-        }
         self.plot_workspace.evidence(finish);
     }
     pub(crate) fn synthetic_functions(&mut self, ordinal: u64, end: u64) {
         let w = &mut self.plot_workspace;
-        for (function, n) in [(2, 13), (6, 4), (7, 2)] {
+        for (function, n) in [(2, 13), (6, 12), (7, 2)] {
             let (g, batch) = fixture(function, n, ordinal);
             if let Some(id) = w.function_id(&g) {
                 w.functions
@@ -168,32 +166,33 @@ impl JanusApp {
                 w.add_function(g, batch).unwrap();
             }
         }
-        if ordinal == end / 3 {
-            for f in w.functions.values_mut() {
-                if f.doc.charts.is_empty() && f.doc.draft.is_none() {
-                    if f.group.function_id == 2 {
-                        f.probe_chart([0, 1, 2].into_iter());
-                        f.probe_chart([6, 7, 8, 13].into_iter());
-                    } else {
-                        f.probe_chart(0..f.group.fields.len().min(4));
-                    }
-                }
-            }
-        }
         if ordinal == 1 || ordinal == end * 2 / 3 {
-            let id = *w.functions.keys().nth(usize::from(ordinal > 1)).unwrap();
+            let function_id = if ordinal == 1 { 6 } else { 2 };
+            let id = *w
+                .functions
+                .iter()
+                .find(|(_, f)| f.group.function_id == function_id)
+                .unwrap()
+                .0;
             w.select_tab(id);
         }
         if ordinal == end {
-            let id = *w.functions.keys().next().unwrap();
+            let id = *w
+                .functions
+                .iter()
+                .find(|(_, f)| f.group.function_id == 6)
+                .unwrap()
+                .0;
             w.select_tab(id);
             let d = w.current().unwrap();
-            let preserved = d.charts.len() == 2
-                && d.charts[0].lines.len() == 3
-                && d.charts[1].lines.len() == 4
-                && d.data.names[d.charts[1].lines[3].col] == GH_FRAME_ID;
+            let sizes = d.charts.iter().map(|c| c.lines.len()).collect::<Vec<_>>();
+            assert_eq!(sizes, [4, 3, 5]);
+            for (i, trace) in d.charts[2].lines.iter().enumerate() {
+                assert_eq!(d.data.names[trace.col], format!("f6.algo[{i}]"));
+                assert!(d.data.values[trace.col].iter().flatten().count() > 1);
+            }
             eprintln!(
-                "JANUS_GH_PLOT reselect_preserved={preserved} frames={}",
+                "JANUS_GH_PLOT defaults=4/3/5 function=SPO2 observed_algo=5 frames={}",
                 d.data.x.len()
             );
         }
@@ -232,13 +231,16 @@ mod tests {
         let (other, b) = fixture(6, 3, 2);
         tab.update(other, b, defaults());
         assert_eq!(tab.doc.data.x, [1]);
-        assert_eq!(tab.doc.data.names.len(), 10);
+        assert_eq!(tab.doc.data.names.len(), 18);
+        assert!(tab.doc.data.names.iter().any(|name| name == GH_FRAME_ID));
         assert_eq!(
-            tab.doc.data.names.last().unwrap(),
-            janus_services::GH_FRAME_ID
+            tab.doc
+                .charts
+                .iter()
+                .map(|c| c.lines.len())
+                .collect::<Vec<_>>(),
+            [4, 3, 5]
         );
-        assert!(tab.doc.charts.is_empty());
-        assert!(tab.doc.charts.iter().all(|c| c.lines.len() <= 4));
         let mut foreign = g.clone();
         foreign.session.epoch += 1;
         assert!(!same(&foreign, &g));
@@ -253,9 +255,13 @@ mod tests {
             tab.update(g, b, defaults());
         }
         assert_eq!(tab.doc.data.x, (1..=12).collect::<Vec<_>>());
-        for v in &tab.doc.data.values {
+        for (name, v) in tab.doc.data.names.iter().zip(&tab.doc.data.values) {
             assert_eq!(v.len(), 12);
-            assert_ne!(v[0], v[11]);
+            if g.fields.contains(name) || name == GH_FRAME_ID {
+                assert_ne!(v[0], v[11]);
+            } else {
+                assert!(v.iter().all(Option::is_none));
+            }
         }
         assert!(tab.doc.begin_chart());
         tab.doc.draft.as_mut().unwrap().lines = Chart::new(&tab.doc.data, 8..9).lines;
@@ -284,12 +290,12 @@ mod tests {
         tab.doc.draft.as_mut().unwrap().lines =
             Chart::new(&tab.doc.data, [0, 1, 2].into_iter()).lines;
         assert!(tab.doc.commit_chart());
-        assert_eq!(tab.doc.charts[0].lines.len(), 3);
+        assert_eq!(tab.doc.charts[3].lines.len(), 3);
         assert_eq!(
             measurement(
                 &tab.doc,
-                &tab.doc.charts[0],
-                &tab.doc.charts[0].lines[0],
+                &tab.doc.charts[3],
+                &tab.doc.charts[3].lines[0],
                 (255, 257)
             )
             .split_whitespace()
@@ -317,7 +323,44 @@ mod tests {
             .revision = g.revision;
         tab.update(g, b, defaults());
         assert_eq!(tab.doc.data.x, [1]);
-        assert_eq!(tab.doc.data.names.len(), 5);
+        assert_eq!(tab.doc.data.names.len(), 13);
+    }
+    #[test]
+    fn spo2_algorithm_results_appear_in_presets_when_first_packet_is_raw_only() {
+        let (g, b) = fixture(6, 4, 1);
+        let mut tab = FunctionTab::create(g.clone(), b, defaults()).unwrap();
+        let algorithm = tab.doc.charts[2]
+            .lines
+            .iter()
+            .map(|t| t.col)
+            .collect::<Vec<_>>();
+        assert_eq!(algorithm.len(), 5);
+        for col in &algorithm {
+            assert_eq!(tab.doc.data.values[*col], [None]);
+        }
+        let (complete, mut b) = fixture(6, 12, 2);
+        let mut update = g;
+        update.cursor = 2;
+        update.fields = complete.fields;
+        Arc::make_mut(&mut b.records[0])
+            .gh
+            .as_mut()
+            .unwrap()
+            .channel_mask = update.channel_mask;
+        tab.update(update, b, defaults());
+        assert_eq!(
+            tab.doc.charts[2]
+                .lines
+                .iter()
+                .map(|t| t.col)
+                .collect::<Vec<_>>(),
+            algorithm
+        );
+        for (i, col) in algorithm.into_iter().enumerate() {
+            assert_eq!(tab.doc.data.names[col], format!("f6.algo[{i}]"));
+            assert!(tab.doc.data.values[col][0].is_none());
+            assert!(tab.doc.data.values[col][1].is_some());
+        }
     }
     #[test]
     fn pause_advance_resume_and_disconnect_are_per_function() {

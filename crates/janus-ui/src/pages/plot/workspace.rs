@@ -986,6 +986,9 @@ fn status(message: &str, en: bool) -> String {
         "请输入有限数字，且 Y 下限小于上限" => {
             "Use finite numbers with Y min below Y max."
         }
+        "每图限 5 条。请先移除一条，或新建分图。" => {
+            "Five traces maximum. Remove one or add a chart."
+        }
         "每图限 4 条。请先移除一条，或新建分图。" => {
             "Four traces maximum. Remove one or add a chart."
         }
@@ -2232,7 +2235,28 @@ fn title_for_chart(d: &Document, id: usize, en: bool) -> String {
             trace_label(d, line.col, 18),
         );
     }
-    let tag = if !labels.is_empty()
+    let gh_group = match d.data.axis {
+        Axis::Frames { function_id, .. } => ["raw", "gs", "algo"].into_iter().find(|kind| {
+            let prefix = format!("f{function_id}.{kind}[");
+            !labels.is_empty() && labels.iter().all(|v| v.starts_with(&prefix))
+        }),
+        _ => None,
+    };
+    let tag = if gh_group == Some("raw") {
+        if en { "Raw data" } else { "原始数据" }
+    } else if gh_group == Some("gs") {
+        if en {
+            "Acceleration"
+        } else {
+            "三轴加速度"
+        }
+    } else if gh_group == Some("algo") {
+        if en {
+            "Algorithm results"
+        } else {
+            "算法结果"
+        }
+    } else if !labels.is_empty()
         && labels
             .iter()
             .all(|v| matches!(*v, "IR" | "Green" | "Red" | "Blue"))
@@ -2802,6 +2826,19 @@ fn render_chart(
         } else {
             "没有可见曲线，请选择通道或恢复显示。"
         }));
+    } else if let Axis::Frames { function_id, .. } = d.data.axis {
+        let prefix = format!("f{function_id}.algo[");
+        let mut visible = c.lines.iter().filter(|l| l.visible);
+        if visible.all(|l| {
+            d.data.names[l.col].starts_with(&prefix)
+                && d.data.values[l.col].iter().all(Option::is_none)
+        }) {
+            body = body.child(label(if en {
+                "No algorithm results for these channels in the current buffer."
+            } else {
+                "当前缓冲区没有收到这些通道的算法结果。"
+            }));
+        }
     }
     // Only whole channel cells wrap; the action rail never moves with a value.
     let mut adjustments = row().flex_1().min_w(px(210.)).gap(px(4.));
@@ -2881,10 +2918,10 @@ fn render_chart(
         };
         metric = metric.child(
             div()
-                .w(px(if matches!(d.data.axis, Axis::Frames { .. }) {
-                    86.
-                } else {
-                    64.
+                .w(px(match &d.data.axis {
+                    Axis::Frames { .. } if c.trace_limit == 5 => 156.,
+                    Axis::Frames { .. } => 86.,
+                    _ => 64.,
                 }))
                 .flex_none()
                 .truncate()

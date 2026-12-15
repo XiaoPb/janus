@@ -632,6 +632,7 @@ impl Line {
 pub(super) struct Chart {
     /// Document-local display number. Vec indices are transient action targets.
     pub number: usize,
+    pub trace_limit: usize,
     pub lines: Vec<Line>,
     pub range: (i64, i64),
     pub offsets: bool,
@@ -653,6 +654,7 @@ impl Chart {
     pub fn new(data: &Dataset, cols: impl Iterator<Item = usize>) -> Self {
         Self {
             number: 1,
+            trace_limit: MAX_TRACES,
             lines: cols.take(MAX_TRACES).map(Line::new).collect(),
             range: data.extent(),
             offsets: false,
@@ -670,6 +672,14 @@ impl Chart {
             cursor: None,
             scale: 1.0,
         }
+    }
+    /// Only the predefined live algorithm chart has a fifth slot.
+    pub fn live_algorithm(data: &Dataset, cols: [usize; 5]) -> Self {
+        debug_assert!(matches!(data.axis, Axis::Frames { .. }));
+        let mut chart = Self::new(data, std::iter::empty());
+        chart.trace_limit = cols.len();
+        chart.lines = cols.into_iter().map(Line::new).collect();
+        chart
     }
     pub fn numbered(mut self, number: usize) -> Self {
         self.number = number;
@@ -749,7 +759,7 @@ impl Chart {
         };
         if let Some(i) = cols.iter().position(|&n| n == col) {
             cols.remove(i);
-        } else if cols.len() < MAX_TRACES {
+        } else if cols.len() < self.trace_limit {
             cols.push(col);
         }
     }
@@ -758,7 +768,7 @@ impl Chart {
             return false;
         };
         if cols.is_empty()
-            || cols.len() > MAX_TRACES
+            || cols.len() > self.trace_limit
             || cols
                 .iter()
                 .enumerate()
@@ -789,8 +799,11 @@ impl Chart {
         self.error = None;
         if let Some(i) = self.lines.iter().position(|l| l.col == col) {
             self.lines.remove(i);
-        } else if self.lines.len() == MAX_TRACES {
-            self.error = Some("每图限 4 条。请先移除一条，或新建分图。".into())
+        } else if self.lines.len() >= self.trace_limit {
+            self.error = Some(format!(
+                "每图限 {} 条。请先移除一条，或新建分图。",
+                self.trace_limit
+            ))
         } else {
             self.lines.push(Line::new(col))
         }
@@ -914,7 +927,7 @@ impl Document {
             return false;
         }
         if self.charts.len() >= 6
-            || draft.lines.len() > MAX_TRACES
+            || draft.lines.len() > draft.trace_limit
             || draft.lines.iter().any(|l| l.col >= self.data.names.len())
         {
             return false;
