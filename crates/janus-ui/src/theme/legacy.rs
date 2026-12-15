@@ -3,7 +3,7 @@
 //! This module provides compatibility with the old theme system while
 //! gradually transitioning to the new enhanced theme system.
 
-use crate::ui::{Tokens, mix_rgb};
+use crate::ui::{BadgeTone, Tokens, mix_rgb};
 use std::rc::Rc;
 
 use gpui_kit::{
@@ -71,12 +71,46 @@ fn component_config(mode: JanusThemeMode, t: Tokens, size: u8) -> ThemeConfig {
     };
     paint!(mix_rgb(t.accent,anchor,10) => primary_hover, button_primary_hover, link_hover);
     paint!(mix_rgb(t.accent,anchor,20) => primary_active, button_primary_active, link_active);
+    // Recording uses semantic success, not the user's configurable primary accent.
+    let success_ink = BadgeTone::Ok.foreground(&t);
+    let success_anchor = if success_ink == 0xffffff { 0 } else { 0xffffff };
+    paint!(t.ok => success, button_success);
+    paint!(success_ink => success_foreground, button_success_foreground);
+    paint!(mix_rgb(t.ok, success_anchor, 10) => button_success_hover);
+    paint!(mix_rgb(t.ok, success_anchor, 20) => button_success_active);
     config
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recording_success_button_preserves_contrast_in_every_state() {
+        for (mode, base) in [
+            (JanusThemeMode::Light, Tokens::LIGHT),
+            (JanusThemeMode::Dark, Tokens::DARK),
+            (JanusThemeMode::Dark, Tokens::DARK_GRAY),
+        ] {
+            for hc in [false, true] {
+                let t = base.with_appearance(0x7248c7, hc);
+                let config = component_config(mode, t, 14);
+                let read = |slot: Option<gpui_kit::SharedString>| {
+                    u32::from_str_radix(slot.unwrap().trim_start_matches('#'), 16).unwrap()
+                };
+                let colors = config.colors;
+                let fg = read(colors.button_success_foreground);
+                assert_eq!(read(colors.button_success.clone()), t.ok);
+                for bg in [
+                    colors.button_success,
+                    colors.button_success_hover,
+                    colors.button_success_active,
+                ] {
+                    assert!(crate::ui::contrast(fg, read(bg)) >= 4.5);
+                }
+            }
+        }
+    }
 
     #[test]
     fn same_mode_appearance_changes_reach_component_controls() {

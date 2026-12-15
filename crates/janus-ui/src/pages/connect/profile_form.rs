@@ -55,7 +55,7 @@ pub(super) fn session_controls(s: &Session, f: &Fields, en: bool, cx: &mut Cx<'_
 // Input::h sets the multiline editor height only. Style the actual
 // single-line frame, without changing the theme's text metrics.
 pub(super) fn parameter_input(state: &Entity<InputState>) -> Input {
-    Styled::h(Input::new(state), px(34.)).w_full()
+    Styled::h(Input::new(state), px(crate::ui::REGULAR_CONTROL_HEIGHT)).w_full()
 }
 
 // Wrap pairs independently: a wide card never produces a third column,

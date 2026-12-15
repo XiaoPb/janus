@@ -244,10 +244,32 @@ impl Capture {
             Some(Status::Finished) => tr(en, "已停止"),
         }
     }
+    fn toolbar_variant(&self) -> ButtonVariant {
+        if self.status == Some(Status::Active) && self.request_error.is_none() {
+            ButtonVariant::Success
+        } else {
+            ButtonVariant::Default
+        }
+    }
+    pub(super) fn toolbar_button(
+        &self,
+        s: &Session,
+        en: bool,
+        height: f32,
+        cx: &mut Cx<'_>,
+    ) -> Button {
+        action(s, Action::Recorder, self.label(en), false, cx)
+            .with_variant(self.toolbar_variant())
+            .h(px(height))
+    }
     pub(super) fn summary(&self, t: &Tokens, en: bool) -> Div {
         let mut info = col().gap_1().child(text(
             format!("{} · {} · RX + TX", self.port, self.label(en)),
-            t.ink,
+            if self.toolbar_variant() == ButtonVariant::Success {
+                t.ok
+            } else {
+                t.ink
+            },
         ));
         if let Some(path) = self.segment.as_ref().or(self.directory.as_ref()) {
             info = info.child(text(path.display().to_string(), t.ink_muted));
@@ -308,9 +330,15 @@ impl Capture {
         }
         content.child(
             line()
-                .child(action(s, Action::Dismiss, tr(en, "返回会话"), false, cx))
+                .child(crate::ui::regular_button(action(
+                    s,
+                    Action::Dismiss,
+                    tr(en, "返回会话"),
+                    false,
+                    cx,
+                )))
                 .child(
-                    action(
+                    crate::ui::regular_button(action(
                         s,
                         Action::Record,
                         tr(
@@ -323,7 +351,7 @@ impl Capture {
                         ),
                         !self.enabled(s.online && !s.disconnect_after_flush),
                         cx,
-                    )
+                    ))
                     .with_variant(ButtonVariant::Primary),
                 ),
         )
@@ -506,6 +534,26 @@ mod tests {
         assert_eq!(raw, b"tx\nrx\n");
         assert!(log.contains("tx") && log.contains("rx"), "{log}");
     }
+    #[test]
+    fn capture_highlight_only_marks_an_active_recording() {
+        let mut rec = Capture::new("ble", "fixture", "data", true, false);
+        for status in [
+            None,
+            Some(Status::Starting),
+            Some(Status::Active),
+            Some(Status::Draining),
+            Some(Status::Finished),
+            Some(Status::Failed("disk".into())),
+        ] {
+            let active = status == Some(Status::Active);
+            rec.status = status;
+            assert_eq!(rec.toolbar_variant() == ButtonVariant::Success, active);
+        }
+        rec.status = Some(Status::Active);
+        rec.request_error = Some("device disconnected".into());
+        assert_eq!(rec.toolbar_variant(), ButtonVariant::Default);
+    }
+
     #[test]
     fn capture_selection_and_locks_do_not_fabricate_a_session() {
         let mut service = AppService::with_mode(janus_services::ServiceMode::Mock);

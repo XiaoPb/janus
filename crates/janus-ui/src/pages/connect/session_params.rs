@@ -67,13 +67,18 @@ pub(super) fn render(
             app.focus_tab(None, window, cx);
             cx.notify();
         }));
-    card.child(line().justify_end().child(setup).child(action(
-        s,
-        Action::Dismiss,
-        if en { "Done" } else { "完成" },
-        false,
-        cx,
-    )))
+    card.child(
+        line()
+            .justify_end()
+            .child(crate::ui::regular_button(setup))
+            .child(crate::ui::regular_button(action(
+                s,
+                Action::Dismiss,
+                if en { "Done" } else { "完成" },
+                false,
+                cx,
+            ))),
+    )
 }
 
 #[cfg(test)]

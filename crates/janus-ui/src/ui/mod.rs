@@ -11,6 +11,16 @@ pub mod imp;
 
 pub use imp::*;
 
+/// Logical height for regular form fields and dialog actions (not dense toolbars).
+pub(crate) const REGULAR_CONTROL_HEIGHT: f32 = 34.;
+
+pub(crate) fn regular_button(
+    button: gpui_kit::component::button::Button,
+) -> gpui_kit::component::button::Button {
+    use gpui_kit::component::{Sizable as _, Size};
+    button.with_size(Size::Medium).h(px(REGULAR_CONTROL_HEIGHT))
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ListDensity {

@@ -946,7 +946,7 @@ pub(in super::super) fn session(
         .children(
             f.capture
                 .as_ref()
-                .map(|r| action(s, Action::Recorder, r.label(en), false, cx).h(px(34.))),
+                .map(|r| r.toolbar_button(s, en, crate::ui::REGULAR_CONTROL_HEIGHT, cx)),
         )
         .child(
             action(

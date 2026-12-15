@@ -1905,7 +1905,9 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
         .border_color(rgb(t.line))
         .rounded_lg()
         .max_w(px(610.));
-    let b = |act, n: &str, off, cx: &mut Cx<'_>| action(s, act, tr(en, n), off, cx);
+    let b = |act, n: &str, off, cx: &mut Cx<'_>| {
+        crate::ui::regular_button(action(s, act, tr(en, n), off, cx))
+    };
     if s.panel == Some(Panel::Certificate) {
         content = content
             .child(text(tr(en, "检查证书 · 只读模拟"), t.ink))
@@ -1971,19 +1973,16 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                         &format!("{rx}   RX"),
                         panel_selector(s, Field::Rx, en, cx),
                     ))
-                    .child(
-                        b(
-                            Action::Notify,
-                            if s.notify {
-                                "取消订阅"
-                            } else {
-                                "订阅通知"
-                            },
-                            !s.online,
-                            cx,
-                        )
-                        .h(px(34.)),
-                    ),
+                    .child(b(
+                        Action::Notify,
+                        if s.notify {
+                            "取消订阅"
+                        } else {
+                            "订阅通知"
+                        },
+                        !s.online,
+                        cx,
+                    )),
             )
             .child(
                 profile_form::row()
@@ -2273,8 +2272,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                         false,
                         cx,
                     )
-                    .ghost()
-                    .h(px(34.)),
+                    .ghost(),
                 ),
         );
         let mut body = col().flex_none().gap(px(12.));
@@ -2402,18 +2400,14 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                 .border_t_1()
                 .border_color(rgb(t.line))
                 .pt(px(8.))
-                .child(
-                    b(
-                        Action::Dismiss,
-                        if s.discard { "确认放弃" } else { "取消" },
-                        false,
-                        cx,
-                    )
-                    .h(px(34.)),
-                )
+                .child(b(
+                    Action::Dismiss,
+                    if s.discard { "确认放弃" } else { "取消" },
+                    false,
+                    cx,
+                ))
                 .child(
                     b(Action::Apply, "应用模拟参数", !s.online, cx)
-                        .h(px(34.))
                         .with_variant(ButtonVariant::Primary),
                 ),
         );
@@ -3058,12 +3052,18 @@ fn terminal(
         .gap_y_2()
         .child(
             control_group()
-                .child(tool(
-                    Action::Recorder,
-                    f.capture.as_ref().map_or("记录", |r| r.label(en)),
-                    false,
-                    cx,
-                ))
+                .child(if let Some(recorder) = &f.capture {
+                    recorder.toolbar_button(s, en, TERMINAL_TOOL_HEIGHT, cx)
+                } else {
+                    let live = s.recording.phase == Phase::Live;
+                    let button = tool(
+                        Action::Recorder,
+                        if live { "记录中" } else { "记录" },
+                        false,
+                        cx,
+                    );
+                    if live { button.success() } else { button }
+                })
                 .child(
                     tool(
                         Action::Pause,
