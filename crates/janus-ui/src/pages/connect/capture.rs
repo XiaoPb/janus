@@ -257,7 +257,12 @@ impl Capture {
         }
     }
     pub(super) fn toolbar_button(&self, s: &Session, en: bool, cx: &mut Cx<'_>) -> Button {
-        action(s, Action::Recorder, self.label(en), false, cx).with_variant(self.toolbar_variant())
+        let button = action(s, Action::Recorder, self.label(en), false, cx);
+        if self.toolbar_variant() == ButtonVariant::Success {
+            button.success()
+        } else {
+            button.ghost()
+        }
     }
     pub(super) fn summary(&self, t: &Tokens, en: bool) -> Div {
         let mut info = col().gap(px(space::XS)).child(text(

@@ -3163,7 +3163,7 @@ fn terminal(
     cx: &mut Cx<'_>,
 ) -> AnyElement {
     let b = |act, n: &str, off, cx: &mut Cx<'_>| action(s, act, tr(en, n), off, cx);
-    let tool = b;
+    let tool = |act, n: &str, off, cx: &mut Cx<'_>| b(act, n, off, cx).ghost();
     let bar = terminal_row()
         .pt(px(space::SM))
         .items_start()
@@ -3218,61 +3218,49 @@ fn terminal(
                     );
                     if live { button.success() } else { button }
                 })
-                .child(
-                    tool(
-                        Action::Pause,
-                        if s.paused.is_some() {
-                            "继续显示"
-                        } else {
-                            "暂停显示"
-                        },
-                        false,
-                        cx,
-                    )
-                    .ghost(),
-                )
-                .child(tool(Action::Clear, "清屏", false, cx).ghost()),
+                .child(tool(
+                    Action::Pause,
+                    if s.paused.is_some() {
+                        "继续显示"
+                    } else {
+                        "暂停显示"
+                    },
+                    false,
+                    cx,
+                ))
+                .child(tool(Action::Clear, "清屏", false, cx)),
         )
         .child(
             control_group()
-                .child(
-                    tool(
-                        Action::Find,
-                        match (en, f.tools.finding) {
-                            (true, false) => "Find",
-                            (true, true) => "Close find",
-                            (false, true) => "收起查找",
-                            _ => "查找",
-                        },
-                        false,
-                        cx,
-                    )
-                    .ghost(),
-                )
-                .child(
-                    tool(
-                        Action::Preview,
-                        if en { "Export" } else { "导出" },
-                        s.hardware
-                            && (f.tools.export == export::State::Saving
-                                || f.log.editor.read(cx).value().is_empty()),
-                        cx,
-                    )
-                    .ghost(),
-                )
-                .child(
-                    tool(
-                        Action::Extra,
-                        if s.extras {
-                            "收起选项"
-                        } else {
-                            "显示选项"
-                        },
-                        false,
-                        cx,
-                    )
-                    .ghost(),
-                ),
+                .child(tool(
+                    Action::Find,
+                    match (en, f.tools.finding) {
+                        (true, false) => "Find",
+                        (true, true) => "Close find",
+                        (false, true) => "收起查找",
+                        _ => "查找",
+                    },
+                    false,
+                    cx,
+                ))
+                .child(tool(
+                    Action::Preview,
+                    if en { "Export" } else { "导出" },
+                    s.hardware
+                        && (f.tools.export == export::State::Saving
+                            || f.log.editor.read(cx).value().is_empty()),
+                    cx,
+                ))
+                .child(tool(
+                    Action::Extra,
+                    if s.extras {
+                        "收起选项"
+                    } else {
+                        "显示选项"
+                    },
+                    false,
+                    cx,
+                )),
         )
         .child(
             control_group()
@@ -3299,16 +3287,8 @@ fn terminal(
         .gap(px(space::SM))
         .child(actions);
     if s.extras {
-        let (id, epoch) = (s.id, s.epoch);
-        let toggle = |act: Action, label: &'static str, checked: bool, cx: &mut Cx<'_>| {
-            let checkbox = Checkbox::new(format!("log-{id}-{act:?}"))
-                .label(tr(en, label))
-                .checked(checked)
-                .on_change(cx.listener(move |app, _, w, cx| {
-                    app.devices_ui.action(id, epoch, act, w, cx);
-                    cx.notify();
-                }));
-            checkbox.h(px(control::TERMINAL))
+        let toggle = |act, checked, on, off, cx: &mut Cx<'_>| {
+            tool(act, if checked { on } else { off }, false, cx)
         };
         rail = rail.child(
             line()
@@ -3316,36 +3296,30 @@ fn terminal(
                 .gap_y(px(space::SM))
                 .child(
                     control_group()
-                        .child(tool(Action::Latest, "最新", false, cx).ghost())
+                        .child(tool(Action::Latest, "最新", false, cx))
                         .child(selector(s, Field::Display, en, cx)),
                 )
                 .child(
                     control_group()
-                        .child(toggle(Action::Stamp, "显示时间", s.stamp, cx))
-                        .child(toggle(Action::Scope, "仅接收", s.rx_only, cx)),
+                        .child(toggle(
+                            Action::Stamp,
+                            s.stamp,
+                            "显示时间：开",
+                            "显示时间：关",
+                            cx,
+                        ))
+                        .child(toggle(
+                            Action::Scope,
+                            s.rx_only,
+                            "仅接收：开",
+                            "仅接收：关",
+                            cx,
+                        )),
                 )
                 .child(
                     control_group()
-                        .child(tool(
-                            Action::Wrap,
-                            if s.wrap {
-                                "换行：开"
-                            } else {
-                                "换行：关"
-                            },
-                            false,
-                            cx,
-                        ))
-                        .child(tool(
-                            Action::Follow,
-                            if s.scroll {
-                                "跟随：开"
-                            } else {
-                                "跟随：关"
-                            },
-                            false,
-                            cx,
-                        )),
+                        .child(toggle(Action::Wrap, s.wrap, "换行：开", "换行：关", cx))
+                        .child(toggle(Action::Follow, s.scroll, "跟随：开", "跟随：关", cx)),
                 )
                 .children(
                     s.network
