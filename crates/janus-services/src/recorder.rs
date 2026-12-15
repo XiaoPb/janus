@@ -1,10 +1,13 @@
 //! Per-segment bounded writer. No filesystem operation runs in pump/start/stop.
-use crate::{Direction, SessionKey, recording::RecordingSink};
+use crate::{
+    Direction, SessionKey,
+    recording::{RecordingSink, terminal_file},
+};
 use janus_protocols::PlainTextProtocol;
 use janus_transports::DataPacket;
 use std::{
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -33,6 +36,7 @@ const MAX_PACKET: usize = 64 * 1024;
 struct Progress {
     mqtt_bytes: AtomicUsize,
     opened: AtomicBool,
+    terminal_path: OnceLock<PathBuf>,
     error: OnceLock<String>,
 }
 
@@ -61,6 +65,86 @@ fn ascii_payload(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+// Reserve the whole file family, including lazy sidecars, across Janus instances.
+fn open_terminal(
+    requested: &Path,
+    key: SessionKey,
+    binary: bool,
+    text: bool,
+) -> io::Result<(PathBuf, RecordingSink)> {
+    let name = requested.file_name().expect("validated terminal prefix");
+    for n in 1..=999 {
+        let path = if n == 1 {
+            requested.to_owned()
+        } else {
+            let mut candidate = name.to_owned();
+            candidate.push(format!("-{n:02}"));
+            requested.with_file_name(candidate)
+        };
+        let lock = terminal_file(&path, "recording-lock");
+        let reservation = match std::fs::File::create_new(&lock) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let sink = RecordingSink::create_files(&path, key, binary, text, true);
+        drop(reservation);
+        std::fs::remove_file(&lock)?;
+        match sink {
+            Ok(sink) => return Ok((path, sink)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no free log filename",
+    ))
+}
+
+#[test]
+fn terminal_filenames_reserve_the_entire_family() {
+    let dir = std::env::temp_dir().join(format!(
+        "janus-log-names-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let name = "broker.emqx.io_8883-20261215-134506-128";
+    let path = dir.join(name);
+    let legacy_sidecar = terminal_file(&path, "mqtt.tsv");
+    std::fs::write(&legacy_sidecar, b"previous").unwrap();
+    let key = SessionKey {
+        session_id: 1,
+        epoch: 1,
+    };
+    let opened = thread::scope(|s| {
+        let a = s.spawn(|| open_terminal(&path, key, true, true).unwrap());
+        let b = s.spawn(|| open_terminal(&path, key, false, true).unwrap());
+        [a.join().unwrap(), b.join().unwrap()]
+    });
+    assert_ne!(opened[0].0, opened[1].0);
+    for (prefix, sink) in opened {
+        let filename = prefix.file_name().unwrap().to_str().unwrap();
+        assert!(filename == format!("{name}-02") || filename == format!("{name}-03"));
+        sink.finish().unwrap();
+        assert!(terminal_file(&prefix, "log").is_file());
+        assert!(!terminal_file(&prefix, "recording-lock").exists());
+        for ext in ["log", "dat", "idx"] {
+            let file = terminal_file(&prefix, ext);
+            if file.exists() {
+                std::fs::remove_file(file).unwrap();
+            }
+        }
+    }
+    assert_eq!(std::fs::read(&legacy_sidecar).unwrap(), b"previous");
+    std::fs::remove_file(legacy_sidecar).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }
 
 pub(crate) struct Recorder {
@@ -101,7 +185,14 @@ impl Recorder {
             } else {
                 Vec::new()
             };
-            let mut sink = RecordingSink::create_files(&path, key, binary, text, flat)?;
+            let (path, mut sink) = if flat {
+                let (path, sink) = open_terminal(&path, key, binary, text)?;
+                let _ = progress.terminal_path.set(path.clone());
+                (path, sink)
+            } else {
+                let sink = RecordingSink::create_files(&path, key, binary, text, false)?;
+                (path, sink)
+            };
             progress.opened.store(true, Ordering::Release);
             // Separate L1 state: no pre-recording partial line can leak into
             // the segment, and plot rebinding cannot reset our decoder.
@@ -128,7 +219,7 @@ impl Recorder {
                 }
                 if let Some((service, characteristic)) = gatt.filter(|_| flat) {
                     if ble_routes.is_none() {
-                        let mut file = std::fs::File::create_new(path.with_extension("ble.tsv"))?;
+                        let mut file = std::fs::File::create_new(terminal_file(&path, "ble.tsv"))?;
                         writeln!(file, "ms\tdirection\tlength\tservice\tcharacteristic")?;
                         ble_routes = Some(file);
                     }
@@ -153,7 +244,7 @@ impl Recorder {
                     // unambiguous without changing the v1 raw replay format.
                     if routes.is_none() {
                         let mut file = std::fs::File::create_new(if flat {
-                            path.with_extension("mqtt.tsv")
+                            terminal_file(&path, "mqtt.tsv")
                         } else {
                             path.join("mqtt.tsv")
                         })?;
@@ -251,6 +342,10 @@ impl Recorder {
             worker: Some(worker),
             progress,
         })
+    }
+
+    pub fn terminal_path(&self) -> Option<&Path> {
+        self.progress.terminal_path.get().map(PathBuf::as_path)
     }
 
     pub fn done(&self) -> bool {

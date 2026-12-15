@@ -294,6 +294,12 @@ fn ble_footer(s: &Session, en: bool) -> String {
 }
 
 impl Link {
+    pub(crate) fn advertised_ble_identity(&self) -> (Option<&str>, Option<&str>) {
+        self.ble_peer
+            .as_ref()
+            .map_or((None, None), |p| (p.name.as_deref(), p.mac.as_deref()))
+    }
+
     pub(super) fn new(key: SessionKey, label: String) -> Self {
         Self {
             key,

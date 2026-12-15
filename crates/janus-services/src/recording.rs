@@ -17,6 +17,55 @@ pub fn terminal_directory(transport: &str) -> Option<PathBuf> {
     Some(exe.parent()?.join("log").join(transport)).filter(|p| p.is_absolute())
 }
 
+// A flat prefix may itself contain dots (IPv4, DNS names). Append the suffix.
+pub(crate) fn terminal_file(prefix: &Path, suffix: &str) -> PathBuf {
+    let mut name = prefix.as_os_str().to_owned();
+    name.push(".");
+    name.push(suffix);
+    name.into()
+}
+
+pub fn valid_terminal_prefix(prefix: &Path) -> bool {
+    prefix.is_absolute()
+        && prefix
+            .file_name()
+            .and_then(|v| v.to_str())
+            .is_some_and(|name| {
+                // Device names can contain Unicode letters. Reject path separators,
+                // NTFS streams, trailing dots and reserved Windows device names.
+                let first = name
+                    .split('.')
+                    .next()
+                    .unwrap_or_default()
+                    .to_ascii_uppercase();
+                !name.starts_with('.')
+                    && !name.ends_with('.')
+                    && name.encode_utf16().count() <= 180
+                    && name
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                    && !matches!(first.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+                    && !["COM", "LPT"].into_iter().any(|p| {
+                        first.strip_prefix(p).is_some_and(|n| {
+                            matches!(
+                                n,
+                                "1" | "2"
+                                    | "3"
+                                    | "4"
+                                    | "5"
+                                    | "6"
+                                    | "7"
+                                    | "8"
+                                    | "9"
+                                    | "¹"
+                                    | "²"
+                                    | "³"
+                            )
+                        })
+                    })
+            })
+}
+
 /// One-shot view exports never share a recorder, create directories or replace files.
 pub const MAX_TERMINAL_EXPORT: usize = 32 * 1024 * 1024;
 
@@ -111,7 +160,7 @@ impl RecordingSink {
     ) -> io::Result<Self> {
         if flat {
             for ext in ["dat", "idx", "log", "mqtt.tsv", "ble.tsv"] {
-                match fs::symlink_metadata(segment.with_extension(ext)) {
+                match fs::symlink_metadata(terminal_file(segment, ext)) {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e),
                     Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
@@ -122,7 +171,7 @@ impl RecordingSink {
         }
         let open = |name: &str, ext: &str| {
             File::create_new(if flat {
-                segment.with_extension(ext)
+                terminal_file(segment, ext)
             } else {
                 segment.join(name)
             })

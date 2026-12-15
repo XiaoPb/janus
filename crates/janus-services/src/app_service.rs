@@ -916,7 +916,8 @@ impl AppService {
     ) -> std::io::Result<()> {
         self.start_writer(id, segment, binary, text, false)
     }
-    /// Use an absolute flat file prefix without an extension.
+    /// Start a flat file family at an absolute preferred prefix.
+    /// The worker appends suffixes and selects a free name without replacing any file.
     pub fn start_terminal_recording(
         &mut self,
         id: DeviceId,
@@ -924,18 +925,7 @@ impl AppService {
         binary: bool,
         text: bool,
     ) -> std::io::Result<()> {
-        if !segment.is_absolute()
-            || segment.extension().is_some()
-            || segment
-                .file_name()
-                .and_then(|v| v.to_str())
-                .is_none_or(|v| {
-                    v.is_empty()
-                        || !v
-                            .bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-                })
-        {
+        if !crate::recording::valid_terminal_prefix(segment) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "invalid log prefix",
@@ -999,6 +989,10 @@ impl AppService {
             writer.stop();
         }
         Ok(())
+    }
+
+    pub fn terminal_recording_path(&self, id: DeviceId) -> Option<&std::path::Path> {
+        self.recordings.get(&id)?.terminal_path()
     }
 
     pub fn recording_status(&self, id: DeviceId) -> Option<crate::RecordingStatus> {

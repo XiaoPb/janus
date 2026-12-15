@@ -158,7 +158,8 @@ fn mqtt_capture(flat: bool) {
         .connect_mqtt(addr, "j1", Duration::from_secs(2))
         .unwrap();
     let path = std::env::temp_dir().join(format!(
-        "janus-mqtt-{}-{}",
+        "janus-mqtt.fixture_{}-{}-{}",
+        addr.port(),
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -221,20 +222,19 @@ fn mqtt_capture(flat: bool) {
     }
     drop(app);
     if flat {
-        assert_eq!(
-            std::fs::read(path.with_extension("dat")).unwrap(),
-            b"x=2x=3!"
-        );
-        let routes = std::fs::read_to_string(path.with_extension("mqtt.tsv")).unwrap();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let file = |ext| path.with_file_name(format!("{name}.{ext}"));
+        assert_eq!(std::fs::read(file("dat")).unwrap(), b"x=2x=3!");
+        let routes = std::fs::read_to_string(file("mqtt.tsv")).unwrap();
         assert_eq!(routes.lines().count(), 5);
         assert!(routes.contains("\tRx\t2\ttrue\ta"));
         assert!(
-            std::fs::read_to_string(path.with_extension("log"))
+            std::fs::read_to_string(file("log"))
                 .unwrap()
                 .contains("[a] x=3")
         );
         for ext in ["dat", "idx", "log", "mqtt.tsv"] {
-            std::fs::remove_file(path.with_extension(ext)).unwrap();
+            std::fs::remove_file(file(ext)).unwrap();
         }
         return;
     }

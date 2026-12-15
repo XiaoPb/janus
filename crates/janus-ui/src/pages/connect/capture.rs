@@ -4,6 +4,69 @@ use crate::pages::resolve_recording_root as resolve;
 use janus_services::{AppService, RecordingStatus as Status};
 use std::path::PathBuf;
 
+fn safe_label(value: &str, limit: usize) -> String {
+    let mut out = String::new();
+    let mut len = 0;
+    for ch in value.trim().chars() {
+        let ch = if ch.is_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+            ch
+        } else {
+            '_'
+        };
+        len += ch.len_utf16();
+        if len > limit {
+            break;
+        }
+        out.push(ch);
+    }
+    out.trim_matches(['.', '-', '_']).to_owned()
+}
+
+fn ble_label(name: Option<&str>, mac: Option<&str>) -> String {
+    let name = safe_label(name.unwrap_or_default(), 64);
+    let mac = mac.and_then(|address| {
+        let parts = address.split(':').collect::<Vec<_>>();
+        (parts.len() == 6
+            && parts
+                .iter()
+                .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit())))
+        .then(|| parts.concat().to_ascii_uppercase())
+    });
+    match (name.is_empty(), mac) {
+        (false, Some(mac)) => format!("{name}-{mac}"),
+        (true, Some(mac)) => mac,
+        (true, None) => "BLE".into(),
+        (false, None) => name,
+    }
+}
+
+fn endpoint_label(host: &str, port: &str, fallback: &str) -> String {
+    let host = host.trim().trim_matches(['[', ']']);
+    let (ip, scope) = host.split_once('%').unwrap_or((host, ""));
+    let mut label = if let Ok(ip) = ip.parse::<std::net::Ipv6Addr>() {
+        let mut label = format!("ipv6-{}", ip.to_string().replace(':', "_"));
+        let scope = safe_label(scope, 32);
+        if !scope.is_empty() {
+            label.push_str("-scope-");
+            label.push_str(&scope);
+        }
+        label
+    } else {
+        safe_label(host, 120)
+    };
+    if label.is_empty() {
+        label.push_str(fallback);
+    }
+    if let Ok(port) = port.trim().parse::<u16>() {
+        label.push_str(&format!("_{port}"));
+    }
+    label
+}
+
+fn terminal_stamp(at: jiff::Zoned) -> String {
+    at.strftime("%Y%m%d-%H%M%S-%3f").to_string()
+}
+
 fn terminal_dir(kind: &str, folder: &str) -> Option<PathBuf> {
     let default = janus_services::recording::terminal_directory(kind)?;
     if folder == janus_services::SettingsStore::DATA_ALIAS {
@@ -87,7 +150,7 @@ impl Capture {
         self.kind == kind
     }
     pub(super) fn has_attempt(&self) -> bool {
-        self.segment.is_some() || self.request_error.is_some()
+        self.status.is_some() || self.request_error.is_some()
     }
     fn enabled(&self, online: bool) -> bool {
         if self.locked() {
@@ -100,11 +163,16 @@ impl Capture {
             return false;
         }
         let next = service.recording_status(id);
-        if next == self.status || next.is_none() {
-            return false;
+        let path = service
+            .terminal_recording_path(id)
+            .map(std::path::Path::to_owned);
+        let path_changed = path != self.segment;
+        let status_changed = next.is_some() && next != self.status;
+        self.segment = path;
+        if status_changed {
+            self.status = next;
         }
-        self.status = next;
-        true
+        path_changed || status_changed
     }
     pub(super) fn dispatch(&mut self, session: &Session, a: Action, service: &mut AppService) {
         if !session.hardware || session.kind != self.kind || session.panel != Some(Panel::Recorder)
@@ -123,16 +191,32 @@ impl Capture {
                         .map(|_| self.status = Some(Status::Draining))
                 } else {
                     let Some(dir) = &self.directory else { return };
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_nanos();
-                    let path = dir.join(format!("{}-{id}-{now}", self.kind));
+                    let label = match self.kind {
+                        "ble" => {
+                            let (name, mac) = session
+                                .network
+                                .as_ref()
+                                .map_or((None, None), |link| link.advertised_ble_identity());
+                            ble_label(name, mac)
+                        }
+                        "tcp" | "mqtt" => {
+                            endpoint_label(&session.profile.host, &session.profile.port, self.kind)
+                        }
+                        _ => safe_label(&self.port, 64),
+                    };
+                    let label = if label.is_empty() { self.kind } else { &label };
+                    // The stem before the first dot must not be a reserved
+                    // Windows device name (e.g. a BLE name like AUX.sensor).
+                    let name = format!("{label}-{}", terminal_stamp(jiff::Zoned::now()));
+                    let mut path = dir.join(&name);
+                    if !janus_services::recording::valid_terminal_prefix(&path) {
+                        path = dir.join(format!("_{name}"));
+                    }
                     let [raw, text] = self.selected;
                     service
                         .start_terminal_recording(id, &path, raw, text)
                         .map(|_| {
-                            self.segment = Some(path);
+                            self.segment = None;
                             self.status = Some(Status::Starting);
                         })
                 };
@@ -321,6 +405,29 @@ mod tests {
         assert_eq!(resolve("logs", Some(std::env::temp_dir())), None);
     }
     #[test]
+    fn terminal_labels_and_local_stamp_are_readable() {
+        assert_eq!(safe_label("COM9", 64), "COM9");
+        assert_eq!(
+            ble_label(Some("血氧/AUX"), Some("aa:bb:cc:dd:ee:ff")),
+            "血氧_AUX-AABBCCDDEEFF"
+        );
+        assert_eq!(
+            ble_label(Some("GH3220_Nordic"), Some("native-id")),
+            "GH3220_Nordic"
+        );
+        assert_eq!(ble_label(None, None), "BLE");
+        assert_eq!(
+            endpoint_label("broker.emqx.io", "8883", "mqtt"),
+            "broker.emqx.io_8883"
+        );
+        assert_eq!(endpoint_label("[::1]", "9000", "tcp"), "ipv6-__1_9000");
+        let local = "2026-12-15T13:45:06.128+08:00[Asia/Shanghai]"
+            .parse()
+            .unwrap();
+        assert_eq!(terminal_stamp(local), "20261215-134506-128");
+    }
+
+    #[test]
     fn recording_errors_present_actions_not_internal_diagnostics() {
         assert!(
             failure_hint("recording queue full; capture interrupted", true).contains("data rate")
@@ -343,6 +450,8 @@ mod tests {
         peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let mut session = Session::new(id, "tcp", 0);
         session.hardware = true;
+        session.profile.host = "127.0.0.1".into();
+        session.profile.port = listener.local_addr().unwrap().port().to_string();
         let mut recorder = Capture::new("tcp", "loopback", "data", true, true);
         recorder.directory = Some(std::env::temp_dir());
         recorder.dispatch(&session, Action::Record, &mut service);
@@ -380,10 +489,19 @@ mod tests {
         recorder.dispatch(&session, Action::Record, &mut service);
         wait(&mut service, &mut recorder, Status::Finished);
         let base = recorder.segment.unwrap();
-        let raw = fs::read(base.with_extension("dat")).unwrap();
-        let log = fs::read_to_string(base.with_extension("log")).unwrap();
+        let name = base.file_name().unwrap().to_str().unwrap();
+        assert!(
+            name.starts_with(&format!("127.0.0.1_{}-", session.profile.port)),
+            "{name}"
+        );
+        let file = |ext| base.with_file_name(format!("{name}.{ext}"));
+        let raw = fs::read(file("dat")).unwrap();
+        let log = fs::read_to_string(file("log")).unwrap();
+        let mut replay = janus_services::raw_replay::RawReplay::open(&file("dat")).unwrap();
+        assert_eq!(replay.next_frame().unwrap().unwrap().bytes, b"tx\n");
+        drop(replay);
         for extension in ["log", "dat", "idx"] {
-            fs::remove_file(base.with_extension(extension)).unwrap();
+            fs::remove_file(file(extension)).unwrap();
         }
         assert_eq!(raw, b"tx\nrx\n");
         assert!(log.contains("tx") && log.contains("rx"), "{log}");
