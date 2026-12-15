@@ -63,8 +63,8 @@ impl PlotWorkspace {
         // source_page. Retire it only after validating this explicit jump.
         self.first_frame = None;
         self.select_tab(0);
-        self.source_target = ix;
-        self.entry = SourcePage::Protocol;
+        self.pane.source_target = ix;
+        self.pane.entry = SourcePage::Protocol;
         true
     }
 }
@@ -93,7 +93,7 @@ fn column(title: &'static str, t: Tokens) -> gpui_kit::Div {
 }
 
 pub(super) fn panel(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
-    let ix = w.source_target;
+    let ix = w.pane.source_target;
     let target = TARGETS[ix];
     let current = published(&w.sources, ix);
     let name = if en { "Endpoint" } else { "端口" };
@@ -110,12 +110,12 @@ pub(super) fn panel(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> 
         move |app, id, _, _| {
             let w = &mut app.plot_workspace;
             if id < TARGETS.len()
-                && w.source_target == ix
-                && w.entry == SourcePage::Protocol
+                && w.pane.source_target == ix
+                && w.pane.entry == SourcePage::Protocol
                 && w.first_frame.is_none()
                 && w.live.is_none()
             {
-                w.source_target = id;
+                w.pane.source_target = id;
             }
         },
         cx,
@@ -131,9 +131,14 @@ pub(super) fn panel(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> 
             (true, true) => "View binding",
             (true, false) => "查看协议绑定",
         })
-        .on_click(cx.listener(move |app, _, _, cx| {
-            if app.plot_workspace.source_target == ix && app.protocol_panel.inspect_from_plot(ix) {
+        .on_click(pane::listen(cx, move |app, _, _, cx| {
+            if app.plot_workspace.pane.source_target == ix
+                && app.protocol_panel.inspect_from_plot(ix)
+            {
                 app.goto(crate::Route::Protocols);
+                if let Some(primary) = app.plot_workspace.dock.primary {
+                    pane::activate(primary, cx, app.layout_probe.is_none());
+                }
                 cx.notify();
             }
         }));
@@ -199,10 +204,10 @@ pub(super) fn panel(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> 
                     if en { "Start plot" } else { "开始绘图" },
                     cx,
                     move |w, _, _| {
-                        if w.entry == SourcePage::Protocol
-                            && w.active == 0
+                        if w.pane.entry == SourcePage::Protocol
+                            && w.pane.active == 0
                             && w.first_frame.is_none()
-                            && w.source_target == ix
+                            && w.pane.source_target == ix
                             && published(&w.sources, ix) == Some(&source)
                         {
                             w.await_first(source.clone());

@@ -301,7 +301,7 @@ impl PlotWorkspace {
     }
 }
 impl JanusApp {
-    fn open_functions(&mut self, b: StreamBinding, desired: Option<&GhGroup>) {
+    fn open_functions(&mut self, b: StreamBinding, desired: Option<&GhGroup>, cx: &mut Cx<'_>) {
         if !self.binding_open(b) {
             return;
         }
@@ -312,10 +312,15 @@ impl JanusApp {
             .into_iter()
             .filter(|g| desired.is_none_or(|v| same(v, g)))
             .collect();
-        self.open_plot_groups(b, groups);
+        self.open_plot_groups(b, groups, cx);
     }
 
-    pub(super) fn open_plot_groups(&mut self, b: StreamBinding, groups: Vec<GhGroup>) {
+    pub(super) fn open_plot_groups(
+        &mut self,
+        b: StreamBinding,
+        groups: Vec<GhGroup>,
+        cx: &mut Cx<'_>,
+    ) {
         if !self.binding_open(b) || groups.iter().any(|g| g.binding != b) {
             return;
         }
@@ -336,8 +341,7 @@ impl JanusApp {
             focus = focus.or(id);
         }
         if let Some(id) = focus {
-            self.goto(crate::Route::Plot);
-            self.plot_workspace.select_tab(id);
+            self.focus_plot_tab(id, cx);
         }
     }
     pub(crate) fn sync_function_tabs(&mut self) {
@@ -408,8 +412,8 @@ impl JanusApp {
                     .label(label)
                     .disabled(blocked)
                     .tooltip(g.columns().join(" · "))
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.open_functions(g.binding, Some(&g));
+                    .on_click(pane::listen(cx, move |app, _, _, cx| {
+                        app.open_functions(g.binding, Some(&g), cx);
                         cx.notify();
                     })),
             );
@@ -435,8 +439,8 @@ impl JanusApp {
                     } else {
                         "打开全部功能"
                     })
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.open_functions(b, None);
+                    .on_click(pane::listen(cx, move |app, _, _, cx| {
+                        app.open_functions(b, None, cx);
                         cx.notify();
                     })),
             );
@@ -463,8 +467,8 @@ impl JanusApp {
                     .disabled(blocked)
                     .label(label)
                     .tooltip(tooltip)
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.open_functions(b, Some(&g));
+                    .on_click(pane::listen(cx, move |app, _, _, cx| {
+                        app.open_functions(b, Some(&g), cx);
                         cx.notify();
                     })),
             );
@@ -517,19 +521,23 @@ pub(super) fn rate_editor(
     en: bool,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
-    let tab = w.active;
+    let tab = w.pane.active;
     let title = if en {
         "Relative time · frames/s"
     } else {
         "相对时间 · 帧/秒"
     };
-    if w.editing_fps == Some(tab) {
+    if w.pane.editing_fps == Some(tab) {
         return action_group()
             .child(title)
-            .child(div().w(px(FPS_FIELD_WIDTH)).child(Styled::h(
-                Input::new(&w.fps).aria_label(title).with_size(Size::Small),
-                px(TOOLBAR_HEIGHT),
-            )))
+            .child(
+                div().w(px(FPS_FIELD_WIDTH)).child(Styled::h(
+                    Input::new(&w.pane.fps)
+                        .aria_label(title)
+                        .with_size(Size::Small),
+                    px(TOOLBAR_HEIGHT),
+                )),
+            )
             .into_any_element();
     }
     let rate = f.fps();
@@ -538,11 +546,11 @@ pub(super) fn rate_editor(
         format!("{title}  {rate}"),
         cx,
         move |w, win, cx| {
-            if w.active != tab {
+            if w.pane.active != tab {
                 return;
             }
-            w.editing_fps = Some(tab);
-            w.fps.update(cx, |i, cx| {
+            w.pane.editing_fps = Some(tab);
+            w.pane.fps.update(cx, |i, cx| {
                 i.set_value(rate.to_string(), win, cx);
                 i.focus(win, cx);
                 i.select_all(win, cx);
@@ -589,7 +597,7 @@ pub(super) fn available(f: &FunctionTab, t: Tokens, en: bool, cx: &mut Cx<'_>) -
                 label,
                 cx,
                 move |w, _, _| {
-                    if let Some(tab) = w.functions.get_mut(&w.active)
+                    if let Some(tab) = w.functions.get_mut(&w.pane.active)
                         && (
                             tab.group.binding,
                             tab.group.session,

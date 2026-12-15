@@ -8,16 +8,36 @@ use gpui_kit::{
 pub(super) struct Dock {
     // Pending native window opens are reserved too, preventing duplicate opens.
     windows: BTreeMap<usize, Option<AnyWindowHandle>>,
+    pub(super) primary: Option<AnyWindowHandle>,
+    pub(super) panes: BTreeMap<WindowId, pane::Slot>,
     drag: Option<(usize, gpui_kit::Point<Pixels>)>,
     pub(super) pin_live_source: bool,
 }
 
 impl Dock {
+    pub(super) fn new(window: &Window) -> Self {
+        Self {
+            primary: Some(window.window_handle()),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn handle(&self, tab: usize) -> Option<AnyWindowHandle> {
+        self.windows.get(&tab).copied().flatten()
+    }
+
+    pub(super) fn cancel_pending(&mut self, tab: usize) {
+        if self.windows.get(&tab).is_some_and(Option::is_none) {
+            self.windows.remove(&tab);
+        }
+    }
+
     pub(super) fn away(&self, tab: usize) -> bool {
         self.windows.get(&tab).is_some_and(Option::is_some)
     }
 
     fn closed(&mut self, closed: WindowId) -> Option<usize> {
+        self.panes.remove(&closed);
         let tab = self
             .windows
             .iter()
@@ -130,6 +150,7 @@ impl JanusApp {
             if id == primary.window_id() {
                 let handles = weak
                     .update(cx, |app, _| {
+                        app.plot_workspace.dock.panes.clear();
                         std::mem::take(&mut app.plot_workspace.dock.windows)
                             .into_values()
                             .flatten()
@@ -211,7 +232,6 @@ impl JanusApp {
         let title = w.tab_title(tab, self.language == janus_services::Language::English);
         w.dock.windows.insert(tab, None);
         let weak: WeakEntity<JanusApp> = cx.weak_entity();
-        let primary = window.window_handle();
         let visible = self.layout_probe.is_none();
         let drop = point(
             window.bounds().origin.x + drop.x,
@@ -251,9 +271,7 @@ impl JanusApp {
             ..Default::default()
         };
         let opening = gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| {
-                super::detached_view::DetachedView::new(weak.clone(), tab, primary, window, cx)
-            })
+            cx.new(|cx| super::detached_view::DetachedView::new(weak.clone(), tab, window, cx))
         });
         cx.spawn(async move |owner, cx| {
             let opened = opening.await.ok().map(|(handle, _)| handle);
@@ -269,11 +287,11 @@ impl JanusApp {
                     if tab == LIVE_TAB {
                         w.dock.pin_live_source = true;
                     }
-                    if w.active == tab {
+                    if w.pane.active == tab {
                         let en = app.language == janus_services::Language::English;
                         let next = w.tabs(en).first().map(|(id, _)| *id as usize).unwrap_or(0);
                         if next == 0 && w.dock.away(0) {
-                            w.active = 0;
+                            w.pane.active = 0;
                             if app.route == crate::Route::Plot {
                                 app.goto(crate::Route::Home);
                             }

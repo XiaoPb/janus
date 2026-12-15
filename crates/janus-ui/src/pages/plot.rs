@@ -4,7 +4,6 @@ mod export;
 mod memory;
 mod workspace;
 use crate::ui::Tokens;
-use gpui_kit::{Entity, base::input::InputState};
 use std::collections::{HashMap, VecDeque};
 pub use workspace::{PlotWorkspace, render};
 /// 每个通道窗口的硬上限。`main.rs` 取
@@ -399,13 +398,6 @@ pub fn format_count(count: u64) -> String {
 // ---------------------------------------------------------------------------
 // 渲染
 // ---------------------------------------------------------------------------
-
-#[derive(Default)]
-pub struct YRangeInputs<'a> {
-    pub min: Option<&'a Entity<InputState>>,
-    pub max: Option<&'a Entity<InputState>>,
-    pub error: Option<&'a str>,
-}
 
 #[cfg(test)]
 mod tests {

@@ -226,9 +226,7 @@ impl JanusApp {
         if !self.is_mock() && self.route == Route::Uart {
             return self.hardware_console(t, cx);
         }
-        if !self.is_mock() && self.route == Route::Plot {
-            return self.render_uart_plot(cx);
-        }
+
         let content = match self.route {
             Route::Home => return pages::home::render(self, window, cx),
             Route::Uart | Route::Ble | Route::Tcp | Route::Mqtt => {
@@ -248,18 +246,7 @@ impl JanusApp {
                 pages::protocols::render(&self.protocol_panel, t, self.language, cx)
                     .into_any_element()
             }
-            Route::Plot => {
-                let fields = YRangeInputs {
-                    min: Some(&self.plot_y_min_input),
-                    max: Some(&self.plot_y_max_input),
-                    error: self.plot_y_error.as_deref(),
-                };
-                return self
-                    .with_page_context(|context| {
-                        pages::plot::render(context, &fields, &self.plot_workspace, cx)
-                    })
-                    .into_any_element();
-            }
+            Route::Plot => return self.render_plot_page(t, cx),
             Route::Tools if self.record_picker => pages::tools::render_record_picker(self, t, cx),
             Route::Tools => self.with_page_context(|context| {
                 pages::tools::render(context, workspace_content_width(self, window), cx)

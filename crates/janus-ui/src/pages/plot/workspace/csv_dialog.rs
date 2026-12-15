@@ -5,7 +5,12 @@ const IMPORT_DIALOG_WIDTH: f32 = 780.;
 
 impl PlotWorkspace {
     pub(crate) fn dismiss_import(&mut self) {
-        if self.import_owner.take().is_some() {
+        if self.pane.import_owner.take().is_some()
+            || (self.pane.active != 0 && self.pane.entry == SourcePage::Csv)
+        {
+            if self.pane.active != 0 {
+                self.pane.entry = SourcePage::Choose;
+            }
             self.invalidate();
         }
     }
@@ -26,7 +31,7 @@ pub(super) fn dialog(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) ->
                 .inset_0()
                 .occlude()
                 .bg(t.modal_scrim())
-                .on_click(cx.listener(|app, _, _, cx| {
+                .on_click(pane::listen(cx, |app, _, _, cx| {
                     app.plot_workspace.dismiss_import();
                     cx.notify();
                 })),
@@ -34,7 +39,7 @@ pub(super) fn dialog(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) ->
         .child(
             div()
                 .id("csv-edit-dialog")
-                .focus_trap("csv-edit", &w.import_focus)
+                .focus_trap("csv-edit", &w.pane.import_focus)
                 .tab_stop(false)
                 .occlude()
                 .w(px(IMPORT_DIALOG_WIDTH))
@@ -45,7 +50,7 @@ pub(super) fn dialog(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) ->
                 .shadow_md()
                 .bg(rgb(t.surface))
                 .text_color(rgb(t.ink))
-                .capture_key_down(cx.listener(|app, e: &KeyDownEvent, _, cx| {
+                .capture_key_down(pane::listen(cx, |app, e: &KeyDownEvent, _, cx| {
                     if e.keystroke.key == "escape" {
                         cx.stop_propagation();
                         app.plot_workspace.dismiss_import();
@@ -65,10 +70,10 @@ impl PlotWorkspace {
         window: &mut Window,
         cx: &mut Cx<'_>,
     ) {
-        assert_eq!(self.active, tab);
-        assert!(self.import_owner.is_none() && !self.pending);
+        assert_eq!(self.pane.active, tab);
+        assert!(self.pane.import_owner.is_none() && !self.pane.pending);
         self.edit_draft(0, window, cx);
-        assert_eq!(self.import_owner, Some(tab));
+        assert_eq!(self.pane.import_owner, Some(tab));
     }
 
     pub(crate) fn smoke_csv_dialog(
@@ -78,9 +83,9 @@ impl PlotWorkspace {
         window: &mut Window,
         cx: &mut Cx<'_>,
     ) -> bool {
-        assert_eq!(self.active, tab);
+        assert_eq!(self.pane.active, tab);
         assert_eq!(self.csv.documents.len(), 1);
-        if self.pending {
+        if self.pane.pending {
             return false;
         }
         match *phase {
@@ -88,21 +93,25 @@ impl PlotWorkspace {
                 assert_eq!(self.current().unwrap().linked, self.defaults.linked);
                 self.current_mut().unwrap().linked = false;
                 self.edit_draft(0, window, cx);
-                assert_eq!(self.import_owner, Some(tab));
+                assert_eq!(self.pane.import_owner, Some(tab));
             }
             1 => {
                 self.load(None, true, window, cx);
-                assert!(self.pending);
+                assert!(self.pane.pending);
                 self.dismiss_import();
                 self.edit_draft(1, window, cx);
-                self.file.skip = "9999999".into();
-                [self.skip, self.rate, self.time, self.columns] =
-                    Self::options_fields(&self.file, window, cx);
+                self.pane.file.skip = "9999999".into();
+                [
+                    self.pane.skip,
+                    self.pane.rate,
+                    self.pane.time,
+                    self.pane.columns,
+                ] = Self::options_fields(&self.pane.file, window, cx);
                 self.load(None, true, window, cx);
             }
             2 => {
-                assert!(self.preview.error.is_some());
-                assert_eq!(self.import_owner, Some(tab));
+                assert!(self.pane.preview.error.is_some());
+                assert_eq!(self.pane.import_owner, Some(tab));
                 assert_ne!(
                     self.current().unwrap().original_file.as_ref().unwrap().skip,
                     "9999999"
@@ -111,24 +120,80 @@ impl PlotWorkspace {
             3 => {
                 self.dismiss_import();
                 self.edit_draft(2, window, cx);
-                assert_eq!(self.import_owner, Some(tab));
+                assert_eq!(self.pane.import_owner, Some(tab));
                 assert_eq!(
-                    &self.file,
+                    &self.pane.file,
                     self.current().unwrap().original_file.as_ref().unwrap()
                 );
             }
             4 => self.load(None, true, window, cx),
             _ => {
-                assert!(self.import_owner.is_none());
+                assert!(self.pane.import_owner.is_none());
                 assert!(!self.current().unwrap().linked);
-                assert!(self.preview.error.is_none());
+                assert!(self.pane.preview.error.is_none());
                 assert_eq!(self.smoke_csv_result().unwrap().unwrap()[0], tab);
                 return true;
             }
         }
-        assert_eq!(self.active, tab);
+        assert_eq!(self.pane.active, tab);
         *phase += 1;
         cx.notify();
         false
+    }
+}
+
+impl JanusApp {
+    pub(crate) fn smoke_detached_csv_step(
+        app: &Entity<Self>,
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+        tab: usize,
+        phase: usize,
+        revision: &mut u64,
+    ) -> bool {
+        app.update(cx, |model, cx| {
+            let main_revision = model.plot_workspace.pane.preview.revision;
+            let result = pane::apply(model, window, cx, |model, win, cx| {
+                let plot = &mut model.plot_workspace;
+                assert!(plot.pane.detached);
+                assert_eq!(plot.pane.active, tab);
+                match phase {
+                    0 => {
+                        plot.edit_draft(0, win, cx);
+                        assert_eq!(plot.pane.import_owner, Some(tab));
+                        *revision = plot.pane.preview.revision;
+                        plot.pane
+                            .rate
+                            .update(cx, |field, cx| field.replace_all("50", win, cx));
+                    }
+                    1 => {
+                        assert!(
+                            plot.pane.preview.revision > *revision,
+                            "CSV input must invalidate its own child pane"
+                        );
+                        plot.load(None, true, win, cx);
+                        assert!(plot.pane.pending, "cached CSV reload must be asynchronous");
+                    }
+                    2 => {
+                        if plot.pane.pending {
+                            return false;
+                        }
+                        assert!(
+                            plot.pane.preview.error.is_none(),
+                            "{:?}",
+                            plot.pane.preview.error
+                        );
+                        assert!(plot.pane.import_owner.is_none());
+                        let doc = plot.current().unwrap();
+                        assert_eq!(doc.original_file.as_ref().unwrap().rate, "50");
+                    }
+                    _ => unreachable!(),
+                }
+                true
+            })
+            .expect("registered plot pane");
+            assert_eq!(model.plot_workspace.pane.preview.revision, main_revision);
+            result
+        })
     }
 }

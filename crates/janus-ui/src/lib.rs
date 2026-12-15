@@ -10,6 +10,7 @@ pub mod components;
 mod live_uart;
 pub mod pages;
 mod platform_paths;
+mod plot_smoke;
 mod runtime_log;
 pub mod state;
 pub mod theme;
@@ -34,7 +35,7 @@ use janus_services::{
 };
 use rust_i18n::t;
 
-use pages::plot::{PlotChannels, YRange, YRangeInputs};
+use pages::plot::{PlotChannels, YRange};
 use pages::terminal::{
     HistoryStep, TerminalDirection, TerminalHistory, TerminalLineBuffer, TerminalPayload,
     TerminalSendFormat, is_submit_enter,
@@ -1213,7 +1214,8 @@ pub fn run() {
     }
     let gh_smoke = real_gh_plot() || real_gh_smoke();
     let live_smoke = gh_smoke || std::env::args().any(|arg| arg == "--smoke-hardware");
-    let smoke = std::env::args().any(|arg| arg == "--smoke-mock");
+    let focused_smoke = std::env::args().any(|arg| arg == "--smoke-plot-terminal");
+    let smoke = focused_smoke || std::env::args().any(|arg| arg == "--smoke-mock");
     let parity = std::env::args().find_map(|arg| arg.strip_prefix("--parity=").map(str::to_owned));
     if parity
         .as_deref()
@@ -1588,6 +1590,12 @@ pub fn run() {
                         }
                         let probe=state::layout::LayoutProbe::new(width,height);
                         app.update(cx,|m,_|m.layout_probe=Some(probe.clone()));
+                        if focused_smoke {
+                            handle.update(cx, |_, window, cx| {
+                                pages::connect::DeviceWorkspace::smoke_toolbar(&app, window, cx);
+                            }).expect("hidden terminal toolbar");
+                            return 0;
+                        }
                         handle.update(cx,|_,window,cx|state::keyboard_smoke::initial_search(&app,window,cx)).expect("initial search");
                         let mut draws = 0;
                         for compact in [false, true] {
@@ -1722,10 +1730,65 @@ pub fn run() {
                             assert!(Instant::now() < deadline, "detached plot window did not appear");
                             cx.background_executor().timer(Duration::from_millis(20)).await;
                         };
+                        // Windows creates the hidden HWND with CW_USEDEFAULT. Apply its
+                        // client size before replaying pointer events in that window.
+                        cx.update(|cx| {
+                            child.update(cx, |_, window, _| {
+                                if window.viewport_size().width <= px(0.) {
+                                    window.resize(size(px(760.), px(500.)));
+                                }
+                            }).expect("size hidden plot window");
+                        });
+                        while !cx.update(|cx| {
+                            child.update(cx, |_, window, _| {
+                                let viewport = window.viewport_size();
+                                viewport.width > px(0.) && viewport.height > px(0.)
+                            }).unwrap_or(false)
+                        }) {
+                            assert!(Instant::now() < deadline, "hidden plot window needs a real viewport");
+                            cx.background_executor().timer(Duration::from_millis(20)).await;
+                        }
                         detached.push((tab, child));
                     }
                     assert_ne!(detached[0].1.window_id(), detached[1].1.window_id());
-                    for (tab, child) in detached {
+                    // A text input emits a deferred event; the next update must observe it
+                    // in the child before starting the asynchronous cache reload.
+                    let mut revision = 0;
+                    for phase in 0..=2 {
+                        let deadline = Instant::now() + Duration::from_secs(4);
+                        loop {
+                            let (tab, child) = detached[0];
+                            let done = cx.update(|cx| child.update(cx, |_, window, cx| {
+                                if phase == 0 {
+                                    window.refresh();
+                                    window.draw(cx).clear(cx);
+                                }
+                                JanusApp::smoke_detached_csv_step(&app, window, cx, tab, phase, &mut revision)
+                            }).expect("detached CSV configuration"));
+                            if done {
+                                break;
+                            }
+                            assert!(Instant::now() < deadline, "detached CSV reload timed out");
+                            cx.background_executor().timer(Duration::from_millis(20)).await;
+                        }
+                    }
+                    eprintln!("JANUS_PLOT_CSV_RELOAD_OK detached_input_and_cached_reload=true");
+                    use plot_smoke::Control;
+                    let state = |model: &JanusApp| [0usize, 1].map(|i| model.plot_workspace.smoke_plot_state(detached[i].0));
+                    let mut expected = cx.update(|cx| state(app.read(cx)));
+                    assert!(!expected[0].0, "CSV must start without a draft");
+                    for (index, control) in [(0, Control::Link), (0, Control::Add), (1, Control::Pause)] {
+                        cx.update(|cx| detached[index].1.update(cx, |_, window, cx| {
+                            plot_smoke::click(window, cx, control);
+                        }).expect("detached plot control"));
+                        match control {
+                            Control::Link => expected[0].1 = !expected[0].1,
+                            Control::Add => expected[0].0 = true,
+                            Control::Pause => expected[1].2 = !expected[1].2,
+                        }
+                        assert_eq!(cx.update(|cx| state(app.read(cx))), expected, "isolated detached {control:?}");
+                    }
+                    for &(tab, child) in &detached {
                         cx.update(|cx| child.update(cx, |_, window, _| window.remove_window()).expect("close detached plot window"));
                         let deadline = Instant::now() + Duration::from_secs(4);
                         while !cx.update(|cx| app.read(cx).smoke_plot_docked(tab)) {
@@ -1733,7 +1796,15 @@ pub fn run() {
                             cx.background_executor().timer(Duration::from_millis(20)).await;
                         }
                     }
-                    eprintln!("JANUS_PLOT_TEAR_OFF_OK csv_and_live_returned=true");
+                    assert_eq!(cx.update(|cx| state(app.read(cx))), expected, "redock must preserve edits");
+                    eprintln!("JANUS_PLOT_TEAR_OFF_OK csv_and_live_returned=true linked_draft_pause=true");
+                    if focused_smoke {
+                        cx.update(|cx| {
+                            eprintln!("JANUS_PLOT_TERMINAL_SMOKE_OK");
+                            cx.quit();
+                        });
+                        return;
+                    }
                     // A dismissal emits a deferred GPUI event: finish each update
                     // before probing focus or sending the following keystroke.
                     for route in [Route::Settings, Route::Protocols] {

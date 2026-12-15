@@ -46,8 +46,8 @@ pub(super) fn begin(w: &mut PlotWorkspace, id: usize, window: &mut Window, cx: &
     let fields = seeds(chart.fixed)
         .map(|value| cx.new(|cx| InputState::new(window, cx).default_value(value)));
     doc.reveal_chart.set(Some(id));
-    let tab = w.active;
-    w.fixed_editor = Some(Draft {
+    let tab = w.pane.active;
+    w.pane.fixed_editor = Some(Draft {
         tab,
         chart: id,
         fields,
@@ -57,15 +57,16 @@ pub(super) fn begin(w: &mut PlotWorkspace, id: usize, window: &mut Window, cx: &
     let view = cx.entity().downgrade();
     window.on_next_frame(move |window, cx| {
         let _ = view.update(cx, |app, cx| {
-            let w = &app.plot_workspace;
-            if app.route == crate::Route::Plot
-                && !app.searching
-                && w.active == tab
-                && let Some(draft) = &w.fixed_editor
-                && draft.owns(tab, id)
-            {
-                focus(&draft.fields[0], window, cx);
-            }
+            pane::apply(app, window, cx, |app, window, cx| {
+                let w = &app.plot_workspace;
+                if (w.pane.detached || (app.route == crate::Route::Plot && !app.searching))
+                    && w.pane.active == tab
+                    && let Some(draft) = &w.pane.fixed_editor
+                    && draft.owns(tab, id)
+                {
+                    focus(&draft.fields[0], window, cx);
+                }
+            });
         });
     });
 }
@@ -85,14 +86,14 @@ fn finish(
     window: &mut Window,
     cx: &mut Cx<'_>,
 ) {
-    if w.active != tab {
+    if w.pane.active != tab {
         return;
     }
-    let Some(mut draft) = w.fixed_editor.take() else {
+    let Some(mut draft) = w.pane.fixed_editor.take() else {
         return;
     };
     if !draft.owns(tab, id) {
-        w.fixed_editor = Some(draft);
+        w.pane.fixed_editor = Some(draft);
         return;
     }
     if commit {
@@ -104,11 +105,11 @@ fn finish(
             draft.invalid = true;
             let bad_min = !lo.trim().parse::<f64>().is_ok_and(f64::is_finite);
             focus(&draft.fields[usize::from(!bad_min)], window, cx);
-            w.fixed_editor = Some(draft);
+            w.pane.fixed_editor = Some(draft);
             return;
         }
     }
-    window.focus(&w.handles[id], cx);
+    window.focus(&w.pane.handles[id], cx);
 }
 
 impl Draft {
@@ -127,13 +128,19 @@ impl Draft {
                 (_, true) => "Y max",
                 (_, false) => "Y 上限",
             };
-            bar = bar.child(field(name, &self.fields[i]).capture_key_down(cx.listener(
+            bar = bar.child(field(name, &self.fields[i]).capture_key_down(pane::listen(
+                cx,
                 move |app, e: &KeyDownEvent, window, cx| {
                     if input.read(cx).is_composing() {
                         return;
                     }
                     let w = &mut app.plot_workspace;
-                    if w.active != tab || !w.fixed_editor.as_ref().is_some_and(|d| d.owns(tab, id))
+                    if w.pane.active != tab
+                        || !w
+                            .pane
+                            .fixed_editor
+                            .as_ref()
+                            .is_some_and(|d| d.owns(tab, id))
                     {
                         return;
                     }

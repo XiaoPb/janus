@@ -145,11 +145,11 @@ impl FunctionTab {
 
 #[cfg(debug_assertions)]
 impl JanusApp {
-    pub(crate) fn check_function_plot(&mut self, id: u64, finish: bool) {
+    pub(crate) fn check_function_plot(&mut self, id: u64, finish: bool, cx: &mut Cx<'_>) {
         let Ok(b) = self.service.stream_binding(id) else {
             return;
         };
-        self.open_functions(b, None);
+        self.open_functions(b, None, cx);
         self.sync_function_tabs();
         self.plot_workspace.evidence(finish);
     }

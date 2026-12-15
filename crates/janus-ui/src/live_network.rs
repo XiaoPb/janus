@@ -1357,7 +1357,7 @@ impl JanusApp {
             }
             if let Some(start) = sent {
                 let finished = limited || start.elapsed() >= Duration::from_secs(8);
-                self.check_function_plot(id, finished);
+                self.check_function_plot(id, finished, cx);
                 if finished {
                     self.goto(Route::Ble);
                     self.close_network(id, false);

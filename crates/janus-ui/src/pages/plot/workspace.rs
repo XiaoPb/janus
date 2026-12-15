@@ -1,6 +1,6 @@
 //! GPUI adapter for bounded CSV previews and deterministic decoded mock samples.
 use super::export::{Snapshot, project};
-use super::{YRangeInputs, channel_color, memory::*};
+use super::{channel_color, memory::*};
 use crate::pages::PageContext;
 use crate::ui::{
     design::{control, space},
@@ -39,6 +39,7 @@ mod fixed;
 mod functions;
 mod grid;
 mod hardware;
+mod pane;
 mod parity;
 mod protocol_source;
 mod source_devices;
@@ -163,13 +164,28 @@ enum SourcePage {
 }
 pub struct PlotWorkspace {
     dock: detached::Dock,
-    entry: SourcePage,
-    last_document: Option<usize>,
-    active: usize,
     csv: CsvTabs,
     live: Option<Document>,
     uart: Option<hardware::Binding>,
     functions: BTreeMap<usize, functions::FunctionTab>,
+    defaults: Defaults,
+    // The demo clock never calls a device or legacy parse_key_value path.
+    origins: BTreeMap<usize, PathBuf>,
+    recent: Vec<PathBuf>,
+    first_frame: Option<first_frame::Pending>,
+    sources: Vec<Source>,
+    parity_sources: Option<Vec<Source>>,
+    clock: u64,
+    playback: u64,
+    pane: Pane,
+}
+
+struct Pane {
+    detached: bool,
+    navigate: Option<usize>,
+    entry: SourcePage,
+    last_document: Option<usize>,
+    active: usize,
     file: Import,
     title: String,
     preview: Preview,
@@ -178,7 +194,6 @@ pub struct PlotWorkspace {
     skip: Field,
     rate: Field,
     columns: Field,
-    defaults: Defaults,
     time: Field,
     offset: Field,
     fps: Field,
@@ -187,22 +202,14 @@ pub struct PlotWorkspace {
     fixed_editor: Option<fixed::Draft>,
     drag: Option<ChartDrag>,
     error: Option<String>,
-    // The demo clock never calls a device or legacy parse_key_value path.
-    origins: BTreeMap<usize, PathBuf>,
-    recent: Vec<PathBuf>,
     draft_path: Option<PathBuf>,
     import_owner: Option<usize>,
     import_focus: gpui_kit::FocusHandle,
-    first_frame: Option<first_frame::Pending>,
-    sources: Vec<Source>,
     source_target: usize,
-    parity_sources: Option<Vec<Source>>,
     form_width: Rc<Cell<f32>>,
     sources_width: Rc<Cell<f32>>,
     legend_columns: Rc<Cell<usize>>,
     handles: [gpui_kit::FocusHandle; 6],
-    clock: u64,
-    playback: u64,
 }
 impl PlotWorkspace {
     fn options_fields(file: &Import, window: &mut Window, cx: &mut Cx<'_>) -> [Field; 4] {
@@ -220,19 +227,26 @@ impl PlotWorkspace {
         );
 
         let columns = field(file.columns.clone(), window, cx);
+        let id = window.window_handle().window_id();
         for input in [&skip, &rate, &time, &columns] {
-            cx.subscribe_in(input, window, |app, _, evt: &InputEvent, _, cx| {
-                if matches!(evt, InputEvent::Change) {
+            cx.subscribe(input, move |app, input, evt: &InputEvent, cx| {
+                pane::scope(app, id, cx, |app, cx| {
                     let w = &mut app.plot_workspace;
-                    w.invalidate();
-                    cx.notify();
-                }
+                    if matches!(evt, InputEvent::Change)
+                        && [&w.pane.skip, &w.pane.rate, &w.pane.time, &w.pane.columns]
+                            .into_iter()
+                            .any(|field| field == &input)
+                    {
+                        w.invalidate();
+                        cx.notify();
+                    }
+                });
             })
             .detach();
         }
         [skip, rate, time, columns]
     }
-    pub fn new(window: &mut Window, cx: &mut Cx<'_>, mock: bool) -> Self {
+    fn new_pane(window: &mut Window, cx: &mut Cx<'_>, mock: bool) -> Pane {
         let file = if mock {
             Import::sample()
         } else {
@@ -242,49 +256,53 @@ impl PlotWorkspace {
             c.new(|cx| InputState::new(w, cx).default_value(value))
         };
         let [skip, rate, time, columns] = Self::options_fields(&file, window, cx);
+        let id = window.window_handle().window_id();
         let fps = field(janus_services::GH_DEFAULT_FPS.to_string(), window, cx);
-        cx.subscribe_in(&fps, window, |app, input, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+        cx.subscribe(&fps, move |app, input, event: &InputEvent, cx| {
+            pane::scope(app, id, cx, |app, cx| {
                 let w = &mut app.plot_workspace;
-                if let Some(tab) = w.editing_fps.take()
-                    && tab == w.active
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur)
+                    && input == w.pane.fps
+                    && let Some(tab) = w.pane.editing_fps.take()
+                    && tab == w.pane.active
                     && let Some(f) = w.functions.get_mut(&tab)
                 {
                     f.set_fps(&input.read(cx).value());
                     cx.notify();
                 }
-            }
+            });
         })
         .detach();
         let offset = field("0".into(), window, cx);
-        cx.subscribe_in(&offset, window, |app, field, evt: &InputEvent, _, cx| {
-            let w = &mut app.plot_workspace;
-            if let Some(edit) = w.editor {
-                if matches!(evt, InputEvent::Change) {
-                    let s = field.read(cx).value().to_string();
-                    if let Some(doc) = w.current_mut() {
-                        w.error = doc.charts[edit.chart]
-                            .edit(&doc.data.axis, edit.col, &s)
-                            .err();
+        cx.subscribe(&offset, move |app, field, evt: &InputEvent, cx| {
+            pane::scope(app, id, cx, |app, cx| {
+                let w = &mut app.plot_workspace;
+                if field == w.pane.offset
+                    && let Some(edit) = w.pane.editor
+                {
+                    if matches!(evt, InputEvent::Change) {
+                        let value = field.read(cx).value().to_string();
+                        let Some(doc) = w.current_mut() else { return };
+                        let Some(chart) = doc.charts.get_mut(edit.chart) else {
+                            return;
+                        };
+                        w.pane.error = chart.edit(&doc.data.axis, edit.col, &value).err();
+                        cx.notify();
                     }
-                    cx.notify();
+                    if matches!(evt, InputEvent::PressEnter { .. }) && w.pane.error.is_none() {
+                        w.pane.editor = None;
+                        cx.notify();
+                    }
                 }
-                if matches!(evt, InputEvent::PressEnter { .. }) && w.error.is_none() {
-                    w.editor = None;
-                    cx.notify();
-                }
-            }
+            });
         })
         .detach();
-        Self {
-            dock: Default::default(),
-            active: 0,
+        Pane {
+            detached: false,
+            navigate: None,
             entry: SourcePage::Choose,
             last_document: None,
-            csv: CsvTabs::default(),
-            live: None,
-            uart: None,
-            functions: BTreeMap::new(),
+            active: 0,
             file,
             title: if mock {
                 "Demo · Optical.csv".into()
@@ -297,13 +315,6 @@ impl PlotWorkspace {
             skip,
             rate,
             columns,
-            defaults: Defaults {
-                skip: 0,
-                header: true,
-                stats: true,
-                linked: true,
-                window: 10,
-            },
             time,
             offset,
             fps,
@@ -312,21 +323,38 @@ impl PlotWorkspace {
             fixed_editor: None,
             drag: None,
             error: None,
-            origins: BTreeMap::new(),
-            recent: vec![],
             draft_path: None,
             import_owner: None,
             import_focus: cx.focus_handle(),
-            first_frame: None,
-            sources: vec![],
             source_target: 0,
-            parity_sources: None,
             form_width: Rc::new(Cell::new(0.)),
             sources_width: Rc::new(Cell::new(0.)),
             legend_columns: Rc::new(Cell::new(1)),
             handles: std::array::from_fn(|_| cx.focus_handle()),
+        }
+    }
+    pub fn new(window: &mut Window, cx: &mut Cx<'_>, mock: bool) -> Self {
+        Self {
+            dock: detached::Dock::new(window),
+            csv: CsvTabs::default(),
+            live: None,
+            uart: None,
+            functions: BTreeMap::new(),
+            defaults: Defaults {
+                skip: 0,
+                header: true,
+                stats: true,
+                linked: true,
+                window: 10,
+            },
+            origins: BTreeMap::new(),
+            recent: vec![],
+            first_frame: None,
+            sources: vec![],
+            parity_sources: None,
             clock: 0,
             playback: 0,
+            pane: Self::new_pane(window, cx, mock),
         }
     }
     pub(crate) fn smoke_documents(&mut self) -> Vec<usize> {
@@ -369,17 +397,17 @@ impl PlotWorkspace {
             Ok(id) => self.select_tab(id),
             Err(e) => {
                 self.select_tab(0);
-                self.entry = SourcePage::Csv;
-                self.preview.error = Some(e.into());
+                self.pane.entry = SourcePage::Csv;
+                self.pane.preview.error = Some(e.into());
             }
         }
     }
 
     fn toolbar_identity(&self, doc: &Document, en: bool) -> Option<String> {
-        if let Some(tab) = self.functions.get(&self.active) {
+        if let Some(tab) = self.functions.get(&self.pane.active) {
             return Some(tab.title(en));
         }
-        if let Some((name, _)) = self.csv.documents.get(&self.active) {
+        if let Some((name, _)) = self.csv.documents.get(&self.pane.active) {
             return csv_display_name(name).map(str::to_owned);
         }
         if let Some(binding) = &self.uart {
@@ -390,20 +418,20 @@ impl PlotWorkspace {
 
     pub(crate) fn tab_status(&self, en: bool) -> String {
         let Some(doc) = self.current() else {
-            if self.entry == SourcePage::Csv
-                && let Some((_, data)) = &self.preview.ready
+            if self.pane.entry == SourcePage::Csv
+                && let Some((_, data)) = &self.pane.preview.ready
             {
                 let mut summary = if en {
                     format!(
                         "{} · {} rows · {} columns",
-                        self.title,
+                        self.pane.title,
                         data.x.len(),
                         data.names.len()
                     )
                 } else {
                     format!(
                         "{} · {} 行 · {} 列",
-                        self.title,
+                        self.pane.title,
                         data.x.len(),
                         data.names.len()
                     )
@@ -418,11 +446,11 @@ impl PlotWorkspace {
                 }
                 return summary;
             }
-            return source_title(self.entry, en).into();
+            return source_title(self.pane.entry, en).into();
         };
-        let title = if let Some(f) = self.functions.get(&self.active) {
+        let title = if let Some(f) = self.functions.get(&self.pane.active) {
             f.description(en)
-        } else if let Some((name, _)) = self.csv.documents.get(&self.active) {
+        } else if let Some((name, _)) = self.csv.documents.get(&self.pane.active) {
             name.clone()
         } else if let Some(u) = &self.uart {
             let latest = doc
@@ -446,7 +474,7 @@ impl PlotWorkspace {
         document_status(&title, doc, en)
     }
     pub fn active_tab(&self) -> usize {
-        self.active
+        self.pane.active
     }
     pub fn tabs(&self, en: bool) -> Vec<(u64, String)> {
         let mut items: Vec<_> = self
@@ -496,6 +524,15 @@ impl PlotWorkspace {
         if en { "Plot" } else { "绘图" }.into()
     }
     pub fn select_tab(&mut self, index: usize) {
+        if self.pane.detached {
+            if index == self.pane.active {
+                self.dismiss_import();
+                self.pane.entry = SourcePage::Choose;
+            } else if index != 0 || self.pane.active != 0 {
+                self.pane.navigate = Some(index);
+            }
+            return;
+        }
         if self.dock.away(index) {
             return;
         }
@@ -506,28 +543,29 @@ impl PlotWorkspace {
         {
             self.dismiss_import();
             if index != 0 {
-                if self.pending {
+                if self.pane.pending {
                     self.invalidate();
                 }
-                self.last_document = Some(index);
+                self.pane.last_document = Some(index);
             }
             if let Some(doc) = self.current_mut() {
                 for chart in doc.charts.iter_mut().chain(doc.draft.iter_mut()) {
                     chart.channel_draft = None;
                 }
             }
-            self.fixed_editor = None;
-            self.editing_fps = None;
-            self.active = index;
-            self.drag = None;
-            self.editor = None;
-            self.error = None;
+            self.pane.fixed_editor = None;
+            self.pane.editing_fps = None;
+            self.pane.active = index;
+            self.pane.drag = None;
+            self.pane.editor = None;
+            self.pane.error = None;
         }
     }
     pub fn close_tab(&mut self, index: usize) {
         if self.dock.away(index) {
             return;
         }
+        self.dock.cancel_pending(index);
         if let Some(f) = self.functions.get(&index) {
             if f.doc.saving {
                 return;
@@ -540,10 +578,10 @@ impl PlotWorkspace {
                 .copied()
                 .or(self.live.as_ref().map(|_| LIVE_TAB))
                 .or_else(|| self.csv.documents.keys().next_back().copied());
-            if self.last_document == Some(index) {
-                self.last_document = next;
+            if self.pane.last_document == Some(index) {
+                self.pane.last_document = next;
             }
-            if self.active == index {
+            if self.pane.active == index {
                 self.select_tab(next.unwrap_or_default());
             }
             return;
@@ -559,7 +597,7 @@ impl PlotWorkspace {
         if saving {
             return;
         }
-        let same = self.active == index;
+        let same = self.pane.active == index;
         let next = if index == LIVE_TAB {
             self.dock.pin_live_source = false;
             if let Some(u) = &mut self.uart {
@@ -573,15 +611,19 @@ impl PlotWorkspace {
         } else {
             return;
         };
-        if self.last_document == Some(index) {
-            self.last_document = next.or(self.live.as_ref().map(|_| LIVE_TAB));
+        if self.pane.last_document == Some(index) {
+            self.pane.last_document = next.or(self.live.as_ref().map(|_| LIVE_TAB));
         }
         if same {
             self.select_tab(next.or(self.live.as_ref().map(|_| LIVE_TAB)).unwrap_or(0));
         }
     }
+    pub(crate) fn smoke_plot_state(&self, tab: usize) -> (bool, bool, bool) {
+        let doc = self.document(tab).expect("smoke document");
+        (doc.draft.is_some(), doc.linked, doc.paused)
+    }
     fn current(&self) -> Option<&Document> {
-        self.document(self.active)
+        self.document(self.pane.active)
     }
     fn document(&self, tab: usize) -> Option<&Document> {
         if tab == LIVE_TAB {
@@ -593,25 +635,28 @@ impl PlotWorkspace {
         }
     }
     fn current_mut(&mut self) -> Option<&mut Document> {
-        if self.active == LIVE_TAB {
+        if self.pane.active == LIVE_TAB {
             self.live.as_mut()
-        } else if let Some(tab) = self.functions.get_mut(&self.active) {
+        } else if let Some(tab) = self.functions.get_mut(&self.pane.active) {
             Some(&mut tab.doc)
         } else {
-            self.csv.documents.get_mut(&self.active).map(|(_, doc)| doc)
+            self.csv
+                .documents
+                .get_mut(&self.pane.active)
+                .map(|(_, doc)| doc)
         }
     }
     fn invalidate(&mut self) {
-        self.preview.invalidate();
-        self.suggested_skip = None;
-        self.pending = false;
+        self.pane.preview.invalidate();
+        self.pane.suggested_skip = None;
+        self.pane.pending = false;
     }
     fn options(&self, cx: &Cx<'_>) -> Result<Import, String> {
-        let mut file = self.file.clone();
-        file.columns = self.columns.read(cx).value().to_string();
-        file.skip = self.skip.read(cx).value().to_string();
-        file.rate = self.rate.read(cx).value().to_string();
-        let text = self.time.read(cx).value().to_string();
+        let mut file = self.pane.file.clone();
+        file.columns = self.pane.columns.read(cx).value().to_string();
+        file.skip = self.pane.skip.read(cx).value().to_string();
+        file.rate = self.pane.rate.read(cx).value().to_string();
+        let text = self.pane.time.read(cx).value().to_string();
         file.time_column = if text.trim().is_empty() {
             None
         } else {
@@ -647,28 +692,32 @@ impl PlotWorkspace {
     // Re-open a fresh draft using the bytes and parser settings captured at commit.
     // A file changed or deleted since import must not silently change the old document.
     fn edit_draft(&mut self, control: usize, window: &mut Window, cx: &mut Cx<'_>) {
-        let Some((title, doc)) = self.csv.documents.get(&self.active) else {
+        let Some((title, doc)) = self.csv.documents.get(&self.pane.active) else {
             return;
         };
         let Some(file) = doc.original_file.clone() else {
             return;
         };
-        self.title = title.clone();
-        self.draft_path = self.origins.get(&self.active).cloned();
-        self.file = file;
+        self.pane.title = title.clone();
+        self.pane.draft_path = self.origins.get(&self.pane.active).cloned();
+        self.pane.file = file;
         self.invalidate();
-        self.import_owner = Some(self.active);
-        window.focus(&self.import_focus, cx);
-        [self.skip, self.rate, self.time, self.columns] =
-            Self::options_fields(&self.file, window, cx);
+        self.pane.import_owner = Some(self.pane.active);
+        window.focus(&self.pane.import_focus, cx);
+        [
+            self.pane.skip,
+            self.pane.rate,
+            self.pane.time,
+            self.pane.columns,
+        ] = Self::options_fields(&self.pane.file, window, cx);
 
         if control < 2 {
             let target = if control == 1 {
-                &self.skip
-            } else if self.file.time_column.is_some() {
-                &self.time
+                &self.pane.skip
+            } else if self.pane.file.time_column.is_some() {
+                &self.pane.time
             } else {
-                &self.rate
+                &self.pane.rate
             };
             target.update(cx, |field, cx| {
                 field.focus(window, cx);
@@ -677,24 +726,40 @@ impl PlotWorkspace {
         }
     }
     pub fn reopen(&mut self, path: PathBuf, window: &Window, cx: &mut Cx<'_>) {
-        self.select_tab(0);
-        self.entry = SourcePage::Csv;
+        if !self.pane.detached && !self.dock.away(0) {
+            self.select_tab(0);
+        } else {
+            self.dismiss_import();
+        }
+        self.pane.file = Import::picked(String::new());
+        self.pane.title.clear();
+        self.pane.draft_path = None;
+        self.pane.entry = SourcePage::Csv;
         self.load(Some(path), true, window, cx)
     }
     pub(crate) fn show_sources(&mut self) {
-        if self.pending {
+        if self.pane.pending {
             self.invalidate();
         }
         self.first_frame = None;
-        self.entry = SourcePage::Choose;
-        self.select_tab(0);
+        self.pane.entry = SourcePage::Choose;
+        self.navigate_to(0);
     }
+
+    fn navigate_to(&mut self, id: usize) {
+        if !self.pane.detached && self.dock.away(id) {
+            self.pane.navigate = Some(id);
+        } else {
+            self.select_tab(id);
+        }
+    }
+
     pub(crate) fn choose_csv(&mut self, window: &Window, cx: &mut Cx<'_>) {
-        if self.pending {
+        if self.pane.pending {
             return;
         }
-        let token = self.preview.revision;
-        let anchor = (self.active, self.entry);
+        let token = self.pane.preview.revision;
+        let anchor = (self.pane.active, self.pane.entry);
         #[cfg(windows)]
         let picker = csv_picker::pick(window);
         #[cfg(not(windows))]
@@ -704,33 +769,39 @@ impl PlotWorkspace {
             multiple: false,
             prompt: None,
         });
-        self.pending = true;
+        self.pane.pending = true;
         cx.spawn_in(window, async move |this, cx| {
             let selection = picker.await;
             let _ = this.update_in(cx, |app, window, cx| {
-                let w = &mut app.plot_workspace;
-                if w.preview.revision != token {
-                    return;
-                }
-                w.pending = false;
-                if app.route != crate::Route::Plot || (w.active, w.entry) != anchor {
-                    return;
-                }
-                match selection {
-                    Ok(Ok(Some(paths))) => {
-                        if let Some(path) = paths.into_iter().next() {
-                            w.reopen(path, window, cx);
+                pane::apply(app, window, cx, |app, window, cx| {
+                    let w = &mut app.plot_workspace;
+                    if w.pane.preview.revision != token {
+                        return;
+                    }
+                    w.pane.pending = false;
+                    if (!w.pane.detached && app.route != crate::Route::Plot)
+                        || (w.pane.active, w.pane.entry) != anchor
+                    {
+                        return;
+                    }
+                    match selection {
+                        Ok(Ok(Some(paths))) => {
+                            if let Some(path) = paths.into_iter().next() {
+                                w.reopen(path, window, cx);
+                            }
+                        }
+                        Ok(Ok(None)) => {}
+                        _ => {
+                            if !w.pane.detached {
+                                w.select_tab(0);
+                            }
+                            w.pane.entry = SourcePage::Csv;
+                            w.invalidate();
+                            w.pane.preview.error = Some("无法打开文件选择器".into());
                         }
                     }
-                    Ok(Ok(None)) => {}
-                    _ => {
-                        w.select_tab(0);
-                        w.entry = SourcePage::Csv;
-                        w.invalidate();
-                        w.preview.error = Some("无法打开文件选择器".into());
-                    }
-                }
-                cx.notify();
+                    cx.notify();
+                })
             });
         })
         .detach();
@@ -741,8 +812,9 @@ impl PlotWorkspace {
         })
     }
     fn commit_csv_preview(&mut self) -> Result<usize, CsvIssue> {
-        let existing = self.import_owner.or_else(|| {
-            self.draft_path
+        let existing = self.pane.import_owner.or_else(|| {
+            self.pane
+                .draft_path
                 .as_deref()
                 .and_then(|path| self.open_csv_tab(path))
         });
@@ -759,49 +831,53 @@ impl PlotWorkspace {
             .and_then(|id| self.csv.documents.get(&id))
             .map(|(_, doc)| doc.linked)
             .unwrap_or(self.defaults.linked);
-        let data = self.preview.take().ok_or("请先预览 CSV")?;
+        let data = self.pane.preview.take().ok_or("请先预览 CSV")?;
         let id = match existing {
             Some(id) => {
                 self.csv
                     .documents
-                    .insert(id, (self.title.clone(), Document::build(data)));
+                    .insert(id, (self.pane.title.clone(), Document::build(data)));
                 id
             }
-            None => self.csv.insert(self.title.clone(), data)?,
+            None => self.csv.insert(self.pane.title.clone(), data)?,
         };
         if let Some((_, doc)) = self.csv.documents.get_mut(&id) {
             self.defaults.apply(doc);
             doc.linked = linked;
-            if self.draft_path.is_some() {
+            if self.pane.draft_path.is_some() {
                 doc.charts = csv_open::charts(&doc.data);
             }
-            doc.is_example = self.draft_path.is_none()
-                && self.file.header
-                && self.file.skip == "2"
-                && self.file.time_column.is_none();
-            doc.original_file = Some(self.file.clone());
-            doc.import = Some((self.file.skip.trim().parse().unwrap_or(0), self.file.header));
+            doc.is_example = self.pane.draft_path.is_none()
+                && self.pane.file.header
+                && self.pane.file.skip == "2"
+                && self.pane.file.time_column.is_none();
+            doc.original_file = Some(self.pane.file.clone());
+            doc.import = Some((
+                self.pane.file.skip.trim().parse().unwrap_or(0),
+                self.pane.file.header,
+            ));
         }
-        if let Some(path) = self.draft_path.clone() {
+        if let Some(path) = self.pane.draft_path.clone() {
             self.origins.insert(id, path.clone());
             self.recent.retain(|p| p != &path);
             self.recent.insert(0, path);
             self.recent.truncate(MAX_CSV_TABS);
         }
+        self.pane.entry = SourcePage::Choose;
         self.select_tab(id);
         Ok(id)
     }
     pub(crate) fn smoke_csv_result(&mut self) -> Result<Option<[usize; 4]>, String> {
-        if self.pending {
+        if self.pane.pending {
             return Ok(None);
         }
-        if let Some(issue) = &self.preview.error {
+        if let Some(issue) = &self.pane.preview.error {
             return Err(csv_status(issue, true));
         }
         let (_, doc) = self
             .csv
             .documents
-            .get(&self.active)
+            .get(&self.pane.active)
             .ok_or("CSV tab did not open")?;
         if self.csv.documents.len() == 1
             && let Ok(expected) = std::env::var("JANUS_SMOKE_CSV_LINES")
@@ -824,7 +900,7 @@ impl PlotWorkspace {
             }
         }
         Ok(Some([
-            self.active,
+            self.pane.active,
             self.csv.documents.len(),
             doc.data.x.len(),
             doc.data.names.len(),
@@ -835,8 +911,8 @@ impl PlotWorkspace {
     }
     fn load(&mut self, recent: Option<PathBuf>, apply: bool, window: &Window, cx: &mut Cx<'_>) {
         self.invalidate();
-        let token = self.preview.revision;
-        let owner = self.import_owner;
+        let token = self.pane.preview.revision;
+        let owner = self.pane.import_owner;
         let mut request = match if recent.is_some() {
             let mut picked = Import::picked(String::new());
             picked.header = self.defaults.header;
@@ -847,16 +923,16 @@ impl PlotWorkspace {
         } {
             Ok(value) => value,
             Err(e) => {
-                self.preview.error = Some(CsvIssue::Message(e));
+                self.pane.preview.error = Some(CsvIssue::Message(e));
                 return;
             }
         };
         let reload_path = if apply && recent.is_none() {
-            self.draft_path.clone()
+            self.pane.draft_path.clone()
         } else {
             None
         };
-        self.pending = true;
+        self.pane.pending = true;
         cx.spawn_in(window, async move |this, cx| {
             let task = cx.background_spawn(async move {
                 let (loaded, result) = if let Some(path) = recent {
@@ -877,62 +953,66 @@ impl PlotWorkspace {
             });
             let result = task.await;
             let _ = this.update_in(cx, move |app, window, cx| {
-                let w = &mut app.plot_workspace;
-                if w.preview.revision != token {
-                    return;
-                }
-                let current = match owner {
-                    Some(id) => {
-                        w.import_owner == Some(id)
-                            && w.active == id
-                            && w.csv.documents.contains_key(&id)
-                            && w.origins.get(&id) == w.draft_path.as_ref()
+                pane::apply(app, window, cx, |app, window, cx| {
+                    let w = &mut app.plot_workspace;
+                    if w.pane.preview.revision != token {
+                        return;
                     }
-                    None => w.import_owner.is_none() && w.entry == SourcePage::Csv && w.active == 0,
-                };
-                if app.route != crate::Route::Plot || !current {
-                    w.invalidate();
-                    return;
-                }
-                w.pending = false;
-                match result {
-                    Ok((file, title, (parsed, suggested_skip))) => {
-                        if let Some(id) = title.as_deref().and_then(|path| w.open_csv_tab(path)) {
-                            w.select_tab(id);
-                            cx.notify();
-                            return;
+                    let current = match owner {
+                        Some(id) => {
+                            w.pane.import_owner == Some(id)
+                                && w.pane.active == id
+                                && w.csv.documents.contains_key(&id)
+                                && w.origins.get(&id) == w.pane.draft_path.as_ref()
                         }
-                        w.suggested_skip = suggested_skip;
-                        w.file = file;
-                        if let Some(title) = title {
-                            // Replace the draft fields together without emitting Change events that
-                            // would invalidate the newly calculated preview.
-                            [w.skip, w.rate, w.time, w.columns] =
-                                Self::options_fields(&w.file, window, cx);
-                            w.title = title
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .into_owned();
-                            w.draft_path = Some(title);
-                        }
-                        w.preview.resolve(token, parsed);
-                        if apply
-                            && w.preview.ready.is_some()
-                            && let Err(error) = w.commit_csv_preview()
-                        {
-                            w.preview.error = Some(error);
-                        }
+                        None => w.pane.import_owner.is_none() && w.pane.entry == SourcePage::Csv,
+                    };
+                    if (!w.pane.detached && app.route != crate::Route::Plot) || !current {
+                        w.invalidate();
+                        return;
                     }
-                    Err(err) => w.preview.resolve(token, Err(CsvIssue::Message(err))),
-                }
-                cx.notify();
+                    w.pane.pending = false;
+                    match result {
+                        Ok((file, title, (parsed, suggested_skip))) => {
+                            if let Some(id) = title.as_deref().and_then(|path| w.open_csv_tab(path))
+                            {
+                                w.pane.entry = SourcePage::Choose;
+                                w.navigate_to(id);
+                                cx.notify();
+                                return;
+                            }
+                            w.pane.suggested_skip = suggested_skip;
+                            w.pane.file = file;
+                            if let Some(title) = title {
+                                // Replace the draft fields together without emitting Change events that
+                                // would invalidate the newly calculated preview.
+                                [w.pane.skip, w.pane.rate, w.pane.time, w.pane.columns] =
+                                    Self::options_fields(&w.pane.file, window, cx);
+                                w.pane.title = title
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .into_owned();
+                                w.pane.draft_path = Some(title);
+                            }
+                            w.pane.preview.resolve(token, parsed);
+                            if apply
+                                && w.pane.preview.ready.is_some()
+                                && let Err(error) = w.commit_csv_preview()
+                            {
+                                w.pane.preview.error = Some(error);
+                            }
+                        }
+                        Err(err) => w.pane.preview.resolve(token, Err(CsvIssue::Message(err))),
+                    }
+                    cx.notify();
+                })
             });
         })
         .detach();
     }
     fn save(&mut self, task: Export, cx: &mut Cx<'_>) {
-        let tab = self.active;
+        let tab = self.pane.active;
         let (name, ext) = match &task {
             Export::Csv(_) => ("selection.csv", "csv"),
             Export::Png(_) => ("plot.png", "png"),
@@ -985,22 +1065,17 @@ impl PlotWorkspace {
         .detach();
     }
     fn play(&mut self, cx: &mut Cx<'_>) {
-        let id = self.active;
-        let Some((_, current)) = self.csv.documents.get(&id) else {
-            return;
-        };
-        let toggle_pause = current.running;
-        self.playback += 1;
-        let generation = self.playback;
-        for (_, doc) in self.csv.documents.values_mut() {
-            doc.running = false;
-        }
-        if toggle_pause {
-            return;
-        }
+        let id = self.pane.active;
         let Some((_, doc)) = self.csv.documents.get_mut(&id) else {
             return;
         };
+        self.playback = self.playback.wrapping_add(1);
+        let generation = self.playback;
+        doc.playback_generation = generation;
+        if doc.running {
+            doc.running = false;
+            return;
+        }
         let Some(rate) = doc.time_base() else { return };
         let (a, b) = doc.data.extent();
         if doc.elapsed >= (b - a) as f64 / rate {
@@ -1017,17 +1092,14 @@ impl PlotWorkspace {
                 let now = std::time::Instant::now();
                 let keep = this.update(cx, |app, cx| {
                     let w = &mut app.plot_workspace;
-                    if w.playback != generation {
-                        return false;
-                    }
                     let Some((_, doc)) = w.csv.documents.get_mut(&id) else {
                         return false;
                     };
-                    if !doc.running {
+                    if !doc.running || doc.playback_generation != generation {
                         return false;
                     }
                     doc.tick((now - last).as_secs_f64());
-                    if w.active == id {
+                    if w.pane.active == id || w.dock.away(id) {
                         cx.notify();
                     }
                     doc.running
@@ -1103,7 +1175,7 @@ impl PlotWorkspace {
                         };
                         tick += 1;
                         live.receive_frame(&source, 0, &field.sample(tick));
-                        if (w.active == LIVE_TAB || w.dock.away(LIVE_TAB)) && !live.paused {
+                        if (w.pane.active == LIVE_TAB || w.dock.away(LIVE_TAB)) && !live.paused {
                             cx.notify();
                         }
                         true
@@ -1124,13 +1196,13 @@ impl PlotWorkspace {
         };
         let original = line.delta;
         let s = doc.data.axis.amount(original);
-        self.editor = Some(Editor {
+        self.pane.editor = Some(Editor {
             chart,
             col,
             original,
         });
-        self.error = None;
-        self.offset.update(cx, |input, cx| {
+        self.pane.error = None;
+        self.pane.offset.update(cx, |input, cx| {
             input.set_value(s, window, cx);
             input.focus(window, cx);
             input.select_all(window, cx);
@@ -1144,13 +1216,19 @@ impl PlotWorkspace {
             return;
         };
         let Some(delta) = line.delta.checked_add(doc.data.axis.step() * n) else {
-            self.error = Some("偏移量超出范围".into());
+            self.pane.error = Some("偏移量超出范围".into());
             return;
         };
         let s = doc.data.axis.amount(delta);
-        self.error = doc.charts[id].edit(&doc.data.axis, col, &s).err();
-        if self.error.is_none() && self.editor.is_some_and(|e| e.chart == id && e.col == col) {
-            self.offset
+        self.pane.error = doc.charts[id].edit(&doc.data.axis, col, &s).err();
+        if self.pane.error.is_none()
+            && self
+                .pane
+                .editor
+                .is_some_and(|e| e.chart == id && e.col == col)
+        {
+            self.pane
+                .offset
                 .update(cx, |input, cx| input.set_value(s, win, cx));
         }
     }
@@ -1268,22 +1346,26 @@ fn toolbar_switch(
         .checked(checked)
         .label(label)
         .accessibility_label(label)
-        .on_change(cx.listener(move |app, v: &bool, _, cx| {
+        .on_change(pane::listen(cx, move |app, v: &bool, _, cx| {
             cx.stop_propagation();
             if let Some(doc) = app.plot_workspace.current_mut() {
                 apply(doc, *v);
                 cx.notify();
             }
         }));
-    div()
-        .id(SharedString::from(format!("{id}-target")))
+    let root = if id == "plot-link" {
+        crate::plot_smoke::probe(div(), crate::plot_smoke::Control::Link, 0)
+    } else {
+        div()
+    };
+    root.id(SharedString::from(format!("{id}-target")))
         .h(px(TOOLBAR_HEIGHT))
         .flex_none()
         .flex()
         .items_center()
         .cursor_pointer()
         .child(switch)
-        .on_click(cx.listener(move |app, _, _, cx| {
+        .on_click(pane::listen(cx, move |app, _, _, cx| {
             if let Some(doc) = app.plot_workspace.current_mut() {
                 apply(doc, !checked);
                 cx.notify();
@@ -1302,7 +1384,7 @@ fn button(
         .with_size(Size::Small)
         .ghost()
         .label(title.into())
-        .on_click(cx.listener(move |app, _, w, cx| {
+        .on_click(pane::listen(cx, move |app, _, w, cx| {
             f(&mut app.plot_workspace, w, cx);
             cx.notify();
         }));
@@ -1531,13 +1613,13 @@ fn source_title(entry: SourcePage, en: bool) -> &'static str {
     }
 }
 fn source_header(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> gpui_kit::Div {
-    let title = source_title(w.entry, en);
+    let title = source_title(w.pane.entry, en);
     let mut bar = row()
         .w_full()
         .pb(px(space::SM))
         .border_b_1()
         .border_color(rgb(t.line));
-    if w.entry != SourcePage::Choose {
+    if w.pane.entry != SourcePage::Choose {
         bar = bar.child(
             button(
                 "source-back",
@@ -1551,13 +1633,13 @@ fn source_header(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> gpu
     bar = bar
         .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
         .child(div().flex_1());
-    if let Some(id) = w.last_document {
+    if let Some(id) = w.pane.last_document {
         bar = bar.child(
             button(
                 "return-chart",
                 if en { "Back to plot" } else { "返回图表" },
                 cx,
-                move |w, _, _| w.select_tab(id),
+                move |w, _, _| w.navigate_to(id),
             )
             .ghost(),
         );
@@ -1565,7 +1647,7 @@ fn source_header(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> gpu
     bar
 }
 fn choose_sources(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
-    let measured = w.sources_width.clone();
+    let measured = w.pane.sources_width.clone();
     let grid = crate::ui::grid::Grid::new(measured.get(), crate::ui::grid::Columns::Twelve);
     let side_by_side = grid.fits(&[(6, 230.), (6, 230.)]);
     let place = |card: gpui_kit::Div| {
@@ -1598,8 +1680,8 @@ fn choose_sources(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> An
                         },
                         cx,
                         |w, _, _| {
-                            w.source_target = protocol_source::initial_target(&w.sources);
-                            w.entry = SourcePage::Protocol;
+                            w.pane.source_target = protocol_source::initial_target(&w.sources);
+                            w.pane.entry = SourcePage::Protocol;
                         },
                     )
                     .outline(),
@@ -1852,16 +1934,16 @@ fn csv_options(
     mock: bool,
     cx: &mut Cx<'_>,
 ) -> gpui_kit::Div {
-    let editing_tab = w.import_owner.is_some();
-    let width = w.form_width.clone();
+    let editing_tab = w.pane.import_owner.is_some();
+    let width = w.pane.form_width.clone();
     let layout = crate::ui::grid::Grid::new(width.get(), crate::ui::grid::Columns::Twelve);
     let spans = csv_field_spans(width.get());
     let mut fields = row().w_full().gap(px(layout.gutter()));
     for ((name, input), span) in [
-        (if en { "Skip rows" } else { "跳过行数" }, &w.skip),
-        (if en { "Rate Hz" } else { "采样率 Hz" }, &w.rate),
-        (if en { "Time #" } else { "时间列 #" }, &w.time),
-        (if en { "Columns" } else { "数据列" }, &w.columns),
+        (if en { "Skip rows" } else { "跳过行数" }, &w.pane.skip),
+        (if en { "Rate Hz" } else { "采样率 Hz" }, &w.pane.rate),
+        (if en { "Time #" } else { "时间列 #" }, &w.pane.time),
+        (if en { "Columns" } else { "数据列" }, &w.pane.columns),
     ]
     .into_iter()
     .zip(spans)
@@ -1896,8 +1978,8 @@ fn csv_options(
         panel = panel.child(
             row()
                 .children(
-                    (!w.title.is_empty())
-                        .then(|| div().truncate().min_w_0().child(w.title.clone())),
+                    (!w.pane.title.is_empty())
+                        .then(|| div().truncate().min_w_0().child(w.pane.title.clone())),
                 )
                 .child(div().flex_1())
                 .children(mock.then(|| {
@@ -1907,14 +1989,14 @@ fn csv_options(
                         cx,
                         |w, win, cx| {
                             w.invalidate();
-                            w.file = Import::sample();
-                            w.draft_path = None;
-                            w.title = "Demo · Optical.csv".into();
+                            w.pane.file = Import::sample();
+                            w.pane.draft_path = None;
+                            w.pane.title = "Demo · Optical.csv".into();
                             for (field, value) in [
-                                (&w.skip, "2"),
-                                (&w.rate, "100"),
-                                (&w.time, ""),
-                                (&w.columns, ""),
+                                (&w.pane.skip, "2"),
+                                (&w.pane.rate, "100"),
+                                (&w.pane.time, ""),
+                                (&w.pane.columns, ""),
                             ] {
                                 field.update(cx, |input, cx| input.set_value(value, win, cx));
                             }
@@ -1928,20 +2010,20 @@ fn csv_options(
         row()
             .child(button(
                 "head",
-                if w.file.header {
+                if w.pane.file.header {
                     if en { "Header on" } else { "表头 · 开" }
                 } else {
                     if en { "Header off" } else { "表头 · 关" }
                 },
                 cx,
                 |w, _, _| {
-                    w.file.header = !w.file.header;
+                    w.pane.file.header = !w.pane.file.header;
                     w.invalidate();
                 },
             ))
             .child(button(
                 "csv-time-mode",
-                match (en, w.file.auto_time) {
+                match (en, w.pane.file.auto_time) {
                     (true, true) => "Auto time column",
                     (true, false) => "Auto time column · Off",
                     (false, true) => "自动识别时间列",
@@ -1949,13 +2031,13 @@ fn csv_options(
                 },
                 cx,
                 |w, _, _| {
-                    w.file.auto_time = !w.file.auto_time;
+                    w.pane.file.auto_time = !w.pane.file.auto_time;
                     w.invalidate();
                 },
             ))
             .child(button(
                 "preview",
-                match (editing_tab || w.draft_path.is_some(), en) {
+                match (editing_tab || w.pane.draft_path.is_some(), en) {
                     (true, true) => "Reload",
                     (true, false) => "重载",
                     (false, true) => "Validate & preview",
@@ -1965,7 +2047,7 @@ fn csv_options(
                 |w, win, cx| {
                     w.load(
                         None,
-                        w.import_owner.is_some() || w.draft_path.is_some(),
+                        w.pane.import_owner.is_some() || w.pane.draft_path.is_some(),
                         win,
                         cx,
                     )
@@ -1979,7 +2061,7 @@ fn csv_options(
             cx,
             |w, _, _| w.dismiss_import(),
         )));
-    } else if w.pending {
+    } else if w.pane.pending {
         panel = panel.child(row().child(button(
             "cancel",
             if en { "Cancel" } else { "取消" },
@@ -1987,11 +2069,11 @@ fn csv_options(
             |w, _, _| w.invalidate(),
         )));
     }
-    let fields = source_fields(&w.file).unwrap_or_default();
-    let location = w.preview.error.as_ref().and_then(csv_location);
-    if let Some(error) = &w.preview.error {
+    let fields = source_fields(&w.pane.file).unwrap_or_default();
+    let location = w.pane.preview.error.as_ref().and_then(csv_location);
+    if let Some(error) = &w.pane.preview.error {
         let mut status = csv_status(error, en);
-        if w.file.header
+        if w.pane.file.header
             && let Some(name) = location
                 .and_then(|(_, c)| fields.get(c - 1))
                 .filter(|name| !name.trim().is_empty())
@@ -2004,7 +2086,7 @@ fn csv_options(
         panel = panel.child(
             row()
                 .child(div().text_color(rgb(t.danger)).child(label(status)))
-                .children(w.suggested_skip.map(|skip| {
+                .children(w.pane.suggested_skip.map(|skip| {
                     button(
                         "skip-metadata",
                         if en {
@@ -2014,27 +2096,27 @@ fn csv_options(
                         },
                         cx,
                         move |w, win, cx| {
-                            if w.suggested_skip != Some(skip) {
+                            if w.pane.suggested_skip != Some(skip) {
                                 return;
                             }
-                            w.file.skip = skip.to_string();
-                            [w.skip, w.rate, w.time, w.columns] =
-                                PlotWorkspace::options_fields(&w.file, win, cx);
+                            w.pane.file.skip = skip.to_string();
+                            [w.pane.skip, w.pane.rate, w.pane.time, w.pane.columns] =
+                                PlotWorkspace::options_fields(&w.pane.file, win, cx);
                             w.preview(win, cx);
                         },
                     )
                 })),
         );
     }
-    if !w.pending && (w.file.allow_na || w.preview.error.is_some()) {
+    if !w.pane.pending && (w.pane.file.allow_na || w.pane.preview.error.is_some()) {
         panel = panel.child(
             gpui_kit::component::checkbox::Checkbox::new("csv-allow-na")
                 .label(if en { "Allow N/A" } else { "允许 N/A" })
-                .checked(w.file.allow_na)
-                .on_change(cx.listener(|app, _, window, cx| {
+                .checked(w.pane.file.allow_na)
+                .on_change(pane::listen(cx, |app, _, window, cx| {
                     let w = &mut app.plot_workspace;
-                    w.file.allow_na = !w.file.allow_na;
-                    if w.import_owner.is_some() {
+                    w.pane.file.allow_na = !w.pane.file.allow_na;
+                    if w.pane.import_owner.is_some() {
                         w.invalidate();
                     } else {
                         w.preview(window, cx);
@@ -2043,8 +2125,9 @@ fn csv_options(
                 })),
         );
     }
-    if !editing_tab && let Some((_, data)) = &w.preview.ready {
+    if !editing_tab && let Some((_, data)) = &w.pane.preview.ready {
         let editing = w
+            .pane
             .draft_path
             .as_deref()
             .and_then(|p| w.open_csv_tab(p))
@@ -2063,7 +2146,7 @@ fn csv_options(
                     cx,
                     |w, _, _| {
                         if let Err(error) = w.commit_csv_preview() {
-                            w.preview.error = Some(error);
+                            w.pane.preview.error = Some(error);
                         }
                     },
                 ))
@@ -2079,8 +2162,8 @@ fn csv_options(
                 )),
         );
     }
-    if !w.pending && !w.file.raw.is_empty() {
-        panel = panel.child(raw_table(&w.file, t, en, location, fields.len()));
+    if !w.pane.pending && !w.pane.file.raw.is_empty() {
+        panel = panel.child(raw_table(&w.pane.file, t, en, location, fields.len()));
     }
     panel
 }
@@ -2092,10 +2175,10 @@ fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, mock: bool, cx: &mut Cx<'
         .gap(px(space::MD))
         .w_full()
         .child(source_header(w, t, en, cx));
-    if w.entry == SourcePage::Choose {
+    if w.pane.entry == SourcePage::Choose {
         return entry.child(choose_sources(w, t, en, cx)).into_any_element();
     }
-    if w.entry == SourcePage::Csv {
+    if w.pane.entry == SourcePage::Csv {
         return entry
             .child(csv_options(w, t, en, mock, cx))
             .into_any_element();
@@ -2119,7 +2202,7 @@ fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, mock: bool, cx: &mut Cx<'
                 "查看当前图"
             },
             cx,
-            |w, _, _| w.select_tab(LIVE_TAB),
+            |w, _, _| w.navigate_to(LIVE_TAB),
         )));
     }
     entry.into_any_element()
@@ -2261,8 +2344,9 @@ fn chart_canvas(
         pane
     } else {
         pane.track_focus(&handle)
-            .on_mouse_move(
-                cx.listener(move |app, event: &gpui_kit::MouseMoveEvent, _, cx| {
+            .on_mouse_move(pane::listen(
+                cx,
+                move |app, event: &gpui_kit::MouseMoveEvent, _, cx| {
                     let Some(x) = move_bounds
                         .get()
                         .and_then(|bounds| chart_x(bounds, event.position.x, (a, b)))
@@ -2277,9 +2361,9 @@ fn chart_canvas(
                         c.cursor = Some(x);
                         cx.notify();
                     }
-                }),
-            )
-            .on_hover(cx.listener(move |app, hovered: &bool, _, cx| {
+                },
+            ))
+            .on_hover(pane::listen(cx, move |app, hovered: &bool, _, cx| {
                 if !*hovered
                     && let Some(doc) = app.plot_workspace.current_mut()
                     && let Some(c) = doc.charts.get_mut(id)
@@ -2289,7 +2373,7 @@ fn chart_canvas(
                 }
             }))
             .focus(move |s| s.border_1().border_color(rgb(t.accent)))
-            .on_key_down(cx.listener(move |app, e: &KeyDownEvent, _, cx| {
+            .on_key_down(pane::listen(cx, move |app, e: &KeyDownEvent, _, cx| {
                 if e.keystroke.modifiers.control
                     && e.keystroke.key == "z"
                     && let Some(doc) = app.plot_workspace.current_mut()
@@ -2299,8 +2383,9 @@ fn chart_canvas(
                     cx.notify();
                 }
             }))
-            .on_scroll(
-                cx.listener(move |app, e: &gpui_kit::ScrollEvent, window, cx| {
+            .on_scroll(pane::listen(
+                cx,
+                move |app, e: &gpui_kit::ScrollEvent, window, cx| {
                     let dy = f32::from(e.delta.pixel_delta(px(16.)).y);
                     let Some(anchor) = wheel_bounds
                         .get()
@@ -2310,104 +2395,102 @@ fn chart_canvas(
                     };
                     if dy != 0. {
                         let w = &mut app.plot_workspace;
-                        window.focus(&w.handles[id], cx);
+                        window.focus(&w.pane.handles[id], cx);
                         if let Some(doc) = w.current_mut() {
                             doc.wheel(id, anchor, dy > 0., e.modifiers.control);
                         }
                         cx.stop_propagation();
                         cx.notify();
                     }
+                },
+            ))
+    };
+    let pane =
+        pane.relative()
+            .w_full()
+            .h(px(if overview { OVERVIEW_HEIGHT } else { c.height }))
+            .bg(rgb(if overview { t.background } else { t.surface }))
+            .on_mouse_down(
+                MouseButton::Left,
+                pane::listen(cx, move |app, e: &MouseDownEvent, window, cx| {
+                    let w = &mut app.plot_workspace;
+                    window.focus(&handle, cx);
+                    if e.click_count >= 2 {
+                        w.pane.drag = None;
+                        if let Some(doc) = w.current_mut() {
+                            let (lo, hi) = doc.data.extent();
+                            doc.running = false;
+                            doc.navigate(id, lo, hi);
+                            let chart = &mut doc.charts[id];
+                            chart.fixed = None;
+                            chart.scale = 1.;
+                            chart.selection = None;
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    w.pane.drag = down_bounds
+                        .get()
+                        .and_then(|bounds| chart_x(bounds, e.position.x, (a, b)))
+                        .map(|origin| ChartDrag {
+                            tab: w.pane.active,
+                            chart: id,
+                            overview,
+                            origin,
+                            selection: !overview && e.modifiers.shift,
+                        });
                 }),
             )
-    };
-    let pane = pane
-        .relative()
-        .w_full()
-        .h(px(if overview { OVERVIEW_HEIGHT } else { c.height }))
-        .bg(rgb(if overview { t.background } else { t.surface }))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |app, e: &MouseDownEvent, window, cx| {
-                let w = &mut app.plot_workspace;
-                window.focus(&handle, cx);
-                if e.click_count >= 2 {
-                    w.drag = None;
-                    if let Some(doc) = w.current_mut() {
-                        let (lo, hi) = doc.data.extent();
-                        doc.running = false;
-                        doc.navigate(id, lo, hi);
-                        let chart = &mut doc.charts[id];
-                        chart.fixed = None;
-                        chart.scale = 1.;
-                        chart.selection = None;
+            .on_mouse_up(
+                MouseButton::Left,
+                pane::listen(cx, move |app, e: &MouseUpEvent, _, cx| {
+                    let w = &mut app.plot_workspace;
+                    let Some(drag) = w.pane.drag.take().filter(|g| {
+                        g.tab == w.pane.active && g.chart == id && g.overview == overview
+                    }) else {
+                        return;
+                    };
+                    let Some(end) = bounds_ref
+                        .get()
+                        .and_then(|bounds| chart_x(bounds, e.position.x, (a, b)))
+                    else {
+                        return;
+                    };
+                    let Some(doc) = w.current_mut() else { return };
+                    let Some(chart) = doc.charts.get(id) else {
+                        return;
+                    };
+                    let (start, stop) = chart.range;
+                    let width = stop.saturating_sub(start);
+                    doc.running = false;
+                    doc.output = None;
+                    if !overview && doc.charts[id].box_zoom && !drag.selection {
+                        if end != drag.origin {
+                            doc.navigate(id, end.min(drag.origin), end.max(drag.origin));
+                        }
+                    } else if drag.selection {
+                        let range = (drag.origin.min(end), drag.origin.max(end));
+                        doc.charts[id].selection = (range.0 < range.1).then_some(range);
+                    } else {
+                        let extent = doc.data.extent();
+                        let max_start = extent.1.saturating_sub(width).max(extent.0);
+                        let low = if overview && end == drag.origin {
+                            end.saturating_sub(width / 2)
+                        } else {
+                            let delta = if overview {
+                                end.saturating_sub(drag.origin)
+                            } else {
+                                drag.origin.saturating_sub(end)
+                            };
+                            start.saturating_add(delta)
+                        }
+                        .clamp(extent.0, max_start);
+                        doc.navigate(id, low, low.saturating_add(width));
                     }
                     cx.notify();
-                    return;
-                }
-                w.drag = down_bounds
-                    .get()
-                    .and_then(|bounds| chart_x(bounds, e.position.x, (a, b)))
-                    .map(|origin| ChartDrag {
-                        tab: w.active,
-                        chart: id,
-                        overview,
-                        origin,
-                        selection: !overview && e.modifiers.shift,
-                    });
-            }),
-        )
-        .on_mouse_up(
-            MouseButton::Left,
-            cx.listener(move |app, e: &MouseUpEvent, _, cx| {
-                let w = &mut app.plot_workspace;
-                let Some(drag) = w
-                    .drag
-                    .take()
-                    .filter(|g| g.tab == w.active && g.chart == id && g.overview == overview)
-                else {
-                    return;
-                };
-                let Some(end) = bounds_ref
-                    .get()
-                    .and_then(|bounds| chart_x(bounds, e.position.x, (a, b)))
-                else {
-                    return;
-                };
-                let Some(doc) = w.current_mut() else { return };
-                let Some(chart) = doc.charts.get(id) else {
-                    return;
-                };
-                let (start, stop) = chart.range;
-                let width = stop.saturating_sub(start);
-                doc.running = false;
-                doc.output = None;
-                if !overview && doc.charts[id].box_zoom && !drag.selection {
-                    if end != drag.origin {
-                        doc.navigate(id, end.min(drag.origin), end.max(drag.origin));
-                    }
-                } else if drag.selection {
-                    let range = (drag.origin.min(end), drag.origin.max(end));
-                    doc.charts[id].selection = (range.0 < range.1).then_some(range);
-                } else {
-                    let extent = doc.data.extent();
-                    let max_start = extent.1.saturating_sub(width).max(extent.0);
-                    let low = if overview && end == drag.origin {
-                        end.saturating_sub(width / 2)
-                    } else {
-                        let delta = if overview {
-                            end.saturating_sub(drag.origin)
-                        } else {
-                            drag.origin.saturating_sub(end)
-                        };
-                        start.saturating_add(delta)
-                    }
-                    .clamp(extent.0, max_start);
-                    doc.navigate(id, low, low.saturating_add(width));
-                }
-                cx.notify();
-            }),
-        )
-        .child(draw);
+                }),
+            )
+            .child(draw);
     if let Some(x) = cursor {
         let mut tip = div()
             .absolute()
@@ -2834,7 +2917,7 @@ fn plot_frame(
         .min_w_0()
         .flex()
         .flex_col()
-        .child(chart_canvas(d, c, id, t, false, &w.handles[id], cx))
+        .child(chart_canvas(d, c, id, t, false, &w.pane.handles[id], cx))
         .child(ticks);
     let overview = div()
         .flex()
@@ -2847,12 +2930,15 @@ fn plot_frame(
                 .w(px((43 * n.div_ceil(2)) as f32))
                 .child(if en { "Extent" } else { "全局" }),
         )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(chart_canvas(d, c, id, t, true, &w.handles[id], cx)),
-        )
+        .child(div().flex_1().min_w_0().child(chart_canvas(
+            d,
+            c,
+            id,
+            t,
+            true,
+            &w.pane.handles[id],
+            cx,
+        )))
         .child(
             div()
                 .w(px((43 * (n / 2).max(1)) as f32))
@@ -2996,7 +3082,7 @@ fn render_chart(
         .child(axes)
         .child(choices::height(
             c,
-            w.active,
+            w.pane.active,
             choices::HeightTarget::Chart(c.number),
             en,
             cx,
@@ -3038,7 +3124,7 @@ fn render_chart(
             },
             cx,
             move |w, _, _| {
-                w.fixed_editor = None;
+                w.pane.fixed_editor = None;
                 let doc = w.current_mut().unwrap();
                 let opening = !doc.charts[id].configure;
                 for c in &mut doc.charts {
@@ -3058,15 +3144,15 @@ fn render_chart(
         },
         cx,
         move |w, _, _| {
-            w.fixed_editor = None;
+            w.pane.fixed_editor = None;
             let c = &mut w.current_mut().unwrap().charts[id];
             c.offsets = !c.offsets;
             c.configure = false;
             c.channel_draft = None;
             c.tools = false;
             c.replacement = None;
-            w.editor = None;
-            w.error = None;
+            w.pane.editor = None;
+            w.pane.error = None;
         },
     );
     header = header.child(chart_edit).child(offset);
@@ -3091,10 +3177,10 @@ fn render_chart(
                     if en { "Remove" } else { "移除" },
                     cx,
                     move |w, _, _| {
-                        w.editor = None;
-                        w.error = None;
-                        w.drag = None;
-                        w.fixed_editor = None;
+                        w.pane.editor = None;
+                        w.pane.error = None;
+                        w.pane.drag = None;
+                        w.pane.fixed_editor = None;
                         if let Some(doc) = w.current_mut()
                             && (doc.charts.len() > 1
                                 || matches!(doc.data.axis, Axis::Frames { .. }))
@@ -3111,7 +3197,12 @@ fn render_chart(
     if !c.offsets {
         body = body.child(header);
     }
-    if let Some(draft) = w.fixed_editor.as_ref().filter(|d| d.owns(w.active, id)) {
+    if let Some(draft) = w
+        .pane
+        .fixed_editor
+        .as_ref()
+        .filter(|d| d.owns(w.pane.active, id))
+    {
         body = body.child(draft.panel(t, en, cx));
     }
     if c.configure {
@@ -3141,8 +3232,8 @@ fn render_chart(
                             if en { "Apply" } else { "应用配置" },
                             cx,
                             move |w, _, _| {
-                                w.editor = None;
-                                w.error = None;
+                                w.pane.editor = None;
+                                w.pane.error = None;
                                 if let Some(doc) = w.current_mut()
                                     && doc.charts[id].apply_replacement(doc.data.names.len())
                                 {
@@ -3269,7 +3360,7 @@ fn render_chart(
                 gpui_kit::component::checkbox::Checkbox::new(format!("{prefix}-csv-stats"))
                     .label(include)
                     .checked(d.include_stats)
-                    .on_change(cx.listener(|app, _, _, cx| {
+                    .on_change(pane::listen(cx, |app, _, _, cx| {
                         if let Some(doc) = app.plot_workspace.current_mut() {
                             doc.include_stats = !doc.include_stats;
                             doc.output = None;
@@ -3376,7 +3467,7 @@ fn render_chart(
                 Button::new(format!("analysis-{tag}-toggle"))
                     .ghost()
                     .accessibility_label(name.clone())
-                    .on_click(cx.listener(move |app, _, _, cx| {
+                    .on_click(pane::listen(cx, move |app, _, _, cx| {
                         let w = &mut app.plot_workspace;
                         if let Some(doc) = w.current_mut()
                             && let Some(l) = doc.charts[id].lines.iter_mut().find(|l| l.col == col)
@@ -3434,7 +3525,7 @@ fn render_chart(
         if let Some(stats) = stats {
             metric = grid.append(metric, metric_cells(stats, en), t.ink_muted);
         }
-        metric = if w.legend_columns.get() == 2 && c.selection.is_none() {
+        metric = if w.pane.legend_columns.get() == 2 && c.selection.is_none() {
             metric.w(relative(0.5)).flex_none()
         } else {
             metric.w_full().flex_none()
@@ -3520,6 +3611,7 @@ fn render_chart(
         }
         if c.offsets {
             let editing = w
+                .pane
                 .editor
                 .is_some_and(|edit| edit.chart == id && edit.col == col);
             let description = offset_description(c.number, &name, axis, line.delta, en);
@@ -3555,41 +3647,44 @@ fn render_chart(
                     div()
                         .w(px(OFFSET_FIELD_WIDTH))
                         .flex_none()
-                        .capture_key_down(cx.listener(move |app, e: &KeyDownEvent, win, cx| {
-                            let w = &mut app.plot_workspace;
-                            let Some(edit) = w.editor else { return };
-                            match e.keystroke.key.as_str() {
-                                "up" | "down" => {
-                                    let sign = if e.keystroke.key == "up" { 1 } else { -1 };
-                                    w.bump(
-                                        id,
-                                        col,
-                                        if e.keystroke.modifiers.shift {
-                                            sign * 10
-                                        } else {
-                                            sign
-                                        },
-                                        win,
-                                        cx,
-                                    );
-                                }
-                                "escape" => {
-                                    let doc = w.current_mut().unwrap();
-                                    if let Some(l) =
-                                        doc.charts[id].lines.iter_mut().find(|l| l.col == col)
-                                    {
-                                        l.delta = edit.original;
+                        .capture_key_down(pane::listen(
+                            cx,
+                            move |app, e: &KeyDownEvent, win, cx| {
+                                let w = &mut app.plot_workspace;
+                                let Some(edit) = w.pane.editor else { return };
+                                match e.keystroke.key.as_str() {
+                                    "up" | "down" => {
+                                        let sign = if e.keystroke.key == "up" { 1 } else { -1 };
+                                        w.bump(
+                                            id,
+                                            col,
+                                            if e.keystroke.modifiers.shift {
+                                                sign * 10
+                                            } else {
+                                                sign
+                                            },
+                                            win,
+                                            cx,
+                                        );
                                     }
-                                    w.editor = None;
-                                    w.error = None;
+                                    "escape" => {
+                                        let doc = w.current_mut().unwrap();
+                                        if let Some(l) =
+                                            doc.charts[id].lines.iter_mut().find(|l| l.col == col)
+                                        {
+                                            l.delta = edit.original;
+                                        }
+                                        w.pane.editor = None;
+                                        w.pane.error = None;
+                                    }
+                                    _ => return,
                                 }
-                                _ => return,
-                            }
-                            cx.stop_propagation();
-                            cx.notify();
-                        }))
+                                cx.stop_propagation();
+                                cx.notify();
+                            },
+                        ))
                         .child(
-                            Input::new(&w.offset)
+                            Input::new(&w.pane.offset)
                                 .aria_label(description.clone())
                                 .with_size(Size::Small),
                         ),
@@ -3643,7 +3738,7 @@ fn render_chart(
                         .child(format!("{ms} ms")),
                 );
             }
-            if editing && let Some(error) = &w.error {
+            if editing && let Some(error) = &w.pane.error {
                 adjustment_error = Some(format!("{name}: {}", status(error, en)));
             }
             adjustments = adjustments.child(editrow);
@@ -3656,8 +3751,8 @@ fn render_chart(
                 if en { "Zero" } else { "归零" },
                 cx,
                 move |w, _, _| {
-                    w.editor = None;
-                    w.error = None;
+                    w.pane.editor = None;
+                    w.pane.error = None;
                     if let Some(doc) = w.current_mut() {
                         for l in &mut doc.charts[id].lines {
                             l.delta = 0;
@@ -3678,8 +3773,8 @@ fn render_chart(
                                 if en { "Collapse" } else { "收起" },
                                 cx,
                                 move |w, _, _| {
-                                    w.editor = None;
-                                    w.error = None;
+                                    w.pane.editor = None;
+                                    w.pane.error = None;
                                     if let Some(doc) = w.current_mut() {
                                         doc.charts[id].offsets = false;
                                     }
@@ -3700,14 +3795,11 @@ fn render_chart(
         .child(plot_frame(d, id, w, t, en, cx))
         .into_any_element()
 }
-pub fn render(
-    context: &PageContext<'_>,
-    y: &YRangeInputs<'_>,
-    w: &PlotWorkspace,
-    cx: &mut Cx<'_>,
-) -> AnyElement {
-    let content = render_content(context, y, w, cx);
-    if w.import_owner != Some(w.active) {
+pub fn render(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>) -> AnyElement {
+    let content = render_content(context, w, cx);
+    if w.pane.import_owner != Some(w.pane.active)
+        && !(w.pane.active != 0 && w.pane.entry == SourcePage::Csv)
+    {
         return content;
     }
     div()
@@ -3723,12 +3815,7 @@ pub fn render(
         .into_any_element()
 }
 
-fn render_content(
-    context: &PageContext<'_>,
-    _y: &YRangeInputs<'_>,
-    w: &PlotWorkspace,
-    cx: &mut Cx<'_>,
-) -> AnyElement {
+fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>) -> AnyElement {
     let t = context.tokens;
     let en = context.language == janus_services::Language::English;
     let mut root = div()
@@ -3752,11 +3839,11 @@ fn render_content(
             .child(source_page(w, t, en, context.mock(), cx))
             .into_any_element();
     };
-    let function = w.functions.get(&w.active);
+    let function = w.functions.get(&w.pane.active);
     let source_actions = action_group().child(csv_file_button(en, false, cx));
     let source_actions = if function.is_some() {
         source_actions.child(hardware::manage(en, cx))
-    } else if w.active == LIVE_TAB
+    } else if w.pane.active == LIVE_TAB
         && let Some(u) = &w.uart
     {
         source_actions.child(hardware::selector(u, en, cx))
@@ -3782,7 +3869,7 @@ fn render_content(
     if let Some(source) = &d.source {
         details = details.child(choices::binding_details(source, en));
     }
-    if w.active == LIVE_TAB
+    if w.pane.active == LIVE_TAB
         && w.parity_sources.is_none()
         && let Some(source) = d.source.as_ref()
         && let Some(target) = protocol_source::binding_target(source)
@@ -3799,20 +3886,23 @@ fn render_content(
                 .h(px(TOOLBAR_HEIGHT))
                 .link()
                 .label(action)
-                .on_click(cx.listener(move |app, _, _, cx| {
+                .on_click(pane::listen(cx, move |app, _, _, cx| {
                     let workspace = &app.plot_workspace;
-                    if workspace.active == LIVE_TAB
+                    if workspace.pane.active == LIVE_TAB
                         && workspace.current().and_then(|doc| doc.source.as_ref())
                             == Some(&expected)
                         && app.protocol_panel.inspect_from_plot(target)
                     {
                         app.goto(crate::Route::Protocols);
+                        if let Some(primary) = app.plot_workspace.dock.primary {
+                            pane::activate(primary, cx, app.layout_probe.is_none());
+                        }
                         cx.notify();
                     }
                 })),
         );
     }
-    if !d.stale && (w.active == LIVE_TAB || function.is_some()) {
+    if !d.stale && (w.pane.active == LIVE_TAB || function.is_some()) {
         let (action, hint) = match (d.paused, en) {
             (true, true) => ("Resume", "Resume at the newest buffered sample"),
             (true, false) => ("继续", "恢复到最新缓存样本"),
@@ -3839,7 +3929,11 @@ fn render_content(
                 },
             ));
         }
-        header = header.child(transport);
+        header = header.child(crate::plot_smoke::probe(
+            transport,
+            crate::plot_smoke::Control::Pause,
+            0,
+        ));
     }
     if let Some((skip, header_enabled)) = d.import {
         let axis_caption = match d.data.axis {
@@ -3888,7 +3982,7 @@ fn render_content(
         details = details.child(import);
     }
     let mut playback = toolbar();
-    if w.csv.documents.contains_key(&w.active) && d.time_base().is_some() {
+    if w.csv.documents.contains_key(&w.pane.active) && d.time_base().is_some() {
         header = header.child(button(
             "playback-toggle",
             if en { "Playback" } else { "回放" },
@@ -3939,7 +4033,7 @@ fn render_content(
             )
             .child(
                 action_group()
-                    .child(choices::speed(d.speed, w.active, en, cx))
+                    .child(choices::speed(d.speed, w.pane.active, en, cx))
                     .child(button(
                         "loop",
                         if d.repeat {
@@ -3982,7 +4076,7 @@ fn render_content(
                     if en { "Reset" } else { "复位" },
                     cx,
                     |w, _, _| {
-                        w.fixed_editor = None;
+                        w.pane.fixed_editor = None;
                         if let Some(doc) = w.current_mut() {
                             doc.reset_viewports();
                         }
@@ -4007,23 +4101,26 @@ fn render_content(
             |doc, v| doc.show_stats = v,
             cx,
         ));
-    header = header.child(button(
-        "add-chart",
-        if en { "Add chart" } else { "添加图表" },
-        cx,
-        |w, _, _| {
-            w.editor = None;
-            w.fixed_editor = None;
-            w.error = None;
-            if let Some(doc) = w.current_mut() {
-                doc.begin_chart();
-            }
-        },
-    ));
+    let identity = w.toolbar_identity(d, en);
+    let add_index = 1 + usize::from(identity.is_some());
+    header =
+        crate::plot_smoke::probe(header, crate::plot_smoke::Control::Add, add_index).child(button(
+            "add-chart",
+            if en { "Add chart" } else { "添加图表" },
+            cx,
+            |w, _, _| {
+                w.pane.editor = None;
+                w.pane.fixed_editor = None;
+                w.pane.error = None;
+                if let Some(doc) = w.current_mut() {
+                    doc.begin_chart();
+                }
+            },
+        ));
     // Use the committed source, not the picker draft or clipped tab caption.
     // An intrinsic-width item moves intact to the next toolbar line before
     // ellipsizing a name that exceeds even the full workspace width.
-    if let Some(identity) = w.toolbar_identity(d, en) {
+    if let Some(identity) = identity {
         header = header.child(
             div()
                 .id("plot-source-identity")
@@ -4039,7 +4136,7 @@ fn render_content(
                 }),
         );
     }
-    let measured = w.legend_columns.clone();
+    let measured = w.pane.legend_columns.clone();
     let header = div()
         .w_full()
         .min_w_0()
@@ -4060,7 +4157,7 @@ fn render_content(
     if let Some(msg) = &d.notice {
         root = root.child(label(status(msg, en)));
     }
-    if let Some(error) = &w.error {
+    if let Some(error) = &w.pane.error {
         root = root.child(
             div()
                 .text_color(rgb(t.danger))
@@ -4069,7 +4166,7 @@ fn render_content(
     }
     if let Some(draft) = &d.draft {
         return root
-            .child(add_chart::panel(d, draft, w.active, t, en, cx))
+            .child(add_chart::panel(d, draft, w.pane.active, t, en, cx))
             .into_any_element();
     }
     if let Some(f) = function
@@ -4125,7 +4222,7 @@ fn render_content(
         let prior = 2
             + usize::from(d.playback_tools || d.running)
             + usize::from(d.notice.is_some())
-            + usize::from(w.error.is_some())
+            + usize::from(w.pane.error.is_some())
             + usize::from(d.output.is_some());
         d.chart_scroll.scroll_to_item(prior + index);
     }

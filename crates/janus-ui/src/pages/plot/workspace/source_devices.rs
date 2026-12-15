@@ -250,7 +250,7 @@ impl RenderOnce for Picker {
                                 if requested.len() == selection.len()
                                     && fits(&app.plot_workspace, &requested)
                                 {
-                                    app.open_plot_groups(b, requested);
+                                    app.open_plot_groups(b, requested, cx);
                                 }
                             } else if app.plot_workspace.live.is_none()
                                 && let [Value::Field(field)] = selection.as_slice()
@@ -287,7 +287,7 @@ impl RenderOnce for Picker {
                                 return;
                             };
                             if fits(&app.plot_workspace, &current) {
-                                app.open_plot_groups(b, current);
+                                app.open_plot_groups(b, current, cx);
                                 cx.notify();
                             }
                         });

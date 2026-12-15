@@ -116,8 +116,10 @@ pub(super) fn single_in(
                                 .disabled(*disabled)
                                 .on_click(move |_, window, cx| {
                                     let _ = view.update(cx, |app, cx| {
-                                        set(app, i, window, cx);
-                                        cx.notify();
+                                        pane::apply(app, window, cx, |app, window, cx| {
+                                            set(app, i, window, cx);
+                                            cx.notify();
+                                        });
                                     });
                                 }),
                         );
@@ -176,14 +178,16 @@ pub(super) fn height(
                 .into_iter()
                 .map(|v| (v, format!("{title} {v} px")))
                 .collect(),
-            move |app, value, _, _| {
-                let w = &mut app.plot_workspace;
-                if w.active != tab {
-                    return;
-                }
-                if let Some(chart) = w.current_mut().and_then(|doc| target.resolve(doc)) {
-                    chart.height = f32::from(value);
-                }
+            move |app, value, window, cx| {
+                pane::apply(app, window, cx, |app, _, _| {
+                    let w = &mut app.plot_workspace;
+                    if w.pane.active != tab {
+                        return;
+                    }
+                    if let Some(chart) = w.current_mut().and_then(|doc| target.resolve(doc)) {
+                        chart.height = f32::from(value);
+                    }
+                });
             },
             cx,
         ))
@@ -207,14 +211,16 @@ pub(super) fn speed(value: f64, tab: usize, en: bool, cx: &mut Cx<'_>) -> AnyEle
                 .enumerate()
                 .map(|(i, v)| (i, format!("{v}×")))
                 .collect(),
-            move |app, i, _, _| {
-                let w = &mut app.plot_workspace;
-                if w.active != tab {
-                    return;
-                }
-                if let Some(doc) = w.current_mut() {
-                    doc.speed = RATES[i];
-                }
+            move |app, i, window, cx| {
+                pane::apply(app, window, cx, |app, _, _| {
+                    let w = &mut app.plot_workspace;
+                    if w.pane.active != tab {
+                        return;
+                    }
+                    if let Some(doc) = w.current_mut() {
+                        doc.speed = RATES[i];
+                    }
+                });
             },
             cx,
         ))
@@ -280,7 +286,7 @@ pub(super) fn axis(
         cx,
         move |app, i, window, cx| {
             let w = &mut app.plot_workspace;
-            w.fixed_editor = None;
+            w.pane.fixed_editor = None;
             if i == 2 {
                 if let Some(id) = id {
                     fixed::begin(w, id, window, cx);
@@ -387,7 +393,7 @@ pub(super) fn channels(
             id.is_some(),
         ))
         .open(c.channel_draft.is_some())
-        .on_open_change(cx.listener(move |app, open: &bool, _, cx| {
+        .on_open_change(pane::listen(cx, move |app, open: &bool, _, cx| {
             if let Some(c) = target(&mut app.plot_workspace, id) {
                 c.channel_draft = open.then(|| c.lines.iter().map(|l| l.col).collect());
                 cx.notify();
@@ -414,7 +420,7 @@ pub(super) fn channels(
                         .accessibility_label(format!("{} · {name}", col + 1))
                         .checked(checked)
                         .disabled(full && !checked)
-                        .on_change(cx.listener(move |app, _, _, cx| {
+                        .on_change(pane::listen(cx, move |app, _, _, cx| {
                             if let Some(c) = target(&mut app.plot_workspace, id) {
                                 c.toggle_channel(col, total);
                                 cx.notify();
@@ -455,8 +461,8 @@ pub(super) fn channels(
                                         && c.commit_channels(total)
                                         && id.is_some()
                                     {
-                                        w.editor = None;
-                                        w.error = None;
+                                        w.pane.editor = None;
+                                        w.pane.error = None;
                                         if let Some(doc) = w.current_mut() {
                                             doc.output = None;
                                         }

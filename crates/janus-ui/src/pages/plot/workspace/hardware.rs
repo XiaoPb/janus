@@ -290,7 +290,7 @@ impl JanusApp {
         let Some((device, config, view)) = selected else {
             w.uart = None;
             w.live = None;
-            if w.active == LIVE_TAB {
+            if w.pane.active == LIVE_TAB {
                 w.select_tab(0);
             }
             return;
@@ -304,7 +304,7 @@ impl JanusApp {
         let Some(first) = names.first() else {
             w.uart = None;
             w.live = None;
-            if w.active == LIVE_TAB {
+            if w.pane.active == LIVE_TAB {
                 w.select_tab(0);
             }
             return;
@@ -354,17 +354,14 @@ impl JanusApp {
         )
     }
 
-    pub(crate) fn render_uart_plot(&self, cx: &mut Cx<'_>) -> AnyElement {
+    pub(crate) fn render_plot_page(&self, t: Tokens, cx: &mut Cx<'_>) -> AnyElement {
         let w = &self.plot_workspace;
-        if w.current().is_some() || w.entry == SourcePage::Csv {
-            let y = YRangeInputs {
-                min: None,
-                max: None,
-                error: None,
-            };
-            return self.with_page_context(|ctx| render(ctx, &y, w, cx));
+        if self.is_mock() || w.current().is_some() || w.pane.entry == SourcePage::Csv {
+            return self.with_page_context(|ctx| {
+                let context = PageContext { tokens: t, ..*ctx };
+                render(&context, w, cx)
+            });
         }
-        let t = self.ui_tokens();
         let en = self.language == janus_services::Language::English;
         div()
             .id("plot-source-cards")
@@ -384,7 +381,7 @@ impl JanusApp {
                         "查看当前图"
                     },
                     cx,
-                    |w, _, _| w.select_tab(LIVE_TAB),
+                    |w, _, _| w.navigate_to(LIVE_TAB),
                 ))
             }))
             .child(source_devices::panel(self, t, en, cx))
@@ -400,7 +397,7 @@ pub(super) fn manage(en: bool, cx: &mut Cx<'_>) -> Button {
         } else {
             "选择协议数据源"
         })
-        .on_click(cx.listener(|app, _, _, cx| {
+        .on_click(pane::listen(cx, |app, _, _, cx| {
             app.plot_workspace.show_sources();
             cx.notify();
         }))
@@ -426,7 +423,7 @@ pub(super) fn selector(b: &Binding, en: bool, cx: &mut Cx<'_>) -> AnyElement {
         opts,
         cx,
         move |app, i, _, _| {
-            if app.is_plot_tab_detached(LIVE_TAB) {
+            if app.plot_workspace.pane.active != LIVE_TAB {
                 return;
             }
             let Some(b) = app.plot_workspace.uart.as_mut() else {
@@ -442,10 +439,36 @@ pub(super) fn selector(b: &Binding, en: bool, cx: &mut Cx<'_>) -> AnyElement {
             {
                 return;
             }
-            b.name = name.clone();
+            let Some(view) = app
+                .views
+                .get(&device)
+                .filter(|view| b.matches(device, view))
+            else {
+                return;
+            };
+            let Some(series) = view
+                .channels
+                .channel(name)
+                .filter(|series| !series.is_empty())
+            else {
+                return;
+            };
+            if app
+                .plot_workspace
+                .live
+                .as_ref()
+                .is_some_and(|doc| doc.saving)
+            {
+                return;
+            }
+            let mut doc = Document::build(snapshot(name, series));
+            doc.uart = true;
+            app.plot_workspace.defaults.apply(&mut doc);
+            doc.latest();
+            b.name.clone_from(name);
             b.closed = false;
-            app.plot_workspace.live = None;
-            app.sync_uart_plot();
+            b.seen = series.samples();
+            app.plot_workspace.live = Some(doc);
         },
     )
 }

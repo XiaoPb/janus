@@ -215,41 +215,47 @@ impl PlotWorkspace {
         self.invalidate();
         match id {
             "plot-empty" => {
-                self.entry = SourcePage::Choose;
+                self.pane.entry = SourcePage::Choose;
                 true
             }
             "plot-import" | "plot-time-seconds" | "plot-index" | "plot-error" | "plot-metadata"
             | "plot-nohead" | "plot-na-recovery" => {
                 let file = input(id);
                 let (parsed, suggestion) = parse_preview(&file);
-                self.suggested_skip = suggestion;
+                self.pane.suggested_skip = suggestion;
                 if parsed.is_err()
                     != matches!(id, "plot-metadata" | "plot-error" | "plot-na-recovery")
                 {
                     return false;
                 }
-                self.entry = SourcePage::Csv;
-                self.title = if id == "plot-index" {
+                self.pane.entry = SourcePage::Csv;
+                self.pane.title = if id == "plot-index" {
                     "motion.csv"
                 } else {
                     "pulse_run.csv"
                 }
                 .into();
-                [self.skip, self.rate, self.time, self.columns] =
-                    Self::options_fields(&file, window, cx);
-                self.file = file;
-                self.preview.resolve(self.preview.revision, parsed);
+                [
+                    self.pane.skip,
+                    self.pane.rate,
+                    self.pane.time,
+                    self.pane.columns,
+                ] = Self::options_fields(&file, window, cx);
+                self.pane.file = file;
+                self.pane
+                    .preview
+                    .resolve(self.pane.preview.revision, parsed);
                 true
             }
             "plot-source" | "plot-unbound" => {
-                self.entry = SourcePage::Protocol;
+                self.pane.entry = SourcePage::Protocol;
                 // Use the real Mock Scope so edits round-trip via the Protocols page.
-                self.source_target = 0;
+                self.pane.source_target = 0;
                 self.parity_sources = None;
                 true
             }
             "plot-ready" | "plot-failure" => {
-                self.entry = SourcePage::Protocol;
+                self.pane.entry = SourcePage::Protocol;
                 let source = Source {
                     endpoint: "uart".into(),
                     route: "serial/rx".into(),

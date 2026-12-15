@@ -160,7 +160,7 @@ pub(super) fn assignments(
                     .with_size(Size::Small)
                     .checked(line.visible)
                     .accessibility_label(format!("{} {name}", if en { "Show" } else { "显示" }))
-                    .on_change(cx.listener(move |app, b: &bool, _, cx| {
+                    .on_change(pane::listen(cx, move |app, b: &bool, _, cx| {
                         if let Some(l) = target(&mut app.plot_workspace, id)
                             .and_then(|c| c.lines.iter_mut().find(|l| l.col == col))
                         {

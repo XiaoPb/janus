@@ -205,10 +205,13 @@ pub(super) fn panel(p: &Pending, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyEle
                     } else {
                         "查看协议绑定"
                     })
-                    .on_click(cx.listener(move |app, _, _, cx| {
+                    .on_click(pane::listen(cx, move |app, _, _, cx| {
                         app.protocol_panel
                             .select_target(&selected.endpoint, &selected.route);
                         app.goto(crate::Route::Protocols);
+                        if let Some(primary) = app.plot_workspace.dock.primary {
+                            pane::activate(primary, cx, app.layout_probe.is_none());
+                        }
                         cx.notify();
                     })),
             )
