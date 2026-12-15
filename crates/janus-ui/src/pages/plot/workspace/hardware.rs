@@ -92,10 +92,13 @@ impl Binding {
             Some(feed) => (feed.series.len(), feed.received),
             None => (doc.queued.as_ref().unwrap_or(&doc.data).x.len(), self.seen),
         };
-        if en {
-            format!(" · {cached} cached samples · RX {total} samples")
-        } else {
-            format!(" · 缓存 {cached} 点 · RX 总计 {total} 点")
+        // Generic protocol snapshots contain only retained history plus subsequent
+        // updates. The count cannot recover per-field points evicted before opening.
+        match (self.feed.is_some(), en) {
+            (true, true) => format!(" · {cached} cached samples · Plot received {total} samples"),
+            (true, false) => format!(" · 缓存 {cached} 点 · 本图已接收 {total} 点"),
+            (false, true) => format!(" · {cached} cached samples · RX {total} samples"),
+            (false, false) => format!(" · 缓存 {cached} 点 · RX 总计 {total} 点"),
         }
     }
     fn matches(&self, device: u64, view: &DeviceView) -> bool {
