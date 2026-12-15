@@ -14,23 +14,25 @@ const TILE_TITLE: f32 = 16.;
 const EXAMPLE_HEIGHT: f32 = 46.;
 const EXAMPLE_TEXT: f32 = 17.;
 const DIRECTORY_TITLE: f32 = 22.;
-pub(super) const LOCAL_RAIL_MIN: f32 = 144.;
-const LOCAL_RAIL_TEXT: f32 = 13.;
 fn glyph(tool: Tool) -> Icon {
+    Icon::new(glyph_id(tool))
+}
+
+pub(super) fn glyph_id(tool: Tool) -> IconId {
     match tool {
-        Hex => Icon::new(IconId::Code),
-        Crc => Icon::new(IconId::Hash),
-        Rate => Icon::new(IconId::Pulse),
-        Timer => Icon::new(IconId::Time),
-        Codec => Icon::new(IconId::Barcode),
-        Record => Icon::new(IconId::History),
-        Queue => Icon::new(IconId::Queue),
-        Ota | Goodix => Icon::new(IconId::Ota),
-        Factory => Icon::new(IconId::Factory),
-        Loopback => Icon::new(IconId::Loopback),
-        Batch => Icon::new(IconId::Terminal),
-        Catalog => Icon::new(IconId::Tools),
-        DeviceCatalog => Icon::new(IconId::Connection),
+        Hex => IconId::Code,
+        Crc => IconId::Hash,
+        Rate => IconId::Pulse,
+        Timer => IconId::Time,
+        Codec => IconId::Barcode,
+        Record => IconId::History,
+        Queue => IconId::Queue,
+        Ota | Goodix => IconId::Ota,
+        Factory => IconId::Factory,
+        Loopback => IconId::Loopback,
+        Batch => IconId::Terminal,
+        Catalog => IconId::Tools,
+        DeviceCatalog => IconId::Connection,
     }
 }
 // Example text sits on the recessed tile. Preserve the palette only if readable.
@@ -378,82 +380,6 @@ pub(super) fn directory(
         page = page.child(row);
     }
     page.into_any_element()
-}
-
-#[inline(never)]
-pub(super) fn local_navigation(
-    active: Tool,
-    en: bool,
-    t: Tokens,
-    width: f32,
-    split: bool,
-    show_device_jobs: bool,
-    cx: &mut Context<JanusApp>,
-) -> Div {
-    let mut rail = div()
-        .flex()
-        .when(split, |rail| rail.flex_col())
-        .when(!split, |rail| rail.flex_wrap().items_center())
-        .gap(px(space::SM))
-        .p(px(space::SM))
-        .bg(rgb(t.background))
-        .rounded(crate::ui::design::corner::MD)
-        .w(px(width))
-        .flex_shrink_0()
-        .child(note(&t, if en { "Local tools" } else { "本地计算" }));
-    for (index, &(tool, label, _)) in CATALOG[..5].iter().enumerate() {
-        let title = labels::label(en, label);
-        let mut item = div()
-            .id(("local-tool", index))
-            .flex()
-            .items_center()
-            .gap(px(space::SM))
-            .rounded(crate::ui::design::corner::MD)
-            .px(px(space::SM))
-            .h(px(control::FORM))
-            .text_size(px(LOCAL_RAIL_TEXT))
-            .cursor_pointer()
-            .tab_index(0)
-            .role(Role::Button)
-            .aria_label(title)
-            .hover(move |s| s.bg(rgb(t.surface_hover)))
-            .focus(move |s| s.border_1().border_color(rgb(t.accent)))
-            .on_click(cx.listener(move |app, _, window, cx| app.toolbox.open(tool, 0, window, cx)))
-            .on_key_down(cx.listener(move |app, e: &KeyDownEvent, window, cx| {
-                if matches!(e.keystroke.key.as_str(), "enter" | "space")
-                    && !e.is_held
-                    && e.keystroke.modifiers == Modifiers::default()
-                {
-                    app.toolbox.open(tool, 0, window, cx);
-                    cx.stop_propagation()
-                }
-            }))
-            .child(glyph(tool).size(px(control::INLINE_ICON)))
-            .child(title);
-        if active == tool {
-            item = item
-                .bg(rgb(t.accent_soft))
-                .text_color(rgb(t.accent))
-                .font_weight(FontWeight::SEMIBOLD)
-        }
-        rail = rail.child(item);
-    }
-    rail.when(show_device_jobs, |rail| {
-        rail.child(
-            go(
-                "switch-device",
-                0,
-                DeviceCatalog,
-                if en {
-                    "Device jobs ›"
-                } else {
-                    "浏览设备任务 ›"
-                },
-                cx,
-            )
-            .ghost(),
-        )
-    })
 }
 
 const DEVICE_GATEWAY: usize = CATALOG.len();

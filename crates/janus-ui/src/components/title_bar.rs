@@ -468,11 +468,14 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
         .flex()
         .gap(px(space::XS))
         .overflow_x_scroll()
-        .children(
-            tabs.items
-                .iter()
-                .map(|(id, title)| tile(Some(*id), tabs.label(*id, title), route.icon())),
-        );
+        .children(tabs.items.iter().map(|(id, title)| {
+            let glyph = if route == Route::Tools {
+                app.toolbox.tab_icon(*id)
+            } else {
+                route.icon()
+            };
+            tile(Some(*id), tabs.label(*id, title), glyph)
+        }));
     let mut body = div()
         .w_full()
         .flex_shrink_0()

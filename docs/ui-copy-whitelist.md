@@ -24,4 +24,4 @@
 - Toolbox: 选择记录会话 / Choose a recording session; 返回工具箱 / Back to tools.
 - BLE 扫描：扫描时长 / Scan duration；停止扫描 / Stop scan；当前时长及发现设备的实际数量。
 - 存储：存储根目录 / Storage root；选择 / Choose；选择存储根目录 / Choose storage root；无法选择目录 / Could not choose the folder；数据目录 / Data folder；日志目录 / Log folder；应用日志目录 / Application log folder；应用日志级别 / Application log level；等级 Off / Error / Warn / Info / Debug / Trace；打开 / Open；应用日志无法写入 / Cannot write application logs；无法打开目录 / Could not open the folder。
-- OTA：SMP / MCUmgr 升级、Goodix 升级、固件、选择固件、读取中、BLE 设备、协议、升级、仅离线检查、设备、扫描与连接、镜像大小、目标板、固件版本、SHA-256；实际包格式、文件名、元数据、协议模式和已发现的会话；固件读取失败、固件过大、固件包格式错误、存在多个可用镜像、镜像无效、校验失败、协议错误。显式 Mock 专用：模拟升级、模拟完成、模拟已取消、取消、实际传输字节计数。支持对应英文。
+- OTA：SMP / MCUmgr 升级、Goodix 升级、固件、选择固件、读取中、BLE 设备、协议、升级、设备、扫描与连接、读取版本、设备预检、升级选项、Flash 模式、双区（后台拷贝）、单区（原地升级）、协议路由、自动、基础服务、快速服务、传输模式、普通分段传输、快速流传输、写入地址、完成后立即复位运行、升级后直接确认（失败不回滚）、禁止降级、校验通过、应用名、目标 SoC、MCUboot 版本、格式版本、加载地址、运行地址、校验和、签名、加密、备注、升级进度、开始升级、取消、准备、传输、激活、重启、校验、擦除、扇区、完成、升级流程完成、已取消、升级任务中断、升级记录、清空、实际版本与服务信息、升级阶段及字节进度、时间与实际升级结果/操作错误（不含调试堆栈）、镜像大小、目标板、固件版本、SHA-256；实际包格式、文件名、元数据、协议模式和已发现的会话；固件读取失败、固件过大、固件包格式错误、存在多个可用镜像、镜像无效、校验失败、协议错误。显式 Mock 专用：模拟升级、模拟完成、模拟已取消、取消、实际传输字节计数。支持对应英文。

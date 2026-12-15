@@ -84,7 +84,7 @@ impl JanusApp {
         self.dismiss_search_for_navigation();
         if self.route == Route::Plot && id.is_none_or(|id| id == 0) {
             self.plot_workspace.show_sources();
-        } else if id != self.tabs().selected {
+        } else if (self.route == Route::Tools && id.is_none()) || id != self.tabs().selected {
             self.select_tab(id);
         }
         if let Some(idx) = self
@@ -154,8 +154,7 @@ impl JanusApp {
 
     pub(crate) fn open_record_panel(&mut self, cx: &mut Context<Self>) {
         self.goto(Route::Tools);
-        self.record_picker = true;
-        cx.notify();
+        self.toolbox.open_record_picker(cx);
     }
     pub(crate) fn matches(&self, q: &str) -> Vec<Route> {
         let q = q.trim().to_lowercase();
@@ -198,6 +197,9 @@ impl JanusApp {
         Tabs::from_items(items, selected)
     }
     pub(super) fn unfiltered_tabs(&self) -> Tabs {
+        if self.route == Route::Tools {
+            return self.toolbox.tabs(self.language == Language::English);
+        }
         if !self.is_mock() && !self.network_route() {
             return self.live_tabs();
         }
@@ -219,6 +221,10 @@ impl JanusApp {
     }
     pub(crate) fn select_tab(&mut self, id: Option<u64>) {
         self.dismiss_search_for_navigation();
+        if self.route == Route::Tools {
+            self.toolbox.select_tab(id);
+            return;
+        }
         if !self.is_mock() && !self.network_route() {
             self.select_live(id);
             return;
@@ -233,6 +239,10 @@ impl JanusApp {
     }
     pub(crate) fn close_tab(&mut self, id: u64) {
         self.dismiss_search_for_navigation();
+        if self.route == Route::Tools {
+            self.toolbox.close_tab(id);
+            return;
+        }
         if !self.is_mock() {
             if self.network_route() {
                 self.close_network(id, true);
@@ -271,7 +281,9 @@ impl JanusApp {
                     .into_any_element()
             }
             Route::Plot => return self.render_plot_page(t, cx),
-            Route::Tools if self.record_picker => pages::tools::render_record_picker(self, t, cx),
+            Route::Tools if self.toolbox.record_picker_open() => {
+                pages::tools::render_record_picker(self, t, cx)
+            }
             Route::Tools => self.with_page_context(|context| {
                 pages::tools::render(context, workspace_content_width(self, window), cx)
             }),
@@ -541,7 +553,7 @@ impl JanusApp {
                             .bg(rgb(t.status_surface()))
                             .child(self.preferences.workspace_body(
                                 self.route,
-                                self.record_picker,
+                                self.toolbox.record_picker_open(),
                                 t,
                                 self.workspace(t, window, cx),
                             ))

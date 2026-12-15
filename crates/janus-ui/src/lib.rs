@@ -119,7 +119,6 @@ pub struct JanusApp {
     plot_workspace: pages::plot::PlotWorkspace,
     searching: bool,
     search: Entity<InputState>,
-    record_picker: bool,
 }
 
 /// Normal launches always use real transports. Explicit fixture launches
@@ -353,7 +352,6 @@ impl JanusApp {
             plot_workspace: pages::plot::PlotWorkspace::new(window, cx, offline),
             searching: false,
             search,
-            record_picker: false,
             session_windows: session_windows::Dock::new(window),
         }
     }
@@ -788,7 +786,6 @@ impl JanusApp {
             self.protocol_panel.dismiss_previews();
         }
         self.dismiss_search_for_navigation();
-        self.record_picker = false;
         if self.route != route {
             runtime_log::emit(runtime_log::Event::Navigate(route));
             if self.route == Route::Plot {
@@ -1597,6 +1594,9 @@ pub fn run() {
                 if ota_smoke {
                     cx.update(|cx| {
                         assert!(app.read(cx).is_mock());
+                        app.update(cx, |model, _| {
+                            model.layout_probe = Some(state::layout::LayoutProbe::new(width, height));
+                        });
                         handle.update(cx, |_, window, cx| {
                             if let Some((language, mode)) = variant {
                                 app.update(cx, |model, cx| {
@@ -1604,7 +1604,6 @@ pub fn run() {
                                     model.set_theme_mode(mode, cx);
                                 });
                             }
-                                let previous=app.read(cx).route;
                                 for (scene, expected) in [("tools-ota-smp","SMP / MCUmgr upgrade"),("tools-ota-goodix","Goodix upgrade")] {
                                     app.update(cx,|model,cx|{
                                         model.goto(Route::Tools);
@@ -1615,15 +1614,26 @@ pub fn run() {
                                     window.draw(cx).clear(cx);
                                 }
                                 app.update(cx,|model,cx|{
-                                    assert!(model.toolbox.stage_scene("tools",window,cx));
-                                    model.goto(previous);
+                                    let tabs = model.tabs();
+                                    assert_eq!(tabs.items.len(), 2, "a tab per OTA tool");
+                                    let smp = tabs.items[0].0;
+                                    let goodix = tabs.items[1].0;
+                                    assert_eq!(tabs.selected, Some(goodix));
+                                    model.select_tab(Some(smp));
+                                    assert_eq!(model.toolbox.tab_status(true, true), "SMP / MCUmgr upgrade");
+                                    model.select_tab(None);
+                                    assert_eq!(model.tabs().selected, None, "pinned tool catalog");
+                                    assert!(model.toolbox.stage_scene("tools-ota-smp",window,cx));
+                                    assert_eq!(model.tabs().items.len(), 2, "no duplicates");
+                                    model.select_tab(Some(goodix));
                                 });
                                 window.refresh();
                                 window.draw(cx).clear(cx);
                                 eprintln!("JANUS_OTA_PAGES_OK smp goodix");
                         }).expect("hidden OTA pages");
-                        cx.quit();
                     });
+                    Box::pin(session_windows::smoke_tools(&app, handle, cx)).await;
+                    cx.update(|cx| cx.quit());
                     return;
                 }
                 if smoke {

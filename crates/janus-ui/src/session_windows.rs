@@ -133,17 +133,19 @@ impl JanusApp {
         let parent = std::mem::replace(&mut self.route, route);
         let scope = self.session_windows.scope.replace(tab);
         let searching = std::mem::replace(&mut self.searching, false);
-        let record_picker = std::mem::replace(&mut self.record_picker, false);
         let width = self.devices_ui.workspace_width;
         self.devices_ui.workspace_width = pages::workspace_width(self, window);
         let live_uart = route == Route::Uart && !self.is_mock();
+        let tool_cursor = (route == Route::Tools).then(|| self.toolbox.scope_tab(id));
         let selection = if route.is_device() {
             let kind = route.key();
             let previous = self.devices_ui.active_tab(kind);
             self.devices_ui.select_tab(kind, Some(id));
             previous
-        } else {
+        } else if route == Route::Protocols {
             self.protocol_panel.scoped_protocol(Some(id))
+        } else {
+            None
         };
         let uart = live_uart.then(|| {
             let stats = self.service.devices_stats(id).unwrap_or_default();
@@ -167,14 +169,16 @@ impl JanusApp {
         if route.is_device() {
             self.devices_ui.select_tab(route.key(), None);
             self.devices_ui.select_tab(route.key(), selection);
-        } else {
+        } else if route == Route::Protocols {
             let available = self.unfiltered_protocol_tab(selection);
             self.protocol_panel.scoped_protocol(available);
+        }
+        if let Some(cursor) = tool_cursor {
+            self.toolbox.restore_tab(cursor);
         }
         let destination = self.route;
         self.route = parent;
         self.searching = searching;
-        self.record_picker = record_picker;
         self.devices_ui.workspace_width = width;
         self.session_windows.scope = scope;
         if destination != route {
@@ -535,6 +539,37 @@ async fn smoke_drag(
             .await;
     };
     (tab, child)
+}
+
+pub(super) async fn smoke_tools(
+    app: &Entity<JanusApp>,
+    primary: AnyWindowHandle,
+    cx: &mut gpui_kit::AsyncApp,
+) {
+    // The normal tab gesture, not a direct call to window creation.
+    let (tab, child) = smoke_drag(app, primary, cx, Route::Tools).await;
+    cx.update(|cx| {
+        child
+            .update(cx, |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .expect("draw the detached OTA tool");
+        let main = app.read(cx);
+        assert_eq!(main.tabs().items.len(), 1);
+        assert!(main.session_windows.away(Route::Tools, tab.1));
+    });
+    smoke_redock(app, cx, tab, child).await;
+    cx.update(|cx| {
+        app.update(cx, |model, _| {
+            assert_eq!(model.tabs().items.len(), 2);
+            model.close_tab(tab.1);
+            assert_eq!(model.tabs().items.len(), 1);
+            model.select_tab(None);
+            assert!(model.tabs().selected.is_none());
+        });
+    });
+    eprintln!("JANUS_TOOL_TABS_OK separate reuse close redock");
 }
 
 async fn smoke_redock(

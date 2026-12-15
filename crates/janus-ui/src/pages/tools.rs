@@ -1,4 +1,4 @@
-//! Single-tab tools directory; mock jobs and replay never own transport handles.
+//! Pinned tool catalog and independent, movable tool tabs.
 mod baud;
 const RESULT_TEXT: f32 = 15.;
 mod catalog;
@@ -30,7 +30,7 @@ use gpui_kit::{
 use jobs::{JobApi, MockJobs, Segment};
 use local::{Operation, Operation::*, Stopwatch, calculate};
 use std::time::{Duration, Instant};
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 enum Tool {
     #[default]
     Catalog,
@@ -87,6 +87,9 @@ impl Tool {
 pub struct Toolbox {
     active: Tool,
     mode: usize,
+    open_tabs: Vec<Tool>,
+    modes_by_tool: std::collections::HashMap<Tool, usize>,
+    record_selecting: bool,
     inputs: std::collections::HashMap<(usize, usize), Entity<InputState>>,
     baud: Option<[Entity<InputState>; 4]>,
     clock: Stopwatch,
@@ -97,10 +100,105 @@ pub struct Toolbox {
     segment: Option<Segment>,
     frame: Option<usize>,
 }
+/// Window-scoped selection; tool drafts stay in Toolbox across docking.
+pub(crate) struct ToolCursor(Tool, usize);
+
 impl Toolbox {
+    pub(crate) fn tabs(&self, en: bool) -> crate::state::navigation::Tabs {
+        let items = self
+            .open_tabs
+            .iter()
+            .filter_map(|&tool| {
+                let name = CATALOG.iter().find(|entry| entry.0 == tool)?.1;
+                Some((tool as u64, labels::label(en, name).to_owned()))
+            })
+            .collect();
+        crate::state::navigation::Tabs::from_items(items, Some(self.active as u64))
+    }
+
+    pub(crate) fn tab_icon(&self, id: u64) -> crate::components::app_icon::IconId {
+        self.open_tabs
+            .iter()
+            .copied()
+            .find(|&tool| tool as u64 == id)
+            .map_or(
+                crate::components::app_icon::IconId::Tools,
+                catalog::glyph_id,
+            )
+    }
+
+    fn activate(&mut self, tool: Tool) {
+        self.active = tool;
+        self.mode = self.modes_by_tool.get(&tool).copied().unwrap_or(0);
+    }
+
+    fn remember_tab(&mut self, tool: Tool) {
+        if !matches!(tool, Catalog | DeviceCatalog) && !self.open_tabs.contains(&tool) {
+            self.open_tabs.push(tool);
+        }
+    }
+
+    pub(crate) fn select_tab(&mut self, id: Option<u64>) {
+        match id {
+            None => self.activate(Catalog),
+            Some(id) => {
+                if let Some(tool) = self
+                    .open_tabs
+                    .iter()
+                    .copied()
+                    .find(|tool| *tool as u64 == id)
+                {
+                    self.activate(tool);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn close_tab(&mut self, id: u64) {
+        let Some(index) = self.open_tabs.iter().position(|&tool| tool as u64 == id) else {
+            return;
+        };
+        let closed = self.open_tabs.remove(index);
+        if self.active == closed {
+            let next = self
+                .open_tabs
+                .get(index)
+                .or_else(|| index.checked_sub(1).and_then(|i| self.open_tabs.get(i)))
+                .copied();
+            self.activate(next.unwrap_or(Catalog));
+        }
+    }
+
+    pub(crate) fn scope_tab(&mut self, id: u64) -> ToolCursor {
+        let saved = ToolCursor(self.active, self.mode);
+        self.select_tab(Some(id));
+        saved
+    }
+
+    pub(crate) fn restore_tab(&mut self, cursor: ToolCursor) {
+        let ToolCursor(tool, mode) = cursor;
+        self.active = tool;
+        self.mode = self.modes_by_tool.get(&tool).copied().unwrap_or(mode);
+    }
+
+    pub(crate) fn record_picker_open(&self) -> bool {
+        self.active == Record && self.record_selecting
+    }
+
+    pub(crate) fn open_record_picker(&mut self, cx: &mut Context<JanusApp>) {
+        self.record_selecting = true;
+        self.remember_tab(Record);
+        self.activate(Record);
+        cx.notify();
+    }
+
     pub(crate) fn tab_status(&self, en: bool, mock: bool) -> String {
-        if self.active == Catalog
-            || (!mock && !matches!(self.active, Hex | Crc | Rate | Timer | Codec | Ota | Goodix))
+        if matches!(self.active, Catalog | DeviceCatalog)
+            || (!mock
+                && !matches!(
+                    self.active,
+                    Hex | Crc | Rate | Timer | Codec | Record | Ota | Goodix
+                ))
         {
             return if en {
                 "Local tools".into()
@@ -166,8 +264,13 @@ impl Toolbox {
     }
 
     fn open(&mut self, tool: Tool, mode: usize, window: &mut Window, cx: &mut Context<JanusApp>) {
-        self.active = tool;
-        self.mode = mode;
+        self.remember_tab(tool);
+        self.modes_by_tool.entry(tool).or_insert(mode);
+        self.activate(tool);
+        if tool == Goodix {
+            self.ota.init_address(window, cx);
+        }
+        let mode = self.mode;
         if tool == Rate {
             self.baud.get_or_insert_with(|| baud::fields(window, cx));
         }
@@ -195,7 +298,7 @@ impl Toolbox {
                         .await;
                     if this
                         .update(cx, |this, cx| {
-                            if this.toolbox.active == Timer && this.route == crate::Route::Tools {
+                            if this.toolbox.open_tabs.contains(&Timer) {
                                 cx.notify()
                             }
                         })
@@ -249,7 +352,7 @@ pub(crate) fn render_record_picker(
                 regular_button(Button::new(format!("record-session-{}-{id}", route.key())))
                     .label(format!("{} · {label}", route.title(app.language)))
                     .outline()
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(JanusApp::window_listener(cx, move |this, _, _, cx| {
                         this.goto(route);
                         this.select_tab(Some(id));
                         if !this.devices_ui.open_record_target(route.key(), id)
@@ -273,7 +376,7 @@ pub(crate) fn render_record_picker(
                 regular_button(Button::new(("record-connect", route as usize)))
                     .label(route.title(app.language))
                     .ghost()
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(JanusApp::window_listener(cx, move |this, _, _, cx| {
                         this.goto(route);
                         cx.notify();
                     })),
@@ -285,15 +388,6 @@ pub(crate) fn render_record_picker(
         .flex()
         .flex_col()
         .gap(px(space::MD))
-        .child(
-            regular_button(Button::new("cancel-record-picker"))
-                .label(word("返回工具箱", "Back to tools"))
-                .ghost()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.goto(crate::Route::Tools);
-                    cx.notify();
-                })),
-        )
         .child(card(
             &t,
             Some(word("选择记录会话", "Choose a recording session").into()),
@@ -306,7 +400,9 @@ fn record_picker(en: bool, cx: &mut Context<JanusApp>) -> Div {
         regular_button(Button::new("record-target"))
             .outline()
             .label(labels::label(en, "前往会话记录"))
-            .on_click(cx.listener(|app, _, _, cx| app.open_record_panel(cx))),
+            .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
+                app.open_record_panel(cx)
+            })),
     )
 }
 #[inline(never)]
@@ -401,7 +497,11 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
     let mut page = div().flex().flex_col().gap(px(space::MD));
     let hardware = context.service.mode() == janus_services::ServiceMode::Hardware;
     if matches!(tb.active, Catalog | DeviceCatalog)
-        || (hardware && !matches!(tb.active, Hex | Crc | Rate | Timer | Codec | Ota | Goodix))
+        || (hardware
+            && !matches!(
+                tb.active,
+                Hex | Crc | Rate | Timer | Codec | Record | Ota | Goodix
+            ))
     {
         return catalog::directory(
             tb.active == DeviceCatalog && !hardware,
@@ -416,36 +516,7 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
     let Some(&(_, title, _)) = CATALOG.iter().find(|entry| entry.0 == tb.active) else {
         return page.into_any_element();
     };
-    page = page.child(
-        div()
-            .flex()
-            .gap(px(space::MD))
-            .flex_wrap()
-            .items_center()
-            .child(
-                if !hardware
-                    && matches!(
-                        tb.active,
-                        Ota | Goodix | Factory | Loopback | Record | Queue | Batch
-                    )
-                {
-                    go(
-                        "back-tools",
-                        0,
-                        DeviceCatalog,
-                        if en {
-                            "‹ Device jobs"
-                        } else {
-                            "‹ 设备任务"
-                        },
-                        cx,
-                    )
-                } else {
-                    go("back-tools", 0, Catalog, tr("‹ 工具目录"), cx)
-                },
-            )
-            .child(div().text_xl().child(tr(title))),
-    );
+    page = page.child(div().text_xl().child(tr(title)));
     let mut body = div().flex().flex_col().gap(px(space::MD));
     match tb.active {
         Rate => {
@@ -460,8 +531,9 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
             for (i, &(_, label, _)) in modes.iter().enumerate() {
                 let b = regular_button(Button::new(("conversion", i)))
                     .label(tr(label))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.toolbox.open(tool, i, window, cx)
+                    .on_click(JanusApp::window_listener(cx, move |this, _, window, cx| {
+                        this.toolbox.modes_by_tool.insert(tool, i);
+                        this.toolbox.open(tool, i, window, cx);
                     }));
                 actions = actions.child(if i == tb.mode {
                     b.primary()
@@ -662,36 +734,42 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
         }
         Catalog | DeviceCatalog => {}
     }
-    let content = page
-        .min_w_0()
+    page.min_w_0()
         .flex_1()
-        .child(card(t, None, body.into_any_element()));
-    if matches!(tb.active, Timer | Crc | Hex | Rate | Codec) {
-        let grid = crate::ui::grid::Grid::new(area, crate::ui::grid::Columns::Twelve);
-        let split = grid.fits(&[(3, catalog::LOCAL_RAIL_MIN), (9, 440.)]);
-        div()
-            .flex()
-            .when(!split, |row| row.flex_col())
-            .gap(px(grid.gutter()))
-            .child(catalog::local_navigation(
-                tb.active,
-                en,
-                *t,
-                grid.span(if split { 3 } else { 12 }),
-                split,
-                !hardware,
-                cx,
-            ))
-            .child(content)
-            .into_any_element()
-    } else {
-        content.into_any_element()
-    }
+        .child(card(t, None, body.into_any_element()))
+        .into_any_element()
 }
 
 #[cfg(test)]
 mod selection_tests {
-    use super::{Segment, Toolbox};
+    use super::{Segment, Tool::*, Toolbox};
+
+    #[test]
+    fn tool_tabs_reuse_ids_keep_modes_and_close_without_removing_catalog() {
+        let mut tb = Toolbox::default();
+        assert!(tb.tabs(true).items.is_empty());
+        for tool in [Hex, Ota, Goodix, Hex, DeviceCatalog] {
+            tb.remember_tab(tool);
+        }
+        assert_eq!(
+            tb.tabs(true).items.iter().map(|x| x.0).collect::<Vec<_>>(),
+            [Hex as u64, Ota as u64, Goodix as u64]
+        );
+        tb.modes_by_tool.insert(Hex, 1);
+        tb.select_tab(Some(Hex as u64));
+        assert_eq!(tb.mode, 1);
+        let prior = tb.scope_tab(Ota as u64);
+        assert_eq!(tb.active, Ota);
+        tb.restore_tab(prior);
+        assert_eq!((tb.active, tb.mode), (Hex, 1));
+        tb.select_tab(None);
+        assert_eq!(tb.active, Catalog);
+        tb.select_tab(Some(Ota as u64));
+        tb.close_tab(Ota as u64);
+        assert_eq!(tb.active, Goodix);
+        assert_eq!(tb.tabs(true).items.len(), 2);
+    }
+
     #[test]
     fn replay_starts_unselected_and_requires_explicit_playback() {
         let mut tb = Toolbox::default();
