@@ -81,6 +81,9 @@ pub struct Preferences {
     storage_picker_generation: u64,
     storage_picker_pending: bool,
     edits: appearance::Edits,
+    version_copied: bool,
+    update_info: bool,
+    uninstall: bool,
     summary: bool,
     about_scroll: ScrollHandle,
     category_focus: std::cell::OnceCell<[FocusHandle; SECTIONS.len()]>,
@@ -201,6 +204,9 @@ impl Preferences {
         self.sharing.open = false;
         self.summary = false;
         self.license = false;
+        self.update_info = false;
+        self.version_copied = false;
+        self.uninstall = false;
         true
     }
     pub fn load_local() -> Self {
@@ -574,7 +580,11 @@ impl Preferences {
         let section = self.state.section;
         let en = locale == "en";
         let name = if section == About {
-            if en { "About" } else { "关于" }
+            if en {
+                "About & updates"
+            } else {
+                "关于与更新"
+            }
         } else {
             labels(locale, section.label_key())
         };
@@ -623,7 +633,7 @@ pub fn render(
             .text_size(gpui_kit::rems(22. / 14.))
             .font_weight(FontWeight::BOLD)
             .child(if section == About {
-                w("关于", "About")
+                w("关于与更新", "About & updates")
             } else {
                 l(section.label_key())
             }),
@@ -1245,15 +1255,19 @@ pub fn render(
         }),
         Shortcuts => render_section(|| shortcuts::reference(t, locale)),
         About => render_section(|| {
-            let (header, updates) = visual::about(prefs, *t, locale, context.mock(), cx);
+            let summary = diagnostic(
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS,
+                context.mock(),
+            );
+            let (header, updates) = visual::about(prefs, *t, locale, summary.clone(), cx);
             let mut body = div()
                 .flex()
                 .flex_col()
                 .gap(px(space::SM))
                 .flex_none()
                 .child(updates);
-            if context.mock() && prefs.summary {
-                let summary = diagnostic(env!("CARGO_PKG_VERSION"), std::env::consts::OS, true);
+            if prefs.summary {
                 body = body
                         .child(note(t, summary.clone()).pt(px(space::SM)))
                         .child(note(
@@ -1285,7 +1299,7 @@ pub fn render(
                 .pb(px(space::LG))
                 .child(header.flex_none())
                 .child(body)
-                .child(visual::locations(*t, locale, cx).flex_none())
+                .child(visual::locations(prefs, *t, locale, cx).flex_none())
         }),
     };
     let contents = match section {
