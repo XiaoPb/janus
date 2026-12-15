@@ -127,9 +127,10 @@ impl JanusApp {
         route: String,
         name: String,
     ) {
-        if !self.binding_open(binding) {
+        if !self.binding_open(binding) || self.is_plot_tab_detached(LIVE_TAB) {
             return;
         }
+        self.plot_workspace.dock.pin_live_source = false;
         let Ok(s) = self.service.protocol_snapshot(binding, 0) else {
             return;
         };
@@ -181,7 +182,7 @@ impl JanusApp {
             }
             return;
         }
-        if self.route != crate::Route::Plot
+        if (self.route != crate::Route::Plot && !w.dock.away(LIVE_TAB))
             || feed.series.is_empty()
             || src.seen == feed.series.samples()
         {
@@ -248,10 +249,32 @@ impl JanusApp {
         {
             return self.sync_protocol_plot(b);
         }
-        if self.is_mock() || self.route != crate::Route::Plot {
+        if self.is_mock() {
             return;
         }
         let w = &mut self.plot_workspace;
+        if w.dock.pin_live_source
+            && let (Some(b), Some(doc)) = (&mut w.uart, &mut w.live)
+        {
+            if !b.closed && !doc.stale {
+                if let Some(view) = self.views.get(&b.device)
+                    && b.matches(b.device, view)
+                    && self.service.stream_binding(b.device).is_ok_and(|s| {
+                        s.generation == b.generation && s.protocol.id == "plain-text"
+                    })
+                    && let Some(series) = view.channels.channel(&b.name).filter(|s| !s.is_empty())
+                {
+                    b.refresh(doc, series);
+                } else {
+                    doc.stale = true;
+                    doc.queued = None;
+                }
+            }
+            return;
+        }
+        if self.route != crate::Route::Plot {
+            return;
+        }
         let selected = self
             .live_tab
             .filter(|&id| {
@@ -403,6 +426,9 @@ pub(super) fn selector(b: &Binding, en: bool, cx: &mut Cx<'_>) -> AnyElement {
         opts,
         cx,
         move |app, i, _, _| {
+            if app.is_plot_tab_detached(LIVE_TAB) {
+                return;
+            }
             let Some(b) = app.plot_workspace.uart.as_mut() else {
                 return;
             };

@@ -135,6 +135,7 @@ impl JanusApp {
         mut service: AppService,
         preferences: pages::settings::Preferences,
     ) -> Self {
+        Self::register_plot_windows(window, cx);
         let offline = service.mode() == ServiceMode::Mock;
         preferences.restore_artwork(cx);
         let startup = preferences.applied();
@@ -1705,6 +1706,34 @@ pub fn run() {
                             }).expect("hidden hex editor");
                         });
                     }
+                    // Open two native plot windows without touching devices or external files.
+                    let mut detached = Vec::new();
+                    for index in [0, 2] {
+                        let tab = cx.update(|cx| {
+                            handle.update(cx, |_, window, cx| {
+                                JanusApp::smoke_begin_plot_drag(&app, window, cx, index)
+                            }).expect("drag plot tab")
+                        });
+                        let deadline = Instant::now() + Duration::from_secs(4);
+                        let child = loop {
+                            if let Some(child) = cx.update(|cx| app.read(cx).smoke_plot_child(tab)) {
+                                break child;
+                            }
+                            assert!(Instant::now() < deadline, "detached plot window did not appear");
+                            cx.background_executor().timer(Duration::from_millis(20)).await;
+                        };
+                        detached.push((tab, child));
+                    }
+                    assert_ne!(detached[0].1.window_id(), detached[1].1.window_id());
+                    for (tab, child) in detached {
+                        cx.update(|cx| child.update(cx, |_, window, _| window.remove_window()).expect("close detached plot window"));
+                        let deadline = Instant::now() + Duration::from_secs(4);
+                        while !cx.update(|cx| app.read(cx).smoke_plot_docked(tab)) {
+                            assert!(Instant::now() < deadline, "closed plot tab must return to main window");
+                            cx.background_executor().timer(Duration::from_millis(20)).await;
+                        }
+                    }
+                    eprintln!("JANUS_PLOT_TEAR_OFF_OK csv_and_live_returned=true");
                     // A dismissal emits a deferred GPUI event: finish each update
                     // before probing focus or sending the following keystroke.
                     for route in [Route::Settings, Route::Protocols] {

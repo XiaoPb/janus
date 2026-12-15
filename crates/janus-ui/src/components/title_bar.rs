@@ -345,6 +345,28 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             .tab_stop(!locked && selected)
             .cursor_pointer()
             .focus_visible(move |s| s.border_color(rgb(t.focus_ring())))
+            .when(route == Route::Plot && !locked, |label| {
+                let tab = id.unwrap_or_default() as usize;
+                label
+                    .on_mouse_down(
+                        gpui_kit::MouseButton::Left,
+                        cx.listener(move |app, e: &gpui_kit::MouseDownEvent, _, _| {
+                            app.begin_plot_tab_drag(tab, e.position);
+                        }),
+                    )
+                    .on_mouse_up(
+                        gpui_kit::MouseButton::Left,
+                        cx.listener(move |app, e: &gpui_kit::MouseUpEvent, window, cx| {
+                            app.drop_plot_tab(tab, e.position, false, window, cx);
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        gpui_kit::MouseButton::Left,
+                        cx.listener(move |app, e: &gpui_kit::MouseUpEvent, window, cx| {
+                            app.drop_plot_tab(tab, e.position, true, window, cx);
+                        }),
+                    )
+            })
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.focus_tab(id, window, cx);
                 cx.notify()
@@ -458,7 +480,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                         .justify_center()
                         .child(home),
                 )
-                .child(entry)
+                .children((route != Route::Plot || !app.is_plot_tab_detached(0)).then_some(entry))
                 .child(list)
                 .child(
                     div()

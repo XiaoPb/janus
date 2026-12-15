@@ -32,6 +32,8 @@ mod csv_dialog;
 mod csv_open;
 #[cfg(windows)]
 mod csv_picker;
+mod detached;
+mod detached_view;
 mod first_frame;
 mod fixed;
 mod functions;
@@ -160,6 +162,7 @@ enum SourcePage {
     Protocol,
 }
 pub struct PlotWorkspace {
+    dock: detached::Dock,
     entry: SourcePage,
     last_document: Option<usize>,
     active: usize,
@@ -274,6 +277,7 @@ impl PlotWorkspace {
         })
         .detach();
         Self {
+            dock: Default::default(),
             active: 0,
             entry: SourcePage::Choose,
             last_document: None,
@@ -463,9 +467,38 @@ impl PlotWorkspace {
                 .iter()
                 .map(|(&id, f)| (id as u64, f.title(en))),
         );
+        items.retain(|(id, _)| !self.dock.away(*id as usize));
         items
     }
+    fn tab_title(&self, tab: usize, en: bool) -> String {
+        if tab == 0 {
+            return if en {
+                "Plot sources"
+            } else {
+                "绘图数据源"
+            }
+            .into();
+        }
+        if let Some((title, _)) = self.csv.documents.get(&tab) {
+            return title.clone();
+        }
+        if let Some(f) = self.functions.get(&tab) {
+            return f.title(en);
+        }
+        if tab == LIVE_TAB {
+            if let Some(uart) = &self.uart {
+                return format!("{} · {}", uart.port, uart.name);
+            }
+            if let Some(doc) = &self.live {
+                return stream_tab(doc, en).1;
+            }
+        }
+        if en { "Plot" } else { "绘图" }.into()
+    }
     pub fn select_tab(&mut self, index: usize) {
+        if self.dock.away(index) {
+            return;
+        }
         if index == 0
             || index == LIVE_TAB && self.live.is_some()
             || self.functions.contains_key(&index)
@@ -492,6 +525,9 @@ impl PlotWorkspace {
         }
     }
     pub fn close_tab(&mut self, index: usize) {
+        if self.dock.away(index) {
+            return;
+        }
         if let Some(f) = self.functions.get(&index) {
             if f.doc.saving {
                 return;
@@ -525,6 +561,7 @@ impl PlotWorkspace {
         }
         let same = self.active == index;
         let next = if index == LIVE_TAB {
+            self.dock.pin_live_source = false;
             if let Some(u) = &mut self.uart {
                 u.closed = true;
             }
@@ -544,12 +581,15 @@ impl PlotWorkspace {
         }
     }
     fn current(&self) -> Option<&Document> {
-        if self.active == LIVE_TAB {
+        self.document(self.active)
+    }
+    fn document(&self, tab: usize) -> Option<&Document> {
+        if tab == LIVE_TAB {
             self.live.as_ref()
-        } else if let Some(tab) = self.functions.get(&self.active) {
-            Some(&tab.doc)
+        } else if let Some(function) = self.functions.get(&tab) {
+            Some(&function.doc)
         } else {
-            self.csv.documents.get(&self.active).map(|(_, doc)| doc)
+            self.csv.documents.get(&tab).map(|(_, doc)| doc)
         }
     }
     fn current_mut(&mut self) -> Option<&mut Document> {
@@ -1063,7 +1103,7 @@ impl PlotWorkspace {
                         };
                         tick += 1;
                         live.receive_frame(&source, 0, &field.sample(tick));
-                        if w.active == 2 && !live.paused {
+                        if (w.active == LIVE_TAB || w.dock.away(LIVE_TAB)) && !live.paused {
                             cx.notify();
                         }
                         true
@@ -2088,6 +2128,113 @@ fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, mock: bool, cx: &mut Cx<'
 use gpui_kit::{
     Bounds, MouseButton, MouseDownEvent, MouseUpEvent, PathBuilder, Pixels, canvas, point,
 };
+fn chart_art(
+    doc: &Document,
+    c: &Chart,
+    t: Tokens,
+    overview: bool,
+    prepaint: impl FnOnce(Bounds<Pixels>, &mut Window, &mut gpui_kit::App) + 'static,
+) -> impl gpui_kit::Element {
+    let data = &doc.data;
+    let (a, b) = if overview { data.extent() } else { c.range };
+    let traces = project(data, c, t, overview);
+    let ticks = x_ticks(&data.axis, (a, b));
+    let range = c.range;
+    let selected = c.selection;
+    let cursor = c.cursor.filter(|&x| !overview && (a..b).contains(&x));
+    canvas(prepaint, move |bounds, _, win, _| {
+        let pos = |x: f32, y: f32| {
+            point(
+                bounds.origin.x + bounds.size.width * x,
+                bounds.origin.y + bounds.size.height * y,
+            )
+        };
+        let project = |x: i64| ((x - a) as f64 / (b - a) as f64) as f32;
+        let mut grid = PathBuilder::stroke(px(GRID_STROKE));
+        for (_, f) in ticks {
+            grid.move_to(pos(f, 0.));
+            grid.line_to(pos(f, 1.));
+        }
+        for i in 0..=4 {
+            let f = i as f32 / 4.;
+            grid.move_to(pos(0., f));
+            grid.line_to(pos(1., f));
+        }
+        if let Ok(p) = grid.build() {
+            win.paint_path(p, rgb(t.line));
+        }
+        for trace in &traces {
+            let mut path = PathBuilder::stroke(px(if overview {
+                OVERVIEW_TRACE_STROKE
+            } else {
+                CHART_TRACE_STROKE
+            }));
+            for run in trace.runs().filter(|r| r.len() > 1) {
+                path.move_to(pos(run[0].0, run[0].1));
+                for &(x, y, _) in &run[1..] {
+                    path.line_to(pos(x, y));
+                }
+            }
+            if let Ok(p) = path.build() {
+                win.paint_path(p, rgb(trace.color));
+            }
+        }
+        // A move-only path paints nothing. Batch all isolated marks per trace,
+        // clipping at the edges without moving the actual sample coordinate.
+        let radius = px(if overview {
+            OVERVIEW_SAMPLE_RADIUS
+        } else {
+            CHART_SAMPLE_RADIUS
+        });
+        for trace in &traces {
+            let mut singles = trace.runs().filter(|r| r.len() == 1).peekable();
+            if singles.peek().is_none() {
+                continue;
+            }
+            let mut marks = PathBuilder::stroke(px(if overview {
+                OVERVIEW_SAMPLE_STROKE
+            } else {
+                CHART_SAMPLE_STROKE
+            }));
+            for run in singles {
+                let p = pos(run[0].0, run[0].1);
+                marks.move_to(point((p.x - radius).max(bounds.origin.x), p.y));
+                marks.line_to(point(
+                    (p.x + radius).min(bounds.origin.x + bounds.size.width),
+                    p.y,
+                ));
+                marks.move_to(point(p.x, (p.y - radius).max(bounds.origin.y)));
+                marks.line_to(point(
+                    p.x,
+                    (p.y + radius).min(bounds.origin.y + bounds.size.height),
+                ));
+            }
+            if let Ok(p) = marks.build() {
+                win.paint_path(p, rgb(trace.color));
+            }
+        }
+        if let Some(x) = cursor {
+            let mut guide = PathBuilder::stroke(px(GUIDE_STROKE));
+            guide.move_to(pos(project(x), 0.));
+            guide.line_to(pos(project(x), 1.));
+            if let Ok(p) = guide.build() {
+                win.paint_path(p, rgb(t.accent));
+            }
+        }
+        if let Some((l, r)) = if overview { Some(range) } else { selected } {
+            let mut boxline = PathBuilder::stroke(px(RANGE_STROKE));
+            for x in [l, r] {
+                boxline.move_to(pos(project(x), 0.));
+                boxline.line_to(pos(project(x), 1.));
+            }
+            if let Ok(p) = boxline.build() {
+                win.paint_path(p, rgb(t.accent));
+            }
+        }
+    })
+    .size_full()
+}
+
 fn chart_canvas(
     doc: &Document,
     c: &Chart,
@@ -2099,108 +2246,13 @@ fn chart_canvas(
 ) -> AnyElement {
     let data = &doc.data;
     let (a, b) = if overview { data.extent() } else { c.range };
-    let traces = project(data, c, t, overview);
-    let ticks = x_ticks(&data.axis, (a, b));
-    let range = c.range;
-    let selected = c.selection;
     let cursor = c.cursor.filter(|&x| !overview && (a..b).contains(&x));
     let bounds_ref = Rc::new(Cell::new(None::<Bounds<Pixels>>));
     let prepaint_bounds = Rc::clone(&bounds_ref);
     let down_bounds = Rc::clone(&bounds_ref);
-    let draw = canvas(
-        move |bounds, _, _| prepaint_bounds.set(Some(bounds)),
-        move |bounds, _, win, _| {
-            let pos = |x: f32, y: f32| {
-                point(
-                    bounds.origin.x + bounds.size.width * x,
-                    bounds.origin.y + bounds.size.height * y,
-                )
-            };
-            let project = |x: i64| ((x - a) as f64 / (b - a) as f64) as f32;
-            let mut grid = PathBuilder::stroke(px(GRID_STROKE));
-            for (_, f) in ticks {
-                grid.move_to(pos(f, 0.));
-                grid.line_to(pos(f, 1.));
-            }
-            for i in 0..=4 {
-                let f = i as f32 / 4.;
-                grid.move_to(pos(0., f));
-                grid.line_to(pos(1., f));
-            }
-            if let Ok(p) = grid.build() {
-                win.paint_path(p, rgb(t.line));
-            }
-            for trace in &traces {
-                let mut path = PathBuilder::stroke(px(if overview {
-                    OVERVIEW_TRACE_STROKE
-                } else {
-                    CHART_TRACE_STROKE
-                }));
-                for run in trace.runs().filter(|r| r.len() > 1) {
-                    path.move_to(pos(run[0].0, run[0].1));
-                    for &(x, y, _) in &run[1..] {
-                        path.line_to(pos(x, y));
-                    }
-                }
-                if let Ok(p) = path.build() {
-                    win.paint_path(p, rgb(trace.color));
-                }
-            }
-            // A move-only path paints nothing. Batch all isolated marks per trace,
-            // clipping at the edges without moving the actual sample coordinate.
-            let radius = px(if overview {
-                OVERVIEW_SAMPLE_RADIUS
-            } else {
-                CHART_SAMPLE_RADIUS
-            });
-            for trace in &traces {
-                let mut singles = trace.runs().filter(|r| r.len() == 1).peekable();
-                if singles.peek().is_none() {
-                    continue;
-                }
-                let mut marks = PathBuilder::stroke(px(if overview {
-                    OVERVIEW_SAMPLE_STROKE
-                } else {
-                    CHART_SAMPLE_STROKE
-                }));
-                for run in singles {
-                    let p = pos(run[0].0, run[0].1);
-                    marks.move_to(point((p.x - radius).max(bounds.origin.x), p.y));
-                    marks.line_to(point(
-                        (p.x + radius).min(bounds.origin.x + bounds.size.width),
-                        p.y,
-                    ));
-                    marks.move_to(point(p.x, (p.y - radius).max(bounds.origin.y)));
-                    marks.line_to(point(
-                        p.x,
-                        (p.y + radius).min(bounds.origin.y + bounds.size.height),
-                    ));
-                }
-                if let Ok(p) = marks.build() {
-                    win.paint_path(p, rgb(trace.color));
-                }
-            }
-            if let Some(x) = cursor {
-                let mut guide = PathBuilder::stroke(px(GUIDE_STROKE));
-                guide.move_to(pos(project(x), 0.));
-                guide.line_to(pos(project(x), 1.));
-                if let Ok(p) = guide.build() {
-                    win.paint_path(p, rgb(t.accent));
-                }
-            }
-            if let Some((l, r)) = if overview { Some(range) } else { selected } {
-                let mut boxline = PathBuilder::stroke(px(RANGE_STROKE));
-                for x in [l, r] {
-                    boxline.move_to(pos(project(x), 0.));
-                    boxline.line_to(pos(project(x), 1.));
-                }
-                if let Ok(p) = boxline.build() {
-                    win.paint_path(p, rgb(t.accent));
-                }
-            }
-        },
-    )
-    .size_full();
+    let draw = chart_art(doc, c, t, overview, move |bounds, _, _| {
+        prepaint_bounds.set(Some(bounds));
+    });
     let move_bounds = Rc::clone(&bounds_ref);
     let wheel_bounds = Rc::clone(&bounds_ref);
     let handle = handle.clone();

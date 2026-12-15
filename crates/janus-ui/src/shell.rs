@@ -371,7 +371,15 @@ impl JanusApp {
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| this.rail.end_resize()),
             )
+            .capture_any_mouse_down(cx.listener(|this, e: &gpui_kit::MouseDownEvent, _, _| {
+                if e.button == MouseButton::Left {
+                    this.cancel_plot_tab_drag();
+                }
+            }))
             .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                if e.keystroke.key == "escape" {
+                    this.cancel_plot_tab_drag();
+                }
                 if this.searching
                     || (e.keystroke.modifiers.control
                         && matches!(e.keystroke.key.as_str(), "k" | "tab" | "f4"))

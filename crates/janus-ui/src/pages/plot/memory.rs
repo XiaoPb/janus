@@ -645,7 +645,7 @@ impl Line {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct Chart {
     /// Document-local display number. Vec indices are transient action targets.
     pub number: usize,

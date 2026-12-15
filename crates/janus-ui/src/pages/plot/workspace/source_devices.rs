@@ -299,6 +299,15 @@ impl RenderOnce for Picker {
 }
 
 pub(super) fn panel(app: &JanusApp, t: Tokens, en: bool, cx: &mut Cx<'_>) -> gpui_kit::Div {
+    panel_for(app, t, en, cx.weak_entity())
+}
+
+pub(super) fn panel_for(
+    app: &JanusApp,
+    t: Tokens,
+    en: bool,
+    owner: WeakEntity<JanusApp>,
+) -> gpui_kit::Div {
     let mut body = card(t)
         .gap(px(space::MD))
         .child(div().font_weight(FontWeight::SEMIBOLD).child(if en {
@@ -349,7 +358,7 @@ pub(super) fn panel(app: &JanusApp, t: Tokens, en: bool, cx: &mut Cx<'_>) -> gpu
                 .child(div().w(px(DEVICE_WIDTH)).min_w_0().truncate().child(name))
                 .child(Picker {
                     generic_occupied: app.plot_workspace.live.is_some(),
-                    app: cx.weak_entity(),
+                    app: owner.clone(),
                     source,
                     new_tabs,
                     free: functions::MAX_TABS.saturating_sub(app.plot_workspace.functions.len()),
