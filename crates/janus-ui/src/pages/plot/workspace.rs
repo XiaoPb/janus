@@ -1580,18 +1580,19 @@ fn raw_table(
     }
     table
 }
-fn open_csv_button(en: bool, cx: &mut Cx<'_>) -> Button {
-    button(
-        "open-file",
-        if en { "Open CSV" } else { "打开 CSV" },
-        cx,
-        |w, window, cx| w.choose_csv(window, cx),
-    )
-    .outline()
+fn csv_file_button(en: bool, reselect: bool, cx: &mut Cx<'_>) -> Button {
+    let (id, title) = match (reselect, en) {
+        (false, true) => ("open-file", "Open CSV"),
+        (false, false) => ("open-file", "打开 CSV"),
+        (true, true) => ("picker", "Choose CSV…"),
+        (true, false) => ("picker", "选择 CSV…"),
+    };
+    let button = button(id, title, cx, |w, window, cx| w.choose_csv(window, cx)).h(px(24.));
+    if reselect { button } else { button.outline() }
 }
 
 fn csv_source_card(t: Tokens, en: bool, cx: &mut Cx<'_>) -> gpui_kit::Div {
-    card(t).child(row().child(open_csv_button(en, cx).primary()))
+    card(t).child(row().child(csv_file_button(en, false, cx).primary()))
 }
 
 fn csv_options(
@@ -1632,15 +1633,7 @@ fn csv_options(
                         },
                     )
                 }))
-                .child(
-                    button(
-                        "picker",
-                        if en { "Choose CSV…" } else { "选择 CSV…" },
-                        cx,
-                        |w, win, cx| w.choose_csv(win, cx),
-                    )
-                    .primary(),
-                ),
+                .child(csv_file_button(en, true, cx).primary()),
         );
     }
     panel = panel.child(
@@ -3474,7 +3467,7 @@ fn render_content(
             .into_any_element();
     };
     let function = w.functions.get(&w.active);
-    let source_actions = action_group().child(open_csv_button(en, cx));
+    let source_actions = action_group().child(csv_file_button(en, false, cx));
     let source_actions = if function.is_some() {
         source_actions.child(hardware::manage(en, cx))
     } else if w.active == LIVE_TAB
