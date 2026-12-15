@@ -30,6 +30,8 @@ pub(super) struct Editor {
     name: Entity<InputState>,
     source: Entity<TextareaState>,
     sample: Entity<TextareaState>,
+    parameters: Entity<TextareaState>,
+    command: Option<Command>,
     selected: Option<(String, u64)>,
     grant: Grant,
     cancel: Option<Arc<AtomicBool>>,
@@ -52,7 +54,19 @@ impl Editor {
             }
         })
         .detach();
+        let parameters = cx.new(|cx| TextareaState::new(w, cx).rows(2).submit_on_enter(false));
+        cx.subscribe(&parameters, |app, _, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::Change)
+                && let Some(ws) = app.toolbox.automation.as_mut()
+            {
+                ws.lua.grant = Grant::default();
+                cx.notify();
+            }
+        })
+        .detach();
         Self {
+            parameters,
+            command: None,
             name: cx.new(|cx| InputState::new(w, cx)),
             source,
             sample: cx.new(|cx| TextareaState::new(w, cx).rows(2).submit_on_enter(false)),
@@ -65,6 +79,8 @@ impl Editor {
     fn load(&mut self, s: Script, w: &mut Window, cx: &mut Context<JanusApp>) {
         self.grant = Grant::default();
         self.output.clear();
+        self.command = None;
+        self.parameters.update(cx, |e, cx| e.set_value("", w, cx));
         self.selected = (!s.id.is_empty()).then_some((s.id, s.revision));
         self.name.update(cx, |e, cx| e.set_value(s.name, w, cx));
         self.source.update(cx, |e, cx| e.set_value(s.source, w, cx));
@@ -225,6 +241,47 @@ enum Action {
     Preview,
     Live,
 }
+fn parse_parameters(text: &str, options: &mut Options) -> Result<(), ()> {
+    use serde_json::Value;
+    if text.len() > 16384 {
+        return Err(());
+    }
+    for line in text.lines().filter(|s| !s.trim().is_empty()) {
+        let (key, value) = line.split_once('=').ok_or(())?;
+        let (key, ty) = key.split_once(':').unwrap_or((key, "string"));
+        let key = key.trim();
+        if key.is_empty() || options.params.contains_key(key) {
+            return Err(());
+        }
+        let field = match ty.trim() {
+            "string" => Value::String(value.to_owned()),
+            "int" => Value::from(value.trim().parse::<i64>().map_err(|_| ())?),
+            "number" => Value::Number(
+                serde_json::Number::from_f64(value.trim().parse().map_err(|_| ())?).ok_or(())?,
+            ),
+            "bool" => Value::from(value.trim().parse::<bool>().map_err(|_| ())?),
+            "hex" => {
+                let s = value.split_ascii_whitespace().collect::<String>();
+                if !s.len().is_multiple_of(2) || !s.bytes().all(|v| v.is_ascii_hexdigit()) {
+                    return Err(());
+                }
+                Value::Array(
+                    (0..s.len())
+                        .step_by(2)
+                        .map(|i| {
+                            u8::from_str_radix(&s[i..i + 2], 16)
+                                .map(Value::from)
+                                .map_err(|_| ())
+                        })
+                        .collect::<Result<_, _>>()?,
+                )
+            }
+            _ => return Err(()),
+        };
+        options.params.insert(key.to_owned(), field);
+    }
+    Ok(())
+}
 fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
     let Some(path) = worker_path() else { return };
     let Some(ws) = app.toolbox.automation.as_ref() else {
@@ -244,6 +301,19 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
         check_only: action == Action::Check,
         ..Default::default()
     };
+    if action != Action::Check {
+        let params = ws.lua.parameters.read(cx).value();
+        if parse_parameters(&params, &mut options).is_err() {
+            app.toolbox.automation.as_mut().unwrap().notice =
+                Some(("参数无效", "Invalid parameters"));
+            cx.notify();
+            return;
+        }
+        if let Some(command) = &ws.lua.command {
+            let Ok(bytes) = command.compile() else { return };
+            options.commands.insert("selected".to_string(), bytes);
+        }
+    }
     let mut live = None;
     if action == Action::Live {
         let Some((key, (request, rx))) = key.zip(ws.routes(app, cx)) else {
@@ -523,6 +593,28 @@ pub(super) fn view(
                 .on_click(move |_, _, _| cancel.store(true, Ordering::Release)),
         );
     }
+    let mut choices = vec![(None, tr("无", "None").to_owned())];
+    choices.extend(
+        ws.library
+            .commands
+            .iter()
+            .map(|c| (Some(c.clone()), format!("{} · v{}", c.name, c.revision))),
+    );
+    let binding = select(
+        "lua-command",
+        tr("命令", "Command"),
+        "",
+        Some(e.command.clone()),
+        choices,
+        |app, cmd, _, cx| {
+            if let Some(ws) = app.toolbox.automation.as_mut() {
+                ws.lua.command = cmd;
+                ws.lua.grant = Grant::default();
+                cx.notify();
+            }
+        },
+        cx,
+    );
     let mut page = div()
         .min_w_0()
         .flex()
@@ -536,9 +628,19 @@ pub(super) fn view(
                 .w_full()
                 .h(px(control::FORM * 6.)),
         )
+        .child(tr("预览输入", "Preview input"))
         .child(
             Textarea::new(&e.sample)
                 .aria_label(tr("预览输入", "Preview input"))
+                .w_full()
+                .h(px(control::FORM * 2.)),
+        )
+        .child(tr("命令", "Command"))
+        .child(binding)
+        .child(tr("参数", "Parameters"))
+        .child(
+            Textarea::new(&e.parameters)
+                .aria_label(tr("参数", "Parameters"))
                 .w_full()
                 .h(px(control::FORM * 2.)),
         )
@@ -547,4 +649,33 @@ pub(super) fn view(
         page = page.child(div().min_w_0().truncate().child(v.clone()));
     }
     page
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Options, parse_parameters};
+    #[test]
+    fn typed_lua_input() {
+        let mut o = Options::default();
+        parse_parameters(
+            "msg=A=B\nx:int=-2\ny:number=0.2\nflag:bool=true\ndata:hex=00 ff",
+            &mut o,
+        )
+        .unwrap();
+        assert_eq!(o.params["msg"], "A=B");
+        assert_eq!(o.params["x"], -2);
+        assert_eq!(o.params["y"], 0.2);
+        assert_eq!(o.params["flag"], true);
+        assert_eq!(o.params["data"], serde_json::json!([0, 255]));
+        for invalid in [
+            "k:hex=0",
+            "k:int=2.3",
+            "k:bool=yes",
+            "k:number=NaN",
+            "a=1\na=2",
+            "=nil",
+        ] {
+            assert!(parse_parameters(invalid, &mut Options::default()).is_err());
+        }
+    }
 }

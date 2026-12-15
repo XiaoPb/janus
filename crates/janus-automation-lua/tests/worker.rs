@@ -117,3 +117,36 @@ fn cancel_and_deadline() {
         assert_eq!(e, if stop { "cancelled" } else { "timeout" });
     }
 }
+
+#[test]
+fn selected_command_parameters_and_negative_result() {
+    let mut host = Preview::default();
+    let options = Options {
+        write: true,
+        commands: [("selected".into(), vec![0, 0xff])].into(),
+        params: [
+            ("n".into(), serde_json::json!(42)),
+            ("bytes".into(), serde_json::json!([0, 254])),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let report = test(
+        r#"
+assert(janus.param("n")==42 and janus.param("absent")==nil)
+assert(janus.param("bytes")==string.char(0,254))
+janus.send_command("selected")
+janus.finish(false,13)
+janus.send("never")
+"#,
+        &options,
+        &mut host,
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(report.results["ok"], false);
+    assert_eq!(report.results["code"], 13);
+    assert!(test("janus.send_command('other')", &options, &mut host, &cancel).is_err());
+    assert_eq!(host.tx, [vec![0, 255]]);
+}
