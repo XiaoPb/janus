@@ -161,7 +161,8 @@ pub(super) fn speed(value: f64, tab: usize, en: bool, cx: &mut Cx<'_>) -> AnyEle
     div()
         .flex_none()
         .w(px(86.))
-        .child(crate::pages::choice::select(
+        .child(crate::pages::choice::select_at_height(
+            TOOLBAR_HEIGHT,
             format!("plot-{tab}-playback-rate"),
             label,
             label,

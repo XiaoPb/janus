@@ -230,9 +230,13 @@ impl FunctionTab {
         }
     }
     fn freeze(&mut self) {
+        if self.doc.queued.is_some() {
+            // Seal the newest captured frames, even when viewing a paused range
+            // at disconnect. The view is frozen only after the local cache is sealed.
+            self.doc.latest();
+        }
         self.doc.stale = true;
         self.doc.follow = false;
-        self.doc.queued = None;
     }
     fn update(&mut self, g: GhGroup, b: GhBatch, defaults: Defaults) {
         if !same(&self.group, &g) || self.doc.stale {
@@ -521,9 +525,12 @@ pub(super) fn rate_editor(
         return action_group()
             .child(title)
             .child(
-                div()
-                    .w(px(78.))
-                    .child(Input::new(&w.fps).aria_label(title).with_size(Size::Small)),
+                div().w(px(78.)).child(
+                    Input::new(&w.fps)
+                        .aria_label(title)
+                        .with_size(Size::Small)
+                        .h(px(TOOLBAR_HEIGHT)),
+                ),
             )
             .into_any_element();
     }

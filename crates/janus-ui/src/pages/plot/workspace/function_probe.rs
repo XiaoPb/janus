@@ -245,6 +245,13 @@ mod tests {
         assert_eq!(tab.cursor, 270);
         assert_eq!(tab.received, 3);
         assert_eq!(tab.doc.queued.as_ref().unwrap().x, [257, 258, 270]);
+        tab.freeze();
+        assert!(tab.doc.stale && !tab.doc.paused && tab.doc.queued.is_none());
+        assert_eq!(tab.doc.data.x, [257, 258, 270]);
+        assert!(
+            tab.description(true)
+                .contains("3 cached frames · Plot received 3 frames")
+        );
     }
     #[test]
     fn interleaved_functions_share_neither_channels_nor_session_identity() {
