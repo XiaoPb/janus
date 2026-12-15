@@ -13,6 +13,52 @@ struct Capture {
     feedback: Option<String>,
 }
 
+impl Capture {
+    fn initialized(
+        profile: Option<&janus_services::profile::Profile>,
+        status: Option<&janus_services::ProtocolCsvStatus>,
+    ) -> Self {
+        let functions = match status {
+            Some(s) => s.selected.iter().copied().collect(),
+            None => profile
+                .into_iter()
+                .flat_map(|p| &p.functions)
+                .map(|f| f.id)
+                .collect(),
+        };
+        Self {
+            functions,
+            feedback: None,
+        }
+    }
+
+    fn arm_on_bind(
+        &self,
+        protocol: &str,
+        status: Option<&janus_services::ProtocolCsvStatus>,
+    ) -> bool {
+        status.is_none()
+            && (simple_schema::builtin(protocol).is_some() || !self.functions.is_empty())
+    }
+
+    fn start(
+        &mut self,
+        service: &mut janus_services::AppService,
+        binding: StreamBinding,
+        path: &std::path::Path,
+        name: &str,
+    ) {
+        self.feedback = if simple_schema::builtin(binding.protocol.id).is_some() {
+            service.start_simple_protocol_csv(binding, path, name)
+        } else {
+            let ids = self.functions.iter().copied().collect::<Vec<_>>();
+            service.start_named_protocol_csv(binding, path, &ids, name)
+        }
+        .err()
+        .map(|e| e.to_string());
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Lease {
     binding: StreamBinding,
@@ -223,9 +269,31 @@ pub(super) fn open_after_binding(
         .applied
         .get(&binding.device_id)
         .cloned();
+    // Only a successful new binding arms the writer. Rendering and reopening a
+    // tab must never undo a manual stop, including while the writer drains.
+    let profile = app.service.bound_profile(binding).ok();
+    let status = app.service.protocol_csv_status(binding);
+    let mut capture = Capture::initialized(profile.as_deref(), status.as_ref());
+    if !crate::protocol_probe_enabled() && capture.arm_on_bind(binding.protocol.id, status.as_ref())
+    {
+        if let Some(path) = crate::pages::resolve_recording_root(
+            &app.preferences.applied().path,
+            std::env::home_dir(),
+        ) {
+            capture.start(
+                &mut app.service,
+                binding,
+                &path,
+                app.devices_ui.recording_name(lease.session),
+            );
+        } else {
+            capture.feedback = Some("Invalid recording directory".into());
+        }
+    }
     let desk = &mut app.protocol_panel.live.desk;
     desk.rebound(lease, title);
     if let Some(tab) = desk.active.and_then(|id| desk.lookup(id)) {
+        tab.capture = capture;
         commands::initialize(tab, window, cx);
         simple::initialize(tab, applied, window, cx);
     }
@@ -258,6 +326,19 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
                     .label(name)
                     .on_click(cx.listener(move |app, _, window, cx| {
                         if lease.valid(app) {
+                            let restored = (!app
+                                .protocol_panel
+                                .live
+                                .desk
+                                .tabs
+                                .iter()
+                                .any(|tab| tab.lease == lease))
+                            .then(|| {
+                                Capture::initialized(
+                                    app.service.bound_profile(b).ok().as_deref(),
+                                    app.service.protocol_csv_status(b).as_ref(),
+                                )
+                            });
                             app.protocol_panel.live.preview = None;
                             app.protocol_panel
                                 .live
@@ -267,6 +348,9 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
                                 app.protocol_panel.live.applied.get(&b.device_id).cloned();
                             let desk = &mut app.protocol_panel.live.desk;
                             if let Some(tab) = desk.active.and_then(|id| desk.lookup(id)) {
+                                if let Some(capture) = restored {
+                                    tab.capture = capture;
+                                }
                                 commands::initialize(tab, window, cx);
                                 simple::initialize(tab, applied, window, cx);
                             }
@@ -461,15 +545,12 @@ fn capture(
                             std::env::home_dir(),
                         )
                     {
-                        let ids = tab.capture.functions.iter().copied().collect::<Vec<_>>();
-                        let name = app.devices_ui.recording_name(tab.lease.session);
-                        tab.capture.feedback = if simple.is_some() {
-                            app.service.start_simple_protocol_csv(b, &path, name)
-                        } else {
-                            app.service.start_named_protocol_csv(b, &path, &ids, name)
-                        }
-                        .err()
-                        .map(|e| e.to_string());
+                        tab.capture.start(
+                            &mut app.service,
+                            b,
+                            &path,
+                            app.devices_ui.recording_name(tab.lease.session),
+                        );
                         cx.notify();
                     }
                 })),
@@ -512,6 +593,35 @@ fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_binding_selects_all_declared_functions_and_reopen_preserves_subset() {
+        assert!(Capture::default().arm_on_bind("line-delimited", None));
+        assert!(!Capture::default().arm_on_bind("raw", None));
+        for id in ["gh-uprotocol", "gh-rpc"] {
+            let profile = janus_services::profile::builtin(id).unwrap();
+            let fresh = Capture::initialized(Some(&profile), None);
+            assert!(fresh.arm_on_bind(id, None));
+            assert_eq!(fresh.functions.len(), profile.functions.len());
+            assert!(
+                profile
+                    .functions
+                    .iter()
+                    .all(|f| fresh.functions.contains(&f.id))
+            );
+            let stopped = janus_services::ProtocolCsvStatus {
+                finished: true,
+                selected: vec![profile.functions[0].id],
+                ..Default::default()
+            };
+            let restored = Capture::initialized(Some(&profile), Some(&stopped));
+            assert!(!restored.arm_on_bind(id, Some(&stopped)));
+            assert_eq!(
+                restored.functions.into_iter().collect::<Vec<_>>(),
+                stopped.selected
+            );
+        }
+    }
 
     #[test]
     fn protocol_footer_uses_live_counts_and_omits_empty_diagnostics() {

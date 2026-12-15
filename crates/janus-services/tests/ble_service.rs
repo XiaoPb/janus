@@ -663,6 +663,50 @@ fn await_csv(
 }
 
 #[test]
+fn protocol_csv_all_functions_is_lazy_and_restart_does_not_backfill() {
+    let root = csv_dir();
+    let mut app = AppService::new();
+    let (send, b) = notify_binding(&mut app);
+    let ids = app
+        .bound_profile(b)
+        .unwrap()
+        .functions
+        .iter()
+        .map(|f| f.id)
+        .collect::<Vec<_>>();
+    app.start_named_protocol_csv(b, &root, &ids, "Bench")
+        .unwrap();
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    send.send(multi(1, 3, 1, false)).unwrap();
+    wait_rows(&mut app, b, 1);
+    app.stop_protocol_csv(b).unwrap();
+    let first = await_csv(&app, b);
+    assert_eq!(first.synced, 1);
+    assert_eq!(first.files.len(), 1);
+    send.send(multi(1, 3, 2, false)).unwrap();
+    wait_rows(&mut app, b, 2);
+    assert!(app.protocol_csv_status(b).unwrap().finished);
+    app.start_named_protocol_csv(b, &root, &ids, "Bench")
+        .unwrap();
+    send.send(multi(1, 3, 3, false)).unwrap();
+    wait_rows(&mut app, b, 3);
+    app.stop_protocol_csv(b).unwrap();
+    let second = await_csv(&app, b);
+    assert_eq!(second.synced, 1);
+    assert_eq!(second.files.len(), 1);
+    assert_ne!(first.files, second.files);
+    for (segment, frame) in [(first, "1"), (second, "3")] {
+        let file = &segment.files[0];
+        let text = std::fs::read_to_string(file).unwrap();
+        assert_eq!(text.lines().last().unwrap().split(',').nth(1), Some(frame));
+        std::fs::remove_file(file).unwrap();
+    }
+    app.disconnect(b.device_id).unwrap();
+    std::fs::remove_dir(root.join("HR")).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
 fn protocol_csv_real_files_per_session_function_and_layout_without_a_plot() {
     let root = csv_dir();
     let mut app = AppService::new();
