@@ -2,7 +2,10 @@
 //! selection. Only this bounded presentation is transformed; the transport,
 //! recording sinks and paused source own their original bytes.
 use super::*;
+use gpui_kit::base::input::TextDecoration;
 use std::fmt::Write as _;
+#[path = "terminal_ansi.rs"]
+mod terminal_ansi;
 
 // Avoid turning a large binary ring into an unbounded, 3x-expanded editable
 // document. Keep complete newest records.
@@ -15,6 +18,7 @@ struct Format {
     rx_paths: Vec<janus_services::ble::Path>,
     rx_only: bool,
     hex: bool,
+    ansi_dark: Option<bool>,
     clock: Option<(bool, bool, bool, bool)>,
 }
 
@@ -32,12 +36,24 @@ pub(super) struct Projection {
     first: Option<u64>,
     matches: usize,
     limited: bool,
+    colors: Vec<TextDecoration>,
 }
 
+#[cfg(test)]
 pub(super) fn log_text(
     s: &Session,
     query: &str,
     english: bool,
+    clock: impl Fn(u64) -> String,
+) -> Projection {
+    project(s, query, english, false, clock)
+}
+
+fn project(
+    s: &Session,
+    query: &str,
+    english: bool,
+    dark: bool,
     clock: impl Fn(u64) -> String,
 ) -> Projection {
     let rows = log_filter(s, query);
@@ -81,6 +97,7 @@ pub(super) fn log_text(
                 }
             }
         }
+        let header = line.len();
         if s.display_hex {
             for (j, b) in row.data.iter().take(VIEW_BYTES / 3 + 1).enumerate() {
                 if j != 0 {
@@ -111,13 +128,27 @@ pub(super) fn log_text(
             line.push('…');
         }
         result.first = Some(row.seq);
-        tail.push(std::mem::take(&mut line));
+        tail.push((std::mem::take(&mut line), header, row));
         if result.limited {
             break;
         }
     }
     tail.reverse();
-    result.text = tail.join("\n");
+    result.text.reserve(used.min(VIEW_BYTES));
+    let mut streams = std::collections::HashMap::new();
+    for (i, (line, header, row)) in tail.into_iter().enumerate() {
+        if i != 0 {
+            result.text.push('\n');
+        }
+        if !s.ansi || s.display_hex || header >= line.len() {
+            result.text.push_str(&line);
+            continue;
+        }
+        result.text.push_str(&line[..header]);
+        let stream: &mut terminal_ansi::Stream =
+            streams.entry((row.tx, row.route.as_str())).or_default();
+        stream.append(&line[header..], dark, &mut result.text, &mut result.colors);
+    }
     result
 }
 
@@ -270,6 +301,7 @@ impl DeviceWorkspace {
             String::new()
         };
         let n = s.paused.as_ref().map_or(s.lines.len(), Vec::len);
+        use gpui_kit::component::theme::ActiveTheme;
         let key = Key {
             format: Format {
                 english,
@@ -282,6 +314,7 @@ impl DeviceWorkspace {
                     .to_vec(),
                 rx_only: s.rx_only,
                 hex: s.display_hex,
+                ansi_dark: (s.ansi && !s.display_hex).then(|| cx.theme().is_dark()),
                 clock: s.stamp.then_some((p.utc, p.slash, p.twelve, p.millis)),
             },
             first: current_row(s, 0).map(|r| r.seq),
@@ -317,16 +350,24 @@ impl DeviceWorkspace {
         if selected && log.holding {
             return;
         }
-        let projection = log_text(s, &key.format.query, english, |time| {
-            if s.hardware {
-                return super::super::presentation::hardware_clock(time, p.utc, p.twelve, p.millis);
-            }
-            let full = stamp(time, p.utc, p.slash, p.twelve, p.millis);
-            full.split_once(' ')
-                .and_then(|(_, time)| time.rsplit_once(' '))
-                .map(|(clock, _)| clock.to_string())
-                .unwrap_or(full)
-        });
+        let projection = project(
+            s,
+            &key.format.query,
+            english,
+            key.format.ansi_dark.unwrap_or(false),
+            |time| {
+                if s.hardware {
+                    return super::super::presentation::hardware_clock(
+                        time, p.utc, p.twelve, p.millis,
+                    );
+                }
+                let full = stamp(time, p.utc, p.slash, p.twelve, p.millis);
+                full.split_once(' ')
+                    .and_then(|(_, time)| time.rsplit_once(' '))
+                    .map(|(clock, _)| clock.to_string())
+                    .unwrap_or(full)
+            },
+        );
         if selected && projection.first != log.first {
             log.holding = true;
             return;
@@ -357,6 +398,7 @@ impl DeviceWorkspace {
                 // gpui-base set_value resets the selection, scroll and undo
                 // stack. Restore UTF-8 byte anchors and viewport atomically.
                 state.set_value(projection.text, window, cx);
+                state.set_decorations(projection.colors, cx);
                 if selected {
                     state.set_selections(selections, cx);
                 }
@@ -659,6 +701,33 @@ mod tests {
                 assert_eq!(line, (ty.size * 1.4).ceil().max(24.));
             }
         }
+    }
+
+    #[test]
+    fn ansi_projection_is_reversible_and_isolated_by_direction() {
+        let mut s = Session::new(1, "uart", 0);
+        s.stamp = false;
+        s.rx_only = false;
+        let data = b"\x1b[32mOK";
+        s.ingest(s.epoch, false, data.to_vec(), 0, String::new());
+        s.ingest(s.epoch, true, b"TX-TEXT".to_vec(), 1, String::new());
+        s.ingest(s.epoch, false, b"DONE\x1b[0m!".to_vec(), 2, String::new());
+        let view = |s: &Session| log_text(s, "", false, |_| unreachable!());
+        let raw = view(&s);
+        assert!(raw.text.contains("\x1b[32mOK"));
+        assert!(raw.colors.is_empty());
+        s.ansi = true;
+        let ansi = view(&s);
+        assert_eq!(ansi.text, "RX  OK\nTX  TX-TEXT\nRX  DONE!");
+        assert_eq!(ansi.colors.len(), 2);
+        assert_eq!(&ansi.text[ansi.colors[1].range.clone()], "DONE");
+        s.display_hex = true;
+        let hex = view(&s);
+        assert!(hex.text.contains("1B 5B 33 32 6D 4F 4B"));
+        assert!(hex.colors.is_empty());
+        s.display_hex = false;
+        s.ansi = false;
+        assert_eq!(view(&s).text, raw.text);
     }
 
     #[test]

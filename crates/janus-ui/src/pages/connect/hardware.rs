@@ -287,6 +287,7 @@ impl JanusApp {
             | Action::Clear
             | Action::Display(_)
             | Action::Stamp
+            | Action::Ansi
             | Action::Scope
             | Action::Wrap
             | Action::Follow

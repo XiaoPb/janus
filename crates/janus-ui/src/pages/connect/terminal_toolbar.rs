@@ -3,7 +3,7 @@ use super::*;
 
 const TRACKS: usize = 7;
 const TRACK: f32 = control::TERMINAL;
-const OPTIONS: usize = 6;
+const OPTIONS: usize = 7;
 
 fn width(count: usize) -> f32 {
     TRACK * count as f32 + space::SM * count.saturating_sub(1) as f32
@@ -224,6 +224,22 @@ pub(super) fn render(
     } else {
         timestamp
     };
+    let mut ansi = b(
+        Action::Ansi,
+        l("ANSI 颜色", "ANSI colors"),
+        IconId::Palette,
+        s.display_hex,
+        cx,
+    )
+    .toggled(s.ansi && !s.display_hex);
+    if s.ansi && !s.display_hex {
+        ansi = ansi.custom(
+            ButtonCustomVariant::new(cx)
+                .foreground(rgb(t.accent).into())
+                .hover(rgb(t.surface_hover).into())
+                .active(rgb(t.surface_hover).into()),
+        );
+    }
     let options = [
         b(
             Action::Latest,
@@ -245,6 +261,7 @@ pub(super) fn render(
         )
         .accessibility_label(l("以 HEX 显示", "Display as HEX"))
         .toggled(s.display_hex),
+        ansi,
         timestamp,
         b(
             Action::Scope,
@@ -454,6 +471,41 @@ impl DeviceWorkspace {
                 window.refresh();
                 window.draw(cx).clear(cx);
                 assert_ne!(app.read(cx).devices_ui.mock.sessions[&id].stamp, before);
+                for enabled in [true, false] {
+                    app.update(cx, |model, cx| {
+                        let ui = &mut model.devices_ui;
+                        let session = ui.mock.sessions.get_mut(&id).unwrap();
+                        let epoch = session.epoch;
+                        if enabled {
+                            session.ingest(
+                                epoch,
+                                false,
+                                b"\x1b[31mANSI-RED\x1b[0m".to_vec(),
+                                0,
+                                String::new(),
+                            );
+                        }
+                        ui.action(id, epoch, Action::Ansi, window, cx);
+                        ui.sync_log("uart", &model.preferences, window, cx);
+                        cx.notify();
+                    });
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    let state = app.read(cx).devices_ui.fields[&id].log.editor.read(cx);
+                    let text = state.value();
+                    if enabled {
+                        assert!(
+                            state
+                                .decorations()
+                                .iter()
+                                .any(|span| &text[span.range.clone()] == "ANSI-RED"
+                                    && span.style.color.is_some())
+                        );
+                    } else {
+                        assert!(state.decorations().is_empty());
+                        assert!(text.contains("\x1b[31mANSI-RED\x1b[0m"));
+                    }
+                }
                 eprintln!("JANUS_TOOLBAR_GRID_OK {lang:?} wide={wide} single=true keyboard=ok");
             }
         }
