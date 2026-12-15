@@ -130,10 +130,14 @@ impl Toolbox {
         } else {
             None
         };
-        self.automation = self
-            .automation_drafts
-            .remove(&root)
-            .or_else(|| Some(Workspace::init(w, cx, root, legacy.as_deref())));
+        self.automation = Some(
+            if let Some(mut draft) = self.automation_drafts.remove(&root) {
+                draft.refresh_saved_library();
+                draft
+            } else {
+                Workspace::init(w, cx, root, legacy.as_deref())
+            },
+        );
     }
 
     pub(crate) fn smoke_automation(&mut self, section: usize, w: &mut Window, cx: &mut Ctx<'_>) {
@@ -308,6 +312,28 @@ impl Workspace {
             preview: None,
             lua: lua::Editor::new(w, cx),
         }
+    }
+    fn refresh_saved_library(&mut self) {
+        let Some(result) = saved_library(self.file.as_deref()) else {
+            return;
+        };
+        let latest = match result {
+            Ok(lib) if lib == self.library => return,
+            Ok(lib) => lib,
+            Err(_) => {
+                self.notice = Some(("命令库读取失败", "Could not load library"));
+                Library::default()
+            }
+        };
+        self.library = latest;
+        self.key = None;
+        self.rx = None;
+        self.picked = None;
+        self.import = None;
+        self.lua.reset_grant();
+    }
+    fn saved_library_current(&self) -> bool {
+        saved_library_current(self.file.as_deref(), &self.library)
     }
     fn has_draft(&self, cx: &App) -> bool {
         self.dirty || self.lua.is_dirty(&self.library, cx)
@@ -769,7 +795,19 @@ fn action(id: &'static str, label: &'static str, cx: &mut Ctx<'_>) -> Button {
             cx.notify()
         }))
 }
+fn saved_library(root: Option<&std::path::Path>) -> Option<Result<Library, String>> {
+    root.map(|root| Library::load_workspace(root, None))
+}
+fn saved_library_current(root: Option<&std::path::Path>, snapshot: &Library) -> bool {
+    saved_library(root).is_none_or(|value| value.is_ok_and(|lib| lib == *snapshot))
+}
 fn run(app: &mut JanusApp, once: bool, cx: &App) -> Result<(), ()> {
+    if let Some(ws) = app.toolbox.automation.as_mut()
+        && !ws.saved_library_current()
+    {
+        ws.refresh_saved_library();
+        return Err(());
+    }
     let ws = app.toolbox.automation.as_ref().ok_or(())?;
     let key = ws.key.ok_or(())?;
     let needs_rx = !once
@@ -1711,6 +1749,48 @@ fn binding_buttons(ws: &Workspace, k: usize, i: usize, en: bool, cx: &mut Ctx<'_
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cached_project_cannot_launch_stale_rules_after_a_b_a_root_switch() {
+        use janus_services::automation_plans::{Library, Rule};
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let mut draft = Library::default();
+        draft.rules.push(Rule {
+            id: "a".into(),
+            mode: "text".into(),
+            pattern: "PING".into(),
+            reply: b"PONG".to_vec(),
+            enabled: true,
+            ..Default::default()
+        });
+        draft.save_workspace(a.path()).unwrap();
+        Library::default().save_workspace(b.path()).unwrap();
+        assert!(super::saved_library_current(Some(a.path()), &draft));
+        let mut externally_edited = draft.clone();
+        externally_edited.rules[0].enabled = false;
+        externally_edited.save_workspace(a.path()).unwrap();
+        assert!(!super::saved_library_current(Some(a.path()), &draft));
+        assert!(
+            super::saved_library(Some(b.path()))
+                .unwrap()
+                .unwrap()
+                .rules
+                .is_empty()
+        );
+        let refreshed = super::saved_library(Some(a.path())).unwrap().unwrap();
+        assert!(!refreshed.rules[0].enabled);
+        Library::default().save_workspace(a.path()).unwrap();
+        assert!(
+            super::saved_library(Some(a.path()))
+                .unwrap()
+                .unwrap()
+                .rules
+                .is_empty()
+        );
+        assert!(!super::saved_library_current(Some(a.path()), &refreshed));
+        assert!(super::saved_library_current(None, &draft));
+    }
+
     #[test]
     fn seeding_uses_editable_records_and_never_overwrites_user_ids() {
         use janus_services::automation_plans::{Command, Library};

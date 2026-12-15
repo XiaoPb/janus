@@ -102,6 +102,9 @@ impl Editor {
             output: vec![],
         }
     }
+    pub(super) fn reset_grant(&mut self) {
+        self.grant = Grant::default();
+    }
     pub(super) fn is_dirty(&self, lib: &Library, cx: &App) -> bool {
         let n = self.name.read(cx).value();
         let s = self.source.read(cx).value();
@@ -433,6 +436,15 @@ fn parse_parameters(text: &str, options: &mut Options) -> Result<(), ()> {
 }
 fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
     let Some(path) = worker_path() else { return };
+    if action == Action::Live
+        && let Some(ws) = app.toolbox.automation.as_mut()
+        && !ws.saved_library_current()
+    {
+        ws.refresh_saved_library();
+        ws.notice = Some(("无法启动", "Could not start"));
+        cx.notify();
+        return;
+    }
     let Some(ws) = app.toolbox.automation.as_ref() else {
         return;
     };
