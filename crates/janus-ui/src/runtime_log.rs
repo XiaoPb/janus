@@ -301,16 +301,17 @@ fn worker(log: &Runtime, rx: &mpsc::Receiver<Option<Entry>>) {
             && let Some(file) = &mut sink
         {
             let dropped = log.dropped.swap(0, Relaxed);
+            let local_time = local_timestamp(entry.time, jiff::tz::TimeZone::system());
             let result = (|| {
                 if dropped > 0 && config.level.allows(Level::Warn) {
                     file.write(&format!(
                         "{}\tWarn\tqueue_dropped\t{}\n",
-                        entry.time, dropped
+                        local_time, dropped
                     ))?;
                 }
                 file.write(&format!(
                     "{}\t{}\t{}\t{}\n",
-                    entry.time,
+                    local_time,
                     entry.level.label(),
                     entry.code,
                     entry.detail
@@ -326,6 +327,12 @@ fn worker(log: &Runtime, rx: &mpsc::Receiver<Option<Entry>>) {
             break;
         }
     }
+}
+
+fn local_timestamp(time: jiff::Timestamp, zone: jiff::tz::TimeZone) -> String {
+    time.to_zoned(zone)
+        .strftime("%Y-%m-%dT%H:%M:%S%.3f%:z")
+        .to_string()
 }
 
 fn set_status(log: &Runtime, generation: u64, failed: bool) {
@@ -350,7 +357,10 @@ impl Segmented {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let prefix = format!("janus-{}-{nonce}", std::process::id());
+        let local = jiff::Zoned::now()
+            .strftime("%Y%m%d-%H%M%S-%3f%z")
+            .to_string();
+        let prefix = format!("janus-{local}-{}-{nonce}", std::process::id());
         let file = Self::create(root, &prefix, 0)?;
         Ok(Self {
             root: root.to_owned(),
@@ -393,6 +403,19 @@ impl Segmented {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn runtime_timestamp_applies_the_local_offset_to_each_event() {
+        let event: jiff::Timestamp = "2026-12-15T20:01:02.345Z".parse().unwrap();
+        assert_eq!(
+            local_timestamp(event, jiff::tz::offset(8).to_time_zone()),
+            "2026-12-16T04:01:02.345+08:00"
+        );
+        assert_eq!(
+            local_timestamp(event, jiff::tz::offset(-5).to_time_zone()),
+            "2026-12-15T15:01:02.345-05:00"
+        );
+    }
+
     #[test]
     fn default_level_filters_verbose_events_and_off_filters_all() {
         assert!(Level::default().allows(Level::Info));
