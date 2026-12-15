@@ -98,6 +98,8 @@ pub enum ToolCategory {
 
 ### 3.1 OTA 升级
 
+> 本节是早期构想（包括格式、插件接口和验证方式），实际接入与生产边界以 [OTA 接入与页面布局计划](32-ota-integration-plan.md) 为准。
+
 - **职责**：把旧 Tauri 前端中的 OTA 流程下沉到 L2，支持 Nordic SMP、Goodix 等协议。
 - **入口**：`OtaTool`。
 - **关键参数**：
