@@ -129,7 +129,12 @@ mod profile;
 #[path = "workspace.rs"]
 mod workspace;
 
+#[path = "sidebar.rs"]
+mod sidebar;
+pub(crate) use sidebar::{applied_protocol_name, protocol_sidebar};
+
 pub(super) struct Editor {
+    sidebars: std::collections::HashMap<u64, sidebar::Draft>,
     revision: u64,
     declaration: Option<declaration::Draft>,
     show_declaration: bool,
@@ -166,6 +171,7 @@ impl Editor {
         };
         Self {
             revision: 0,
+            sidebars: Default::default(),
             declaration: None,
             show_declaration: false,
             desk: workspace::Desk::default(),
@@ -271,6 +277,7 @@ impl ProtocolPanel {
     pub(crate) fn retire_live(&mut self, id: u64) {
         self.live.desk.disconnect(id);
         self.live.applied.remove(&id);
+        self.live.sidebars.remove(&id);
         if self.live.target.is_some_and(|b| b.device_id == id) {
             self.live.invalidate();
             self.live.field = None;
@@ -312,108 +319,136 @@ impl JanusApp {
         }
         let e = &mut self.protocol_panel.live;
         e.invalidate();
+        let request = BindingRequest {
+            id: e.id,
+            pattern: e.pattern.read(cx).value().to_string(),
+            mapping: e.mapping.read(cx).value().to_string(),
+            paths: e.ble_paths(&self.service, b),
+            declaration: e.declaration.as_ref(),
+        };
+        let result = request.bind(&mut self.service, b, reset);
+        match result {
+            Err(err) => e.feedback = Some(err),
+            Ok(next) => {
+                self.finish_protocol_binding(next, reset, None, window, cx);
+            }
+        }
+    }
+    fn finish_protocol_binding(
+        &mut self,
+        next: StreamBinding,
+        reset: bool,
+        sidebar: Option<(String, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let e = &mut self.protocol_panel.live;
+        e.sidebars.remove(&next.device_id);
+        e.desk.disconnect(next.device_id);
+        if sidebar.is_none()
+            || e.target
+                .is_some_and(|target| target.device_id == next.device_id)
+        {
+            e.target = Some(next);
+            e.id = next.protocol.id;
+            e.field = None;
+            if reset {
+                e.choose(next.protocol.id, window, cx);
+            }
+            e.feedback = Some(wf(self.language, "已应用", "Applied").to_owned());
+        }
+        let from_sidebar = sidebar.is_some();
+        let (pattern, mapping) = sidebar.unwrap_or_else(|| {
+            (
+                e.pattern.read(cx).value().to_string(),
+                e.mapping.read(cx).value().to_string(),
+            )
+        });
+        e.applied.insert(next.device_id, (next, pattern, mapping));
+        if from_sidebar && e.target == Some(next) {
+            e.gatt = None;
+            e.choose(next.protocol.id, window, cx);
+        }
+        if let Some(v) = self.views.get_mut(&next.device_id) {
+            v.plot_generation = next.generation;
+            v.channels.clear();
+            v.latest_plot = None;
+            v.plot_samples = 0;
+            v.plot_points.clear();
+        }
+
+        if !reset {
+            workspace::open_after_binding(self, next, window, cx);
+        }
+    }
+}
+struct BindingRequest<'a> {
+    id: &'static str,
+    pattern: String,
+    mapping: String,
+    paths: Option<[janus_services::ble::Path; 2]>,
+    declaration: Option<&'a declaration::Draft>,
+}
+impl BindingRequest<'_> {
+    fn bind(
+        &self,
+        service: &mut janus_services::AppService,
+        b: StreamBinding,
+        reset: bool,
+    ) -> Result<StreamBinding, String> {
         let cfg = if reset {
             config("plain-text", "", "")
         } else {
-            e.draft(cx)
+            config(self.id, &self.pattern, &self.mapping)
         };
-        let result = if !reset && b.transport == janus_services::TransportType::BleNative {
-            (|| -> Result<StreamBinding, String> {
-                let paths = e
-                    .ble_paths(&self.service, b)
-                    .ok_or_else(|| "Missing BLE route".to_string())?;
-                if e.id == "json-lines" {
-                    let Rule::Json { pointer, channel } = simple_schema::parse(
-                        e.id,
-                        &e.pattern.read(cx).value(),
-                        &e.mapping.read(cx).value(),
+        if !reset && b.transport == janus_services::TransportType::BleNative {
+            let paths = self.paths.ok_or_else(|| "Missing BLE route".to_string())?;
+            if self.id == "json-lines" {
+                let Rule::Json { pointer, channel } =
+                    simple_schema::parse(self.id, &self.pattern, &self.mapping)
+                        .map_err(|err| err.to_string())?
+                else {
+                    return Err("Invalid JSON mapping".into());
+                };
+                service
+                    .bind_ble_protocol(
+                        b,
+                        paths,
+                        ProtocolConfig {
+                            id: self.id.into(),
+                            version: 1,
+                            line: None,
+                        },
+                        Some(janus_services::NumericMapping {
+                            pointer: &pointer,
+                            channel: &channel,
+                        }),
+                        None,
                     )
-                    .map_err(|err| err.to_string())?
-                    else {
-                        return Err("Invalid JSON mapping".into());
-                    };
-                    self.service
-                        .bind_ble_protocol(
-                            b,
-                            paths,
-                            ProtocolConfig {
-                                id: e.id.into(),
-                                version: 1,
-                                line: None,
-                            },
-                            Some(janus_services::NumericMapping {
-                                pointer: &pointer,
-                                channel: &channel,
-                            }),
-                            None,
-                        )
-                        .map_err(|err| err.to_string())
-                } else {
-                    let yaml = e
-                        .declaration
-                        .as_ref()
-                        .map(|d| d.profile.declaration.as_str());
-                    self.service
-                        .bind_ble_protocol(b, paths, cfg?, None, yaml)
-                        .map_err(|err| err.to_string())
-                }
-            })()
-        } else if !reset && simple_schema::builtin(e.id).is_some() {
-            bind_simple(
-                &mut self.service,
-                b,
-                e.id,
-                &e.pattern.read(cx).value(),
-                &e.mapping.read(cx).value(),
-            )
+                    .map_err(|err| err.to_string())
+            } else {
+                let yaml = self.declaration.map(|d| d.profile.declaration.as_str());
+                service
+                    .bind_ble_protocol(b, paths, cfg?, None, yaml)
+                    .map_err(|err| err.to_string())
+            }
+        } else if !reset && simple_schema::builtin(self.id).is_some() {
+            bind_simple(service, b, self.id, &self.pattern, &self.mapping)
         } else {
             cfg.and_then(|cfg| {
-                if !reset && let Some(d) = &e.declaration {
+                if !reset && let Some(d) = self.declaration {
                     if d.profile.protocol != cfg.id {
                         return Err("Protocol mismatch".into());
                     }
-                    self.service
+                    service
                         .bind_profile(b, &d.profile.declaration)
                         .map_err(|err| err.to_string())
                 } else {
-                    self.service
+                    service
                         .bind_protocol_config(b, cfg)
                         .map_err(|e| e.to_string())
                 }
             })
-        };
-        match result {
-            Err(err) => e.feedback = Some(err),
-            Ok(next) => {
-                e.desk.disconnect(b.device_id);
-                e.target = Some(next);
-                e.id = next.protocol.id;
-                if reset {
-                    e.choose(next.protocol.id, window, cx);
-                    e.declaration = None;
-                    e.show_declaration = false;
-                }
-                e.field = None;
-                e.applied.insert(
-                    b.device_id,
-                    (
-                        next,
-                        e.pattern.read(cx).value().to_string(),
-                        e.mapping.read(cx).value().to_string(),
-                    ),
-                );
-                if let Some(v) = self.views.get_mut(&b.device_id) {
-                    v.plot_generation = next.generation;
-                    v.channels.clear();
-                    v.latest_plot = None;
-                    v.plot_samples = 0;
-                    v.plot_points.clear();
-                }
-                e.feedback = Some(wf(self.language, "已应用", "Applied").to_owned());
-                if !reset {
-                    workspace::open_after_binding(self, next, window, cx);
-                }
-            }
         }
     }
 }
@@ -448,6 +483,30 @@ fn labeled(label: &'static str, control: impl gpui_kit::IntoElement, t: Tokens) 
         .child(control)
 }
 
+fn protocol_choices(app: &JanusApp) -> Vec<(&'static str, &'static str)> {
+    let w = |zh, en| wf(app.language, zh, en);
+    [
+        ("plain-text", w("纯文本", "Plain text")),
+        ("line-delimited", w("分隔符", "Delimited")),
+        ("line-regex", w("正则表达式", "Regular expression")),
+        ("json-lines", "JSON Lines"),
+        ("wave-text", w("波形文本", "Wave Text")),
+        ("wave-regex", w("波形正则", "Wave Regex")),
+        ("justfloat", "JustFloat"),
+        ("wave-binary", w("二进制波形", "Wave Binary")),
+        ("gh-uprotocol", "GH µProtocol"),
+        ("gh-rpc", "GH RPC"),
+        ("rpc", "RPC"),
+    ]
+    .into_iter()
+    .filter(|(id, _)| {
+        app.service
+            .protocol_catalog()
+            .iter()
+            .any(|d| d.id == *id && d.version == 1)
+    })
+    .collect()
+}
 pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
     let lang = app.language;
     let w = |zh, en| wf(lang, zh, en);
@@ -501,28 +560,10 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
         protocol,
         protocol,
         Some(e.id),
-        [
-            ("plain-text", w("纯文本", "Plain text")),
-            ("line-delimited", w("分隔符", "Delimited")),
-            ("line-regex", w("正则表达式", "Regular expression")),
-            ("json-lines", "JSON Lines"),
-            ("wave-text", w("波形文本", "Wave Text")),
-            ("wave-regex", w("波形正则", "Wave Regex")),
-            ("justfloat", "JustFloat"),
-            ("wave-binary", w("二进制波形", "Wave Binary")),
-            ("gh-uprotocol", "GH µProtocol"),
-            ("gh-rpc", "GH RPC"),
-            ("rpc", "RPC"),
-        ]
-        .into_iter()
-        .filter(|(id, _)| {
-            app.service
-                .protocol_catalog()
-                .iter()
-                .any(|d| d.id == *id && d.version == 1)
-        })
-        .map(|(id, label)| (id, label.to_owned()))
-        .collect(),
+        protocol_choices(app)
+            .into_iter()
+            .map(|(id, label)| (id, label.to_owned()))
+            .collect(),
         |app, id, w, cx| app.protocol_panel.live.choose(id, w, cx),
         cx,
     );
@@ -560,64 +601,8 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
         );
     if let Some(b) = active
         && let Some(paths) = e.ble_paths(&app.service, b)
-        && let Some(key) = app.service.session_key(b.device_id)
     {
-        let channels = app.service.ble_channels(key);
-        let mut routes = row().flex_wrap();
-        for (index, label) in [
-            w("接收 UUID · RX", "RX · Notify UUID"),
-            w("发送 UUID · TX", "TX · Write UUID"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let options = channels
-                .iter()
-                .filter(|c| {
-                    if index == 0 {
-                        c.notify
-                    } else {
-                        c.write || c.write_without_response
-                    }
-                })
-                .map(|c| {
-                    let mut label = uuid_text(c.path.characteristic);
-                    if channels.iter().any(|other| {
-                        other.path != c.path && other.path.characteristic == c.path.characteristic
-                    }) {
-                        label = format!("{label} · {}", uuid_text(c.path.service));
-                    }
-                    (c.path, label)
-                })
-                .collect();
-            let picker = crate::pages::choice::searchable_select(
-                format!("protocol-gatt-{}-{index}", b.device_id),
-                label,
-                label,
-                Some(paths[index]),
-                options,
-                move |app, path, _, cx| {
-                    if !app.binding_open(b) || app.protocol_panel.live.target != Some(b) {
-                        return;
-                    }
-                    let e = &mut app.protocol_panel.live;
-                    if let Some(mut draft) = e.ble_paths(&app.service, b) {
-                        draft[index] = path;
-                        e.gatt = Some((b, draft));
-                        e.invalidate();
-                        cx.notify();
-                    }
-                },
-                cx,
-            );
-            routes = routes.child(
-                stack()
-                    .min_w_0()
-                    .flex_1()
-                    .child(hint(label, t))
-                    .child(picker),
-            );
-        }
+        let routes = route_controls(app, b, paths, false, t, cx);
         card = card.child(routes);
     }
     if let Some(form) = simple_schema::builtin(e.id) {
@@ -1028,4 +1013,79 @@ fn uuid_text(id: u128) -> String {
             &raw[20..]
         )
     }
+}
+
+fn route_controls(
+    app: &JanusApp,
+    b: StreamBinding,
+    paths: [janus_services::ble::Path; 2],
+    sidebar: bool,
+    t: Tokens,
+    cx: &mut Context<JanusApp>,
+) -> Div {
+    let Some(key) = app.service.session_key(b.device_id) else {
+        return div();
+    };
+    let channels = app.service.ble_channels(key);
+    let w = |zh, en| wf(app.language, zh, en);
+    let mut routes = if sidebar { stack() } else { row().flex_wrap() };
+    for (index, label) in [
+        w("接收 UUID · RX", "RX · Notify UUID"),
+        w("发送 UUID · TX", "TX · Write UUID"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let options = channels
+            .iter()
+            .filter(|c| {
+                if index == 0 {
+                    c.notify
+                } else {
+                    c.write || c.write_without_response
+                }
+            })
+            .map(|c| {
+                let mut label = uuid_text(c.path.characteristic);
+                if channels.iter().any(|other| {
+                    other.path != c.path && other.path.characteristic == c.path.characteristic
+                }) {
+                    label = format!("{label} · {}", uuid_text(c.path.service));
+                }
+                (c.path, label)
+            })
+            .collect();
+        let picker = crate::pages::choice::searchable_select(
+            format!("protocol-gatt-{sidebar}-{}-{index}", b.device_id),
+            label,
+            label,
+            Some(paths[index]),
+            options,
+            move |app, path, window, cx| {
+                if sidebar {
+                    sidebar::change_route(app, b, index, path, window, cx);
+                    return;
+                }
+                if !app.binding_open(b) || app.protocol_panel.live.target != Some(b) {
+                    return;
+                }
+                let e = &mut app.protocol_panel.live;
+                if let Some(mut draft) = e.ble_paths(&app.service, b) {
+                    draft[index] = path;
+                    e.gatt = Some((b, draft));
+                    e.invalidate();
+                    cx.notify();
+                }
+            },
+            cx,
+        );
+        routes = routes.child(
+            stack()
+                .min_w_0()
+                .flex_1()
+                .child(hint(label, t))
+                .child(picker),
+        );
+    }
+    routes
 }
