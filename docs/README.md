@@ -8,6 +8,7 @@
 | 产品与交互 | [PRD](prd/PRD.md)、[UI 与原型](design_prototype/ui.md)、[视觉规范](design_prototype/visual-system.md)、[MCP 设计](design_prototype/mcp.md)、[MCP 策略示例](examples/mcp-policy.example.json) |
 | 设计边界 | [分层架构](02-architecture.md)、[传输](03-transport.md)、[协议](04-protocol.md)、[应用服务](05-services.md)、[UI 框架](06-ui-framework.md)、[多语言](08-i18n.md)、[绘图](09-chart.md)、[工具箱](10-tools.md) |
 | OTA 接入计划 | [双协议接入、页面布局与分期验收](32-ota-integration-plan.md) |
+| 存储与运行日志 | [统一根目录、日志等级、迁移和验证边界](33-unified-storage-and-runtime-logging.md) |
 | 当前通讯实现与验收 | [统一 L0 会话与真实端点记录](l0-sessions.md)。按条区分服务测试、实际通讯和界面验证 |
 | 执行与 UI 验收 | [总计划](../tasks/plan.md)、[任务清单](../tasks/todo.md)、[执行进度](../tasks/execution/implementation-progress.md)、[UI 验收](14-ui-acceptance.md)、[实现边界](15-ui-implementation.md)、[原型差异队列](16-ui-parity-queue.md) |
 | 主题与组件 | [主题执行](17-theme-system-execution.md)、[Tabler Icons](18-tabler-icons.md)、[工具栏审查](18-toolbar-layout-audit.md)、[原生表单](19-native-form-controls.md)、[GPUI Kit 组件审查](20-gpui-kit-component-audit.md) |
