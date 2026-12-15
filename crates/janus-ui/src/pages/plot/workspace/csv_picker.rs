@@ -29,6 +29,26 @@ pub(crate) enum Filter {
     Text,
     Smp,
     Goodix,
+    Json,
+    Lua,
+}
+impl Filter {
+    fn types(
+        self,
+    ) -> (
+        windows::core::PCWSTR,
+        windows::core::PCWSTR,
+        windows::core::PCWSTR,
+    ) {
+        match self {
+            Filter::Json => (w!("JSON (*.json)"), w!("*.json"), w!("json")),
+            Filter::Lua => (w!("Lua (*.lua)"), w!("*.lua"), w!("lua")),
+            Filter::Csv => (CSV_TYPES[0].pszName, CSV_TYPES[0].pszSpec, w!("csv")),
+            Filter::Text => (w!("TXT (*.txt)"), w!("*.txt"), w!("txt")),
+            Filter::Smp => (w!("SMP (*.zip)"), w!("*.zip"), w!("zip")),
+            Filter::Goodix => (w!("Goodix (*.bin;*.zip)"), w!("*.bin;*.zip"), w!("bin")),
+        }
+    }
 }
 pub(crate) fn pick(window: &Window, filter: Filter) -> oneshot::Receiver<Selection> {
     let (tx, rx) = oneshot::channel();
@@ -72,12 +92,7 @@ fn with_file_dialog<T>(
                 | FOS_FORCEFILESYSTEM
                 | FOS_NOCHANGEDIR,
         )?;
-        let (name, spec, ext) = match filter {
-            Filter::Csv => (CSV_TYPES[0].pszName, CSV_TYPES[0].pszSpec, w!("csv")),
-            Filter::Text => (w!("TXT (*.txt)"), w!("*.txt"), w!("txt")),
-            Filter::Smp => (w!("SMP (*.zip)"), w!("*.zip"), w!("zip")),
-            Filter::Goodix => (w!("Goodix (*.bin;*.zip)"), w!("*.bin;*.zip"), w!("bin")),
-        };
+        let (name, spec, ext) = filter.types();
         dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
             pszName: name,
             pszSpec: spec,
@@ -111,6 +126,20 @@ fn show(owner: isize, filter: Filter) -> Selection {
 mod tests {
     use super::*;
 
+    #[test]
+    fn automation_filters_match_only_the_intended_suffix() {
+        for (kind, pattern, extension) in [
+            (Filter::Json, "*.json", "json"),
+            (Filter::Lua, "*.lua", "lua"),
+        ] {
+            let (_, spec, ext) = kind.types();
+            // SAFETY: Both strings are static and NUL-terminated by w!.
+            unsafe {
+                assert_eq!(spec.to_string().unwrap(), pattern);
+                assert_eq!(ext.to_string().unwrap(), extension);
+            }
+        }
+    }
     #[test]
     #[ignore = "requires Windows Shell, does not open a dialog"]
     fn native_dialog_configures_csv_as_the_only_type() {

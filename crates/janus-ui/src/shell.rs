@@ -309,7 +309,10 @@ impl JanusApp {
         div()
             .id(("workspace", self.route as usize))
             .size_full()
-            .overflow_y_scroll()
+            .when(
+                self.route != Route::Tools || !self.toolbox.automation_open(),
+                |node| node.overflow_y_scroll(),
+            )
             .p(crate::ui::design::text_space::MD)
             .child(content)
             .into_any_element()

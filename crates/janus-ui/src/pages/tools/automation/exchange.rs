@@ -59,7 +59,18 @@ fn merge(base: &Library, mut incoming: Library, replace: bool) -> Result<(Librar
     Ok((lib, conflicts))
 }
 
-fn import(cx: &mut Ctx<'_>) {
+fn import(_w: &Window, cx: &mut Ctx<'_>) {
+    #[cfg(windows)]
+    let picker = crate::pages::file_picker::pick(_w, crate::pages::file_picker::Filter::Json);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let picker = async {
+        let path = rfd::AsyncFileDialog::new()
+            .add_filter("JSON", &["json"])
+            .pick_file()
+            .await;
+        Ok::<_, ()>(Ok::<_, ()>(path.map(|x| vec![x.path().to_path_buf()])))
+    };
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let picker = cx.prompt_for_paths(PathPromptOptions {
         files: true,
         directories: false,
@@ -195,7 +206,7 @@ pub(super) fn controls(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
                 .outline()
                 .label(tr(en, "导入", "Import"))
                 .disabled(ws.file.is_none())
-                .on_click(cx.listener(|_, _, _, cx| import(cx))),
+                .on_click(cx.listener(|_, _, w, cx| import(w, cx))),
         )
         .child(
             regular_button(Button::new("auto-export"))

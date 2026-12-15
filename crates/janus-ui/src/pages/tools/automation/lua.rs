@@ -92,6 +92,17 @@ fn import_script(app: &mut JanusApp, w: &mut Window, cx: &mut Context<JanusApp>)
         return;
     };
     let before = ws.lua.source.read(cx).value().to_string();
+    #[cfg(windows)]
+    let picker = crate::pages::file_picker::pick(w, crate::pages::file_picker::Filter::Lua);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let picker = async {
+        let path = rfd::AsyncFileDialog::new()
+            .add_filter("Lua", &["lua"])
+            .pick_file()
+            .await;
+        Ok::<_, ()>(Ok::<_, ()>(path.map(|x| vec![x.path().to_path_buf()])))
+    };
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let picker = cx.prompt_for_paths(PathPromptOptions {
         files: true,
         directories: false,
@@ -651,8 +662,58 @@ pub(super) fn view(
     page
 }
 
+const PING_PREVIEW: &str = r#"local message = janus.read_line(1000)
+if message == "PING" or message == "PING\n" or message == "PING\r\n" then janus.result("reply", "PONG") end"#;
+pub(super) fn has_draft(editor: &Editor, cx: &App) -> bool {
+    !editor.source.read(cx).value().is_empty()
+        || !editor.name.read(cx).value().is_empty()
+        || !editor.sample.read(cx).value().is_empty()
+        || !editor.parameters.read(cx).value().is_empty()
+}
+pub(super) fn example(editor: &mut Editor, w: &mut Window, cx: &mut Context<JanusApp>) {
+    editor.load(
+        Script {
+            name: "PING/PONG".into(),
+            source: PING_PREVIEW.into(),
+            ..Default::default()
+        },
+        w,
+        cx,
+    );
+    editor
+        .sample
+        .update(cx, |f, cx| f.set_value("PING\n", w, cx));
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "requires a built Lua worker; set JANUS_TEST_LUA_WORKER"]
+    fn builtin_ping_preview_normalizes_line_and_never_transmits() {
+        let worker = std::path::PathBuf::from(std::env::var_os("JANUS_TEST_LUA_WORKER").unwrap());
+        for sample in [b"PING\n".as_slice(), b"PING\r\n".as_slice()] {
+            let mut host = janus_automation_lua::Preview {
+                rx: sample.iter().copied().collect(),
+                ..Default::default()
+            };
+            let opts = janus_automation_lua::Options {
+                read: true,
+                write: true,
+                ..Default::default()
+            };
+            let out = janus_automation_lua::run(
+                &worker,
+                super::PING_PREVIEW,
+                &opts,
+                &std::sync::atomic::AtomicBool::new(false),
+                &mut host,
+            )
+            .unwrap();
+            assert_eq!(out.results.get("reply"), Some(&serde_json::json!("PONG")));
+            assert!(host.tx.is_empty());
+        }
+    }
+
     use super::{Options, parse_parameters};
     #[test]
     fn typed_lua_input() {

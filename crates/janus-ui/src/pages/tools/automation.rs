@@ -170,6 +170,7 @@ pub(super) struct Workspace {
     dirty: bool,
     library: Library,
     import: Option<(Library, usize)>,
+    pending_example: Option<usize>,
     file: Option<PathBuf>,
     steps: Vec<Step>,
     selected: Option<usize>,
@@ -228,6 +229,7 @@ impl Workspace {
             immediate: false,
             dirty: false,
             import: None,
+            pending_example: None,
             library: lib.ok().flatten().unwrap_or_default(),
             file,
             steps: vec![],
@@ -396,7 +398,7 @@ impl Workspace {
                     revision: 1,
                     name: c.name.clone(),
                     group: c.group.clone(),
-                    enabled: true,
+                    enabled: false,
                     mode,
                     pattern,
                     reply: payload()?,
@@ -630,7 +632,7 @@ fn start_button(once: bool, disabled: bool, en: bool, cx: &mut Ctx<'_>) -> Butto
             cx.notify()
         }))
 }
-fn toolbar(ctx: &PageContext<'_>, ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
+fn toolbar(ctx: &PageContext<'_>, ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> (Div, Div) {
     let devices = crate::Route::ALL
         .into_iter()
         .filter(|x| x.is_device())
@@ -638,21 +640,26 @@ fn toolbar(ctx: &PageContext<'_>, ws: &Workspace, en: bool, cx: &mut Ctx<'_>) ->
         .filter_map(|(id, label)| Some((ctx.service.session_key(id)?, label)))
         .collect();
     let target = tr(en, "设备", "Device");
-    let mut row = line().child(div().min_w(px(MS)).flex_1().child(select(
-        "auto-target",
-        target,
-        target,
-        ws.key,
-        devices,
-        |app, key, _, cx| {
-            let ws = app.toolbox.automation.as_mut().unwrap();
-            ws.key = Some(key);
-            ws.rx = None;
-            ws.notice = None;
-            cx.notify()
-        },
-        cx,
-    )));
+    let selector = div()
+        .w(px(MS + control::FORM * 2.))
+        .min_w_0()
+        .flex_shrink_1()
+        .child(select(
+            "auto-target",
+            target,
+            target,
+            ws.key,
+            devices,
+            |app, key, _, cx| {
+                let ws = app.toolbox.automation.as_mut().unwrap();
+                ws.key = Some(key);
+                ws.rx = None;
+                ws.notice = None;
+                cx.notify()
+            },
+            cx,
+        ));
+    let mut row = line();
     let routes = ws.key.and_then(|k| ctx.devices_ui.automation_routes(k, cx));
     let mut rx_ready = false;
     if let Some((req, options)) = &routes {
@@ -739,7 +746,7 @@ fn toolbar(ctx: &PageContext<'_>, ws: &Workspace, en: bool, cx: &mut Ctx<'_>) ->
         };
         buttons = buttons.child(start_button(false, routes.is_none() || unavailable, en, cx));
     }
-    row.child(buttons)
+    (selector, row.child(buttons))
 }
 
 fn directory(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
@@ -962,15 +969,119 @@ fn sequence(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
             .child(action("seq", tr(en, "保存序列", "Save sequence"), cx)),
     )
 }
+fn example(ws: &mut Workspace, which: usize, w: &mut Window, cx: &mut Ctx<'_>) {
+    let (name, body, eol) = match which {
+        0 => ("AT", "AT", "CRLF"),
+        1 => ("AT+GMR", "AT+GMR", "CRLF"),
+        2 => ("*IDN?", "*IDN?", "LF"),
+        _ => ("PING/PONG", "PONG", "LF"),
+    };
+    ws.load_cmd(
+        Command {
+            name: name.into(),
+            body: body.into(),
+            eol: eol.into(),
+            ..Default::default()
+        },
+        w,
+        cx,
+    );
+    if ws.section == 2 {
+        ws.choice[4] = 0;
+        for (i, value) in [
+            (PATTERN, "PING"),
+            (SAMPLE, "PING"),
+            (TIME, "0"),
+            (COOL, "1000"),
+            (LIMIT, "1"),
+        ] {
+            ws.f[i].update(cx, |f, cx| f.set_value(value, w, cx));
+        }
+    }
+    ws.preview = None;
+    ws.notice = None;
+}
+fn examples(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
+    let section = ws.section;
+    let mut row = line();
+    let examples: &[(usize, &str)] = match section {
+        0 => &[(0, "AT")],
+        1 => &[(0, "AT"), (1, "AT+GMR"), (2, "*IDN?")],
+        2 => &[(3, "PING/PONG")],
+        _ => &[(4, "PING/PONG")],
+    };
+    if let Some(i) = ws.pending_example {
+        return row
+            .child(
+                regular_button(Button::new("auto-example-cancel"))
+                    .outline()
+                    .label(tr(en, "取消", "Cancel"))
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.toolbox.automation.as_mut().unwrap().pending_example = None;
+                        cx.notify()
+                    })),
+            )
+            .child(
+                regular_button(Button::new("auto-example-replace"))
+                    .outline()
+                    .label(tr(en, "替换草稿", "Replace draft"))
+                    .on_click(cx.listener(move |app, _, w, cx| {
+                        let ws = app.toolbox.automation.as_mut().unwrap();
+                        ws.pending_example = None;
+                        apply_example(ws, i, w, cx);
+                        cx.notify()
+                    })),
+            );
+    }
+    for &(i, label) in examples {
+        row = row.child(
+            regular_button(Button::new(("auto-example", i)))
+                .outline()
+                .label(label)
+                .tooltip(tr(en, "载入示例草稿", "Load example draft"))
+                .on_click(cx.listener(move |app, _, w, cx| {
+                    let ws = app.toolbox.automation.as_mut().unwrap();
+                    if ws.dirty || (i == 4 && lua::has_draft(&ws.lua, cx)) {
+                        ws.pending_example = Some(i);
+                    } else {
+                        apply_example(ws, i, w, cx);
+                    }
+                    cx.notify()
+                })),
+        );
+    }
+    row
+}
+fn apply_example(ws: &mut Workspace, i: usize, w: &mut Window, cx: &mut Ctx<'_>) {
+    if i == 4 {
+        lua::example(&mut ws.lua, w, cx);
+        ws.dirty = true;
+    } else {
+        example(ws, i, w, cx);
+    }
+}
 pub(super) fn view(ctx: &PageContext<'_>, area: f32, t: Tokens, en: bool, cx: &mut Ctx<'_>) -> Div {
     let ws = ctx.toolbox.automation.as_ref().unwrap();
     let grid = Grid::new(area, Columns::Twelve);
-    let wide = grid.span(3) >= MS + control::FORM * 2.;
-    let mut nav = if wide { col() } else { line() };
+    let wide = grid.span(4) >= MS + control::FORM;
+    let compact = area < control::FORM * 20.;
+    let mut nav = div()
+        .flex()
+        .items_center()
+        .gap(px(space::SM))
+        .flex_shrink_0();
     for (i, title) in [
         tr(en, "定时发送", "Timer"),
-        tr(en, "命令与序列", "Commands & sequences"),
-        tr(en, "自动回复", "Auto-reply"),
+        if compact {
+            tr(en, "序列", "Sequence")
+        } else {
+            tr(en, "命令与序列", "Commands & sequences")
+        },
+        if compact {
+            tr(en, "回复", "Reply")
+        } else {
+            tr(en, "自动回复", "Auto-reply")
+        },
         "Lua",
     ]
     .into_iter()
@@ -989,38 +1100,41 @@ pub(super) fn view(ctx: &PageContext<'_>, area: f32, t: Tokens, en: bool, cx: &m
             .on_click(cx.listener(move |app, _, _, cx| {
                 let ws = app.toolbox.automation.as_mut().unwrap();
                 ws.section = i;
+                ws.pending_example = None;
                 ws.notice = None;
                 ws.preview = None;
                 cx.notify()
             })),
         );
     }
-    let top = toolbar(ctx, ws, en, cx);
-    let page = col().child(top);
+    let (target, top) = toolbar(ctx, ws, en, cx);
+    let page = col().size_full().min_h_0().child(
+        div()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(space::SM))
+            .child(target)
+            .child(nav),
+    );
     let layout = |content: Div| {
-        if wide {
-            page.child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(grid.gutter()))
-                    .child(div().w(px(grid.span(3))).child(nav))
-                    .child(content.flex_1()),
-            )
-        } else {
-            page.child(nav).child(content)
-        }
+        page.child(
+            div()
+                .id(("automation-section", ws.section))
+                .min_h_0()
+                .flex_1()
+                .overflow_y_scroll()
+                .child(col().child(top).child(content)),
+        )
     };
     if ws.section == 3 {
-        return layout(lua::view(
-            ctx,
-            if wide { grid.span(9) } else { area },
-            t,
-            en,
-            cx,
-        ));
+        return layout(
+            col()
+                .child(examples(ws, en, cx))
+                .child(lua::view(ctx, area, t, en, cx)),
+        );
     }
-    let mut body = col();
+    let mut body = col().child(examples(ws, en, cx));
     if ws.section != 0 {
         body = body.child(
             line()

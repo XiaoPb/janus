@@ -185,6 +185,10 @@ impl Toolbox {
         self.mode = self.modes_by_tool.get(&tool).copied().unwrap_or(mode);
     }
 
+    pub(crate) fn automation_open(&self) -> bool {
+        self.active == Automation
+    }
+
     pub(crate) fn record_picker_open(&self) -> bool {
         self.active == Record && self.record_selecting
     }
