@@ -45,7 +45,7 @@ Windows 回环验收仅使用 127.0.0.1 的临时 TCP 夹具，覆盖同会话�
 
 ## 内置文件、绑定与快捷菜单
 
-顶部选择会话与四项功能，运行和发送靠最右。下方独立滚动。「内置文件」可只读查看随应用附带的命令库与规则 JSON，以及 Lua 源码；不覆盖草稿，不自动保存、执行或启用。
+顶部选择会话与四项功能，运行和发送靠最右。下方独立滚动。新建库直接包含可编辑的默认命令和规则。已有库可在对应卡片点「导入默认项」补充；同 ID 或同组同名条目保留原样。默认规则关闭，默认条目不绑定设备，也不会自动运行。Lua 模板选择器直接载入可编辑草稿。
 
 内置命令参见 [Espressif 基础 AT 指令](https://docs.espressif.com/projects/esp-at/en/latest/esp32/AT_Command_Set/Basic_AT_Commands.html) 和 [Keysight 编程指南](https://docs.keysight.com/kkbopen/files/589741815/647187753/1/1617894796000/1000_series_prog_guide.pdf#page=61)。新建规则默认关闭。
 

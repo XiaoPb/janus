@@ -93,4 +93,4 @@ cargo build --locked --release -p janus-automation-lua --features worker --bin j
 
 ## 内置脚本
 
-在「内置文件」中只读查阅 PING/PONG、参数和二进制示例。查看不会覆盖草稿或运行代码。保存用户脚本后，可绑定选定设备；切换设备不会转移绑定。真实运行仍须明确授权当前会话和路由。Windows、Linux 和 macOS 的脚本导入过滤 .lua。
+在编辑器卡片的「脚本模板」选择 PING/PONG、参数或二进制示例，源码立即载入编辑框。切回「原草稿」可找回原先未保存内容。选择不会运行脚本或修改已保存版本。保存用户脚本后，可绑定选定设备；切换设备不会转移绑定。真实运行仍须明确授权当前会话和路由。Windows、Linux 和 macOS 的脚本导入过滤 .lua。
