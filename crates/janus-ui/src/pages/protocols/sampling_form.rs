@@ -55,6 +55,51 @@ pub(super) fn draft(
         _ => Err(invalid()),
     }
 }
+pub(super) fn guidance(
+    row: &CommandRow,
+    applied: Option<(u8, u32)>,
+    draft: Option<(u8, u32)>,
+    start: u32,
+    rejected: bool,
+    en: bool,
+) -> String {
+    let Some((mode, mask)) = applied else {
+        return tr(
+            en,
+            "启动前请在工作模式勾选全部所需功能并点「设置」。设置会重置采样。",
+            "Select all required functions in Work mode and click Set before starting. Set resets sampling.",
+        );
+    };
+    let name = row.controls[0]
+        .options
+        .iter()
+        .find(|o| o.value == u32::from(mode))
+        .map(|o| tr(en, &o.label, &o.label_en))
+        .unwrap_or_else(|| mode.to_string());
+    let label = tr(en, "上次确认", "Last confirmed");
+    let summary = |bits| function_picker::summary("gh-uprotocol", bits, en);
+    let mut text = format!("{label}: {name} · {}", summary(mask));
+    let missing = start & !mask;
+    if missing != 0 {
+        let list = summary(missing);
+        text.push_str(&tr(
+            en,
+            &format!("。请将 {list} 加入工作模式并点「设置」，再启动。"),
+            &format!(". Include {list} in Work mode and click Set before starting."),
+        ));
+    } else if rejected {
+        text.push_str(&tr(
+            en,
+            "。启动被拒绝，请检查设备工作模式和所选功能。",
+            ". Start rejected. Check the device mode and selected functions.",
+        ));
+    } else if draft != applied {
+        text.push_str(&tr(en, "。当前选择尚未应用。", ". Selection not applied."));
+    }
+    text.push_str(&tr(en, " 设置会重置采样。", " Set resets sampling."));
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,6 +114,14 @@ mod tests {
                 .find(|r| r.id == name)
                 .unwrap()
         };
+        let mode = row("work_mode");
+        let msg =
+            |mask, start, rejected| guidance(mode, mask, Some((1, 67)), start, rejected, true);
+        assert!(msg(None, 64, false).contains("Set before starting"));
+        assert!(msg(Some((1, 3)), 64, false).contains("SPO2"));
+        assert!(msg(Some((1, 3)), 2, false).contains("Selection not applied"));
+        assert!(msg(Some((1, 67)), 64, true).contains("Start rejected"));
+        assert!(!msg(Some((1, 67)), 64, false).contains("not applied"));
         let mut q = Queries::default();
         q.functions.insert("start.func_mask".into(), vec![1, 6]);
         q.functions.insert("start.slot_en".into(), vec![0, 7]);

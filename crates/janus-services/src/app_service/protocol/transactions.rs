@@ -70,6 +70,7 @@ struct Pending {
     route: String,
     started: Instant,
     sampling_change: Option<Option<u32>>,
+    mode_change: Option<(u8, u32)>,
     factory_change: Option<bool>,
     rpc_config_change: Option<Option<usize>>,
     request: TypedRequest,
@@ -108,6 +109,7 @@ pub(in crate::app_service) struct Transactions {
     pending: Option<Pending>,
     blocked: bool,
     gh3220_running: Option<u32>,
+    gh3220_mode: Option<(u8, u32)>,
     factory_active: bool,
     factory_ready: Option<Instant>,
     rpc_config_count: Option<usize>,
@@ -126,6 +128,7 @@ impl Transactions {
         self.cancel();
         self.pending = None;
         self.gh3220_running = None;
+        self.gh3220_mode = None;
         self.factory_active = false;
         self.factory_ready = None;
         // Rebind invalidates the local workflow, not the device's partially
@@ -258,6 +261,12 @@ impl Transactions {
                 if let Some(next) = p.rpc_config_change {
                     self.rpc_config_count = next;
                 }
+                // The SDK replaces the full registration mask and clears
+                // both opened and target masks on a successful 0x10.
+                if let Some(mode) = p.mode_change {
+                    self.gh3220_mode = Some(mode);
+                    self.gh3220_running = None;
+                }
                 if let Some(next) = p.sampling_change {
                     self.gh3220_running = next;
                 }
@@ -298,6 +307,17 @@ impl AppService {
                 .session_key(binding.device_id)
                 .and_then(|key| self.live_session(key))
                 .is_some_and(|s| s.state == TransportState::Open)
+    }
+
+    /// Last acknowledged 0x10 in this binding, not a device readback.
+    pub fn gh3220_acknowledged_mode(&self, binding: StreamBinding) -> Option<(u8, u32)> {
+        if !self.can_prepare_gh3220(binding) {
+            return None;
+        }
+        self.protocol_history(binding)
+            .ok()?
+            .transactions
+            .gh3220_mode
     }
 
     pub fn gh3220_started_mask(&self, binding: StreamBinding) -> Option<u32> {
@@ -550,6 +570,10 @@ impl AppService {
             session: ticket.session,
             route: ticket.route,
             started,
+            mode_change: match ticket.gh3220 {
+                Some(Gh3220Command::WorkMode { mode, mask }) => Some((mode, mask)),
+                _ => None,
+            },
             sampling_change: match ticket.gh3220 {
                 Some(Gh3220Command::Start { mask, .. }) => {
                     Some(Some(tx.gh3220_running.unwrap_or_default() | mask))
@@ -714,6 +738,49 @@ mod protocol_transaction {
         assert_eq!(app.typed_status(b).unwrap().value, Some(vec![42]));
         assert_eq!(app.devices_stats(b.device_id).unwrap().1, 6);
     }
+    #[test]
+    fn mode_ack_replaces_registration_and_clears_opened_functions_only_on_success() {
+        use Gh3220Command::{Start, WorkMode};
+        let (mut app, b, mut peer) = connect("gh-uprotocol");
+        assert_eq!(app.gh3220_acknowledged_mode(b), None);
+        for (command, opcode, status, mode, running) in [
+            (WorkMode { mode: 1, mask: 3 }, 0x10, 0, (1, 3), None),
+            (
+                Start {
+                    mask: 2,
+                    slot_en: 0,
+                },
+                0x0c,
+                0,
+                (1, 3),
+                Some(2),
+            ),
+            (WorkMode { mode: 1, mask: 67 }, 0x10, 1, (1, 3), Some(2)),
+            (WorkMode { mode: 1, mask: 67 }, 0x10, 0, (1, 67), None),
+        ] {
+            app.checked_stream(b).unwrap().history.last_command = None;
+            let old = app.gh3220_acknowledged_mode(b);
+            let ticket = app.prepare_gh3220(b, &command).unwrap();
+            app.submit_typed(ticket.clone()).unwrap();
+            let mut received = vec![0; ticket.bytes().len()];
+            peer.read_exact(&mut received).unwrap();
+            assert_eq!(received, ticket.bytes());
+            assert_eq!(app.gh3220_acknowledged_mode(b), old);
+            peer.write_all(&janus_protocols::gh3220::encode_command(opcode, &[status]).unwrap())
+                .unwrap();
+            wait(&mut app, |app| {
+                app.typed_status(b).unwrap().phase
+                    == if status == 0 {
+                        TypedPhase::Matched
+                    } else {
+                        TypedPhase::Rejected
+                    }
+            });
+            assert_eq!(app.gh3220_acknowledged_mode(b), Some(mode));
+            assert_eq!(app.gh3220_started_mask(b), running);
+        }
+    }
+
     #[test]
     fn active_binding_allows_external_stop_and_tracks_only_acknowledged_masks() {
         use Gh3220Command::{Start, Stop};
