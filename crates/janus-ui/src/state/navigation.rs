@@ -49,7 +49,7 @@ pub struct Rail {
 impl Default for Rail {
     fn default() -> Self {
         Self {
-            compact: false,
+            compact: true,
             drag: None,
             fitted: fitted_width(
                 shell::RAIL_LABEL_WIDTH_FALLBACK,
@@ -201,9 +201,19 @@ impl Tabs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rail_starts_in_icon_only_mode() {
+        let mut rail = Rail::default();
+        assert!(rail.compact);
+        assert_eq!(rail.width(), COMPACT_WIDTH);
+        rail.toggle();
+        assert_eq!(rail.width(), rail.intrinsic_width());
+    }
     #[test]
     fn rail_recovers_width_and_maintains_alignment() {
         let mut r = Rail::default();
+        r.toggle();
         assert_eq!(r.width(), r.intrinsic_width());
         r.resize(359.);
         assert_eq!(r.width(), r.intrinsic_width() * 2.);
@@ -221,6 +231,7 @@ mod tests {
     #[test]
     fn divider_ignores_click_jitter_then_tracks_relative_motion() {
         let mut rail = Rail::default();
+        rail.toggle();
         rail.resize(220.);
         rail.start_resize(218., false);
         for x in [218., 217., 221., 215.] {
@@ -246,6 +257,7 @@ mod tests {
     #[test]
     fn double_click_releases_drag_and_tracks_future_label_widths() {
         let mut rail = Rail::default();
+        rail.toggle();
         rail.start_resize(132., false);
         assert!(rail.resizing());
         rail.resize(220.);
@@ -281,6 +293,7 @@ mod tests {
         assert_eq!(fitted_width(56., 42.), 126.);
         assert_eq!(fitted_width(104.5, 70.), 173.);
         let mut rail = Rail::default();
+        rail.toggle();
         rail.resize(155.);
         rail.fitted = 183.;
         assert_eq!(rail.width(), 183.);
