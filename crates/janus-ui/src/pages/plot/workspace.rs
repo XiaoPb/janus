@@ -612,7 +612,7 @@ impl PlotWorkspace {
     pub fn reopen(&mut self, path: PathBuf, window: &Window, cx: &mut Cx<'_>) {
         self.select_tab(0);
         self.entry = SourcePage::Csv;
-        self.load(Some(path), window, cx)
+        self.load(Some(path), true, window, cx)
     }
     pub(crate) fn show_sources(&mut self) {
         if self.pending {
@@ -699,6 +699,9 @@ impl PlotWorkspace {
         };
         if let Some((_, doc)) = self.csv.documents.get_mut(&id) {
             self.defaults.apply(doc);
+            if self.draft_path.is_some() {
+                doc.charts = csv_open::charts(&doc.data);
+            }
             doc.is_example = self.draft_path.is_none()
                 && self.file.header
                 && self.file.skip == "2"
@@ -722,15 +725,31 @@ impl PlotWorkspace {
         if let Some(issue) = &self.preview.error {
             return Err(csv_status(issue, true));
         }
-        if self.preview.ready.is_some() {
-            self.commit_csv_preview()
-                .map_err(|issue| csv_status(&issue, true))?;
-        }
         let (_, doc) = self
             .csv
             .documents
             .get(&self.active)
             .ok_or("CSV tab did not open")?;
+        if self.csv.documents.len() == 1
+            && let Ok(expected) = std::env::var("JANUS_SMOKE_CSV_LINES")
+        {
+            let actual = doc
+                .charts
+                .iter()
+                .map(|chart| {
+                    chart
+                        .lines
+                        .iter()
+                        .map(|line| doc.data.names[line.col].as_str())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .collect::<Vec<_>>()
+                .join(";");
+            if actual != expected {
+                return Err("CSV chart grouping mismatch".into());
+            }
+        }
         Ok(Some([
             self.active,
             self.csv.documents.len(),
@@ -739,9 +758,9 @@ impl PlotWorkspace {
         ]))
     }
     fn preview(&mut self, window: &Window, cx: &mut Cx<'_>) {
-        self.load(None, window, cx)
+        self.load(None, false, window, cx)
     }
-    fn load(&mut self, recent: Option<PathBuf>, window: &Window, cx: &mut Cx<'_>) {
+    fn load(&mut self, recent: Option<PathBuf>, apply: bool, window: &Window, cx: &mut Cx<'_>) {
         self.invalidate();
         let token = self.preview.revision;
         let mut request = match if recent.is_some() {
@@ -758,6 +777,11 @@ impl PlotWorkspace {
                 return;
             }
         };
+        let reload_path = if apply && recent.is_none() {
+            self.draft_path.clone()
+        } else {
+            None
+        };
         self.pending = true;
         cx.spawn_in(window, async move |this, cx| {
             let task = cx.background_spawn(async move {
@@ -767,7 +791,13 @@ impl PlotWorkspace {
                     let result = csv_open::prepare(&mut request);
                     (Some(path), (result, None))
                 } else {
-                    (None, parse_preview(&request))
+                    let parsed = if let Some(path) = reload_path {
+                        request.raw = janus_services::read_plot_csv(&path)?;
+                        (csv_open::parse_selected(&mut request), None)
+                    } else {
+                        parse_preview(&request)
+                    };
+                    (None, parsed)
                 };
                 Ok::<_, String>((request, loaded, result))
             });
@@ -804,6 +834,12 @@ impl PlotWorkspace {
                             w.draft_path = Some(title);
                         }
                         w.preview.resolve(token, parsed);
+                        if apply
+                            && w.preview.ready.is_some()
+                            && let Err(error) = w.commit_csv_preview()
+                        {
+                            w.preview.error = Some(error);
+                        }
                     }
                     Err(err) => w.preview.resolve(token, Err(CsvIssue::Message(err))),
                 }
@@ -1635,13 +1671,14 @@ fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, mock: bool, cx: &mut Cx<'
                     ))
                     .child(button(
                         "preview",
-                        if en {
-                            "Validate & preview"
-                        } else {
-                            "校验并预览"
+                        match (w.draft_path.is_some(), en) {
+                            (true, true) => "Reload",
+                            (true, false) => "重载",
+                            (false, true) => "Validate & preview",
+                            (false, false) => "校验并预览",
                         },
                         cx,
-                        |w, win, cx| w.preview(win, cx),
+                        |w, win, cx| w.load(None, w.draft_path.is_some(), win, cx),
                     )),
             );
         if w.pending {

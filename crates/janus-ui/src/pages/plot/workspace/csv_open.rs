@@ -1,94 +1,171 @@
 use super::{CsvIssue, Dataset, Import, records};
 
-// Only the initial file-open path may recognize a logger preamble.
-pub(super) fn prepare(file: &mut Import) -> Result<Dataset, CsvIssue> {
-    let original = match file.parse() {
-        Ok(data) => return Ok(data),
-        Err(
-            e @ (CsvIssue::Width { line: 2, .. }
-            | CsvIssue::Header(1, _)
-            | CsvIssue::InvalidQuote(1)),
-        ) => e,
-        Err(e) => return Err(e),
-    };
-    if !file.header || file.skip.trim() != "0" || !logger_prefix(&file.raw) {
-        return Err(original);
-    }
+const PRESETS: [(&[&str], &str); 3] = [
+    (&["ch", "ipd", "rawdata"], "0123"),
+    (&["acc", ""], "xyz"),
+    (&["algo", "algoresult"], "0123"),
+];
 
-    let previous = std::mem::replace(&mut file.skip, "1".into());
+fn normalized(name: &str) -> String {
+    name.trim().to_ascii_lowercase().replace(['-', '_'], "")
+}
+
+fn matches_signal(name: &str, prefix: &str, suffix: char) -> bool {
+    name.strip_prefix(prefix)
+        .and_then(|value| value.strip_prefix(suffix))
+        .is_some_and(|tail| {
+            !tail.starts_with(|c: char| {
+                c.is_ascii_digit() || (prefix.is_empty() && c.is_ascii_alphabetic())
+            })
+        })
+}
+
+fn known_signal(name: &str) -> bool {
+    let name = normalized(name);
+    PRESETS.iter().any(|(prefixes, suffixes)| {
+        prefixes.iter().any(|prefix| {
+            suffixes
+                .chars()
+                .any(|suffix| matches_signal(&name, prefix, suffix))
+        })
+    })
+}
+
+// Never skip past a plausible table or hunt beyond the first five physical lines.
+fn header(raw: &str) -> Option<usize> {
+    let mut key_width = None;
+    for (i, line) in raw
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .take(5)
+        .enumerate()
+    {
+        let line = line.trim();
+        if line.starts_with('{') {
+            let info =
+                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(line).ok()?;
+            if info.is_empty() || info.keys().any(|key| key.trim().is_empty()) {
+                return None;
+            }
+            continue;
+        }
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (_, cells) = records(line, 1).ok()?.pop()?;
+        if cells.iter().all(|s| {
+            s.split_once([':', '='])
+                .is_some_and(|(k, v)| k.chars().any(char::is_alphabetic) && !v.trim().is_empty())
+        }) {
+            key_width = Some(cells.len());
+            continue;
+        }
+        let has_signal = cells.iter().any(|s| known_signal(s));
+        if key_width == Some(cells.len()) && !has_signal {
+            return None;
+        }
+        if cells.len() == 1 && !has_signal && cells[0].chars().any(char::is_alphabetic) {
+            continue;
+        }
+        if cells
+            .iter()
+            .all(|s| !s.trim().is_empty() && s.trim().parse::<f64>().is_err())
+        {
+            return Some(i);
+        }
+        break;
+    }
+    None
+}
+
+pub(super) fn prepare(file: &mut Import) -> Result<Dataset, CsvIssue> {
+    if !file.header {
+        return file.parse();
+    }
+    let original = file.skip.clone();
+    let detected = header(&file.raw);
+    file.skip = detected.unwrap_or(0).to_string();
+    if detected.is_none()
+        && file
+            .raw
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .next()
+            .is_some_and(|line| {
+                records(line, 1).is_ok_and(|rows| {
+                    rows.first().is_some_and(|(_, cells)| {
+                        cells.iter().all(|s| s.trim().parse::<f64>().is_ok())
+                    })
+                })
+            })
+    {
+        file.header = false;
+    }
+    let result = parse_selected(file);
+    if result.is_err() && file.time_column.is_some() {
+        file.skip = original;
+    }
+    result
+}
+
+pub(super) fn parse_selected(file: &mut Import) -> Result<Dataset, CsvIssue> {
     let result = file.parse();
     if result.is_ok() {
         return result;
     }
     if file.auto_time
         && file.time_column.is_none()
-        && file.rate.trim().is_empty()
         && matches!(
             &result,
             Err(CsvIssue::InvalidNumber(..) | CsvIssue::TimeOrder(..))
         )
     {
-        // Device counters are not necessarily seconds. Retain the column as data.
+        // Large millisecond counters and unordered timestamps aren't a seconds axis.
         file.auto_time = false;
         if let Ok(data) = file.parse() {
             return Ok(data);
         }
         file.auto_time = true;
     }
-    file.skip = previous;
     result
 }
 
-fn logger_prefix(raw: &str) -> bool {
-    let mut lines = raw.trim_start_matches('\u{feff}').lines();
-    let Some(info) = lines.next().and_then(metadata) else {
-        return false;
-    };
-    let mut row = || {
-        let mut rows = records(lines.next()?, 1).ok()?;
-        rows.pop().map(|(_, cells)| cells)
-    };
-    let Some(header) = row() else {
-        return false;
-    };
-    header.len() >= 2
-        && match info {
-            Preamble::Json => true,
-            Preamble::KeyValue(width) => width >= 2 && width != header.len(),
+pub(super) fn charts(data: &Dataset) -> Vec<super::Chart> {
+    let names: Vec<_> = data.names.iter().map(|name| normalized(name)).collect();
+    let nonzero: Vec<_> = data
+        .values
+        .iter()
+        .map(|v| v.iter().flatten().any(|n| n.is_finite() && *n != 0.))
+        .collect();
+    let mut known = false;
+    let mut charts = vec![];
+    for (slot, (prefixes, suffixes)) in PRESETS.into_iter().enumerate() {
+        let mut cols = Vec::new();
+        for suffix in suffixes.chars() {
+            let found = prefixes.iter().find_map(|p| {
+                names.iter().enumerate().find_map(|(index, name)| {
+                    if !matches_signal(name, p, suffix) {
+                        return None;
+                    }
+                    known = true;
+                    nonzero[index].then_some(index)
+                })
+            });
+            if let Some(index) = found {
+                cols.push(index);
+            }
         }
-        && header
-            .iter()
-            .all(|name| !name.trim().is_empty() && name.trim().parse::<f64>().is_err())
-        && (0..2).all(|_| {
-            row().is_some_and(|cells| {
-                cells.len() == header.len()
-                    && cells
-                        .iter()
-                        .all(|cell| cell.trim().parse::<f64>().is_ok_and(f64::is_finite))
-            })
-        })
-}
-
-enum Preamble {
-    Json,
-    KeyValue(usize),
-}
-fn metadata(line: &str) -> Option<Preamble> {
-    if line.trim_start().starts_with('{') {
-        let object =
-            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(line).ok()?;
-        return (!object.is_empty() && object.keys().all(|k| !k.trim().is_empty()))
-            .then_some(Preamble::Json);
+        if !cols.is_empty() {
+            charts.push(super::Chart::new(data, cols.into_iter()).numbered(slot + 1));
+        }
     }
-    let mut rows = records(line, 1).ok()?;
-    let (_, info) = rows.pop()?;
-    info.iter()
-        .all(|cell| {
-            cell.split_once(':').is_some_and(|(key, value)| {
-                key.chars().any(char::is_alphabetic) && !value.trim().is_empty()
-            })
-        })
-        .then_some(Preamble::KeyValue(info.len()))
+    if !known {
+        let ordinary: Vec<_> = (0..names.len()).filter(|&i| nonzero[i]).take(8).collect();
+        for (index, cols) in ordinary.chunks(4).enumerate() {
+            charts.push(super::Chart::new(data, cols.iter().copied()).numbered(index + 1));
+        }
+    }
+    charts
 }
 
 #[cfg(test)]
@@ -153,5 +230,64 @@ mod tests {
         assert_eq!(data.x, [1_000_000_000, 2_000_000_000]);
         assert_eq!(data.names, ["a", "b"]);
         assert!(file.auto_time);
+    }
+}
+
+#[cfg(test)]
+mod defaults_tests {
+    use super::*;
+    #[test]
+    fn logger_grouping_uses_whole_columns_and_keeps_zeros_available() {
+        let mut file=Import::picked("{\"name\":\"test\"}\nTimeStamp,CH1,CH10,raw_data-0,IpD_2,acc_y,X,ACC-Z,Algo_Result-3(percent),Algo0\n1786412142000,0,1,0,0,0,1,0,5,0\n1786412141999,0,1,-1,2,3,0,4,1,0".into());
+        let d = prepare(&mut file).unwrap();
+        assert_eq!(file.skip, "1");
+        assert_eq!(d.names.len(), 10);
+        let groups: Vec<Vec<_>> = charts(&d)
+            .iter()
+            .map(|c| c.lines.iter().map(|l| l.col).collect())
+            .collect();
+        assert_eq!(groups, [vec![3, 4], vec![6, 5, 7], vec![8]]);
+    }
+    #[test]
+    fn invalid_metadata_is_not_skipped_and_headerless_keeps_first_row() {
+        let mut broken = Import::picked("{\"invalid\":\nCH0,CH1\n1,2\n3,4".into());
+        assert!(prepare(&mut broken).is_err());
+        let mut simple = Import::picked("a\n3\n4".into());
+        assert_eq!(
+            prepare(&mut simple).unwrap().values[0],
+            [Some(3.), Some(4.)]
+        );
+        let mut headerless = Import::picked("\u{feff}1,2\n3,4".into());
+        assert_eq!(prepare(&mut headerless).unwrap().x, [0, 1]);
+    }
+    #[test]
+    fn matching_width_metadata_and_single_signal_headers_are_recognized() {
+        for raw in ["Device:demo,Rate:25\nCH0,CH1\n1,2\n3,4", "#meta\nCH0\n1\n2"] {
+            let mut file = Import::picked(raw.into());
+            let data = prepare(&mut file).unwrap();
+            assert_eq!(file.skip, "1");
+            assert_eq!(data.names[0], "CH0");
+            assert_eq!(
+                data.values[0],
+                [Some(1.), Some(if data.names.len() == 1 { 2. } else { 3. })]
+            );
+        }
+    }
+
+    #[test]
+    fn fifth_line_header_only_and_no_frame_fallback() {
+        let mut file =
+            Import::picked("Device\nInfo\nA\nB\nFRAME_ID,CH0,Algo1\n4,0,0\n5,0,0".into());
+        let d = prepare(&mut file).unwrap();
+        assert!(charts(&d).is_empty());
+        assert_eq!(file.skip, "4");
+        file.raw.insert_str(0, "Extra\n");
+        assert!(prepare(&mut file).is_err());
+        file.skip = "5".into();
+        assert!(file.parse().is_ok());
+        file.raw =
+            "Extra\nDevice\nInfo\nA\nB\nTimeStamp,CH0\n1786412142000,1\n1786412141999,2".into();
+        assert_eq!(parse_selected(&mut file).unwrap().x, [0, 1]);
+        assert_eq!(file.skip, "5");
     }
 }
