@@ -3849,6 +3849,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "embed-resource",
+ "futures-channel",
  "gpui-kit",
  "image",
  "janus-services",

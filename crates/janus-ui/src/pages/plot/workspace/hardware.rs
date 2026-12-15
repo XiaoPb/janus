@@ -312,9 +312,6 @@ impl JanusApp {
             doc.latest();
             b.seen = series.samples();
             w.live = Some(doc);
-            if w.active == 0 && w.entry != SourcePage::Csv {
-                w.select_tab(LIVE_TAB);
-            }
         }
     }
 
@@ -338,48 +335,17 @@ impl JanusApp {
         }
         let t = self.ui_tokens();
         let en = self.language == janus_services::Language::English;
-        let mut content = card(t).gap_3().child(
-            toolbar()
-                .child(open_csv_button(en, cx))
-                .child(manage(en, cx)),
-        );
-        for binding in self.service.protocol_bindings() {
-            if binding.protocol.id == "gh-uprotocol" {
-                content = content.child(self.function_buttons(binding, en, cx));
-            }
-        }
-        if let Some(b) = &w.uart {
-            if let Some(feed) = &b.feed {
-                return div()
-                    .size_full()
-                    .p_3()
-                    .child(content.child(format!(
-                        "{} · {} · {}",
-                        b.port, feed.binding.protocol.name, b.name
-                    )))
-                    .into_any_element();
-            }
-            content = content.child(
-                toolbar()
-                    .child(b.port.clone())
-                    .child(selector(b, en, cx))
-                    .child(
-                        Button::new("uart-plot-open")
-                            .small()
-                            .primary()
-                            .label(if en { "Open plot" } else { "打开绘图" })
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                if let Some(b) = &mut app.plot_workspace.uart {
-                                    b.closed = false;
-                                }
-                                app.sync_uart_plot();
-                                app.plot_workspace.select_tab(LIVE_TAB);
-                                cx.notify();
-                            })),
-                    ),
-            );
-        }
-        div().size_full().p_3().child(content).into_any_element()
+        div()
+            .id("plot-source-cards")
+            .size_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .child(csv_source_card(t, en, cx))
+            .child(source_devices::panel(self, t, en, cx))
+            .into_any_element()
     }
 }
 
@@ -391,7 +357,7 @@ pub(super) fn manage(en: bool, cx: &mut Cx<'_>) -> Button {
             "选择协议数据源"
         })
         .on_click(cx.listener(|app, _, _, cx| {
-            app.goto(crate::Route::Protocols);
+            app.plot_workspace.show_sources();
             cx.notify();
         }))
 }

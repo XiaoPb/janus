@@ -16,7 +16,7 @@ fn same(a: &GhGroup, b: &GhGroup) -> bool {
 fn format_matches(a: &GhGroup, b: &GhGroup) -> bool {
     a.channel_mask == b.channel_mask && a.revision == b.revision
 }
-fn title(g: &GhGroup, en: bool) -> String {
+pub(super) fn title(g: &GhGroup, en: bool) -> String {
     g.name
         .map(str::to_owned)
         .unwrap_or_else(|| format!("{} {}", if en { "Function" } else { "功能" }, g.function_id))
@@ -32,7 +32,7 @@ pub(super) struct FunctionTab {
     first: Option<(std::time::Instant, u64)>,
 }
 const MAX_SAMPLES: usize = 2048;
-const MAX_TABS: usize = 16;
+pub(super) const MAX_TABS: usize = 16;
 
 fn empty(g: &GhGroup) -> Dataset {
     let names = g.columns();
@@ -276,7 +276,7 @@ impl FunctionTab {
 }
 
 impl PlotWorkspace {
-    fn function_id(&self, g: &GhGroup) -> Option<usize> {
+    pub(super) fn function_id(&self, g: &GhGroup) -> Option<usize> {
         self.functions
             .iter()
             .find(|(_, f)| same(&f.group, g))
@@ -305,15 +305,23 @@ impl JanusApp {
         let Ok(groups) = self.service.gh_groups(b) else {
             return;
         };
+        let groups = groups
+            .into_iter()
+            .filter(|g| desired.is_none_or(|v| same(v, g)))
+            .collect();
+        self.open_plot_groups(b, groups);
+    }
+
+    pub(super) fn open_plot_groups(&mut self, b: StreamBinding, groups: Vec<GhGroup>) {
+        if !self.binding_open(b) || groups.iter().any(|g| g.binding != b) {
+            return;
+        }
         let device_name = crate::pages::protocols::targets(self)
             .into_iter()
             .find_map(|(binding, name)| (binding == b).then_some(name))
             .unwrap_or_default();
         let mut focus = None;
         for g in groups {
-            if desired.is_some_and(|v| !same(v, &g)) {
-                continue;
-            }
             let w = &mut self.plot_workspace;
             let id = w.function_id(&g).or_else(|| {
                 let batch = self.service.gh_records(&g, 0).ok()?;

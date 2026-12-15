@@ -9,8 +9,7 @@ use crate::{
 };
 use gpui_kit::{
     AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement,
-    Styled, Window,
+    KeyDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
     base::input::{InputEvent, InputState},
     component::{
         Sizable, Size,
@@ -25,6 +24,8 @@ use std::{cell::Cell, collections::BTreeMap, rc::Rc, time::Duration};
 mod add_chart;
 mod choices;
 mod csv_open;
+#[cfg(windows)]
+mod csv_picker;
 mod first_frame;
 mod fixed;
 mod functions;
@@ -32,6 +33,7 @@ mod grid;
 mod hardware;
 mod parity;
 mod protocol_source;
+mod source_devices;
 type Cx<'a> = Context<'a, JanusApp>;
 use std::path::PathBuf;
 enum Export {
@@ -592,7 +594,7 @@ impl PlotWorkspace {
         if control == 2 {
             self.file.header = !self.file.header;
         }
-        self.preview(false, window, cx);
+        self.preview(window, cx);
         if control < 2 {
             let target = if control == 1 {
                 &self.skip
@@ -610,12 +612,61 @@ impl PlotWorkspace {
     pub fn reopen(&mut self, path: PathBuf, window: &Window, cx: &mut Cx<'_>) {
         self.select_tab(0);
         self.entry = SourcePage::Csv;
-        self.load(false, Some(path), window, cx)
+        self.load(Some(path), window, cx)
+    }
+    pub(crate) fn show_sources(&mut self) {
+        if self.pending {
+            self.invalidate();
+        }
+        self.first_frame = None;
+        self.entry = SourcePage::Choose;
+        self.select_tab(0);
     }
     pub(crate) fn choose_csv(&mut self, window: &Window, cx: &mut Cx<'_>) {
-        self.select_tab(0);
-        self.entry = SourcePage::Csv;
-        self.preview(true, window, cx);
+        if self.pending {
+            return;
+        }
+        let token = self.preview.revision;
+        let anchor = (self.active, self.entry);
+        #[cfg(windows)]
+        let picker = csv_picker::pick(window);
+        #[cfg(not(windows))]
+        let picker = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        self.pending = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let selection = picker.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                let w = &mut app.plot_workspace;
+                if w.preview.revision != token {
+                    return;
+                }
+                w.pending = false;
+                if app.route != crate::Route::Plot || (w.active, w.entry) != anchor {
+                    return;
+                }
+                match selection {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.into_iter().next() {
+                            w.reopen(path, window, cx);
+                        }
+                    }
+                    Ok(Ok(None)) => {}
+                    _ => {
+                        w.select_tab(0);
+                        w.entry = SourcePage::Csv;
+                        w.invalidate();
+                        w.preview.error = Some("无法打开文件选择器".into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
     fn open_csv_tab(&self, path: &std::path::Path) -> Option<usize> {
         self.origins.iter().find_map(|(&id, present)| {
@@ -687,13 +738,13 @@ impl PlotWorkspace {
             doc.data.names.len(),
         ]))
     }
-    fn preview(&mut self, pick: bool, window: &Window, cx: &mut Cx<'_>) {
-        self.load(pick, None, window, cx)
+    fn preview(&mut self, window: &Window, cx: &mut Cx<'_>) {
+        self.load(None, window, cx)
     }
-    fn load(&mut self, pick: bool, recent: Option<PathBuf>, window: &Window, cx: &mut Cx<'_>) {
+    fn load(&mut self, recent: Option<PathBuf>, window: &Window, cx: &mut Cx<'_>) {
         self.invalidate();
         let token = self.preview.revision;
-        let mut request = match if pick || recent.is_some() {
+        let mut request = match if recent.is_some() {
             let mut picked = Import::picked(String::new());
             picked.header = self.defaults.header;
             picked.skip = self.defaults.skip.to_string();
@@ -707,40 +758,10 @@ impl PlotWorkspace {
                 return;
             }
         };
-        let picker = pick.then(|| {
-            cx.prompt_for_paths(PathPromptOptions {
-                files: true,
-                directories: false,
-                multiple: false,
-                prompt: None,
-            })
-        });
         self.pending = true;
         cx.spawn_in(window, async move |this, cx| {
-            let selection = if let Some(receiver) = picker {
-                match receiver.await {
-                    Ok(Ok(Some(paths))) => paths.into_iter().next().ok_or("未选择 CSV"),
-                    Ok(Ok(None)) => {
-                        let _ = this.update_in(cx, |app, _, cx| {
-                            let w = &mut app.plot_workspace;
-                            if w.preview.revision == token {
-                                w.pending = false;
-                                if let Some(id) = w.last_document {
-                                    w.select_tab(id);
-                                }
-                                cx.notify();
-                            }
-                        });
-                        return;
-                    }
-                    _ => Err("无法打开文件选择器"),
-                }
-                .map(Some)
-            } else {
-                Ok(recent)
-            };
             let task = cx.background_spawn(async move {
-                let (loaded, result) = if let Some(path) = selection.map_err(String::from)? {
+                let (loaded, result) = if let Some(path) = recent {
                     request.raw = janus_services::read_plot_csv(&path)?;
                     let path = std::fs::canonicalize(&path).unwrap_or(path);
                     let result = csv_open::prepare(&mut request);
@@ -1254,13 +1275,7 @@ fn source_header(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> gpu
                 "source-back",
                 if en { "← Sources" } else { "← 数据源" },
                 cx,
-                |w, _, _| {
-                    if w.pending {
-                        w.invalidate();
-                    }
-                    w.first_frame = None;
-                    w.entry = SourcePage::Choose;
-                },
+                |w, _, _| w.show_sources(),
             )
             .ghost(),
         );
@@ -1282,112 +1297,34 @@ fn source_header(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> gpu
     bar
 }
 fn choose_sources(t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
-    let mut cards = div().flex().w_full().gap_3();
-    for (i, icon, title, hint) in [
-        (
-            0,
-            IconId::OpenFolder,
-            if en { "Import CSV" } else { "导入 CSV" },
-            if en {
-                "Skip metadata, preview rows and select numeric channels."
-            } else {
-                "跳过元信息行，预览字段并选择通道。"
-            },
-        ),
-        (
-            1,
-            IconId::Protocols,
-            if en {
-                "Read protocol data"
-            } else {
-                "读取协议数据"
-            },
-            if en {
-                "Plot decoded fields from a bound endpoint."
-            } else {
-                "选择已绑定协议的端口，绘制解析后的字段。"
-            },
-        ),
-    ] {
-        let open = move |w: &mut PlotWorkspace| {
-            w.entry = if i == 0 {
-                SourcePage::Csv
-            } else {
-                w.source_target = protocol_source::initial_target(&w.sources);
-                SourcePage::Protocol
-            };
-        };
-        cards = cards.child(
-            div()
-                .id(format!("source-choice-{i}"))
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .p_4()
-                .gap_3()
-                .rounded_lg()
-                .border_1()
-                .border_color(rgb(t.line))
-                .bg(rgb(t.surface))
-                .cursor_pointer()
-                .aria_label(title)
-                .tab_index(0)
-                .hover(move |a| a.bg(rgb(t.surface_hover)).border_color(rgb(t.accent)))
-                .focus(move |a| a.border_color(rgb(t.accent)))
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    open(&mut app.plot_workspace);
-                    cx.notify()
-                }))
-                .on_key_down(cx.listener(move |app, e: &KeyDownEvent, _, cx| {
-                    if matches!(e.keystroke.key.as_str(), "enter" | "space") {
-                        open(&mut app.plot_workspace);
-                        cx.notify();
-                        cx.stop_propagation()
-                    }
-                }))
-                .child(Icon::new(icon).size(px(28.)).text_color(rgb(t.accent)))
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-                .child(div().text_sm().text_color(rgb(t.ink_muted)).child(hint)),
-        );
-    }
     div()
         .flex()
         .flex_col()
-        .items_center()
-        .gap_4()
-        .mt(px(58.))
-        .mx_auto()
         .w_full()
-        .max_w(px(730.))
-        .px_4()
+        .gap_3()
+        .child(csv_source_card(t, en, cx))
         .child(
-            div()
-                .text_lg()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(if en {
-                    "Choose a data source"
-                } else {
-                    "选择绘图数据源"
-                }),
-        )
-        .child(cards)
-        .child(
-            button(
-                "open-demo",
-                if en {
-                    "View example waveforms →"
-                } else {
-                    "查看示例波形 →"
-                },
-                cx,
-                |w, _, _| w.open_example(),
-            )
-            .ghost(),
+            card(t).child(
+                row().child(
+                    button(
+                        "protocol-source",
+                        if en {
+                            "Select protocol source"
+                        } else {
+                            "选择协议数据源"
+                        },
+                        cx,
+                        |w, _, _| {
+                            w.source_target = protocol_source::initial_target(&w.sources);
+                            w.entry = SourcePage::Protocol;
+                        },
+                    )
+                    .outline(),
+                ),
+            ),
         )
         .into_any_element()
 }
-
 fn preview_axis(axis: &Axis, en: bool) -> &'static str {
     match (axis, en) {
         (Axis::Frames { .. }, true) => "Decoded frame",
@@ -1594,6 +1531,11 @@ fn open_csv_button(en: bool, cx: &mut Cx<'_>) -> Button {
         cx,
         |w, window, cx| w.choose_csv(window, cx),
     )
+    .outline()
+}
+
+fn csv_source_card(t: Tokens, en: bool, cx: &mut Cx<'_>) -> gpui_kit::Div {
+    card(t).child(row().child(open_csv_button(en, cx).primary()))
 }
 
 fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, mock: bool, cx: &mut Cx<'_>) -> AnyElement {
@@ -1636,12 +1578,15 @@ fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, mock: bool, cx: &mut Cx<'
                             },
                         )
                     }))
-                    .child(button(
-                        "picker",
-                        if en { "Choose CSV…" } else { "选择 CSV…" },
-                        cx,
-                        |w, win, cx| w.choose_csv(win, cx),
-                    )),
+                    .child(
+                        button(
+                            "picker",
+                            if en { "Choose CSV…" } else { "选择 CSV…" },
+                            cx,
+                            |w, win, cx| w.choose_csv(win, cx),
+                        )
+                        .primary(),
+                    ),
             )
             .child(
                 row()
@@ -1696,7 +1641,7 @@ fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, mock: bool, cx: &mut Cx<'
                             "校验并预览"
                         },
                         cx,
-                        |w, win, cx| w.preview(false, win, cx),
+                        |w, win, cx| w.preview(win, cx),
                     )),
             );
         if w.pending {
@@ -1740,7 +1685,7 @@ fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, mock: bool, cx: &mut Cx<'
                                 w.file.skip = skip.to_string();
                                 [w.skip, w.rate, w.time, w.columns] =
                                     PlotWorkspace::options_fields(&w.file, win, cx);
-                                w.preview(false, win, cx);
+                                w.preview(win, cx);
                             },
                         )
                     })),
@@ -1754,7 +1699,7 @@ fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, mock: bool, cx: &mut Cx<'
                     .on_change(cx.listener(|app, _, window, cx| {
                         let w = &mut app.plot_workspace;
                         w.file.allow_na = !w.file.allow_na;
-                        w.preview(false, window, cx);
+                        w.preview(window, cx);
                         cx.notify();
                     })),
             );
@@ -3428,10 +3373,7 @@ pub fn render(
             "switch-source",
             if en { "Sources" } else { "切换数据源" },
             cx,
-            |w, _, _| {
-                w.entry = SourcePage::Choose;
-                w.select_tab(0)
-            },
+            |w, _, _| w.show_sources(),
         ))
     };
     let mut header = toolbar()

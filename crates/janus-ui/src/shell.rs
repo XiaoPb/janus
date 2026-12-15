@@ -53,7 +53,9 @@ impl JanusApp {
         }
         // Activating the *current* tab is also an explicit exit from search.
         self.dismiss_search_for_navigation();
-        if id != self.tabs().selected {
+        if self.route == Route::Plot && id.is_none_or(|id| id == 0) {
+            self.plot_workspace.show_sources();
+        } else if id != self.tabs().selected {
             self.select_tab(id);
         }
         if let Some(idx) = self
