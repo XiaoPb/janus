@@ -10,7 +10,31 @@ use janus_services::SessionKey;
 #[derive(Default)]
 struct Capture {
     functions: std::collections::BTreeSet<u8>,
-    feedback: Option<String>,
+    feedback: Option<CaptureActionFailure>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureActionFailure {
+    Directory,
+    Start,
+    Stop,
+}
+
+impl CaptureActionFailure {
+    fn label(self, language: Language) -> &'static str {
+        let w = |z, e| wf(language, z, e);
+        match self {
+            Self::Directory => w("请检查保存目录", "Check the save folder"),
+            Self::Start => w(
+                "无法开始录制，请检查目录和连接",
+                "Cannot start; check the save folder and connection",
+            ),
+            Self::Stop => w(
+                "无法停止录制，请检查连接",
+                "Cannot stop; check the connection",
+            ),
+        }
+    }
 }
 
 impl Capture {
@@ -49,7 +73,7 @@ impl Capture {
             if let Some(path) = crate::pages::resolve_recording_root(folder, std::env::home_dir()) {
                 capture.start(service, binding, &path, name);
             } else {
-                capture.feedback = Some("Invalid recording directory".into());
+                capture.feedback = Some(CaptureActionFailure::Directory);
             }
         }
         capture
@@ -78,7 +102,7 @@ impl Capture {
             service.start_named_protocol_csv(binding, path, &ids, name)
         }
         .err()
-        .map(|e| e.to_string());
+        .map(|_| CaptureActionFailure::Start);
     }
 }
 
@@ -240,8 +264,9 @@ impl ProtocolPanel {
         };
         let b = tab.lease.binding;
         let mut label = format!("{} · {} · {state}", tab.title, b.protocol.name);
-        if tab.capture.feedback.is_some() {
-            label.push_str(" · CSV ×");
+        if let Some(failure) = tab.capture.feedback {
+            label.push_str(" · CSV · ");
+            label.push_str(failure.label(app.language));
         } else if let Some(csv) = app.service.protocol_csv_status(b) {
             label.push_str(" · ");
             label.push_str(&csv_text(Some(&csv), app.language));
@@ -468,8 +493,8 @@ fn csv_failure(s: &janus_services::ProtocolCsvStatus, l: Language) -> &'static s
     let w = |z, e| wf(l, z, e);
     if s.publish_failed {
         return w(
-            "文件未发布，请检查临时文件",
-            "Could not finalize file; check the partial file",
+            "文件收尾失败，请检查 CSV 和临时文件",
+            "Could not finalize; check the CSV and partial file",
         );
     }
     match s.failure {
@@ -612,7 +637,7 @@ fn capture(
                             .service
                             .stop_protocol_csv(b)
                             .err()
-                            .map(|e| e.to_string());
+                            .map(|_| CaptureActionFailure::Stop);
                         cx.notify();
                     }
                 })),
@@ -692,6 +717,25 @@ fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_actions_explain_failures_before_the_worker_starts() {
+        assert!(
+            CaptureActionFailure::Directory
+                .label(Language::English)
+                .contains("save folder")
+        );
+        assert!(
+            CaptureActionFailure::Start
+                .label(Language::SimplifiedChinese)
+                .contains("无法开始录制")
+        );
+        assert!(
+            CaptureActionFailure::Stop
+                .label(Language::SimplifiedChinese)
+                .contains("无法停止录制")
+        );
+    }
 
     #[test]
     fn csv_permission_error_suggests_changing_folder_without_exposing_raw_details() {
