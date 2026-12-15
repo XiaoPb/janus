@@ -1,3 +1,4 @@
+mod workspace;
 use super::{Matcher, Step, compile_bytes, compile_sequence};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fs, io::Write, path::Path};
@@ -159,10 +160,25 @@ pub struct Script {
     pub source: String,
     pub archived: bool,
 }
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TimerProfile {
+    pub id: String,
+    pub revision: u64,
+    pub name: String,
+    pub command: Command,
+    pub interval_ms: u64,
+    pub count: u64,
+    pub immediate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<DeviceBinding>,
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Library {
     pub schema_version: u32,
+    #[serde(default)]
+    pub timers: Vec<TimerProfile>,
     pub commands: Vec<Command>,
     pub sequences: Vec<Sequence>,
     pub rules: Vec<Rule>,
@@ -173,6 +189,7 @@ impl Default for Library {
     fn default() -> Self {
         Self {
             schema_version: 1,
+            timers: vec![],
             commands: vec![],
             sequences: vec![],
             rules: vec![],
@@ -205,6 +222,7 @@ fn write_atomic(path: &Path, bytes: &[u8], replace: bool) -> Result<(), String> 
 impl Library {
     pub fn validate(&self) -> Result<(), String> {
         if self.schema_version != 1
+            || self.timers.len() > 256
             || self.rules.len() > 128
             || self.commands.len() > 4096
             || self.sequences.len() > 256
@@ -219,6 +237,7 @@ impl Library {
             .chain(self.sequences.iter().filter_map(|x| x.binding.as_ref()))
             .chain(self.rules.iter().filter_map(|x| x.binding.as_ref()))
             .chain(self.scripts.iter().filter_map(|x| x.binding.as_ref()))
+            .chain(self.timers.iter().filter_map(|x| x.binding.as_ref()))
         {
             binding.validate()?;
         }
@@ -230,6 +249,7 @@ impl Library {
             .chain(self.sequences.iter().map(|s| (&s.id, 0)))
             .chain(self.rules.iter().map(|r| (&r.id, 0)))
             .chain(self.scripts.iter().map(|s| (&s.id, s.revision)))
+            .chain(self.timers.iter().map(|t| (&t.id, 0)))
         {
             if id.trim().is_empty()
                 || id.len() > 128
@@ -240,6 +260,12 @@ impl Library {
             {
                 return Err("duplicate or invalid ID".into());
             }
+        }
+        for t in &self.timers {
+            if !(100..=60_000).contains(&t.interval_ms) || t.command.binding.is_some() {
+                return Err("invalid timer".into());
+            }
+            t.command.compile()?;
         }
         for c in &self.commands {
             c.compile()?;

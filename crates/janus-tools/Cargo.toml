@@ -9,6 +9,7 @@ license.workspace = true
 encoding_rs = "0.8"
 regex-automata = "0.4"
 regex-syntax = "0.8"
+sha2 = "0.10"
 tempfile = "3"
 janus-protocols.workspace = true
 serde.workspace = true
@@ -24,4 +25,3 @@ tracing = "0.1"
 [dev-dependencies]
 parking_lot = "0.12"
 ciborium = "0.2.2"
-sha2 = "0.10"
