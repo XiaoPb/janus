@@ -46,6 +46,8 @@ pub struct Report {
 }
 /// Implementors bind to one frozen session epoch and must honor cancellation during blocking calls.
 pub trait Host {
+    /// Blocking host calls must observe this absolute limit, including at final submission.
+    fn set_deadline(&mut self, deadline: Instant);
     fn send(&mut self, bytes: &[u8]) -> Result<u64, String>;
     fn read(&mut self, max: usize, timeout_ms: u64) -> Result<Vec<u8>, String>;
 }
@@ -55,6 +57,7 @@ pub struct Preview {
     pub tx: Vec<Vec<u8>>,
 }
 impl Host for Preview {
+    fn set_deadline(&mut self, _: Instant) {}
     fn send(&mut self, bytes: &[u8]) -> Result<u64, String> {
         if self.tx.iter().map(Vec::len).sum::<usize>() + bytes.len() > 256 * 1024 {
             return Err("preview output limit".into());
@@ -133,6 +136,7 @@ pub fn run(
         return Err("invalid or cancelled request".into());
     }
     let deadline = Instant::now() + Duration::from_millis(options.timeout_ms);
+    host.set_deadline(deadline);
     let mut cmd = Command::new(worker);
     #[cfg(windows)]
     {
@@ -149,20 +153,31 @@ pub fn run(
     );
     let mut input = child.0.stdout.take().ok_or("missing worker output")?;
     let mut output = child.0.stdin.take().ok_or("missing worker input")?;
+    // The owner must never block on a full pipe. A single pump writes each response
+    // and only then reads the next frame. Killing the child releases either OS call.
     let (tx, rx) = mpsc::sync_channel(1);
+    let (responses, outgoing) = mpsc::sync_channel::<(u64, Response)>(1);
+    let first = (script.to_owned(), options.clone());
     std::thread::Builder::new()
         .name("lua-ipc".into())
         .spawn(move || {
+            if let Err(e) = put(&mut output, &first) {
+                let _ = tx.send(Err(e));
+                return;
+            }
             loop {
                 let frame = get::<(u64, Request)>(&mut input);
                 let done = frame.is_err() || matches!(frame, Ok((_, Request::Done(_))));
                 if tx.send(frame).is_err() || done {
                     break;
                 }
+                let Ok(reply) = outgoing.recv() else { break };
+                if put(&mut output, &reply).is_err() {
+                    break;
+                }
             }
         })
         .map_err(|_| "worker reader unavailable")?;
-    put(&mut output, &(script, options))?;
     let mut seq = 0;
     loop {
         if cancel.load(Ordering::Acquire) {
@@ -210,6 +225,14 @@ pub fn run(
             _ => return Err("capability or payload denied".into()),
         }
         .unwrap_or_else(Response::Error);
-        put(&mut output, &(id, response))?;
+        if cancel.load(Ordering::Acquire) {
+            return Err("cancelled".into());
+        }
+        if Instant::now() >= deadline {
+            return Err("timeout".into());
+        }
+        responses
+            .try_send((id, response))
+            .map_err(|_| "worker disconnected")?;
     }
 }
