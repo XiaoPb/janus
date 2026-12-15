@@ -301,6 +301,9 @@ impl JanusApp {
         let coat = prefs.tinted_shell(t);
         let shell = material.shell_tokens(coat);
         let status = self.tab_status();
+        let recording = (!self.is_mock() && self.route.is_device())
+            .then(|| self.capture_footer(self.route.key(), self.language == Language::English))
+            .flatten();
         let device_clock = (self.route.is_device() && pages::workspace_width(self, window) >= 650.)
             .then(|| {
                 if !self.is_mock() {
@@ -487,6 +490,21 @@ impl JanusApp {
                                                     .child(value)
                                             })),
                                     )
+                                    .children(recording.map(|(label, detail)| {
+                                        div()
+                                            .id("capture-status")
+                                            .min_w_0()
+                                            .max_w(px(metrics::STATUS_CAPTURE_WIDTH))
+                                            .truncate()
+                                            .aria_label(detail.clone())
+                                            .child(label)
+                                            .tooltip(move |w, cx| {
+                                                gpui_kit::component::tooltip::Tooltip::new(
+                                                    detail.clone(),
+                                                )
+                                                .build(w, cx)
+                                            })
+                                    }))
                                     .children(device_clock.map(|clock| {
                                         div()
                                             .flex()

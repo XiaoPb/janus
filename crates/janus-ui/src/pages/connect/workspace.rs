@@ -62,7 +62,6 @@ const SUBSCRIPTION_RESULTS_HEIGHT: f32 = 2. * (control::TERMINAL + space::SM);
 const ROUTE_SELECT_WIDTH: f32 = 180.;
 const MODE_SELECT_WIDTH: f32 = 118.;
 const EOL_SELECT_WIDTH: f32 = 86.;
-const FORMAT_SELECT_WIDTH: f32 = 78.;
 const DRAFT_MIN_WIDTH: f32 = 126.;
 const DRAFT_CHROME: f32 = 2. * (space::XXS + space::HAIRLINE);
 const TERMINAL_LINE_MIN: f32 = control::TERMINAL - DRAFT_CHROME;
@@ -1998,6 +1997,16 @@ fn landing(
     layout(page, details, rows, footer, reset, action, notice)
 }
 fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) -> Button {
+    action_with_icon(s, a, label, disabled, None, cx)
+}
+fn action_with_icon(
+    s: &Session,
+    a: Action,
+    label: &str,
+    disabled: bool,
+    glyph: Option<IconId>,
+    cx: &mut Cx<'_>,
+) -> Button {
     let button = Button::new(action_id(s.id, a))
         .small()
         .h(px(control::TERMINAL));
@@ -2007,7 +2016,7 @@ fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) 
         } else {
             IconId::Pause
         }),
-        Action::Clear => Some(IconId::Clear),
+        Action::Clear => Some(IconId::ClearScreen),
         Action::Find => Some(IconId::Search),
         Action::Preview => Some(IconId::Export),
         Action::Config => Some(IconId::Settings),
@@ -2019,7 +2028,7 @@ fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) 
         Action::Connection if !s.online => Some(IconId::Retry),
         _ => None,
     };
-    let button = match icon {
+    let button = match glyph.or(icon) {
         Some(i) => {
             let icon_only = matches!(a, Action::HistoryList | Action::Repeat);
             let b = button
@@ -2040,6 +2049,8 @@ fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) 
 fn action_id(id: u64, a: Action) -> String {
     if matches!(a, Action::Display(_)) {
         format!("terminal-{id}-Display")
+    } else if matches!(a, Action::Format(_)) {
+        format!("terminal-{id}-SendFormat")
     } else {
         format!("terminal-{id}-{a:?}")
     }
@@ -2699,20 +2710,31 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                         cx,
                     ))
                     .child(
-                        b(
+                        crate::ui::regular_button(action_with_icon(
+                            s,
                             Action::Record,
-                            if r.sync_fault {
-                                "重试同步"
-                            } else if r.locked() {
-                                "停止记录"
-                            } else {
-                                "开始记录"
-                            },
+                            tr(
+                                en,
+                                if r.sync_fault {
+                                    "重试同步"
+                                } else if r.locked() {
+                                    "停止记录"
+                                } else {
+                                    "开始记录"
+                                },
+                            ),
                             r.phase == Phase::Draining
                                 || (!r.locked()
                                     && (!s.online || !r.sinks.iter().any(|o| o.selected))),
+                            Some(if r.sync_fault {
+                                IconId::Retry
+                            } else if r.locked() {
+                                IconId::RecordStop
+                            } else {
+                                IconId::Record
+                            }),
                             cx,
-                        )
+                        ))
                         .with_variant(ButtonVariant::Primary),
                     ),
             );
@@ -3037,66 +3059,29 @@ fn selector_dimensions(panel: Option<Panel>, field: Field) -> Option<(f32, f32)>
     }
 }
 
-fn send_selector(s: &Session, lh: f32, endings: bool, en: bool, cx: &mut Cx<'_>) -> AnyElement {
-    let (key, label, values, current) = if endings {
-        (
-            "ending",
-            if en {
-                "Send line ending"
-            } else {
-                "发送行尾"
-            },
-            vec![if en { "None" } else { "无" }, "LF", "CR", "CRLF"],
-            s.eol,
-        )
-    } else {
-        (
-            "format",
-            if en { "Send format" } else { "发送格式" },
-            vec![if en { "Text" } else { "文本" }, "HEX"],
-            usize::from(s.send_hex),
-        )
+fn send_ending(s: &Session, lh: f32, en: bool, cx: &mut Cx<'_>) -> AnyElement {
+    let values = [if en { "None" } else { "无" }, "LF", "CR", "CRLF"];
+    let label = match (s.send_hex, en) {
+        (true, true) => "HEX sends exact bytes without a line ending",
+        (true, false) => "HEX 按字节发送，不追加行尾",
+        (false, true) => "Send line ending",
+        (false, false) => "发送行尾",
     };
-    // HEX temporarily suppresses EOL without mutating the remembered text choice.
-    let blocked = endings && s.send_hex;
-    let label = if blocked {
-        if en {
-            "HEX sends exact bytes without a line ending"
-        } else {
-            "HEX 按字节发送，不追加行尾"
-        }
-    } else {
-        label
-    };
-    let value = values[if blocked { 0 } else { current }].to_string();
+    let shown = values[if s.send_hex { 0 } else { s.eol }].to_owned();
     let options = values
         .into_iter()
         .enumerate()
-        .map(|(i, name)| {
-            (
-                name.to_owned(),
-                if endings {
-                    Action::Eol(i)
-                } else {
-                    Action::Format(i == 1)
-                },
-            )
-        })
+        .map(|(i, value)| (value.to_owned(), Action::Eol(i)))
         .collect();
-    let width = if endings {
-        EOL_SELECT_WIDTH
-    } else {
-        FORMAT_SELECT_WIDTH
-    };
     profile_form::session_select(
         s,
         None,
-        key,
+        "ending",
         label,
-        value,
+        shown,
         options,
-        blocked,
-        Some((width, composer_height(lh, 1))),
+        s.send_hex,
+        Some((EOL_SELECT_WIDTH, composer_height(lh, 1))),
         cx,
     )
 }
@@ -3217,14 +3202,7 @@ fn terminal(
                 ),
         )
         .child(div().flex_1());
-    let bar = bar.child(terminal_toolbar::render(
-        s,
-        f,
-        t,
-        en,
-        ui.toolbar_probe.as_ref(),
-        cx,
-    ));
+    let bar = bar.child(terminal_toolbar::render(s, f, t, en, ui, cx));
     let card = || {
         col()
             .gap_0()
@@ -3596,8 +3574,13 @@ fn terminal(
                 .border_1()
                 .border_color(rgb(t.line))
                 .rounded(crate::ui::design::corner::LG)
-                .child(send_selector(s, lh, false, en, cx))
-                .child(send_selector(s, lh, true, en, cx))
+                .child(terminal_toolbar::send_mode(
+                    s,
+                    composer_height(lh, 1),
+                    en,
+                    cx,
+                ))
+                .child(send_ending(s, lh, en, cx))
                 .child(
                     div()
                         .flex_1()

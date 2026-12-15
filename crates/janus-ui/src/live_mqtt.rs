@@ -588,9 +588,6 @@ pub(in super::super) fn landing(
             ),
         )
     }
-    for r in ui.detached.values().rev().filter(|r| r.belongs_to("mqtt")) {
-        form = form.child(r.summary(t, en));
-    }
     main = main.child(title).child(form);
     if b.blocked {
         main = main.child(text(

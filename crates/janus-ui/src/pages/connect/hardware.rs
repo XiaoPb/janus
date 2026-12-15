@@ -383,9 +383,6 @@ impl JanusApp {
             .border_1()
             .border_color(rgb(t.line))
             .bg(rgb(t.surface));
-        for r in ui.detached.values().rev().filter(|r| r.belongs_to("uart")) {
-            form = form.child(r.summary(&t, en));
-        }
         if let Some(picker) = &ui.port_picker {
             let label = if en { "Serial port" } else { "串口" };
             form = form.child(

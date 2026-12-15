@@ -1513,9 +1513,6 @@ impl Network {
             _ => Route::Tcp,
         };
         let busy = self.busy.contains(&route) || k == "ble" && self.scan.busy;
-        for r in ui.detached.values().rev().filter(|r| r.belongs_to(k)) {
-            details = details.child(r.summary(t, en));
-        }
         let mut rows = col().gap(px(space::SM));
         let mut footer = line()
             .flex_shrink_0()

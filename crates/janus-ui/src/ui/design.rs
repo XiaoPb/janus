@@ -79,6 +79,7 @@ pub(crate) mod shell {
     pub const TAB_DISMISS_RADIUS: f32 = space::XS;
     pub const TAB_DISMISS_ICON: f32 = 14.;
     pub const STATUS_ICON: f32 = 13.;
+    pub const STATUS_CAPTURE_WIDTH: f32 = 192.;
     pub const RAIL_LABEL_FONT_FALLBACK: f32 = 14.;
     pub const BRAND_FONT_DELTA: f32 = 2.;
     pub const RAIL_LABEL_WIDTH_FALLBACK: f32 = 56.;

@@ -341,6 +341,44 @@ pub(crate) fn exercise(app: &Entity<JanusApp>, window: &mut Window, cx: &mut App
     crate::pages::connect::DeviceWorkspace::smoke_live_log(app, window, cx);
     crate::pages::connect::DeviceWorkspace::smoke_composer(app, window, cx);
     crate::pages::connect::DeviceWorkspace::smoke_toolbar(app, window, cx);
+    {
+        use gpui_kit::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, point, px};
+        app.update(cx, |m, cx| {
+            m.goto(Route::Uart);
+            assert!(m.devices_ui.smoke_open_session("uart", window, cx));
+            m.devices_ui.open_record_panel("uart");
+            cx.notify();
+        });
+        draw(window, cx);
+        assert!(app.read(cx).devices_ui.is_modal("uart"));
+        let model = app.read(cx);
+        // Stay in the actual client surface even when the hidden wide
+        // fixture's virtual lower edge extends beyond the physical viewport.
+        let position = point(px(model.rail.width() + 40.), px(160.));
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Default::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Default::default(),
+                click_count: 1,
+            }),
+            cx,
+        );
+        draw(window, cx);
+        assert!(!app.read(cx).devices_ui.is_modal("uart"));
+        assert_eq!(app.read(cx).route, Route::Uart);
+        eprintln!("JANUS_RECORDER_BACKDROP_OK");
+    }
 }
 
 // Record the toolkit’s actual trigger focus handles only during this hidden smoke.

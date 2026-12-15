@@ -107,6 +107,8 @@ icon_map! {
     BothDirections => "outline/arrows-exchange.svg",
     FollowOff => "outline/arrow-down-dashed.svg",
     TextMode => "outline/letter-case.svg",
+    ClearScreen => "outline/eraser.svg",
+    RecordStop => "filled/player-stop.svg",
 }
 
 /// Inline GPUI SVG: no filesystem, default icon pack or application asset-source setup.

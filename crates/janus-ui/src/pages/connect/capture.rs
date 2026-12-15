@@ -264,9 +264,27 @@ impl Capture {
             button.ghost()
         }
     }
+    fn status_text(&self, en: bool) -> String {
+        format!("{} · {} · RX + TX", self.port, self.label(en))
+    }
+
+    fn status_detail(&self, en: bool) -> String {
+        let mut lines = vec![self.status_text(en)];
+        if let Some(path) = self.segment.as_ref().or(self.directory.as_ref()) {
+            lines.push(path.display().to_string());
+        }
+        if let Some(reason) = self.request_error.as_deref().or(match &self.status {
+            Some(Status::Failed(err)) => Some(err.as_str()),
+            _ => None,
+        }) {
+            lines.push(failure_hint(reason, en).to_owned());
+        }
+        lines.join("\n")
+    }
+
     pub(super) fn summary(&self, t: &Tokens, en: bool) -> Div {
         let mut info = col().gap(px(space::XS)).child(text(
-            format!("{} · {} · RX + TX", self.port, self.label(en)),
+            self.status_text(en),
             if self.toolbar_variant() == ButtonVariant::Success {
                 t.ok
             } else {
@@ -344,7 +362,7 @@ impl Capture {
                     cx,
                 )))
                 .child(
-                    crate::ui::regular_button(action(
+                    crate::ui::regular_button(action_with_icon(
                         s,
                         Action::Record,
                         tr(
@@ -356,6 +374,11 @@ impl Capture {
                             },
                         ),
                         !self.enabled(s.online && !s.disconnect_after_flush),
+                        Some(if self.locked() {
+                            IconId::RecordStop
+                        } else {
+                            IconId::Record
+                        }),
                         cx,
                     ))
                     .with_variant(ButtonVariant::Primary),
@@ -372,6 +395,28 @@ impl JanusApp {
                 capture.directory = terminal_dir(capture.kind, folder);
             }
         }
+    }
+
+    pub(crate) fn capture_footer(&self, kind: &str, en: bool) -> Option<(String, String)> {
+        if let Some(id) = self.devices_ui.active_tab(kind) {
+            let recording = self.devices_ui.fields.get(&id)?.capture.as_ref()?;
+            return recording
+                .has_attempt()
+                .then(|| (recording.status_text(en), recording.status_detail(en)));
+        }
+        let mut recordings = self
+            .devices_ui
+            .detached
+            .values()
+            .rev()
+            .filter(|r| r.belongs_to(kind));
+        let latest = recordings.next()?;
+        let detail = std::iter::once(latest)
+            .chain(recordings)
+            .map(|r| r.status_detail(en))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        Some((latest.status_text(en), detail))
     }
 
     pub(crate) fn poll_captures(&mut self) -> bool {
@@ -539,6 +584,19 @@ mod tests {
         assert_eq!(raw, b"tx\nrx\n");
         assert!(log.contains("tx") && log.contains("rx"), "{log}");
     }
+    #[test]
+    fn recording_footer_detail_preserves_segment_path() {
+        let mut recorder = Capture::new("uart", "COM19", ".", true, false);
+        recorder.directory = Some(std::path::PathBuf::from("recordings"));
+        recorder.segment = Some(std::path::PathBuf::from("recordings/device-trace.dat"));
+        recorder.status = Some(Status::Finished);
+        let label = recorder.status_text(true);
+        assert!(label.contains("COM19"));
+        assert!(label.contains("Stopped"));
+        assert!(!label.contains(".dat"));
+        assert!(recorder.status_detail(true).contains("device-trace.dat"));
+    }
+
     #[test]
     fn capture_highlight_only_marks_an_active_recording() {
         let mut rec = Capture::new("ble", "fixture", "data", true, false);

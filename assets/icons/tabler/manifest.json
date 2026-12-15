@@ -407,6 +407,18 @@
       "name": "letter-case",
       "upstreamPath": "icons/outline/letter-case.svg",
       "sha256": "709ca19b5fdd12937fe0b8d96531267139e087855253d7261cf378f518552952"
+    },
+    {
+      "key": "ClearScreen",
+      "name": "eraser",
+      "upstreamPath": "icons/outline/eraser.svg",
+      "sha256": "8bc50a8fa57161602f922f08ba7e24833155c3e531fcda56836df646b23d76ee"
+    },
+    {
+      "key": "RecordStop",
+      "name": "player-stop",
+      "upstreamPath": "icons/filled/player-stop.svg",
+      "sha256": "9fdd02782b295185b89cfc1514fb149eb1f633c8d1bcd9bb4035c3dd559cdbac"
     }
   ]
 }
