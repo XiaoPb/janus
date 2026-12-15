@@ -1,0 +1,509 @@
+//! Application diagnostics. Only typed, low-rate events enter this sink.
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Seek, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        mpsc::{self, SyncSender, TrySendError},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const QUEUE_SIZE: usize = 256;
+const MAX_BYTES: u64 = 1024 * 1024;
+const SEGMENTS: usize = 4;
+const IO_RETRY: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Level {
+    Off,
+    Error,
+    Warn,
+    #[default]
+    Info,
+    Debug,
+    Trace,
+}
+
+impl Level {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Off,
+        Self::Error,
+        Self::Warn,
+        Self::Info,
+        Self::Debug,
+        Self::Trace,
+    ];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Error => "Error",
+            Self::Warn => "Warn",
+            Self::Info => "Info",
+            Self::Debug => "Debug",
+            Self::Trace => "Trace",
+        }
+    }
+
+    fn allows(self, message: Self) -> bool {
+        message != Self::Off && message <= self
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Event {
+    Started,
+    Stopped,
+    PreferencesApplied,
+    PreferencesFailed,
+    CaptureFailed,
+    ProtocolCaptureFailed,
+    WindowReady,
+    SerialConnected,
+    SerialDisconnected,
+    SerialError,
+    TransportOpened(Transport),
+    TransportClosed(Transport),
+    TransportError(Transport),
+    Navigate(crate::Route),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Transport {
+    Ble,
+    Tcp,
+    Mqtt,
+    Other,
+}
+
+impl Transport {
+    pub(crate) fn network(kind: &str) -> Self {
+        match kind {
+            "ble" => Self::Ble,
+            "tcp" => Self::Tcp,
+            "mqtt" => Self::Mqtt,
+            _ => Self::Other,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Ble => "ble",
+            Self::Tcp => "tcp",
+            Self::Mqtt => "mqtt",
+            Self::Other => "other",
+        }
+    }
+}
+
+impl Event {
+    fn fields(self) -> (Level, &'static str, &'static str) {
+        match self {
+            Self::Started => (Level::Info, "application_started", "-"),
+            Self::Stopped => (Level::Info, "application_stopped", "-"),
+            Self::PreferencesApplied => (Level::Info, "storage_preferences_applied", "-"),
+            Self::PreferencesFailed => (Level::Warn, "preferences_apply_failed", "-"),
+            Self::CaptureFailed => (Level::Error, "device_capture_failed", "-"),
+            Self::ProtocolCaptureFailed => (Level::Error, "protocol_csv_start_failed", "-"),
+            Self::WindowReady => (Level::Trace, "window_ready", "-"),
+            Self::SerialConnected => (Level::Info, "session_opened", "uart"),
+            Self::SerialDisconnected => (Level::Info, "session_closed", "uart"),
+            Self::SerialError => (Level::Warn, "transport_error", "uart"),
+            Self::TransportOpened(kind) => (Level::Info, "session_opened", kind.label()),
+            Self::TransportClosed(kind) => (Level::Info, "session_closed", kind.label()),
+            Self::TransportError(kind) => (Level::Warn, "transport_error", kind.label()),
+            Self::Navigate(route) => (Level::Debug, "navigate", route.key()),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct Config {
+    path: Option<PathBuf>,
+    level: Level,
+    generation: u64,
+}
+
+struct Entry {
+    generation: u64,
+    time: jiff::Timestamp,
+    level: Level,
+    code: &'static str,
+    detail: &'static str,
+}
+
+struct Runtime {
+    tx: SyncSender<Option<Entry>>,
+    config: Mutex<Config>,
+    failed: AtomicBool,
+    closing: AtomicBool,
+    dropped: AtomicU64,
+}
+
+static LOGGER: OnceLock<Arc<Runtime>> = OnceLock::new();
+static UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) struct RunGuard(mpsc::Receiver<()>);
+
+/// The fixture and test processes never install the production writer.
+pub(crate) fn start() -> Option<RunGuard> {
+    let (tx, rx) = mpsc::sync_channel(QUEUE_SIZE);
+    let (done, finished) = mpsc::sync_channel(1);
+    let log = Arc::new(Runtime {
+        tx,
+        config: Mutex::new(Config {
+            level: Level::Off,
+            ..Config::default()
+        }),
+        failed: AtomicBool::new(false),
+        closing: AtomicBool::new(false),
+        dropped: AtomicU64::new(0),
+    });
+    let background = Arc::clone(&log);
+    if std::thread::Builder::new()
+        .name("janus-runtime-log".into())
+        .spawn(move || {
+            worker(&background, &rx);
+            let _ = done.send(());
+        })
+        .is_err()
+    {
+        UNAVAILABLE.store(true, Relaxed);
+        return None;
+    }
+    // start is called once, from run, before constructing the app.
+    assert!(LOGGER.set(log).is_ok());
+    Some(RunGuard(finished))
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        emit(Event::Stopped);
+        if let Some(log) = LOGGER.get() {
+            log.closing.store(true, Relaxed);
+            let _ = log.tx.try_send(None);
+        }
+        // Don't hold the process open indefinitely on a disconnected drive.
+        let _ = self.0.recv_timeout(Duration::from_millis(350));
+    }
+}
+
+pub(crate) fn configure(path: Option<PathBuf>, level: Level) {
+    if let Some(log) = LOGGER.get() {
+        set_config(log, path, level);
+    }
+}
+
+fn set_config(log: &Runtime, path: Option<PathBuf>, level: Level) {
+    let mut config = log.config.lock().expect("runtime log config");
+    if config.path != path || config.level != level {
+        if config.path != path || level == Level::Off {
+            config.generation = config.generation.wrapping_add(1);
+            log.dropped.store(0, Relaxed);
+            log.failed
+                .store(path.is_none() && level != Level::Off, Relaxed);
+        }
+        config.path = path;
+        config.level = level;
+    }
+    drop(config);
+    let _ = log.tx.try_send(None);
+}
+
+pub(crate) fn directory(root: PathBuf) -> PathBuf {
+    root.join("log").join("app")
+}
+
+pub(crate) fn failed() -> bool {
+    UNAVAILABLE.load(Relaxed) || LOGGER.get().is_some_and(|log| log.failed.load(Relaxed))
+}
+
+pub(crate) fn emit(event: Event) {
+    let (level, code, detail) = event.fields();
+    emit_fields(level, code, detail);
+}
+
+pub(crate) fn panic_marker() {
+    // Never record the panic message (it may contain input or filesystem paths).
+    if let Some(log) = LOGGER.get()
+        && let Ok(config) = log.config.try_lock()
+    {
+        push(log, &config, Level::Error, "application_panic", "-");
+    }
+}
+
+fn emit_fields(level: Level, code: &'static str, detail: &'static str) {
+    if let Some(log) = LOGGER.get() {
+        enqueue(log, level, code, detail);
+    }
+}
+
+fn enqueue(log: &Runtime, level: Level, code: &'static str, detail: &'static str) {
+    if let Ok(config) = log.config.lock() {
+        push(log, &config, level, code, detail);
+    }
+}
+
+fn push(log: &Runtime, config: &Config, level: Level, code: &'static str, detail: &'static str) {
+    if config.path.is_none() || !config.level.allows(level) {
+        return;
+    }
+    let entry = Entry {
+        generation: config.generation,
+        time: jiff::Timestamp::now(),
+        level,
+        code,
+        detail,
+    };
+    if matches!(log.tx.try_send(Some(entry)), Err(TrySendError::Full(_))) {
+        log.dropped.fetch_add(1, Relaxed);
+    }
+}
+
+fn worker(log: &Runtime, rx: &mpsc::Receiver<Option<Entry>>) {
+    let mut active = None::<u64>;
+    let mut sink = None::<Segmented>;
+    let mut retry = None::<Instant>;
+    loop {
+        let received = match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(message) => message,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) if log.closing.load(Relaxed) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+        };
+        let config = log.config.lock().expect("runtime log config").clone();
+        if active != Some(config.generation) {
+            active = Some(config.generation);
+            sink = None;
+            retry = None;
+        }
+        let Some(path) = config
+            .path
+            .as_deref()
+            .filter(|_| config.level != Level::Off)
+        else {
+            continue;
+        };
+        if sink.is_none() && retry.is_none_or(|retry| Instant::now() >= retry) {
+            let attempt = Segmented::open(path);
+            set_status(log, config.generation, attempt.is_err());
+            sink = attempt.ok();
+            retry = sink.is_none().then(|| Instant::now() + IO_RETRY);
+        }
+        if let Some(entry) = received
+            && entry.generation == config.generation
+            && config.level.allows(entry.level)
+            && let Some(file) = &mut sink
+        {
+            let dropped = log.dropped.swap(0, Relaxed);
+            let result = (|| {
+                if dropped > 0 && config.level.allows(Level::Warn) {
+                    file.write(&format!(
+                        "{}\tWarn\tqueue_dropped\t{}\n",
+                        entry.time, dropped
+                    ))?;
+                }
+                file.write(&format!(
+                    "{}\t{}\t{}\t{}\n",
+                    entry.time,
+                    entry.level.label(),
+                    entry.code,
+                    entry.detail
+                ))
+            })();
+            if result.is_err() {
+                set_status(log, config.generation, true);
+                sink = None;
+                retry = Some(Instant::now() + IO_RETRY);
+            }
+        }
+        if log.closing.load(Relaxed) && sink.is_none() {
+            break;
+        }
+    }
+}
+
+fn set_status(log: &Runtime, generation: u64, failed: bool) {
+    if log.config.lock().expect("runtime log config").generation == generation {
+        log.failed.store(failed, Relaxed);
+    }
+}
+
+struct Segmented {
+    root: PathBuf,
+    prefix: String,
+    files: Vec<File>,
+    index: usize,
+    bytes: u64,
+    limit: u64,
+}
+
+impl Segmented {
+    fn open(root: &Path) -> io::Result<Self> {
+        fs::create_dir_all(root)?;
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let prefix = format!("janus-{}-{nonce}", std::process::id());
+        let file = Self::create(root, &prefix, 0)?;
+        Ok(Self {
+            root: root.to_owned(),
+            prefix,
+            files: vec![file],
+            index: 0,
+            bytes: 0,
+            limit: MAX_BYTES,
+        })
+    }
+
+    fn create(root: &Path, prefix: &str, index: usize) -> io::Result<File> {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(root.join(format!("{prefix}-{:02}.log", index + 1)))
+    }
+
+    fn write(&mut self, line: &str) -> io::Result<()> {
+        let len = line.len() as u64;
+        if self.bytes.saturating_add(len) > self.limit {
+            self.index = (self.index + 1) % SEGMENTS;
+            if self.index == self.files.len() {
+                self.files
+                    .push(Self::create(&self.root, &self.prefix, self.index)?);
+            } else {
+                // Only truncate the handle that this invocation created; never
+                // reopen a filename that the user or another process may own.
+                self.files[self.index].set_len(0)?;
+                self.files[self.index].rewind()?;
+            }
+            self.bytes = 0;
+        }
+        self.files[self.index].write_all(line.as_bytes())?;
+        self.bytes += len;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn default_level_filters_verbose_events_and_off_filters_all() {
+        assert!(Level::default().allows(Level::Info));
+        assert!(!Level::default().allows(Level::Debug));
+        assert!(Level::Trace.allows(Level::Error));
+        assert!(Level::ALL.iter().all(|&level| !Level::Off.allows(level)));
+        assert_eq!(serde_json::to_string(&Level::Warn).unwrap(), "\"warn\"");
+    }
+
+    #[test]
+    fn worker_routes_new_events_and_recovers_from_an_unwritable_path() {
+        fn wait_until(mut check: impl FnMut() -> bool) {
+            let until = Instant::now() + Duration::from_secs(2);
+            while !check() {
+                assert!(Instant::now() < until, "timed out waiting for log worker");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        fn text(folder: &Path) -> String {
+            fs::read_dir(folder)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| fs::read_to_string(entry.path()).ok())
+                .collect()
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "janus-log-worker-{}-{}",
+            std::process::id(),
+            jiff::Timestamp::now().as_nanosecond()
+        ));
+        fs::create_dir(&root).unwrap();
+        let obstruction = root.join("blocked");
+        fs::write(&obstruction, "leave this untouched").unwrap();
+        let first = root.join("first");
+        let second = root.join("second");
+
+        let (tx, rx) = mpsc::sync_channel(QUEUE_SIZE);
+        let runtime = Arc::new(Runtime {
+            tx,
+            config: Mutex::new(Config::default()),
+            failed: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+            dropped: AtomicU64::new(0),
+        });
+        let background = Arc::clone(&runtime);
+        let handle = std::thread::spawn(move || worker(&background, &rx));
+
+        set_config(&runtime, Some(obstruction.join("log")), Level::Info);
+        wait_until(|| runtime.failed.load(Relaxed));
+        set_config(&runtime, Some(first.clone()), Level::Info);
+        wait_until(|| first.is_dir());
+        enqueue(&runtime, Level::Info, "visible_first", "-");
+        enqueue(&runtime, Level::Debug, "filtered_first", "-");
+        wait_until(|| text(&first).contains("visible_first"));
+        assert!(!runtime.failed.load(Relaxed));
+
+        set_config(&runtime, Some(second.clone()), Level::Debug);
+        enqueue(&runtime, Level::Debug, "visible_second", "-");
+        wait_until(|| text(&second).contains("visible_second"));
+        assert!(!text(&first).contains("visible_second"));
+        assert!(!text(&first).contains("filtered_first"));
+
+        let disabled = root.join("disabled");
+        set_config(&runtime, Some(disabled.clone()), Level::Off);
+        enqueue(&runtime, Level::Error, "disabled_event", "-");
+        runtime.closing.store(true, Relaxed);
+        let _ = runtime.tx.try_send(None);
+        handle.join().unwrap();
+        assert!(!disabled.exists());
+        assert_eq!(
+            fs::read_to_string(&obstruction).unwrap(),
+            "leave this untouched"
+        );
+
+        for folder in [first, second] {
+            for file in fs::read_dir(&folder).unwrap() {
+                fs::remove_file(file.unwrap().path()).unwrap();
+            }
+            fs::remove_dir(folder).unwrap();
+        }
+        fs::remove_file(obstruction).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn segmented_files_rotate_only_this_writers_slots() {
+        let root = std::env::temp_dir().join(format!(
+            "janus-runlog-{}-{}",
+            std::process::id(),
+            jiff::Timestamp::now().as_nanosecond()
+        ));
+        {
+            let mut output = Segmented::open(&root).unwrap();
+            let unrelated = root.join("older.log");
+            fs::write(&unrelated, "leave this untouched").unwrap();
+            output.limit = 8;
+            for i in 0..9 {
+                output.write(&format!("line-{i}\n")).unwrap();
+            }
+            assert_eq!(output.files.len(), SEGMENTS);
+            drop(output);
+            assert_eq!(
+                fs::read_to_string(unrelated).unwrap(),
+                "leave this untouched"
+            );
+            assert!(fs::read_dir(&root).unwrap().flatten().any(|entry| {
+                fs::read_to_string(entry.path()).is_ok_and(|text| text == "line-8\n")
+            }));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}

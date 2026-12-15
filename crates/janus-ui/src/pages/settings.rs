@@ -398,6 +398,7 @@ fn apply(this: &mut JanusApp, cx: &mut Context<JanusApp>, persist: bool) {
     }
     let dirty = p.state.dirty(p.state.section);
     if p.commit(persist.then(storage::location)).is_err() {
+        crate::runtime_log::emit(crate::runtime_log::Event::PreferencesFailed);
         cx.notify();
         return;
     }
@@ -419,10 +420,7 @@ fn apply(this: &mut JanusApp, cx: &mut Context<JanusApp>, persist: bool) {
             );
         }
         Language => this.set_language_choice(v.language(), cx),
-        Storage => {
-            this.update_recording_folder(&v.path);
-            this.service.settings_mut().set_data_path(v.path);
-        }
+        Storage => this.sync_storage(),
         _ => {}
     }
     cx.notify();
@@ -441,6 +439,19 @@ fn editor(this: &mut JanusApp, window: &mut Window, cx: &mut Context<JanusApp>) 
     this.preferences.path = Some(input);
     cx.notify();
 }
+fn open_app_log_directory(path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    let program = if cfg!(target_os = "windows") {
+        "explorer.exe"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(program).arg(path).spawn()?;
+    Ok(())
+}
+
 fn note(t: &Tokens, s: impl Into<SharedString>) -> Div {
     let text: SharedString = s.into();
     div().text_sm().text_color(rgb(t.ink_muted)).child(text)
@@ -457,6 +468,7 @@ fn localized_feedback(message: &'static str, en: bool) -> &'static str {
         return message;
     }
     match message {
+        "无法打开应用日志目录。" => "Could not open the application log folder.",
         "已应用于当前进程，未写入磁盘。" => {
             "Applied for this run. No settings were saved."
         }
@@ -969,34 +981,119 @@ pub fn render(
                 visual::field(
                     t,
                     IconId::OpenFolder,
-                    l("prefs_recording_folder"),
-                    w(
-                        "新录制文件的默认保存位置。",
-                        "Default folder for new recordings.",
-                    ),
+                    w("存储根目录", "Storage root"),
+                    "",
                     div()
                         .w(px(metrics::PATH_WIDTH))
                         .max_w(relative(0.55))
-                        .child(regular_input(input).aria_label(l("prefs_recording_folder"))),
+                        .child(regular_input(input).aria_label(w("存储根目录", "Storage root"))),
                 )
             } else {
                 visual::field(
                     t,
                     IconId::OpenFolder,
-                    l("prefs_recording_folder"),
-                    w(
-                        "新录制文件的默认保存位置。",
-                        "Default folder for new recordings.",
-                    ),
+                    w("存储根目录", "Storage root"),
+                    "",
                     regular_button(Button::new("path"))
                         .max_w(relative(0.55))
                         .tooltip(v.displayed_folder())
                         .child(div().min_w_0().truncate().child(v.displayed_folder()))
-                        .accessibility_label(l("prefs_recording_folder"))
+                        .accessibility_label(w("存储根目录", "Storage root"))
                         .outline()
                         .on_click(cx.listener(|this, _, window, cx| editor(this, window, cx))),
                 )
             });
+            let root = v.storage_root();
+            let paths = [
+                (
+                    "data",
+                    w("数据目录", "Data folder"),
+                    root.as_ref().map(|root| root.join("data")),
+                ),
+                (
+                    "log",
+                    w("日志目录", "Log folder"),
+                    root.as_ref().map(|root| root.join("log")),
+                ),
+                (
+                    "app-log",
+                    w("应用日志目录", "Application log folder"),
+                    root.clone().map(crate::runtime_log::directory),
+                ),
+            ];
+            for (id, title, path) in paths {
+                let display = path
+                    .as_deref()
+                    .map(|path| path.to_string_lossy().into_owned());
+                let mut value = div()
+                    .id(format!("derived-storage-path-{id}"))
+                    .flex()
+                    .items_center()
+                    .gap(px(space::SM))
+                    .min_w_0()
+                    .max_w(relative(0.55))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(display.as_deref().unwrap_or("—").to_owned()),
+                    );
+                if let Some(display) = display {
+                    value = value.tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(display.clone())
+                            .build(window, cx)
+                    });
+                }
+                if id == "app-log" {
+                    let label = w("打开", "Open");
+                    value = value.child(
+                        regular_button(Button::new("open-app-log"))
+                            .label(label)
+                            .outline()
+                            .disabled(path.is_none() || state.applied.path != v.path)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(path) = path.as_deref()
+                                    && open_app_log_directory(path).is_err()
+                                {
+                                    this.preferences.state.note =
+                                        Some(Feedback::Message("无法打开应用日志目录。"));
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                }
+                let warning = if id == "app-log"
+                    && state.applied.app_log_level != crate::runtime_log::Level::Off
+                    && crate::runtime_log::failed()
+                {
+                    w("应用日志无法写入。", "Cannot write application logs.")
+                } else {
+                    ""
+                };
+                body.push(visual::field(t, IconId::OpenFolder, title, warning, value));
+            }
+            use crate::runtime_log::Level;
+            let levels = Level::ALL.map(|level| level.label());
+            let level_label = w("应用日志级别", "Application log level");
+            let current_level = Level::ALL
+                .iter()
+                .position(|level| *level == v.app_log_level)
+                .unwrap_or(3);
+            body.push(visual::field(
+                t,
+                IconId::History,
+                level_label,
+                "",
+                choice(
+                    "app-log-level",
+                    level_label,
+                    &levels,
+                    current_level,
+                    cx,
+                    |p, i| p.state.draft.app_log_level = Level::ALL[i],
+                ),
+            ));
+            let locations = std::mem::take(&mut body);
             step!(
                 lines,
                 Density,
@@ -1048,6 +1145,7 @@ pub fn render(
                 .flex_col()
                 .gap(px(space::SM))
                 .pb(px(space::LG))
+                .child(visual::rows(t, locations))
                 .child(visual::defaults_heading(
                     t,
                     IconId::OpenFolder,

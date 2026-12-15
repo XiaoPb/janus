@@ -8,8 +8,12 @@ use std::path::{Path, PathBuf};
 
 /// Resolve the portable default and preserve existing Documents aliases; never use CWD.
 pub(crate) fn resolve_recording_root(folder: &str, home: Option<PathBuf>) -> Option<PathBuf> {
-    if folder == janus_services::SettingsStore::DATA_ALIAS {
-        return janus_services::SettingsStore::data_directory();
+    if folder.trim().is_empty() || folder == janus_services::SettingsStore::DATA_ALIAS {
+        return std::env::current_exe()
+            .ok()?
+            .parent()
+            .filter(|path| path.is_absolute())
+            .map(Path::to_path_buf);
     }
     let path = Path::new(folder);
     if path
@@ -24,7 +28,7 @@ pub(crate) fn resolve_recording_root(folder: &str, home: Option<PathBuf>) -> Opt
     if !path.starts_with("Documents") {
         return None;
     }
-    Some(home?.join(path))
+    Some(home.filter(|base| base.is_absolute())?.join(path))
 }
 
 pub(crate) mod choice;

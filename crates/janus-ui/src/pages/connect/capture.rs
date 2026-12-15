@@ -68,9 +68,8 @@ fn terminal_stamp(at: jiff::Zoned) -> String {
 }
 
 fn terminal_dir(kind: &str, folder: &str) -> Option<PathBuf> {
-    let default = janus_services::recording::terminal_directory(kind)?;
-    if folder == janus_services::SettingsStore::DATA_ALIAS {
-        return Some(default);
+    if !matches!(kind, "uart" | "ble" | "tcp" | "mqtt") {
+        return None;
     }
     Some(
         resolve(folder, std::env::home_dir())?
@@ -170,6 +169,9 @@ impl Capture {
         let status_changed = next.is_some() && next != self.status;
         self.segment = path;
         if status_changed {
+            if matches!(next, Some(Status::Failed(_))) {
+                crate::runtime_log::emit(crate::runtime_log::Event::CaptureFailed);
+            }
             self.status = next;
         }
         path_changed || status_changed
@@ -220,6 +222,9 @@ impl Capture {
                             self.status = Some(Status::Starting);
                         })
                 };
+                if result.is_err() {
+                    crate::runtime_log::emit(crate::runtime_log::Event::CaptureFailed);
+                }
                 self.request_error = result.err().map(|e| e.to_string());
             }
             _ => {}
@@ -404,14 +409,17 @@ mod tests {
             .unwrap()
             .parent()
             .unwrap()
-            .join("data");
+            .to_path_buf();
         assert_eq!(resolve("data", None).as_ref(), Some(&expected));
+        assert_eq!(resolve("", None).as_ref(), Some(&expected));
+        assert_eq!(resolve(" ", None).as_ref(), Some(&expected));
+        assert_eq!(
+            resolve("Documents/Janus", Some(PathBuf::from("relative"))),
+            None
+        );
         for kind in ["uart", "ble", "tcp", "mqtt"] {
             let rec = Capture::new(kind, "fixture", "data", true, false);
-            assert_eq!(
-                rec.directory,
-                Some(expected.parent().unwrap().join("log").join(kind))
-            );
+            assert_eq!(rec.directory, Some(expected.join("log").join(kind)));
             assert_eq!(
                 terminal_dir(kind, expected.to_str().unwrap()),
                 Some(expected.join("log").join(kind))

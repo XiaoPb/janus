@@ -393,6 +393,8 @@ impl DeviceWorkspace {
         else {
             return false;
         };
+        use crate::runtime_log::{Event as AppLog, Transport, emit};
+        let transport = Transport::network(s.kind);
         let link = s.network.as_mut().unwrap();
         match event {
             TransportEvent::Data { packet, .. } => {
@@ -446,14 +448,17 @@ impl DeviceWorkspace {
                     return false;
                 };
                 if let Err(e) = result {
+                    emit(AppLog::TransportError(transport));
                     link.error = Some(e.to_string())
                 }
             }
             TransportEvent::Error(e) | TransportEvent::SendFailed { error: e, .. } => {
+                emit(AppLog::TransportError(transport));
                 link.error = Some(e.to_string())
             }
             TransportEvent::Closing => s.disconnect_after_flush = true,
             TransportEvent::Closed { reason } => {
+                emit(AppLog::TransportClosed(transport));
                 if link.close_tab {
                     let k = s.kind;
                     self.close_tab(k, key.session_id);
@@ -874,8 +879,14 @@ impl JanusApp {
                             s.max_bytes = (prefs.mib.max(1) as usize).saturating_mul(1024 * 1024);
                             ui.mock.sessions.insert(id, s);
                             ui.select_tab("ble", Some(id));
+                            crate::runtime_log::emit(crate::runtime_log::Event::TransportOpened(
+                                crate::runtime_log::Transport::Ble,
+                            ));
                         }
                         Err(e) => {
+                            crate::runtime_log::emit(crate::runtime_log::Event::TransportError(
+                                crate::runtime_log::Transport::Ble,
+                            ));
                             net.errors.insert(route, e);
                         }
                     }
@@ -988,8 +999,14 @@ impl JanusApp {
                         if ui.active_tab(k).is_none() {
                             ui.select_tab(k, Some(id));
                         }
+                        crate::runtime_log::emit(crate::runtime_log::Event::TransportOpened(
+                            crate::runtime_log::Transport::network(k),
+                        ));
                     }
                     Err(e) => {
+                        crate::runtime_log::emit(crate::runtime_log::Event::TransportError(
+                            crate::runtime_log::Transport::network(k),
+                        ));
                         net.errors.insert(route, e);
                     }
                 }

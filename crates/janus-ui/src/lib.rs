@@ -9,6 +9,7 @@ pub mod components;
 
 mod live_uart;
 pub mod pages;
+mod runtime_log;
 pub mod state;
 pub mod theme;
 pub mod title_bar;
@@ -66,6 +67,7 @@ pub struct JanusApp {
     service: AppService,
 
     events: mpsc::Receiver<AppEvent>,
+    runtime_log_failed: bool,
     devices: Vec<DeviceTab>,
     live_tab: Option<DeviceId>,
     live_wire: (u64, u64),
@@ -130,16 +132,12 @@ impl JanusApp {
         window: &mut Window,
         cx: &mut Context<Self>,
         mut service: AppService,
-        fixture_mode: bool,
+        preferences: pages::settings::Preferences,
     ) -> Self {
         let offline = service.mode() == ServiceMode::Mock;
-        let preferences = if fixture_mode || workspace_probe_enabled() {
-            pages::settings::Preferences::fixture()
-        } else {
-            pages::settings::Preferences::load_local()
-        };
         preferences.restore_artwork(cx);
         let startup = preferences.applied();
+        runtime_log::emit(runtime_log::Event::WindowReady);
         let requested_theme = startup.theme_mode();
         let system_theme = theme_for_appearance(window.appearance());
         let theme = resolve_theme(requested_theme, system_theme);
@@ -153,7 +151,9 @@ impl JanusApp {
         settings.set_theme_mode(requested_theme);
         settings.set_language(language);
         settings.set_font_size(startup.size);
-        settings.set_data_path(startup.path.clone());
+        if let Some(root) = startup.storage_root() {
+            settings.set_data_path(root.join("data").to_string_lossy().into_owned());
+        }
         theme::legacy::apply_resolved(
             cx,
             theme,
@@ -297,6 +297,7 @@ impl JanusApp {
             service,
 
             events,
+            runtime_log_failed: runtime_log::failed(),
             devices: vec![DeviceTab {
                 device_id: 0,
                 port_name: active_port.clone(),
@@ -758,6 +759,21 @@ impl JanusApp {
         self.last_error = Some(error.into());
     }
 
+    pub(crate) fn sync_storage(&mut self) {
+        let applied = self.preferences.applied();
+        let root = applied.storage_root();
+        let level = applied.app_log_level;
+        let folder = applied.path.clone();
+        self.update_recording_folder(&folder);
+        if let Some(root) = &root {
+            self.service
+                .settings_mut()
+                .set_data_path(root.join("data").to_string_lossy().into_owned());
+        }
+        runtime_log::configure(root.map(runtime_log::directory), level);
+        runtime_log::emit(runtime_log::Event::PreferencesApplied);
+    }
+
     pub fn goto(&mut self, route: Route) {
         if route != Route::Protocols {
             self.protocol_panel.from_plot = false;
@@ -766,6 +782,7 @@ impl JanusApp {
         self.dismiss_search_for_navigation();
         self.record_picker = false;
         if self.route != route {
+            runtime_log::emit(runtime_log::Event::Navigate(route));
             self.devices_ui.stop_repeats();
             if self.route == Route::Plot {
                 self.plot_workspace.dismiss_import();
@@ -799,9 +816,15 @@ impl JanusApp {
     fn drain_events(&mut self) -> bool {
         let hardware = !self.is_mock();
         let mut changed = hardware && self.poll_captures();
+        let log_failed = runtime_log::failed();
+        if log_failed != self.runtime_log_failed {
+            self.runtime_log_failed = log_failed;
+            changed |= self.route == Route::Settings;
+        }
         for event in self.events.try_iter() {
             match event {
                 AppEvent::Connected { device_id, .. } => {
+                    runtime_log::emit(runtime_log::Event::SerialConnected);
                     if let Some(device) = self
                         .devices
                         .iter_mut()
@@ -812,6 +835,7 @@ impl JanusApp {
                     changed = true;
                 }
                 AppEvent::Disconnected { device_id, reason } => {
+                    runtime_log::emit(runtime_log::Event::SerialDisconnected);
                     if let Some(device) = self
                         .devices
                         .iter_mut()
@@ -835,6 +859,7 @@ impl JanusApp {
                     changed = true;
                 }
                 AppEvent::Error { device_id, error } => {
+                    runtime_log::emit(runtime_log::Event::SerialError);
                     if self
                         .devices
                         .iter()
@@ -1218,6 +1243,29 @@ pub fn run() {
     } else {
         None
     };
+    let preferences = if fixture_mode || workspace_probe_enabled() {
+        pages::settings::Preferences::fixture()
+    } else {
+        pages::settings::Preferences::load_local()
+    };
+    // Keep all explicit fixture entry points isolated from the user's log files.
+    let _runtime_log = (!fixture_mode
+        && !std::env::args().any(|arg| arg.starts_with("--smoke") || arg.starts_with("--probe")))
+    .then(runtime_log::start)
+    .flatten();
+    if _runtime_log.is_some() {
+        let applied = preferences.applied();
+        runtime_log::configure(
+            applied.storage_root().map(runtime_log::directory),
+            applied.app_log_level,
+        );
+        runtime_log::emit(runtime_log::Event::Started);
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            runtime_log::panic_marker();
+            previous(info);
+        }));
+    }
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
@@ -1252,7 +1300,7 @@ pub fn run() {
                 ..Default::default()
             };
             let opening = gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| JanusApp::new(window, cx, AppService::with_mode(mode), fixture_mode))
+                cx.new(|cx| JanusApp::new(window, cx, AppService::with_mode(mode), preferences))
             });
             cx.spawn(async move |cx| {
                 let (handle, app) = opening.await.expect("failed to open the Janus window");

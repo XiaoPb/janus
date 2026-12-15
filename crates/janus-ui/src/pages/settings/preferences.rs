@@ -129,6 +129,8 @@ pub struct Values {
     pub linked: bool,
     pub window: u16,
     pub path: String,
+    #[serde(default)]
+    pub(crate) app_log_level: crate::runtime_log::Level,
     pub lines: u32,
     pub mib: u32,
     pub raw: bool,
@@ -187,6 +189,7 @@ impl Default for Values {
             linked: true,
             window: 10,
             path: janus_services::SettingsStore::DATA_ALIAS.into(),
+            app_log_level: crate::runtime_log::Level::default(),
             lines: 2000,
             mib: 64,
             raw: true,
@@ -201,11 +204,17 @@ pub(super) const TERMINAL_ENDINGS: [usize; 4] = [1, 3, 0, 2];
 
 impl Values {
     pub(super) fn displayed_folder(&self) -> String {
-        if self.path == janus_services::SettingsStore::DATA_ALIAS {
-            janus_services::SettingsStore::default_data_path()
+        if self.path.trim().is_empty() || self.path == janus_services::SettingsStore::DATA_ALIAS {
+            self.storage_root()
+                .map(|root| root.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.path.clone())
         } else {
             self.path.clone()
         }
+    }
+
+    pub(crate) fn storage_root(&self) -> Option<std::path::PathBuf> {
+        crate::pages::resolve_recording_root(&self.path, std::env::home_dir())
     }
 
     pub(crate) fn session_ending(&self) -> usize {
@@ -259,7 +268,7 @@ impl Values {
             ),
             Connection => copy!(baud, data_bits, parity, stop, flow, ble, tcp, mqtt),
             Plot => copy!(header, skip, stats, linked, window),
-            Storage => copy!(path, lines, mib, raw, text),
+            Storage => copy!(path, lines, mib, raw, text, app_log_level),
             _ => {}
         }
     }
@@ -336,12 +345,21 @@ impl Values {
     }
 }
 fn valid_directory(path: &str) -> bool {
-    if path == janus_services::SettingsStore::DATA_ALIAS {
-        return janus_services::SettingsStore::data_directory().is_some();
+    if crate::pages::resolve_recording_root(path, std::env::home_dir()).is_none() {
+        return false;
+    }
+    if path.trim().is_empty() || path == janus_services::SettingsStore::DATA_ALIAS {
+        return true;
     }
     let path = path.replace('\\', "/");
+    if cfg!(not(windows)) && path.starts_with('/') {
+        return !path.chars().any(char::is_control);
+    }
     let bytes = path.as_bytes();
     let tail = if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1..3] == *b":/" {
+        if bytes.len() == 3 {
+            return true;
+        }
         &path[3..]
     } else if let Some(local) = path.strip_prefix("Documents/") {
         local
@@ -620,9 +638,16 @@ mod tests {
             ..Default::default()
         };
         let exe = std::env::current_exe().unwrap();
-        let expected = exe.parent().unwrap().join("data");
+        let expected = exe.parent().unwrap();
         assert_eq!(std::path::Path::new(&p.draft.displayed_folder()), expected);
-        for path in ["Documents/Janus", "D:/logs"] {
+        for path in [
+            "Documents/Janus",
+            if cfg!(windows) {
+                "D:/logs"
+            } else {
+                "/tmp/logs"
+            },
+        ] {
             p.draft.path = path.into();
             p.apply(&mut MemoryOnly).unwrap();
             let saved = serde_json::to_vec(&p.applied).unwrap();
@@ -640,6 +665,19 @@ mod tests {
     }
 
     #[test]
+    fn legacy_storage_preferences_default_to_info_and_persist_log_level() {
+        use crate::runtime_log::Level;
+        let mut legacy = serde_json::to_value(Values::default()).unwrap();
+        legacy.as_object_mut().unwrap().remove("app_log_level");
+        let mut stored: Values = serde_json::from_value(legacy).unwrap();
+        assert_eq!(stored.app_log_level, Level::Info);
+        stored.app_log_level = Level::Trace;
+        let saved = serde_json::to_value(&stored).unwrap();
+        assert_eq!(saved["app_log_level"], "trace");
+        assert_eq!(serde_json::from_value::<Values>(saved).unwrap(), stored);
+    }
+
+    #[test]
     fn rejects_invalid_input_and_failed_save() {
         struct Fail(&'static str);
         impl SettingsApi for Fail {
@@ -651,8 +689,8 @@ mod tests {
             section: Storage,
             ..Default::default()
         };
+        assert!(valid_directory(""));
         for bad in [
-            "",
             "D:/../file",
             "C:foo",
             "D:/COM9.txt",
@@ -663,7 +701,12 @@ mod tests {
             p.draft.path = bad.into();
             assert!(p.apply(&mut MemoryOnly).is_err());
         }
-        p.draft.path = r"D:\data".into();
+        p.draft.path = if cfg!(windows) {
+            r"D:\data"
+        } else {
+            "/tmp/janus-storage"
+        }
+        .into();
         for error in ["denied", "disk full"] {
             assert_eq!(p.apply(&mut Fail(error)), Err(error));
             assert_eq!(p.applied.path, janus_services::SettingsStore::DATA_ALIAS);

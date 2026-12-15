@@ -73,10 +73,11 @@ impl Capture {
         if !crate::protocol_probe_enabled()
             && capture.arm_on_bind(binding.protocol.id, status.as_ref())
         {
-            if let Some(path) = crate::pages::resolve_recording_root(folder, std::env::home_dir()) {
+            if let Some(path) = capture_root(folder, std::env::home_dir(), None) {
                 capture.start(service, binding, &path, name);
             } else {
                 capture.feedback = Some(CaptureActionFailure::Directory);
+                crate::runtime_log::emit(crate::runtime_log::Event::ProtocolCaptureFailed);
             }
         }
         capture
@@ -106,6 +107,9 @@ impl Capture {
         }
         .err()
         .map(|_| CaptureActionFailure::Start);
+        if self.feedback.is_some() {
+            crate::runtime_log::emit(crate::runtime_log::Event::ProtocolCaptureFailed);
+        }
     }
 }
 
@@ -553,7 +557,7 @@ fn capture_root(
     if let Some(status) = state.filter(|s| !s.finished) {
         return Some(status.root.clone());
     }
-    crate::pages::resolve_recording_root(applied, home)
+    crate::pages::resolve_recording_root(applied, home).map(|root| root.join("data"))
 }
 fn capture(
     app: &JanusApp,
@@ -615,9 +619,10 @@ fn capture(
                         return;
                     }
                     if let Some(tab) = app.protocol_panel.live.desk.lookup(id)
-                        && let Some(path) = crate::pages::resolve_recording_root(
+                        && let Some(path) = capture_root(
                             &app.preferences.applied().path,
                             std::env::home_dir(),
+                            None,
                         )
                     {
                         tab.capture.start(
@@ -771,7 +776,8 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        exercise_capture(&dir, dir.to_str().unwrap());
+        exercise_capture(&dir.join("data"), dir.to_str().unwrap());
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]
@@ -933,7 +939,7 @@ mod tests {
         status.finished = true;
         assert_eq!(
             capture_root("Documents/Next", Some(home.clone()), Some(&status)),
-            Some(home.join("Documents/Next"))
+            Some(home.join("Documents/Next/data"))
         );
         assert!(capture_root("Next", Some(home.clone()), None).is_none());
         assert!(capture_root("Documents/../Next", Some(home), None).is_none());
