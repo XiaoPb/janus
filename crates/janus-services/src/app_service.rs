@@ -5,7 +5,7 @@
 //!
 //! - [`ServiceMode::Mock`]: virtual COM1/COM2 devices and a synthetic signal,
 //!   used by tests and by demos on machines without hardware.
-//! - [`ServiceMode::Hardware`]: real serial ports and loopback TCP through
+//! - [`ServiceMode::Hardware`]: real serial ports and TCP clients through
 //!   [`DeviceManager`](crate::DeviceManager), decoded with a session-local
 //!   protocol (plain text by default).
 //!
@@ -61,7 +61,7 @@ pub const TEXT_CHANNEL: &str = "text-value";
 /// Backend used by [`AppService`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ServiceMode {
-    /// Real serial ports and loopback TCP (default).
+    /// Real serial ports and TCP clients (default).
     #[default]
     Hardware,
     /// Virtual COM1/COM2 devices with synthetic data.
@@ -330,7 +330,7 @@ impl Default for AppService {
 }
 
 impl AppService {
-    /// Creates the production service (real serial ports and loopback TCP).
+    /// Creates the production service (real serial ports and TCP clients).
     pub fn new() -> Self {
         Self::with_mode(ServiceMode::Hardware)
     }
@@ -433,7 +433,7 @@ impl AppService {
         Ok(device_id)
     }
 
-    /// Open a loopback client explicitly, without changing saved serial settings.
+    /// Open a TCP client explicitly, without changing saved serial settings.
     pub fn connect_tcp(&mut self, addr: std::net::SocketAddr) -> Result<DeviceId, Error> {
         if self.mode != ServiceMode::Hardware {
             return Err(Error::InvalidConfiguration(

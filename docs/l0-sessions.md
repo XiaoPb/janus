@@ -1,6 +1,6 @@
 # L0 传输会话
 
-串口、回环 TCP、BLE Native、MQTT 3.1.1（回环或 TLS） 共用 `janus_transports::session::Transport`。该 trait 也以 `janus_transports::SessionTransport` 导出。应用通过 `janus_services` 使用会话，UI 无需直接依赖 L0。
+串口、TCP 客户端、BLE Native、MQTT 3.1.1（明文 TCP 或 TLS） 共用 `janus_transports::session::Transport`。该 trait 也以 `janus_transports::SessionTransport` 导出。应用通过 `janus_services` 使用会话，UI 无需直接依赖 L0。
 
 ## 创建和发送
 
@@ -9,10 +9,10 @@
 | 串口 | `Session::from(SerialTransport::new(config))` | `SendRequest::bytes(data)` | Stream |
 | TCP | `Session::from(TcpTransport::new(addr)?)` | `SendRequest::bytes(data)` | Stream |
 | BLE Native | `Session::from(BleTransport::new(backend, cfg))` | 默认使用配置中的 TX 特征值 | Notification |
-| MQTT 回环 | `mqtt::session(addr, client_id, timeout)` | `SendRequest::topic(topic, data)` | Message |
+| MQTT 明文 TCP | `mqtt::session(addr, client_id, timeout)` | `SendRequest::topic(topic, data)` | Message |
 | MQTT TLS | `mqtt::tls_session(host, port, client_id, ca, timeout)` | `SendRequest::topic(topic, data)` | Message |
 
-在 GPUI 中，TCP 和 MQTT TLS 使用后台执行器调用 `NetworkTarget::open()` 完成握手，再由 `AppService::attach_network()` 注册。使用 `request_disconnect(key)` 异步关闭。重新连接创建新的会话并需要重新订阅。TLS 只信任选定的 CA，并校验服务器名称。默认不会自动连接公共服务。
+在 GPUI 中，TCP 与 MQTT 使用后台执行器调用 `NetworkTarget::open()` 完成握手，再由 `AppService::attach_network()` 注册。使用 `request_disconnect(key)` 异步关闭。重新连接创建新的会话并需要重新订阅。TLS 只信任选定的 CA，并校验服务器名称。默认不会自动连接公共服务。
 
 BLE 扫描使用 `janus_services::scan_ble(duration)`，异步返回按设备 ID 去重的广播结果。该路径与已有的 GATT 收发能力独立。
 
@@ -86,9 +86,9 @@ cargo test --locked -p janus-transports -p janus-services --all-features -- --ig
 | 页面 | 当前硬件模式 | 暂不可用 |
 |---|---|---|
 | 串口 | 枚举、连接和收发，沿用现有实机终端 | 以已验收的串口能力为准 |
-| BLE | 手动扫描、唯一 GH3220_Nordic 的 GATT 通知及写入 | 其他设备的通用 GATT 选择器、传感样本解码 |
-| TCP | 本机回环客户端收发 | 界面中的 TCP 监听及远端 TCP |
-| MQTT | 使用 CA 的原生 TLS、精确主题 QoS 0 订阅及非保留发布 | QoS 1/2、保留发布及通配主题 |
+| BLE | 手动扫描，按原生 ID 选择设备；已知 GH 特征或唯一的同服务 Notify/Write 配对 | 多组通道的手动选择器、未实现的传感协议 |
+| TCP | IPv4、IPv6 或主机名的客户端收发；独立本机回显入口 | TCP 监听 |
+| MQTT | 原生 TLS（默认）或显式明文 TCP，精确主题 QoS 0，可保留发布 | QoS 1/2、账户认证及通配主题 |
 
 BLE / TCP / MQTT 页中未接入的录制、循环发送和运行期参数热更新不提供模拟成功反馈。前文的实机结果是历史验收；常规回归只跑离线和本机回环，不自动触发蓝牙扫描、占用串口或访问公共 Broker。
 
@@ -96,6 +96,15 @@ BLE / TCP / MQTT 页中未接入的录制、循环发送和运行期参数热更
 
 ## GH3220 专项与扫描列表
 
-- 手动扫描后用 GPUI Kit List 展示设备；点击或方向键选择不会发起连接。仅显式点击连接，且精确名称唯一、Notify 0003 和 Write 0004 位于同一服务且能力匹配时，才建立会话。地址仅用于显示，可能随广播轮换；bluest 0.7 未公开原始 watcher BluetoothAddress；Windows 兼容回退不依赖 Debug 格式，也不假定 ID 永远遵循某种编码，仅接受系统 DeviceId 的明确本机和对端地址对，其他情况显示不可用，内部仍以原生句柄区分设备。
+- 手动扫描后用 GPUI Kit List 展示设备；点击或方向键选择不会发起连接。仅显式点击连接才连接所选设备。正式模式不检查 GH 广播名；专用 GH 真机脚本才按唯一广播名筛选，并要求 Notify 0003 和 Write 0004 同服务且能力匹配。地址仅用于显示，可能随广播轮换；bluest 0.7 未公开原始 watcher BluetoothAddress；Windows 兼容回退不依赖 Debug 格式，也不假定 ID 永远遵循某种编码，仅接受系统 DeviceId 的明确本机和对端地址对，其他情况显示不可用，内部仍以原生句柄区分设备。
 - 2026-12-14 隐藏 Windows 真机入口 b91a6fc：5 秒内收到 31 个通知（5754 B），30 个数据封包和 1 个固件版本响应，CRC 和长度错误均为零。只发送一次 GET_VER(FW)（6 B），主动断开并观察到 Closed。封包统计不代表样本有效性或高负载无损。
 - 真机专项需单独授权、专用环境变量 JANUS_TEST_GH3220=GH3220_Nordic 和 --smoke-gh3220，不纳入日常测试。调试版 --ble-list-demo 仅展示 90 条合成行，不代表扫描或真机验收。
+
+## 正式连接与测试门禁审查（2026-12-15）
+
+- 串口：正式路径按系统端口枚举及所选设备工作，两套 GH 协议的命令不依赖端口号。COM9/COM10 只用于显式运行的串口、GH µProtocol、GH RPC 和简单协议的验收用例。
+- BLE：不检查用户所选设备的广播名；同名设备按原生 ID 区分，允许不同设备各自开会话。若发现唯一的 GH 配对会优先使用，否则按 GATT 真实能力选择唯一的同服务配对。不套用模拟 MTU；写入失败按实际系统错误反馈。多通道歧义须由未来的手动通道选择器解决，不猜测接收和写入目标。
+- TCP：正式客户端接受 IPv4、IPv6 和主机名，端口须有效；回显入口独立。监听是未实现功能，并非测试白名单。
+- MQTT：TLS 失败不得降级，测试 CA 环境变量不进入普通页面；明文 TCP 要用户主动选。Client ID 按 MQTT UTF-8 字段校验，不额外限制为 23 个 ASCII 字母数字，具体 Broker 的命名策略仍可能拒绝。支持显式保留发布；清除 Broker 保留消息需要再次确认。认证、QoS 1/2 和通配订阅未实现。
+- 协议：已实现命令按当前会话、协议版本、路由及返回格式校验；不按测试设备名、端口或测试环境变量决定是否可用。没有可核对的线协议或返回语义的命令不得伪造成功；未接入实链路的循环发送、运行期参数热更新等功能不伪装为可用。
+- 普通启动忽略残留的测试模式设置，不进入 Mock。模拟、材质探针及真机专项只能由显式参数触发。串口虚拟对、TCP/MQTT 非回环用例均通过；网络用例只连接本机指定网卡地址上的临时测试服务。BLE 使用 GATT 路由回归，没有新增真机实测，MQTT 未访问公共 Broker。

@@ -111,11 +111,110 @@ fn roundtrip(target: NetworkTarget, topic: Option<String>) {
     println!(
         "{}: independent TX + matching RX, 8 bytes, closed",
         if matches!(route, Route::Topic(_)) {
-            "MQTT/TLS"
+            "MQTT"
         } else {
             "TCP"
         }
     );
+}
+
+fn real_tcp_host(bind: &str, host: &str) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind((bind, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let peer = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let mut bytes = [0; 8];
+        socket.read_exact(&mut bytes).unwrap();
+        socket.write_all(&bytes).unwrap();
+        let _ = socket.read(&mut bytes);
+    });
+    roundtrip(
+        NetworkTarget::TcpHost {
+            host: host.into(),
+            port,
+        },
+        None,
+    );
+    peer.join().unwrap();
+}
+
+#[test]
+fn real_tcp_host_roundtrip() {
+    real_tcp_host("127.0.0.1", "localhost");
+}
+
+#[test]
+#[ignore = "requires an explicitly selected IP belonging to this computer"]
+fn real_tcp_non_loopback_roundtrip() {
+    let address: std::net::IpAddr = std::env::var("JANUS_TEST_TCP_LOCAL_IP")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(!address.is_loopback() && !address.is_unspecified());
+    let addr = address.to_string();
+    real_tcp_host(&addr, &addr);
+}
+
+fn real_mqtt_tcp(bind: &str) {
+    use std::io::{Read, Write};
+    const ID: &str = "janus-client_设备-00123456789";
+    let listener = std::net::TcpListener::bind((bind, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let peer = std::thread::spawn(move || {
+        fn read_frame(socket: &mut std::net::TcpStream, header: u8) -> Vec<u8> {
+            let mut prefix = [0; 2];
+            socket.read_exact(&mut prefix).unwrap();
+            assert_eq!(prefix[0], header);
+            assert!(prefix[1] < 128);
+            let mut body = vec![0; prefix[1] as usize];
+            socket.read_exact(&mut body).unwrap();
+            body
+        }
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let hello = read_frame(&mut socket, 0x10);
+        assert_eq!(&hello[12..], ID.as_bytes());
+        socket.write_all(&[0x20, 2, 0, 0]).unwrap();
+        let subscribe = read_frame(&mut socket, 0x82);
+        socket
+            .write_all(&[0x90, 3, subscribe[0], subscribe[1], 0])
+            .unwrap();
+        let message = read_frame(&mut socket, 0x30);
+        let reply = [vec![0x30, message.len() as u8], message].concat();
+        socket.write_all(&reply).unwrap();
+        assert!(read_frame(&mut socket, 0xe0).is_empty());
+    });
+    roundtrip(
+        NetworkTarget::MqttTcp {
+            host: bind.into(),
+            port,
+            client_id: ID.into(),
+        },
+        Some("janus/validation".into()),
+    );
+    peer.join().unwrap();
+}
+
+#[test]
+fn real_mqtt_tcp_roundtrip() {
+    real_mqtt_tcp("127.0.0.1");
+}
+
+#[test]
+#[ignore = "requires an explicitly selected IP belonging to this computer"]
+fn real_mqtt_non_loopback_roundtrip() {
+    let address: std::net::IpAddr = std::env::var("JANUS_TEST_TCP_LOCAL_IP")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(!address.is_loopback() && !address.is_unspecified());
+    real_mqtt_tcp(&address.to_string());
 }
 
 #[test]

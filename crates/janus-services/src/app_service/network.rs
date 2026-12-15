@@ -11,7 +11,16 @@ use std::{
 
 pub enum NetworkTarget {
     Tcp(SocketAddr),
+    TcpHost {
+        host: String,
+        port: u16,
+    },
     LocalEcho,
+    MqttTcp {
+        host: String,
+        port: u16,
+        client_id: String,
+    },
     MqttTls {
         host: String,
         port: u16,
@@ -33,6 +42,20 @@ impl NetworkTarget {
         let started = Instant::now();
         let mut echo = None;
         let (session, kind, endpoint) = match self {
+            Self::MqttTcp {
+                host,
+                port,
+                client_id,
+            } => (
+                janus_transports::mqtt::tcp_session(
+                    &host,
+                    port,
+                    &client_id,
+                    Duration::from_secs(10),
+                ),
+                TransportType::Mqtt,
+                format!("{host}:{port}"),
+            ),
             Self::MqttTls {
                 host,
                 port,
@@ -49,22 +72,20 @@ impl NetworkTarget {
                 (session, TransportType::Mqtt, format!("{host}:{port}"))
             }
             target => {
-                let addr = match target {
-                    Self::Tcp(addr) => addr,
+                let tcp = match target {
+                    Self::Tcp(addr) => TcpTransport::new(addr),
+                    Self::TcpHost { host, port } => TcpTransport::with_host(&host, port),
                     Self::LocalEcho => {
                         let listener = TcpListener::bind("127.0.0.1:0")?;
                         let addr = listener.local_addr()?;
                         echo = Some(listener);
-                        addr
+                        TcpTransport::new(addr)
                     }
                     _ => unreachable!(),
-                };
-                let tcp = TcpTransport::new(addr).map_err(io::Error::other)?;
-                (
-                    TransportSession::from(tcp),
-                    TransportType::Tcp,
-                    addr.to_string(),
-                )
+                }
+                .map_err(io::Error::other)?;
+                let endpoint = tcp.endpoint();
+                (TransportSession::from(tcp), TransportType::Tcp, endpoint)
             }
         };
         let handle = DeviceHandle::open(session)?;

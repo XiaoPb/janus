@@ -18,7 +18,7 @@ fn mqtt_clean_reconnect_and_retained_metadata() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     for (id, timeout) in [
-        ("bad!", WAIT),
+        ("bad\0id", WAIT),
         ("j1", Duration::ZERO),
         ("j1", Duration::from_secs(3)),
     ] {

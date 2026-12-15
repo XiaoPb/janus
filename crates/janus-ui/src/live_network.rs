@@ -18,6 +18,8 @@ pub(crate) struct Link {
     view: mqtt::View,
     profile_id: Option<String>,
     close_tab: bool,
+    ble_peer: Option<ScanDevice>,
+    pub(crate) ble_route: Option<String>,
     gh: Option<janus_services::GhStats>,
 }
 
@@ -107,7 +109,7 @@ fn editor(k: &'static str, w: &mut Window, cx: &mut Cx<'_>) -> Editor {
     let mut e = Editor::new(k, 0, defaults(k), w, cx);
     e.values.pop(); // Hardware timeouts are fixed by the service.
     if k == "mqtt" {
-        let path = std::env::var("JANUS_EMQX_CA").unwrap_or_default();
+        let path = String::new();
         e.values.push((
             "CA",
             cx.new(|cx| InputState::new(w, cx).default_value(path)),
@@ -129,21 +131,31 @@ fn target(k: &str, p: &Profile, ca: &str, echo: bool) -> Result<NetworkTarget, S
     let host = p.host.trim();
     match k {
         "tcp" => {
-            let ip = host
-                .parse::<std::net::IpAddr>()
-                .map_err(|_| "Expected 127.0.0.1 / ::1")?;
-            if !ip.is_loopback() {
-                return Err("TCP: loopback only".into());
+            if host.is_empty() {
+                return Err("请输入主机名或 IP 地址 / Enter a host name or IP address".into());
             }
-            Ok(NetworkTarget::Tcp((ip, port).into()))
+            Ok(NetworkTarget::TcpHost {
+                host: host.into(),
+                port,
+            })
         }
         "mqtt"
             if !host.is_empty()
-                && !ca.trim().is_empty()
-                && !p.client.is_empty()
-                && p.client.len() <= 23
-                && p.client.bytes().all(|v| v.is_ascii_alphanumeric()) =>
+                && !host.contains(['@', '/', '?', '#'])
+                && !p.client.trim().is_empty()
+                && p.client.len() <= u16::MAX as usize
+                && !p.client.chars().any(char::is_control) =>
         {
+            if !p.tls {
+                return Ok(NetworkTarget::MqttTcp {
+                    host: host.into(),
+                    port,
+                    client_id: p.client.clone(),
+                });
+            }
+            if ca.trim().is_empty() {
+                return Err("TLS: 请选择 CA 证书 / Select a CA certificate".into());
+            }
             Ok(NetworkTarget::MqttTls {
                 host: host.into(),
                 port,
@@ -151,11 +163,12 @@ fn target(k: &str, p: &Profile, ca: &str, echo: bool) -> Result<NetworkTarget, S
                 ca: ca.trim().into(),
             })
         }
-        _ => Err("MQTT TLS: host, CA, Client ID (1–23, A–Z / a–z / 0–9)".into()),
+        _ => Err("MQTT: host and Client ID (1–65535 UTF-8 bytes)".into()),
     }
 }
 fn same_mqtt_identity(a: &Profile, b: &Profile) -> bool {
-    a.client == b.client
+    a.tls == b.tls
+        && a.client == b.client
         && a.host
             .trim()
             .trim_end_matches('.')
@@ -164,6 +177,14 @@ fn same_mqtt_identity(a: &Profile, b: &Profile) -> bool {
 }
 fn exact(topic: &str) -> bool {
     !topic.is_empty() && topic.len() <= u16::MAX as usize && !topic.contains(['+', '#', '\0'])
+}
+
+fn gatt_label(id: u128) -> String {
+    if id & ((1_u128 << 96) - 1) == 0x1000_8000_0080_5f9b_34fb {
+        format!("{:04X}", id >> 96)
+    } else {
+        format!("{id:032X}")
+    }
 }
 
 impl Link {
@@ -177,6 +198,8 @@ impl Link {
             view: Default::default(),
             profile_id: None,
             close_tab: false,
+            ble_peer: None,
+            ble_route: None,
             gh: None,
         }
     }
@@ -233,11 +256,11 @@ impl DeviceWorkspace {
                         "{v} · QoS 0{}",
                         if packet.retain { " · retain" } else { "" }
                     ),
-                    janus_services::Route::Gatt { .. } => {
+                    janus_services::Route::Gatt { characteristic, .. } => {
                         if packet.direction == Direction::Rx {
-                            "Notify 0003".into()
+                            format!("Notify {}", gatt_label(characteristic))
                         } else {
-                            "Write 0004".into()
+                            format!("Write {}", gatt_label(characteristic))
                         }
                     }
                     _ => "stream".into(),
@@ -509,19 +532,21 @@ impl JanusApp {
         let ui = &mut self.devices_ui;
         if k == "ble" {
             let Some(net) = &mut ui.network else { return };
-            let Some(device) = net.selected_gh() else {
+            let Some(device) = net.selected_ble() else {
                 return;
             };
             if net.scan.busy || !net.busy.insert(route) {
                 return;
             }
             net.errors.remove(&route);
-            if ui
-                .mock
-                .sessions
-                .values()
-                .any(|s| s.online && s.kind == "ble")
-            {
+            if ui.mock.sessions.values().any(|s| {
+                s.online
+                    && s.kind == "ble"
+                    && s.network
+                        .as_ref()
+                        .and_then(|l| l.ble_peer.as_ref())
+                        .is_some_and(|p| p.same_device(&device))
+            }) {
                 net.errors.insert(
                     route,
                     if self.language == Language::English {
@@ -536,16 +561,16 @@ impl JanusApp {
                 return;
             }
             let device_name = device.name.clone();
+            let peer = device.clone();
             cx.notify();
             cx.spawn(async move |this, cx| {
                 let ready = cx
                     .background_executor()
                     .spawn(async move {
-                        if crate::real_gh_plot() || std::env::args().any(|a| a == "--smoke-gh3220")
-                        {
-                            device.open_gh3220_for_smoke()
+                        if crate::real_gh_plot() || crate::real_gh_smoke() {
+                            device.open_selected_for_smoke()
                         } else {
-                            device.open_gh3220()
+                            device.open_selected()
                         }
                     })
                     .await;
@@ -553,8 +578,13 @@ impl JanusApp {
                     let ui = &mut app.devices_ui;
                     let Some(net) = &mut ui.network else { return };
                     net.busy.remove(&route);
-                    match ready.and_then(|r| app.service.attach_ble(r).map_err(|e| e.to_string())) {
-                        Ok(id) => {
+                    match ready.and_then(|(r, rx, tx, gh)| {
+                        app.service
+                            .attach_ble(r)
+                            .map(|id| (id, rx, tx, gh))
+                            .map_err(|e| e.to_string())
+                    }) {
+                        Ok((id, rx, tx, gh)) => {
                             let key = app.service.session_key(id).expect("attached BLE");
                             let mut s = Session::new(id, "ble", 0);
                             s.hardware = true;
@@ -562,7 +592,13 @@ impl JanusApp {
                             let mut link =
                                 Link::new(key, device_name.clone().unwrap_or_else(|| "BLE".into()));
                             link.recording_alias = device_name;
-                            link.gh = Some(Default::default());
+                            link.ble_peer = Some(peer);
+                            link.ble_route = Some(format!(
+                                "Notify {} · Write {}",
+                                gatt_label(rx),
+                                gatt_label(tx)
+                            ));
+                            link.gh = gh.then(Default::default);
                             s.network = Some(link);
                             s.route = 1;
                             s.notify = true;
@@ -783,10 +819,15 @@ impl JanusApp {
                 let empty = k == "mqtt" && value.is_empty();
                 if empty && view.confirm_empty.as_deref() != Some(&topic) {
                     view.confirm_empty = Some(topic.clone());
-                    s.error = "再次点击确认空消息 / Confirm empty payload";
+                    s.error = if view.retain {
+                        "确认清除保留消息 / Confirm clearing retained message"
+                    } else {
+                        "再次点击确认空消息 / Confirm empty payload"
+                    };
                     return;
                 }
                 view.confirm_empty = None;
+                let retain = view.retain;
                 let bytes = match if empty {
                     Ok(Vec::new())
                 } else {
@@ -799,7 +840,9 @@ impl JanusApp {
                     }
                 };
                 let req = if k == "mqtt" {
-                    SendRequest::topic(topic, bytes)
+                    let mut req = SendRequest::topic(topic, bytes);
+                    req.retain = retain;
+                    req
                 } else {
                     SendRequest::bytes(bytes)
                 };
@@ -1008,10 +1051,9 @@ fn ble_hint(selected: bool, can_connect: bool, en: bool) -> Option<&'static str>
 }
 
 impl Network {
-    fn selected_gh(&self) -> Option<ScanDevice> {
+    fn selected_ble(&self) -> Option<ScanDevice> {
         let devices = self.scan.result.as_ref()?.as_ref().ok()?;
-        let d = janus_services::gh3220_target(devices)?;
-        (devices.get(self.scan.selected?)? == &d).then_some(d)
+        devices.get(self.scan.selected?).cloned()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1098,7 +1140,7 @@ impl Network {
             }
             if let Some(hint) = ble_hint(
                 self.scan.selected.is_some(),
-                self.selected_gh().is_some(),
+                self.selected_ble().is_some(),
                 en,
             ) {
                 details = details.child(text(hint, t.ink_muted));
@@ -1113,13 +1155,13 @@ impl Network {
             rows = rows.child(text(
                 if k == "tcp" {
                     w(
-                        "TCP 客户端 · 仅本机回环，暂不支持监听",
-                        "TCP client · loopback only, no listener",
+                        "TCP 客户端 · 可连接主机名或 IP，暂不支持监听",
+                        "TCP client · connect by hostname or IP, no listener",
                     )
                 } else {
                     w(
-                        "MQTT 3.1.1 · TLS · 暂不支持账户认证",
-                        "MQTT 3.1.1 · TLS · no account authentication",
+                        "MQTT 3.1.1 · TCP / TLS · 暂不支持账户认证",
+                        "MQTT 3.1.1 · TCP / TLS · no account authentication",
                     )
                 },
                 t.ink_muted,
@@ -1186,7 +1228,7 @@ impl Network {
             })
             .with_variant(ButtonVariant::Primary)
             .h(px(34.))
-            .disabled(busy || k == "ble" && self.selected_gh().is_none())
+            .disabled(busy || k == "ble" && self.selected_ble().is_none())
             .on_click(cx.listener(move |app, _, _, cx| app.connect_network(route, false, cx)));
         (page, details, rows, footer, reset, action, notice)
     }
@@ -1231,6 +1273,15 @@ mod tests {
     use super::*;
     use janus_services::{Boundary, Packet};
 
+    #[test]
+    fn gatt_label_uses_the_actual_characteristic() {
+        assert_eq!(gatt_label(0x0000ffe1_0000_1000_8000_00805f9b34fb), "FFE1");
+        assert_eq!(gatt_label(0x00000004_0000_1000_8000_00805f9b34fb), "0004");
+        assert_eq!(
+            gatt_label(0x12340000_0000_1111_2222_333344445555),
+            "12340000000011112222333344445555"
+        );
+    }
     #[test]
     fn ble_details_prompt_only_for_missing_or_unavailable_selection() {
         assert_eq!(ble_hint(false, false, false), Some("请选择设备"));
@@ -1407,19 +1458,30 @@ mod tests {
         assert!(!ui.mock.sessions.contains_key(&2));
     }
     #[test]
-    fn configuration_is_inert_and_never_downgrades_tls_or_opens_a_remote_tcp_endpoint() {
+    fn configuration_is_inert_and_accepts_tcp_hostnames_and_remote_addresses() {
         let mut p = defaults("tcp");
+        for host in ["127.0.0.1", "192.0.2.1", "office.example.invalid", "[::1]"] {
+            p.host = host.into();
+            assert!(matches!(
+                target("tcp", &p, "", false),
+                Ok(NetworkTarget::TcpHost { host: actual, .. }) if actual == host
+            ));
+        }
         assert!(matches!(
-            target("tcp", &p, "", false),
-            Ok(NetworkTarget::Tcp(_))
+            target("tcp", &p, "", true),
+            Ok(NetworkTarget::LocalEcho)
         ));
-        p.host = "192.0.2.1".into();
-        assert!(target("tcp", &p, "", false).is_err());
-        let p = defaults("mqtt");
+        let mut p = defaults("mqtt");
+        p.client = "设备-A_12345678901234567890123".into();
         assert!(target("mqtt", &p, "", false).is_err());
         assert!(matches!(
             target("mqtt", &p, "example.crt", false),
             Ok(NetworkTarget::MqttTls { .. })
+        ));
+        p.tls = false;
+        assert!(matches!(
+            target("mqtt", &p, "", false),
+            Ok(NetworkTarget::MqttTcp { .. })
         ));
         assert!(exact("设备/数据"));
         for value in ["", "a/+", "#", "a\0b"] {

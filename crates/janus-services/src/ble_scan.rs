@@ -112,6 +112,37 @@ fn resolve(
     };
     Ok((rx.path, tx.path, !tx.write))
 }
+// Choose only a single compatible same-service path. Known GH UUIDs take
+// precedence, but an ambiguous GH configuration must never fall through.
+fn resolve_selected(
+    ch: &[crate::ble::Channel],
+) -> Result<(crate::ble::Path, crate::ble::Path, bool), String> {
+    let mut pairs = ch.iter().filter(|r| r.notify).flat_map(|r| {
+        ch.iter()
+            .filter(move |w| {
+                w.path.service == r.path.service && (w.write || w.write_without_response)
+            })
+            .map(move |w| (r.path, w.path, !w.write))
+    });
+    let mut known = pairs
+        .clone()
+        .filter(|(r, w, _)| r.characteristic == RX && w.characteristic == TX);
+    if let Some(pair) = known.next() {
+        return if known.next().is_none() {
+            Ok(pair)
+        } else {
+            Err("Multiple GH Notify/Write pairs / 存在多组 GH 收发通道".into())
+        };
+    }
+    let pair = pairs
+        .next()
+        .ok_or("No same-service Notify/Write pair / 未找到同一服务下的通知与写入通道")?;
+    if pairs.next().is_some() {
+        return Err("Multiple Notify/Write pairs / 存在多组收发通道，无法自动选择".into());
+    }
+    Ok(pair)
+}
+
 /// Resolves a unique target from the latest complete scan. Call open on a worker.
 pub fn gh3220_target(devices: &[ScanDevice]) -> Option<ScanDevice> {
     let mut hits = devices.iter().filter(|d| d.name.as_deref() == Some(TARGET));
@@ -183,11 +214,23 @@ fn smoke_flags_are_exclusive_and_plot_is_debug_only() {
 
 impl ScanDevice {
     pub fn open_gh3220(self) -> Result<crate::PreparedBle, String> {
-        self.open_checked(false)
+        self.open_checked(false, true).map(|(ready, _, _, _)| ready)
     }
 
     /// Dedicated acceptance path: refuse a shared or indeterminate connection.
     pub fn open_gh3220_for_smoke(self) -> Result<crate::PreparedBle, String> {
+        self.open_selected_for_smoke().map(|(ready, _, _, _)| ready)
+    }
+
+    pub fn same_device(&self, other: &Self) -> bool {
+        self.native_id == other.native_id
+    }
+
+    pub fn open_selected(self) -> Result<(crate::PreparedBle, u128, u128, bool), String> {
+        self.open_checked(false, false)
+    }
+
+    pub fn open_selected_for_smoke(self) -> Result<(crate::PreparedBle, u128, u128, bool), String> {
         if !smoke_allowed(
             cfg!(windows),
             cfg!(debug_assertions),
@@ -196,11 +239,15 @@ impl ScanDevice {
         ) {
             return Err("smoke gated".into());
         }
-        self.open_checked(true)
+        self.open_checked(true, true)
     }
 
-    fn open_checked(self, smoke: bool) -> Result<crate::PreparedBle, String> {
-        if self.name.as_deref() != Some(TARGET) {
+    fn open_checked(
+        self,
+        smoke: bool,
+        gh_only: bool,
+    ) -> Result<(crate::PreparedBle, u128, u128, bool), String> {
+        if smoke && self.name.as_deref() != Some(TARGET) {
             return Err("Not GH3220_Nordic".into());
         }
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -222,7 +269,11 @@ impl ScanDevice {
                 .map_err(|e| e.to_string())?;
             Ok::<_, String>((b, ch))
         })?;
-        let (rx, tx, without_response) = resolve(&ch)?;
+        let (rx, tx, without_response) = if gh_only {
+            resolve(&ch)?
+        } else {
+            resolve_selected(&ch)?
+        };
         crate::PreparedBle::open(
             backend,
             crate::ble::BleConfig {
@@ -232,8 +283,69 @@ impl ScanDevice {
                 without_response,
             },
         )
+        .map(|ready| {
+            (
+                ready,
+                rx.characteristic,
+                tx.characteristic,
+                rx.characteristic == RX && tx.characteristic == TX,
+            )
+        })
         .map_err(|e| e.to_string())
     }
+}
+#[test]
+fn native_routes_choose_by_capability_not_name() {
+    use crate::ble::{Channel, Path};
+    let rx = Channel {
+        path: Path {
+            service: 1,
+            characteristic: 10,
+        },
+        notify: true,
+        write: false,
+        write_without_response: false,
+    };
+    let tx = Channel {
+        path: Path {
+            service: 1,
+            characteristic: 11,
+        },
+        notify: false,
+        write: false,
+        write_without_response: true,
+    };
+    let gh_rx = Channel {
+        path: Path {
+            service: 2,
+            characteristic: RX,
+        },
+        ..rx
+    };
+    let gh_tx = Channel {
+        path: Path {
+            service: 2,
+            characteristic: TX,
+        },
+        write: true,
+        ..tx
+    };
+    assert_eq!(
+        resolve_selected(&[rx, tx]).unwrap(),
+        (rx.path, tx.path, true)
+    );
+    assert_eq!(
+        resolve_selected(&[rx, tx, gh_rx, gh_tx]).unwrap(),
+        (gh_rx.path, gh_tx.path, false)
+    );
+    assert!(resolve_selected(&[rx, gh_tx]).is_err());
+    assert!(resolve_selected(&[rx, tx, tx]).is_err());
+    assert!(resolve_selected(&[gh_rx, gh_tx, gh_tx]).is_err());
+    let both = Channel { write: true, ..rx };
+    assert_eq!(
+        resolve_selected(&[both]).unwrap(),
+        (rx.path, rx.path, false)
+    );
 }
 #[test]
 fn reject_ambiguous_or_wrong_service() {

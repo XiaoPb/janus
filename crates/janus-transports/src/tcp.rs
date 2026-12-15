@@ -1,6 +1,6 @@
 use std::{
     io::{self, Read, Write},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream},
+    net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs},
     sync::{Arc, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -59,31 +59,107 @@ impl State {
     }
 }
 
-/// Numeric loopback-only TCP client. RX boundaries are arbitrary stream chunks,
+enum Endpoint {
+    Address(SocketAddr),
+    Host { host: String, port: u16 },
+}
+
+impl std::fmt::Display for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Address(addr) => write!(f, "{addr}"),
+            Self::Host { host, port } => write!(f, "{host}:{port}"),
+        }
+    }
+}
+
+fn valid_peer(addr: SocketAddr) -> bool {
+    addr.port() != 0 && !addr.ip().is_unspecified() && !addr.ip().is_multicast()
+}
+
+/// TCP client. RX boundaries are arbitrary stream chunks,
 /// not messages. An idle socket remains connected until EOF, failure or close.
 pub struct TcpTransport {
-    addr: SocketAddr,
+    endpoint: Endpoint,
     state: Arc<Mutex<State>>,
     reader: Option<JoinHandle<()>>,
 }
 
 impl TcpTransport {
     pub fn new(addr: SocketAddr) -> Result<Self, TransportError> {
-        if addr.port() == 0
-            || !matches!(
-                addr.ip(),
-                IpAddr::V4(Ipv4Addr::LOCALHOST) | IpAddr::V6(Ipv6Addr::LOCALHOST)
-            )
-        {
+        if !valid_peer(addr) {
             return Err(TransportError::InvalidConfiguration(
-                "TCP requires 127.0.0.1 or ::1 and a nonzero port".into(),
+                "TCP requires a unicast peer address and a nonzero port".into(),
             ));
         }
-        Ok(Self {
-            addr,
+        Ok(Self::for_endpoint(Endpoint::Address(addr)))
+    }
+
+    /// Accept an IPv4/IPv6 address or DNS host. DNS and I/O are deferred to open.
+    pub fn with_host(host: &str, port: u16) -> Result<Self, TransportError> {
+        let host = host.trim();
+        let literal = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        if let Ok(ip) = literal.parse::<std::net::IpAddr>() {
+            return Self::new(SocketAddr::new(ip, port));
+        }
+        if port == 0
+            || host.is_empty()
+            || host.len() > 253
+            || host.chars().any(|c| {
+                c.is_control()
+                    || c.is_whitespace()
+                    || matches!(c, ':' | '/' | '\\' | '@' | '[' | ']')
+            })
+        {
+            return Err(TransportError::InvalidConfiguration(
+                "TCP requires a host name or IP address and a nonzero port".into(),
+            ));
+        }
+        Ok(Self::for_endpoint(Endpoint::Host {
+            host: host.into(),
+            port,
+        }))
+    }
+
+    fn for_endpoint(endpoint: Endpoint) -> Self {
+        Self {
+            endpoint,
             state: Arc::default(),
             reader: None,
-        })
+        }
+    }
+
+    fn connect_peer(&self) -> io::Result<TcpStream> {
+        let (host, port) = match &self.endpoint {
+            Endpoint::Address(addr) => return TcpStream::connect_timeout(addr, IO_TIMEOUT),
+            Endpoint::Host { host, port } => (host, *port),
+        };
+        let addresses = (host.as_str(), port)
+            .to_socket_addrs()?
+            .filter(|addr| valid_peer(*addr))
+            .collect::<Vec<_>>();
+        let start = Instant::now();
+        let mut last = io::Error::new(io::ErrorKind::AddrNotAvailable, "no usable TCP address");
+        for (index, addr) in addresses.iter().enumerate() {
+            // Leave time for later addresses (often a different IP family).
+            let remaining = IO_TIMEOUT.saturating_sub(start.elapsed());
+            let attempt = remaining / (addresses.len() - index) as u32;
+            if attempt.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            match TcpStream::connect_timeout(addr, attempt) {
+                Ok(stream) => return Ok(stream),
+                Err(error) => last = error,
+            }
+        }
+        Err(last)
+    }
+
+    pub fn endpoint(&self) -> String {
+        self.endpoint.to_string()
     }
 
     pub fn is_open(&self) -> bool {
@@ -161,8 +237,8 @@ impl Transport for TcpTransport {
             return Err(TransportError::AlreadyOpen);
         }
         self.close()?; // Join a prior EOF reader before publishing a new session.
-        let fail = |e: io::Error| TransportError::OpenFailed(format!("TCP {}: {e}", self.addr));
-        let writer = TcpStream::connect_timeout(&self.addr, IO_TIMEOUT).map_err(fail)?;
+        let fail = |e: io::Error| TransportError::OpenFailed(format!("TCP {}: {e}", self.endpoint));
+        let writer = self.connect_peer().map_err(fail)?;
         writer.set_nodelay(true).map_err(fail)?;
         writer.set_write_timeout(Some(IO_TIMEOUT)).map_err(fail)?;
         writer.set_read_timeout(Some(IO_TIMEOUT)).map_err(fail)?;
@@ -226,7 +302,7 @@ impl Drop for TcpTransport {
 
 impl From<TcpTransport> for Session {
     fn from(mut transport: TcpTransport) -> Self {
-        let address = transport.addr.to_string();
+        let address = transport.endpoint.to_string();
         Session::new(
             Capabilities {
                 boundary: Boundary::Stream,
@@ -249,7 +325,7 @@ impl From<TcpTransport> for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use std::net::{Ipv4Addr, TcpListener};
 
     fn listener() -> Option<TcpListener> {
         match TcpListener::bind((Ipv4Addr::LOCALHOST, 0)) {
@@ -270,12 +346,19 @@ mod tests {
     }
 
     #[test]
-    fn restrict_preview_before_connect() {
+    fn allow_user_selected_peers_and_reject_invalid_destinations_without_connecting() {
+        for addr in ["192.0.2.1:7000", "127.0.0.2:1234", "[2001:db8::1]:7000"] {
+            assert!(TcpTransport::new(addr.parse().unwrap()).is_ok());
+        }
+        assert!(TcpTransport::with_host("janus.example.invalid", 1234).is_ok());
+        for host in ["", "http://host", "user@host", "host:7000"] {
+            assert!(TcpTransport::with_host(host, 1234).is_err());
+        }
         for addr in [
-            "127.0.0.2:1234",
             "0.0.0.0:80",
             "[::]:80",
-            "[::ffff:127.0.0.1]:80",
+            "239.0.0.1:80",
+            "[ff02::1]:80",
             "[::1]:0",
             "127.0.0.1:0",
         ] {

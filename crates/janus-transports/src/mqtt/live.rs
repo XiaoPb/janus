@@ -1,4 +1,4 @@
-//! Both loopback and TLS use the same MQTT state machine. The session worker
+//! Both TCP and TLS use the same MQTT state machine. The session worker
 //! is the only writer. A partially read packet survives intervening commands.
 use super::{INPUT, INVALID, LIMIT, decode, field, packet};
 use crate::{
@@ -20,7 +20,8 @@ use tokio::{
 };
 
 enum Endpoint {
-    Loopback(SocketAddr),
+    Tcp(SocketAddr),
+    Host(String, u16),
     Tls {
         host: String,
         port: u16,
@@ -29,7 +30,12 @@ enum Endpoint {
 }
 
 pub fn session(addr: SocketAddr, id: &str, limit: Duration) -> Session {
-    build(Endpoint::Loopback(addr), id, limit)
+    build(Endpoint::Tcp(addr), id, limit)
+}
+
+/// Plain TCP is selected explicitly; a TLS failure never falls back to this endpoint.
+pub fn tcp_session(host: &str, port: u16, id: &str, limit: Duration) -> Session {
+    build(Endpoint::Host(host.to_owned(), port), id, limit)
 }
 
 /// Verify the TLS peer's DNS name and certificate using only the selected PEM roots.
@@ -58,8 +64,9 @@ fn build(endpoint: Endpoint, id: &str, limit: Duration) -> Session {
             let run = || -> io::Result<()> {
                 if limit.is_zero()
                     || limit > Duration::from_secs(300)
-                    || !(1..=23).contains(&id.len())
-                    || !id.bytes().all(|b| b.is_ascii_alphanumeric())
+                    || id.is_empty()
+                    || id.len() > u16::MAX as usize
+                    || id.contains('\0')
                 {
                     return Err(io::Error::new(INPUT, "invalid MQTT timeout or client ID"));
                 }
@@ -67,11 +74,19 @@ fn build(endpoint: Endpoint, id: &str, limit: Duration) -> Session {
                     .enable_all()
                     .build()?;
                 match &endpoint {
-                    Endpoint::Loopback(addr) => {
-                        if !addr.ip().is_loopback() || addr.port() == 0 {
-                            return Err(io::Error::new(INPUT, "expected loopback MQTT address"));
+                    Endpoint::Tcp(addr) => {
+                        if addr.port() == 0 {
+                            return Err(io::Error::new(INPUT, "expected nonzero MQTT port"));
                         }
                         let stream = rt.block_on(bounded(limit, TcpStream::connect(addr)))?;
+                        rt.block_on(exchange(stream, &id, limit, commands, out))
+                    }
+                    Endpoint::Host(host, port) => {
+                        if *port == 0 || host.trim().is_empty() {
+                            return Err(INPUT.into());
+                        }
+                        let stream = rt
+                            .block_on(bounded(limit, TcpStream::connect((host.as_str(), *port))))?;
                         rt.block_on(exchange(stream, &id, limit, commands, out))
                     }
                     Endpoint::Tls { host, port, ca } => {
@@ -206,7 +221,7 @@ async fn exchange(
 ) -> io::Result<()> {
     let (mut reader, mut writer) = tokio::io::split(stream);
     let mut hello = b"\0\x04MQTT\x04\x02\0\0".to_vec();
-    hello.extend_from_slice(&field(id)?);
+    hello.extend_from_slice(&super::client_field(id)?);
     write(&mut writer, 0x10, &hello, limit).await?;
     match bounded(limit, frame(&mut reader, limit)).await? {
         (0x20, b) if b == [0, 0] => {}

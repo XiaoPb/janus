@@ -1,4 +1,4 @@
-//! MQTT 3.1.1 over loopback or native TLS via [`tls_session`]. Use [`session`] for push I/O or [`Mqtt311Client`] on a blocking worker.
+//! MQTT 3.1.1 over TCP or native TLS via [`tls_session`]. Use [`session`] for push I/O or [`Mqtt311Client`] on a blocking worker.
 //! Clean sessions, exact topics, QoS 0, no keepalive or client authentication.
 //! No automatic retries. Explicit reconnect drops pending messages and subscriptions.
 //! Maximum Remaining Length: 1 MiB; the blocking client buffers up to eight messages before SUBACK.
@@ -12,7 +12,7 @@ use std::{
 };
 
 mod live;
-pub use live::{session, tls_session};
+pub use live::{session, tcp_session, tls_session};
 
 fn packet(header: u8, body: &[u8]) -> Vec<u8> {
     let mut p = vec![header];
@@ -49,20 +49,14 @@ pub struct Mqtt311Client {
 
 impl Mqtt311Client {
     pub fn connect(addr: SocketAddr, id: &str, timeout: Duration) -> io::Result<Self> {
-        if !addr.ip().is_loopback()
-            || addr.port() == 0
-            || timeout.is_zero()
-            || timeout > Duration::from_secs(300)
-            || !(1..=23).contains(&id.len())
-            || !id.bytes().all(|b| b.is_ascii_alphanumeric())
-        {
+        if addr.port() == 0 || timeout.is_zero() || timeout > Duration::from_secs(300) {
             return Err(Error::new(
                 INPUT,
-                "expected loopback, timeout up to 300s and 1-23 ASCII alphanumeric client ID",
+                "expected a nonzero port and timeout up to 300s",
             ));
         }
         let mut hello = b"\x00\x04MQTT\x04\x02\x00\x00".to_vec();
-        hello.extend_from_slice(&field(id)?);
+        hello.extend_from_slice(&client_field(id)?);
         let mut client = Self {
             addr,
             timeout,
@@ -174,12 +168,28 @@ impl Mqtt311Client {
     }
 }
 
+#[test]
+fn client_identifiers_are_not_topic_names() {
+    let id = "设备-alpha_12345678901234567890+#";
+    assert_eq!(&client_field(id).unwrap()[2..], id.as_bytes());
+    assert!(!valid_topic(id));
+    assert!(client_field("").is_err());
+    assert!(client_field("x\0y").is_err());
+    assert!(client_field(&"a".repeat(65536)).is_err());
+}
 pub(crate) fn valid_topic(s: &str) -> bool {
     !s.is_empty() && s.len() <= u16::MAX as usize && !s.contains(['\0', '#', '+'])
 }
 fn field(s: &str) -> io::Result<Vec<u8>> {
     if !valid_topic(s) {
         return Err(Error::new(INPUT, "invalid exact topic"));
+    }
+    client_field(s)
+}
+
+fn client_field(s: &str) -> io::Result<Vec<u8>> {
+    if s.is_empty() || s.len() > u16::MAX as usize || s.contains('\0') {
+        return Err(Error::new(INPUT, "invalid MQTT client ID"));
     }
     let mut buf = (s.len() as u16).to_be_bytes().to_vec();
     buf.extend_from_slice(s.as_bytes());
@@ -270,7 +280,7 @@ fn read_body(socket: &mut TcpStream, deadline: Instant) -> io::Result<Vec<u8>> {
 }
 
 // Python's standard library supplies only the TLS transport in this test.
-// The Janus client still connects exclusively to loopback; not native Rust TLS.
+// The bridge test connects the client to loopback; this is not the native Rust TLS test.
 // PowerShell: $env:JANUS_TEST_EMQX="1"; $env:JANUS_EMQX_CA="path\to\trusted-ca.pem"; cargo test -p janus-transports --lib emqx_tls_roundtrip -- --ignored --nocapture
 #[cfg(test)]
 #[test]

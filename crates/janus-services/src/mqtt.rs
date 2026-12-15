@@ -66,7 +66,7 @@ pub struct Session {
 }
 
 impl Session {
-    /// Exact topics, clean session, QoS 0, loopback only. Limit each I/O phase
+    /// Exact topics, clean session, QoS 0, plain TCP. Limit each I/O phase
     /// to two seconds so shutdown never inherits the transport's 300s maximum.
     pub fn connect(addr: SocketAddr, id: &str, timeout: Duration) -> io::Result<Self> {
         if timeout > Duration::from_secs(2) {

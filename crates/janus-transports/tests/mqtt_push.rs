@@ -198,3 +198,26 @@ fn mqtt_session_can_open_a_fresh_connection_after_close() {
     }
     server.join().unwrap();
 }
+
+#[test]
+fn explicit_tcp_sends_retained_publish_and_clear() {
+    let (addr, server) = broker(|stream| {
+        read_exact(stream, &[0x31, 4, 0, 1, b'a', 8]);
+        read_exact(stream, &[0x31, 3, 0, 1, b'a']);
+        read_exact(stream, &[0xe0, 0]);
+    });
+    let mut session = mqtt::tcp_session("127.0.0.1", addr.port(), "j1", WAIT);
+    let events = session.take_events().unwrap();
+    session.open().unwrap();
+    opened(&events);
+    for bytes in [vec![8], vec![]] {
+        let mut req = SendRequest::topic("a", bytes);
+        req.retain = true;
+        session.send(req).unwrap();
+        assert!(
+            matches!(events.recv_timeout(WAIT).unwrap(),Event::Data{packet,..} if packet.retain)
+        );
+    }
+    session.close().unwrap();
+    server.join().unwrap();
+}

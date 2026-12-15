@@ -78,7 +78,7 @@ pub(super) struct Book {
     blocked: bool,
     status: Option<String>,
     deleting: bool,
-    drafts: HashMap<String, [String; 6]>,
+    drafts: HashMap<String, ([String; 6], bool)>,
 }
 impl Book {
     pub(super) fn new(w: &mut Window, cx: &mut Cx<'_>) -> Self {
@@ -133,6 +133,7 @@ enum Edit {
     Toggle,
     More,
     Refresh,
+    Transport(bool),
 }
 impl JanusApp {
     fn broker_edit(&mut self, act: Edit, w: &mut Window, cx: &mut Cx<'_>) {
@@ -145,13 +146,24 @@ impl JanusApp {
             return;
         }
         let Some(book) = &mut net.book else { return };
-        let e = &ui.editors[&("mqtt", 0)];
+        let Some(e) = ui.editors.get_mut(&("mqtt", 0)) else {
+            return;
+        };
         net.errors.remove(&Route::Mqtt);
         book.status = None;
         let en = self.language == Language::English;
         let was_delete = std::mem::take(&mut book.deleting);
         cx.notify();
         match act {
+            Edit::Transport(tls) => {
+                if e.opts.tls != tls {
+                    let port = value(&e.values[1].1, cx);
+                    if (tls && port == "1883") || (!tls && port == "8883") {
+                        set(&e.values[1].1, if tls { "8883" } else { "1883" }, w, cx);
+                    }
+                    e.opts.tls = tls;
+                }
+            }
             Edit::Toggle => book.open = !book.open,
             Edit::More => book.advanced = !book.advanced,
             Edit::Refresh => set(&e.values[2].1, &defaults("mqtt").client, w, cx),
@@ -161,13 +173,13 @@ impl JanusApp {
                 if matches!(act, Edit::Copy) && book.selected.is_none() {
                     return;
                 }
-                book.drafts.insert(key, prior.clone());
+                book.drafts.insert(key, (prior.clone(), e.opts.tls));
                 let (id, v) = match act {
                     Edit::Copy => {
                         let mut v = prior;
                         v[0].push_str(" (2)");
                         v[4] = defaults("mqtt").client;
-                        (None, Some(v))
+                        (None, Some((v, e.opts.tls)))
                     }
                     Edit::Open(id) => {
                         let v = book.drafts.remove(id.as_deref().unwrap_or("")).or_else(|| {
@@ -175,14 +187,17 @@ impl JanusApp {
                                 .iter()
                                 .find(|p| Some(&p.id) == id.as_ref())
                                 .map(|p| {
-                                    [
-                                        p.name.clone(),
-                                        p.group.clone(),
-                                        p.host.clone(),
-                                        p.port.to_string(),
-                                        p.client_id.clone(),
-                                        p.ca_path.clone(),
-                                    ]
+                                    (
+                                        [
+                                            p.name.clone(),
+                                            p.group.clone(),
+                                            p.host.clone(),
+                                            p.port.to_string(),
+                                            p.client_id.clone(),
+                                            p.ca_path.clone(),
+                                        ],
+                                        !p.plain_tcp,
+                                    )
                                 })
                         });
                         (id, v)
@@ -190,7 +205,8 @@ impl JanusApp {
                     _ => unreachable!(),
                 };
                 book.selected = id;
-                if let Some(v) = v {
+                if let Some((v, tls)) = v {
+                    e.opts.tls = tls;
                     book.assign(e, v, w, cx)
                 } else {
                     ui.editors.insert(("mqtt", 0), editor("mqtt", w, cx));
@@ -253,6 +269,7 @@ impl JanusApp {
                         host: p.host.trim().to_owned(),
                         port: p.port.trim().parse().unwrap_or_default(),
                         ca_path: ca.trim().to_owned(),
+                        plain_tcp: !p.tls,
                         collapsed: false,
                     };
                     profiles.retain(|p| p.id != id);
@@ -436,7 +453,27 @@ pub(in super::super) fn landing(
     let mut name = row()
         .child(input(&b.name, l("名称", "Name"), busy, t))
         .child(fixed(l("协议", "Protocol"), "MQTT 3.1.1", t))
-        .child(fixed(l("传输", "Transport"), "TLS", t));
+        .child(
+            stack()
+                .flex_1()
+                .child(text(
+                    if e.opts.tls {
+                        l("传输", "Transport")
+                    } else {
+                        l("TCP 明文", "Plain TCP")
+                    },
+                    t.ink_muted,
+                ))
+                .child(
+                    Checkbox::new("mqtt-tls")
+                        .checked(e.opts.tls)
+                        .disabled(busy)
+                        .label("TLS")
+                        .on_change(cx.listener(|app, checked, w, cx| {
+                            app.broker_edit(Edit::Transport(*checked), w, cx)
+                        })),
+                ),
+        );
     if ui.wide_ports {
         name = name.child(input(&b.group, l("分组", "Group"), busy, t))
     }
@@ -472,7 +509,7 @@ pub(in super::super) fn landing(
                     .h(px(34.)),
                 ),
         )
-        .child(
+        .children(e.opts.tls.then(|| {
             row()
                 .items_end()
                 .child(input(
@@ -481,8 +518,8 @@ pub(in super::super) fn landing(
                     busy,
                     t,
                 ))
-                .child(file.h(px(34.))),
-        );
+                .child(file.h(px(34.)))
+        }));
     form = form
         .child(text(l("基本信息", "Basic information"), t.ink))
         .child(basic)
@@ -605,6 +642,7 @@ pub(super) struct View {
     reverse: bool,
     selected: Option<u64>,
     pub(super) json: bool,
+    pub(super) retain: bool,
     pub(super) confirm_empty: Option<String>,
     pub(super) aliases: HashMap<String, String>,
 }
@@ -759,8 +797,10 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
     if v.logs {
         return wrap
             .child(text(
-                if s.online {
+                if s.online && s.profile.tls {
                     "CONNACK · MQTT 3.1.1 / TLS"
+                } else if s.online {
+                    "CONNACK · MQTT 3.1.1 / TCP"
                 } else {
                     "Disconnected"
                 },
@@ -1055,13 +1095,23 @@ pub(in super::super) fn session(
         )
         .child(text("QoS 0", t.ink_muted))
         .child(div().w(px(104.)).child(format))
-        .children(wide.then(|| {
-            Button::new("mqtt-retain")
-                .small()
-                .disabled(true)
+        .child(
+            Checkbox::new("mqtt-retain")
+                .checked(v.retain)
+                .disabled(off)
                 .label(l("保留", "Retain"))
-                .tooltip(l("当前仅支持非保留消息", "Non-retained messages only"))
-        }))
+                .on_change(cx.listener(move |a, checked, _, cx| {
+                    mutate(
+                        a,
+                        id,
+                        |v| {
+                            v.retain = *checked;
+                            v.confirm_empty = None;
+                        },
+                        cx,
+                    )
+                })),
+        )
         .child(
             action(
                 s,
@@ -1069,7 +1119,11 @@ pub(in super::super) fn session(
                 if v.confirm_empty.as_deref() == Some(f.config.read(cx).value().as_ref())
                     && f.draft.read(cx).value().is_empty()
                 {
-                    l("确认发空消息", "Send empty?")
+                    if v.retain {
+                        l("确认清除", "Clear retained?")
+                    } else {
+                        l("确认发空消息", "Send empty?")
+                    }
                 } else {
                     l("发送", "Send")
                 },

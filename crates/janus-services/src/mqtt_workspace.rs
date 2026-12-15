@@ -205,6 +205,9 @@ pub struct MqttProfile {
     pub host: String,
     pub client_id: String,
     pub ca_path: String,
+    /// Missing in v1 profiles written before cleartext transport selection; always default to TLS.
+    #[serde(default)]
+    pub plain_tcp: bool,
     pub port: u16,
     pub collapsed: bool,
 }
@@ -225,6 +228,7 @@ fn validate(file: &Profiles) -> io::Result<()> {
                 || p.host.trim().is_empty()
                 || p.host.contains(['@', '/', '?', '#'])
                 || p.client_id.trim().is_empty()
+                || p.client_id.len() > u16::MAX as usize
                 || p.ca_path.contains("-----BEGIN")
                 || [&p.id, &p.name, &p.group, &p.host, &p.client_id, &p.ca_path]
                     .iter()
@@ -397,6 +401,15 @@ mod tests {
             ..Default::default()
         };
         save_mqtt_profiles(&path, std::slice::from_ref(&p)).unwrap();
+        let mut saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        saved["profiles"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("plain_tcp");
+        fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert!(!load_mqtt_profiles(&path).unwrap()[0].plain_tcp);
+        p.plain_tcp = true;
         p.name = "copy".into();
         save_mqtt_profiles(&path, std::slice::from_ref(&p)).unwrap();
         assert_eq!(load_mqtt_profiles(&path).unwrap(), vec![p.clone()]);

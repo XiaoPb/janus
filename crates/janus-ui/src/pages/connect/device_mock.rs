@@ -288,7 +288,11 @@ impl Session {
     }
     pub fn route_label(&self) -> String {
         if self.hardware && self.native_ble() {
-            return "GH3220 · 0003 / 0004".into();
+            return self
+                .network
+                .as_ref()
+                .and_then(|l| l.ble_route.clone())
+                .unwrap_or_else(|| "GATT".into());
         }
         self.route_option(self.route)
     }
@@ -478,7 +482,9 @@ impl Session {
         if bytes.is_empty() {
             return Err("内容为空");
         }
-        if self.native_ble() && bytes.len() > self.mtu() - 3 {
+        // The sample MTU belongs only to simulated devices. Native writes
+        // are validated by the connected GATT backend and report failures.
+        if !self.hardware && self.native_ble() && bytes.len() > self.mtu() - 3 {
             return Err("超出当前 MTU 的单次写入上限，未发送");
         }
         Ok(bytes)
@@ -1028,6 +1034,16 @@ mod framing_tests {
             assert_eq!(s.eol, 3);
             assert_eq!(s.recording.sinks[0].bytes, 8);
         }
+    }
+    #[test]
+    fn real_ble_does_not_inherit_simulated_mtu() {
+        let mut s = Session::new(1, "ble", 0);
+        let text = "a".repeat(183);
+        assert!(s.payload(&text).is_err());
+        s.hardware = true;
+        assert_eq!(s.payload(&text).unwrap(), text.as_bytes());
+        s.send_hex = true;
+        assert!(s.payload("1").is_err());
     }
     #[test]
     fn incomplete_lines_have_a_bound_and_do_not_survive_disconnect() {

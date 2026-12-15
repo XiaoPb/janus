@@ -1,6 +1,6 @@
 # Janus
 
-Janus 是用 Rust 与 GPUI Kit 构建的 Windows 桌面调试工具。普通启动使用真实设备和网络会话，支持串口、BLE 广播扫描、TCP 本机回环和 MQTT TLS。原型和计划中的其他能力以实际接入情况为准。
+Janus 是用 Rust 与 GPUI Kit 构建的 Windows 桌面调试工具。普通启动使用真实设备和网络会话，支持串口、BLE 扫描与 GATT 通信、TCP 客户端和 MQTT。原型和计划中的其他能力以实际接入情况为准。
 
 ## 从这里开始
 
@@ -26,17 +26,16 @@ Janus 是用 Rust 与 GPUI Kit 构建的 Windows 桌面调试工具。普通启�
 cargo check -p janus-ui --locked
 ```
 
-普通启动使用硬件模式。若当前 PowerShell 曾为测试设置 `JANUS_BACKEND=mock`，请先移除该变量。
+普通启动固定使用硬件模式。测试环境变量不会把普通启动切到模拟模式。
 
 ```powershell
-Remove-Item Env:JANUS_BACKEND -ErrorAction SilentlyContinue
 cargo run -p janus-ui --locked
 ```
 
-- 串口页选择实际端口，按需打开多个会话。虚拟串口对可从 COM9 发送，在 COM10 接收。
-- BLE 页点击“扫描 10 秒”，查看去重后的设备、名称和信号强度。此入口只扫描，不连接。
-- TCP 页输入本机监听地址或点击“本机回显测试”。后者临时绑定独立的 127.0.0.1 端口，字节经过实际套接字往返。
-- MQTT 页默认连接 `broker.emqx.io:8883`。可填写 PEM 格式 CA 文件路径，或在启动前设置 `JANUS_EMQX_CA`。连接后订阅唯一 Topic，等待 SUBACK，再发布非敏感测试文本，核对独立的 TX 和 RX。支持 MQTT 3.1.1、精确 Topic、QoS 0。不会回退到明文连接。
+- 串口页选择系统枚举出的端口，按需打开多个会话。COM9/COM10 只是本机验收用的一对虚拟端口。
+- BLE 页扫描后，选中设备，再显式点击连接。有兼容的 GH Notify/Write 特征时优先使用；其他设备可使用唯一且同服务的 Notify/Write 配对。
+- TCP 页可输入目标 IPv4、IPv6 或主机名和端口。“本机回显测试”是独立入口，不限制真实连接。
+- MQTT 页可配置 Broker 地址及客户端 ID，默认 TLS，使用所选 PEM CA 验证服务器。明文 TCP 须显式选择，TLS 失败不回退。支持 MQTT 3.1.1 精确 Topic、QoS 0 与可选保留发布。
 
 [传输会话与订阅方式](docs/l0-sessions.md)记录了应用接口及限制。以下命令只渲染硬件页并执行本机 TCP 回显，不打开串口、不扫描 BLE、不连接公网。
 
