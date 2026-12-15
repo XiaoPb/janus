@@ -1,0 +1,550 @@
+use super::*;
+use gpui_kit::{
+    base::input::TextareaState,
+    component::{checkbox::Checkbox, input::Textarea},
+};
+use janus_automation_lua::{Host, Options, Preview, Report, run, worker_path};
+use janus_services::{SessionKey, automation::ExternalHost, automation_plans::Script};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+pub(super) fn available() -> bool {
+    worker_path().is_some()
+}
+#[derive(Default)]
+struct Grant {
+    source: String,
+    key: Option<SessionKey>,
+    routes: Option<(Wire, Wire)>,
+    read: bool,
+    write: bool,
+}
+impl Grant {
+    fn current(&self, source: &str, key: Option<SessionKey>) -> bool {
+        key.is_some() && key == self.key && source == self.source
+    }
+}
+pub(super) struct Editor {
+    name: Entity<InputState>,
+    source: Entity<TextareaState>,
+    sample: Entity<TextareaState>,
+    selected: Option<(String, u64)>,
+    grant: Grant,
+    cancel: Option<Arc<AtomicBool>>,
+    output: Vec<String>,
+}
+impl Editor {
+    pub(super) fn new(w: &mut Window, cx: &mut Context<JanusApp>) -> Self {
+        let source = cx.new(|cx| {
+            TextareaState::new(w, cx)
+                .rows(10)
+                .soft_wrap(true)
+                .submit_on_enter(false)
+        });
+        cx.subscribe(&source, |app, _, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::Change)
+                && let Some(ws) = app.toolbox.automation.as_mut()
+            {
+                ws.lua.grant = Grant::default();
+                cx.notify();
+            }
+        })
+        .detach();
+        Self {
+            name: cx.new(|cx| InputState::new(w, cx)),
+            source,
+            sample: cx.new(|cx| TextareaState::new(w, cx).rows(2).submit_on_enter(false)),
+            selected: None,
+            grant: Grant::default(),
+            cancel: None,
+            output: vec![],
+        }
+    }
+    fn load(&mut self, s: Script, w: &mut Window, cx: &mut Context<JanusApp>) {
+        self.grant = Grant::default();
+        self.output.clear();
+        self.selected = (!s.id.is_empty()).then_some((s.id, s.revision));
+        self.name.update(cx, |e, cx| e.set_value(s.name, w, cx));
+        self.source.update(cx, |e, cx| e.set_value(s.source, w, cx));
+        cx.notify();
+    }
+}
+fn import_script(app: &mut JanusApp, w: &mut Window, cx: &mut Context<JanusApp>) {
+    let Some(ws) = app.toolbox.automation.as_ref() else {
+        return;
+    };
+    let before = ws.lua.source.read(cx).value().to_string();
+    let picker = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: None,
+    });
+    cx.spawn_in(w, async move |this, cx| {
+        let Ok(Ok(Some(paths))) = picker.await else {
+            return;
+        };
+        let Some(path) = paths.into_iter().next() else {
+            return;
+        };
+        let script = cx
+            .background_spawn(async move {
+                use std::io::Read;
+                if !is_lua(&path) || !path.is_file() {
+                    return None;
+                }
+                let mut source = String::new();
+                std::fs::File::open(&path)
+                    .ok()?
+                    .take(262145)
+                    .read_to_string(&mut source)
+                    .ok()?;
+                if source.len() > 262144 {
+                    return None;
+                }
+                Some(Script {
+                    name: path.file_stem()?.to_string_lossy().into_owned(),
+                    source: source.trim_start_matches('\u{feff}').to_owned(),
+                    ..Default::default()
+                })
+            })
+            .await;
+        let _ = this.update_in(cx, |app, w, cx| {
+            if let Some(ws) = app.toolbox.automation.as_mut() {
+                if let Some(s) = script
+                    && ws.lua.source.read(cx).value().as_str() == before.as_str()
+                {
+                    ws.lua.load(s, w, cx);
+                    ws.notice = None;
+                } else {
+                    ws.notice = Some(("导入失败", "Import failed"));
+                }
+                cx.notify();
+            }
+        });
+    })
+    .detach();
+}
+fn is_lua(path: &std::path::Path) -> bool {
+    path.extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("lua"))
+}
+fn export_script(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
+    let Some(ws) = app.toolbox.automation.as_ref() else {
+        return;
+    };
+    let source = ws.lua.source.read(cx).value().to_string();
+    let picker = cx.prompt_for_new_path(std::path::Path::new("."), Some("script.lua"));
+    cx.spawn(async move |this, cx| {
+        let Ok(Ok(Some(mut path))) = picker.await else {
+            return;
+        };
+        let done = cx
+            .background_spawn(async move {
+                use std::io::Write;
+                if path.extension().is_none() {
+                    path.set_extension("lua");
+                }
+                is_lua(&path)
+                    && std::fs::File::create_new(path)
+                        .and_then(|mut f| f.write_all(source.as_bytes()))
+                        .is_ok()
+            })
+            .await;
+        let _ = this.update(cx, |app, cx| {
+            if let Some(ws) = app.toolbox.automation.as_mut() {
+                ws.notice = Some(if done {
+                    ("已导出", "Exported")
+                } else {
+                    ("导出失败", "Export failed")
+                });
+                cx.notify();
+            }
+        });
+    })
+    .detach();
+}
+fn save(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
+    let Some(ws) = app.toolbox.automation.as_mut() else {
+        return;
+    };
+    let e = &ws.lua;
+    let name = e.name.read(cx).value().trim().to_string();
+    let source = e.source.read(cx).value().to_string();
+    if name.is_empty() || source.trim().is_empty() {
+        ws.notice = Some(("请填写名称和脚本", "Enter a name and script"));
+        cx.notify();
+        return;
+    }
+    let mut lib = ws.library.clone();
+    let id = e
+        .selected
+        .as_ref()
+        .map(|s| s.0.clone())
+        .unwrap_or_else(|| format!("lua-{}", jiff::Timestamp::now().as_nanosecond()));
+    let Some(revision) = lib
+        .scripts
+        .iter()
+        .filter(|v| v.id == id)
+        .map(|v| v.revision)
+        .max()
+        .unwrap_or_default()
+        .checked_add(1)
+    else {
+        return;
+    };
+    lib.scripts.push(Script {
+        id: id.clone(),
+        revision,
+        name,
+        source,
+        ..Default::default()
+    });
+    if ws.save(lib) {
+        ws.lua.selected = Some((id, revision));
+    }
+    cx.notify();
+}
+struct Live(ExternalHost);
+impl Host for Live {
+    fn set_deadline(&mut self, deadline: std::time::Instant) {
+        self.0.set_deadline(deadline);
+    }
+    fn send(&mut self, b: &[u8]) -> Result<u64, String> {
+        self.0.send(b)
+    }
+    fn read(&mut self, max: usize, ms: u64) -> Result<Vec<u8>, String> {
+        self.0.read(max, ms)
+    }
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Action {
+    Check,
+    Preview,
+    Live,
+}
+fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
+    let Some(path) = worker_path() else { return };
+    let Some(ws) = app.toolbox.automation.as_ref() else {
+        return;
+    };
+    if ws.lua.cancel.is_some() {
+        return;
+    }
+    let script = ws.lua.source.read(cx).value().to_string();
+    let sample = ws.lua.sample.read(cx).value().to_string();
+    let key = ws.key;
+    let rights = &ws.lua.grant;
+    let valid = rights.current(&script, key);
+    let mut options = Options {
+        read: action == Action::Preview || valid && rights.read,
+        write: action == Action::Preview || valid && rights.write,
+        check_only: action == Action::Check,
+        ..Default::default()
+    };
+    let mut live = None;
+    if action == Action::Live {
+        let Some((key, (request, rx))) = key.zip(ws.routes(app, cx)) else {
+            return;
+        };
+        if rights.routes.as_ref() != Some(&(request.route.clone(), rx.clone()))
+            || (!options.read && !options.write)
+        {
+            return;
+        }
+        match app
+            .service
+            .automation_external(key, request, rx, Instant::now())
+        {
+            Ok((_, host)) => {
+                live = Some(Live(host));
+                options.transport = "session".into();
+            }
+            Err(_) => {
+                app.toolbox.automation.as_mut().unwrap().notice =
+                    Some(("会话不可用", "Session unavailable"));
+                cx.notify();
+                return;
+            }
+        }
+    }
+    let cancel = live
+        .as_ref()
+        .map_or_else(|| Arc::new(AtomicBool::new(false)), |h| h.0.cancellation());
+    let ws = app.toolbox.automation.as_mut().unwrap();
+    ws.lua.cancel = Some(cancel.clone());
+    ws.lua.grant = Grant::default();
+    ws.lua.output.clear();
+    ws.notice = None;
+    cx.spawn(async move |this, cx| {
+        let result = cx
+            .background_spawn(async move {
+                let mut preview = Preview {
+                    rx: sample.into_bytes().into(),
+                    tx: vec![],
+                };
+                let result = if let Some(mut host) = live {
+                    let result = run(&path, &script, &options, &cancel, &mut host);
+                    host.0.finish(
+                        result
+                            .as_ref()
+                            .map_err(|_| "script failed".to_owned())
+                            .and_then(|report| {
+                                if failed(report) {
+                                    Err("script failed".to_owned())
+                                } else {
+                                    Ok(())
+                                }
+                            }),
+                    );
+                    result
+                } else {
+                    run(&path, &script, &options, &cancel, &mut preview)
+                };
+                result.map(|report| (failed(&report), output(report, preview)))
+            })
+            .await;
+        let _ = this.update(cx, |app, cx| {
+            if let Some(ws) = app.toolbox.automation.as_mut() {
+                ws.lua.cancel = None;
+                match result {
+                    Ok((failure, rows)) => {
+                        ws.lua.output = rows;
+                        ws.notice = Some(if failure {
+                            ("脚本执行失败", "Script failed")
+                        } else if action == Action::Check {
+                            ("检查通过", "Check passed")
+                        } else {
+                            ("已完成", "Completed")
+                        });
+                    }
+                    Err(e) => {
+                        ws.notice = Some(if e == "cancelled" {
+                            ("已停止", "Stopped")
+                        } else if e == "timeout" {
+                            ("超时", "Timeout")
+                        } else {
+                            ("脚本执行失败", "Script failed")
+                        });
+                    }
+                }
+                cx.notify();
+            }
+        });
+    })
+    .detach();
+    cx.notify();
+}
+fn failed(report: &Report) -> bool {
+    report.results.get("ok").and_then(|v| v.as_bool()) == Some(false)
+}
+fn output(report: Report, preview: Preview) -> Vec<String> {
+    let mut rows = report
+        .results
+        .into_iter()
+        .map(|(k, v)| {
+            format!(
+                "{k}: {}",
+                v.as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| v.to_string())
+            )
+        })
+        .collect::<Vec<_>>();
+    for b in preview.tx {
+        rows.push(format!(
+            "TX  {}",
+            b.iter()
+                .map(|n| format!("{n:02X}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ));
+    }
+    rows
+}
+pub(super) fn view(
+    ctx: &PageContext<'_>,
+    _area: f32,
+    _t: Tokens,
+    en: bool,
+    cx: &mut Context<JanusApp>,
+) -> Div {
+    let tr = |zh, eng| if en { eng } else { zh };
+    let ws = ctx.toolbox.automation.as_ref().unwrap();
+    let e = &ws.lua;
+    let busy = e.cancel.is_some();
+    let source = e.source.read(cx).value();
+    let valid = e.grant.current(&source, ws.key);
+    let blank = source.trim().is_empty();
+    let row = || {
+        div()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(space::SM))
+    };
+    let list = ws
+        .library
+        .scripts
+        .iter()
+        .filter(|s| !s.archived)
+        .rev()
+        .map(|s| {
+            (
+                (s.id.clone(), s.revision),
+                format!("{} · v{}", s.name, s.revision),
+            )
+        })
+        .collect();
+    let selector = crate::pages::choice::select(
+        "lua-versions",
+        tr("脚本版本", "Script version"),
+        "",
+        e.selected.clone(),
+        list,
+        |app, id, w, cx| {
+            if let Some(ws) = app.toolbox.automation.as_mut()
+                && let Some(s) = ws
+                    .library
+                    .scripts
+                    .iter()
+                    .find(|s| s.id == id.0 && s.revision == id.1)
+                    .cloned()
+            {
+                ws.lua.load(s, w, cx);
+            }
+        },
+        cx,
+    );
+    let controls = row()
+        .child(
+            div().min_w_0().flex_1().child(
+                regular_input(&e.name)
+                    .aria_label(tr("脚本名称", "Script name"))
+                    .w_full(),
+            ),
+        )
+        .child(
+            regular_button(Button::new("lua-new"))
+                .label(tr("新建", "New"))
+                .outline()
+                .on_click(JanusApp::window_listener(cx, |app, _, w, cx| {
+                    if let Some(ws) = app.toolbox.automation.as_mut() {
+                        ws.lua.load(Script::default(), w, cx);
+                    }
+                })),
+        )
+        .child(
+            regular_button(Button::new("lua-save"))
+                .label(tr("保存版本", "Save version"))
+                .outline()
+                .disabled(blank)
+                .on_click(cx.listener(|app, _, _, cx| save(app, cx))),
+        );
+    let controls = controls
+        .child(
+            regular_button(Button::new("lua-import"))
+                .outline()
+                .label(tr("导入", "Import"))
+                .disabled(busy)
+                .on_click(JanusApp::window_listener(cx, |app, _, w, cx| {
+                    import_script(app, w, cx)
+                })),
+        )
+        .child(
+            regular_button(Button::new("lua-export"))
+                .outline()
+                .label(tr("导出", "Export"))
+                .disabled(blank)
+                .on_click(cx.listener(|app, _, _, cx| export_script(app, cx))),
+        );
+    let mut actions = row();
+    for (id, label, write) in [
+        ("lua-read", tr("读取", "Read"), false),
+        ("lua-write", tr("写入", "Write"), true),
+    ] {
+        actions = actions.child(
+            Checkbox::new(id)
+                .label(label)
+                .checked(valid && if write { e.grant.write } else { e.grant.read })
+                .disabled(busy || ws.key.is_none())
+                .on_change(cx.listener(move |app, v: &bool, _, cx| {
+                    let routes = app
+                        .toolbox
+                        .automation
+                        .as_ref()
+                        .and_then(|ws| ws.routes(app, cx))
+                        .map(|(req, rx)| (req.route, rx));
+                    if let Some(ws) = app.toolbox.automation.as_mut() {
+                        let source = ws.lua.source.read(cx).value().to_string();
+                        let g = &mut ws.lua.grant;
+                        if !g.current(&source, ws.key) || routes != g.routes {
+                            *g = Grant {
+                                source,
+                                key: ws.key,
+                                routes,
+                                ..Default::default()
+                            };
+                        }
+                        if write {
+                            g.write = *v;
+                        } else {
+                            g.read = *v;
+                        }
+                        cx.notify();
+                    }
+                })),
+        );
+    }
+    for (id, label, action) in [
+        ("lua-check", tr("检查", "Check"), Action::Check),
+        ("lua-preview", tr("预览", "Preview"), Action::Preview),
+        ("lua-run", tr("运行", "Run"), Action::Live),
+    ] {
+        actions = actions.child(
+            regular_button(Button::new(id))
+                .label(label)
+                .outline()
+                .disabled(
+                    busy || blank
+                        || action == Action::Live && (!valid || !(e.grant.read || e.grant.write)),
+                )
+                .on_click(cx.listener(move |app, _, _, cx| launch(app, action, cx))),
+        );
+    }
+    if let Some(cancel) = e.cancel.clone() {
+        actions = actions.child(
+            regular_button(Button::new("lua-stop"))
+                .label(tr("停止", "Stop"))
+                .outline()
+                .on_click(move |_, _, _| cancel.store(true, Ordering::Release)),
+        );
+    }
+    let mut page = div()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(space::MD))
+        .child(selector)
+        .child(controls)
+        .child(
+            Textarea::new(&e.source)
+                .aria_label("Lua")
+                .w_full()
+                .h(px(control::FORM * 6.)),
+        )
+        .child(
+            Textarea::new(&e.sample)
+                .aria_label(tr("预览输入", "Preview input"))
+                .w_full()
+                .h(px(control::FORM * 2.)),
+        )
+        .child(actions);
+    for v in e.output.iter().take(64) {
+        page = page.child(div().min_w_0().truncate().child(v.clone()));
+    }
+    page
+}
