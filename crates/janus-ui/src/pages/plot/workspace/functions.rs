@@ -27,7 +27,6 @@ pub(super) struct FunctionTab {
     group: GhGroup,
     pub(super) doc: Document,
     cursor: u64,
-    lost: u64,
     #[cfg(debug_assertions)]
     first: Option<(std::time::Instant, u64)>,
 }
@@ -150,7 +149,6 @@ impl FunctionTab {
     fn create(g: GhGroup, batch: GhBatch, defaults: Defaults) -> Option<Self> {
         let mut d = empty(&g);
         let cursor = batch.cursor;
-        let lost = batch.dropped;
         if g.fields.is_empty() || !append(&mut d, &g, batch, 0) {
             return None;
         }
@@ -164,7 +162,6 @@ impl FunctionTab {
             group: g,
             doc,
             cursor,
-            lost,
             #[cfg(debug_assertions)]
             first: None,
         })
@@ -212,26 +209,21 @@ impl FunctionTab {
             .map(|v| v.to_string())
             .unwrap_or_else(|| "—".into());
         let seconds = (frame.max(1) as f64 - 1.) / self.fps();
-        let lost = self.lost;
-        let mut status = if en {
+        // The per-function ordinal is cumulative even when the device ID wraps.
+        // A paused chart retains the displayed frame while its queue keeps filling.
+        let cached = self.doc.queued.as_ref().unwrap_or(data).x.len();
+        let total = self.cursor;
+        if en {
             format!(
-                "{} · Frame ID {id} · Frame {frame} · {n} signals · ≈{seconds:.3} s",
+                "{} · {cached} cached frames · RX {total} frames · Frame ID {id} · {n} signals · ≈{seconds:.3} s",
                 self.title(en)
             )
         } else {
             format!(
-                "{} · Frame ID {id} · 第 {frame} 帧 · {n} 路信号 · ≈{seconds:.3} s",
+                "{} · 缓存 {cached} 帧 · RX 总计 {total} 帧 · Frame ID {id} · {n} 路信号 · ≈{seconds:.3} s",
                 self.title(en)
             )
-        };
-        if lost > 0 {
-            status.push_str(&if en {
-                format!(" · {lost} dropped")
-            } else {
-                format!(" · 丢弃 {lost}")
-            });
         }
-        status
     }
     fn freeze(&mut self) {
         self.doc.stale = true;
@@ -258,7 +250,6 @@ impl FunctionTab {
         }
         let after = self.cursor;
         self.cursor = b.cursor;
-        self.lost = self.lost.saturating_add(b.dropped);
         let d = &mut self.doc;
         let target = if d.paused {
             d.queued.get_or_insert_with(|| d.data.clone())

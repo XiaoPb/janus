@@ -225,6 +225,22 @@ mod tests {
         }
     }
     #[test]
+    fn footer_counts_retained_and_total_frames_across_wrap_and_pause() {
+        let (g, mut b) = fixture(6, 3, 257);
+        b.dropped = 256;
+        let mut tab = FunctionTab::create(g, b, defaults()).unwrap();
+        assert!(
+            tab.description(false)
+                .contains("缓存 1 帧 · RX 总计 257 帧 · Frame ID 1")
+        );
+        tab.doc.paused = true;
+        let (g, b) = fixture(6, 3, 258);
+        tab.update(g, b, defaults());
+        let status = tab.description(true);
+        assert!(status.contains("2 cached frames · RX 258 frames · Frame ID 1"));
+        assert!(!status.contains("dropped"));
+    }
+    #[test]
     fn interleaved_functions_share_neither_channels_nor_session_identity() {
         let (g, b) = fixture(2, 9, 1);
         let mut tab = FunctionTab::create(g.clone(), b, defaults()).unwrap();

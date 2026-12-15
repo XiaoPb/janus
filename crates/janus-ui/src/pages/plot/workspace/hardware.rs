@@ -9,7 +9,7 @@ struct Feed {
     binding: StreamBinding,
     route: String,
     cursor: u64,
-    lost: u64,
+    received: u64,
     series: ChannelSeries,
     stale: bool,
 }
@@ -19,7 +19,6 @@ impl Feed {
             return;
         }
         if s.dropped > 0 {
-            self.lost = self.lost.saturating_add(s.dropped);
             self.series.clear();
         }
         for r in s.records {
@@ -28,6 +27,7 @@ impl Feed {
             }
             for (k, v) in r.fields {
                 if k == field && v.is_finite() {
+                    self.received = self.received.saturating_add(1);
                     self.series.push(r.time_ms as f64 / 1000., v, 8192);
                 }
             }
@@ -83,12 +83,20 @@ impl Binding {
         } else {
             ""
         };
-        let lost = if f.lost == 0 {
-            String::new()
-        } else {
-            format!(" · {} {}", if en { "Dropped" } else { "丢弃" }, f.lost)
+        format!("{}{status}", f.binding.protocol.name)
+    }
+    pub(super) fn sample_counts(&self, doc: &Document, en: bool) -> String {
+        // Protocol snapshots may contain other fields/routes: count only the
+        // selected numeric stream, never the global record sequence.
+        let (cached, total) = match &self.feed {
+            Some(feed) => (feed.series.len(), feed.received),
+            None => (doc.queued.as_ref().unwrap_or(&doc.data).x.len(), self.seen),
         };
-        format!("{}{status}{lost}", f.binding.protocol.name)
+        if en {
+            format!(" · {cached} cached samples · RX {total} samples")
+        } else {
+            format!(" · 缓存 {cached} 点 · RX 总计 {total} 点")
+        }
     }
     fn matches(&self, device: u64, view: &DeviceView) -> bool {
         self.device == device && self.generation == view.plot_generation
@@ -128,7 +136,7 @@ impl JanusApp {
             binding,
             route,
             cursor: 0,
-            lost: 0,
+            received: 0,
             series: ChannelSeries::new(0),
             stale: false,
         };
@@ -423,7 +431,7 @@ mod tests {
             binding: s.binding,
             route: s.records[0].route.clone(),
             cursor: 0,
-            lost: 0,
+            received: 0,
             series: ChannelSeries::new(0),
             stale: false,
         };
@@ -435,6 +443,7 @@ mod tests {
         s.records[0].seq = 3;
         f.consume(s, "a");
         assert_eq!(f.series.samples(), 1);
+        assert_eq!(f.received, 1);
     }
     #[test]
     fn uart_dataset_preserves_duplicate_read_timestamps_and_alignment() {

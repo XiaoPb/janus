@@ -406,6 +406,7 @@ impl PlotWorkspace {
                 .and_then(|values| values.last().copied().flatten())
                 .map(concise);
             let mut title = format!("{} · {} · {}", u.port, u.protocol_label(en), u.name);
+            title.push_str(&u.sample_counts(doc, en));
             if let Some(value) = latest {
                 title.push_str(&format!(
                     " · {} {value}",
@@ -1296,10 +1297,17 @@ fn document_status(title: &str, doc: &Document, en: bool) -> String {
         }
         _ => "",
     };
-    if en {
-        format!("{title} · {n} rows · {charts} charts{state}")
+    let samples = if doc.uart || matches!(doc.data.axis, Axis::Frames { .. }) {
+        String::new()
+    } else if en {
+        format!(" · {n} samples")
     } else {
-        format!("{title} · {n} 行 · {charts} 张图{state}")
+        format!(" · {n} 个采样点")
+    };
+    if en {
+        format!("{title}{samples} · {charts} charts{state}")
+    } else {
+        format!("{title}{samples} · {charts} 张图{state}")
     }
 }
 fn live_source_name(doc: &Document, en: bool) -> String {
@@ -3879,6 +3887,9 @@ mod csv_tab_tests {
         let (title, doc) = tabs.documents.get_mut(&id).unwrap();
         doc.charts.clear();
         assert!(document_status(title, doc, true).contains("0 charts"));
+        let summary = document_status(title, doc, false);
+        assert!(summary.contains("600 个采样点"));
+        assert!(!summary.contains("RX"));
         doc.stale = true;
         assert!(document_status(title, doc, false).ends_with("已冻结"));
     }
