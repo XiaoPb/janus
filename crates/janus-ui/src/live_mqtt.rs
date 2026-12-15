@@ -348,7 +348,10 @@ pub(in super::super) fn landing(
         crate::ui::regular_button(Button::new(id))
             .label(label)
             .disabled(busy)
-            .on_click(cx.listener(move |app, _, w, cx| app.broker_edit(act(), w, cx)))
+            .on_click(crate::JanusApp::window_listener(
+                cx,
+                move |app, _, w, cx| app.broker_edit(act(), w, cx),
+            ))
     };
     let grid = panel_grid(ui.workspace_width, "mqtt");
     let wide = has_rail(grid);
@@ -411,7 +414,7 @@ pub(in super::super) fn landing(
                         )
                         .truncate(),
                     )
-                    .on_click(cx.listener(move |a, _, w, cx| {
+                    .on_click(crate::JanusApp::window_listener(cx, move |a, _, w, cx| {
                         a.broker_edit(Edit::Open(Some(id.clone())), w, cx)
                     })),
             );
@@ -447,7 +450,7 @@ pub(in super::super) fn landing(
     let file = crate::ui::regular_button(Button::new("mqtt-pem"))
         .label(l("浏览…", "Browse…"))
         .disabled(busy)
-        .on_click(cx.listener(move |_, _, _, cx| {
+        .on_click(crate::JanusApp::window_listener(cx, move |_, _, _, cx| {
             let result = cx.prompt_for_paths(PathPromptOptions {
                 files: true,
                 directories: false,
@@ -510,9 +513,10 @@ pub(in super::super) fn landing(
                         .checked(e.opts.tls)
                         .disabled(busy)
                         .label("TLS")
-                        .on_change(cx.listener(|app, checked, w, cx| {
-                            app.broker_edit(Edit::Transport(*checked), w, cx)
-                        })),
+                        .on_change(crate::JanusApp::window_listener(
+                            cx,
+                            |app, checked, w, cx| app.broker_edit(Edit::Transport(*checked), w, cx),
+                        )),
                 ),
         );
     if wide {
@@ -644,14 +648,17 @@ pub(in super::super) fn landing(
                     l("连接", "Connect")
                 })
                 .disabled(busy)
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    if let Some(id) = other {
-                        app.devices_ui.select_tab("mqtt", Some(id));
-                        cx.notify()
-                    } else {
-                        app.connect_network(Route::Mqtt, false, cx)
-                    }
-                })),
+                .on_click(crate::JanusApp::window_listener(
+                    cx,
+                    move |app, _, _, cx| {
+                        if let Some(id) = other {
+                            app.devices_ui.select_tab("mqtt", Some(id));
+                            cx.notify()
+                        } else {
+                            app.connect_network(Route::Mqtt, false, cx)
+                        }
+                    },
+                )),
         );
     body.child(main.child(footer))
         .p(px(space::MD))
@@ -764,9 +771,10 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
                 } else {
                     ButtonVariant::Ghost
                 })
-                .on_click(
-                    cx.listener(move |app, _, _, cx| mutate(app, id, |v| v.dir = i as u8, cx)),
-                ),
+                .on_click(crate::JanusApp::window_listener(
+                    cx,
+                    move |app, _, _, cx| mutate(app, id, |v| v.dir = i as u8, cx),
+                )),
         );
     }
     let bar = row()
@@ -781,20 +789,23 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
                 } else {
                     l("暂停显示", "Pause")
                 })
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    mutate(
-                        app,
-                        id,
-                        |v| {
-                            v.paused = if v.paused.is_some() {
-                                None
-                            } else {
-                                Some(v.snapshot.messages.clone())
-                            }
-                        },
-                        cx,
-                    )
-                })),
+                .on_click(crate::JanusApp::window_listener(
+                    cx,
+                    move |app, _, _, cx| {
+                        mutate(
+                            app,
+                            id,
+                            |v| {
+                                v.paused = if v.paused.is_some() {
+                                    None
+                                } else {
+                                    Some(v.snapshot.messages.clone())
+                                }
+                            },
+                            cx,
+                        )
+                    },
+                )),
         )
         .child(
             Button::new("mqtt-export")
@@ -803,9 +814,12 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
                 .ghost()
                 .label(l("导出", "Export"))
                 .disabled(rows.is_empty() || f.tools.export == export::State::Saving)
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    export::mqtt(app, id, epoch, export_rows.clone(), cx);
-                })),
+                .on_click(crate::JanusApp::window_listener(
+                    cx,
+                    move |app, _, _, cx| {
+                        export::mqtt(app, id, epoch, export_rows.clone(), cx);
+                    },
+                )),
         )
         .child(
             Button::new("mqtt-clear")
@@ -813,17 +827,21 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
                 .h(px(control::TERMINAL))
                 .ghost()
                 .label(l("清屏", "Clear"))
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    mutate(
-                        app,
-                        id,
-                        |v| {
-                            v.clear = v.snapshot.messages.last().map_or(v.clear, |m| m.sequence);
-                            v.selected = None
-                        },
-                        cx,
-                    )
-                })),
+                .on_click(crate::JanusApp::window_listener(
+                    cx,
+                    move |app, _, _, cx| {
+                        mutate(
+                            app,
+                            id,
+                            |v| {
+                                v.clear =
+                                    v.snapshot.messages.last().map_or(v.clear, |m| m.sequence);
+                                v.selected = None
+                            },
+                            cx,
+                        )
+                    },
+                )),
         );
     wrap = wrap.child(bar.child(terminal_toolbar::encoding_menu(s, en, cx)));
     header = header.child(
@@ -855,9 +873,9 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
                 .ghost()
                 .w(px(TIME_COLUMN))
                 .label(if v.reverse { "UTC ↑" } else { "UTC ↓" })
-                .on_click(
-                    cx.listener(move |a, _, _, cx| mutate(a, id, |v| v.reverse = !v.reverse, cx)),
-                ),
+                .on_click(crate::JanusApp::window_listener(cx, move |a, _, _, cx| {
+                    mutate(a, id, |v| v.reverse = !v.reverse, cx)
+                })),
         )
         .child(text(l("主题", "Topic"), muted).flex_1().min_w_0())
         .child(cell("QoS", QOS_COLUMN, muted))
@@ -912,20 +930,22 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
                                 .min_w_0()
                                 .truncate(),
                         )
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |_, window, cx| {
                             let _ = weak.update(cx, |app, cx| {
-                                mutate(
-                                    app,
-                                    id,
-                                    |v| {
-                                        v.selected = if v.selected == Some(seq) {
-                                            None
-                                        } else {
-                                            Some(seq)
-                                        }
-                                    },
-                                    cx,
-                                )
+                                app.with_session_window(window, cx, |app, _, cx| {
+                                    mutate(
+                                        app,
+                                        id,
+                                        |v| {
+                                            v.selected = if v.selected == Some(seq) {
+                                                None
+                                            } else {
+                                                Some(seq)
+                                            };
+                                        },
+                                        cx,
+                                    );
+                                });
                             });
                         })
                 })
@@ -946,7 +966,9 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
                         .small()
                         .h(px(control::TERMINAL))
                         .label(l("填入发布主题", "Use topic"))
-                        .on_click(cx.listener(move |_, _, w, cx| set(&input, &topic, w, cx))),
+                        .on_click(crate::JanusApp::window_listener(cx, move |_, _, w, cx| {
+                            set(&input, &topic, w, cx)
+                        })),
                 )
                 .child(
                     Button::new("mqtt-copy-body")
@@ -989,9 +1011,10 @@ pub(in super::super) fn session(
                 } else {
                     l("‹ 收起", "‹ Hide")
                 })
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    mutate(app, id, |v| v.collapsed = Some(!hidden), cx)
-                })),
+                .on_click(crate::JanusApp::window_listener(
+                    cx,
+                    move |app, _, _, cx| mutate(app, id, |v| v.collapsed = Some(!hidden), cx),
+                )),
         )
         .child(div().flex_1().min_w(px(FILTER_MIN_WIDTH)).child(
             profile_form::parameter_input(&f.filter).aria_label(l("订阅精确主题", "Exact topic")),
@@ -1050,9 +1073,9 @@ pub(in super::super) fn session(
                         l("全部订阅", "Subscriptions"),
                         v.snapshot.subscriptions.len()
                     ))
-                    .on_click(
-                        cx.listener(move |a, _, _, cx| mutate(a, id, |v| v.topic = None, cx)),
-                    ),
+                    .on_click(crate::JanusApp::window_listener(cx, move |a, _, _, cx| {
+                        mutate(a, id, |v| v.topic = None, cx)
+                    })),
             );
         let mut items = stack().id("mqtt-subs").flex_1().overflow_y_scroll();
         for (i, topic) in v.snapshot.subscriptions.iter().enumerate() {
@@ -1068,7 +1091,7 @@ pub(in super::super) fn session(
                         text(format!("● {label}"), if active { t.accent } else { t.ink })
                             .truncate(),
                     )
-                    .on_click(cx.listener(move |a, _, _, cx| {
+                    .on_click(crate::JanusApp::window_listener(cx, move |a, _, _, cx| {
                         mutate(a, id, |v| v.topic = Some(topic.clone()), cx)
                     })),
             );
@@ -1122,20 +1145,23 @@ pub(in super::super) fn session(
                 .checked(v.retain)
                 .disabled(off)
                 .label(l("保留", "Retain"))
-                .on_change(cx.listener(move |a, checked, _, cx| {
-                    if let Some(f) = a.devices_ui.fields.get_mut(&id) {
-                        f.repeat = None;
-                    }
-                    mutate(
-                        a,
-                        id,
-                        |v| {
-                            v.retain = *checked;
-                            v.confirm_empty = None;
-                        },
-                        cx,
-                    )
-                })),
+                .on_change(crate::JanusApp::window_listener(
+                    cx,
+                    move |a, checked, _, cx| {
+                        if let Some(f) = a.devices_ui.fields.get_mut(&id) {
+                            f.repeat = None;
+                        }
+                        mutate(
+                            a,
+                            id,
+                            |v| {
+                                v.retain = *checked;
+                                v.confirm_empty = None;
+                            },
+                            cx,
+                        )
+                    },
+                )),
         );
     let publish_actions = row()
         .flex_shrink_0()
@@ -1172,7 +1198,7 @@ pub(in super::super) fn session(
             ))
             .with_variant(ButtonVariant::Primary),
         );
-    let keyboard = cx.listener(move |a, ev: &KeyDownEvent, w, cx| {
+    let keyboard = crate::JanusApp::window_listener(cx, move |a, ev: &KeyDownEvent, w, cx| {
         if ev.keystroke.key == "enter" && ev.keystroke.modifiers.control {
             cx.stop_propagation();
             w.prevent_default();

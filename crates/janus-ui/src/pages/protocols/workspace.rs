@@ -155,8 +155,8 @@ impl Desk {
     }
     pub(super) fn clear_tickets(&mut self) {
         self.confirm = None;
-        for t in &mut self.tabs {
-            t.queries.reset();
+        if let Some(tab) = self.active.and_then(|id| self.lookup(id)) {
+            tab.queries.reset();
         }
     }
     pub(super) fn disconnect(&mut self, id: u64) {
@@ -293,6 +293,9 @@ impl ProtocolPanel {
             desk.active,
         )
     }
+    pub(crate) fn scoped_protocol(&mut self, id: Option<u64>) -> Option<u64> {
+        std::mem::replace(&mut self.live.desk.active, id)
+    }
     pub(crate) fn select_protocol(&mut self, id: Option<u64>) {
         self.live.preview = None;
         let desk = &mut self.live.desk;
@@ -305,6 +308,26 @@ impl ProtocolPanel {
         self.live.desk.close(id);
     }
 }
+#[cfg(debug_assertions)]
+impl JanusApp {
+    pub(crate) fn stage_detached_protocol_test(
+        &mut self,
+        binding: StreamBinding,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        assert!(self.is_workspace_fixture(binding.device_id));
+        let lease = Lease::read(self, binding).expect("bound local fixture");
+        let desk = &mut self.protocol_panel.live.desk;
+        desk.open(lease, binding.protocol.name.to_owned());
+        let tab = desk
+            .active
+            .and_then(|id| desk.lookup(id))
+            .expect("protocol command tab");
+        commands::initialize(tab, window, cx);
+    }
+}
+
 pub(super) fn open_after_binding(
     app: &mut JanusApp,
     binding: StreamBinding,
@@ -364,54 +387,60 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
                 regular_button(Button::new(format!("open-bound-{id}")))
                     .outline()
                     .label(name)
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        if lease.valid(app) {
-                            let restored = (!app
-                                .protocol_panel
-                                .live
-                                .desk
-                                .tabs
-                                .iter()
-                                .any(|tab| tab.lease == lease))
-                            .then(|| {
-                                Capture::initialized(
-                                    app.service.bound_profile(b).ok().as_deref(),
-                                    app.service.protocol_csv_status(b).as_ref(),
-                                )
-                            });
-                            app.protocol_panel.live.preview = None;
-                            app.protocol_panel
-                                .live
-                                .desk
-                                .open(lease.clone(), display.clone());
-                            let applied =
-                                app.protocol_panel.live.applied.get(&b.device_id).cloned();
-                            let desk = &mut app.protocol_panel.live.desk;
-                            if let Some(tab) = desk.active.and_then(|id| desk.lookup(id)) {
-                                if let Some(capture) = restored {
-                                    tab.capture = capture;
+                    .on_click(crate::JanusApp::window_listener(
+                        cx,
+                        move |app, _, window, cx| {
+                            if lease.valid(app) {
+                                let restored = (!app
+                                    .protocol_panel
+                                    .live
+                                    .desk
+                                    .tabs
+                                    .iter()
+                                    .any(|tab| tab.lease == lease))
+                                .then(|| {
+                                    Capture::initialized(
+                                        app.service.bound_profile(b).ok().as_deref(),
+                                        app.service.protocol_csv_status(b).as_ref(),
+                                    )
+                                });
+                                app.protocol_panel.live.preview = None;
+                                app.protocol_panel
+                                    .live
+                                    .desk
+                                    .open(lease.clone(), display.clone());
+                                let applied =
+                                    app.protocol_panel.live.applied.get(&b.device_id).cloned();
+                                let desk = &mut app.protocol_panel.live.desk;
+                                if let Some(tab) = desk.active.and_then(|id| desk.lookup(id)) {
+                                    if let Some(capture) = restored {
+                                        tab.capture = capture;
+                                    }
+                                    commands::initialize(tab, window, cx);
+                                    simple::initialize(tab, applied, window, cx);
                                 }
-                                commands::initialize(tab, window, cx);
-                                simple::initialize(tab, applied, window, cx);
+                                cx.notify();
                             }
-                            cx.notify();
-                        }
-                    })),
+                        },
+                    )),
             )
             .child(hint(b.protocol.name.to_string(), t))
             .child(div().flex_1())
             .child(
                 regular_button(Button::new(format!("locate-bound-{id}")))
                     .label(w("定位", "Locate"))
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        if app.binding_open(b) {
-                            let e = &mut app.protocol_panel.live;
-                            e.target = Some(b);
-                            e.field = None;
-                            e.choose(b.protocol.id, window, cx);
-                            cx.notify();
-                        }
-                    })),
+                    .on_click(crate::JanusApp::window_listener(
+                        cx,
+                        move |app, _, window, cx| {
+                            if app.binding_open(b) {
+                                let e = &mut app.protocol_panel.live;
+                                e.target = Some(b);
+                                e.field = None;
+                                e.choose(b.protocol.id, window, cx);
+                                cx.notify();
+                            }
+                        },
+                    )),
             );
         let confirm = app.protocol_panel.live.desk.confirm == Some(b);
         let mut line = line.child(
@@ -422,42 +451,45 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
                 } else {
                     w("解绑", "Unbind")
                 })
-                .on_click(cx.listener(move |app, _, window, cx| {
-                    if !app.binding_open(b) {
-                        return;
-                    }
-                    let e = &mut app.protocol_panel.live;
-                    if !confirm {
-                        e.desk.confirm = Some(b);
-                    } else if e.desk.confirm.take() == Some(b) {
-                        match app.service.unbind_protocol(b) {
-                            Ok(raw) => {
-                                e.desk.disconnect(id);
-                                e.applied.remove(&id);
-                                if e.target == Some(b) {
-                                    e.target = Some(raw);
-                                    e.field = None;
-                                    e.choose("plain-text", window, cx);
-                                }
-                                if let Some(v) = app.views.get_mut(&id) {
-                                    v.plot_generation = raw.generation;
-                                    v.channels.clear();
-                                    v.latest_plot = None;
-                                    v.plot_samples = 0;
-                                    v.plot_points.clear();
-                                }
-                            }
-                            Err(error) => e.feedback = Some(error.to_string()),
+                .on_click(crate::JanusApp::window_listener(
+                    cx,
+                    move |app, _, window, cx| {
+                        if !app.binding_open(b) {
+                            return;
                         }
-                    }
-                    cx.notify();
-                })),
+                        let e = &mut app.protocol_panel.live;
+                        if !confirm {
+                            e.desk.confirm = Some(b);
+                        } else if e.desk.confirm.take() == Some(b) {
+                            match app.service.unbind_protocol(b) {
+                                Ok(raw) => {
+                                    e.desk.disconnect(id);
+                                    e.applied.remove(&id);
+                                    if e.target == Some(b) {
+                                        e.target = Some(raw);
+                                        e.field = None;
+                                        e.choose("plain-text", window, cx);
+                                    }
+                                    if let Some(v) = app.views.get_mut(&id) {
+                                        v.plot_generation = raw.generation;
+                                        v.channels.clear();
+                                        v.latest_plot = None;
+                                        v.plot_samples = 0;
+                                        v.plot_points.clear();
+                                    }
+                                }
+                                Err(error) => e.feedback = Some(error.to_string()),
+                            }
+                        }
+                        cx.notify();
+                    },
+                )),
         );
         if confirm {
             line = line.child(
                 regular_button(Button::new(format!("cancel-unbind-{id}")))
                     .label(w("取消", "Cancel"))
-                    .on_click(cx.listener(|app, _, _, cx| {
+                    .on_click(crate::JanusApp::window_listener(cx, |app, _, _, cx| {
                         app.protocol_panel.live.desk.confirm = None;
                         cx.notify();
                     })),
@@ -588,14 +620,17 @@ fn capture(
                     .label(label)
                     .checked(selected)
                     .disabled(busy)
-                    .on_change(cx.listener(move |app, _, _, cx| {
-                        if let Some(tab) = app.protocol_panel.live.desk.lookup(id) {
-                            if !tab.capture.functions.remove(&code) {
-                                tab.capture.functions.insert(code);
+                    .on_change(crate::JanusApp::window_listener(
+                        cx,
+                        move |app, _, _, cx| {
+                            if let Some(tab) = app.protocol_panel.live.desk.lookup(id) {
+                                if !tab.capture.functions.remove(&code) {
+                                    tab.capture.functions.insert(code);
+                                }
+                                cx.notify();
                             }
-                            cx.notify();
-                        }
-                    })),
+                        },
+                    )),
             ),
         );
     }
@@ -614,41 +649,47 @@ fn capture(
                     busy || root.is_none()
                         || (simple.is_none() && tab.capture.functions.is_empty()),
                 )
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    if !app.binding_open(b) {
-                        return;
-                    }
-                    if let Some(tab) = app.protocol_panel.live.desk.lookup(id)
-                        && let Some(path) = capture_root(
-                            &app.preferences.applied().path,
-                            std::env::home_dir(),
-                            None,
-                        )
-                    {
-                        tab.capture.start(
-                            &mut app.service,
-                            b,
-                            &path,
-                            app.devices_ui.recording_name(tab.lease.session),
-                        );
-                        cx.notify();
-                    }
-                })),
+                .on_click(crate::JanusApp::window_listener(
+                    cx,
+                    move |app, _, _, cx| {
+                        if !app.binding_open(b) {
+                            return;
+                        }
+                        if let Some(tab) = app.protocol_panel.live.desk.lookup(id)
+                            && let Some(path) = capture_root(
+                                &app.preferences.applied().path,
+                                std::env::home_dir(),
+                                None,
+                            )
+                        {
+                            tab.capture.start(
+                                &mut app.service,
+                                b,
+                                &path,
+                                app.devices_ui.recording_name(tab.lease.session),
+                            );
+                            cx.notify();
+                        }
+                    },
+                )),
         )
         .child(
             regular_button(Button::new("csv-stop"))
                 .label(w("停止录制", "Stop recording"))
                 .disabled(!active)
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    if let Some(tab) = app.protocol_panel.live.desk.lookup(id) {
-                        tab.capture.feedback = app
-                            .service
-                            .stop_protocol_csv(b)
-                            .err()
-                            .map(|_| CaptureActionFailure::Stop);
-                        cx.notify();
-                    }
-                })),
+                .on_click(crate::JanusApp::window_listener(
+                    cx,
+                    move |app, _, _, cx| {
+                        if let Some(tab) = app.protocol_panel.live.desk.lookup(id) {
+                            tab.capture.feedback = app
+                                .service
+                                .stop_protocol_csv(b)
+                                .err()
+                                .map(|_| CaptureActionFailure::Stop);
+                            cx.notify();
+                        }
+                    },
+                )),
         );
     let mut card = panel(t)
         .gap(px(space::SM))
@@ -663,9 +704,9 @@ fn capture(
         card = card.child(
             regular_button(Button::new("csv-storage-settings"))
                 .label(w("前往保存设置", "Storage settings"))
-                .on_click(
-                    cx.listener(|app, _, _, cx| crate::pages::settings::open_storage(app, cx)),
-                ),
+                .on_click(crate::JanusApp::window_listener(cx, |app, _, _, cx| {
+                    crate::pages::settings::open_storage(app, cx)
+                })),
         );
     }
     if let Some(status) = state.filter(|s| s.active && !s.finished && !s.active_files.is_empty()) {

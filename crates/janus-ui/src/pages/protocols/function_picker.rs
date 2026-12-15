@@ -157,40 +157,47 @@ impl RenderOnce for Picker {
                         .multiple(true)
                         .searchable(true)
                 });
-                let subscription =
-                    cx.subscribe_in(&state, w, move |_, _, e: &ComboboxEvent<Items>, _, cx| {
+                let subscription = cx.subscribe_in(
+                    &state,
+                    w,
+                    move |_, _, e: &ComboboxEvent<Items>, window, cx| {
                         let ComboboxEvent::Change(values) = e else {
                             return;
                         };
                         let ids = unique(values);
                         let _ = app.update(cx, |app, cx| {
-                            let Some(tab) = app.protocol_panel.live.desk.current().filter(|tab| {
-                                app.route == Route::Protocols
-                                    && tab.id == id
-                                    && tab.lease.binding == binding
-                                    && tab.queries.page == page
-                                    && tab.lease.valid(app)
-                            }) else {
-                                return;
-                            };
-                            let valid = if let Some(opts) = slots {
-                                ids.iter()
-                                    .all(|id| opts.iter().any(|o| o.value == u32::from(*id)))
-                            } else {
-                                app.service
-                                    .protocol_function_mask(tab.lease.binding, &ids)
-                                    .is_ok()
-                            };
-                            if let Some(tab) = app.protocol_panel.live.desk.lookup(id) {
-                                if valid {
-                                    tab.queries.replace_functions(field.clone(), ids);
+                            app.with_session_window(window, cx, |app, _, cx| {
+                                let Some(tab) =
+                                    app.protocol_panel.live.desk.current().filter(|tab| {
+                                        app.route == Route::Protocols
+                                            && tab.id == id
+                                            && tab.lease.binding == binding
+                                            && tab.queries.page == page
+                                            && tab.lease.valid(app)
+                                    })
+                                else {
+                                    return;
+                                };
+                                let valid = if let Some(opts) = slots {
+                                    ids.iter()
+                                        .all(|id| opts.iter().any(|o| o.value == u32::from(*id)))
                                 } else {
-                                    tab.queries.reset();
+                                    app.service
+                                        .protocol_function_mask(tab.lease.binding, &ids)
+                                        .is_ok()
+                                };
+                                if let Some(tab) = app.protocol_panel.live.desk.lookup(id) {
+                                    if valid {
+                                        tab.queries.replace_functions(field.clone(), ids);
+                                    } else {
+                                        tab.queries.reset();
+                                    }
+                                    cx.notify();
                                 }
-                                cx.notify();
-                            }
+                            })
                         });
-                    });
+                    },
+                );
                 Local {
                     state,
                     _subscription: subscription,

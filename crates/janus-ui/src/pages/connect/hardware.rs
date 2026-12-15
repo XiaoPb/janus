@@ -404,7 +404,7 @@ impl JanusApp {
                     .child(
                         crate::ui::regular_button(Button::new("hardware-scan"))
                             .label(if en { "Refresh" } else { "重新扫描" })
-                            .on_click(cx.listener(|app, _, _, cx| {
+                            .on_click(crate::JanusApp::window_listener(cx, |app, _, _, cx| {
                                 app.rescan_ports();
                                 app.devices_ui.port_picker = None;
                                 app.last_error = None;
@@ -434,10 +434,13 @@ impl JanusApp {
             .label(label)
             .disabled(port.is_empty())
             .with_variant(ButtonVariant::Primary)
-            .on_click(cx.listener(move |app, _, w, cx| {
-                app.open_hardware_console(&port, w, cx);
-                cx.notify();
-            }));
+            .on_click(crate::JanusApp::window_listener(
+                cx,
+                move |app, _, w, cx| {
+                    app.open_hardware_console(&port, w, cx);
+                    cx.notify();
+                },
+            ));
         div()
             .id("hardware-form")
             .size_full()

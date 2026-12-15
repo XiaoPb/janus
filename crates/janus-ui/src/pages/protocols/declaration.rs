@@ -44,7 +44,7 @@ pub(super) fn controls(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) ->
             w("高级选项", "Advanced options")
         })
         .disabled(editor.declaration.is_some())
-        .on_click(cx.listener(|app, _, _, cx| {
+        .on_click(crate::JanusApp::window_listener(cx, |app, _, _, cx| {
             let editor = &mut app.protocol_panel.live;
             editor.invalidate();
             editor.show_declaration = !editor.show_declaration;
@@ -57,47 +57,50 @@ pub(super) fn controls(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) ->
     let mut line = row().flex_wrap().child(
         regular_button(Button::new("yaml-file"))
             .label(w("选择声明文件", "Choose YAML"))
-            .on_click(cx.listener(move |app, _, _, cx| {
-                let e = &mut app.protocol_panel.live;
-                e.invalidate();
-                let revision = e.revision;
-                let picker = cx.prompt_for_paths(PathPromptOptions {
-                    files: true,
-                    directories: false,
-                    multiple: false,
-                    prompt: None,
-                });
-                cx.spawn(async move |this, cx| {
-                    if let Ok(Ok(Some(mut paths))) = picker.await
-                        && let Some(path) = paths.pop()
-                    {
-                        let parsed = cx.background_spawn(async move { load(&path) }).await;
-                        let _ = this.update(cx, |app, cx| {
-                            let e = &mut app.protocol_panel.live;
-                            if revision != e.revision {
-                                return;
-                            }
-                            match parsed {
-                                Ok(d) if d.profile.protocol == e.id => e.declaration = Some(d),
-                                Ok(_) => {
-                                    e.feedback = Some(
-                                        wf(
-                                            app.language,
-                                            "声明与所选协议不匹配",
-                                            "Protocol mismatch",
-                                        )
-                                        .into(),
-                                    )
+            .on_click(crate::JanusApp::window_listener(
+                cx,
+                move |app, _, _, cx| {
+                    let e = &mut app.protocol_panel.live;
+                    e.invalidate();
+                    let revision = e.revision;
+                    let picker = cx.prompt_for_paths(PathPromptOptions {
+                        files: true,
+                        directories: false,
+                        multiple: false,
+                        prompt: None,
+                    });
+                    cx.spawn(async move |this, cx| {
+                        if let Ok(Ok(Some(mut paths))) = picker.await
+                            && let Some(path) = paths.pop()
+                        {
+                            let parsed = cx.background_spawn(async move { load(&path) }).await;
+                            let _ = this.update(cx, |app, cx| {
+                                let e = &mut app.protocol_panel.live;
+                                if revision != e.revision {
+                                    return;
                                 }
-                                Err(err) => e.feedback = Some(err),
-                            }
-                            cx.notify();
-                        });
-                    }
-                })
-                .detach();
-                cx.notify();
-            })),
+                                match parsed {
+                                    Ok(d) if d.profile.protocol == e.id => e.declaration = Some(d),
+                                    Ok(_) => {
+                                        e.feedback = Some(
+                                            wf(
+                                                app.language,
+                                                "声明与所选协议不匹配",
+                                                "Protocol mismatch",
+                                            )
+                                            .into(),
+                                        )
+                                    }
+                                    Err(err) => e.feedback = Some(err),
+                                }
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .detach();
+                    cx.notify();
+                },
+            )),
     );
     if let Some(d) = &editor.declaration {
         let p = &d.profile;
@@ -117,7 +120,7 @@ pub(super) fn controls(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) ->
             .child(
                 regular_button(Button::new("yaml-clear"))
                     .label(w("使用内置声明", "Use built-in"))
-                    .on_click(cx.listener(|app, _, _, cx| {
+                    .on_click(crate::JanusApp::window_listener(cx, |app, _, _, cx| {
                         app.protocol_panel.live.declaration = None;
                         app.protocol_panel.live.show_declaration = false;
                         app.protocol_panel.live.invalidate();

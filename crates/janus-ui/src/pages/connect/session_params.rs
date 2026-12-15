@@ -90,20 +90,23 @@ pub(super) fn render(
             (false, true) => "Connection settings",
             (false, false) => "连接参数",
         })
-        .on_click(cx.listener(move |app, _, window, cx| {
-            if app.searching
-                || app.route.key() != kind
-                || !app
-                    .devices_ui
-                    .can_dismiss_backdrop(id, epoch, Panel::Config)
-            {
-                return;
-            }
-            app.devices_ui
-                .action(id, epoch, Action::Dismiss, window, cx);
-            app.focus_tab(None, window, cx);
-            cx.notify();
-        }));
+        .on_click(crate::JanusApp::window_listener(
+            cx,
+            move |app, _, window, cx| {
+                if app.searching
+                    || app.route.key() != kind
+                    || !app
+                        .devices_ui
+                        .can_dismiss_backdrop(id, epoch, Panel::Config)
+                {
+                    return;
+                }
+                app.devices_ui
+                    .action(id, epoch, Action::Dismiss, window, cx);
+                app.focus_tab(None, window, cx);
+                cx.notify();
+            },
+        ));
     card.child(
         line()
             .justify_end()

@@ -457,6 +457,53 @@ impl DeviceWorkspace {
             self.detached.insert(id, rec);
         }
     }
+    pub(crate) fn smoke_second_uart(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
+        let id = u64::MAX - 1;
+        let s = Session::new(id, "uart", 1);
+        self.create_fields(&s, window, cx);
+        assert!(self.mock.sessions.insert(id, s).is_none());
+    }
+
+    pub(crate) fn smoke_detached_terminal(
+        app: &Entity<JanusApp>,
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+        route: crate::Route,
+        id: u64,
+        verify: bool,
+    ) {
+        app.update(cx, |app, cx| {
+            app.with_session_window(window, cx, |app, window, cx| {
+                assert_eq!(app.route, route);
+                assert_eq!(app.devices_ui.active_tab(route.key()), Some(id));
+                let input = app.devices_ui.fields[&id].draft.clone();
+                let epoch = app.devices_ui.mock.sessions[&id].epoch;
+                if verify {
+                    assert_eq!(input.read(cx).value(), "ABC");
+                    app.console_action(id, epoch, Action::Send, window, cx);
+                    let s = &app.devices_ui.mock.sessions[&id];
+                    assert_eq!(
+                        s.lines
+                            .iter()
+                            .rfind(|l| l.tx)
+                            .unwrap_or_else(|| panic!(
+                                "detached {route:?} send did not emit: {}",
+                                s.error
+                            ))
+                            .data,
+                        [0x0A, 0xBC]
+                    );
+                } else {
+                    if route == crate::Route::Ble {
+                        app.console_action(id, epoch, Action::Instance(1), window, cx);
+                    }
+                    app.console_action(id, epoch, Action::Format(true), window, cx);
+                    input.update(cx, |input, cx| input.replace_all("AB_zC", window, cx));
+                }
+            });
+        });
+    }
+
     pub(crate) fn smoke_open_session(
         &mut self,
         kind: &'static str,
@@ -670,36 +717,61 @@ impl DeviceWorkspace {
                 fixture.recording.folder.clone()
             })
         });
-        cx.subscribe_in(
-            &draft,
-            w,
-            move |this, input, event: &InputEvent, window, cx| {
-                let ui = &mut this.devices_ui;
-                if matches!(event, InputEvent::Change) && ui.active_tab(k) == Some(id) {
-                    if ui.mock.sessions.get(&id).is_some_and(|s| s.send_hex) {
-                        clean_hex_draft(input, window, cx);
-                    }
-                    if let Some(f) = ui.fields.get_mut(&id) {
-                        f.repeat = None;
-                    }
-                    cx.notify();
-                }
-                if let InputEvent::PressEnter { shift, .. } = event
-                    && !(k == "mqtt" && ui.network.is_some())
-                    && ui.active_tab(k) == Some(id)
-                    && let Some(s) = ui.mock.sessions.get(&id).filter(|s| {
-                        s.panel.is_none() && should_send(*shift, input.read(cx).is_composing())
-                    })
-                {
-                    if s.send_hex && s.hex_error(input.read(cx).value().as_ref()).is_some() {
-                        return;
-                    }
-                    let epoch = s.epoch;
-                    this.console_action(id, epoch, Action::Send, window, cx);
-                    cx.notify()
-                }
-            },
-        )
+        cx.subscribe(&draft, move |app, input, event: &InputEvent, cx| {
+            let change = matches!(event, InputEvent::Change);
+            let submit = match event {
+                InputEvent::PressEnter { shift, .. } => Some(*shift),
+                _ => None,
+            };
+            if !change && submit.is_none() {
+                return;
+            }
+            let Some(route) = crate::Route::ALL.into_iter().find(|route| route.key() == k) else {
+                return;
+            };
+            let handle = app.session_action_window(route, id);
+            let owner = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ = owner.update(cx, |app, cx| {
+                        app.with_session_window(window, cx, |app, window, cx| {
+                            let ui = &mut app.devices_ui;
+                            if app.route != route
+                                || ui.active_tab(k) != Some(id)
+                                || !ui.fields.get(&id).is_some_and(|f| f.draft == input)
+                            {
+                                return;
+                            }
+                            if change {
+                                if ui.mock.sessions.get(&id).is_some_and(|s| s.send_hex) {
+                                    clean_hex_draft(&input, window, cx);
+                                }
+                                if let Some(fields) = ui.fields.get_mut(&id) {
+                                    fields.repeat = None;
+                                }
+                                cx.notify();
+                            }
+                            if let Some(shift) = submit
+                                && !(k == "mqtt" && ui.network.is_some())
+                                && let Some(s) = ui.mock.sessions.get(&id).filter(|s| {
+                                    s.panel.is_none()
+                                        && should_send(shift, input.read(cx).is_composing())
+                                })
+                            {
+                                if s.send_hex
+                                    && s.hex_error(input.read(cx).value().as_ref()).is_some()
+                                {
+                                    return;
+                                }
+                                let epoch = s.epoch;
+                                app.console_action(id, epoch, Action::Send, window, cx);
+                                cx.notify();
+                            }
+                        });
+                    });
+                });
+            });
+        })
         .detach();
         let query = cx.new(|cx| InputState::new(w, cx));
         cx.subscribe(&query, |_, _, event: &InputEvent, cx| {
@@ -1271,108 +1343,113 @@ fn pick(k: &'static str, n: usize, label: &str, disabled: bool, cx: &mut Cx<'_>)
     crate::ui::regular_button(Button::new(format!("discover-{k}-{n}")))
         .label(label.to_owned())
         .disabled(disabled)
-        .on_click(cx.listener(move |app, _, window, cx| {
-            let prefs = app.preferences.applied();
-            let selected = app.devices_ui.mock.land.get(k).map_or(0, |l| l.selected);
-            let profile = configured_profile(k, selected, &app.preferences);
-            let defaults = MockDefaults {
-                profile: Some(profile),
-                scroll: prefs.scroll,
-                wrap: prefs.wrap,
-                lines: prefs.lines,
-                mib: prefs.mib,
-                folder: prefs.path.clone(),
-                raw: prefs.raw,
-                text: prefs.text,
-                stamp: prefs.timestamp,
-                rx_only: prefs.rx_only,
-                hex: prefs.hex,
-                eol: prefs.session_ending(),
-            };
-            let ui = &mut app.devices_ui;
-            let land = ui.mock.land.entry(k.into()).or_default();
-            if land.pending.is_some() && n != 101 {
-                return;
-            }
-            match n {
-                100 => ui.begin(k, defaults, window, cx),
-                101 => {
-                    if let Some((id, _)) = land.pending.take() {
-                        ui.requests.remove(k);
-                        ui.mock.open_profiles.remove(&id);
-                        ui.fields.remove(&id);
-                        land.message = "已取消"
+        .on_click(crate::JanusApp::window_listener(
+            cx,
+            move |app, _, window, cx| {
+                let prefs = app.preferences.applied();
+                let selected = app.devices_ui.mock.land.get(k).map_or(0, |l| l.selected);
+                let profile = configured_profile(k, selected, &app.preferences);
+                let defaults = MockDefaults {
+                    profile: Some(profile),
+                    scroll: prefs.scroll,
+                    wrap: prefs.wrap,
+                    lines: prefs.lines,
+                    mib: prefs.mib,
+                    folder: prefs.path.clone(),
+                    raw: prefs.raw,
+                    text: prefs.text,
+                    stamp: prefs.timestamp,
+                    rx_only: prefs.rx_only,
+                    hex: prefs.hex,
+                    eol: prefs.session_ending(),
+                };
+                let ui = &mut app.devices_ui;
+                let land = ui.mock.land.entry(k.into()).or_default();
+                if land.pending.is_some() && n != 101 {
+                    return;
+                }
+                match n {
+                    100 => ui.begin(k, defaults, window, cx),
+                    101 => {
+                        if let Some((id, _)) = land.pending.take() {
+                            ui.requests.remove(k);
+                            ui.mock.open_profiles.remove(&id);
+                            ui.fields.remove(&id);
+                            land.message = "已取消"
+                        }
                     }
-                }
-                102 => {
-                    if k == "ble" {
-                        land.toggle_scan();
-                        cx.notify();
-                        return;
-                    }
-                    if k == "uart" && land.empty {
-                        land.query.clear();
-                        ui.searches.remove(k);
-                    }
-                    land.empty = false;
-                    land.message = if k == "uart" { "已刷新" } else { "" };
-                }
-                103 => {
-                    ui.expanded_examples
-                        .insert(k, !ui.expanded_examples.get(k).copied().unwrap_or(false));
-                }
-                105 => {
-                    let idx = land.selected;
-                    // Reset only this draft. The next render immediately refills it.
-                    ui.editors.remove(&(k, idx));
-                    if land.message.is_empty() || !land.empty && targets(k)[idx].failure.is_none() {
-                        land.message = "";
-                    }
-                }
-                108 if k == "mqtt" && land.target_failure(k) => {
-                    land.show_tls_check = !land.show_tls_check;
-                }
-                106 => {
-                    land.empty = true;
-                    land.message = "扫描失败，请刷新端口并检查访问权限"
-                }
-                107 => {
-                    land.message = "所选设备已消失，请重新枚举";
-                    land.empty = true;
-                }
-                110..=114 => {
-                    if let Some((idx, profile)) = land.recent.get(n - 110).cloned() {
-                        land.selected = idx;
+                    102 => {
+                        if k == "ble" {
+                            land.toggle_scan();
+                            cx.notify();
+                            return;
+                        }
+                        if k == "uart" && land.empty {
+                            land.query.clear();
+                            ui.searches.remove(k);
+                        }
                         land.empty = false;
-                        land.query.clear();
-                        ui.searches.remove(k);
-                        ui.editors
-                            .insert((k, idx), Editor::new(k, idx, profile, window, cx));
-                        land.message = "已回填，尚未连接"
+                        land.message = if k == "uart" { "已刷新" } else { "" };
+                    }
+                    103 => {
+                        ui.expanded_examples
+                            .insert(k, !ui.expanded_examples.get(k).copied().unwrap_or(false));
+                    }
+                    105 => {
+                        let idx = land.selected;
+                        // Reset only this draft. The next render immediately refills it.
+                        ui.editors.remove(&(k, idx));
+                        if land.message.is_empty()
+                            || !land.empty && targets(k)[idx].failure.is_none()
+                        {
+                            land.message = "";
+                        }
+                    }
+                    108 if k == "mqtt" && land.target_failure(k) => {
+                        land.show_tls_check = !land.show_tls_check;
+                    }
+                    106 => {
+                        land.empty = true;
+                        land.message = "扫描失败，请刷新端口并检查访问权限"
+                    }
+                    107 => {
+                        land.message = "所选设备已消失，请重新枚举";
+                        land.empty = true;
+                    }
+                    110..=114 => {
+                        if let Some((idx, profile)) = land.recent.get(n - 110).cloned() {
+                            land.selected = idx;
+                            land.empty = false;
+                            land.query.clear();
+                            ui.searches.remove(k);
+                            ui.editors
+                                .insert((k, idx), Editor::new(k, idx, profile, window, cx));
+                            land.message = "已回填，尚未连接"
+                        }
+                    }
+                    104 if k == "ble" => land.set_ble_empty(!land.empty),
+                    104 => {
+                        land.empty = !land.empty;
+                        land.selected = 0;
+                        if k == "uart" {
+                            land.message = if land.empty {
+                                "未发现可用串口，请检查数据线和驱动后重新扫描。"
+                            } else {
+                                ""
+                            };
+                            land.query.clear();
+                            ui.searches.remove(k);
+                        }
+                    }
+                    _ => {
+                        land.show_tls_check = false;
+                        land.selected = n;
+                        land.message = ""
                     }
                 }
-                104 if k == "ble" => land.set_ble_empty(!land.empty),
-                104 => {
-                    land.empty = !land.empty;
-                    land.selected = 0;
-                    if k == "uart" {
-                        land.message = if land.empty {
-                            "未发现可用串口，请检查数据线和驱动后重新扫描。"
-                        } else {
-                            ""
-                        };
-                        land.query.clear();
-                        ui.searches.remove(k);
-                    }
-                }
-                _ => {
-                    land.show_tls_check = false;
-                    land.selected = n;
-                    land.message = ""
-                }
-            }
-            cx.notify()
-        }))
+                cx.notify()
+            },
+        ))
 }
 fn result_count(count: usize) -> String {
     if count == 1 {
@@ -2102,14 +2179,17 @@ fn attach_terminal_action(
             && !s.network.as_ref().is_some_and(|link| link.gatt.is_some()));
     button
         .disabled(disabled)
-        .on_click(cx.listener(move |app, _, w, cx| {
-            if matches!(a, Action::Preview) && !app.is_mock() {
-                export::terminal(app, id, epoch, cx);
-                return;
-            }
-            app.console_action(id, epoch, a, w, cx);
-            cx.notify()
-        }))
+        .on_click(crate::JanusApp::window_listener(
+            cx,
+            move |app, _, w, cx| {
+                if matches!(a, Action::Preview) && !app.is_mock() {
+                    export::terminal(app, id, epoch, cx);
+                    return;
+                }
+                app.console_action(id, epoch, a, w, cx);
+                cx.notify()
+            },
+        ))
 }
 fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
     // Shield the whole card (including padding), but let short viewports scroll.
@@ -2656,10 +2736,13 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                             .label(tr(en, format))
                             .checked(sink.selected)
                             .disabled(r.locked())
-                            .on_change(cx.listener(move |app, _, w, cx| {
-                                app.devices_ui.action(id, epoch, Action::Choose(i), w, cx);
-                                cx.notify();
-                            }))
+                            .on_change(crate::JanusApp::window_listener(
+                                cx,
+                                move |app, _, w, cx| {
+                                    app.devices_ui.action(id, epoch, Action::Choose(i), w, cx);
+                                    cx.notify();
+                                },
+                            ))
                     })
                     .child(text(
                         format!(
@@ -3420,56 +3503,59 @@ fn terminal(
     let id = s.id;
 
     let epoch = s.epoch;
-    let keyboard = cx.listener(move |app, e: &KeyDownEvent, window, cx| {
-        let key = e.keystroke.key.as_str();
-        if e.is_held && key == "enter" {
+    let keyboard =
+        crate::JanusApp::window_listener(cx, move |app, e: &KeyDownEvent, window, cx| {
+            let key = e.keystroke.key.as_str();
+            if e.is_held && key == "enter" {
+                cx.stop_propagation();
+                window.prevent_default();
+                return;
+            }
+            if !matches!(key, "up" | "down")
+                || e.keystroke.modifiers != Default::default()
+                || e.is_held
+            {
+                return;
+            }
+            let ui = &mut app.devices_ui;
+            let Some(fields) = ui.fields.get(&id) else {
+                return;
+            };
+            let draft = fields.draft.read(cx);
+            if draft.is_composing()
+                || !draft.selected_range().is_empty()
+                || !draft.has_selection_focus(window, cx)
+            {
+                return;
+            }
+            // Arrow keys navigate wrapped lines first, including the hidden rows of
+            // a long draft. Never replace it with history at an ambiguous wrap edge.
+            let map = draft.display_map();
+            let line = map.offset_to_display_row(draft.cursor(), key == "down");
+            let Some(s) = ui.mock.sessions.get(&id) else {
+                return;
+            };
+            if !history_boundary(key, line, map.display_row_count())
+                || s.history.is_empty()
+                || (key == "down" && s.history_idx.is_none())
+            {
+                return;
+            }
             cx.stop_propagation();
             window.prevent_default();
-            return;
-        }
-        if !matches!(key, "up" | "down") || e.keystroke.modifiers != Default::default() || e.is_held
-        {
-            return;
-        }
-        let ui = &mut app.devices_ui;
-        let Some(fields) = ui.fields.get(&id) else {
-            return;
-        };
-        let draft = fields.draft.read(cx);
-        if draft.is_composing()
-            || !draft.selected_range().is_empty()
-            || !draft.has_selection_focus(window, cx)
-        {
-            return;
-        }
-        // Arrow keys navigate wrapped lines first, including the hidden rows of
-        // a long draft. Never replace it with history at an ambiguous wrap edge.
-        let map = draft.display_map();
-        let line = map.offset_to_display_row(draft.cursor(), key == "down");
-        let Some(s) = ui.mock.sessions.get(&id) else {
-            return;
-        };
-        if !history_boundary(key, line, map.display_row_count())
-            || s.history.is_empty()
-            || (key == "down" && s.history_idx.is_none())
-        {
-            return;
-        }
-        cx.stop_propagation();
-        window.prevent_default();
-        ui.action(
-            id,
-            epoch,
-            if key == "up" {
-                Action::History
-            } else {
-                Action::Forward
-            },
-            window,
-            cx,
-        );
-        cx.notify();
-    });
+            ui.action(
+                id,
+                epoch,
+                if key == "up" {
+                    Action::History
+                } else {
+                    Action::Forward
+                },
+                window,
+                cx,
+            );
+            cx.notify();
+        });
 
     page = page.child(f.log.view(s.id, &typography, en, cx).min_h(px(
         if f.composer_limit.get() == 1 {
@@ -3710,8 +3796,8 @@ fn session_with_panel(
             .bg(t.modal_scrim())
             .child(viewport);
         let (id, epoch, kind) = (s.id, s.epoch, s.kind);
-        root = root.child(scrim.id(("device-backdrop", id)).on_click(cx.listener(
-            move |app, _, window, cx| {
+        root = root.child(scrim.id(("device-backdrop", id)).on_click(
+            crate::JanusApp::window_listener(cx, move |app, _, window, cx| {
                 cx.stop_propagation();
                 if !app.searching
                     && app.route.key() == kind
@@ -3721,8 +3807,8 @@ fn session_with_panel(
                         .action(id, epoch, Action::Dismiss, window, cx);
                     cx.notify();
                 }
-            },
-        )));
+            }),
+        ));
     }
     root.into_any_element()
 }

@@ -277,9 +277,12 @@ impl Form {
                         .label(label)
                         .checked(current == 1)
                         .disabled(self.busy || (key == Rts && p.flow == 1))
-                        .on_change(cx.listener(move |app, checked: &bool, w, cx| {
-                            form.apply(Some(key), *checked as usize, app, w, cx)
-                        })),
+                        .on_change(crate::JanusApp::window_listener(
+                            cx,
+                            move |app, checked: &bool, w, cx| {
+                                form.apply(Some(key), *checked as usize, app, w, cx)
+                            },
+                        )),
                 );
             } else {
                 fields.push(field(
@@ -509,7 +512,11 @@ impl RenderOnce for ParameterSelect {
                     if let SelectEvent::Confirm(Some(value)) = event
                         && let Some(index) = values.iter().position(|v| v == value)
                     {
-                        let _ = view.update(cx, |app, cx| confirm(index, app, window, cx));
+                        let _ = view.update(cx, |app, cx| {
+                            app.with_session_window(window, cx, |app, window, cx| {
+                                confirm(index, app, window, cx)
+                            });
+                        });
                     }
                 },
             )

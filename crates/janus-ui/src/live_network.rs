@@ -598,9 +598,10 @@ impl JanusApp {
             return;
         }
         let k = self.route.key();
+        let detached = self.in_session_window();
         let ui = &mut self.devices_ui;
         let net = ui.network.get_or_insert_with(Default::default);
-        if k == "ble" {
+        if k == "ble" && !detached {
             let default = self.preferences.applied().ble.clamp(1, 60);
             if net.default_scan_seconds != 0 && net.default_scan_seconds != default {
                 net.scan_seconds = None;
@@ -664,16 +665,18 @@ impl JanusApp {
             }
         }
         ui.search_language = Some(self.language);
-        if k != "ble" {
+        if k != "ble" && !detached {
             ui.editors.entry((k, 0)).or_insert_with(|| editor(k, w, cx));
         }
         if k == "mqtt" {
             let net = ui.network.as_mut().unwrap();
-            net.book.get_or_insert_with(|| mqtt::Book::new(w, cx));
-            if let Some(v) = net.ca_pick.take() {
-                ui.editors[&(k, 0)].values[3]
-                    .1
-                    .update(cx, |s, cx| s.set_value(v, w, cx));
+            if !detached {
+                net.book.get_or_insert_with(|| mqtt::Book::new(w, cx));
+                if let Some(v) = net.ca_pick.take() {
+                    ui.editors[&(k, 0)].values[3]
+                        .1
+                        .update(cx, |s, cx| s.set_value(v, w, cx));
+                }
             }
             if let Some(id) = ui.active_tab(k)
                 && let Some(link) = ui
@@ -1591,7 +1594,9 @@ impl Network {
                                     || (cfg!(debug_assertions)
                                         && std::env::args().any(|s| s == "--ble-list-demo")),
                             )
-                            .on_click(cx.listener(|app, _, _, cx| app.start_scan(cx))),
+                            .on_click(crate::JanusApp::window_listener(cx, |app, _, _, cx| {
+                                app.start_scan(cx)
+                            })),
                     ),
             );
             if let Some(list) = &self.scan.list {
@@ -1639,10 +1644,13 @@ impl Network {
                     crate::ui::regular_button(Button::new(format!("session-{id}")))
                         .ghost()
                         .label(s.name().to_owned())
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            app.devices_ui.select_tab(k, Some(id));
-                            cx.notify();
-                        })),
+                        .on_click(crate::JanusApp::window_listener(
+                            cx,
+                            move |app, _, _, cx| {
+                                app.devices_ui.select_tab(k, Some(id));
+                                cx.notify();
+                            },
+                        )),
                 );
             }
             if let Some(e) = ui.editors.get(&(k, 0)) {
@@ -1661,9 +1669,10 @@ impl Network {
                     crate::ui::regular_button(Button::new("network-echo"))
                         .label(w("本机回显测试", "Local echo test"))
                         .disabled(busy)
-                        .on_click(
-                            cx.listener(move |app, _, _, cx| app.connect_network(route, true, cx)),
-                        ),
+                        .on_click(crate::JanusApp::window_listener(
+                            cx,
+                            move |app, _, _, cx| app.connect_network(route, true, cx),
+                        )),
                 );
             }
         }
@@ -1682,17 +1691,20 @@ impl Network {
                 w("恢复默认", "Reset defaults")
             })
             .disabled(busy)
-            .on_click(cx.listener(move |app, _, window, cx| {
-                if let Some(net) = &mut app.devices_ui.network {
-                    if k == "ble" && !net.scan.busy {
-                        net.scan = Scan::default();
-                    } else if k != "ble" && !net.busy.contains(&route) {
-                        net.errors.remove(&route);
-                        app.devices_ui.editors.insert((k, 0), editor(k, window, cx));
+            .on_click(crate::JanusApp::window_listener(
+                cx,
+                move |app, _, window, cx| {
+                    if let Some(net) = &mut app.devices_ui.network {
+                        if k == "ble" && !net.scan.busy {
+                            net.scan = Scan::default();
+                        } else if k != "ble" && !net.busy.contains(&route) {
+                            net.errors.remove(&route);
+                            app.devices_ui.editors.insert((k, 0), editor(k, window, cx));
+                        }
+                        cx.notify();
                     }
-                    cx.notify();
-                }
-            }));
+                },
+            ));
         let action = crate::ui::regular_button(Button::new("network-connect"))
             .label(if self.busy.contains(&route) {
                 w("连接中…", "Connecting…")
@@ -1701,7 +1713,10 @@ impl Network {
             })
             .with_variant(ButtonVariant::Primary)
             .disabled(busy || k == "ble" && self.selected_ble().is_none())
-            .on_click(cx.listener(move |app, _, _, cx| app.connect_network(route, false, cx)));
+            .on_click(crate::JanusApp::window_listener(
+                cx,
+                move |app, _, _, cx| app.connect_network(route, false, cx),
+            ));
         (page, details, rows, footer, reset, action, notice)
     }
 }

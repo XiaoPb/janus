@@ -62,6 +62,9 @@ impl JanusApp {
         if self.shell_locked() {
             return;
         }
+        if id.is_none() && self.focus_primary_entry(cx) {
+            return;
+        }
         // Activating the *current* tab is also an explicit exit from search.
         self.dismiss_search_for_navigation();
         if self.route == Route::Plot && id.is_none_or(|id| id == 0) {
@@ -172,6 +175,14 @@ impl JanusApp {
         cx.notify();
     }
     pub(crate) fn tabs(&self) -> Tabs {
+        let Tabs {
+            mut items,
+            selected,
+        } = self.unfiltered_tabs();
+        items.retain(|(id, _)| !self.session_windows.away(self.route, *id));
+        Tabs::from_items(items, selected)
+    }
+    pub(super) fn unfiltered_tabs(&self) -> Tabs {
         if !self.is_mock() && !self.network_route() {
             return self.live_tabs();
         }
@@ -222,7 +233,12 @@ impl JanusApp {
             self.devices_ui.close_tab(self.route.key(), id);
         }
     }
-    fn workspace(&self, t: ui::Tokens, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn workspace(
+        &self,
+        t: ui::Tokens,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         if !self.is_mock() && self.route == Route::Uart {
             return self.hardware_console(t, cx);
         }
@@ -268,25 +284,11 @@ impl JanusApp {
             .child(content)
             .into_any_element()
     }
-    pub(super) fn render_shell(
+    pub(super) fn workspace_status(
         &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        // Without a focused child GPUI dispatches only to the kit window root,
-        // outside our capture path. Keep the fallback out of the tab order.
-        if window.focused(cx).is_none() && !self.searching && !self.shell_locked() {
-            self.input.shell.focus(window, cx);
-        }
-        let t = self.ui_tokens();
-        let prefs = self.preferences.appearance_for(self.route);
-        let material = self
-            .preferences
-            .backdrop
-            .current(prefs.material, prefs.contrast);
-        let material = material.with_tint(prefs.tinted_material(), prefs.opacity);
-        let coat = prefs.tinted_shell(t);
-        let shell = material.shell_tokens(coat);
+        t: ui::Tokens,
+        window: &Window,
+    ) -> impl IntoElement + use<> {
         let status = self.tab_status();
         let recording = (!self.is_mock() && self.route.is_device())
             .then(|| self.capture_footer(self.route.key(), self.language == Language::English))
@@ -334,6 +336,130 @@ impl JanusApp {
             None
         };
         div()
+            .id("session-status")
+            .role(Role::Status)
+            .w_full()
+            .h(px(STATUS_HEIGHT - FRAME_STROKE))
+            .flex_shrink_0()
+            .px(crate::ui::design::text_space::MD)
+            .flex()
+            .items_center()
+            .gap(crate::ui::design::text_space::MD)
+            .text_xs()
+            .border_t_1()
+            .border_color(rgb(t.line))
+            .text_color(rgb(t.ink_muted))
+            .children(mode.map(|mode| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(crate::ui::design::text_space::XS)
+                    .flex_shrink_0()
+                    .text_color(rgb(t.accent))
+                    .child(Icon::new(IconId::Info).size(px(metrics::STATUS_ICON)))
+                    .child(mode)
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(crate::ui::design::text_space::SM)
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("active-device-summary")
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .aria_label(message.clone())
+                            .child(message.clone())
+                            .when(show_detail, |el| {
+                                el.tooltip(move |w, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(message.clone())
+                                        .build(w, cx)
+                                })
+                            }),
+                    )
+                    .children(metrics.into_iter().map(|value| {
+                        let glyph = if value.starts_with("RX ") {
+                            IconId::Export
+                        } else if value.starts_with("TX ") {
+                            IconId::Send
+                        } else {
+                            IconId::Record
+                        };
+                        div()
+                            .border_l_1()
+                            .border_color(rgb(t.line))
+                            .pl(crate::ui::design::text_space::SM)
+                            .flex()
+                            .items_center()
+                            .gap(crate::ui::design::text_space::XS)
+                            .flex_shrink_0()
+                            .child(Icon::new(glyph).size(px(metrics::STATUS_ICON)))
+                            .child(value)
+                    })),
+            )
+            .children(recording.map(|(label, detail)| {
+                div()
+                    .id("capture-status")
+                    .min_w_0()
+                    .max_w(px(metrics::STATUS_CAPTURE_WIDTH))
+                    .truncate()
+                    .aria_label(detail.clone())
+                    .child(label)
+                    .tooltip(move |w, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(detail.clone()).build(w, cx)
+                    })
+            }))
+            .children(device_clock.map(|clock| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(crate::ui::design::text_space::XS)
+                    .flex_shrink_0()
+                    .border_l_1()
+                    .border_color(rgb(t.line))
+                    .pl(crate::ui::design::text_space::SM)
+                    .child(Icon::new(IconId::Time).size(px(metrics::STATUS_ICON)))
+                    .child(clock)
+            }))
+            .children(
+                self.input
+                    .hint
+                    .filter(|_| self.rail.compact && !self.shell_locked())
+                    .map(|r| {
+                        div()
+                            .rounded(crate::ui::design::corner::MD)
+                            .px(crate::ui::design::text_space::SM)
+                            .bg(rgb(t.accent_soft))
+                            .text_color(rgb(t.accent))
+                            .child(r.title(self.language))
+                    }),
+            )
+    }
+    pub(super) fn render_shell(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        // Without a focused child GPUI dispatches only to the kit window root,
+        // outside our capture path. Keep the fallback out of the tab order.
+        if window.focused(cx).is_none() && !self.searching && !self.shell_locked() {
+            self.input.shell.focus(window, cx);
+        }
+        let t = self.ui_tokens();
+        let prefs = self.preferences.appearance_for(self.route);
+        let material = self
+            .preferences
+            .backdrop
+            .current(prefs.material, prefs.contrast);
+        let material = material.with_tint(prefs.tinted_material(), prefs.opacity);
+        let coat = prefs.tinted_shell(t);
+        let shell = material.shell_tokens(coat);
+        div()
             .relative()
             .id("janus-shell")
             .track_focus(&self.input.shell)
@@ -361,10 +487,12 @@ impl JanusApp {
             .capture_any_mouse_down(cx.listener(|this, e: &gpui_kit::MouseDownEvent, _, _| {
                 if e.button == MouseButton::Left {
                     this.cancel_plot_tab_drag();
+                    this.cancel_session_tab_drag();
                 }
             }))
             .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                 if e.keystroke.key == "escape" {
+                    this.cancel_session_tab_drag();
                     this.cancel_plot_tab_drag();
                 }
                 if this.searching
@@ -409,126 +537,7 @@ impl JanusApp {
                                 t,
                                 self.workspace(t, window, cx),
                             ))
-                            .child(
-                                div()
-                                    .id("session-status")
-                                    .role(Role::Status)
-                                    .w_full()
-                                    .h(px(STATUS_HEIGHT - FRAME_STROKE))
-                                    .flex_shrink_0()
-                                    .px(crate::ui::design::text_space::MD)
-                                    .flex()
-                                    .items_center()
-                                    .gap(crate::ui::design::text_space::MD)
-                                    .text_xs()
-                                    .border_t_1()
-                                    .border_color(rgb(t.line))
-                                    .text_color(rgb(t.ink_muted))
-                                    .children(mode.map(|mode| {
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(crate::ui::design::text_space::XS)
-                                            .flex_shrink_0()
-                                            .text_color(rgb(t.accent))
-                                            .child(
-                                                Icon::new(IconId::Info)
-                                                    .size(px(metrics::STATUS_ICON)),
-                                            )
-                                            .child(mode)
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(crate::ui::design::text_space::SM)
-                                            .flex_1()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .child(
-                                                div()
-                                                    .id("active-device-summary")
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .aria_label(message.clone())
-                                                    .child(message.clone())
-                                                    .when(show_detail, |el| {
-                                                        el.tooltip(move |w, cx| {
-                                                        gpui_kit::component::tooltip::Tooltip::new(
-                                                            message.clone(),
-                                                        )
-                                                        .build(w, cx)
-                                                    })
-                                                    }),
-                                            )
-                                            .children(metrics.into_iter().map(|value| {
-                                                let glyph = if value.starts_with("RX ") {
-                                                    IconId::Export
-                                                } else if value.starts_with("TX ") {
-                                                    IconId::Send
-                                                } else {
-                                                    IconId::Record
-                                                };
-                                                div()
-                                                    .border_l_1()
-                                                    .border_color(rgb(t.line))
-                                                    .pl(crate::ui::design::text_space::SM)
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(crate::ui::design::text_space::XS)
-                                                    .flex_shrink_0()
-                                                    .child(
-                                                        Icon::new(glyph)
-                                                            .size(px(metrics::STATUS_ICON)),
-                                                    )
-                                                    .child(value)
-                                            })),
-                                    )
-                                    .children(recording.map(|(label, detail)| {
-                                        div()
-                                            .id("capture-status")
-                                            .min_w_0()
-                                            .max_w(px(metrics::STATUS_CAPTURE_WIDTH))
-                                            .truncate()
-                                            .aria_label(detail.clone())
-                                            .child(label)
-                                            .tooltip(move |w, cx| {
-                                                gpui_kit::component::tooltip::Tooltip::new(
-                                                    detail.clone(),
-                                                )
-                                                .build(w, cx)
-                                            })
-                                    }))
-                                    .children(device_clock.map(|clock| {
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(crate::ui::design::text_space::XS)
-                                            .flex_shrink_0()
-                                            .border_l_1()
-                                            .border_color(rgb(t.line))
-                                            .pl(crate::ui::design::text_space::SM)
-                                            .child(
-                                                Icon::new(IconId::Time)
-                                                    .size(px(metrics::STATUS_ICON)),
-                                            )
-                                            .child(clock)
-                                    }))
-                                    .children(
-                                        self.input
-                                            .hint
-                                            .filter(|_| self.rail.compact && !self.shell_locked())
-                                            .map(|r| {
-                                                div()
-                                                    .rounded(crate::ui::design::corner::MD)
-                                                    .px(crate::ui::design::text_space::SM)
-                                                    .bg(rgb(t.accent_soft))
-                                                    .text_color(rgb(t.accent))
-                                                    .child(r.title(self.language))
-                                            }),
-                                    ),
-                            )
+                            .child(self.workspace_status(t, window))
                             .children(self.searching.then(|| self.search_backdrop(t, cx))),
                     ),
             )

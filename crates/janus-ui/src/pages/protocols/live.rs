@@ -543,9 +543,10 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
                             .ghost()
                             .label(label)
                             .disabled(e.busy || (save && e.id == "json-lines"))
-                            .on_click(cx.listener(move |app, _, w, cx| {
-                                app.protocol_profile(b, save, w, cx)
-                            })),
+                            .on_click(crate::JanusApp::window_listener(
+                                cx,
+                                move |app, _, w, cx| app.protocol_profile(b, save, w, cx),
+                            )),
                     );
                 }
             }
@@ -635,12 +636,15 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
                 active.is_none()
                     || (reset && active.is_some_and(|b| b.protocol.id == "plain-text")),
             )
-            .on_click(cx.listener(move |app, _, window, cx| {
-                if let Some(b) = active {
-                    app.apply_protocol(b, reset, window, cx);
-                    cx.notify();
-                }
-            }));
+            .on_click(crate::JanusApp::window_listener(
+                cx,
+                move |app, _, window, cx| {
+                    if let Some(b) = active {
+                        app.apply_protocol(b, reset, window, cx);
+                        cx.notify();
+                    }
+                },
+            ));
         actions = actions.child(if reset {
             button.outline()
         } else {
@@ -662,10 +666,13 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
         ] {
             let button = regular_button(Button::new(format!("gh-view-{by_function}")))
                 .label(label)
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.protocol_panel.live.by_function = by_function;
-                    cx.notify();
-                }));
+                .on_click(crate::JanusApp::window_listener(
+                    cx,
+                    move |app, _, _, cx| {
+                        app.protocol_panel.live.by_function = by_function;
+                        cx.notify();
+                    },
+                ));
             bar = bar.child(if e.by_function == by_function {
                 button.primary()
             } else {
@@ -705,15 +712,18 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
             .primary()
             .label(w("打开绘图", "Open plot"))
             .disabled(selected.is_none())
-            .on_click(cx.listener(move |app, _, _, cx| {
-                if let Some((route, field)) = selected.clone()
-                    && app.protocol_panel.live.target == Some(b)
-                    && app.binding_open(b)
-                {
-                    app.open_protocol_plot(b, name.clone(), route, field);
-                    cx.notify();
-                }
-            }));
+            .on_click(crate::JanusApp::window_listener(
+                cx,
+                move |app, _, _, cx| {
+                    if let Some((route, field)) = selected.clone()
+                        && app.protocol_panel.live.target == Some(b)
+                        && app.binding_open(b)
+                    {
+                        app.open_protocol_plot(b, name.clone(), route, field);
+                        cx.notify();
+                    }
+                },
+            ));
         let chooser = select(
             "live-field",
             label,
@@ -760,11 +770,14 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
             .child(
                 regular_button(Button::new("live-preview"))
                     .label(w("试解", "Decode"))
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        let e = &mut app.protocol_panel.live;
-                        e.result = e.decode(cx, lang).unwrap_or_else(|err| vec![err]);
-                        cx.notify();
-                    })),
+                    .on_click(crate::JanusApp::window_listener(
+                        cx,
+                        move |app, _, _, cx| {
+                            let e = &mut app.protocol_panel.live;
+                            e.result = e.decode(cx, lang).unwrap_or_else(|err| vec![err]);
+                            cx.notify();
+                        },
+                    )),
             ),
     );
     for line in &e.result {
@@ -804,55 +817,61 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
                 .child(
                     regular_button(Button::new("live-encode"))
                         .label(w("预览编码", "Preview bytes"))
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            if !app.binding_open(b) {
-                                return;
-                            }
-                            let e = &mut app.protocol_panel.live;
-                            if e.target != Some(b) || e.id != b.protocol.id {
-                                return;
-                            }
-                            e.message = None;
-                            e.preview = None;
-                            match e.command(cx).and_then(|cmd| {
-                                app.service
-                                    .preview_command(b, cmd)
-                                    .map_err(|err| err.to_string())
-                            }) {
-                                Ok(preview) => e.preview = Some(preview),
-                                Err(err) => e.message = Some(err),
-                            }
-                            cx.notify();
-                        })),
+                        .on_click(crate::JanusApp::window_listener(
+                            cx,
+                            move |app, _, _, cx| {
+                                if !app.binding_open(b) {
+                                    return;
+                                }
+                                let e = &mut app.protocol_panel.live;
+                                if e.target != Some(b) || e.id != b.protocol.id {
+                                    return;
+                                }
+                                e.message = None;
+                                e.preview = None;
+                                match e.command(cx).and_then(|cmd| {
+                                    app.service
+                                        .preview_command(b, cmd)
+                                        .map_err(|err| err.to_string())
+                                }) {
+                                    Ok(preview) => e.preview = Some(preview),
+                                    Err(err) => e.message = Some(err),
+                                }
+                                cx.notify();
+                            },
+                        )),
                 )
                 .child(
                     regular_button(Button::new("live-send"))
                         .label(w("发送", "Send"))
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            if !app.binding_open(b) {
-                                return;
-                            }
-                            let e = &mut app.protocol_panel.live;
-                            if e.target != Some(b) || e.id != b.protocol.id {
-                                return;
-                            }
-                            e.preview = None;
-                            e.message = Some(
-                                match e.command(cx).and_then(|cmd| {
-                                    let preview = app
-                                        .service
-                                        .preview_command(b, cmd)
-                                        .map_err(|err| err.to_string())?;
-                                    app.service
-                                        .send_command(preview)
-                                        .map_err(|err| err.to_string())
-                                }) {
-                                    Ok(_) => wf(lang, "已提交发送", "Send submitted").into(),
-                                    Err(err) => err,
-                                },
-                            );
-                            cx.notify();
-                        })),
+                        .on_click(crate::JanusApp::window_listener(
+                            cx,
+                            move |app, _, _, cx| {
+                                if !app.binding_open(b) {
+                                    return;
+                                }
+                                let e = &mut app.protocol_panel.live;
+                                if e.target != Some(b) || e.id != b.protocol.id {
+                                    return;
+                                }
+                                e.preview = None;
+                                e.message = Some(
+                                    match e.command(cx).and_then(|cmd| {
+                                        let preview = app
+                                            .service
+                                            .preview_command(b, cmd)
+                                            .map_err(|err| err.to_string())?;
+                                        app.service
+                                            .send_command(preview)
+                                            .map_err(|err| err.to_string())
+                                    }) {
+                                        Ok(_) => wf(lang, "已提交发送", "Send submitted").into(),
+                                        Err(err) => err,
+                                    },
+                                );
+                                cx.notify();
+                            },
+                        )),
                 ),
         );
         if let Some(p) = &e.preview {

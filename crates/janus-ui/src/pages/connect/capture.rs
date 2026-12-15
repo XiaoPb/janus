@@ -346,10 +346,13 @@ impl Capture {
                     .checked(self.selected[i])
                     .disabled(self.locked())
                     .label(label)
-                    .on_change(cx.listener(move |app, _, w, cx| {
-                        app.console_action(id, epoch, Action::Choose(i), w, cx);
-                        cx.notify();
-                    })),
+                    .on_change(crate::JanusApp::window_listener(
+                        cx,
+                        move |app, _, w, cx| {
+                            app.console_action(id, epoch, Action::Choose(i), w, cx);
+                            cx.notify();
+                        },
+                    )),
             );
         }
         content.child(

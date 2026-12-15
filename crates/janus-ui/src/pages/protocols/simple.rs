@@ -24,9 +24,15 @@ pub(super) fn initialize(
         .unwrap_or_else(|| defaults(b.protocol.id));
     let mut input = |value: String| {
         let state = cx.new(|cx| InputState::new(win, cx).default_value(value));
-        cx.subscribe_in(&state, win, move |app, _, ev: &InputEvent, _, cx| {
+        cx.subscribe(&state, move |app, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change)
-                && let Some(d) = draft(app, id, b)
+                && let Some(d) = app
+                    .protocol_panel
+                    .live
+                    .desk
+                    .lookup(id)
+                    .filter(|tab| tab.lease.binding == b)
+                    .and_then(|tab| tab.simple.as_mut())
             {
                 d.result.clear();
                 cx.notify();
@@ -158,19 +164,22 @@ pub(super) fn render(
         .child(
             regular_button(Button::new("simple-preview"))
                 .label(w("试解", "Decode"))
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    if let Some(d) = draft(app, id, b) {
-                        d.result = preview_line(
-                            b.protocol.id,
-                            &d.pattern.read(cx).value(),
-                            &d.mapping.read(cx).value(),
-                            &d.sample.read(cx).value(),
-                        )
-                        .map(|s| preview_lines(&s, lang))
-                        .unwrap_or_else(|e| vec![e]);
-                        cx.notify();
-                    }
-                })),
+                .on_click(crate::JanusApp::window_listener(
+                    cx,
+                    move |app, _, _, cx| {
+                        if let Some(d) = draft(app, id, b) {
+                            d.result = preview_line(
+                                b.protocol.id,
+                                &d.pattern.read(cx).value(),
+                                &d.mapping.read(cx).value(),
+                                &d.sample.read(cx).value(),
+                            )
+                            .map(|s| preview_lines(&s, lang))
+                            .unwrap_or_else(|e| vec![e]);
+                            cx.notify();
+                        }
+                    },
+                )),
         );
     if !form.fields.is_empty() {
         let busy = app
@@ -182,7 +191,10 @@ pub(super) fn render(
                 .primary()
                 .label(w("应用规则", "Apply rule"))
                 .disabled(busy)
-                .on_click(cx.listener(move |app, _, win, cx| apply(app, id, b, win, cx))),
+                .on_click(crate::JanusApp::window_listener(
+                    cx,
+                    move |app, _, win, cx| apply(app, id, b, win, cx),
+                )),
         );
     }
     card = card.child(actions);
@@ -224,14 +236,17 @@ pub(super) fn render(
                     regular_button(Button::new("simple-plot"))
                         .label(w("打开绘图", "Open plot"))
                         .disabled(selected.is_none())
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            if let Some((route, field)) = selected.clone()
-                                && draft(app, id, b).is_some()
-                            {
-                                app.open_protocol_plot(b, name.clone(), route, field);
-                                cx.notify();
-                            }
-                        })),
+                        .on_click(crate::JanusApp::window_listener(
+                            cx,
+                            move |app, _, _, cx| {
+                                if let Some((route, field)) = selected.clone()
+                                    && draft(app, id, b).is_some()
+                                {
+                                    app.open_protocol_plot(b, name.clone(), route, field);
+                                    cx.notify();
+                                }
+                            },
+                        )),
                 ),
             );
         }

@@ -17,7 +17,7 @@ pub(super) fn init(
     tab.queries.clocks.entry(r.id.clone()).or_insert_with(|| {
         let picker =
             cx.new(|cx| DatePickerState::new(win, cx).time_precision(TimePrecision::Second));
-        cx.subscribe_in(&picker, win, move |app, _, _: &DatePickerEvent, _, cx| {
+        cx.subscribe(&picker, move |app, _, _: &DatePickerEvent, cx| {
             if let Some(tab) = app
                 .protocol_panel
                 .live

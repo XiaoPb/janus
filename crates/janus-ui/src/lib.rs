@@ -65,7 +65,10 @@ pub struct DeviceView {
     pub y_range: YRange,
 }
 
+mod session_windows;
+
 pub struct JanusApp {
+    session_windows: session_windows::Dock,
     service: AppService,
 
     events: mpsc::Receiver<AppEvent>,
@@ -137,6 +140,7 @@ impl JanusApp {
         preferences: pages::settings::Preferences,
     ) -> Self {
         Self::register_plot_windows(window, cx);
+        Self::register_session_windows(window, cx);
         let offline = service.mode() == ServiceMode::Mock;
         preferences.restore_artwork(cx);
         let startup = preferences.applied();
@@ -350,6 +354,7 @@ impl JanusApp {
             searching: false,
             search,
             record_picker: false,
+            session_windows: session_windows::Dock::new(window),
         }
     }
 
@@ -990,6 +995,7 @@ impl JanusApp {
 }
 impl Render for JanusApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.keep_detached_out_of_primary(cx);
         self.devices_ui.workspace_width = pages::workspace_width(self, window);
         if !self.is_mock() {
             self.sync_live_editor(window, cx);
@@ -1215,6 +1221,8 @@ pub fn run() {
         eprintln!("Unavailable or conflicting GH3220 diagnostics");
         std::process::exit(2);
     }
+    let protocol_tearoff =
+        workspace_probe_enabled() && std::env::var_os("JANUS_SMOKE_PROTOCOL_TEAROFF").is_some();
     let gh_smoke = real_gh_plot() || real_gh_smoke();
     let live_smoke = gh_smoke || std::env::args().any(|arg| arg == "--smoke-hardware");
     let focused_smoke = std::env::args().any(|arg| arg == "--smoke-plot-terminal");
@@ -1287,8 +1295,8 @@ pub fn run() {
             // stay native, while the look is fully ours.
             let (width,height)=state::layout::initial_size(fixture_mode || protocol_probe_enabled() || synthetic_gh_plot() || workspace_probe_enabled(),std::env::var("JANUS_SMOKE_SIZE").ok().as_deref());
             let options = WindowOptions {
-                show: !smoke && !live_smoke,
-                focus: !smoke && !live_smoke,
+                show: !smoke && !live_smoke && !protocol_tearoff,
+                focus: !smoke && !live_smoke && !protocol_tearoff,
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
                     size(px(width),px(height)),
@@ -1348,12 +1356,27 @@ pub fn run() {
                     if let Ok(Some((language,theme))) = smoke_variant(std::env::var("JANUS_SMOKE_VARIANT").ok().as_deref()) {
                         cx.update(|cx| app.update(cx, |a,cx| { a.set_language_choice(language,cx); a.set_theme_mode(theme,cx); }));
                     }
-                    for _ in 0..1200 {
+                    for _ in 0..if protocol_tearoff { 40 } else { 1200 } {
                         cx.background_executor().timer(Duration::from_millis(250)).await;
-                        if !cx.update(|cx| app.update(cx, |model,cx| model.workspace_probe_tick(&mut probe,cx))) {
+                        if !cx.update(|cx| {
+                            let keep = app.update(cx, |model,cx| model.workspace_probe_tick(&mut probe,cx));
+                            if protocol_tearoff {
+                                handle.update(cx, |_, window, cx| {
+                                    window.refresh();
+                                    window.draw(cx).clear(cx);
+                                }).expect("draw hidden protocol setup");
+                            }
+                            keep
+                        }) {
                             break;
                         }
+                        if protocol_tearoff && probe.reported {
+                            Box::pin(session_windows::smoke_protocol(&app, handle, cx, probe.binding.unwrap(), width, height)).await;
+                            cx.update(|cx| cx.quit());
+                            return;
+                        }
                     }
+                    assert!(!protocol_tearoff, "protocol tear-off fixture did not become ready");
                     return;
                 }
                 #[cfg(debug_assertions)]
@@ -1717,6 +1740,7 @@ pub fn run() {
                             }).expect("hidden hex editor");
                         });
                     }
+                    Box::pin(session_windows::smoke(&app, handle, cx)).await;
                     // Open two native plot windows without touching devices or external files.
                     let mut detached = Vec::new();
                     for index in [0, 2] {
@@ -1826,7 +1850,7 @@ pub fn run() {
                 }
             })
             .detach();
-            if !smoke && !live_smoke {
+            if !smoke && !live_smoke && !protocol_tearoff {
                 cx.activate(true);
             }
         });

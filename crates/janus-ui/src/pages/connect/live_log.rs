@@ -327,7 +327,8 @@ impl LiveLog {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .capture_any_mouse_down(cx.listener(
+                    .capture_any_mouse_down(crate::JanusApp::window_listener(
+                        cx,
                         move |app, event: &gpui_kit::MouseDownEvent, _, cx| {
                             if event.button == MouseButton::Left
                                 && let Some(f) = app.devices_ui.fields.get_mut(&id)
@@ -340,8 +341,14 @@ impl LiveLog {
                             }
                         },
                     ))
-                    .on_mouse_up(MouseButton::Left, cx.listener(release))
-                    .on_mouse_up_out(MouseButton::Left, cx.listener(release))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        crate::JanusApp::window_listener(cx, release),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        crate::JanusApp::window_listener(cx, release),
+                    )
                     .child(
                         Textarea::new(&self.editor)
                             .readonly(true)

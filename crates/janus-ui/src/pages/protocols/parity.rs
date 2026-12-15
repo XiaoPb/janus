@@ -100,14 +100,17 @@ fn go(
 ) -> Button {
     regular_button(Button::new(id))
         .label(label)
-        .on_click(cx.listener(move |app, _, _, cx| {
-            let p = &mut app.protocol_panel;
-            if let Some(index) = ix {
-                p.select(index);
-            }
-            p.view = dest;
-            cx.notify();
-        }))
+        .on_click(crate::JanusApp::window_listener(
+            cx,
+            move |app, _, _, cx| {
+                let p = &mut app.protocol_panel;
+                if let Some(index) = ix {
+                    p.select(index);
+                }
+                p.view = dest;
+                cx.notify();
+            },
+        ))
 }
 
 fn arrow(t: Tokens) -> Icon {
@@ -280,11 +283,14 @@ pub(super) fn library(
                             .child(plain(name).truncate().flex_1())
                             .child(arrow(t)),
                     )
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.protocol_panel.select(ix);
-                        app.protocol_panel.view = Binding;
-                        cx.notify();
-                    })),
+                    .on_click(crate::JanusApp::window_listener(
+                        cx,
+                        move |app, _, _, cx| {
+                            app.protocol_panel.select(ix);
+                            app.protocol_panel.view = Binding;
+                            cx.notify();
+                        },
+                    )),
             )
             .child(hint(media, t));
         let mut bound = false;
@@ -483,7 +489,7 @@ pub(super) fn route_details(
             regular_button(Button::new("protocol-back-to-plot"))
                 .ghost()
                 .label(w("返回绘图", "Back to plot"))
-                .on_click(cx.listener(|app, _, _, cx| {
+                .on_click(crate::JanusApp::window_listener(cx, |app, _, _, cx| {
                     app.goto(crate::Route::Plot);
                     cx.notify();
                 })),
@@ -881,14 +887,17 @@ pub(super) fn example(
                 regular_button(Button::new("proto-raw-source"))
                     .outline()
                     .label(w("串口模拟源", "UART mock source"))
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        if uart_demo(&app.protocol_panel.plot_sources()) == Some(&source)
-                            && app.plot_workspace.show_bound_source(&source)
-                        {
-                            app.goto(crate::Route::Plot);
-                        }
-                        cx.notify();
-                    }))
+                    .on_click(crate::JanusApp::window_listener(
+                        cx,
+                        move |app, _, _, cx| {
+                            if uart_demo(&app.protocol_panel.plot_sources()) == Some(&source)
+                                && app.plot_workspace.show_bound_source(&source)
+                            {
+                                app.goto(crate::Route::Plot);
+                            }
+                            cx.notify();
+                        },
+                    ))
             } else {
                 regular_button(Button::new("proto-raw-source"))
                     .outline()
@@ -900,7 +909,7 @@ pub(super) fn example(
                     regular_button(Button::new("proto-raw-uart"))
                         .outline()
                         .label(w("返回串口工作区", "UART workspace"))
-                        .on_click(cx.listener(|app, _, _, cx| {
+                        .on_click(crate::JanusApp::window_listener(cx, |app, _, _, cx| {
                             // Preserve the current UART tab and the protocol preview.
                             app.goto(crate::Route::Uart);
                             cx.notify();

@@ -121,29 +121,33 @@ impl GattSession {
                         menu = menu.item(
                             PopupMenuItem::new(name.clone())
                                 .checked(current == Some(path))
-                                .on_click(move |_, _, cx| {
+                                .on_click(move |_, window, cx| {
                                     let _ = app.update(cx, |app, cx| {
-                                        if let Some(link) = selected(app, key)
-                                            && let Some(gatt) = &mut link.gatt_session
-                                            && gatt.writable(path)
-                                        {
-                                            let changed = gatt.tx != Some(path);
-                                            gatt.tx = Some(path);
-                                            if let Some(rx) = gatt.rx {
-                                                link.ble_route = Some(format!(
-                                                    "Notify {} · Write {}",
-                                                    gatt.label(rx),
-                                                    gatt.label(path)
-                                                ));
-                                            }
-                                            if changed
-                                                && let Some(f) =
-                                                    app.devices_ui.fields.get_mut(&key.session_id)
+                                        app.with_session_window(window, cx, |app, _, cx| {
+                                            if let Some(link) = selected(app, key)
+                                                && let Some(gatt) = &mut link.gatt_session
+                                                && gatt.writable(path)
                                             {
-                                                f.repeat = None;
+                                                let changed = gatt.tx != Some(path);
+                                                gatt.tx = Some(path);
+                                                if let Some(rx) = gatt.rx {
+                                                    link.ble_route = Some(format!(
+                                                        "Notify {} · Write {}",
+                                                        gatt.label(rx),
+                                                        gatt.label(path)
+                                                    ));
+                                                }
+                                                if changed
+                                                    && let Some(f) = app
+                                                        .devices_ui
+                                                        .fields
+                                                        .get_mut(&key.session_id)
+                                                {
+                                                    f.repeat = None;
+                                                }
+                                                cx.notify();
                                             }
-                                            cx.notify();
-                                        }
+                                        })
                                     });
                                 }),
                         );
@@ -223,20 +227,22 @@ impl RenderOnce for RxPicker {
                 let subscription = cx.subscribe_in(
                     &state,
                     w,
-                    move |_, _, event: &ComboboxEvent<RxItems>, _, cx| {
+                    move |_, _, event: &ComboboxEvent<RxItems>, window, cx| {
                         let ComboboxEvent::Change(paths) = event else {
                             return;
                         };
                         let _ = app.update(cx, |app, cx| {
-                            if let Some(link) = selected(app, key)
-                                && let Some(gatt) = &mut link.gatt_session
-                                && paths
-                                    .iter()
-                                    .all(|p| gatt.channels.iter().any(|c| c.notify && c.path == *p))
-                            {
-                                gatt.filter.clone_from(paths);
-                                cx.notify();
-                            }
+                            app.with_session_window(window, cx, |app, _, cx| {
+                                if let Some(link) = selected(app, key)
+                                    && let Some(gatt) = &mut link.gatt_session
+                                    && paths.iter().all(|p| {
+                                        gatt.channels.iter().any(|c| c.notify && c.path == *p)
+                                    })
+                                {
+                                    gatt.filter.clone_from(paths);
+                                    cx.notify();
+                                }
+                            })
                         });
                     },
                 );

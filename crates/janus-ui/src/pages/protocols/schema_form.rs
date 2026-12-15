@@ -117,7 +117,7 @@ pub(in crate::pages::protocols::live::workspace) fn initialize(
                         input.set_value(if c.id == "thr" { "3" } else { "0" }, win, cx)
                     });
                 }
-                cx.subscribe_in(&state, win, move |app, _, event: &InputEvent, _, cx| {
+                cx.subscribe(&state, move |app, _, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Change)
                         && let Some(tab) = app
                             .protocol_panel
@@ -448,7 +448,7 @@ impl Form<'_> {
                                 value
                             ))
                             .child(plain(text).truncate())
-                            .on_click(cx.listener(move |_, _, _, cx| {
+                            .on_click(crate::JanusApp::window_listener(cx, move |_, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(value.clone()))
                             })),
                     )
@@ -570,7 +570,10 @@ impl Form<'_> {
                     .min_w(px(ACTION_MIN_WIDTH))
                     .disabled(!enabled || self.blocked)
                     .tooltip(note.clone().unwrap_or_else(|| label.clone()))
-                    .on_click(cx.listener(move |app, _, _, cx| activate(app, id, binding, r, cx)));
+                    .on_click(crate::JanusApp::window_listener(
+                        cx,
+                        move |app, _, _, cx| activate(app, id, binding, r, cx),
+                    ));
                 actions = actions.child(if enabled { action.outline() } else { action });
             } else {
                 middle = middle.child(self.control(r, c, cx));
@@ -635,20 +638,23 @@ pub(in crate::pages::protocols::live::workspace) fn render(
     for (i, page) in schema.pages.iter().enumerate() {
         let button = regular_button(Button::new(format!("schema-page-{id}-{}", page.id)))
             .label(tr(en, &page.title, &page.title_en))
-            .on_click(cx.listener(move |app, _, win, cx| {
-                if let Some(tab) = app
-                    .protocol_panel
-                    .live
-                    .desk
-                    .lookup(id)
-                    .filter(|tab| tab.lease.binding == binding)
-                    && tab.queries.page != i
-                {
-                    tab.queries.select_page(i);
-                    initialize(tab, win, cx);
-                    cx.notify();
-                }
-            }));
+            .on_click(crate::JanusApp::window_listener(
+                cx,
+                move |app, _, win, cx| {
+                    if let Some(tab) = app
+                        .protocol_panel
+                        .live
+                        .desk
+                        .lookup(id)
+                        .filter(|tab| tab.lease.binding == binding)
+                        && tab.queries.page != i
+                    {
+                        tab.queries.select_page(i);
+                        initialize(tab, win, cx);
+                        cx.notify();
+                    }
+                },
+            ));
         sections = sections.child(if i == tab.queries.page {
             button.primary()
         } else {

@@ -48,20 +48,7 @@ impl Dock {
     }
 }
 
-fn outside_tab_strip(
-    start: gpui_kit::Point<Pixels>,
-    finish: gpui_kit::Point<Pixels>,
-    viewport: gpui_kit::Size<Pixels>,
-) -> bool {
-    let dx = f32::from(finish.x - start.x).abs();
-    let dy = f32::from(finish.y - start.y).abs();
-    (dx >= space::SM || dy >= space::SM)
-        && (dy >= crate::ui::design::shell::TAB_HEIGHT + space::XS
-            || finish.x < px(0.)
-            || finish.x >= viewport.width
-            || finish.y < px(0.)
-            || finish.y >= viewport.height)
-}
+use crate::session_windows::outside_tab_strip;
 
 impl JanusApp {
     pub(crate) fn smoke_begin_plot_drag(

@@ -119,12 +119,15 @@ pub(super) fn history(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Jan
                     } else {
                         "TX / RX"
                     })
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        if let Some(tab) = app.protocol_panel.live.desk.lookup(id) {
-                            tab.queries.expanded = (!expanded).then_some(rid);
-                            cx.notify();
-                        }
-                    })),
+                    .on_click(crate::JanusApp::window_listener(
+                        cx,
+                        move |app, _, _, cx| {
+                            if let Some(tab) = app.protocol_panel.live.desk.lookup(id) {
+                                tab.queries.expanded = (!expanded).then_some(rid);
+                                cx.notify();
+                            }
+                        },
+                    )),
             );
         if expanded {
             let bytes = format!(
@@ -135,7 +138,7 @@ pub(super) fn history(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Jan
             line = line.child(
                 regular_button(Button::new(format!("typed-copy-{id}-{rid}")))
                     .label(w("复制", "Copy"))
-                    .on_click(cx.listener({
+                    .on_click(crate::JanusApp::window_listener(cx, {
                         let bytes = bytes.clone();
                         move |_, _, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(bytes.clone()))
