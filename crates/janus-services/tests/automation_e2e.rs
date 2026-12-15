@@ -208,3 +208,252 @@ fn disconnect_discards_a_delayed_reply_and_its_session_generation() {
     assert!(app.automation_snapshot(next).is_none());
     assert_eq!(app.devices_stats(next.session_id).unwrap().1, 0);
 }
+
+#[test]
+fn sequence_and_timer_on_different_sessions_stop_independently() {
+    let mut app = AppService::new();
+    let (a, mut peer_a) = pair(&mut app);
+    let (b, mut peer_b) = pair(&mut app);
+    let now = Instant::now();
+    let a_id = app
+        .automation_sequence(
+            a,
+            SendRequest::bytes(vec![]),
+            Route::Default,
+            &[Step::Send(b"A".to_vec()), expect("ack")],
+            now,
+        )
+        .unwrap();
+    let b_id = app
+        .automation_start(
+            b,
+            SendRequest::bytes(b"B".to_vec()),
+            Duration::from_millis(100),
+            None,
+            true,
+            now,
+        )
+        .unwrap();
+    drive(&mut app, |app| {
+        [a, b]
+            .iter()
+            .all(|&k| app.automation_snapshot(k).unwrap().written >= 1)
+    });
+    let mut wire = [0];
+    peer_a.read_exact(&mut wire).unwrap();
+    assert_eq!(wire, *b"A");
+    peer_b.read_exact(&mut wire).unwrap();
+    assert_eq!(wire, *b"B");
+    assert!(!app.automation_stop(b, a_id, Instant::now()));
+    assert!(app.automation_stop(a, a_id, Instant::now()));
+    assert_eq!(
+        app.automation_snapshot(a).unwrap().state,
+        AutomationState::Stopped
+    );
+    drive(&mut app, |app| {
+        app.automation_snapshot(b).unwrap().written >= 2
+    });
+    assert!(app.automation_stop(b, b_id, Instant::now()));
+}
+
+#[test]
+fn mqtt_send_once_without_any_rx_subscription() {
+    let mut app = AppService::new();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (release, wait) = std::sync::mpsc::channel();
+    let peer = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut connect = [0; 16];
+        socket.read_exact(&mut connect).unwrap();
+        assert_eq!(&connect, b"\x10\x0e\0\x04MQTT\x04\x02\0\0\0\x02j1");
+        socket.write_all(&[0x20, 2, 0, 0]).unwrap();
+        let mut publish = [0; 6];
+        socket.read_exact(&mut publish).unwrap();
+        assert_eq!(&publish, b"\x30\x04\0\x01aX");
+        wait.recv_timeout(Duration::from_secs(4)).unwrap();
+    });
+    let key = app
+        .connect_mqtt(addr, "j1", Duration::from_secs(1))
+        .unwrap();
+    let mut request = SendRequest::bytes(b"X".to_vec());
+    request.route = Route::Topic("a".into());
+    assert!(
+        app.automation_send_once(
+            SessionKey {
+                epoch: key.epoch + 1,
+                ..key
+            },
+            request.clone(),
+            Instant::now()
+        )
+        .is_err()
+    );
+    for route in [Route::Default, Route::Topic("a/#".into())] {
+        let wrong = SendRequest {
+            route,
+            ..request.clone()
+        };
+        assert!(
+            app.automation_send_once(key, wrong, Instant::now())
+                .is_err()
+        );
+    }
+    assert!(
+        app.automation_sequence(
+            key,
+            request.clone(),
+            Route::Topic("missing".into()),
+            &[expect("ACK")],
+            Instant::now()
+        )
+        .is_err()
+    );
+    app.automation_send_once(key, request, Instant::now())
+        .unwrap();
+    drive(&mut app, |app| {
+        app.automation_snapshot(key).unwrap().state == AutomationState::Completed
+    });
+    assert_eq!(app.automation_snapshot(key).unwrap().written, 1);
+    release.send(()).unwrap();
+    drop(app);
+    peer.join().unwrap();
+}
+
+#[cfg(feature = "ble-native")]
+mod ble_tx_only {
+    use super::*;
+    use futures_util::{Stream, stream};
+    use janus_services::ble::{Advertisement, BleBackend, BleConfig, Channel, Gatt, Path};
+    use janus_transports::TransportError;
+
+    type R<T> = Result<T, TransportError>;
+    const RX: Path = Path {
+        service: 3,
+        characteristic: 1,
+    };
+    const TX: Path = Path {
+        service: 4,
+        characteristic: 1,
+    };
+
+    const UNAVAILABLE: Path = Path {
+        service: 5,
+        characteristic: 1,
+    };
+
+    #[derive(Clone)]
+    struct Fixture(flume::Sender<(Path, Vec<u8>)>);
+    impl BleBackend for Fixture {
+        type Id = u8;
+        type Connection = Self;
+
+        async fn advertisements(&self) -> R<impl Stream<Item = Advertisement<u8>> + '_> {
+            Ok(stream::empty())
+        }
+        async fn connect(&self, _: &u8) -> R<Self> {
+            Ok(self.clone())
+        }
+    }
+    impl Gatt for Fixture {
+        async fn discover(&mut self) -> R<Vec<Channel>> {
+            Ok(vec![
+                Channel {
+                    path: RX,
+                    notify: true,
+                    write: false,
+                    write_without_response: false,
+                },
+                Channel {
+                    path: UNAVAILABLE,
+                    notify: true,
+                    write: false,
+                    write_without_response: false,
+                },
+                Channel {
+                    path: TX,
+                    notify: false,
+                    write: true,
+                    write_without_response: false,
+                },
+            ])
+        }
+        async fn subscribe(&self, rx: Path) -> R<impl Stream<Item = R<Vec<u8>>> + '_> {
+            if rx == UNAVAILABLE {
+                return Err(TransportError::Operation("simulated CCCD failure".into()));
+            }
+            assert_eq!(rx, RX);
+            Ok(stream::pending())
+        }
+        async fn write(&self, tx: Path, payload: &[u8], _: bool) -> R<()> {
+            self.0.send((tx, payload.to_vec())).unwrap();
+            Ok(())
+        }
+        async fn disconnect(self) -> R<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn direct_ble_send_checks_actual_write_characteristic_not_rx() {
+        let (tx, wire) = flume::bounded(1);
+        let mut app = AppService::new();
+        let ready = app
+            .begin_ble(
+                Fixture(tx),
+                BleConfig {
+                    id: 1,
+                    rx: RX,
+                    tx: TX,
+                    without_response: false,
+                },
+            )
+            .unwrap()
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let id = app.attach_ble(ready).unwrap();
+        let key = app.session_key(id).unwrap();
+        let mut request = SendRequest::bytes(b"AT".to_vec());
+        request.route = RX.into();
+        assert!(
+            app.automation_send_once(key, request.clone(), Instant::now())
+                .is_err()
+        );
+        request.route = TX.into();
+        assert!(
+            app.ble_unavailable_notifications(key)
+                .contains(&UNAVAILABLE)
+        );
+        assert!(
+            app.automation_sequence(
+                key,
+                request.clone(),
+                UNAVAILABLE.into(),
+                &[expect("PONG")],
+                Instant::now()
+            )
+            .is_err()
+        );
+        assert!(
+            app.automation_sequence(
+                key,
+                request.clone(),
+                TX.into(),
+                &[expect("PONG")],
+                Instant::now()
+            )
+            .is_err()
+        );
+        app.automation_send_once(key, request, Instant::now())
+            .unwrap();
+        drive(&mut app, |app| {
+            app.automation_snapshot(key).unwrap().state == AutomationState::Completed
+        });
+        assert_eq!(wire.try_recv().unwrap(), (TX, b"AT".to_vec()));
+        assert!(wire.is_empty());
+    }
+}

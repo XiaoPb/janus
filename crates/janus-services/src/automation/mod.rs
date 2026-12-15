@@ -54,6 +54,7 @@ pub(crate) struct Manager {
 }
 enum Plan {
     Finished,
+    Once,
     Timer { every: Duration, count: Option<u64> },
     Sequence(Vec<Op>),
     Reply(Responder),
@@ -67,7 +68,7 @@ enum Op {
 struct Run {
     snap: AutomationSnapshot,
     request: SendRequest,
-    rx: Route,
+    rx: Option<Route>,
     plan: Plan,
     due: Instant,
     paused: Option<Instant>,
@@ -101,8 +102,10 @@ impl Manager {
                 .replace(seq)
                 .is_some_and(|last| last.wrapping_add(1) != seq)
             {
-                r.fail("lost event");
-                return;
+                r.fail_after_write("lost event");
+                if !r.snap.active() {
+                    return;
+                }
             }
             match event {
                 TransportEvent::Data { packet, request_id }
@@ -118,10 +121,15 @@ impl Manager {
                         r.snap.pending = None;
                         r.snap.written += 1;
                         if r.snap.state == Stopping {
-                            r.finish(Stopped);
+                            r.finish(if r.snap.error.is_some() {
+                                Failed
+                            } else {
+                                Stopped
+                            });
                             return;
                         }
                         match &mut r.plan {
+                            Plan::Once => r.finish(Completed),
                             Plan::Timer { every, count } => {
                                 r.due = packet.timestamp + *every;
                                 if *count == Some(r.snap.written) {
@@ -139,7 +147,7 @@ impl Manager {
                 }
                 TransportEvent::Data { packet, .. }
                     if packet.direction == Direction::Rx
-                        && packet.route == r.rx
+                        && r.rx.as_ref() == Some(&packet.route)
                         && packet.timestamp >= r.watermark
                         && !packet.retain =>
                 {
@@ -167,7 +175,7 @@ impl Run {
         self.inbox = VecDeque::new();
         self.plan = Plan::Finished;
         self.request = SendRequest::bytes(Vec::new());
-        self.rx = Route::Default;
+        self.rx = None;
         self.binding = None;
         self.owner = None;
     }
@@ -175,12 +183,23 @@ impl Run {
         self.snap.error = Some(e.to_string());
         self.finish(Failed)
     }
+    fn fail_after_write(&mut self, e: &str) {
+        if self.snap.pending.is_none() {
+            self.fail(e);
+        } else {
+            self.snap.error = Some(e.into());
+            self.snap.state = Stopping;
+            if let Plan::External(b) = &self.plan {
+                b.cancel.store(true, Ordering::Release);
+            }
+        }
+    }
     fn receive(&mut self, p: &Packet) -> Result<(), String> {
         if self.snap.state != Running {
             return Ok(());
         }
         match &mut self.plan {
-            Plan::Timer { .. } | Plan::Finished => {}
+            Plan::Once | Plan::Timer { .. } | Plan::Finished => {}
             Plan::External(b) => b.receive(&p.payload)?,
             Plan::Reply(r) => self.snap.matched += r.receive(p)?,
             Plan::Sequence(_) => {
@@ -233,7 +252,7 @@ impl Run {
         }
         match &mut self.plan {
             Plan::Finished => Ok(false),
-            Plan::Timer { .. } => Ok(true),
+            Plan::Once | Plan::Timer { .. } => Ok(true),
             Plan::External(b) => match b.poll()? {
                 external::Next::Done => {
                     self.finish(Completed);
@@ -286,7 +305,7 @@ impl Run {
                                     self.expect_until = None;
                                     break;
                                 }
-                                if self.rx == Route::Default && self.inbox.len() == 1 {
+                                if self.rx == Some(Route::Default) && self.inbox.len() == 1 {
                                     if now >= deadline {
                                         return Err("reply timeout".into());
                                     }
@@ -308,34 +327,19 @@ impl AppService {
         &mut self,
         key: SessionKey,
         request: SendRequest,
-        rx: Route,
+        rx: Option<Route>,
         plan: Plan,
         now: Instant,
     ) -> Result<RunId, String> {
         if !self.automation_ready(key) || self.automation.active(key) {
             return Err("session closed or busy".into());
         }
-        let cap = self.capabilities(key.session_id).ok_or("session missing")?;
-        match (&request.route, &rx, cap.boundary) {
-            (Route::Default, Route::Default, Boundary::Stream) => {}
-            (Route::Gatt { .. }, Route::Gatt { .. }, Boundary::Notification) => {}
-            (Route::Topic(tx), Route::Topic(src), Boundary::Message)
-                if !tx.is_empty() && !tx.contains(['#', '+', '\0']) =>
-            {
-                if matches!(plan, Plan::Reply(_)) && tx == src {
-                    return Err("reply loop".into());
-                }
-                let needs_rx = matches!(plan, Plan::Reply(_) | Plan::External(_))
-                    || matches!(&plan, Plan::Sequence(ops) if ops.iter().any(|op| matches!(op, Op::Expect(..))));
-                if needs_rx
-                    && !self
-                        .mqtt_snapshot_since(key, u64::MAX)
-                        .is_some_and(|s| s.subscriptions.contains(src))
-                {
-                    return Err("subscribe first".into());
-                }
-            }
-            _ => return Err("route mismatch".into()),
+        self.automation_check_routes(key, &request.route, rx.as_ref())?;
+        if matches!(plan, Plan::Reply(_))
+            && matches!(&request.route, Route::Topic(_))
+            && rx.as_ref() == Some(&request.route)
+        {
+            return Err("reply loop".into());
         }
         let m = &mut self.automation;
         m.next = m.next.checked_add(1).ok_or("run counter exhausted")?;
@@ -371,6 +375,20 @@ impl AppService {
         );
         Ok(id)
     }
+    /// Queue exactly one write on the explicit TX route of this live session.
+    /// Completion records the matching transport TX event, not a remote ACK.
+    pub fn automation_send_once(
+        &mut self,
+        key: SessionKey,
+        request: SendRequest,
+        now: Instant,
+    ) -> Result<RunId, String> {
+        if request.payload.is_empty() || request.payload.len() > WINDOW {
+            return Err("invalid payload".into());
+        }
+        self.install(key, request, None, Plan::Once, now)
+    }
+
     pub fn automation_start(
         &mut self,
         key: SessionKey,
@@ -387,17 +405,7 @@ impl AppService {
         {
             return Err("invalid timer".into());
         }
-        let rx = self
-            .capabilities(key.session_id)
-            .ok_or("session missing")?
-            .rx
-            .clone();
-        let rx = if matches!(request.route, Route::Topic(_)) {
-            request.route.clone()
-        } else {
-            rx
-        };
-        let id = self.install(key, request, rx, Plan::Timer { every, count }, now)?;
+        let id = self.install(key, request, None, Plan::Timer { every, count }, now)?;
         if !immediate {
             self.automation.runs.get_mut(&key).unwrap().due = now + every
         }
@@ -444,6 +452,10 @@ impl AppService {
                 _ => return Err("invalid expansion".into()),
             })
         }
+        let rx = ops
+            .iter()
+            .any(|op| matches!(op, Op::Expect(..)))
+            .then_some(rx);
         self.install(key, request, rx, Plan::Sequence(ops), now)
     }
     pub fn automation_reply(
@@ -455,7 +467,7 @@ impl AppService {
         now: Instant,
     ) -> Result<RunId, String> {
         let responder = Responder::new(rules)?;
-        self.install(key, request, rx, Plan::Reply(responder), now)
+        self.install(key, request, Some(rx), Plan::Reply(responder), now)
     }
     pub fn automation_external(
         &mut self,
@@ -465,7 +477,7 @@ impl AppService {
         now: Instant,
     ) -> Result<(RunId, ExternalHost), String> {
         let (b, host) = Bridge::new();
-        let id = self.install(key, request, rx, Plan::External(b), now)?;
+        let id = self.install(key, request, Some(rx), Plan::External(b), now)?;
         Ok((id, host))
     }
     pub fn automation_snapshot(&self, key: SessionKey) -> Option<AutomationSnapshot> {
@@ -536,10 +548,23 @@ impl AppService {
             // Exclusive mutable borrow: callbacks cannot run while we submit. This allows
             // automation to use the same transaction checks without rejecting its own write.
             let mut r = self.automation.runs.remove(key).unwrap();
-            if !self.automation_ready(*key) || r.binding != self.stream_binding(key.session_id).ok()
+            if !self
+                .live_session(*key)
+                .is_some_and(|s| s.state == crate::TransportState::Open)
             {
-                r.fail("session changed")
+                r.fail("session changed");
             } else {
+                if r.snap.state != Stopping {
+                    if !self.automation_ready(*key)
+                        || r.binding != self.stream_binding(key.session_id).ok()
+                    {
+                        r.fail_after_write("session changed");
+                    } else if let Err(e) =
+                        self.automation_check_routes(*key, &r.request.route, r.rx.as_ref())
+                    {
+                        r.fail_after_write(&e);
+                    }
+                }
                 match r.poll(now) {
                     Ok(true) => {
                         if let Plan::External(b) = &r.plan
