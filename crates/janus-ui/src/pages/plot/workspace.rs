@@ -11,6 +11,7 @@ use crate::{
     components::app_icon::{Icon, IconId},
     ui::Tokens,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     KeyDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
@@ -193,6 +194,8 @@ pub struct PlotWorkspace {
     sources: Vec<Source>,
     source_target: usize,
     parity_sources: Option<Vec<Source>>,
+    form_width: Rc<Cell<f32>>,
+    sources_width: Rc<Cell<f32>>,
     legend_columns: Rc<Cell<usize>>,
     handles: [gpui_kit::FocusHandle; 6],
     clock: u64,
@@ -314,6 +317,8 @@ impl PlotWorkspace {
             sources: vec![],
             source_target: 0,
             parity_sources: None,
+            form_width: Rc::new(Cell::new(0.)),
+            sources_width: Rc::new(Cell::new(0.)),
             legend_columns: Rc::new(Cell::new(1)),
             handles: std::array::from_fn(|_| cx.focus_handle()),
             clock: 0,
@@ -1169,10 +1174,6 @@ const LEGEND_NAME_ALLOWANCE: f32 = space::MD;
 const LEGEND_STAT_ALLOWANCE: f32 = 26.;
 
 const TOOLBAR_HEIGHT: f32 = control::PLOT;
-const CSV_SKIP_WIDTH: f32 = 68.;
-const CSV_RATE_WIDTH: f32 = 84.;
-const CSV_TIME_WIDTH: f32 = 62.;
-const CSV_COLUMNS_WIDTH: f32 = 98.;
 const OVERVIEW_HEIGHT: f32 = 16.;
 const CSV_ROW_HEIGHT: f32 = 26.;
 const METRIC_LINE_HEIGHT: f32 = 18.;
@@ -1314,13 +1315,6 @@ fn button(
     } else {
         COMPACT_GLYPH
     })))
-}
-fn field(name: &'static str, input: &Field, width: f32) -> gpui_kit::Div {
-    row().child(label(name)).child(
-        div()
-            .w(px(width))
-            .child(regular_input(input).aria_label(name)),
-    )
 }
 fn unit(axis: &Axis, en: bool) -> &'static str {
     if !en {
@@ -1530,14 +1524,29 @@ fn source_header(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> gpu
     }
     bar
 }
-fn choose_sources(t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
-    div()
+fn choose_sources(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
+    let measured = w.sources_width.clone();
+    let grid = crate::ui::grid::Grid::new(measured.get(), crate::ui::grid::Columns::Twelve);
+    let side_by_side = grid.fits(&[(6, 230.), (6, 230.)]);
+    let place = |card: gpui_kit::Div| {
+        if side_by_side {
+            card.w(px(grid.span(6))).flex_none()
+        } else {
+            card.w_full()
+        }
+    };
+    let pane = div()
         .flex()
-        .flex_col()
         .w_full()
-        .gap(px(space::MD))
-        .child(csv_source_card(t, en, cx))
-        .child(
+        .min_w_0()
+        .when(!side_by_side, |d| d.flex_col())
+        .gap(px(if side_by_side {
+            grid.gutter()
+        } else {
+            space::SM
+        }))
+        .child(place(csv_source_card(t, en, cx)))
+        .child(place(
             card(t).child(
                 row().child(
                     button(
@@ -1556,7 +1565,19 @@ fn choose_sources(t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
                     .outline(),
                 ),
             ),
-        )
+        ));
+    div()
+        .w_full()
+        .min_w_0()
+        .child(pane)
+        .on_children_prepainted(move |children, window, _| {
+            if let Some(bounds) = children.first() {
+                let next = f32::from(bounds.size.width).floor();
+                if measured.replace(next) != next {
+                    window.refresh();
+                }
+            }
+        })
         .into_any_element()
 }
 fn preview_axis(axis: &Axis, en: bool) -> &'static str {
@@ -1773,6 +1794,17 @@ fn csv_source_card(t: Tokens, en: bool, cx: &mut Cx<'_>) -> gpui_kit::Div {
     card(t).child(row().child(csv_file_button(en, false, cx).primary()))
 }
 
+fn csv_field_spans(width: f32) -> [usize; 4] {
+    let grid = crate::ui::grid::Grid::new(width, crate::ui::grid::Columns::Twelve);
+    if grid.fits(&[(3, 80.), (3, 80.), (2, 72.), (4, 100.)]) {
+        [3, 3, 2, 4]
+    } else if grid.fits(&[(6, 100.), (6, 100.)]) {
+        [6; 4]
+    } else {
+        [12; 4]
+    }
+}
+
 fn csv_options(
     w: &PlotWorkspace,
     t: Tokens,
@@ -1781,6 +1813,44 @@ fn csv_options(
     cx: &mut Cx<'_>,
 ) -> gpui_kit::Div {
     let editing_tab = w.import_owner.is_some();
+    let width = w.form_width.clone();
+    let layout = crate::ui::grid::Grid::new(width.get(), crate::ui::grid::Columns::Twelve);
+    let spans = csv_field_spans(width.get());
+    let mut fields = row().w_full().gap(px(layout.gutter()));
+    for ((name, input), span) in [
+        (if en { "Skip rows" } else { "跳过行数" }, &w.skip),
+        (if en { "Rate Hz" } else { "采样率 Hz" }, &w.rate),
+        (if en { "Time #" } else { "时间列 #" }, &w.time),
+        (if en { "Columns" } else { "数据列" }, &w.columns),
+    ]
+    .into_iter()
+    .zip(spans)
+    {
+        let item = div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .gap(px(space::XS))
+            .child(label(name))
+            .child(regular_input(input).aria_label(name));
+        fields = fields.child(if width.get() > 0. {
+            item.w(px(layout.span(span))).flex_none()
+        } else {
+            item.w_full()
+        });
+    }
+    let fields = div()
+        .w_full()
+        .min_w_0()
+        .child(fields)
+        .on_children_prepainted(move |children, window, _| {
+            if let Some(bounds) = children.first() {
+                let next = f32::from(bounds.size.width).floor();
+                if width.replace(next) != next {
+                    window.refresh();
+                }
+            }
+        });
     let mut panel = card(t);
     if !editing_tab {
         panel = panel.child(
@@ -1814,28 +1884,8 @@ fn csv_options(
                 .child(csv_file_button(en, true, cx).primary()),
         );
     }
-    panel = panel.child(
+    panel = panel.child(fields).child(
         row()
-            .child(field(
-                if en { "Skip rows" } else { "跳过行数" },
-                &w.skip,
-                CSV_SKIP_WIDTH,
-            ))
-            .child(field(
-                if en { "Rate Hz" } else { "采样率 Hz" },
-                &w.rate,
-                CSV_RATE_WIDTH,
-            ))
-            .child(field(
-                if en { "Time #" } else { "时间列 #" },
-                &w.time,
-                CSV_TIME_WIDTH,
-            ))
-            .child(field(
-                if en { "Columns" } else { "数据列" },
-                &w.columns,
-                CSV_COLUMNS_WIDTH,
-            ))
             .child(button(
                 "head",
                 if w.file.header {
@@ -2003,7 +2053,7 @@ fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, mock: bool, cx: &mut Cx<'
         .w_full()
         .child(source_header(w, t, en, cx));
     if w.entry == SourcePage::Choose {
-        return entry.child(choose_sources(t, en, cx)).into_any_element();
+        return entry.child(choose_sources(w, t, en, cx)).into_any_element();
     }
     if w.entry == SourcePage::Csv {
         return entry
@@ -4113,6 +4163,13 @@ mod csv_tab_tests {
         assert!(chart_header_control("chart-1-zoom"));
         assert!(chart_header_control("chart-2-remove"));
         assert!(!chart_header_control("chart-2-apply-swap"));
+    }
+
+    #[test]
+    fn csv_parameter_spans_reflow_without_changing_order() {
+        assert_eq!(csv_field_spans(200.), [12; 4]);
+        assert_eq!(csv_field_spans(400.), [6; 4]);
+        assert_eq!(csv_field_spans(800.), [3, 3, 2, 4]);
     }
 
     #[test]

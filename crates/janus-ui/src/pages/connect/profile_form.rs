@@ -40,7 +40,7 @@ pub(super) fn editor_controls(
         advanced: true,
         en,
     }
-    .render(&e.opts, cx)
+    .render(&e.opts, None, cx)
 }
 pub(super) fn session_controls(s: &Session, f: &Fields, en: bool, cx: &mut Cx<'_>) -> Div {
     Form {
@@ -53,7 +53,7 @@ pub(super) fn session_controls(s: &Session, f: &Fields, en: bool, cx: &mut Cx<'_
         advanced: f.tools.advanced,
         en,
     }
-    .render(&s.staged, cx)
+    .render(&s.staged, None, cx)
 }
 // Input::h sets the multiline editor height only. Style the actual
 // single-line frame, without changing the theme's text metrics.
@@ -84,7 +84,7 @@ pub(super) fn row() -> Div {
         .items_start()
 }
 
-pub(super) fn hardware_controls(e: &Editor, en: bool, cx: &mut Cx<'_>) -> Div {
+pub(super) fn hardware_controls(e: &Editor, en: bool, grid: Grid, cx: &mut Cx<'_>) -> Div {
     Form {
         kind: "uart",
         row: 0,
@@ -95,7 +95,7 @@ pub(super) fn hardware_controls(e: &Editor, en: bool, cx: &mut Cx<'_>) -> Div {
         hardware: true,
         en,
     }
-    .render(&e.opts, cx)
+    .render(&e.opts, Some(grid), cx)
 }
 fn ordered_options(p: &Profile, kind: &str, index: usize, advanced: bool) -> Vec<OptionKey> {
     use OptionKey::*;
@@ -171,7 +171,7 @@ impl Form {
         }
         cx.notify();
     }
-    fn render(&self, p: &Profile, cx: &mut Cx<'_>) -> Div {
+    fn render(&self, p: &Profile, grid: Option<Grid>, cx: &mut Cx<'_>) -> Div {
         use OptionKey::*;
         let mut bar = col().gap(px(space::FORM_GAP));
         let mut fields = Vec::new();
@@ -308,13 +308,23 @@ impl Form {
                         .children(checks),
                 );
             }
+            let per_row = grid.map_or(3, |g| {
+                if g.fits(&[(4, FIELD_MIN_WIDTH); 3]) {
+                    3
+                } else if g.fits(&[(6, FIELD_MIN_WIDTH); 2]) {
+                    2
+                } else {
+                    1
+                }
+            });
             let mut items = fields.into_iter();
             while let Some(first) = items.next() {
                 bar = bar.child(
                     row()
+                        .gap(px(grid.map_or(space::FORM_GAP, Grid::gutter)))
                         .items_end()
                         .child(first)
-                        .children(items.by_ref().take(2)),
+                        .children(items.by_ref().take(per_row - 1)),
                 );
             }
         } else {

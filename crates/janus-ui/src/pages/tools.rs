@@ -20,6 +20,7 @@ use crate::{
     JanusApp,
     ui::{Tokens, card, kv_row},
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     base::{
         Disableable,
@@ -669,10 +670,20 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
         .flex_1()
         .child(card(t, None, body.into_any_element()));
     if matches!(tb.active, Timer | Crc | Hex | Rate | Codec) {
+        let grid = crate::ui::grid::Grid::new(area, crate::ui::grid::Columns::Twelve);
+        let split = grid.fits(&[(3, catalog::LOCAL_RAIL_MIN), (9, 440.)]);
         div()
             .flex()
-            .gap(px(space::MD))
-            .child(catalog::local_navigation(tb.active, en, *t, cx))
+            .when(!split, |row| row.flex_col())
+            .gap(px(grid.gutter()))
+            .child(catalog::local_navigation(
+                tb.active,
+                en,
+                *t,
+                grid.span(if split { 3 } else { 12 }),
+                split,
+                cx,
+            ))
             .child(content)
             .into_any_element()
     } else {

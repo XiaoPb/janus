@@ -44,10 +44,10 @@ mod session_params;
 mod uart_picker;
 // Geometry specific to this workspace, in logical pixels. Shared control
 // heights and spacing come from ui::design, including nested menus and popovers.
-const WIDE_PORTS_MIN: f32 = 1160.;
+use crate::ui::grid::{Columns, Grid};
 const DISCOVERY_MIN_WIDTH: f32 = 332.;
-const CONNECTION_DETAILS_WIDTH: f32 = 394.;
-const PORT_FIELD_WIDTH: f32 = 126.;
+const PARAMETERS_MIN_WIDTH: f32 = 342.;
+const PORT_MIN_WIDTH: f32 = 96.;
 const STATUS_COLUMN_WIDTH: f32 = 70.;
 const DIALOG_MAX_WIDTH: f32 = 610.;
 const GATT_DIALOG_MAX_WIDTH: f32 = 490.;
@@ -63,7 +63,8 @@ const MODE_SELECT_WIDTH: f32 = 118.;
 const EOL_SELECT_WIDTH: f32 = 86.;
 const FORMAT_SELECT_WIDTH: f32 = 78.;
 const DRAFT_MIN_WIDTH: f32 = 126.;
-const TERMINAL_LINE_MIN: f32 = 24.;
+const DRAFT_CHROME: f32 = 2. * (space::XXS + space::HAIRLINE);
+const TERMINAL_LINE_MIN: f32 = control::TERMINAL - DRAFT_CHROME;
 const LOG_EXTRA_INSET: f32 = 26.;
 const LOG_REFLOW_MIN: f32 = 40.;
 
@@ -112,7 +113,7 @@ impl Editor {
     fn parameter_rows(
         &self,
         mut details: Div,
-        k: &str,
+        grid: Grid,
         rows: &[usize],
         busy: bool,
         en: bool,
@@ -120,17 +121,26 @@ impl Editor {
     ) -> Div {
         let mut remaining = self.values.iter();
         for &count in rows {
+            let endpoint = count == 2
+                && remaining
+                    .as_slice()
+                    .get(1)
+                    .is_some_and(|(label, _)| *label == "端口");
+            let port = endpoint_width(grid);
             let row = remaining.by_ref().take(count);
-            let mut fields = div()
-                .flex()
-                .w_full()
-                .gap(px(space::FORM_GAP))
-                .flex_shrink_0();
+            let mut fields = div().flex().w_full().gap(px(grid.gutter())).flex_shrink_0();
+            if endpoint && port.is_none() {
+                fields = fields.flex_col();
+            }
             for (column, (label, e)) in row.enumerate() {
                 let caption = tr(en, label);
                 let mut field = col().min_w_0().flex_1().gap(px(space::INSET));
-                if matches!(k, "tcp" | "mqtt") && column == 1 && *label == "端口" {
-                    field = field.flex_none().w(px(PORT_FIELD_WIDTH));
+                if endpoint {
+                    match port {
+                        Some(width) if column == 1 => field = field.flex_none().w(px(width)),
+                        None => field = field.flex_none().w_full(),
+                        _ => {}
+                    }
                 }
                 fields = fields.child(
                     field.child(text(caption, t.ink_muted)).child(
@@ -237,7 +247,7 @@ pub struct DeviceWorkspace {
     hardware_port: Option<String>,
     detached: BTreeMap<u64, capture::Capture>,
     editors: BTreeMap<(&'static str, usize), Editor>,
-    wide_ports: bool,
+    pub(crate) workspace_width: f32,
     port_picker: Option<uart_picker::Picker>,
     search_language: Option<Language>,
     expanded_examples: BTreeMap<&'static str, bool>,
@@ -282,7 +292,6 @@ impl DeviceWorkspace {
         cx: &mut Context<JanusApp>,
     ) {
         self.search_language = Some(language);
-        self.wide_ports = window.viewport_size().width >= px(WIDE_PORTS_MIN);
         uart_picker::sync(self, window, cx);
         for k in ["ble", "tcp", "mqtt"] {
             if self.searches.contains_key(k) {
@@ -1322,11 +1331,60 @@ fn target_identity(detail: &str) -> &str {
 
 // Preserve Editor::new's tab order. The shared profile controls pair the editable
 // baud rate with its preset selector, even in the offline serial draft.
+fn panel_grid(width: f32, kind: &str) -> Grid {
+    Grid::new(
+        width - 2. * space::MD,
+        if kind == "mqtt" {
+            Columns::TwentyFour
+        } else {
+            Columns::Twelve
+        },
+    )
+}
+
+fn details_width(grid: Grid, kind: &str) -> Option<f32> {
+    let unit = if kind == "mqtt" { 2 } else { 1 };
+    for right in [5, 6] {
+        if grid.fits(&[
+            ((12 - right) * unit, DISCOVERY_MIN_WIDTH),
+            (right * unit, PARAMETERS_MIN_WIDTH),
+        ]) {
+            return Some(grid.span(right * unit));
+        }
+    }
+    None
+}
+
+fn form_grid(width: f32) -> Grid {
+    Grid::new(width - 2. * (space::LG + space::HAIRLINE), Columns::Twelve)
+}
+
+fn landing_form_grid(grid: Grid, kind: &str, native: bool, right: Option<f32>) -> Grid {
+    let box_cost = 2. * (space::LG + space::HAIRLINE);
+    let right = if kind == "tcp" && native { None } else { right };
+    let width = if kind == "uart" || (kind == "tcp" && native) {
+        grid.width() - box_cost
+    } else if let Some(width) = right {
+        width - box_cost
+    } else if kind == "ble" && native {
+        grid.width() - 4. * (space::SM + space::HAIRLINE)
+    } else {
+        // Compact details is a card inside the discovery card.
+        grid.width() - 2. * box_cost
+    };
+    Grid::new(width, Columns::Twelve)
+}
+
+fn endpoint_width(grid: Grid) -> Option<f32> {
+    grid.fits(&[(9, 200.), (3, PORT_MIN_WIDTH)])
+        .then(|| grid.span(3))
+}
+
 fn landing_field_rows(kind: &str, target: usize) -> &'static [usize] {
     match (kind, target) {
         ("uart", _) | ("ble", 3) => &[],
         ("ble", _) => &[1],    // timeout
-        ("tcp", _) => &[1, 2], // full address, then port / timeout
+        ("tcp", _) => &[2, 1], // host + port, then timeout
         _ => &[2, 2],          // broker / port, client ID / keep alive
     }
 }
@@ -1393,7 +1451,9 @@ fn landing(
             .p(px(space::LG))
             .min_w_0()
     };
-    let compact = !ui.wide_ports;
+    let grid = panel_grid(ui.workspace_width, k);
+    let right = details_width(grid, k);
+    let compact = right.is_none();
     let root = || {
         div()
             .id(format!("device-discovery-{k}"))
@@ -1424,7 +1484,7 @@ fn landing(
                 .flex()
                 .p(px(space::MD))
                 .overflow_hidden()
-                .gap(px(space::MD));
+                .gap(px(grid.gutter()));
             let rows = rows.flex_1().min_h_0().overflow_hidden();
             if compact {
                 root.child(
@@ -1477,7 +1537,7 @@ fn landing(
                     .flex_shrink_0()
                     .flex()
                     .flex_wrap()
-                    .gap(px(space::MD))
+                    .gap(px(grid.gutter()))
                     .w_full()
                     .child(page.child(rows).child(div().flex_1()).child(footer))
                     .child(details.children(notice)),
@@ -1503,10 +1563,10 @@ fn landing(
     if let Some(net) = &ui.network {
         let page = card()
             .flex_1()
-            .min_w(px(DISCOVERY_MIN_WIDTH))
+            .min_w_0()
             .child(heading(list[en as usize], icon));
         let details = card()
-            .w(px(CONNECTION_DETAILS_WIDTH))
+            .w(px(right.unwrap_or_else(|| grid.width())))
             .flex_shrink_0()
             .child(
                 heading(summary[en as usize], IconId::Settings)
@@ -1564,7 +1624,7 @@ fn landing(
             .child(pick(k, 106, "扫描错误", busy, cx))
             .child(pick(k, 107, "模拟移除", busy, cx));
     }
-    let mut page = card().flex_1().min_w(px(DISCOVERY_MIN_WIDTH)).child(bar);
+    let mut page = card().flex_1().min_w_0().child(bar);
     if compact {
         page = page.gap(px(space::MD));
     }
@@ -1814,7 +1874,7 @@ fn landing(
         col().gap(px(space::MD)).flex_shrink_0()
     } else {
         card()
-            .w(px(CONNECTION_DETAILS_WIDTH))
+            .w(px(right.unwrap_or_else(|| grid.width())))
             .flex_shrink_0()
             .child(
                 heading(summary[en as usize], IconId::Settings)
@@ -1833,7 +1893,14 @@ fn landing(
     };
     let editor = ui.editors.get(&(k, l.selected));
     if let Some(editor) = editor {
-        details = editor.parameter_rows(details, k, landing_field_rows(k, l.selected), busy, en, t);
+        details = editor.parameter_rows(
+            details,
+            landing_form_grid(grid, k, ui.network.is_some(), right),
+            landing_field_rows(k, l.selected),
+            busy,
+            en,
+            t,
+        );
         if k != "ble" || l.selected == 3 {
             details = details.child(profile_form::editor_controls(
                 editor, k, l.selected, busy, en, cx,
@@ -2780,7 +2847,7 @@ const fn composer_height(lh: f32, rows: usize) -> f32 {
     } else {
         rows
     };
-    lh * visible as f32 + 2. * (space::XXS + space::HAIRLINE)
+    lh * visible as f32 + DRAFT_CHROME
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3801,7 +3868,7 @@ pub fn render_workspace_with_tokens(
                 fields,
                 &t,
                 language == Language::English,
-                ui.wide_ports,
+                panel_grid(ui.workspace_width, "mqtt"),
                 cx,
             );
             return session_with_panel(terminal, s, fields, &t, language == Language::English, cx);
@@ -3876,6 +3943,27 @@ mod defaults_tests {
     }
 
     #[test]
+    fn responsive_panels_and_endpoint_use_inner_workspace_width() {
+        for kind in ["uart", "ble", "tcp"] {
+            let wide = panel_grid(1100., kind);
+            assert_eq!(details_width(wide, kind), Some(wide.span(5)));
+            let middle = panel_grid(760., kind);
+            assert_eq!(details_width(middle, kind), Some(middle.span(6)));
+            assert!(details_width(panel_grid(620., kind), kind).is_none());
+        }
+        let endpoint = form_grid(700.);
+        assert_eq!(endpoint_width(endpoint), Some(endpoint.span(3)));
+        assert!(endpoint_width(form_grid(350.)).is_none());
+        let main = Grid::new(600., Columns::Twelve);
+        assert_eq!(landing_form_grid(main, "tcp", false, None).width(), 532.);
+        assert_eq!(landing_form_grid(main, "ble", true, None).width(), 564.);
+        assert_eq!(
+            landing_form_grid(main, "tcp", true, Some(280.)).width(),
+            566.
+        );
+    }
+
+    #[test]
     fn landing_defaults_are_valid_for_every_target_without_connecting_or_scanning() {
         let prefs = crate::pages::settings::Preferences::default();
         let mut ui = DeviceWorkspace::default();
@@ -3895,8 +3983,8 @@ mod defaults_tests {
 
     #[test]
     fn connection_fields_keep_the_endpoint_and_numeric_fields_grouped() {
-        assert_eq!(landing_field_rows("tcp", 0), &[1, 2]);
-        assert_eq!(landing_field_rows("tcp", 1), &[1, 2]);
+        assert_eq!(landing_field_rows("tcp", 0), &[2, 1]);
+        assert_eq!(landing_field_rows("tcp", 1), &[2, 1]);
         assert_eq!(landing_field_rows("mqtt", 0), &[2, 2]);
         assert_eq!(landing_field_rows("ble", 0), &[1]);
         assert!(landing_field_rows("ble", 3).is_empty());
@@ -4177,22 +4265,25 @@ mod defaults_tests {
                 );
             }
         }
-        assert_eq!(composer_limit(terminal_line(14), 0., 30.), 1);
-        assert_eq!(composer_limit(terminal_line(14), 900., 30.), 6);
+        assert_eq!(composer_limit(terminal_line(14), 0., control::TERMINAL), 1);
+        assert_eq!(
+            composer_limit(terminal_line(14), 900., control::TERMINAL),
+            6
+        );
     }
     #[test]
     fn composer_uses_one_to_six_visible_rows_even_after_reflow() {
-        assert_eq!(composer_height(terminal_line(14), 0), 30.);
+        assert_eq!(composer_height(terminal_line(14), 0), control::TERMINAL);
         for rows in 1..=6 {
             assert_eq!(
                 composer_height(terminal_line(14), rows),
-                30. + (rows - 1) as f32 * 24.
+                control::TERMINAL + (rows - 1) as f32 * terminal_line(14)
             );
         }
         for rows in [7, 8, usize::MAX, 6, 2, 1] {
             assert_eq!(
                 composer_height(terminal_line(14), rows),
-                6. + rows.min(6) as f32 * 24.
+                DRAFT_CHROME + rows.min(6) as f32 * terminal_line(14)
             );
         }
     }

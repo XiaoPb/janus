@@ -134,10 +134,15 @@ pub(super) struct LiveLog {
     pub(super) latest: bool,
 }
 
-// Only the composer needs the 24 px floor for button alignment.
-// Limit extra leading in small log fonts without changing large rows.
+// Log leading is a text metric, independent of the composer/control height.
 fn log_line_height(typography: &TerminalType) -> f32 {
-    typography.line.min((typography.size * 1.5).ceil())
+    const LOG_LINE_FLOOR: f32 = 24.;
+    const LINE_LEADING: f32 = 1.4;
+    const MAX_LOG_LEADING: f32 = 1.5;
+    (typography.size * LINE_LEADING)
+        .ceil()
+        .max(LOG_LINE_FLOOR)
+        .min((typography.size * MAX_LOG_LEADING).ceil())
 }
 
 fn at_bottom(state: &TextareaState) -> bool {
@@ -653,7 +658,7 @@ mod tests {
             let line = log_line_height(&ty);
             assert!((ty.size * 1.4..=(ty.size * 1.5).ceil()).contains(&line));
             if size >= 16 {
-                assert_eq!(line, ty.line);
+                assert_eq!(line, (ty.size * 1.4).ceil().max(24.));
             }
         }
     }

@@ -1,6 +1,7 @@
 //! Two catalog levels within the pinned Tools tab.
 use super::*;
 use crate::components::app_icon::{Icon, IconId};
+use crate::ui::grid::{Columns, Grid};
 const CRC_VIOLET: usize = 3;
 const CODEC_TEAL: usize = 5;
 const JOB_MIN_WIDTH: f32 = 280.;
@@ -13,7 +14,7 @@ const TILE_TITLE: f32 = 16.;
 const EXAMPLE_HEIGHT: f32 = 46.;
 const EXAMPLE_TEXT: f32 = 17.;
 const DIRECTORY_TITLE: f32 = 22.;
-const LOCAL_RAIL_WIDTH: f32 = 158.;
+pub(super) const LOCAL_RAIL_MIN: f32 = 144.;
 const LOCAL_RAIL_TEXT: f32 = 13.;
 fn glyph(tool: Tool) -> Icon {
     match tool {
@@ -251,22 +252,22 @@ fn gateway(en: bool, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
                 )),
         )
 }
-const DIRECTORY_INSET: f32 = space::XXL;
-const TILE_GAP: f32 = 18.;
-const JOB_GAP: f32 = space::NAV_INSET;
+const DIRECTORY_INSET: f32 = space::MD;
+fn directory_grid(area: f32) -> Grid {
+    Grid::new(area - 2. * DIRECTORY_INSET, Columns::Twelve)
+}
 fn job_columns(area: f32, font: u8) -> usize {
     let min = JOB_MIN_WIDTH + f32::from(font.saturating_sub(14)) * JOB_FONT_GROWTH;
-    if area >= 2. * (DIRECTORY_INSET + min) + JOB_GAP {
+    if directory_grid(area).span(6) >= min {
         2
     } else {
         1
     }
 }
 fn catalog_columns(area: f32, en: bool, font: u8) -> usize {
-    let min_tile = (if en { TILE_MIN_EN } else { TILE_MIN_ZH })
+    let min = (if en { TILE_MIN_EN } else { TILE_MIN_ZH })
         + f32::from(font.saturating_sub(14)) * TILE_FONT_GROWTH;
-    let inner = area - 2. * DIRECTORY_INSET;
-    if inner >= 2. * min_tile + TILE_GAP {
+    if directory_grid(area).span(6) >= min {
         2
     } else {
         1
@@ -315,16 +316,14 @@ pub(super) fn directory(
     } else {
         top = top.child(if en { "All tools" } else { "工具目录" });
     }
-    let (columns, gap) = if device {
-        (job_columns(area, font), JOB_GAP)
+    let grid = directory_grid(area);
+    let columns = if device {
+        job_columns(area, font)
     } else {
-        (catalog_columns(area, en, font), TILE_GAP)
+        catalog_columns(area, en, font)
     };
-    let mut page = div()
-        .flex()
-        .flex_col()
-        .gap(px(gap))
-        .px(px(DIRECTORY_INSET - space::MD)); // shell supplies space::MD
+    let gap = grid.gutter();
+    let mut page = div().flex().flex_col().gap(px(gap)).px(px(DIRECTORY_INSET));
     if device {
         page = page.child(
             top.child(div().flex_1()).child(
@@ -362,11 +361,19 @@ pub(super) fn directory(
     for line in directory_order(device, hardware).chunks(columns) {
         let mut row = div().flex().flex_shrink_0().gap(px(gap));
         for &index in line {
-            row = if index == 11 {
-                row.child(gateway(en, t, cx))
+            let item = if index == 11 {
+                gateway(en, t, cx).into_any_element()
             } else {
-                row.child(tile(index, en, t, hardware, cx))
+                tile(index, en, t, hardware, cx)
             };
+            row = row.child(
+                div()
+                    .flex()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .w(px(grid.span(12 / columns)))
+                    .child(item),
+            );
         }
         page = page.child(row);
     }
@@ -378,16 +385,19 @@ pub(super) fn local_navigation(
     active: Tool,
     en: bool,
     t: Tokens,
+    width: f32,
+    split: bool,
     cx: &mut Context<JanusApp>,
 ) -> Div {
     let mut rail = div()
         .flex()
-        .flex_col()
+        .when(split, |rail| rail.flex_col())
+        .when(!split, |rail| rail.flex_wrap().items_center())
         .gap(px(space::SM))
         .p(px(space::SM))
         .bg(rgb(t.background))
         .rounded(crate::ui::design::corner::MD)
-        .w(px(LOCAL_RAIL_WIDTH))
+        .w(px(width))
         .flex_shrink_0()
         .child(note(&t, if en { "Local tools" } else { "本地计算" }));
     for (index, &(tool, label, _)) in CATALOG[..5].iter().enumerate() {
@@ -479,17 +489,17 @@ mod layout_tests {
     }
     #[test]
     fn jobs_fit_in_pairs_at_compact_width_but_allow_larger_type() {
-        assert_eq!(job_columns(642., 14), 2);
-        assert_eq!(job_columns(617., 14), 1);
-        assert_eq!(job_columns(642., 20), 1);
+        assert_eq!(job_columns(618., 14), 2);
+        assert_eq!(job_columns(593., 14), 1);
+        assert_eq!(job_columns(618., 20), 1);
     }
     #[test]
     fn catalog_reserves_both_insets_and_card_gap() {
-        assert_eq!(catalog_columns(642., false, 14), 1);
-        assert_eq!(catalog_columns(674., false, 14), 2);
-        assert_eq!(catalog_columns(740., true, 14), 1);
-        assert_eq!(catalog_columns(786., true, 14), 2);
-        assert_eq!(catalog_columns(786., true, 20), 1);
-        assert_eq!(catalog_columns(1042., true, 20), 2);
+        assert_eq!(catalog_columns(618., false, 14), 1);
+        assert_eq!(catalog_columns(650., false, 14), 2);
+        assert_eq!(catalog_columns(716., true, 14), 1);
+        assert_eq!(catalog_columns(762., true, 14), 2);
+        assert_eq!(catalog_columns(762., true, 20), 1);
+        assert_eq!(catalog_columns(1018., true, 20), 2);
     }
 }

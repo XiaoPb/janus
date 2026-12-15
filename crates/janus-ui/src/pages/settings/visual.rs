@@ -1,10 +1,11 @@
 //! Section navigation and visual settings use the shared Tabler adapter.
 use super::*;
 use crate::components::app_icon::{Icon, IconId};
+use crate::ui::grid::{Columns, Grid};
 mod rail_metrics {
-    pub const BREAKPOINT: f32 = 1040.;
-    pub const WIDTH: f32 = 208.;
-    pub const ROW: f32 = 35.;
+    pub const MIN_WIDTH: f32 = 184.;
+    pub const BODY_MIN_WIDTH: f32 = 520.;
+    pub const ROW: f32 = super::control::FORM;
     pub const MARKER_INSET: f32 = 3.;
     pub const MARKER_HEIGHT: f32 = 17.;
     pub const DIRTY_DOT: f32 = 5.;
@@ -24,7 +25,7 @@ mod preview_metrics {
     pub const HUE_HEIGHT: f32 = 22.;
     pub const SWATCH: f32 = 28.;
     pub const SWATCH_TARGET: f32 = SWATCH + 2. * super::space::XS;
-    pub const SWATCH_GAP: f32 = 5.;
+    pub const SWATCH_GAP: f32 = super::space::XS;
 }
 const DIVIDER_ALPHA: u32 = 0x50;
 type Cx<'a> = Context<'a, JanusApp>;
@@ -59,15 +60,21 @@ fn section_icon(section: Section) -> IconId {
 }
 // GPUI already reports logical pixels. Resizing the outer rail must not
 // change the Settings navigation or mutate the current category or draft.
-fn compact_rail(viewport: Pixels) -> bool {
-    viewport < px(rail_metrics::BREAKPOINT)
+fn rail_span(width: Pixels) -> Option<f32> {
+    let grid = Grid::new(f32::from(width), Columns::Twelve);
+    [(2, 10), (3, 9)].into_iter().find_map(|(rail, body)| {
+        grid.fits(&[
+            (rail, rail_metrics::MIN_WIDTH),
+            (body, rail_metrics::BODY_MIN_WIDTH),
+        ])
+        .then(|| grid.span(rail))
+    })
 }
-pub(super) fn rail_width(viewport: Pixels) -> Pixels {
-    if compact_rail(viewport) {
-        px(crate::ui::design::shell::RAIL_COMPACT_WIDTH)
-    } else {
-        px(rail_metrics::WIDTH)
-    }
+fn compact_rail(width: Pixels) -> bool {
+    rail_span(width).is_none()
+}
+pub(super) fn rail_width(width: Pixels) -> Pixels {
+    px(rail_span(width).unwrap_or(crate::ui::design::shell::RAIL_COMPACT_WIDTH))
 }
 fn category_target(index: usize, key: &str) -> Option<usize> {
     let last = SECTIONS.len() - 1;
@@ -116,7 +123,7 @@ pub(super) fn rail(
             .relative()
             .flex()
             .flex_shrink_0()
-            .gap(px(space::NAV_INSET))
+            .gap(px(space::SM))
             .items_center()
             .h(px(rail_metrics::ROW))
             .when(compact, |s| s.justify_center())
@@ -1376,18 +1383,10 @@ mod rail_tests {
     }
 
     #[test]
-    fn settings_rail_uses_logical_window_breakpoint_in_both_directions() {
-        for (logical, expected) in [
-            (1041., 208.),
-            (1040., 208.),
-            (1039., 56.),
-            (880., 56.),
-            (1040., 208.),
-        ] {
-            assert_eq!(rail_width(px(logical)), px(expected));
-        }
-        for (physical, expected) in [(1299., 56.), (1300., 208.)] {
-            assert_eq!(rail_width(px(physical / 1.25)), px(expected));
-        }
+    fn settings_rail_uses_available_logical_workspace() {
+        assert_eq!(rail_width(px(700.)), px(56.));
+        assert!(rail_width(px(900.)) > px(184.));
+        assert!(rail_width(px(1280.)) > px(184.));
+        assert_eq!(rail_width(px(1125. / 1.25)), rail_width(px(900.)));
     }
 }

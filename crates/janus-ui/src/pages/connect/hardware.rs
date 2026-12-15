@@ -326,7 +326,12 @@ impl JanusApp {
             );
         }
         if let Some(e) = ui.editors.get(&("uart", 0)) {
-            form = form.child(profile_form::hardware_controls(e, en, cx));
+            form = form.child(profile_form::hardware_controls(
+                e,
+                en,
+                form_grid(panel_grid(ui.workspace_width, "uart").width()),
+                cx,
+            ));
         }
         if let Some(msg) = self.scan_error.as_ref().or(self.last_error.as_ref()) {
             form = form.child(text(msg.to_owned(), t.danger));

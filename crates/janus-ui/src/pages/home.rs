@@ -1,23 +1,24 @@
 use crate::ui::design::{control, space};
+use crate::ui::grid::{Columns, Grid};
 const SHORTCUT_MIN_EN: f32 = 158.;
 const SHORTCUT_MIN_ZH: f32 = 142.;
 const SHORTCUT_FONT_GROWTH: f32 = 5.;
 const WIDE_AREA: f32 = 760.;
 const ROOMY_AREA: f32 = 910.;
 const COMPACT_HEIGHT: f32 = 650.;
-const WELCOME_PAD: f32 = 18.;
+const WELCOME_PAD: f32 = space::LG;
 const WELCOME_PAD_ROOMY: f32 = 28.;
 const SHORTCUT_HEIGHT: f32 = 64.;
 const SHORTCUT_HEIGHT_ROOMY: f32 = 74.;
-const SHORTCUT_TIGHT_PAD: f32 = 5.;
-const SHORTCUT_TIGHT_GAP: f32 = 3.;
+const SHORTCUT_TIGHT_PAD: f32 = space::XS;
+const SHORTCUT_TIGHT_GAP: f32 = space::XS;
 const RECENT_ROW: f32 = 53.;
 const RECENT_ROW_ROOMY: f32 = 62.;
 const ROUTE_ICON: f32 = 19.;
 const CHEVRON: f32 = 14.;
 const CHEVRON_TIGHT: f32 = 12.;
 const SIDE_MIN: f32 = 244.;
-const SIDE_RATIO: f32 = 0.40;
+
 use crate::{
     JanusApp, Route,
     components::app_icon::{Icon, IconId},
@@ -26,17 +27,15 @@ use gpui_kit::{prelude::FluentBuilder, *};
 use janus_services::Language;
 
 fn shortcut_columns(inner: f32, en: bool, font: u8, count: usize) -> usize {
-    const GAP: f32 = space::SM;
-    // Budget both icons, the full localized title and horizontal padding.
     let min_width = (if en { SHORTCUT_MIN_EN } else { SHORTCUT_MIN_ZH })
         + f32::from(font.saturating_sub(14)) * SHORTCUT_FONT_GROWTH;
-    let fits = |n: usize| inner >= n as f32 * (min_width + GAP) - GAP;
-    if fits(count) {
-        count
-    } else if count == 5 && fits(3) {
+    let grid = Grid::new(inner, Columns::Twelve);
+    if count >= 3 && grid.span(4) >= min_width {
         3
-    } else {
+    } else if count >= 2 && grid.span(6) >= min_width {
         2
+    } else {
+        1
     }
 }
 
@@ -157,6 +156,10 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
         Route::Plot,
     ];
     let count = if app.record_picker { 4 } else { routes.len() };
+    let shortcut_grid = Grid::new(
+        area - 2. * (space::MD + welcome_pad + space::HAIRLINE),
+        Columns::Twelve,
+    );
     let columns = shortcut_columns(
         area - 2. * (space::MD + welcome_pad + space::HAIRLINE),
         en,
@@ -164,7 +167,8 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
         count,
     );
     for group in routes[..count].chunks(columns) {
-        let mut row = div().flex().flex_shrink_0().gap(px(space::SM));
+        let span = 12 / columns;
+        let mut row = div().flex().flex_shrink_0().gap(px(shortcut_grid.gutter()));
         for &route in group {
             let label = match route {
                 Route::Uart if wide || columns < count => word("串口 UART", "UART"),
@@ -200,7 +204,8 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
                     .id(("welcome", route as usize))
                     .role(Role::Button)
                     .min_w_0()
-                    .flex_1()
+                    .flex_shrink_0()
+                    .w(px(shortcut_grid.span(span)))
                     .h(px(if roomy {
                         SHORTCUT_HEIGHT_ROOMY
                     } else {
@@ -381,7 +386,10 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
                     .text_color(rgb(t.ink_muted)),
             )
     };
-    let mut recent = section(word("最近使用", "Recent in this session")).flex_1();
+    let grid = Grid::new(area - 2. * space::MD, Columns::Twelve);
+    let split = grid.fits(&[(7, 330.), (5, SIDE_MIN)]);
+    let mut recent = section(word("最近使用", "Recent in this session"))
+        .w(px(grid.span(if split { 7 } else { 12 })));
     if no_recents && (app.is_mock() || count == 0) {
         recent = recent.child(
             div()
@@ -452,7 +460,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
         recent = recent.child(div().flex_1()).child(sessions);
     }
     let mut shortcuts = section(word("常用功能", "Quick access"))
-        .w(px((area * SIDE_RATIO).max(SIDE_MIN)))
+        .w(px(grid.span(if split { 5 } else { 12 })))
         .flex_shrink_0();
     for (route, glyph, name) in [
         (
@@ -488,7 +496,8 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
         div()
             .flex()
             .flex_shrink_0()
-            .gap(px(space::MD))
+            .when(!split, |row| row.flex_col())
+            .gap(px(grid.gutter()))
             .child(recent)
             .child(shortcuts),
     );
@@ -502,10 +511,11 @@ mod layout_tests {
     fn shortcuts_wrap_by_available_card_width() {
         assert_eq!(shortcut_columns(580., false, 14, 5), 3);
         assert_eq!(shortcut_columns(480., true, 14, 5), 2);
-        assert_eq!(shortcut_columns(744., false, 14, 5), 5);
+        assert_eq!(shortcut_columns(744., false, 14, 5), 3);
         assert_eq!(shortcut_columns(744., true, 14, 5), 3);
         assert_eq!(shortcut_columns(744., false, 20, 5), 3);
-        assert_eq!(shortcut_columns(960., true, 14, 5), 5);
-        assert_eq!(shortcut_columns(580., true, 14, 4), 2);
+        assert_eq!(shortcut_columns(960., true, 14, 5), 3);
+        assert_eq!(shortcut_columns(580., true, 14, 4), 3);
+        assert_eq!(shortcut_columns(280., true, 20, 5), 1);
     }
 }

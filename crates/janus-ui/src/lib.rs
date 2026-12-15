@@ -962,6 +962,7 @@ impl JanusApp {
 }
 impl Render for JanusApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.devices_ui.workspace_width = pages::workspace_width(self, window);
         if !self.is_mock() {
             self.sync_live_editor(window, cx);
             self.sync_hardware_console(window, cx);
@@ -979,6 +980,7 @@ impl Render for JanusApp {
             self.preferences.interface_family(self.route),
             window,
         );
+        self.devices_ui.workspace_width = pages::workspace_width(self, window);
         if self.is_mock() {
             self.devices_ui.ensure_searches(self.language, window, cx);
         }

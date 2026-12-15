@@ -6,6 +6,7 @@ use crate::ui::{
     regular_input,
 };
 use gpui_kit::base::FocusTrapElement as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 
 impl JanusApp {
     pub(crate) fn dismiss_search_for_navigation(&mut self) {
@@ -136,7 +137,7 @@ impl JanusApp {
                     .bg(rgb(t.overlay()))
                     .border_1()
                     .border_color(rgb(t.line))
-                    .shadow_lg()
+                    .shadow_md()
                     .child(
                         div()
                             .flex()
@@ -145,20 +146,29 @@ impl JanusApp {
                             .flex_shrink_0()
                             .child(Icon::new(IconId::Search).size(px(control::NAV_ICON)))
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(regular_input(&self.search).aria_label(label)),
+                                div().flex_1().min_w_0().child(
+                                    Styled::h(
+                                        regular_input(&self.search),
+                                        px(control::COMFORTABLE),
+                                    )
+                                    .aria_label(label),
+                                ),
                             )
-                            .child(components::title_bar::action(
-                                "search-close",
-                                if en { "Close search" } else { "关闭搜索" }.into(),
-                                IconId::Close,
-                                false,
-                                false,
-                                t,
-                                cx.listener(|this, _, window, cx| this.toggle_search(window, cx)),
-                            )),
+                            .child(
+                                Button::new("search-close")
+                                    .ghost()
+                                    .h(px(control::COMFORTABLE))
+                                    .w(px(control::COMFORTABLE))
+                                    .accessibility_label(if en {
+                                        "Close search"
+                                    } else {
+                                        "关闭搜索"
+                                    })
+                                    .child(Icon::new(IconId::Close).size(px(control::INLINE_ICON)))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_search(window, cx)
+                                    })),
+                            ),
                     )
                     .child(
                         div()

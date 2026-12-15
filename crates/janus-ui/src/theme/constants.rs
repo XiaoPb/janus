@@ -22,7 +22,7 @@ pub mod spacing {
 pub mod radius {
     pub const RADIUS_NONE: f32 = 0.0;
     pub const RADIUS_SM: f32 = 4.0;
-    pub const RADIUS_MD: f32 = 6.0;
+    pub const RADIUS_MD: f32 = RADIUS_SM;
     pub const RADIUS_LG: f32 = 8.0;
     pub const RADIUS_XL: f32 = 12.0;
     pub const RADIUS_2XL: f32 = 16.0;
@@ -193,7 +193,7 @@ mod tests {
     fn test_layout_constants() {
         use layout::*;
         assert_eq!(TITLE_BAR_HEIGHT, 48.0);
-        assert_eq!(TOOLBAR_HEIGHT, 34.0);
+        assert_eq!(TOOLBAR_HEIGHT, 32.0);
         assert_eq!(STATUS_BAR_HEIGHT, 32.0);
         const { assert!(SIDEBAR_WIDTH >= SIDEBAR_MIN_WIDTH && SIDEBAR_WIDTH <= SIDEBAR_MAX_WIDTH) };
     }

@@ -1,5 +1,15 @@
 use super::*;
 
+const RANGE_INPUT_WIDTH: f32 = 104.;
+
+fn field(name: &'static str, input: &Field) -> gpui_kit::Div {
+    row().child(label(name)).child(
+        div()
+            .w(px(RANGE_INPUT_WIDTH))
+            .child(regular_input(input).aria_label(name)),
+    )
+}
+
 pub(super) struct Draft {
     tab: usize,
     chart: usize,
@@ -117,29 +127,26 @@ impl Draft {
                 (_, true) => "Y max",
                 (_, false) => "Y 上限",
             };
-            bar = bar.child(
-                field(name, &self.fields[i], 104.).capture_key_down(cx.listener(
-                    move |app, e: &KeyDownEvent, window, cx| {
-                        if input.read(cx).is_composing() {
-                            return;
-                        }
-                        let w = &mut app.plot_workspace;
-                        if w.active != tab
-                            || !w.fixed_editor.as_ref().is_some_and(|d| d.owns(tab, id))
-                        {
-                            return;
-                        }
-                        match e.keystroke.key.as_str() {
-                            "escape" => finish(w, tab, id, false, window, cx),
-                            "enter" if i == 0 => focus(&next, window, cx),
-                            "enter" => finish(w, tab, id, true, window, cx),
-                            _ => return,
-                        }
-                        cx.stop_propagation();
-                        cx.notify();
-                    },
-                )),
-            );
+            bar = bar.child(field(name, &self.fields[i]).capture_key_down(cx.listener(
+                move |app, e: &KeyDownEvent, window, cx| {
+                    if input.read(cx).is_composing() {
+                        return;
+                    }
+                    let w = &mut app.plot_workspace;
+                    if w.active != tab || !w.fixed_editor.as_ref().is_some_and(|d| d.owns(tab, id))
+                    {
+                        return;
+                    }
+                    match e.keystroke.key.as_str() {
+                        "escape" => finish(w, tab, id, false, window, cx),
+                        "enter" if i == 0 => focus(&next, window, cx),
+                        "enter" => finish(w, tab, id, true, window, cx),
+                        _ => return,
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                },
+            )));
         }
         bar = bar
             .child(

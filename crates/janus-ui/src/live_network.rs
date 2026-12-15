@@ -629,7 +629,6 @@ impl JanusApp {
             }
         }
         ui.search_language = Some(self.language);
-        ui.wide_ports = w.viewport_size().width >= px(WIDE_PORTS_MIN);
         if k != "ble" {
             ui.editors.entry((k, 0)).or_insert_with(|| editor(k, w, cx));
         }
@@ -1422,7 +1421,12 @@ impl Network {
                 }
             }
             if let Some(draft) = self.selected_ble().and_then(|peer| self.draft(&peer)) {
-                details = details.child(draft.fields(en, busy, t, !ui.wide_ports));
+                details = details.child(draft.fields(
+                    en,
+                    busy,
+                    t,
+                    details_width(panel_grid(ui.workspace_width, k), k).is_none(),
+                ));
             }
             if let Some(hint) = ble_hint(
                 self.scan.selected.is_some(),
@@ -1452,7 +1456,14 @@ impl Network {
             }
             if let Some(e) = ui.editors.get(&(k, 0)) {
                 let rows: &[usize] = if k == "mqtt" { &[2, 1, 1] } else { &[2] };
-                details = e.parameter_rows(details, k, rows, busy, en, t);
+                details = e.parameter_rows(
+                    details,
+                    form_grid(panel_grid(ui.workspace_width, k).width()),
+                    rows,
+                    busy,
+                    en,
+                    t,
+                );
             }
             if k == "tcp" {
                 footer = footer.child(

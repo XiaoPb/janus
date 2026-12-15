@@ -5,6 +5,7 @@ use janus_services::{TypedPhase, TypedPreview, TypedStatus, profile::Profile};
 #[derive(Default)]
 pub(super) struct Queries {
     page: usize,
+    grid_width: std::rc::Rc<std::cell::Cell<f32>>,
     clocks: std::collections::BTreeMap<
         String,
         Entity<gpui_kit::component::date_picker::DatePickerState>,

@@ -4,10 +4,19 @@ use gpui_kit::{ClipboardItem, PathPromptOptions, uniform_list};
 use janus_services::{MqttMessage, MqttProfile, MqttSnapshot};
 use std::{path::PathBuf, sync::Arc};
 
-const PROFILE_RAIL_BREAKPOINT: f32 = 1000.;
-const PROFILE_RAIL_WIDTH: [f32; 2] = [174., 218.];
-const SUBSCRIPTIONS_WIDTH: [f32; 2] = [146., 208.];
+fn has_rail(grid: Grid) -> bool {
+    grid.fits(&[(6, 170.), (18, 450.)])
+}
+
+#[test]
+fn mqtt_rail_folds_when_profiles_cannot_fit() {
+    let grid = panel_grid(1000., "mqtt");
+    assert!(has_rail(grid));
+    assert!((grid.span(6) + grid.gutter() + grid.span(18) - grid.width()).abs() < 0.01);
+    assert!(!has_rail(panel_grid(520., "mqtt")));
+}
 const BROKER_PORT_WIDTH: f32 = 112.;
+const NARROW_PROFILE_RAIL_HEIGHT: f32 = 184.;
 const FILTER_MIN_WIDTH: f32 = 128.;
 const ALIAS_WIDTH: f32 = 120.;
 const TOPIC_MIN_WIDTH: f32 = 112.;
@@ -19,6 +28,18 @@ const PAYLOAD_SIZE_COLUMN: f32 = 60.;
 const MESSAGE_ROW_HEIGHT: f32 = 36.;
 const PAYLOAD_MIN_HEIGHT: f32 = 36.;
 const PAYLOAD_MAX_HEIGHT: f32 = 128.;
+const PAYLOAD_NARROW_MAX_HEIGHT: f32 = 72.;
+
+fn message_pane_min_height(inspected: bool) -> f32 {
+    let fixed_rows = if inspected { 4. } else { 3. };
+    fixed_rows * (control::TERMINAL + space::SM) + MESSAGE_ROW_HEIGHT + space::HAIRLINE
+}
+
+#[test]
+fn message_pane_keeps_a_row_with_inspector_open() {
+    assert_eq!(message_pane_min_height(false), 157.);
+    assert_eq!(message_pane_min_height(true), 197.);
+}
 
 fn tr2(en: bool, zh: &'static str, eng: &'static str) -> &'static str {
     if en { eng } else { zh }
@@ -89,7 +110,7 @@ pub(super) struct Book {
     name: Entity<InputState>,
     group: Entity<InputState>,
     query: Entity<InputState>,
-    open: bool,
+    open: Option<bool>,
     advanced: bool,
     blocked: bool,
     status: Option<String>,
@@ -113,7 +134,7 @@ impl Book {
             name: field(w, cx, ""),
             group: field(w, cx, ""),
             query,
-            open: w.viewport_size().width >= px(PROFILE_RAIL_BREAKPOINT),
+            open: None,
             advanced: true,
             status: None,
             deleting: false,
@@ -157,6 +178,7 @@ impl JanusApp {
             return;
         }
         let ui = &mut self.devices_ui;
+        let wide = has_rail(panel_grid(ui.workspace_width, "mqtt"));
         let Some(net) = &mut ui.network else { return };
         if net.busy.contains(&Route::Mqtt) {
             return;
@@ -180,7 +202,7 @@ impl JanusApp {
                     e.opts.tls = tls;
                 }
             }
-            Edit::Toggle => book.open = !book.open,
+            Edit::Toggle => book.open = Some(!book.open.unwrap_or(wide)),
             Edit::More => book.advanced = !book.advanced,
             Edit::Refresh => set(&e.values[2].1, &defaults("mqtt").client, w, cx),
             Edit::Open(_) | Edit::Copy => {
@@ -229,8 +251,8 @@ impl JanusApp {
                     set(&book.name, "", w, cx);
                     set(&book.group, "", w, cx);
                 }
-                if w.viewport_size().width < px(PROFILE_RAIL_BREAKPOINT) {
-                    book.open = false
+                if !wide {
+                    book.open = None
                 }
             }
             Edit::Save | Edit::Delete => {
@@ -331,13 +353,22 @@ pub(in super::super) fn landing(
             .disabled(busy)
             .on_click(cx.listener(move |app, _, w, cx| app.broker_edit(act(), w, cx)))
     };
+    let grid = panel_grid(ui.workspace_width, "mqtt");
+    let wide = has_rail(grid);
+    let open = b.open.unwrap_or(wide);
     let mut body = div()
         .flex()
         .flex_1()
         .min_h_0()
-        .gap(px(space::MD))
+        .gap(px(grid.gutter()))
         .overflow_hidden();
-    if b.open {
+    if open {
+        let rail = if wide {
+            pane(t).w(px(grid.span(6)))
+        } else {
+            body = body.flex_col();
+            pane(t).w_full().h(px(NARROW_PROFILE_RAIL_HEIGHT))
+        };
         let q = value(&b.query, cx).to_lowercase();
         let mut list = stack().id("mqtt-saved").flex_1().overflow_y_scroll();
         let mut sorted = b
@@ -389,9 +420,7 @@ pub(in super::super) fn landing(
             );
         }
         body = body.child(
-            pane(t)
-                .w(px(PROFILE_RAIL_WIDTH[ui.wide_ports as usize]))
-                .flex_shrink_0()
+            rail.flex_shrink_0()
                 .child(
                     text(l("连接管理", "Connections"), t.ink)
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD),
@@ -450,7 +479,7 @@ pub(in super::super) fn landing(
         .child(
             edit(
                 "mqtt-library",
-                if b.open {
+                if open {
                     l("收起列表", "Hide list")
                 } else {
                     l("连接列表", "Profiles")
@@ -489,7 +518,7 @@ pub(in super::super) fn landing(
                         })),
                 ),
         );
-    if ui.wide_ports {
+    if wide {
         name = name.child(input(&b.group, l("分组", "Group"), busy, t))
     }
     let mut basic = pane(t)
@@ -506,7 +535,7 @@ pub(in super::super) fn landing(
                 ))),
         )
         .child(name);
-    if !ui.wide_ports {
+    if !wide {
         basic = basic.child(input(&b.group, l("分组", "Group"), busy, t))
     }
     basic = basic
@@ -895,7 +924,7 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
         })
         .w_full()
         .flex_1()
-        .min_h_0(),
+        .min_h(px(MESSAGE_ROW_HEIGHT)),
     );
     if let Some(m) = selected {
         let topic = m.topic.clone();
@@ -928,7 +957,7 @@ pub(in super::super) fn session(
     f: &Fields,
     t: &Tokens,
     en: bool,
-    wide: bool,
+    grid: Grid,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
     let l = |zh, eng| tr2(en, zh, eng);
@@ -936,7 +965,8 @@ pub(in super::super) fn session(
     let epoch = s.epoch;
     let link = s.network.as_ref().unwrap();
     let v = &link.view;
-    let hidden = v.collapsed.unwrap_or(false);
+    let wide = has_rail(grid);
+    let hidden = v.collapsed.unwrap_or(!wide);
     let off = !s.can_send();
     let toolbar = row()
         .flex_wrap()
@@ -956,11 +986,9 @@ pub(in super::super) fn session(
             profile_form::parameter_input(&f.filter).aria_label(l("订阅精确主题", "Exact topic")),
         ))
         .child(text("QoS 0", t.ink_muted))
-        .children(wide.then(|| {
-            div().w(px(ALIAS_WIDTH)).child(
-                profile_form::parameter_input(&f.folder).aria_label(l("本地别名", "Local alias")),
-            )
-        }))
+        .child(div().w(px(ALIAS_WIDTH)).child(
+            profile_form::parameter_input(&f.folder).aria_label(l("本地别名", "Local alias")),
+        ))
         .child(
             crate::ui::regular_button(action(
                 s,
@@ -992,13 +1020,14 @@ pub(in super::super) fn session(
         );
     let mut body = div()
         .flex()
-        .gap(px(space::MD))
+        .gap(px(grid.gutter()))
         .flex_1()
-        .min_h(px(LOG_VIEWPORT_MIN))
+        .min_h(px(message_pane_min_height(v.selected.is_some())))
         .overflow_hidden();
     if !hidden {
         let mut rail = stack()
-            .w(px(SUBSCRIPTIONS_WIDTH[wide as usize]))
+            .w(px(grid.span(if wide { 6 } else { 8 })))
+            .flex_shrink_0()
             .pr(px(space::SM))
             .border_r_1()
             .border_color(rgb(t.line))
@@ -1141,10 +1170,13 @@ pub(in super::super) fn session(
             }
         }
     });
+    // Preserve at least one complete message row. If the publisher or editor
+    // takes extra vertical space, the workspace scrolls rather than clipping actions.
     let mut page = stack()
+        .id(("mqtt-session", id))
         .size_full()
         .p(px(space::MD))
-        .overflow_hidden()
+        .overflow_y_scroll()
         .child(toolbar);
     if let Some(err) = link
         .error
@@ -1161,7 +1193,11 @@ pub(in super::super) fn session(
                 Textarea::new(&f.draft)
                     .small()
                     .min_h(px(PAYLOAD_MIN_HEIGHT))
-                    .max_h(px(PAYLOAD_MAX_HEIGHT))
+                    .max_h(px(if wide {
+                        PAYLOAD_MAX_HEIGHT
+                    } else {
+                        PAYLOAD_NARROW_MAX_HEIGHT
+                    }))
                     .aria_label(l("负载，Ctrl+Enter 发送", "Payload · Ctrl+Enter to send")),
             ),
         )

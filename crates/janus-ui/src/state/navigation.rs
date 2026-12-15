@@ -215,7 +215,7 @@ mod tests {
         assert_eq!(r.width(), 56.);
         r.toggle();
         assert_eq!(r.width(), 242.);
-        assert_eq!((TITLE_ROW - TAB_HEIGHT) / 2., 7.);
+        assert_eq!((TITLE_ROW - TAB_HEIGHT) / 2., 8.);
         assert_eq!(TITLE_ROW * 1.5, 72.);
     }
     #[test]
@@ -278,8 +278,8 @@ mod tests {
     }
     #[test]
     fn rail_fits_caption_and_labels_across_font_changes() {
-        assert_eq!(fitted_width(56., 42.), 134.);
-        assert_eq!(fitted_width(104.5, 70.), 183.);
+        assert_eq!(fitted_width(56., 42.), 126.);
+        assert_eq!(fitted_width(104.5, 70.), 173.);
         let mut rail = Rail::default();
         rail.resize(155.);
         rail.fitted = 183.;

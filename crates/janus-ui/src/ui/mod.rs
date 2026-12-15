@@ -8,6 +8,7 @@ use gpui_kit::{IntoElement, ParentElement, Styled, div, px, rgb};
 use janus_services::ThemeMode;
 
 pub(crate) mod design;
+pub(crate) mod grid;
 pub mod imp;
 
 pub use imp::*;

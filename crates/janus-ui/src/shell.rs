@@ -7,6 +7,12 @@ use state::layout::{Part, observe_pair};
 use state::navigation::{FRAME_INSET, FRAME_RADIUS, FRAME_STROKE, STATUS_HEIGHT, Tabs};
 use ui::design::shell as metrics;
 
+// Follows both the real viewport and the native layout probe. Shell padding
+// is already applied around Tools/Settings, so subtract it exactly once here.
+fn workspace_content_width(app: &JanusApp, window: &Window) -> f32 {
+    (pages::workspace_width(app, window) - 2. * ui::design::space::MD).max(0.)
+}
+
 impl JanusApp {
     fn tab_status(&self) -> String {
         let en = self.language == Language::English;
@@ -255,10 +261,15 @@ impl JanusApp {
                     .into_any_element();
             }
             Route::Tools => self.with_page_context(|context| {
-                pages::tools::render(context, pages::workspace_width(self, window), cx)
+                pages::tools::render(context, workspace_content_width(self, window), cx)
             }),
             Route::Settings => self.with_page_context(|context| {
-                pages::settings::render(context, window.viewport_size().width, cx)
+                pages::settings::render(
+                    context,
+                    px(workspace_content_width(self, window)),
+                    self.layout_probe.is_some(),
+                    cx,
+                )
             }),
         };
         div()

@@ -42,7 +42,7 @@ pub(super) fn dialog(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) ->
                 .max_h_full()
                 .overflow_y_scroll()
                 .rounded(crate::ui::design::corner::MD)
-                .shadow_lg()
+                .shadow_md()
                 .bg(rgb(t.surface))
                 .text_color(rgb(t.ink))
                 .capture_key_down(cx.listener(|app, e: &KeyDownEvent, _, cx| {

@@ -40,11 +40,11 @@ impl LayoutProbe {
         let gutter = f32::from(rail.right() - toggle.center().x);
         let close = |a: f32, b: f32| (a - b).abs() * window.scale_factor() <= 1.01;
         assert!(close(f32::from(rail.size.width), expected));
-        assert!(close(f32::from(toggle.size.width), 34.));
-        assert!(close(f32::from(toggle.size.height), 34.));
+        assert!(close(f32::from(toggle.size.width), 32.));
+        assert!(close(f32::from(toggle.size.height), 32.));
         assert!(close(
             f32::from(toggle.top()),
-            if compact { 55. } else { 7. }
+            if compact { 56. } else { 8. }
         ));
         assert!(close(
             f32::from(get(Part::Pinned).left() - rail.right()),
@@ -114,10 +114,10 @@ impl LayoutProbe {
             (width, self.1.0),
             (height, self.1.1),
             (split, 96.),
-            (pin_h, 34.),
-            (slot_h, 34.),
-            (slot_y, 55.),
-            (pin_y, 55.),
+            (pin_h, 32.),
+            (slot_h, 32.),
+            (slot_y, 56.),
+            (pin_y, 56.),
             (status_h, 32.),
             (rail_w, expected),
             (frame_x, rail_w + 8.),
@@ -166,6 +166,7 @@ pub(crate) fn initial_size(smoke: bool, requested: Option<&str>) -> (f32, f32) {
     match (smoke, requested) {
         (true, Some("880x560")) => (880., 560.),
         (true, Some("1280x800")) => (1280., 800.),
+        (true, Some("1440x900")) => (1440., 900.),
         _ => (
             crate::ui::design::shell::DEFAULT_WINDOW_WIDTH,
             crate::ui::design::shell::DEFAULT_WINDOW_HEIGHT,
@@ -177,7 +178,7 @@ mod tests {
     use super::*;
     #[test]
     fn smoke_sizes_do_not_change_normal_startup() {
-        for value in ["880x560", "1024x720", "1280x800", "0x0"] {
+        for value in ["880x560", "1024x720", "1280x800", "1440x900", "0x0"] {
             assert_eq!(initial_size(false, Some(value)), (1024., 720.));
         }
         assert_eq!(initial_size(true, Some("880x560")), (880., 560.));

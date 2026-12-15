@@ -489,8 +489,20 @@ impl Form<'_> {
         );
         let enabled = !self.app.service.gh_rpc_config_requires_reconnect(binding)
             && (rpc || register || (count.is_none() && q.eligible(r, self.p)));
-        let mut middle = row().flex_1().flex_wrap().min_w(px(COMMAND_MIN_WIDTH));
-        let mut actions = row().flex_wrap().justify_end();
+        use crate::ui::grid::{Columns, Grid};
+        let grid = Grid::new(q.grid_width.get(), Columns::TwentyFour);
+        let title_min = if self.en {
+            COMMAND_TITLE_EN_WIDTH
+        } else {
+            COMMAND_TITLE_WIDTH
+        };
+        let wide = grid.fits(&[
+            (5, title_min),
+            (15, COMMAND_MIN_WIDTH),
+            (4, if self.en { 128. } else { ACTION_MIN_WIDTH }),
+        ]);
+        let mut middle = row().flex_wrap().min_w_0();
+        let mut actions = row().flex_wrap().justify_end().min_w_0();
         let note = if r.capability.as_deref() == Some("gh3220.work_mode") {
             let selected = |key: &str| {
                 q.functions
@@ -517,13 +529,9 @@ impl Form<'_> {
         let name = tr(self.en, &r.label, &r.label_en);
         let mut title = row()
             .gap(px(space::XS))
-            .w(px(if self.en {
-                COMMAND_TITLE_EN_WIDTH
-            } else {
-                COMMAND_TITLE_WIDTH
-            }))
+            .min_w_0()
             .flex_shrink_0()
-            .child(plain(name.clone()).min_w_0().truncate());
+            .child(plain(name.clone()).min_w_0());
         if let Some(note) = &note {
             title = title.child(
                 Popover::new(format!("schema-info-{id}-{}", r.id))
@@ -568,12 +576,25 @@ impl Form<'_> {
                 middle = middle.child(self.control(r, c, cx));
             }
         }
+        let fields = if wide {
+            row()
+                .gap(px(grid.gutter()))
+                .child(title.w(px(grid.span(5))).flex_none())
+                .child(middle.w(px(grid.span(15))).flex_none())
+                .child(actions.w(px(grid.span(4))).flex_none())
+        } else {
+            stack()
+                .gap(px(space::SM))
+                .child(title.w_full())
+                .child(middle.w_full())
+                .child(actions.w_full())
+        };
         let mut line = stack()
             .gap(px(space::XS))
             .py(px(space::SM))
             .border_t_1()
             .border_color(rgb(self.t.line))
-            .child(row().flex_wrap().child(title).child(middle).child(actions));
+            .child(fields);
         if q.focus == Some(r.id.as_str()) {
             if let Some(ticket) = &q.ticket {
                 let caption = format!("TX · {}", hex(ticket.bytes()));
@@ -634,7 +655,17 @@ pub(in crate::pages::protocols::live::workspace) fn render(
             button.ghost()
         });
     }
-    card = card.child(sections);
+    let measured = tab.queries.grid_width.clone();
+    card = card
+        .child(sections.w_full())
+        .on_children_prepainted(move |children, window, _| {
+            if let Some(bounds) = children.first() {
+                let width = f32::from(bounds.size.width);
+                if (measured.replace(width) - width).abs() >= 0.5 {
+                    window.refresh();
+                }
+            }
+        });
     let last = app.service.typed_status(tab.lease.binding);
     let blocked = app
         .service

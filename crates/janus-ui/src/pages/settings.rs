@@ -337,6 +337,7 @@ fn choice(
         } else {
             metrics::SELECT_WIDTH
         }))
+        .max_w_full()
         .max_w(relative(0.52))
         .min_h(px(control::FORM))
         .flex()
@@ -539,6 +540,7 @@ fn labels(locale: &str, key: &'static str) -> &'static str {
 pub fn render(
     context: &PageContext<'_>,
     viewport_width: Pixels,
+    verify_bounds: bool,
     cx: &mut Context<JanusApp>,
 ) -> AnyElement {
     let locale = context.locale();
@@ -1211,9 +1213,15 @@ pub fn render(
                     ),
             );
     }
-    div()
+    let gutter = px(crate::ui::grid::Grid::new(
+        f32::from(viewport_width),
+        crate::ui::grid::Columns::Twelve,
+    )
+    .gutter());
+    let rail_width = visual::rail_width(viewport_width);
+    let layout = div()
         .flex()
-        .gap(px(space::XS))
+        .gap(gutter)
         .items_stretch()
         .size_full()
         .min_h_0()
@@ -1221,7 +1229,7 @@ pub fn render(
         .child(
             div()
                 .id("settings-rail-scroll")
-                .w(visual::rail_width(viewport_width))
+                .w(rail_width)
                 .role(Role::TabList)
                 .aria_label(visual::word(
                     locale == "en",
@@ -1235,8 +1243,33 @@ pub fn render(
                 .overflow_y_scroll()
                 .child(nav),
         )
-        .child(content)
-        .into_any_element()
+        .child(content);
+    if verify_bounds {
+        layout
+            .on_children_prepainted(move |children, window, _| {
+                let [rail, detail] = children.as_slice() else {
+                    panic!("settings grid must paint two regions");
+                };
+                let near =
+                    |a: Pixels, b: Pixels| f32::from((a - b).abs()) * window.scale_factor() <= 1.01;
+                assert!(
+                    near(rail.size.width, rail_width),
+                    "settings rail {:?} expected {rail_width:?}",
+                    rail.size.width
+                );
+                assert!(
+                    near(detail.left() - rail.right(), gutter),
+                    "settings gutter drift"
+                );
+                assert!(
+                    near(detail.right() - rail.left(), viewport_width),
+                    "settings content overflows"
+                );
+            })
+            .into_any_element()
+    } else {
+        layout.into_any_element()
+    }
 }
 
 #[cfg(test)]
