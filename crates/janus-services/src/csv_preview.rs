@@ -8,6 +8,7 @@ use std::{
 };
 
 pub const MAX_CSV_PREVIEW_BYTES: usize = 1024 * 1024;
+pub const MAX_PLOT_CSV_BYTES: usize = 8 * 1024 * 1024;
 
 fn local_absolute_path(path: &Path) -> bool {
     if !path.is_absolute() {
@@ -58,20 +59,35 @@ pub(super) fn open_csv(path: &Path) -> Result<File, String> {
 /// A rejected input leaves any currently opened dataset unchanged. Returning a
 /// string here does not attest that its contents are valid CSV.
 pub fn read_csv_preview(path: &Path) -> Result<String, String> {
+    read_bounded_csv(path, MAX_CSV_PREVIEW_BYTES)
+}
+
+/// Use the plotting budget only for explicit imports, never for generic previews.
+pub fn read_plot_csv(path: &Path) -> Result<String, String> {
+    read_bounded_csv(path, MAX_PLOT_CSV_BYTES)
+}
+
+fn read_bounded_csv(path: &Path, limit: usize) -> Result<String, String> {
+    let too_large = || {
+        format!(
+            "CSV exceeds the {} MiB preview limit.",
+            limit / (1024 * 1024)
+        )
+    };
     let input = open_csv(path)?;
     let info = input
         .metadata()
         .map_err(|_| "Could not inspect the selected CSV file.")?;
-    if info.len() > MAX_CSV_PREVIEW_BYTES as u64 {
-        return Err("CSV exceeds the 1 MiB preview limit.".into());
+    if info.len() > limit as u64 {
+        return Err(too_large());
     }
     let mut bytes = Vec::with_capacity(info.len() as usize);
     input
-        .take(MAX_CSV_PREVIEW_BYTES as u64 + 1)
+        .take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| "Could not read the selected CSV file.")?;
-    if bytes.len() > MAX_CSV_PREVIEW_BYTES {
-        return Err("CSV exceeds the 1 MiB preview limit.".into());
+    if bytes.len() > limit {
+        return Err(too_large());
     }
     if bytes.starts_with(b"\xef\xbb\xbf") {
         bytes.drain(..3);
@@ -177,6 +193,17 @@ mod tests {
         );
         let f = Fixture::write(b"a,b\n", "txt");
         assert!(read_csv_preview(&f.0).unwrap_err().contains(".csv"));
+    }
+    #[test]
+    fn plotting_budget_is_isolated_and_keeps_the_local_utf8_contract() {
+        let f = Fixture::write(&vec![b'a'; MAX_PLOT_CSV_BYTES], "csv");
+        assert_eq!(read_plot_csv(&f.0).unwrap().len(), MAX_PLOT_CSV_BYTES);
+        assert!(read_csv_preview(&f.0).unwrap_err().contains("1 MiB"));
+        let f = Fixture::write(&vec![b'a'; MAX_PLOT_CSV_BYTES + 1], "csv");
+        assert!(read_plot_csv(&f.0).unwrap_err().contains("8 MiB"));
+        assert!(read_plot_csv(Path::new("notes.csv")).is_err());
+        assert!(read_plot_csv(&Fixture::write(b"\xff", "csv").0).is_err());
+        assert!(read_plot_csv(&Fixture::write(b"1", "txt").0).is_err());
     }
     #[test]
     fn bounds_reads_without_truncating_or_accepting_relative_paths() {

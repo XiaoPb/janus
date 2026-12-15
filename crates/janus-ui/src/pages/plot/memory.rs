@@ -244,6 +244,7 @@ pub(super) struct Import {
     pub rate: String,
     pub header: bool,
     pub allow_na: bool,
+    pub auto_time: bool,
     pub time_column: Option<usize>,
     pub columns: String,
 }
@@ -279,6 +280,7 @@ impl Import {
             rate: String::new(),
             header: true,
             allow_na: false,
+            auto_time: true,
             time_column: None,
             columns: String::new(),
         }
@@ -312,13 +314,14 @@ impl Import {
             rate: "100".into(),
             header: true,
             allow_na: false,
+            auto_time: true,
             time_column: None,
             columns: String::new(),
         }
     }
     pub fn parse(&self) -> Result<Dataset, CsvIssue> {
-        if self.raw.len() > 1_048_576 {
-            return Err("预览仅接受 1 MiB 以内的 CSV 文本".into());
+        if self.raw.len() > janus_services::MAX_PLOT_CSV_BYTES {
+            return Err("预览仅接受 8 MiB 以内的 CSV 文本".into());
         }
         let skip = self
             .skip
@@ -333,8 +336,8 @@ impl Import {
         let Some((_, head)) = rows.first() else {
             return Err("缺少 CSV 数据".into());
         };
-        if rows.len().saturating_sub(self.header as usize) > 10_000 {
-            return Err("预览最多 10000 个样本".into());
+        if rows.len().saturating_sub(self.header as usize) > MAX_PLOT_ROWS {
+            return Err("预览最多 100000 个样本".into());
         }
         let width = head.len();
         let mut names = if self.header {
@@ -349,9 +352,11 @@ impl Import {
                 return Err(CsvIssue::Header(skip + 1, i + 1));
             }
         }
-        let time = self
-            .time_column
-            .or_else(|| names.iter().position(|n| seconds_header(n).is_some()));
+        let time = self.time_column.or_else(|| {
+            names
+                .iter()
+                .position(|n| self.auto_time && seconds_header(n).is_some())
+        });
         if time.is_some_and(|i| i >= width) {
             return Err("时间列超出范围".into());
         }
@@ -467,11 +472,26 @@ impl Import {
     }
 }
 
+const MAX_PLOT_ROWS: usize = 100_000;
+const MAX_PLOT_COLUMNS: usize = 256;
+const MAX_PLOT_CELLS: usize = 2_000_000;
+
 // Skip physical metadata lines first, then parse quoted CSV records. Keep source locations.
 pub(super) fn records(src: &str, start: usize) -> Result<Vec<(usize, Vec<String>)>, CsvIssue> {
     let mut rows = Vec::new();
     let mut row = Vec::new();
     let mut field = String::new();
+    let mut remaining = MAX_PLOT_CELLS;
+    let mut push_field = |row: &mut Vec<String>, cell: String| -> Result<(), CsvIssue> {
+        if row.len() >= MAX_PLOT_COLUMNS {
+            return Err("预览最多 256 列".into());
+        }
+        remaining = remaining
+            .checked_sub(1)
+            .ok_or("预览最多 2000000 个单元格")?;
+        row.push(cell);
+        Ok(())
+    };
     let (mut line, mut origin) = (start, start);
     let mut chars = src.chars().peekable();
     let (mut quoted, mut closed) = (false, false);
@@ -494,11 +514,8 @@ pub(super) fn records(src: &str, start: usize) -> Result<Vec<(usize, Vec<String>
             continue;
         }
         if c == ',' || c == '\n' || c == '\r' {
-            row.push(std::mem::take(&mut field));
+            push_field(&mut row, std::mem::take(&mut field))?;
             closed = false;
-            if row.len() > 64 {
-                return Err("预览最多 64 列".into());
-            }
             if c != ',' {
                 if c == '\r' && chars.peek() == Some(&'\n') {
                     chars.next();
@@ -506,8 +523,8 @@ pub(super) fn records(src: &str, start: usize) -> Result<Vec<(usize, Vec<String>
                 rows.push((origin, std::mem::take(&mut row)));
                 line += 1;
                 origin = line;
-                if rows.len() > 10_001 {
-                    return Err("预览最多 10000 个样本".into());
+                if rows.len() > MAX_PLOT_ROWS + 1 {
+                    return Err("预览最多 100000 个样本".into());
                 }
             }
         } else if c == '"' && field.is_empty() && !closed {
@@ -522,9 +539,9 @@ pub(super) fn records(src: &str, start: usize) -> Result<Vec<(usize, Vec<String>
         return Err(CsvIssue::OpenQuote(origin));
     }
     if !field.is_empty() || !row.is_empty() || closed {
-        row.push(field);
-        if row.len() > 64 {
-            return Err("预览最多 64 列".into());
+        push_field(&mut row, field)?;
+        if rows.len() > MAX_PLOT_ROWS {
+            return Err("预览最多 100000 个样本".into());
         }
         rows.push((origin, row))
     }
@@ -1208,6 +1225,7 @@ mod tests {
             rate: "100".into(),
             header: true,
             allow_na: false,
+            auto_time: true,
             time_column: None,
             columns: String::new(),
         }
@@ -1410,15 +1428,60 @@ mod tests {
         assert!(Axis::Index.offset("1.2").is_err());
     }
     #[test]
+    fn wide_csv_supports_indexed_plot_and_preserves_nonsecond_clock() {
+        let mut raw = String::from("meta:1,meta:2\nTimestamp");
+        for i in 1..176 {
+            raw.push_str(&format!(",S{i}"));
+        }
+        raw.push('\n');
+        raw.push_str(&("123456789012345".to_owned() + &",1".repeat(175) + "\n").repeat(4728));
+        assert!(raw.len() > janus_services::MAX_CSV_PREVIEW_BYTES);
+        let mut file = Import::picked(raw);
+        file.skip = "1".into();
+        file.auto_time = false;
+        let dataset = file.parse().unwrap();
+        assert!(matches!(dataset.axis, Axis::Index));
+        assert_eq!(dataset.x.len(), 4728);
+        assert_eq!(dataset.values.len(), 176);
+        assert_eq!(dataset.values[0][0], Some(123456789012345.0));
+        file.time_column = Some(0);
+        assert_eq!(file.parse().unwrap_err(), CsvIssue::InvalidNumber(3, 1));
+    }
+
+    #[test]
+    fn wide_csv_rejects_excess_cells_before_materializing_values() {
+        let row = ",".repeat(199) + "\n";
+        let raw = row.repeat(10_000) + "1";
+        assert_eq!(
+            records(&raw, 1).unwrap_err(),
+            CsvIssue::from("预览最多 2000000 个单元格")
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly selected local CSV"]
+    fn real_wide_csv_fixture() {
+        let path = std::env::var_os("JANUS_CSV_FIXTURE").unwrap();
+        let raw = janus_services::read_plot_csv(std::path::Path::new(&path)).unwrap();
+        let mut file = Import::picked(raw);
+        file.skip = "1".into();
+        file.auto_time = false;
+        let dataset = file.parse().unwrap();
+        assert_eq!(dataset.x.len(), 4728);
+        assert_eq!(dataset.values.len(), 176);
+        assert_eq!(dataset.blank_cells + dataset.na_cells, 0);
+    }
+
+    #[test]
     fn end_of_file_does_not_bypass_preview_budget() {
-        let mut f = Import::picked("1\n".repeat(10_000) + "1");
+        let mut f = Import::picked("1\n".repeat(MAX_PLOT_ROWS) + "1");
         f.header = false;
         assert!(f.parse().is_err());
         f.header = true;
-        assert_eq!(f.parse().unwrap().x.len(), 10_000);
-        f.raw = "1,".repeat(64) + "1";
+        assert_eq!(f.parse().unwrap().x.len(), MAX_PLOT_ROWS);
+        f.raw = "1,".repeat(MAX_PLOT_COLUMNS) + "1";
         f.header = false;
-        assert_eq!(f.parse().unwrap_err(), CsvIssue::from("预览最多 64 列"));
+        assert_eq!(f.parse().unwrap_err(), CsvIssue::from("预览最多 256 列"));
     }
     #[test]
     fn add_chart_is_a_draft_until_commit() {
