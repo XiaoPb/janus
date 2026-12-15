@@ -167,7 +167,7 @@ pub fn preview_gh3220(profile: &Profile, cmd: &Gh3220Command) -> Result<TypedReq
             // network-order word before reading STGh3x2xReg on Nordic LE.
             // The frozen helper writes LE16. Adapt A1 only, before framing.
             let mut request = Request::load_reg_list(regs);
-            for word in request.payload.chunks_exact_mut(2) {
+            for word in request.payload.as_chunks_mut::<2>().0 {
                 word.swap(0, 1);
             }
             request
