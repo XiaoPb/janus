@@ -43,8 +43,10 @@ Windows 回环验收仅使用 127.0.0.1 的临时 TCP 夹具，覆盖同会话�
 
 首版序列运行原始字节，不调用 L1 注册事务或显示协议 ACK；BLE 以单条 GATT 通知为匹配边界，不开启跨通知重组；状态只显示每个连接的最新运行，不持久化完整运行历史。脚本的协议帧回调和脚本绘图不在本次交付中。
 
-## 内置草稿和导入
+## 内置文件、绑定与快捷菜单
 
-顶部一行选择已连接会话和四项自动化功能，窄窗时缩短功能名称，下方独立滚动。Windows、Linux 和 macOS 的导入对话框分别过滤 .json（命令库）和 .lua（脚本）；选择后在各平台均校验扩展名。Linux 文件选择要求桌面会话已运行 xdg-desktop-portal 和相应桌面后端，不依赖应用内 GTK。
+顶部选择会话与四项功能，运行和发送靠最右。下方独立滚动。「内置文件」可只读查看随应用附带的命令库与规则 JSON，以及 Lua 源码；不覆盖草稿，不自动保存、执行或启用。
 
-AT、AT+GMR 和 *IDN? 是可编辑草稿，不会自动保存或发送。参见 [Espressif 基础 AT 指令](https://docs.espressif.com/projects/esp-at/en/latest/esp32/AT_Command_Set/Basic_AT_Commands.html) 和 [Keysight 编程指南](https://docs.keysight.com/kkbopen/files/589741815/647187753/1/1617894796000/1000_series_prog_guide.pdf#page=61)。PING/PONG 是本地测试样本；新建回复规则默认关闭，启用和启动需要分别操作。
+内置命令参见 [Espressif 基础 AT 指令](https://docs.espressif.com/projects/esp-at/en/latest/esp32/AT_Command_Set/Basic_AT_Commands.html) 和 [Keysight 编程指南](https://docs.keysight.com/kkbopen/files/589741815/647187753/1/1617894796000/1000_series_prog_guide.pdf#page=61)。新建规则默认关闭。
+
+保存配置后，在列表点击「绑定当前设备」。绑定以实际端口或设备标识及 TX/RX 路由为准，不按设备名称推断；COM9 的配置不会匹配 COM10。可用设备快捷菜单的二级菜单打开已绑定条目，选择不会执行。运行时重新验证会话代际与绑定。导入/导出不带绑定；导入规则仍关闭，须明确重新绑定、启用和运行。Windows、Linux、macOS 的导入过滤 JSON 或 Lua，Linux 依赖桌面会话的 xdg-desktop-portal 和相应桌面后端。
