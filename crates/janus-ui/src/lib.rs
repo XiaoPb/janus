@@ -825,7 +825,7 @@ impl JanusApp {
             self.runtime_log_failed = log_failed;
             changed |= self.route == Route::Settings;
         }
-        for event in self.events.try_iter() {
+        while let Ok(event) = self.events.try_recv() {
             match event {
                 AppEvent::Connected { device_id, .. } => {
                     runtime_log::emit(runtime_log::Event::SerialConnected);
@@ -947,6 +947,7 @@ impl JanusApp {
                     }
                 }
                 AppEvent::Transport { session, event, .. } => {
+                    changed |= self.observe_serial_settings(session, &event);
                     changed |= self.devices_ui.observe_repeat(session, &event);
                     changed |= self.devices_ui.observe_network(session, event);
                 }

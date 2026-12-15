@@ -79,6 +79,13 @@ pub(crate) fn run_with<T: Transport + Send>(
                     break Err(e);
                 }
             }
+            Selected::Command(Ok(Command::ConfigureSerial(id, params))) => {
+                let result = transport.configure_serial(params);
+                out.completed(id, result.clone());
+                if let Err(e @ TransportError::Operation(_)) = result {
+                    break Err(e);
+                }
+            }
             Selected::Command(Ok(Command::Subscribe(id, _))) => {
                 out.completed(id, Err(TransportError::Unsupported));
             }

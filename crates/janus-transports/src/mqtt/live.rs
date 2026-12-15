@@ -272,6 +272,9 @@ async fn exchange(
                     );
                     result?;
                 }
+                Ok(Command::ConfigureSerial(id, _)) => {
+                    out.completed(id, Err(TransportError::Unsupported))
+                }
                 Ok(Command::Subscribe(id, topic)) => {
                     let n = (1..=u16::MAX)
                         .find(|n| !pending.contains_key(n))

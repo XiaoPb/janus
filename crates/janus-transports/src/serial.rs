@@ -214,7 +214,81 @@ impl SerialTransport {
     }
 }
 
+fn apply_settings(port: &mut dyn SerialPort, cfg: &SerialConfig) -> serialport::Result<()> {
+    use serialport::{DataBits, StopBits};
+    let bits = match cfg.data_bits {
+        5 => DataBits::Five,
+        6 => DataBits::Six,
+        7 => DataBits::Seven,
+        _ => DataBits::Eight,
+    };
+    let parity = match cfg.parity {
+        Parity::None => serialport::Parity::None,
+        Parity::Even => serialport::Parity::Even,
+        Parity::Odd => serialport::Parity::Odd,
+    };
+    let stop = if cfg.stop_bits == 2 {
+        StopBits::Two
+    } else {
+        StopBits::One
+    };
+    if stop == StopBits::One && port.stop_bits()? != stop {
+        port.set_stop_bits(stop)?;
+    }
+    if port.data_bits()? != bits {
+        port.set_data_bits(bits)?;
+    }
+    if port.parity()? != parity {
+        port.set_parity(parity)?;
+    }
+    if port.stop_bits()? != stop {
+        port.set_stop_bits(stop)?;
+    }
+    if port.baud_rate()? != cfg.baud_rate {
+        port.set_baud_rate(cfg.baud_rate)?;
+    }
+    if port.baud_rate()? != cfg.baud_rate
+        || port.data_bits()? != bits
+        || port.parity()? != parity
+        || port.stop_bits()? != stop
+    {
+        return Err(serialport::Error::new(
+            serialport::ErrorKind::InvalidInput,
+            "serial settings readback mismatch",
+        ));
+    }
+    Ok(())
+}
+
 impl Transport for SerialTransport {
+    fn configure_serial(&mut self, p: janus_core::ConnectParams) -> Result<(), TransportError> {
+        let next = SerialConfig {
+            port_name: p.port_name,
+            baud_rate: p.baud_rate,
+            data_bits: p.data_bits,
+            parity: p.parity,
+            stop_bits: p.stop_bits,
+        };
+        next.validate()?;
+        if next.port_name != self.config.port_name {
+            return Err(TransportError::InvalidConfiguration(
+                "Cannot change port in an open session".into(),
+            ));
+        }
+        let mut guard = self.write_port.lock();
+        let port = guard.as_deref_mut().ok_or(TransportError::NotOpen)?;
+        if let Err(e) = apply_settings(port, &next) {
+            apply_settings(port, &self.config).map_err(|rollback| {
+                TransportError::Operation(format!(
+                    "serial configuration failed: {e}; rollback failed: {rollback}"
+                ))
+            })?;
+            return Err(TransportError::InvalidConfiguration(e.to_string()));
+        }
+        self.config = next;
+        Ok(())
+    }
+
     fn open(&mut self) -> Result<(), TransportError> {
         self.config.validate()?;
         if self.is_open() {
@@ -447,6 +521,22 @@ mod tests {
     }
 
     #[test]
+    fn reconfigure_never_opens_or_switches_ports() {
+        let mut transport = SerialTransport::new(SerialConfig::default());
+        let mut p = janus_core::ConnectParams::default();
+        assert_eq!(
+            transport.configure_serial(p.clone()),
+            Err(TransportError::NotOpen)
+        );
+        p.port_name.push('2');
+        assert!(matches!(
+            transport.configure_serial(p),
+            Err(TransportError::InvalidConfiguration(_))
+        ));
+        assert_eq!(transport.config(), &SerialConfig::default());
+    }
+
+    #[test]
     fn send_before_open_is_not_open() {
         let mut transport = SerialTransport::new(SerialConfig::default());
 
@@ -521,6 +611,22 @@ mod tests {
         for round in 1..=2 {
             a.open().unwrap();
             b.open().unwrap();
+            // Apply in place, check driver readback and retain both RX streams.
+            for transport in [&mut a, &mut b] {
+                let p = janus_core::ConnectParams {
+                    port_name: transport.config().port_name.clone(),
+                    baud_rate: if round == 1 { 57_600 } else { 115_200 },
+                    ..Default::default()
+                };
+                transport.configure_serial(p.clone()).unwrap();
+                assert_eq!(transport.config().baud_rate, p.baud_rate);
+                let invalid = janus_core::ConnectParams {
+                    baud_rate: 0,
+                    ..p.clone()
+                };
+                assert!(transport.configure_serial(invalid).is_err());
+                assert_eq!(transport.config().baud_rate, p.baud_rate);
+            }
             for events in [&ea, &eb] {
                 assert_eq!(events.try_recv(), Ok(TransportEvent::Open));
             }

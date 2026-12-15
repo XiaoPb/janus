@@ -42,6 +42,40 @@ pub(super) fn render(
 ) -> Div {
     let (id, epoch, kind) = (s.id, s.epoch, s.kind);
     card = card.block_mouse_except_scroll().gap(px(space::MD));
+    if kind == "uart" && s.online {
+        let busy = f.tools.serial_pending.is_some();
+        card = card
+            .max_w(px(PARAMETER_DIALOG_MAX_WIDTH))
+            .child(text(
+                f.applied_serial
+                    .as_ref()
+                    .map(|p| p.port_name.clone())
+                    .unwrap_or_default(),
+                t.ink,
+            ))
+            .child(profile_form::session_controls(s, f, en, cx));
+        if !s.config_error.is_empty() {
+            card = card.child(text(tr(en, s.config_error), t.danger));
+        }
+        return card.child(
+            line()
+                .justify_end()
+                .child(crate::ui::regular_button(action(
+                    s,
+                    Action::Dismiss,
+                    if en { "Cancel" } else { "取消" },
+                    busy,
+                    cx,
+                )))
+                .child(crate::ui::regular_button(action(
+                    s,
+                    Action::Apply,
+                    if en { "Apply" } else { "应用" },
+                    busy,
+                    cx,
+                ))),
+        );
+    }
     for (label, value) in rows(s, f.applied_serial.as_ref(), en) {
         card = card.child(
             line()

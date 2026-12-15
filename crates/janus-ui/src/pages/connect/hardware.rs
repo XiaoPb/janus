@@ -232,6 +232,50 @@ impl JanusApp {
                     rec.dispatch(s, a, &mut self.service);
                 }
             }
+            Action::Apply
+                if s.online && s.panel == Some(Panel::Config) && s.config_epoch == epoch =>
+            {
+                let Some(f) = ui.fields.get_mut(&id) else {
+                    return;
+                };
+                if f.tools.serial_pending.is_some() {
+                    return;
+                }
+                let mut profile = s.staged.clone();
+                profile.baud = f.config.read(cx).value().to_string();
+                let next = match params(self.live_configs[&id].port_name.clone(), &profile) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        s.config_error = msg;
+                        return;
+                    }
+                };
+                let Some(key) = self.service.session_key(id) else {
+                    s.config_error = if self.language == Language::English {
+                        "Disconnected"
+                    } else {
+                        "已断开"
+                    };
+                    return;
+                };
+                f.repeat = None;
+                match self
+                    .service
+                    .execute(key, janus_services::Control::ConfigureSerial(next.clone()))
+                {
+                    Ok(request) => {
+                        s.config_error = "";
+                        f.tools.serial_pending = Some((key, request, profile, next));
+                    }
+                    Err(_) => {
+                        s.config_error = if self.language == Language::English {
+                            "Could not apply serial settings"
+                        } else {
+                            "串口参数应用失败"
+                        }
+                    }
+                }
+            }
             Action::Config => {
                 if let Some(fields) = ui.fields.get_mut(&id) {
                     fields.applied_serial = self.live_configs.get(&id).cloned();
@@ -257,6 +301,53 @@ impl JanusApp {
             | Action::Forward => ui.action(id, epoch, a, w, cx),
             _ => {}
         }
+    }
+    pub(crate) fn observe_serial_settings(
+        &mut self,
+        key: janus_services::SessionKey,
+        event: &janus_services::TransportEvent,
+    ) -> bool {
+        use janus_services::TransportEvent;
+        let id = key.session_id;
+        let Some(f) = self.devices_ui.fields.get_mut(&id) else {
+            return false;
+        };
+        let Some((pending, request, _, _)) = &f.tools.serial_pending else {
+            return false;
+        };
+        if key != *pending {
+            return false;
+        }
+        let success = match event {
+            TransportEvent::CommandCompleted { request_id, result } if request_id == request => {
+                result.is_ok()
+            }
+            TransportEvent::Closed { .. } => false,
+            _ => return false,
+        };
+        let Some((_, _, profile, next)) = f.tools.serial_pending.take() else {
+            return false;
+        };
+        let Some(s) = self.devices_ui.mock.sessions.get_mut(&id) else {
+            return false;
+        };
+        if success {
+            if let Some(applied) = self.live_configs.get_mut(&id) {
+                *applied = next.clone();
+                f.applied_serial = Some(next);
+                s.configure(profile);
+                if s.panel == Some(Panel::Config) {
+                    s.panel = None;
+                }
+            }
+        } else {
+            s.config_error = if self.language == Language::English {
+                "Could not apply serial settings"
+            } else {
+                "串口参数应用失败"
+            };
+        }
+        true
     }
     pub(crate) fn hardware_console(&self, t: Tokens, cx: &mut Cx<'_>) -> AnyElement {
         let ui = &self.devices_ui;

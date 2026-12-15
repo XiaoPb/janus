@@ -70,6 +70,14 @@ pub trait Transport {
     /// Opens the underlying device every implementation is responsible for.
     fn open(&mut self) -> Result<(), TransportError>;
 
+    /// Changes framing on an already open UART without replacing the reader.
+    fn configure_serial(
+        &mut self,
+        _params: janus_core::ConnectParams,
+    ) -> Result<(), TransportError> {
+        Err(TransportError::Unsupported)
+    }
+
     /// Writes raw bytes to the device. Requires an open transport.
     fn send(&mut self, data: &[u8]) -> Result<(), TransportError>;
 

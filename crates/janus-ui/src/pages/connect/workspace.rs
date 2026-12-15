@@ -174,6 +174,12 @@ impl Editor {
 
 #[derive(Default)]
 struct LogTools {
+    serial_pending: Option<(
+        janus_services::SessionKey,
+        janus_services::RequestId,
+        Profile,
+        janus_services::ConnectParams,
+    )>,
     export: export::State,
     editing: Option<usize>,
     advanced: bool,
@@ -997,6 +1003,14 @@ impl DeviceWorkspace {
                 return;
             }
             Action::Config if session_params::available(s) => {
+                if s.kind == "uart" {
+                    if f.tools.serial_pending.is_some() {
+                        return;
+                    }
+                    s.staged = s.profile.clone();
+                    s.config_error = "";
+                    set(&f.config, s.applied.clone(), w, cx);
+                }
                 s.panel = Some(Panel::Config);
                 s.config_epoch = s.epoch;
                 s.discard = false;
@@ -1004,6 +1018,9 @@ impl DeviceWorkspace {
                 w.on_next_frame(move |window, cx| window.focus(&handle, cx));
             }
             Action::Dismiss if s.panel == Some(Panel::Config) && session_params::available(s) => {
+                if f.tools.serial_pending.is_some() {
+                    return;
+                }
                 s.panel = None;
             }
             Action::Config => {

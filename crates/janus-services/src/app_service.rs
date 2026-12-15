@@ -733,7 +733,9 @@ impl AppService {
         key: crate::SessionKey,
         control: crate::Control,
     ) -> Result<crate::RequestId, Error> {
-        let crate::Control::Subscribe(ref topic) = control;
+        let crate::Control::Subscribe(ref topic) = control else {
+            return self.devices.execute(key, control);
+        };
         self.mqtt_views.validate(key, topic)?;
         let topic = topic.clone();
         let id = self.devices.execute(key, control)?;

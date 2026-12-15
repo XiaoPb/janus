@@ -91,12 +91,14 @@ pub enum Event {
 #[derive(Clone, Debug)]
 pub enum Control {
     Subscribe(String),
+    ConfigureSerial(janus_core::ConnectParams),
 }
 
 #[derive(Debug)]
 pub(crate) enum Command {
     Send(RequestId, SendRequest),
     Subscribe(RequestId, String),
+    ConfigureSerial(RequestId, janus_core::ConnectParams),
     Close,
 }
 
@@ -121,7 +123,7 @@ struct Progress {
 #[derive(Clone, Copy)]
 enum Operation {
     Write,
-    Subscribe,
+    Control,
 }
 
 #[derive(Clone)]
@@ -215,7 +217,7 @@ impl Output {
             let error = TransportError::Operation("cancelled on close".into());
             self.emit(match op {
                 Operation::Write => Event::SendFailed { request_id, error },
-                Operation::Subscribe => Event::CommandCompleted {
+                Operation::Control => Event::CommandCompleted {
                     request_id,
                     result: Err(error),
                 },
@@ -419,13 +421,18 @@ impl Transport for Session {
 
     fn execute(&self, command: Control) -> Result<RequestId> {
         match command {
+            Control::ConfigureSerial(params) if self.capabilities.boundary == Boundary::Stream => {
+                self.submit(Operation::Control, |id| {
+                    Command::ConfigureSerial(id, params)
+                })
+            }
             Control::Subscribe(topic) if self.capabilities.topics => {
                 if !crate::mqtt::valid_topic(&topic) {
                     return Err(TransportError::InvalidConfiguration(
                         "invalid exact topic".into(),
                     ));
                 }
-                self.submit(Operation::Subscribe, |id| Command::Subscribe(id, topic))
+                self.submit(Operation::Control, |id| Command::Subscribe(id, topic))
             }
             _ => Err(TransportError::Unsupported),
         }

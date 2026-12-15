@@ -48,9 +48,9 @@ pub(super) fn session_controls(s: &Session, f: &Fields, en: bool, cx: &mut Cx<'_
         row: s.target,
         session: Some((s.id, s.epoch)),
         field: f.config.clone(),
-        busy: !s.online || s.config_epoch != s.epoch,
-        hardware: false,
-        advanced: f.tools.advanced,
+        busy: !s.online || s.config_epoch != s.epoch || f.tools.serial_pending.is_some(),
+        hardware: s.hardware && s.kind == "uart",
+        advanced: f.tools.advanced || (s.hardware && s.kind == "uart"),
         en,
     }
     .render(&s.staged, None, cx)
