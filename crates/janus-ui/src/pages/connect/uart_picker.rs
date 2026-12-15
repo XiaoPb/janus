@@ -2,10 +2,65 @@ use super::super::device_mock::Landing;
 use super::*;
 use gpui_kit::component::{
     IndexPath,
-    select::{SearchableVec, Select, SelectEvent, SelectState},
+    select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
 };
 
-type Ports = SearchableVec<String>;
+#[derive(Clone)]
+pub(super) struct PortChoice {
+    pub port: String,
+    title: String,
+}
+
+impl PortChoice {
+    pub(super) fn hardware(info: &janus_services::SerialPortInfo) -> Self {
+        let port = info.port_name.clone();
+        let clean = |value: Option<&str>| {
+            value
+                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|s| !s.is_empty())
+        };
+        let product = clean(info.product.as_deref()).and_then(|value| {
+            let stripped = value
+                .rsplit_once(" (")
+                .filter(|(_, suffix)| {
+                    suffix.strip_suffix(')').is_some_and(|inner| {
+                        inner.eq_ignore_ascii_case(&port)
+                            || inner
+                                .split_once("->")
+                                .is_some_and(|(from, _)| from.eq_ignore_ascii_case(&port))
+                    })
+                })
+                .map_or(value.as_str(), |(head, _)| head);
+            (!stripped.eq_ignore_ascii_case(&port) && !stripped.is_empty())
+                .then(|| stripped.to_owned())
+        });
+        let manufacturer = clean(info.manufacturer.as_deref()).filter(|mfg| {
+            !mfg.eq_ignore_ascii_case(&port)
+                && !product.as_ref().is_some_and(|name| {
+                    name.to_ascii_lowercase()
+                        .starts_with(&mfg.to_ascii_lowercase())
+                })
+        });
+        let title = std::iter::once(port.as_str())
+            .chain(manufacturer.as_deref())
+            .chain(product.as_deref())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        Self { port, title }
+    }
+}
+
+impl SelectItem for PortChoice {
+    type Value = String;
+    fn value(&self) -> &String {
+        &self.port
+    }
+    fn title(&self) -> gpui_kit::SharedString {
+        self.title.clone().into()
+    }
+}
+
+pub(super) type Ports = SearchableVec<PortChoice>;
 pub(super) type Picker = Entity<SelectState<Ports>>;
 
 fn label(i: usize) -> String {
@@ -40,7 +95,17 @@ pub(super) fn sync(ui: &mut DeviceWorkspace, w: &mut Window, cx: &mut Cx<'_>) {
         }
         return;
     }
-    let items = SearchableVec::new((0..targets("uart").len()).map(label).collect::<Vec<_>>());
+    let items = SearchableVec::new(
+        (0..targets("uart").len())
+            .map(|i| {
+                let title = label(i);
+                PortChoice {
+                    port: title.clone(),
+                    title,
+                }
+            })
+            .collect::<Vec<_>>(),
+    );
     let state = cx
         .new(|cx| SelectState::new(items, Some(IndexPath::new(selected)), w, cx).searchable(true));
     cx.subscribe(&state, |app, source, event: &SelectEvent<Ports>, cx| {
@@ -91,6 +156,28 @@ pub(super) fn picker(ui: &DeviceWorkspace, en: bool, busy: bool, t: &Tokens, ind
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hardware_label_keeps_driver_identity_and_avoids_redundant_suffixes() {
+        let mut info = janus_services::SerialPortInfo {
+            port_name: "COM9".into(),
+            manufacturer: Some("ELTIMA ".into()),
+            product: Some("ELTIMA Virtual Serial Port (COM9->COM10)".into()),
+        };
+        let choice = PortChoice::hardware(&info);
+        assert_eq!(choice.value(), "COM9");
+        assert_eq!(choice.title(), "COM9 · ELTIMA Virtual Serial Port");
+        info.manufacturer = Some("SEGGER".into());
+        info.product = Some("JLink CDC UART Port (COM9)".into());
+        assert_eq!(
+            PortChoice::hardware(&info).title(),
+            "COM9 · SEGGER · JLink CDC UART Port"
+        );
+        info.manufacturer = None;
+        info.product = None;
+        info.port_name = "/dev/ttyUSB0".into();
+        assert_eq!(PortChoice::hardware(&info).title(), "/dev/ttyUSB0");
+    }
+
     #[test]
     fn filtered_selection_is_not_a_connect_or_a_retarget_on_refresh() {
         let mut land = Landing::default();

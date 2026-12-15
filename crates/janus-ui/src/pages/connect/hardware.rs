@@ -63,21 +63,21 @@ impl JanusApp {
         if self.live_tab.is_some() || ui.port_picker.is_some() {
             return;
         }
-        let names: Vec<_> = self
+        let choices: Vec<_> = self
             .available_ports
             .iter()
-            .map(|p| p.port_name.clone())
+            .map(uart_picker::PortChoice::hardware)
             .collect();
         let selected = ui
             .hardware_port
             .as_ref()
-            .and_then(|v| names.iter().position(|x| x == v));
+            .and_then(|v| choices.iter().position(|x| &x.port == v));
         if selected.is_none() {
             ui.hardware_port = None;
         }
         let state = cx.new(|cx| {
             SelectState::new(
-                SearchableVec::new(names),
+                SearchableVec::new(choices),
                 selected.map(IndexPath::new),
                 w,
                 cx,
@@ -86,7 +86,7 @@ impl JanusApp {
         });
         cx.subscribe(
             &state,
-            |app, src, event: &SelectEvent<SearchableVec<String>>, cx| {
+            |app, src, event: &SelectEvent<uart_picker::Ports>, cx| {
                 if let SelectEvent::Confirm(port) = event
                     && app.devices_ui.port_picker.as_ref() == Some(&src)
                 {

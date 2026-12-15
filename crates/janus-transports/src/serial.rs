@@ -107,6 +107,10 @@ impl SerialConfig {
     }
 }
 
+#[cfg(windows)]
+#[path = "serial_windows_metadata.rs"]
+mod windows_metadata;
+
 /// Enumerates serial ports on the host.
 pub fn list_serial_ports() -> Result<Vec<SerialPortInfo>, SerialError> {
     let ports =
@@ -128,6 +132,17 @@ pub fn list_serial_ports() -> Result<Vec<SerialPortInfo>, SerialError> {
             },
         })
         .collect();
+    #[cfg(windows)]
+    {
+        let native = windows_metadata::present();
+        for info in &mut infos {
+            if let Some((manufacturer, product)) = native.get(&info.port_name.to_ascii_uppercase())
+            {
+                info.manufacturer = manufacturer.clone().or(info.manufacturer.take());
+                info.product = product.clone().or(info.product.take());
+            }
+        }
+    }
     infos.sort_by(|left, right| left.port_name.cmp(&right.port_name));
     Ok(infos)
 }
@@ -477,6 +492,29 @@ mod tests {
             Err(SerialError::Scan(_)) => {}
             Err(other) => panic!("unexpected scan error: {other}"),
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "set JANUS_TEST_METADATA_PORT and JANUS_TEST_METADATA_PRODUCT to a present fixture"]
+    fn present_windows_device_includes_expected_description() {
+        let target = std::env::var("JANUS_TEST_METADATA_PORT").unwrap();
+        let expected = std::env::var("JANUS_TEST_METADATA_PRODUCT").unwrap();
+        let port = list_serial_ports()
+            .unwrap()
+            .into_iter()
+            .find(|info| info.port_name.eq_ignore_ascii_case(&target))
+            .expect("expected port in actual enumeration");
+        assert!(
+            port.product.as_ref().is_some_and(|v| v.contains(&expected)),
+            "{port:?}"
+        );
+        println!(
+            "{} · {} · {}",
+            port.port_name,
+            port.manufacturer.unwrap_or_default(),
+            port.product.unwrap_or_default()
+        );
     }
 
     #[test]
