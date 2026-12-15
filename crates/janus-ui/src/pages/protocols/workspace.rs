@@ -186,10 +186,10 @@ impl Desk {
 }
 fn protocol_status(mut label: String, s: &janus_services::ProtocolSummary, en: bool) -> String {
     for (zh, english, value, always) in [
-        ("记录", "Records", s.records, true),
+        ("缓存帧数", "Cached frames", s.cached_frames, true),
+        ("RX 总帧数", "Total RX frames", s.records, true),
         ("控制帧", "Control", s.replies, false),
         ("错误", "Errors", s.errors, false),
-        ("历史淘汰", "History evictions", s.dropped, false),
         ("未知", "Unknown", s.unknown, false),
         ("未匹配", "Unmatched", s.unmatched, false),
     ] {
@@ -779,15 +779,16 @@ mod tests {
         let mut stats = janus_services::ProtocolSummary::default();
         assert_eq!(
             protocol_status("设备".into(), &stats, false),
-            "设备 · 记录 0"
+            "设备 · 缓存帧数 0 · RX 总帧数 0"
         );
         stats.records = 13;
         stats.replies = 2;
         stats.errors = 1;
+        stats.cached_frames = 9;
         stats.dropped = 4;
         assert_eq!(
             protocol_status("Device".into(), &stats, true),
-            "Device · Records 13 · Control 2 · Errors 1 · History evictions 4"
+            "Device · Cached frames 9 · Total RX frames 13 · Control 2 · Errors 1"
         );
     }
 

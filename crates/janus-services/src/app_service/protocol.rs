@@ -64,7 +64,10 @@ impl ProtocolRecord {
 pub struct ProtocolSummary {
     /// Elapsed host milliseconds since this transport opened.
     pub last_rx_ms: Option<u64>,
+    /// Total decoded RX data frames for this binding. Control frames are separate.
     pub records: u64,
+    /// Decoded data frames still retained in the bounded protocol history.
+    pub cached_frames: u64,
     /// Finite signal fields only; excludes GH control metadata.
     pub numeric_fields: u64,
     pub metadata_fields: u64,
@@ -105,6 +108,13 @@ pub(super) struct History {
     stats: ProtocolSummary,
 }
 impl History {
+    fn summary(&self) -> ProtocolSummary {
+        ProtocolSummary {
+            cached_frames: self.rows.len() as u64,
+            ..self.stats
+        }
+    }
+
     pub(super) fn observed(&mut self, ms: u64) {
         self.stats.last_rx_ms = Some(ms);
     }
@@ -259,7 +269,7 @@ impl AppService {
         self.protocol_history(expected).ok()?.function_info.as_ref()
     }
     pub fn protocol_summary(&self, expected: StreamBinding) -> Result<ProtocolSummary, Error> {
-        Ok(self.protocol_history(expected)?.stats)
+        Ok(self.protocol_history(expected)?.summary())
     }
     pub fn protocol_snapshot(
         &self,
@@ -381,10 +391,11 @@ mod tests {
         for timestamp in 0..4_113 {
             history.record("ble/rx", timestamp, vec![], vec![]);
         }
-        assert_eq!(history.stats.records, 4_113);
-        assert_eq!(history.stats.dropped, 3_857);
-        assert_eq!(history.stats.errors, 0);
-        assert_eq!(history.rows.len(), 256);
+        let summary = history.summary();
+        assert_eq!(summary.records, 4_113);
+        assert_eq!(summary.cached_frames, 256);
+        assert_eq!(summary.dropped, 3_857);
+        assert_eq!(summary.errors, 0);
         assert_eq!(history.rows.front().unwrap().seq, 3_858);
     }
 
