@@ -876,7 +876,11 @@ impl AppService {
                 }
                 self.pipeline.remove_stream(stream.source, device_id);
                 self.retire_query(device_id);
-                let _ = self.stop_recording(device_id);
+                if let Some(writer) = self.recordings.get_mut(&device_id) {
+                    // The dispatcher is already processing the boundary. Do
+                    // not recursively drain when the last event is a close.
+                    writer.stop();
+                }
                 self.connections.remove(&device_id);
                 self.event_bus
                     .publish(AppEvent::Disconnected { device_id, reason });
@@ -979,13 +983,21 @@ impl AppService {
         Ok(())
     }
 
-    /// Close the producer without waiting for disk I/O.
+    /// Close the producer without waiting for disk I/O. Terminal logs retain
+    /// the ready transport tail at the moment Stop is pressed.
     pub fn stop_recording(&mut self, id: DeviceId) -> std::io::Result<()> {
         let writer = self
             .recordings
             .get_mut(&id)
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no recording"))?;
-        writer.stop();
+        if writer.mark_terminal_stop(Instant::now()) {
+            for event in self.devices.drain_ready_snapshot(id) {
+                self.handle_device_event(id, event);
+            }
+        }
+        if let Some(writer) = self.recordings.get_mut(&id) {
+            writer.stop();
+        }
         Ok(())
     }
 

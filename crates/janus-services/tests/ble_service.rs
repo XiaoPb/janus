@@ -682,6 +682,12 @@ fn ble_terminal_recording_saves_exact_bytes_text_and_notify_route() {
     send.send(b"alpha".to_vec()).unwrap();
     send.send(b"42\n".to_vec()).unwrap();
     wait_rx(&mut app, 8);
+    let ready = app.wakeups();
+    while ready.try_recv().is_ok() {}
+    // Wait for arrival at L0 but deliberately skip app.pump(): clicking Stop
+    // must still include this ready notification in the recorded segment.
+    send.send(b"tail\n".to_vec()).unwrap();
+    ready.recv_timeout(WAIT).unwrap();
     app.stop_recording(id).unwrap();
     let deadline = Instant::now() + WAIT;
     loop {
@@ -696,7 +702,7 @@ fn ble_terminal_recording_saves_exact_bytes_text_and_notify_route() {
     }
     assert_eq!(
         std::fs::read(prefix.with_extension("dat")).unwrap(),
-        b"alpha42\n"
+        b"alpha42\ntail\n"
     );
     let text = std::fs::read_to_string(prefix.with_extension("log")).unwrap();
     assert!(
@@ -716,7 +722,7 @@ fn ble_terminal_recording_saves_exact_bytes_text_and_notify_route() {
             .skip(1)
             .filter(|line| line.ends_with(&route))
             .count(),
-        2
+        3
     );
     assert!(prefix.with_extension("idx").is_file());
     app.disconnect(id).unwrap();

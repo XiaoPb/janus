@@ -7,7 +7,7 @@ use std::{
     path::Path,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
@@ -24,15 +24,26 @@ pub enum RecordingStatus {
 }
 
 const CAPACITY: usize = 256;
+// MQTT remaining length includes a two-byte topic length plus topic and payload.
+const MQTT_LIMIT: usize = 1024 * 1024;
+const MQTT_BUDGET: usize = CAPACITY * MAX_PACKET;
 const MAX_PACKET: usize = 64 * 1024;
 
 #[derive(Default)]
 struct Progress {
+    mqtt_bytes: AtomicUsize,
     opened: AtomicBool,
     error: OnceLock<String>,
 }
 
+struct Reservation(Arc<Progress>, usize);
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.0.mqtt_bytes.fetch_sub(self.1, Ordering::Relaxed);
+    }
+}
 struct Capture {
+    reservation: Option<Reservation>,
     packet: DataPacket,
     message: Option<(String, bool)>,
     gatt: Option<(u128, u128)>,
@@ -54,6 +65,7 @@ fn ascii_payload(bytes: &[u8]) -> String {
 
 pub(crate) struct Recorder {
     since: Option<Instant>,
+    until: Option<Instant>,
     queue: Option<SyncSender<Capture>>,
     progress: Arc<Progress>,
     worker: Option<JoinHandle<()>>,
@@ -101,6 +113,7 @@ impl Recorder {
                 packet,
                 message,
                 gatt,
+                reservation: _reservation,
             } in rx
             {
                 ms = ms.max(
@@ -234,6 +247,7 @@ impl Recorder {
         Ok(Self {
             queue: Some(queue),
             since: None,
+            until: None,
             worker: Some(worker),
             progress,
         })
@@ -261,6 +275,16 @@ impl Recorder {
             RecordingStatus::Starting
         }
     }
+    pub(crate) fn mark_terminal_stop(&mut self, until: Instant) -> bool {
+        if self.since.is_none() || self.queue.is_none() {
+            return false;
+        }
+        self.until.get_or_insert(until);
+        true
+    }
+    fn outside_segment(&self, at: Instant) -> bool {
+        self.since.is_some_and(|start| at < start) || self.until.is_some_and(|end| at > end)
+    }
     pub fn stop(&mut self) {
         self.queue.take();
     }
@@ -281,6 +305,7 @@ impl Recorder {
             return;
         }
         self.enqueue(Capture {
+            reservation: None,
             packet: packet.clone(),
             message: None,
             gatt,
@@ -290,10 +315,36 @@ impl Recorder {
         let crate::Route::Topic(topic) = &packet.route else {
             return;
         };
-        if self.queue.is_none() {
+        if self.queue.is_none() || self.outside_segment(packet.timestamp) {
             return;
         }
+        let reservation = if self.since.is_some() {
+            let size = packet
+                .payload
+                .len()
+                .saturating_add(topic.len())
+                .saturating_add(2);
+            if size > MQTT_LIMIT {
+                self.interrupt("recording exceeds MQTT message limit".into());
+                return;
+            }
+            if self
+                .progress
+                .mqtt_bytes
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    (used + size <= MQTT_BUDGET).then_some(used + size)
+                })
+                .is_err()
+            {
+                self.interrupt("recording queue byte limit reached".into());
+                return;
+            }
+            Some(Reservation(self.progress.clone(), size))
+        } else {
+            None
+        };
         self.enqueue(Capture {
+            reservation,
             packet: DataPacket {
                 timestamp: packet.timestamp,
                 direction: packet.direction,
@@ -305,13 +356,10 @@ impl Recorder {
     }
     fn enqueue(&mut self, capture: Capture) {
         let Some(queue) = &self.queue else { return };
-        if self
-            .since
-            .is_some_and(|start| capture.packet.timestamp < start)
-        {
+        if self.outside_segment(capture.packet.timestamp) {
             return;
         }
-        if capture.packet.payload.len() > MAX_PACKET {
+        if capture.reservation.is_none() && capture.packet.payload.len() > MAX_PACKET {
             self.interrupt("recording packet exceeds 64 KiB".into());
             return;
         }
@@ -336,6 +384,40 @@ impl Drop for Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn flat_mqtt_accepts_transport_limit_and_bounds_queued_bytes() {
+        let (release, gate) = mpsc::channel();
+        let mut recorder = Recorder::spawn(CAPACITY, move |rx, _| {
+            gate.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            assert_eq!(rx.into_iter().count(), MQTT_BUDGET / MQTT_LIMIT);
+            Ok(())
+        })
+        .unwrap();
+        recorder.since = Some(Instant::now());
+        let msg = crate::Packet {
+            timestamp: Instant::now(),
+            direction: Direction::Rx,
+            route: crate::Route::Topic("a".into()),
+            boundary: crate::Boundary::Message,
+            payload: vec![42; MQTT_LIMIT - 3].into(),
+            retain: false,
+        };
+        for _ in 0..MQTT_BUDGET / MQTT_LIMIT {
+            recorder.offer_message(&msg);
+        }
+        let progress = recorder.progress.clone();
+        assert_eq!(progress.mqtt_bytes.load(Ordering::Relaxed), MQTT_BUDGET);
+        assert!(progress.error.get().is_none());
+        recorder.offer_message(&msg);
+        assert!(
+            matches!(recorder.status(),RecordingStatus::Failed(reason) if reason.contains("byte limit"))
+        );
+        release.send(()).unwrap();
+        drop(recorder);
+        assert_eq!(progress.mqtt_bytes.load(Ordering::Relaxed), 0);
+    }
+
     #[test]
     fn flat_capture_excludes_queued_packets_before_start_and_never_reuses_a_prefix() {
         use std::fs;
@@ -363,7 +445,12 @@ mod tests {
         packet.timestamp = start;
         packet.payload = b"ok\r\n\0\xff".to_vec();
         rec.offer(&packet);
+        assert!(rec.mark_terminal_stop(start));
+        assert!(rec.mark_terminal_stop(start + std::time::Duration::from_secs(1)));
+        packet.timestamp = start + std::time::Duration::from_millis(1);
+        rec.offer(&packet);
         rec.stop();
+        assert!(!rec.mark_terminal_stop(start));
         drop(rec);
         assert_eq!(
             fs::read(path.with_extension("dat")).unwrap(),

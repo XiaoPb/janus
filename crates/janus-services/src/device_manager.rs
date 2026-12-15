@@ -210,11 +210,25 @@ impl SessionManager {
     }
 
     pub fn drain(&mut self, id: DeviceId) -> Vec<DeviceEvent> {
+        self.drain_limit(id, EVENT_BUDGET)
+    }
+
+    /// Capture the current bounded queue watermark. New events arriving while
+    /// draining stay queued for the ordinary fair dispatcher.
+    pub(crate) fn drain_ready_snapshot(&mut self, id: DeviceId) -> Vec<DeviceEvent> {
+        let available = self
+            .devices
+            .get(&id)
+            .map_or(0, |h| h.startup.len().saturating_add(h.events.len()));
+        self.drain_limit(id, available)
+    }
+
+    fn drain_limit(&mut self, id: DeviceId, limit: usize) -> Vec<DeviceEvent> {
         let Some(handle) = self.devices.get_mut(&id) else {
             return vec![];
         };
         let mut out = Vec::new();
-        for _ in 0..EVENT_BUDGET {
+        for _ in 0..limit {
             let Some(event) = handle
                 .startup
                 .pop_front()
