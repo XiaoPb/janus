@@ -150,6 +150,11 @@ impl Transactions {
         }
     }
     pub(in crate::app_service) fn before_external(&mut self) -> Result<(), Error> {
+        self.check_external()?;
+        self.serial += 1;
+        Ok(())
+    }
+    pub(in crate::app_service) fn check_external(&self) -> Result<(), Error> {
         if self.factory_active
             || self.blocked
                 && self
@@ -167,7 +172,6 @@ impl Transactions {
         {
             return Err(denied());
         }
-        self.serial += 1;
         Ok(())
     }
     pub(in crate::app_service) fn busy(&self) -> bool {
@@ -693,6 +697,32 @@ mod protocol_transaction {
     }
     fn wire(kind: u8) -> Vec<u8> {
         janus_protocols::gh3220::encode_command(0x19, &[kind, 1, 42]).unwrap()
+    }
+    #[test]
+    fn automation_and_protocol_transactions_exclude_each_other_before_submission() {
+        let (mut app, b, mut peer) = connect("gh-uprotocol");
+        let key = app.session_key(b.device_id).unwrap();
+        let start = |app: &mut AppService| {
+            app.automation_start(
+                key,
+                crate::SendRequest::bytes(b"never sent".to_vec()),
+                Duration::from_millis(100),
+                Some(1),
+                true,
+                Instant::now(),
+            )
+        };
+        let ticket = version(&mut app, b);
+        let run = start(&mut app).unwrap();
+        assert!(app.submit_typed(ticket).is_err());
+        assert_eq!(app.devices_stats(b.device_id).unwrap().1, 0);
+        assert!(app.automation_stop(key, run, Instant::now()));
+        let ticket = version(&mut app, b);
+        app.submit_typed(ticket.clone()).unwrap();
+        assert!(start(&mut app).is_err());
+        let mut wire = [0; 6];
+        peer.read_exact(&mut wire).unwrap();
+        assert_eq!(wire, ticket.bytes());
     }
     #[test]
     fn tx_and_notifications_are_not_ack_and_invalid_previews_never_transmit() {

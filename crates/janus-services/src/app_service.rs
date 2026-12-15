@@ -740,6 +740,11 @@ impl AppService {
     }
 
     pub(crate) fn automation_ready(&self, key: crate::SessionKey) -> bool {
+        if let Some(Connection::Hardware { stream, .. }) = self.connections.get(&key.session_id)
+            && stream.history.transactions.check_external().is_err()
+        {
+            return false;
+        }
         #[cfg(feature = "ble-native")]
         if self.devices.ble_session(key).is_some_and(|s| s.gatt_busy()) {
             return false;
