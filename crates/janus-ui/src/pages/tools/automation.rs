@@ -4,7 +4,8 @@ use crate::pages::choice::select;
 use crate::ui::grid::{Columns, Grid};
 use gpui_kit::component::{checkbox::Checkbox, input::NumberInput};
 use janus_services::automation_plans::{
-    Command, Library, Matcher, ReplyRule, Rule, Sequence, Step, compile_sequence,
+    Command, DeviceBinding, DeviceIdentity, Library, Matcher, ReplyRule, Rule, Sequence, Step,
+    compile_sequence,
 };
 use janus_services::{
     AppService, Route as Wire, SendRequest, SessionKey, automation::AutomationState as State,
@@ -146,7 +147,7 @@ impl JanusApp {
         self.toolbox.open(Automation, 0, w, cx);
         let ws = self.toolbox.automation.as_mut().unwrap();
         if ws.key != Some(key)
-            && !ws.dirty
+            && !ws.has_draft(cx)
             && !ws
                 .key
                 .and_then(|k| self.service.automation_snapshot(k))
@@ -170,7 +171,10 @@ pub(super) struct Workspace {
     dirty: bool,
     library: Library,
     import: Option<(Library, usize)>,
-    pending_example: Option<usize>,
+    builtin: Option<usize>,
+    picked: Option<(usize, String)>,
+    payload_source: Option<(usize, String)>,
+    sequence_sources: Vec<(usize, String)>,
     file: Option<PathBuf>,
     steps: Vec<Step>,
     selected: Option<usize>,
@@ -183,11 +187,15 @@ impl Workspace {
         Self::init(w, cx, path())
     }
     fn init(w: &mut Window, cx: &mut Ctx<'_>, file: Option<PathBuf>) -> Self {
-        let f = ["", "1000", "0", "", "", "", "", "1000", "0", "0", "", ""].map(|v| {
+        let defaults = ["", "1000", "0", "", "", "", "", "1000", "0", "0", "", ""];
+        let f = std::array::from_fn(|i| {
+            let v = defaults[i];
             let e = cx.new(|cx| InputState::new(w, cx).default_value(v));
-            cx.subscribe_in(&e, w, |app, _, ev: &InputEvent, _, cx| {
+            cx.subscribe_in(&e, w, move |app, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
-                    if let Some(ws) = app.toolbox.automation.as_mut() {
+                    if i != QUERY
+                        && let Some(ws) = app.toolbox.automation.as_mut()
+                    {
                         ws.dirty = true;
                         ws.preview = None;
                         ws.notice = None;
@@ -229,7 +237,10 @@ impl Workspace {
             immediate: false,
             dirty: false,
             import: None,
-            pending_example: None,
+            builtin: None,
+            picked: None,
+            payload_source: None,
+            sequence_sources: Vec::new(),
             library: lib.ok().flatten().unwrap_or_default(),
             file,
             steps: vec![],
@@ -238,6 +249,9 @@ impl Workspace {
             preview: None,
             lua: lua::Editor::new(w, cx),
         }
+    }
+    fn has_draft(&self, cx: &App) -> bool {
+        self.dirty || self.lua.is_dirty(&self.library, cx)
     }
     fn val(&self, i: usize, cx: &App) -> String {
         self.f[i].read(cx).value().to_string()
@@ -337,6 +351,58 @@ impl Workspace {
             }
         }
     }
+    fn load_item(&mut self, kind: usize, i: usize, w: &mut Window, cx: &mut Ctx<'_>) {
+        self.picked = self
+            .library
+            .item_id(kind, i)
+            .map(|id| (kind, id.to_owned()));
+        if kind == 0 || kind == 2 {
+            self.payload_source = self.picked.clone();
+        }
+        if kind == 1 {
+            self.sequence_sources = self.picked.iter().cloned().collect();
+        }
+        match kind {
+            0 => self.load_cmd(self.library.commands[i].clone(), w, cx),
+            1 => {
+                let s = self.library.sequences[i].clone();
+                self.section = 1;
+                self.steps = s.steps;
+                self.selected = None;
+                self.dirty = true;
+                for (k, v) in [(SEQ, s.name), (GROUP, s.group)] {
+                    self.f[k].update(cx, |s, cx| s.set_value(v, w, cx));
+                }
+            }
+            3 => self.lua.load(self.library.scripts[i].clone(), w, cx),
+            _ => {
+                let r = self.library.rules[i].clone();
+                self.load_cmd(
+                    Command {
+                        name: r.name,
+                        group: r.group,
+                        format: "HEX".into(),
+                        body: bytes(&r.reply),
+                        ..Default::default()
+                    },
+                    w,
+                    cx,
+                );
+                self.choice[4] = MATCH
+                    .iter()
+                    .position(|s| s.eq_ignore_ascii_case(&r.mode))
+                    .unwrap_or(0);
+                for (k, v) in [
+                    (PATTERN, r.pattern),
+                    (TIME, r.delay_ms.to_string()),
+                    (COOL, r.cooldown_ms.to_string()),
+                    (LIMIT, r.max_hits.to_string()),
+                ] {
+                    self.f[k].update(cx, |s, cx| s.set_value(v, w, cx));
+                }
+            }
+        }
+    }
     fn edit(&mut self, act: &str, w: &mut Window, cx: &mut Ctx<'_>) -> Result<(), ()> {
         let c = self.command(cx);
         let mut lib = self.library.clone();
@@ -370,6 +436,12 @@ impl Workspace {
                     return Err(());
                 }
                 payload()?;
+                let mark = lib
+                    .commands
+                    .iter()
+                    .find(|e| e.name == c.name && e.group == c.group)
+                    .map(|e| e.id.clone())
+                    .unwrap_or_else(id);
                 if let Some(old) = lib
                     .commands
                     .iter_mut()
@@ -378,16 +450,20 @@ impl Workspace {
                     *old = Command {
                         id: old.id.clone(),
                         revision: old.revision.saturating_add(1),
+                        binding: old.binding.clone(),
                         ..c
                     };
                 } else {
                     lib.commands.push(Command {
-                        id: id(),
+                        id: mark.clone(),
                         revision: 1,
                         ..c
                     });
                 }
-                self.save(lib);
+                if self.save(lib) {
+                    self.picked = Some((0, mark.clone()));
+                    self.payload_source = Some((0, mark));
+                }
             }
             "rule" => {
                 if c.name.is_empty() {
@@ -405,6 +481,7 @@ impl Workspace {
                     delay_ms: self.num(TIME, cx)?,
                     cooldown_ms: self.num(COOL, cx)?,
                     max_hits: self.num(LIMIT, cx)?,
+                    binding: None,
                 };
                 if let Some(old) = lib
                     .rules
@@ -413,6 +490,7 @@ impl Workspace {
                 {
                     r.id = old.id.clone();
                     r.enabled = old.enabled;
+                    r.binding = old.binding.clone();
                     r.revision = old.revision.saturating_add(1);
                     *old = r;
                 } else {
@@ -426,6 +504,12 @@ impl Workspace {
                     return Err(());
                 }
                 compile_sequence(&self.steps).map_err(|_| ())?;
+                let mark = lib
+                    .sequences
+                    .iter()
+                    .find(|e| e.name == name && e.group == c.group)
+                    .map(|e| e.id.clone())
+                    .unwrap_or_else(id);
                 if let Some(old) = lib
                     .sequences
                     .iter_mut()
@@ -435,17 +519,22 @@ impl Workspace {
                     old.revision = old.revision.saturating_add(1);
                 } else {
                     lib.sequences.push(Sequence {
-                        id: id(),
+                        id: mark.clone(),
                         revision: 1,
                         group: c.group,
                         name,
                         steps: self.steps.clone(),
+                        binding: None,
                     });
                 }
-                self.save(lib);
+                if self.save(lib) {
+                    self.picked = Some((1, mark.clone()));
+                    self.sequence_sources = vec![(1, mark)];
+                }
             }
             "clear" => {
                 self.steps.clear();
+                self.sequence_sources.clear();
                 self.selected = None;
                 self.dirty = true;
             }
@@ -467,6 +556,7 @@ impl Workspace {
                 }
                 compile_sequence(&list).map_err(|_| ())?;
                 self.steps = list;
+                self.sequence_sources = self.payload_source.iter().cloned().collect();
                 self.selected = None;
                 self.section = 1;
                 self.dirty = true;
@@ -501,6 +591,12 @@ impl Workspace {
                         total: self.num(COUNT, cx)?.try_into().map_err(|_| ())?,
                     },
                 };
+                if act == "send"
+                    && let Some(owner) = &self.payload_source
+                    && !self.sequence_sources.contains(owner)
+                {
+                    self.sequence_sources.push(owner.clone());
+                }
                 if replacing {
                     self.steps[self.selected.take().ok_or(())?] = step;
                 } else {
@@ -510,6 +606,8 @@ impl Workspace {
                 self.dirty = true;
             }
             "new" => {
+                self.picked = None;
+                self.payload_source = None;
                 self.load_cmd(Command::default(), w, cx);
                 self.dirty = false;
             }
@@ -580,6 +678,37 @@ fn run(app: &mut JanusApp, once: bool, cx: &App) -> Result<(), ()> {
         let route = req.route.clone();
         (req, route)
     };
+    let validation_rx = scoped_routes(&app.devices_ui, key, ws.rx.as_ref(), cx)
+        .map_or_else(|| rx.clone(), |(_, rx)| rx);
+    let validate = |b| {
+        app.service
+            .automation_validate_device_binding(key, &req.route, &validation_rx, b)
+            .is_ok()
+    };
+    let sources: &[(usize, String)] = if once || ws.section == 0 {
+        ws.payload_source.as_slice()
+    } else if ws.section == 1 {
+        &ws.sequence_sources
+    } else {
+        &[]
+    };
+    if !source_bindings_match(&ws.library, sources, validate) {
+        return Err(());
+    }
+    let scoped_rules = ws
+        .library
+        .rules
+        .iter()
+        .filter(|r| {
+            r.enabled
+                && validate(r.binding.as_ref())
+                && ws
+                    .picked
+                    .as_ref()
+                    .is_none_or(|(kind, id)| *kind != 2 || r.id == *id)
+        })
+        .map(ReplyRule::from)
+        .collect::<Vec<_>>();
     let now = Instant::now();
     let result = if once {
         let data = ws.command(cx).compile().map_err(|_| ())?;
@@ -602,16 +731,9 @@ fn run(app: &mut JanusApp, once: bool, cx: &App) -> Result<(), ()> {
             1 => app
                 .service
                 .automation_sequence(key, req, rx, &ws.steps, now),
-            2 => {
-                let rules = ws
-                    .library
-                    .rules
-                    .iter()
-                    .filter(|r| r.enabled)
-                    .map(ReplyRule::from)
-                    .collect::<Vec<_>>();
-                app.service.automation_reply(key, req, rx, &rules, now)
-            }
+            2 => app
+                .service
+                .automation_reply(key, req, rx, &scoped_rules, now),
             _ => return Err(()),
         }
     };
@@ -632,7 +754,7 @@ fn start_button(once: bool, disabled: bool, en: bool, cx: &mut Ctx<'_>) -> Butto
             cx.notify()
         }))
 }
-fn toolbar(ctx: &PageContext<'_>, ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> (Div, Div) {
+fn toolbar(ctx: &PageContext<'_>, ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> (Div, Div, Div) {
     let devices = crate::Route::ALL
         .into_iter()
         .filter(|x| x.is_device())
@@ -694,7 +816,12 @@ fn toolbar(ctx: &PageContext<'_>, ws: &Workspace, en: bool, cx: &mut Ctx<'_>) ->
             );
         }
     }
-    let mut buttons = line().justify_end();
+    let mut buttons = div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(space::SM))
+        .justify_end();
     let snap = ws
         .key
         .and_then(|k| Some((k, ctx.service.automation_snapshot(k)?)))
@@ -746,7 +873,7 @@ fn toolbar(ctx: &PageContext<'_>, ws: &Workspace, en: bool, cx: &mut Ctx<'_>) ->
         };
         buttons = buttons.child(start_button(false, routes.is_none() || unavailable, en, cx));
     }
-    (selector, row.child(buttons))
+    (selector, row, buttons)
 }
 
 fn directory(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
@@ -793,45 +920,8 @@ fn directory(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
                     let ws = app.toolbox.automation.as_mut().unwrap();
                     ws.preview = None;
                     ws.notice = None;
-                    match kind {
-                        0 => ws.load_cmd(ws.library.commands[i].clone(), w, cx),
-                        1 => {
-                            let s = ws.library.sequences[i].clone();
-                            ws.section = 1;
-                            ws.steps = s.steps;
-                            ws.selected = None;
-                            ws.dirty = true;
-                            for (k, v) in [(SEQ, s.name), (GROUP, s.group)] {
-                                ws.f[k].update(cx, |s, cx| s.set_value(v, w, cx));
-                            }
-                        }
-                        _ => {
-                            let r = ws.library.rules[i].clone();
-                            ws.load_cmd(
-                                Command {
-                                    name: r.name,
-                                    group: r.group,
-                                    format: "HEX".into(),
-                                    body: bytes(&r.reply),
-                                    ..Default::default()
-                                },
-                                w,
-                                cx,
-                            );
-                            ws.choice[4] = MATCH
-                                .iter()
-                                .position(|s| s.eq_ignore_ascii_case(&r.mode))
-                                .unwrap_or(0);
-                            for (k, v) in [
-                                (PATTERN, r.pattern),
-                                (TIME, r.delay_ms.to_string()),
-                                (COOL, r.cooldown_ms.to_string()),
-                                (LIMIT, r.max_hits.to_string()),
-                            ] {
-                                ws.f[k].update(cx, |s, cx| s.set_value(v, w, cx));
-                            }
-                        }
-                    }
+                    ws.load_item(kind, i, w, cx);
+                    ws.dirty = false;
                     cx.notify()
                 })),
         );
@@ -849,7 +939,10 @@ fn directory(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
                     })),
             );
         }
-        d = d.child(row.child(moves(kind, i, en, cx)));
+        d = d.child(
+            row.child(binding_buttons(ws, kind, i, en, cx))
+                .child(moves(kind, i, en, cx)),
+        );
     }
     d
 }
@@ -969,95 +1062,56 @@ fn sequence(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
             .child(action("seq", tr(en, "保存序列", "Save sequence"), cx)),
     )
 }
-fn example(ws: &mut Workspace, which: usize, w: &mut Window, cx: &mut Ctx<'_>) {
-    let (name, body, eol) = match which {
-        0 => ("AT", "AT", "CRLF"),
-        1 => ("AT+GMR", "AT+GMR", "CRLF"),
-        2 => ("*IDN?", "*IDN?", "LF"),
-        _ => ("PING/PONG", "PONG", "LF"),
+const BUILTIN: &[(&str, &str)] = &[
+    (
+        "commands.json",
+        include_str!("../../../../janus-tools/assets/automation/commands.json"),
+    ),
+    (
+        "reply-rules.json",
+        include_str!("../../../../janus-tools/assets/automation/reply-rules.json"),
+    ),
+    (
+        "preview-ping.lua",
+        include_str!("../../../../janus-tools/assets/automation/preview-ping.lua"),
+    ),
+    (
+        "preview-parameters.lua",
+        include_str!("../../../../janus-tools/assets/automation/preview-parameters.lua"),
+    ),
+    (
+        "preview-binary.lua",
+        include_str!("../../../../janus-tools/assets/automation/preview-binary.lua"),
+    ),
+];
+fn builtins(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
+    let choices: &[usize] = match ws.section {
+        0 | 1 => &[0],
+        2 => &[1],
+        _ => &[2, 3, 4],
     };
-    ws.load_cmd(
-        Command {
-            name: name.into(),
-            body: body.into(),
-            eol: eol.into(),
-            ..Default::default()
+    let label = tr(en, "内置文件", "Built-in files");
+    let selected = ws.builtin.filter(|i| choices.contains(i));
+    let row = line().child(select(
+        "auto-builtin",
+        label,
+        label,
+        Some(selected),
+        std::iter::once((None, tr(en, "无", "None").into()))
+            .chain(choices.iter().map(|i| (Some(*i), BUILTIN[*i].0.into())))
+            .collect(),
+        |app, item, _, cx| {
+            app.toolbox.automation.as_mut().unwrap().builtin = item;
+            cx.notify()
         },
-        w,
         cx,
-    );
-    if ws.section == 2 {
-        ws.choice[4] = 0;
-        for (i, value) in [
-            (PATTERN, "PING"),
-            (SAMPLE, "PING"),
-            (TIME, "0"),
-            (COOL, "1000"),
-            (LIMIT, "1"),
-        ] {
-            ws.f[i].update(cx, |f, cx| f.set_value(value, w, cx));
-        }
-    }
-    ws.preview = None;
-    ws.notice = None;
-}
-fn examples(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
-    let section = ws.section;
-    let mut row = line();
-    let examples: &[(usize, &str)] = match section {
-        0 => &[(0, "AT")],
-        1 => &[(0, "AT"), (1, "AT+GMR"), (2, "*IDN?")],
-        2 => &[(3, "PING/PONG")],
-        _ => &[(4, "PING/PONG")],
-    };
-    if let Some(i) = ws.pending_example {
-        return row
-            .child(
-                regular_button(Button::new("auto-example-cancel"))
-                    .outline()
-                    .label(tr(en, "取消", "Cancel"))
-                    .on_click(cx.listener(|app, _, _, cx| {
-                        app.toolbox.automation.as_mut().unwrap().pending_example = None;
-                        cx.notify()
-                    })),
-            )
-            .child(
-                regular_button(Button::new("auto-example-replace"))
-                    .outline()
-                    .label(tr(en, "替换草稿", "Replace draft"))
-                    .on_click(cx.listener(move |app, _, w, cx| {
-                        let ws = app.toolbox.automation.as_mut().unwrap();
-                        ws.pending_example = None;
-                        apply_example(ws, i, w, cx);
-                        cx.notify()
-                    })),
-            );
-    }
-    for &(i, label) in examples {
-        row = row.child(
-            regular_button(Button::new(("auto-example", i)))
-                .outline()
-                .label(label)
-                .tooltip(tr(en, "载入示例草稿", "Load example draft"))
-                .on_click(cx.listener(move |app, _, w, cx| {
-                    let ws = app.toolbox.automation.as_mut().unwrap();
-                    if ws.dirty || (i == 4 && lua::has_draft(&ws.lua, cx)) {
-                        ws.pending_example = Some(i);
-                    } else {
-                        apply_example(ws, i, w, cx);
-                    }
-                    cx.notify()
-                })),
-        );
-    }
-    row
-}
-fn apply_example(ws: &mut Workspace, i: usize, w: &mut Window, cx: &mut Ctx<'_>) {
-    if i == 4 {
-        lua::example(&mut ws.lua, w, cx);
-        ws.dirty = true;
+    ));
+    if let Some(i) = selected {
+        col()
+            .child(row)
+            .child(div().whitespace_normal().child(BUILTIN[i].1))
     } else {
-        example(ws, i, w, cx);
+        row
     }
 }
 pub(super) fn view(ctx: &PageContext<'_>, area: f32, t: Tokens, en: bool, cx: &mut Ctx<'_>) -> Div {
@@ -1100,14 +1154,19 @@ pub(super) fn view(ctx: &PageContext<'_>, area: f32, t: Tokens, en: bool, cx: &m
             .on_click(cx.listener(move |app, _, _, cx| {
                 let ws = app.toolbox.automation.as_mut().unwrap();
                 ws.section = i;
-                ws.pending_example = None;
+
                 ws.notice = None;
                 ws.preview = None;
                 cx.notify()
             })),
         );
     }
-    let (target, top) = toolbar(ctx, ws, en, cx);
+    let (target, top, buttons) = toolbar(ctx, ws, en, cx);
+    let buttons = if ws.section == 3 {
+        buttons.child(lua::run_button(ws, en, cx))
+    } else {
+        buttons
+    };
     let page = col().size_full().min_h_0().child(
         div()
             .min_w_0()
@@ -1115,7 +1174,9 @@ pub(super) fn view(ctx: &PageContext<'_>, area: f32, t: Tokens, en: bool, cx: &m
             .items_center()
             .gap(px(space::SM))
             .child(target)
-            .child(nav),
+            .child(nav)
+            .child(div().flex_1())
+            .child(buttons),
     );
     let layout = |content: Div| {
         page.child(
@@ -1130,11 +1191,11 @@ pub(super) fn view(ctx: &PageContext<'_>, area: f32, t: Tokens, en: bool, cx: &m
     if ws.section == 3 {
         return layout(
             col()
-                .child(examples(ws, en, cx))
+                .child(builtins(ws, en, cx))
                 .child(lua::view(ctx, area, t, en, cx)),
         );
     }
-    let mut body = col().child(examples(ws, en, cx));
+    let mut body = col().child(builtins(ws, en, cx));
     if ws.section != 0 {
         body = body.child(
             line()
@@ -1247,8 +1308,289 @@ pub(super) fn view(ctx: &PageContext<'_>, area: f32, t: Tokens, en: bool, cx: &m
     }
 }
 
+trait LibraryItems {
+    fn item_id(&self, k: usize, i: usize) -> Option<&str>;
+    fn entries(&self, k: usize) -> Vec<(&str, &str, Option<&DeviceBinding>)>;
+}
+impl LibraryItems for Library {
+    fn item_id(&self, k: usize, i: usize) -> Option<&str> {
+        self.entries(k).get(i).map(|e| e.0)
+    }
+    fn entries(&self, k: usize) -> Vec<(&str, &str, Option<&DeviceBinding>)> {
+        macro_rules! get {
+            ($v:ident) => {
+                self.$v
+                    .iter()
+                    .map(|x| (x.id.as_str(), x.name.as_str(), x.binding.as_ref()))
+                    .collect()
+            };
+        }
+        match k {
+            0 => get!(commands),
+            1 => get!(sequences),
+            2 => get!(rules),
+            _ => get!(scripts),
+        }
+    }
+}
+fn source_bindings_match(
+    lib: &Library,
+    sources: &[(usize, String)],
+    valid: impl Fn(Option<&DeviceBinding>) -> bool,
+) -> bool {
+    sources
+        .iter()
+        .all(|(kind, id)| lib.entries(*kind).iter().any(|e| e.0 == id && valid(e.2)))
+}
+fn scoped_routes(
+    devices: &crate::pages::connect::DeviceWorkspace,
+    key: SessionKey,
+    rx: Option<&Wire>,
+    cx: &App,
+) -> Option<(SendRequest, Wire)> {
+    let (tx, available) = devices.automation_routes(key, cx)?;
+    let rx =
+        chosen_rx(rx, &available).or_else(|| available.is_empty().then(|| tx.route.clone()))?;
+    Some((tx, rx))
+}
+impl JanusApp {
+    pub(crate) fn automation_lua_available(&self) -> bool {
+        lua::available()
+    }
+    pub(crate) fn automation_items(
+        &self,
+        id: u64,
+        epoch: u64,
+        cx: &App,
+    ) -> Vec<(usize, String, String)> {
+        let Some(key) = self.service.session_key(id).filter(|k| k.epoch == epoch) else {
+            return vec![];
+        };
+        let Ok(lib) = path()
+            .ok_or(())
+            .and_then(|p| Library::load(&p).map_err(|_| ()))
+        else {
+            return vec![];
+        };
+        let Some((tx, rx)) = self.devices_ui.automation_routes(key, cx) else {
+            return vec![];
+        };
+        let mut results = Vec::new();
+        for k in 0..4 {
+            if k == 3 && !lua::available() {
+                continue;
+            }
+            let mut entries = lib.entries(k);
+            if k == 3 {
+                entries = lib
+                    .scripts
+                    .iter()
+                    .filter(|s| {
+                        !s.archived
+                            && !lib
+                                .scripts
+                                .iter()
+                                .any(|other| other.id == s.id && other.revision > s.revision)
+                    })
+                    .map(|s| (s.id.as_str(), s.name.as_str(), s.binding.as_ref()))
+                    .collect();
+            }
+            for (id, name, binding) in entries {
+                if rx.iter().any(|rx| {
+                    self.service
+                        .automation_validate_device_binding(key, &tx.route, rx, binding)
+                        .is_ok()
+                }) {
+                    results.push((k, format!("{k}:{id}"), name.into()));
+                    if k == 0 {
+                        results.push((1, format!("{k}:{id}"), name.into()));
+                    }
+                }
+            }
+        }
+        results
+    }
+    pub(crate) fn open_automation_item(
+        &mut self,
+        id: u64,
+        epoch: u64,
+        section: usize,
+        item_id: &str,
+        w: &mut Window,
+        cx: &mut Ctx<'_>,
+    ) -> bool {
+        if !self
+            .automation_items(id, epoch, cx)
+            .iter()
+            .any(|(i, item, _)| *i == section && item == item_id)
+        {
+            return false;
+        }
+        self.open_automation(id, epoch, w, cx);
+        let ws = self.toolbox.automation.as_mut().unwrap();
+        if ws.key.map(|k| (k.session_id, k.epoch)) != Some((id, epoch)) || ws.has_draft(cx) {
+            ws.notice = Some(if ws.has_draft(cx) {
+                ("请先保存草稿", "Save the draft first")
+            } else {
+                ("会话不可用", "Session unavailable")
+            });
+            cx.notify();
+            return false;
+        }
+        let Some((k, id)) = item_id.split_once(':') else {
+            return false;
+        };
+        let Ok(k) = k.parse::<usize>() else {
+            return false;
+        };
+        let i = if k == 3 {
+            ws.library
+                .scripts
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.id == id && !s.archived)
+                .max_by_key(|(_, s)| s.revision)
+                .map(|(i, _)| i)
+        } else {
+            ws.library.entries(k).iter().position(|x| x.0 == id)
+        };
+        let Some(i) = i else {
+            return false;
+        };
+        let key = ws.key.unwrap();
+        let Some((tx, candidates)) = self.devices_ui.automation_routes(key, cx) else {
+            return false;
+        };
+        let binding = ws.library.entries(k)[i].2;
+        let Some(rx) = candidates.into_iter().find(|rx| {
+            self.service
+                .automation_validate_device_binding(key, &tx.route, rx, binding)
+                .is_ok()
+        }) else {
+            return false;
+        };
+        ws.rx = Some(rx);
+        ws.load_item(k, i, w, cx);
+        ws.section = section;
+        ws.dirty = false;
+        cx.notify();
+        true
+    }
+}
+fn binding_buttons(ws: &Workspace, k: usize, i: usize, en: bool, cx: &mut Ctx<'_>) -> Div {
+    let Some((id, _, bound)) = ws.library.entries(k).get(i).copied() else {
+        return div();
+    };
+    let id = id.to_owned();
+    let version = (k == 3).then(|| ws.library.scripts[i].revision);
+    let mut buttons = line();
+    if let Some(bound) = bound {
+        let text = match &bound.device {
+            DeviceIdentity::Uart { port } => port,
+            DeviceIdentity::Ble { peer } => peer,
+            DeviceIdentity::Tcp { endpoint } | DeviceIdentity::Mqtt { endpoint, .. } => endpoint,
+        };
+        buttons = buttons.child(div().truncate().child(text.clone()));
+    }
+    for clear in [false, true] {
+        if clear && bound.is_none() {
+            continue;
+        }
+        let label = if clear {
+            tr(en, "解绑", "Unbind")
+        } else {
+            tr(en, "绑定当前设备", "Bind device")
+        };
+        let id = id.clone();
+        buttons = buttons.child(
+            regular_button(Button::new(format!("auto-device-binding-{k}-{i}-{clear}")))
+                .outline()
+                .label(label)
+                .disabled(!clear && ws.key.is_none())
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    let ws = app.toolbox.automation.as_ref().unwrap();
+                    let binding = if clear {
+                        Some(None)
+                    } else {
+                        ws.key.and_then(|key| {
+                            let (tx, rx) = scoped_routes(&app.devices_ui, key, ws.rx.as_ref(), cx)?;
+                            app.service
+                                .automation_device_binding(key, &tx.route, &rx)
+                                .ok()
+                                .map(Some)
+                        })
+                    };
+                    let ws = app.toolbox.automation.as_mut().unwrap();
+                    if let Some(binding) = binding {
+                        let mut lib = ws.library.clone();
+                        macro_rules! set {
+                            ($v:ident) => {
+                                if let Some(item) = lib
+                                    .$v
+                                    .iter_mut()
+                                    .filter(|item| {
+                                        item.id == id && version.is_none_or(|v| item.revision == v)
+                                    })
+                                    .max_by_key(|item| item.revision)
+                                {
+                                    item.binding = binding;
+                                } else {
+                                    return;
+                                }
+                            };
+                        }
+                        match k {
+                            0 => set!(commands),
+                            1 => set!(sequences),
+                            2 => set!(rules),
+                            _ => set!(scripts),
+                        }
+                        let dirty = ws.dirty;
+                        ws.save(lib);
+                        ws.dirty = dirty;
+                    } else {
+                        ws.notice = Some(("会话不可用", "Session unavailable"));
+                    }
+                    cx.notify()
+                })),
+        );
+    }
+    buttons
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shared_editor_sources_reject_other_ports_even_for_reply_payload() {
+        use janus_services::automation_plans::{
+            BindingRoute, DeviceBinding, DeviceIdentity, Library, Rule,
+        };
+        let mut library = Library::default();
+        library.rules.push(Rule {
+            id: "reply".into(),
+            binding: Some(DeviceBinding {
+                device: DeviceIdentity::Uart {
+                    port: "COM9".into(),
+                },
+                tx: BindingRoute::Default,
+                rx: BindingRoute::Default,
+            }),
+            ..Default::default()
+        });
+        let shared = [(2, "reply".into())];
+        let valid = |want: &'static str| move |b: Option<&DeviceBinding>| matches!(b.map(|b|&b.device),Some(DeviceIdentity::Uart{port}) if port==want);
+        assert!(super::source_bindings_match(
+            &library,
+            &shared,
+            valid("COM9")
+        ));
+        assert!(!super::source_bindings_match(
+            &library,
+            &shared,
+            valid("COM10")
+        ));
+    }
+
     use super::{Automation, Command, ENCODING, EOL, FORMAT, Hex, SUM, Toolbox, Wire, chosen_rx};
     #[test]
     fn rx_route_never_switches_to_another_subscription() {

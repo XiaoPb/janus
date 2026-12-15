@@ -21,6 +21,7 @@ fn merge(base: &Library, mut incoming: Library, replace: bool) -> Result<(Librar
     macro_rules! merge_group {
         ($collection:ident) => {
             for mut item in incoming.$collection {
+                item.binding = None;
                 let entries = &mut lib.$collection;
                 if item.name.trim().is_empty() {
                     return Err("blank name".into());
@@ -115,6 +116,12 @@ fn export(app: &mut JanusApp, cx: &mut Ctx<'_>) {
     };
     let mut lib = ws.library.clone();
     lib.scripts.clear();
+    lib.commands.iter_mut().for_each(|i| i.binding = None);
+    lib.sequences.iter_mut().for_each(|i| i.binding = None);
+    lib.rules.iter_mut().for_each(|i| {
+        i.binding = None;
+        i.enabled = false;
+    });
     let picker = cx.prompt_for_new_path(Path::new("."), Some("automation.json"));
     cx.spawn(async move |this, cx| {
         let Ok(Ok(Some(mut path))) = picker.await else {
@@ -219,6 +226,28 @@ pub(super) fn controls(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn imported_command_never_adopts_the_source_device() {
+        use janus_services::automation_plans::{BindingRoute, DeviceBinding, DeviceIdentity};
+        let base = Library::default();
+        let mut input = Library::default();
+        input.commands.push(Command {
+            id: "test".into(),
+            name: "AT".into(),
+            body: "AT".into(),
+            binding: Some(DeviceBinding {
+                device: DeviceIdentity::Uart {
+                    port: "COM9".into(),
+                },
+                tx: BindingRoute::Default,
+                rx: BindingRoute::Default,
+            }),
+            ..Default::default()
+        });
+        let (result, _) = merge(&base, input, false).unwrap();
+        assert!(result.commands[0].binding.is_none());
+    }
+
     use super::{Command, Library, merge};
     #[test]
     fn merge_preview_does_not_modify_persisted_commands() {

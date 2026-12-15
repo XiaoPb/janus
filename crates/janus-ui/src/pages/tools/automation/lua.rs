@@ -76,7 +76,20 @@ impl Editor {
             output: vec![],
         }
     }
-    fn load(&mut self, s: Script, w: &mut Window, cx: &mut Context<JanusApp>) {
+    pub(super) fn is_dirty(&self, lib: &Library, cx: &App) -> bool {
+        let n = self.name.read(cx).value();
+        let s = self.source.read(cx).value();
+        if let Some(old) = self.selected.as_ref().and_then(|(id, rev)| {
+            lib.scripts
+                .iter()
+                .find(|x| x.id == *id && x.revision == *rev)
+        }) {
+            old.name.as_str() != n.as_str() || old.source.as_str() != s.as_str()
+        } else {
+            !n.is_empty() || !s.is_empty()
+        }
+    }
+    pub(super) fn load(&mut self, s: Script, w: &mut Window, cx: &mut Context<JanusApp>) {
         self.grant = Grant::default();
         self.output.clear();
         self.command = None;
@@ -222,11 +235,21 @@ fn save(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
     else {
         return;
     };
+    let binding = e
+        .selected
+        .as_ref()
+        .and_then(|(id, rev)| {
+            lib.scripts
+                .iter()
+                .find(|s| s.id == *id && s.revision == *rev)
+        })
+        .and_then(|s| s.binding.clone());
     lib.scripts.push(Script {
         id: id.clone(),
         revision,
         name,
         source,
+        binding,
         ..Default::default()
     });
     if ws.save(lib) {
@@ -330,6 +353,37 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
         let Some((key, (request, rx))) = key.zip(ws.routes(app, cx)) else {
             return;
         };
+        let bound = ws.lua.selected.as_ref().and_then(|(id, rev)| {
+            ws.library
+                .scripts
+                .iter()
+                .find(|s| s.id == *id && s.revision == *rev && !s.archived)
+        });
+        if app
+            .service
+            .automation_validate_device_binding(
+                key,
+                &request.route,
+                &rx,
+                bound.and_then(|s| s.binding.as_ref()),
+            )
+            .is_err()
+        {
+            app.toolbox.automation.as_mut().unwrap().notice =
+                Some(("会话不可用", "Session unavailable"));
+            cx.notify();
+            return;
+        }
+        if ws.lua.command.as_ref().is_some_and(|cmd| {
+            app.service
+                .automation_validate_device_binding(key, &request.route, &rx, cmd.binding.as_ref())
+                .is_err()
+        }) {
+            app.toolbox.automation.as_mut().unwrap().notice =
+                Some(("会话不可用", "Session unavailable"));
+            cx.notify();
+            return;
+        }
         if rights.routes.as_ref() != Some(&(request.route.clone(), rx.clone()))
             || (!options.read && !options.write)
         {
@@ -445,6 +499,19 @@ fn output(report: Report, preview: Preview) -> Vec<String> {
     }
     rows
 }
+pub(super) fn run_button(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Button {
+    let e = &ws.lua;
+    let source = e.source.read(cx).value();
+    let disabled = e.cancel.is_some()
+        || source.trim().is_empty()
+        || !e.grant.current(&source, ws.key)
+        || !(e.grant.read || e.grant.write);
+    regular_button(Button::new("lua-run"))
+        .label(tr(en, "运行", "Run"))
+        .primary()
+        .disabled(disabled)
+        .on_click(cx.listener(|app, _, _, cx| launch(app, Action::Live, cx)))
+}
 pub(super) fn view(
     ctx: &PageContext<'_>,
     _area: f32,
@@ -457,8 +524,8 @@ pub(super) fn view(
     let e = &ws.lua;
     let busy = e.cancel.is_some();
     let source = e.source.read(cx).value();
-    let valid = e.grant.current(&source, ws.key);
     let blank = source.trim().is_empty();
+    let valid = e.grant.current(&source, ws.key);
     let row = || {
         div()
             .min_w_0()
@@ -583,16 +650,12 @@ pub(super) fn view(
     for (id, label, action) in [
         ("lua-check", tr("检查", "Check"), Action::Check),
         ("lua-preview", tr("预览", "Preview"), Action::Preview),
-        ("lua-run", tr("运行", "Run"), Action::Live),
     ] {
         actions = actions.child(
             regular_button(Button::new(id))
                 .label(label)
                 .outline()
-                .disabled(
-                    busy || blank
-                        || action == Action::Live && (!valid || !(e.grant.read || e.grant.write)),
-                )
+                .disabled(busy || blank)
                 .on_click(cx.listener(move |app, _, _, cx| launch(app, action, cx))),
         );
     }
@@ -603,6 +666,14 @@ pub(super) fn view(
                 .outline()
                 .on_click(move |_, _, _| cancel.store(true, Ordering::Release)),
         );
+    }
+    if let Some(i) = e.selected.as_ref().and_then(|(id, rev)| {
+        ws.library
+            .scripts
+            .iter()
+            .position(|s| s.id == *id && s.revision == *rev)
+    }) {
+        actions = actions.child(binding_buttons(ws, 3, i, en, cx));
     }
     let mut choices = vec![(None, tr("无", "None").to_owned())];
     choices.extend(
@@ -662,58 +733,8 @@ pub(super) fn view(
     page
 }
 
-const PING_PREVIEW: &str = r#"local message = janus.read_line(1000)
-if message == "PING" or message == "PING\n" or message == "PING\r\n" then janus.result("reply", "PONG") end"#;
-pub(super) fn has_draft(editor: &Editor, cx: &App) -> bool {
-    !editor.source.read(cx).value().is_empty()
-        || !editor.name.read(cx).value().is_empty()
-        || !editor.sample.read(cx).value().is_empty()
-        || !editor.parameters.read(cx).value().is_empty()
-}
-pub(super) fn example(editor: &mut Editor, w: &mut Window, cx: &mut Context<JanusApp>) {
-    editor.load(
-        Script {
-            name: "PING/PONG".into(),
-            source: PING_PREVIEW.into(),
-            ..Default::default()
-        },
-        w,
-        cx,
-    );
-    editor
-        .sample
-        .update(cx, |f, cx| f.set_value("PING\n", w, cx));
-}
-
 #[cfg(test)]
 mod tests {
-    #[test]
-    #[ignore = "requires a built Lua worker; set JANUS_TEST_LUA_WORKER"]
-    fn builtin_ping_preview_normalizes_line_and_never_transmits() {
-        let worker = std::path::PathBuf::from(std::env::var_os("JANUS_TEST_LUA_WORKER").unwrap());
-        for sample in [b"PING\n".as_slice(), b"PING\r\n".as_slice()] {
-            let mut host = janus_automation_lua::Preview {
-                rx: sample.iter().copied().collect(),
-                ..Default::default()
-            };
-            let opts = janus_automation_lua::Options {
-                read: true,
-                write: true,
-                ..Default::default()
-            };
-            let out = janus_automation_lua::run(
-                &worker,
-                super::PING_PREVIEW,
-                &opts,
-                &std::sync::atomic::AtomicBool::new(false),
-                &mut host,
-            )
-            .unwrap();
-            assert_eq!(out.results.get("reply"), Some(&serde_json::json!("PONG")));
-            assert!(host.tx.is_empty());
-        }
-    }
-
     use super::{Options, parse_parameters};
     #[test]
     fn typed_lua_input() {
