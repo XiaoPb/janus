@@ -4,6 +4,22 @@ use gpui_kit::{ClipboardItem, PathPromptOptions, uniform_list};
 use janus_services::{MqttMessage, MqttProfile, MqttSnapshot};
 use std::{path::PathBuf, sync::Arc};
 
+const PROFILE_RAIL_BREAKPOINT: f32 = 1000.;
+const PROFILE_RAIL_WIDTH: [f32; 2] = [174., 218.];
+const SUBSCRIPTIONS_WIDTH: [f32; 2] = [146., 208.];
+const BROKER_PORT_WIDTH: f32 = 112.;
+const FILTER_MIN_WIDTH: f32 = 128.;
+const ALIAS_WIDTH: f32 = 120.;
+const TOPIC_MIN_WIDTH: f32 = 112.;
+const ENCODING_WIDTH: f32 = 104.;
+// The header and the virtual list must agree on all fixed column widths.
+const TIME_COLUMN: f32 = 96.;
+const QOS_COLUMN: f32 = 36.;
+const PAYLOAD_SIZE_COLUMN: f32 = 60.;
+const MESSAGE_ROW_HEIGHT: f32 = 36.;
+const PAYLOAD_MIN_HEIGHT: f32 = 36.;
+const PAYLOAD_MAX_HEIGHT: f32 = 128.;
+
 fn tr2(en: bool, zh: &'static str, eng: &'static str) -> &'static str {
     if en { eng } else { zh }
 }
@@ -23,13 +39,13 @@ fn path() -> Option<PathBuf> {
         .map(|p| p.join("Janus").join("mqtt-profiles-v1.json"))
 }
 fn stack() -> Div {
-    div().flex().flex_col().gap_2().min_w_0()
+    div().flex().flex_col().gap(px(space::SM)).min_w_0()
 }
 fn row() -> Div {
     div()
         .flex()
         .items_center()
-        .gap_2()
+        .gap(px(space::SM))
         .min_w_0()
         .flex_shrink_0()
 }
@@ -38,13 +54,13 @@ fn pane(t: &Tokens) -> Div {
         .bg(rgb(t.surface))
         .border_1()
         .border_color(rgb(t.line))
-        .rounded_lg()
-        .p_3()
+        .rounded(crate::ui::design::corner::LG)
+        .p(px(space::MD))
 }
 fn input(i: &Entity<InputState>, label: &'static str, busy: bool, t: &Tokens) -> Div {
     stack()
         .flex_1()
-        .gap_1()
+        .gap(px(space::XS))
         .child(text(label, t.ink_muted))
         .child(
             profile_form::parameter_input(i)
@@ -55,13 +71,13 @@ fn input(i: &Entity<InputState>, label: &'static str, busy: bool, t: &Tokens) ->
 fn fixed(label: &'static str, s: &'static str, t: &Tokens) -> Div {
     stack()
         .flex_1()
-        .gap_1()
+        .gap(px(space::XS))
         .child(text(label, t.ink_muted))
         .child(
             row()
-                .h(px(34.))
-                .px_2()
-                .rounded_md()
+                .h(px(control::FORM))
+                .px(px(space::SM))
+                .rounded(crate::ui::design::corner::MD)
                 .border_1()
                 .border_color(rgb(t.line))
                 .child(text(s, t.ink).truncate()),
@@ -97,7 +113,7 @@ impl Book {
             name: field(w, cx, ""),
             group: field(w, cx, ""),
             query,
-            open: w.viewport_size().width >= px(1000.),
+            open: w.viewport_size().width >= px(PROFILE_RAIL_BREAKPOINT),
             advanced: true,
             status: None,
             deleting: false,
@@ -213,7 +229,7 @@ impl JanusApp {
                     set(&book.name, "", w, cx);
                     set(&book.group, "", w, cx);
                 }
-                if w.viewport_size().width < px(1000.) {
+                if w.viewport_size().width < px(PROFILE_RAIL_BREAKPOINT) {
                     book.open = false
                 }
             }
@@ -310,13 +326,17 @@ pub(in super::super) fn landing(
     let e = &ui.editors[&("mqtt", 0)];
     let busy = net.busy.contains(&Route::Mqtt);
     let edit = |id: &'static str, label: &'static str, act: fn() -> Edit, cx: &mut Cx<'_>| {
-        Button::new(id)
-            .small()
+        crate::ui::regular_button(Button::new(id))
             .label(label)
             .disabled(busy)
             .on_click(cx.listener(move |app, _, w, cx| app.broker_edit(act(), w, cx)))
     };
-    let mut body = div().flex().flex_1().min_h_0().gap_3().overflow_hidden();
+    let mut body = div()
+        .flex()
+        .flex_1()
+        .min_h_0()
+        .gap(px(space::MD))
+        .overflow_hidden();
     if b.open {
         let q = value(&b.query, cx).to_lowercase();
         let mut list = stack().id("mqtt-saved").flex_1().overflow_y_scroll();
@@ -348,7 +368,7 @@ pub(in super::super) fn landing(
                 );
             }
             list = list.child(
-                Button::new(format!("broker-{id}"))
+                crate::ui::regular_button(Button::new(format!("broker-{id}")))
                     .ghost()
                     .w_full()
                     .disabled(busy)
@@ -370,16 +390,16 @@ pub(in super::super) fn landing(
         }
         body = body.child(
             pane(t)
-                .w(px(if ui.wide_ports { 218. } else { 174. }))
+                .w(px(PROFILE_RAIL_WIDTH[ui.wide_ports as usize]))
                 .flex_shrink_0()
                 .child(
                     text(l("连接管理", "Connections"), t.ink)
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD),
                 )
                 .child(
-                    Input::new(&b.query)
+                    profile_form::parameter_input(&b.query)
                         .aria_label(l("搜索连接", "Search connections"))
-                        .prefix(Icon::new(IconId::Search).size(px(14.))),
+                        .prefix(Icon::new(IconId::Search).size(px(control::INLINE_ICON))),
                 )
                 .child(edit(
                     "mqtt-new",
@@ -395,10 +415,10 @@ pub(in super::super) fn landing(
         .id("mqtt-editor")
         .flex_1()
         .overflow_y_scroll()
-        .gap_3()
-        .pr_1();
+        .gap(px(space::MD))
+        .pr(px(space::XS));
     let ca = e.values[3].1.clone();
-    let file = Button::new("mqtt-pem")
+    let file = crate::ui::regular_button(Button::new("mqtt-pem"))
         .label(l("浏览…", "Browse…"))
         .disabled(busy)
         .on_click(cx.listener(move |_, _, _, cx| {
@@ -460,6 +480,7 @@ pub(in super::super) fn landing(
                 ))
                 .child(
                     Checkbox::new("mqtt-tls")
+                        .h(px(control::FORM))
                         .checked(e.opts.tls)
                         .disabled(busy)
                         .label("TLS")
@@ -472,12 +493,12 @@ pub(in super::super) fn landing(
         name = name.child(input(&b.group, l("分组", "Group"), busy, t))
     }
     let mut basic = pane(t)
-        .gap_3()
+        .gap(px(space::MD))
         .flex_shrink_0()
         .child(
             row()
                 .child(input(&e.values[0].1, l("主机 *", "Host *"), busy, t))
-                .child(div().w(px(112.)).child(input(
+                .child(div().w(px(BROKER_PORT_WIDTH)).child(input(
                     &e.values[1].1,
                     l("端口 *", "Port *"),
                     busy,
@@ -493,15 +514,12 @@ pub(in super::super) fn landing(
             row()
                 .items_end()
                 .child(input(&e.values[2].1, "Client ID *", busy, t))
-                .child(
-                    edit(
-                        "mqtt-refresh",
-                        l("重新生成", "Generate"),
-                        || Edit::Refresh,
-                        cx,
-                    )
-                    .h(px(34.)),
-                ),
+                .child(edit(
+                    "mqtt-refresh",
+                    l("重新生成", "Generate"),
+                    || Edit::Refresh,
+                    cx,
+                )),
         )
         .children(e.opts.tls.then(|| {
             row()
@@ -512,7 +530,7 @@ pub(in super::super) fn landing(
                     busy,
                     t,
                 ))
-                .child(file.h(px(34.)))
+                .child(file)
         }));
     form = form
         .child(text(l("基本信息", "Basic information"), t.ink))
@@ -564,7 +582,7 @@ pub(in super::super) fn landing(
         .flex_shrink_0()
         .border_t_1()
         .border_color(rgb(t.line))
-        .pt_2();
+        .pt(px(space::SM));
     if b.selected.is_some() {
         footer = footer
             .child(edit("mqtt-copy", l("复制", "Duplicate"), || Edit::Copy, cx))
@@ -593,7 +611,7 @@ pub(in super::super) fn landing(
         .child(div().flex_1())
         .child(edit("mqtt-save", l("保存", "Save"), || Edit::Save, cx).disabled(busy || b.blocked))
         .child(
-            Button::new("network-connect")
+            crate::ui::regular_button(Button::new("network-connect"))
                 .with_variant(ButtonVariant::Primary)
                 .label(if other.is_some() {
                     l("切到会话", "Show session")
@@ -613,7 +631,7 @@ pub(in super::super) fn landing(
                 })),
         );
     body.child(main.child(footer))
-        .p_3()
+        .p(px(space::MD))
         .size_full()
         .into_any_element()
 }
@@ -706,6 +724,7 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
         header = header.child(
             Button::new(format!("mqtt-dir-{i}"))
                 .small()
+                .h(px(control::TERMINAL))
                 .label(name)
                 .with_variant(if v.dir == i as u8 {
                     ButtonVariant::Primary
@@ -722,6 +741,7 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
         .child(
             Button::new("mqtt-freeze")
                 .small()
+                .h(px(control::TERMINAL))
                 .ghost()
                 .label(if v.paused.is_some() {
                     l("恢复显示", "Resume")
@@ -746,6 +766,7 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
         .child(
             Button::new("mqtt-export")
                 .small()
+                .h(px(control::TERMINAL))
                 .ghost()
                 .label(l("导出", "Export"))
                 .disabled(rows.is_empty() || f.tools.export == export::State::Saving)
@@ -756,6 +777,7 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
         .child(
             Button::new("mqtt-clear")
                 .small()
+                .h(px(control::TERMINAL))
                 .ghost()
                 .label(l("清屏", "Clear"))
                 .on_click(cx.listener(move |app, _, _, cx| {
@@ -773,9 +795,8 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
     wrap = wrap.child(bar);
     header = header.child(
         div().flex_1().min_w_0().child(
-            Input::new(&f.query)
-                .aria_label(l("过滤主题或内容", "Filter topic or payload"))
-                .small(),
+            profile_form::terminal_input(&f.query)
+                .aria_label(l("过滤主题或内容", "Filter topic or payload")),
         ),
     );
     if !q.is_empty() || v.topic.is_some() || v.dir != 0 {
@@ -791,22 +812,23 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
     let accent = t.accent;
     let line = t.line;
     let headings = row()
-        .px_2()
+        .px(px(space::SM))
         .border_b_1()
         .border_color(rgb(line))
         .child(
             Button::new("mqtt-order")
                 .small()
+                .h(px(control::TERMINAL))
                 .ghost()
-                .w(px(96.))
+                .w(px(TIME_COLUMN))
                 .label(if v.reverse { "UTC ↑" } else { "UTC ↓" })
                 .on_click(
                     cx.listener(move |a, _, _, cx| mutate(a, id, |v| v.reverse = !v.reverse, cx)),
                 ),
         )
         .child(text(l("主题", "Topic"), muted).flex_1().min_w_0())
-        .child(cell("QoS", 36., muted))
-        .child(cell(l("大小", "Size"), 60., muted))
+        .child(cell("QoS", QOS_COLUMN, muted))
+        .child(cell(l("大小", "Size"), PAYLOAD_SIZE_COLUMN, muted))
         .child(text(l("负载", "Payload"), muted).flex_1().min_w_0());
     wrap = wrap.child(headings);
     if rows.is_empty() {
@@ -828,11 +850,11 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
                         .w_full()
                         .id(("mqtt-row", seq))
                         .cursor_pointer()
-                        .h(px(36.))
-                        .px_2()
+                        .h(px(MESSAGE_ROW_HEIGHT))
+                        .px(px(space::SM))
                         .border_b_1()
                         .border_color(rgb(line))
-                        .child(cell(time(m.timestamp_ms), 96., muted).text_xs())
+                        .child(cell(time(m.timestamp_ms), TIME_COLUMN, muted).text_xs())
                         .child(
                             row()
                                 .flex_1()
@@ -845,8 +867,12 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
                                 )
                                 .child(text(m.topic.clone(), ink).min_w_0().truncate()),
                         )
-                        .child(cell(if m.retain { "0 R" } else { "0" }, 36., muted))
-                        .child(cell(format!("{} B", m.payload.len()), 60., muted))
+                        .child(cell(if m.retain { "0 R" } else { "0" }, QOS_COLUMN, muted))
+                        .child(cell(
+                            format!("{} B", m.payload.len()),
+                            PAYLOAD_SIZE_COLUMN,
+                            muted,
+                        ))
                         .child(text(short(&m.payload), ink).flex_1().min_w_0().truncate())
                         .on_click(move |_, _, cx| {
                             let _ = weak.update(cx, |app, cx| {
@@ -880,12 +906,14 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
                 .child(
                     Button::new("mqtt-use")
                         .small()
+                        .h(px(control::TERMINAL))
                         .label(l("填入发布主题", "Use topic"))
                         .on_click(cx.listener(move |_, _, w, cx| set(&input, &topic, w, cx))),
                 )
                 .child(
                     Button::new("mqtt-copy-body")
                         .small()
+                        .h(px(control::TERMINAL))
                         .label(l("复制负载", "Copy payload"))
                         .on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(payload(&m.payload)))
@@ -913,8 +941,7 @@ pub(in super::super) fn session(
     let toolbar = row()
         .flex_wrap()
         .child(
-            Button::new("mqtt-rail")
-                .small()
+            crate::ui::regular_button(Button::new("mqtt-rail"))
                 .ghost()
                 .label(if hidden {
                     l("订阅 ›", "Topics ›")
@@ -925,31 +952,32 @@ pub(in super::super) fn session(
                     mutate(app, id, |v| v.collapsed = Some(!hidden), cx)
                 })),
         )
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(128.))
-                .child(Input::new(&f.filter).aria_label(l("订阅精确主题", "Exact topic"))),
-        )
+        .child(div().flex_1().min_w(px(FILTER_MIN_WIDTH)).child(
+            profile_form::parameter_input(&f.filter).aria_label(l("订阅精确主题", "Exact topic")),
+        ))
         .child(text("QoS 0", t.ink_muted))
         .children(wide.then(|| {
-            div()
-                .w(px(120.))
-                .child(Input::new(&f.folder).aria_label(l("本地别名", "Local alias")))
+            div().w(px(ALIAS_WIDTH)).child(
+                profile_form::parameter_input(&f.folder).aria_label(l("本地别名", "Local alias")),
+            )
         }))
         .child(
-            action(s, Action::Subscribe, l("+ 订阅", "+ Subscribe"), off, cx)
-                .h(px(34.))
-                .with_variant(ButtonVariant::Primary)
-                .h(px(34.)),
+            crate::ui::regular_button(action(
+                s,
+                Action::Subscribe,
+                l("+ 订阅", "+ Subscribe"),
+                off,
+                cx,
+            ))
+            .with_variant(ButtonVariant::Primary),
         )
         .children(
             f.capture
                 .as_ref()
-                .map(|r| r.toolbar_button(s, en, crate::ui::REGULAR_CONTROL_HEIGHT, cx)),
+                .map(|r| crate::ui::regular_button(r.toolbar_button(s, en, cx))),
         )
         .child(
-            action(
+            crate::ui::regular_button(action(
                 s,
                 Action::Connection,
                 if s.online {
@@ -959,23 +987,23 @@ pub(in super::super) fn session(
                 },
                 off,
                 cx,
-            )
+            ))
             .ghost(),
         );
     let mut body = div()
         .flex()
-        .gap_3()
+        .gap(px(space::MD))
         .flex_1()
-        .min_h(px(96.))
+        .min_h(px(LOG_VIEWPORT_MIN))
         .overflow_hidden();
     if !hidden {
         let mut rail = stack()
-            .w(px(if wide { 208. } else { 146. }))
-            .pr_2()
+            .w(px(SUBSCRIPTIONS_WIDTH[wide as usize]))
+            .pr(px(space::SM))
             .border_r_1()
             .border_color(rgb(t.line))
             .child(
-                Button::new("mqtt-all-topics")
+                crate::ui::regular_button(Button::new("mqtt-all-topics"))
                     .ghost()
                     .label(format!(
                         "{} · {}",
@@ -992,7 +1020,7 @@ pub(in super::super) fn session(
             let label = v.aliases.get(&topic).unwrap_or(&topic);
             let active = v.topic.as_ref() == Some(&topic);
             items = items.child(
-                Button::new(format!("mqtt-sub-{i}"))
+                crate::ui::regular_button(Button::new(format!("mqtt-sub-{i}")))
                     .ghost()
                     .w_full()
                     .tooltip(topic.clone())
@@ -1038,18 +1066,16 @@ pub(in super::super) fn session(
         .flex_wrap()
         .border_t_1()
         .border_color(rgb(t.line))
-        .pt_2()
+        .pt(px(space::SM))
         .child(text(l("发布主题", "Publish"), t.ink_muted))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(112.))
-                .child(Input::new(&f.config).aria_label(l("发布主题", "Publish topic"))),
-        )
+        .child(div().flex_1().min_w(px(TOPIC_MIN_WIDTH)).child(
+            profile_form::parameter_input(&f.config).aria_label(l("发布主题", "Publish topic")),
+        ))
         .child(text("QoS 0", t.ink_muted))
-        .child(div().w(px(104.)).child(format))
+        .child(div().w(px(ENCODING_WIDTH)).child(format))
         .child(
             Checkbox::new("mqtt-retain")
+                .h(px(control::FORM))
                 .checked(v.retain)
                 .disabled(off)
                 .label(l("保留", "Retain"))
@@ -1068,23 +1094,20 @@ pub(in super::super) fn session(
                     )
                 })),
         )
+        .child(crate::ui::regular_button(action(
+            s,
+            Action::Repeat,
+            match (en, f.repeat.is_some()) {
+                (true, true) => "Stop repeating",
+                (true, false) => "Repeat send",
+                (false, true) => "停止循环发送",
+                (false, false) => "循环发送",
+            },
+            off && f.repeat.is_none(),
+            cx,
+        )))
         .child(
-            action(
-                s,
-                Action::Repeat,
-                match (en, f.repeat.is_some()) {
-                    (true, true) => "Stop repeating",
-                    (true, false) => "Repeat send",
-                    (false, true) => "停止循环发送",
-                    (false, false) => "循环发送",
-                },
-                off && f.repeat.is_none(),
-                cx,
-            )
-            .h(px(34.)),
-        )
-        .child(
-            action(
+            crate::ui::regular_button(action(
                 s,
                 Action::Send,
                 if v.confirm_empty.as_deref() == Some(f.config.read(cx).value().as_ref())
@@ -1100,9 +1123,8 @@ pub(in super::super) fn session(
                 },
                 off,
                 cx,
-            )
-            .with_variant(ButtonVariant::Primary)
-            .h(px(34.)),
+            ))
+            .with_variant(ButtonVariant::Primary),
         );
     let keyboard = cx.listener(move |a, ev: &KeyDownEvent, w, cx| {
         if ev.keystroke.key == "enter" && ev.keystroke.modifiers.control {
@@ -1119,7 +1141,11 @@ pub(in super::super) fn session(
             }
         }
     });
-    let mut page = stack().size_full().p_3().overflow_hidden().child(toolbar);
+    let mut page = stack()
+        .size_full()
+        .p(px(space::MD))
+        .overflow_hidden()
+        .child(toolbar);
     if let Some(err) = link
         .error
         .as_deref()
@@ -1134,8 +1160,8 @@ pub(in super::super) fn session(
             div().flex_shrink_0().capture_key_down(keyboard).child(
                 Textarea::new(&f.draft)
                     .small()
-                    .min_h(px(36.))
-                    .max_h(px(128.))
+                    .min_h(px(PAYLOAD_MIN_HEIGHT))
+                    .max_h(px(PAYLOAD_MAX_HEIGHT))
                     .aria_label(l("负载，Ctrl+Enter 发送", "Payload · Ctrl+Enter to send")),
             ),
         )

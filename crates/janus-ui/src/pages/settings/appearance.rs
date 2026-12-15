@@ -1,6 +1,14 @@
 use super::preferences::Tint;
 use super::*;
 
+// Fallbacks for optional theme recipes; never paint controls directly with these.
+pub(super) const CUSTOM_BACKGROUND_DEFAULT: u32 = 0x808080;
+const MIST_FALLBACK: u32 = 0x5284b9;
+const JADE_FALLBACK: u32 = 0x369678;
+const LILAC_FALLBACK: u32 = 0x9862bb;
+const SAND_FALLBACK: u32 = 0xc4914a;
+const SLATE_FALLBACK: u32 = 0x31363e;
+const ROSE_TINT: u32 = 0xc65778;
 const TINTS: [Tint; 13] = [
     Tint::Default,
     Tint::Accent,
@@ -128,16 +136,16 @@ impl Values {
         }
         Some(match self.tint_choice() {
             Tint::Accent => self.accent_rgb(),
-            Tint::Mist => recipes::tint_rgb("azure", 0x5284b9),
-            Tint::Jade => recipes::tint_rgb("jade", 0x369678),
-            Tint::Lilac => recipes::tint_rgb("violet", 0x9862bb),
-            Tint::Sand => recipes::tint_rgb("amber", 0xc4914a),
-            Tint::Rose => 0xc65778,
+            Tint::Mist => recipes::tint_rgb("azure", MIST_FALLBACK),
+            Tint::Jade => recipes::tint_rgb("jade", JADE_FALLBACK),
+            Tint::Lilac => recipes::tint_rgb("violet", LILAC_FALLBACK),
+            Tint::Sand => recipes::tint_rgb("amber", SAND_FALLBACK),
+            Tint::Rose => ROSE_TINT,
             Tint::Indigo => visual::COLORS[4],
             Tint::Red => visual::COLORS[6],
             Tint::Teal => visual::COLORS[8],
-            Tint::Slate => recipes::tint_rgb("slate", 0x31363e),
-            Tint::Custom => self.custom_background.unwrap_or(0x808080),
+            Tint::Slate => recipes::tint_rgb("slate", SLATE_FALLBACK),
+            Tint::Custom => self.custom_background.unwrap_or(CUSTOM_BACKGROUND_DEFAULT),
             _ => return None,
         })
     }
@@ -225,19 +233,32 @@ pub(super) fn entry(
         0 => v.size.to_string(),
         3 => v.opacity.to_string(),
         1 => format!("#{:06X}", v.manual_accent_rgb()),
-        _ => format!("#{:06X}", v.custom_background.unwrap_or(0x808080)),
+        _ => format!(
+            "#{:06X}",
+            v.custom_background.unwrap_or(CUSTOM_BACKGROUND_DEFAULT)
+        ),
     };
-    let width = px(if i == 0 || i == 3 { 66. } else { 114. });
+    let width = px(if i == 0 || i == 3 {
+        metrics::NUMERIC_WIDTH
+    } else {
+        metrics::HEX_WIDTH
+    });
     if let Some(input) = &p.edits.input[i] {
         return div()
             .w(width)
             .border_1()
-            .rounded_md()
+            .rounded(crate::ui::design::corner::MD)
             .border_color(rgb(if p.edits.bad[i] { t.danger } else { t.line }))
-            .child(Input::new(input).aria_label(accessible_name))
+            .child(
+                Styled::h(
+                    regular_input(input).bordered(false),
+                    px(control::FORM - 2. * space::HAIRLINE),
+                )
+                .aria_label(accessible_name),
+            )
             .into_any_element();
     }
-    Button::new(("appearance-edit", i))
+    regular_button(Button::new(("appearance-edit", i)))
         .outline()
         .w(width)
         .label(label.clone())

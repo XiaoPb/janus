@@ -74,7 +74,7 @@ fn phase(p: &TypedPhase, l: Language) -> &'static str {
 }
 pub(super) fn history(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
     let w = |z, e| wf(app.language, z, e);
-    let mut out = stack().gap_2();
+    let mut out = stack().gap(px(space::SM));
     let q = &tab.queries;
     let id = tab.id;
     let current = app.service.typed_status(tab.lease.binding).map(|s| {
@@ -112,7 +112,7 @@ pub(super) fn history(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Jan
                 t,
             ))
             .child(
-                Button::new(format!("typed-show-{id}-{rid}"))
+                regular_button(Button::new(format!("typed-show-{id}-{rid}")))
                     .label(if expanded {
                         w("收起", "Collapse")
                     } else {
@@ -132,7 +132,7 @@ pub(super) fn history(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Jan
                 s.value.as_deref().map(hex).unwrap_or_else(|| "—".into())
             );
             line = line.child(
-                Button::new(format!("typed-copy-{id}-{rid}"))
+                regular_button(Button::new(format!("typed-copy-{id}-{rid}")))
                     .label(w("复制", "Copy"))
                     .on_click(cx.listener({
                         let bytes = bytes.clone();

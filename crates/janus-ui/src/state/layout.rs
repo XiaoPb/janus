@@ -166,7 +166,10 @@ pub(crate) fn initial_size(smoke: bool, requested: Option<&str>) -> (f32, f32) {
     match (smoke, requested) {
         (true, Some("880x560")) => (880., 560.),
         (true, Some("1280x800")) => (1280., 800.),
-        _ => (1024., 720.),
+        _ => (
+            crate::ui::design::shell::DEFAULT_WINDOW_WIDTH,
+            crate::ui::design::shell::DEFAULT_WINDOW_HEIGHT,
+        ),
     }
 }
 #[cfg(test)]

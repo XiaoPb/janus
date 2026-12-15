@@ -10,6 +10,9 @@ use gpui_kit::{
 };
 use janus_services::function_mask;
 
+const FUNCTION_MENU_WIDTH: f32 = 290.;
+const FUNCTION_MENU_MAX_HEIGHT: f32 = 258.;
+
 #[derive(Clone, PartialEq, Eq)]
 struct Item {
     id: u8,
@@ -198,7 +201,7 @@ impl RenderOnce for Picker {
         if state.read(cx).selected_values() != selected {
             state.update(cx, |s, cx| s.set_selected_values(&selected, window, cx));
         }
-        div().w_full().min_w_0().h(px(34.)).child(
+        div().w_full().min_w_0().h(px(control::FORM)).child(
             Combobox::new(&state)
                 .cleanable(true)
                 .highlight_matches(true)
@@ -212,10 +215,10 @@ impl RenderOnce for Picker {
                     String::new()
                 })
                 .search_placeholder("")
-                .menu_width(px(290.))
-                .menu_max_h(px(258.))
+                .menu_width(px(FUNCTION_MENU_WIDTH))
+                .menu_max_h(px(FUNCTION_MENU_MAX_HEIGHT))
                 .w_full()
-                .h(px(34.)),
+                .h(px(control::FORM)),
         )
     }
 }

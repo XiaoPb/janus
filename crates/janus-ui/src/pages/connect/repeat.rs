@@ -2,6 +2,7 @@
 use super::*;
 use gpui_kit::component::input::NumberInput;
 
+const INTERVAL_WIDTH: f32 = 104.;
 fn interval(value: &str) -> Option<Duration> {
     let ms = value.parse::<u64>().ok()?;
     ((100..=60000).contains(&ms) && ms.is_multiple_of(100)).then(|| Duration::from_millis(ms))
@@ -386,7 +387,7 @@ pub(super) fn controls(
     en: bool,
     cx: &mut Cx<'_>,
 ) -> Option<Div> {
-    let bar = line().flex_shrink_0().px_2();
+    let bar = line().flex_shrink_0().px(px(space::SM));
     if let Some(run) = &f.repeat {
         let label = if en { "Repeating" } else { "循环发送中" };
         return Some(
@@ -395,13 +396,13 @@ pub(super) fn controls(
                 t.accent,
             ))
             .child(
-                action(
+                crate::ui::regular_button(action(
                     s,
                     Action::StopRepeat,
                     if en { "Stop" } else { "停止" },
                     false,
                     cx,
-                )
+                ))
                 .with_variant(ButtonVariant::Primary),
             ),
         );
@@ -427,8 +428,8 @@ pub(super) fn controls(
     let mut row = bar
         .child(text(label, t.ink))
         .child(
-            div().w(px(104.)).child(
-                NumberInput::new(&f.interval)
+            div().w(px(INTERVAL_WIDTH)).child(
+                Styled::h(NumberInput::new(&f.interval), px(control::FORM))
                     .accessibility_label(label)
                     .stepper(false),
             ),
@@ -442,13 +443,13 @@ pub(super) fn controls(
             if valid { t.ink_muted } else { t.danger },
         ))
         .child(
-            action(
+            crate::ui::regular_button(action(
                 s,
                 Action::StartRepeat,
                 if en { "Start" } else { "开始" },
                 !valid || err.is_some(),
                 cx,
-            )
+            ))
             .with_variant(ButtonVariant::Primary),
         );
     if let Some(e) = err {

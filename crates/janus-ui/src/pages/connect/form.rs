@@ -17,7 +17,8 @@ use janus_services::{ConnectParams, Parity};
 use super::models::{
     BAUD_RATES, DATA_BIT_OPTIONS, PARITY_OPTIONS, STOP_BIT_OPTIONS, index_of, parity_name,
 };
-use crate::ui::Tokens;
+use crate::ui::{Tokens, design::space};
+const OPTION_LABEL_WIDTH: f32 = 76.;
 
 /// Click handler for one option button.
 pub type Pick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
@@ -63,24 +64,31 @@ impl OptionRow {
 
     /// Renders the row; the selected choice sits on the soft accent surface.
     fn render(self, tokens: &Tokens) -> Div {
-        let mut row = div().flex().flex_wrap().items_center().gap_1().child(
-            div()
-                .w(px(76.))
-                .text_sm()
-                .text_color(rgb(tokens.ink_muted))
-                .child(Label::new(self.label).id(self.id)),
-        );
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(space::XS))
+            .child(
+                div()
+                    .w(px(OPTION_LABEL_WIDTH))
+                    .text_sm()
+                    .text_color(rgb(tokens.ink_muted))
+                    .child(Label::new(self.label).id(self.id)),
+            );
         for (index, (text, on_pick)) in self.choices.into_iter().enumerate() {
-            let button = Button::new(ElementId::Name(format!("{}-{index}", self.id).into()))
-                .label(text)
-                .compact()
-                .on_click(on_pick);
+            let button = crate::ui::regular_button(Button::new(ElementId::Name(
+                format!("{}-{index}", self.id).into(),
+            )))
+            .label(text)
+            .compact()
+            .on_click(on_pick);
             row = row.child(if index == self.selected {
                 div()
                     .flex()
                     .items_center()
-                    .rounded_md()
-                    .px_1()
+                    .rounded(crate::ui::design::corner::MD)
+                    .px(px(space::XS))
                     .bg(rgb(tokens.accent_soft))
                     .text_color(rgb(tokens.accent))
                     .child(button)
@@ -89,7 +97,7 @@ impl OptionRow {
                 div()
                     .flex()
                     .items_center()
-                    .px_1()
+                    .px(px(space::XS))
                     .child(button)
                     .into_any_element()
             });

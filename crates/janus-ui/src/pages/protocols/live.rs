@@ -9,6 +9,9 @@ use janus_services::{
     simple_schema::{self, Rule},
 };
 
+const FIELD_MIN_WIDTH: f32 = 182.;
+const FIELD_MAX_WIDTH: f32 = 292.;
+
 #[cfg(test)]
 #[path = "live_tests.rs"]
 mod tests;
@@ -422,8 +425,8 @@ pub(crate) fn targets(app: &JanusApp) -> Vec<(StreamBinding, String)> {
 fn labeled(label: &'static str, control: impl gpui_kit::IntoElement, t: Tokens) -> Div {
     stack()
         .flex_1()
-        .min_w(px(182.))
-        .max_w(px(292.))
+        .min_w(px(FIELD_MIN_WIDTH))
+        .max_w(px(FIELD_MAX_WIDTH))
         .child(hint(label, t))
         .child(control)
 }
@@ -503,7 +506,7 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
         cx,
     );
     let mut card = panel(t)
-        .gap_3()
+        .gap(px(space::MD))
         .child({
             let mut bar = row()
                 .flex_wrap()
@@ -515,7 +518,7 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
                     ("live-save", w("保存", "Save"), true),
                 ] {
                     bar = bar.child(
-                        Button::new(id)
+                        regular_button(Button::new(id))
                             .ghost()
                             .label(label)
                             .disabled(e.busy || (save && e.id == "json-lines"))
@@ -605,7 +608,7 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
         ("live-apply", w("应用绑定", "Apply"), false),
         ("live-reset", w("恢复纯文本", "Restore plain text"), true),
     ] {
-        let button = Button::new(id)
+        let button = regular_button(Button::new(id))
             .label(label)
             .disabled(
                 active.is_none()
@@ -627,7 +630,7 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
     if matches!(e.id, "gh-uprotocol" | "gh-rpc") {
         card = card.child(declaration::controls(app, t, cx));
     }
-    let mut root = stack().w_full().gap_3().child(card);
+    let mut root = stack().w_full().gap(px(space::MD)).child(card);
     if !gh_sources.is_empty() {
         let mut bar = row()
             .flex_wrap()
@@ -636,7 +639,7 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
             (false, w("按设备", "By device")),
             (true, w("按功能", "By function")),
         ] {
-            let button = Button::new(format!("gh-view-{by_function}"))
+            let button = regular_button(Button::new(format!("gh-view-{by_function}")))
                 .label(label)
                 .on_click(cx.listener(move |app, _, _, cx| {
                     app.protocol_panel.live.by_function = by_function;
@@ -648,7 +651,7 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
                 button.outline()
             });
         }
-        let mut functions = panel(t).gap_2().child(bar);
+        let mut functions = panel(t).gap(px(space::SM)).child(bar);
         if e.by_function {
             functions = functions.child(app.cross_device_functions(
                 gh_sources,
@@ -666,7 +669,7 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
         let fields = route_fields(&s);
         let selected = e.field.clone().filter(|f| fields.contains(f));
         let label = w("绘图字段", "Plot field");
-        let plot = Button::new("live-plot")
+        let plot = regular_button(Button::new("live-plot"))
             .primary()
             .label(w("打开绘图", "Open plot"))
             .disabled(selected.is_none())
@@ -720,10 +723,10 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(Input::new(&e.sample).aria_label(sample)),
+                    .child(regular_input(&e.sample).aria_label(sample)),
             )
             .child(
-                Button::new("live-preview")
+                regular_button(Button::new("live-preview"))
                     .label(w("试解", "Decode"))
                     .on_click(cx.listener(move |app, _, _, cx| {
                         let e = &mut app.protocol_panel.live;
@@ -755,43 +758,44 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
             };
             cmd = cmd
                 .child(hint(name, t))
-                .child(Input::new(&e.command).aria_label(name));
+                .child(regular_input(&e.command).aria_label(name));
             if binary(e.id) {
                 cmd = cmd
                     .child(hint("HEX", t))
-                    .child(Input::new(&e.params).aria_label("HEX"));
+                    .child(regular_input(&e.params).aria_label("HEX"));
             }
         }
-        cmd =
-            cmd.child(
-                row()
-                    .flex_wrap()
-                    .child(
-                        Button::new("live-encode")
-                            .label(w("预览编码", "Preview bytes"))
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                if !app.binding_open(b) {
-                                    return;
-                                }
-                                let e = &mut app.protocol_panel.live;
-                                if e.target != Some(b) || e.id != b.protocol.id {
-                                    return;
-                                }
-                                e.message = None;
-                                e.preview = None;
-                                match e.command(cx).and_then(|cmd| {
-                                    app.service
-                                        .preview_command(b, cmd)
-                                        .map_err(|err| err.to_string())
-                                }) {
-                                    Ok(preview) => e.preview = Some(preview),
-                                    Err(err) => e.message = Some(err),
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(Button::new("live-send").label(w("发送", "Send")).on_click(
-                        cx.listener(move |app, _, _, cx| {
+        cmd = cmd.child(
+            row()
+                .flex_wrap()
+                .child(
+                    regular_button(Button::new("live-encode"))
+                        .label(w("预览编码", "Preview bytes"))
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            if !app.binding_open(b) {
+                                return;
+                            }
+                            let e = &mut app.protocol_panel.live;
+                            if e.target != Some(b) || e.id != b.protocol.id {
+                                return;
+                            }
+                            e.message = None;
+                            e.preview = None;
+                            match e.command(cx).and_then(|cmd| {
+                                app.service
+                                    .preview_command(b, cmd)
+                                    .map_err(|err| err.to_string())
+                            }) {
+                                Ok(preview) => e.preview = Some(preview),
+                                Err(err) => e.message = Some(err),
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    regular_button(Button::new("live-send"))
+                        .label(w("发送", "Send"))
+                        .on_click(cx.listener(move |app, _, _, cx| {
                             if !app.binding_open(b) {
                                 return;
                             }
@@ -815,9 +819,9 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
                                 },
                             );
                             cx.notify();
-                        }),
-                    )),
-            );
+                        })),
+                ),
+        );
         if let Some(p) = &e.preview {
             for chunk in p.bytes().chunks(12) {
                 cmd = cmd.child(plain(

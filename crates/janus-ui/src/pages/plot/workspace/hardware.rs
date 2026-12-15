@@ -349,8 +349,8 @@ impl JanusApp {
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap_3()
-            .p_3()
+            .gap(px(space::MD))
+            .p(px(space::MD))
             .child(csv_source_card(t, en, cx))
             .child(source_devices::panel(self, t, en, cx))
             .into_any_element()
@@ -386,7 +386,7 @@ pub(super) fn selector(b: &Binding, en: bool, cx: &mut Cx<'_>) -> AnyElement {
             .small()
             .h(px(super::TOOLBAR_HEIGHT))
             .label(b.name.clone())
-            .child(Icon::new(IconId::Expand).size(px(13.)))
+            .child(Icon::new(IconId::Expand).size(px(COMPACT_GLYPH)))
             .accessibility_label(if en { "Protocol field" } else { "协议字段" }),
         opts,
         cx,

@@ -19,7 +19,6 @@ use gpui_kit::{
     base::StyledExt,
     base::input::{InputEvent, InputState},
     component::button::{Button, ButtonVariant, ButtonVariants},
-    component::input::Input,
     component::label::Label,
     div, px, rgb,
 };
@@ -27,7 +26,8 @@ use janus_services::{DeviceId, Direction};
 use rust_i18n::t;
 
 use super::PageContext;
-use crate::ui::{Tokens, divider, empty_state, toolbar};
+use crate::theme::typography::FONT_SIZE_SM;
+use crate::ui::{Tokens, divider, empty_state, regular_button, regular_input, toolbar};
 
 /// 每个设备终端日志保留的最大行数。
 pub const TERMINAL_CAPACITY: usize = 2000;
@@ -35,6 +35,9 @@ pub const TERMINAL_CAPACITY: usize = 2000;
 pub const TERMINAL_HISTORY_LIMIT: usize = 10;
 /// 日志区域的固定高度，滚动条在这个高度内工作。
 const LOG_HEIGHT: f32 = 380.;
+const LOG_SEQUENCE_WIDTH: f32 = 56.;
+const LOG_TIMESTAMP_WIDTH: f32 = 72.;
+const LOG_DIRECTION_WIDTH: f32 = 22.;
 /// 日志面板一帧最多渲染的行数。
 pub const TERMINAL_RENDER_LIMIT: usize = TERMINAL_CAPACITY;
 /// 单行保留的最大字节数，超出部分截断。
@@ -460,20 +463,24 @@ pub fn render(
     let device_id = context.active.device_id;
 
     if !context.active.connected {
-        let mut page = div().flex().flex_col().gap_3().child(empty_state(
-            &tokens,
-            t!("terminal_empty_title", locale = locale).to_string(),
-            t!("terminal_empty_description", locale = locale).to_string(),
-            Some(
-                Button::new("terminal-goto-connect")
-                    .with_variant(ButtonVariant::Primary)
-                    .label(t!("connect_device", locale = locale).to_string())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.goto(super::Route::Connect);
-                        cx.notify();
-                    })),
-            ),
-        ));
+        let mut page = div()
+            .flex()
+            .flex_col()
+            .gap(crate::ui::design::text_space::MD)
+            .child(empty_state(
+                &tokens,
+                t!("terminal_empty_title", locale = locale).to_string(),
+                t!("terminal_empty_description", locale = locale).to_string(),
+                Some(
+                    Button::new("terminal-goto-connect")
+                        .with_variant(ButtonVariant::Primary)
+                        .label(t!("connect_device", locale = locale).to_string())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.goto(super::Route::Connect);
+                            cx.notify();
+                        })),
+                ),
+            ));
         if let Some(error) = context.last_error {
             page = page.child(
                 div()
@@ -491,7 +498,7 @@ pub fn render(
     let mut page = div()
         .flex()
         .flex_col()
-        .gap_3()
+        .gap(crate::ui::design::text_space::MD)
         .child(toolbar_row(terminal, device_id, locale, cx))
         .child(log_panel(terminal, log, &tokens, locale, cx))
         .child(send_panel(
@@ -561,11 +568,11 @@ fn log_panel(
         .h(px(LOG_HEIGHT))
         .w_full()
         .overflow_y_scroll()
-        .rounded_md()
+        .rounded(crate::ui::design::corner::MD)
         .border_1()
         .border_color(rgb(tokens.line))
         .bg(rgb(tokens.background))
-        .text_size(px(12.))
+        .text_size(px(FONT_SIZE_SM))
         .font_family("Consolas");
     if let Some(scroll) = terminal.scroll {
         body = body.track_scroll(scroll);
@@ -574,7 +581,7 @@ fn log_panel(
     if log.is_empty() {
         body = body.child(
             div()
-                .p_4()
+                .p(crate::ui::design::text_space::LG)
                 .text_color(rgb(tokens.ink_muted))
                 .child(Label::new(
                     t!("terminal_waiting_lines", locale = locale).to_string(),
@@ -607,14 +614,14 @@ fn log_panel(
     div()
         .flex()
         .flex_col()
-        .gap_2()
+        .gap(crate::ui::design::text_space::SM)
         .child(body)
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap_3()
+                .gap(crate::ui::design::text_space::MD)
                 .child(
                     div()
                         .text_xs()
@@ -639,8 +646,8 @@ fn log_panel(
 
 fn folded_row(dropped: u64, tokens: &Tokens, locale: &str) -> AnyElement {
     div()
-        .px_2()
-        .py_1()
+        .px(crate::ui::design::text_space::SM)
+        .py(crate::ui::design::text_space::XS)
         .text_color(rgb(tokens.ink_muted))
         .child(Label::new(
             t!("terminal_folded", locale = locale, count = dropped).to_string(),
@@ -665,23 +672,23 @@ fn line_row(line: &TerminalLine, tokens: &Tokens) -> AnyElement {
         .id(("live-uart-line", line.seq))
         .flex()
         .items_start()
-        .gap_2()
-        .px_2()
+        .gap(crate::ui::design::text_space::SM)
+        .px(crate::ui::design::text_space::SM)
         .child(
             div()
-                .w(px(56.))
+                .w(px(LOG_SEQUENCE_WIDTH))
                 .text_color(rgb(tokens.ink_muted))
                 .child(Label::new(format!("{:>5}", line.seq))),
         )
         .child(
             div()
-                .w(px(72.))
+                .w(px(LOG_TIMESTAMP_WIDTH))
                 .text_color(rgb(tokens.ink_muted))
                 .child(Label::new(line.timestamp())),
         )
         .child(
             div()
-                .w(px(22.))
+                .w(px(LOG_DIRECTION_WIDTH))
                 .font_bold()
                 .text_color(rgb(color))
                 .child(Label::new(line.direction.tag())),
@@ -713,15 +720,19 @@ fn send_panel(
     cx: &mut gpui_kit::Context<crate::JanusApp>,
 ) -> AnyElement {
     let format = terminal.format;
-    let mut controls = div().flex().items_center().gap_2().child(
-        Button::new("terminal-toggle-format")
-            .label(format.label(locale))
-            .tooltip(t!("terminal_toggle_format_hint", locale = locale).to_string())
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.toggle_terminal_format();
-                cx.notify();
-            })),
-    );
+    let mut controls = div()
+        .flex()
+        .items_center()
+        .gap(crate::ui::design::text_space::SM)
+        .child(
+            regular_button(Button::new("terminal-toggle-format"))
+                .label(format.label(locale))
+                .tooltip(t!("terminal_toggle_format_hint", locale = locale).to_string())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_terminal_format();
+                    cx.notify();
+                })),
+        );
 
     if let Some(input) = terminal.input {
         // HEX 模式下提示可以带分隔符，文本模式下提示回车发送。
@@ -733,12 +744,12 @@ fn send_panel(
         controls = controls.child(
             div()
                 .flex_1()
-                .child(Input::new(input).cleanable(true).aria_label(placeholder)),
+                .child(regular_input(input).cleanable(true).aria_label(placeholder)),
         );
     }
 
     controls = controls.child(
-        Button::new("terminal-send")
+        regular_button(Button::new("terminal-send"))
             .with_variant(ButtonVariant::Primary)
             .label(t!("terminal_send", locale = locale).to_string())
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -747,7 +758,11 @@ fn send_panel(
             })),
     );
 
-    let mut panel = div().flex().flex_col().gap_2().child(controls);
+    let mut panel = div()
+        .flex()
+        .flex_col()
+        .gap(crate::ui::design::text_space::SM)
+        .child(controls);
     if let Some(error) = terminal.input_error {
         panel = panel.child(
             div()
@@ -780,7 +795,7 @@ fn send_panel(
             .flex()
             .items_center()
             .justify_between()
-            .gap_3()
+            .gap(crate::ui::design::text_space::MD)
             .child(
                 div()
                     .text_xs()

@@ -1,6 +1,8 @@
 use super::*;
 use gpui_kit::base::FocusTrapElement as _;
 
+const IMPORT_DIALOG_WIDTH: f32 = 780.;
+
 impl PlotWorkspace {
     pub(crate) fn dismiss_import(&mut self) {
         if self.import_owner.take().is_some() {
@@ -16,14 +18,14 @@ pub(super) fn dialog(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) ->
         .flex()
         .items_center()
         .justify_center()
-        .p_4()
+        .p(px(space::LG))
         .child(
             div()
                 .id("csv-edit-backdrop")
                 .absolute()
                 .inset_0()
                 .occlude()
-                .bg(gpui_kit::rgba(0x13243b66))
+                .bg(t.modal_scrim())
                 .on_click(cx.listener(|app, _, _, cx| {
                     app.plot_workspace.dismiss_import();
                     cx.notify();
@@ -35,11 +37,11 @@ pub(super) fn dialog(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) ->
                 .focus_trap("csv-edit", &w.import_focus)
                 .tab_stop(false)
                 .occlude()
-                .w(px(780.))
+                .w(px(IMPORT_DIALOG_WIDTH))
                 .max_w_full()
                 .max_h_full()
                 .overflow_y_scroll()
-                .rounded_md()
+                .rounded(crate::ui::design::corner::MD)
                 .shadow_lg()
                 .bg(rgb(t.surface))
                 .text_color(rgb(t.ink))

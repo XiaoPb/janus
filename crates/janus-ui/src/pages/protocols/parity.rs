@@ -1,6 +1,14 @@
 //! One protocol workspace: library, per-route editor, and read-only example sheets.
 //! Fixture navigation is shared by buttons and the hidden parity harness.
 use super::*;
+const ARROW_SIZE: f32 = 14.;
+const CHOICE_MIN_HEIGHT: f32 = 38.;
+const TARGET_MIN_WIDTH: f32 = 135.;
+const FIELD_LABEL_WIDTH: f32 = 114.;
+const STATE_WIDTH: f32 = 92.;
+const INDEX_WIDTH: f32 = 34.;
+const TIME_WIDTH: f32 = 120.;
+const DIRECTION_WIDTH: f32 = 60.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(super) enum View {
@@ -90,7 +98,7 @@ fn go(
     ix: Option<usize>,
     cx: &mut Context<JanusApp>,
 ) -> Button {
-    Button::new(id)
+    regular_button(Button::new(id))
         .label(label)
         .on_click(cx.listener(move |app, _, _, cx| {
             let p = &mut app.protocol_panel;
@@ -104,7 +112,7 @@ fn go(
 
 fn arrow(t: Tokens) -> Icon {
     Icon::new(IconId::Right)
-        .size(px(14.))
+        .size(px(ARROW_SIZE))
         .text_color(rgb(t.accent))
 }
 fn preview_link(
@@ -121,10 +129,10 @@ fn preview_link(
 }
 
 pub(super) fn row() -> Div {
-    div().flex().items_center().min_w_0().gap_2()
+    div().flex().items_center().min_w_0().gap(px(space::SM))
 }
 pub(super) fn stack() -> Div {
-    div().flex().flex_col().min_w_0().gap_2()
+    div().flex().flex_col().min_w_0().gap(px(space::SM))
 }
 pub(super) fn heading(text: &'static str) -> Div {
     div()
@@ -134,20 +142,20 @@ pub(super) fn heading(text: &'static str) -> Div {
 }
 pub(super) fn panel(t: Tokens) -> Div {
     stack()
-        .p_3()
+        .p(px(space::MD))
         .border_1()
         .border_color(rgb(t.line))
-        .rounded_lg()
+        .rounded(crate::ui::design::corner::LG)
         .bg(rgb(t.surface))
 }
 pub(super) fn hint(text: impl Into<gpui_kit::SharedString>, t: Tokens) -> Div {
     plain(text).text_color(rgb(t.ink_muted))
 }
 fn cells<'a>(items: impl IntoIterator<Item = &'a str>, header: bool, t: Tokens) -> Div {
-    let mut r = row().px_2().py(px(t.density.padding(8.)));
+    let mut r = row().px(px(space::SM)).py(px(t.density.padding(space::SM)));
     r = if header {
         r.bg(rgb(t.surface_hover))
-            .rounded_md()
+            .rounded(crate::ui::design::corner::MD)
             .text_color(rgb(t.ink_muted))
     } else {
         r.border_b_1().border_color(rgb(t.line))
@@ -217,9 +225,9 @@ pub(super) fn library(
     ));
     for (i, cols) in templates.iter().enumerate() {
         let mut r = row()
-            .px_2()
-            .py_1()
-            .min_h(px(38.))
+            .px(px(space::SM))
+            .py(px(space::XS))
+            .min_h(px(CHOICE_MIN_HEIGHT))
             .border_b_1()
             .border_color(rgb(t.line));
         for col in cols {
@@ -245,7 +253,7 @@ pub(super) fn library(
         list = list.child(r.child(action.flex_1().min_w_0()));
     }
     let sources = p.plot_sources();
-    let mut devices = div().flex().flex_wrap().gap_2();
+    let mut devices = div().flex().flex_wrap().gap(px(space::SM));
     for (ix, (name, media)) in [
         ("COM3", w("UART · 字节流", "UART · stream")),
         ("Sensor A", "BLE · GATT"),
@@ -260,7 +268,7 @@ pub(super) fn library(
     {
         let mut device = panel(t)
             .flex_1()
-            .min_w(px(135.))
+            .min_w(px(TARGET_MIN_WIDTH))
             .child(
                 Button::new(("protocol-target-card", ix))
                     .ghost()
@@ -305,7 +313,7 @@ pub(super) fn library(
                     div()
                         .flex()
                         .flex_wrap()
-                        .gap_1()
+                        .gap(px(space::XS))
                         .child(preview_link(
                             w("字段与命令", "Fields"),
                             "protocol-card-map",
@@ -326,7 +334,7 @@ pub(super) fn library(
     }
     stack()
         .w_full()
-        .gap_3()
+        .gap(px(space::MD))
         .child(
             row()
                 .justify_between()
@@ -394,7 +402,7 @@ fn nav(
         .flex_wrap()
         .border_b_1()
         .border_color(rgb(t.line))
-        .pb_1()
+        .pb(px(space::XS))
         .child(
             go(
                 w("协议库", "Library"),
@@ -472,7 +480,7 @@ pub(super) fn route_details(
     let mut header = nav(false, t, w("设备绑定", "Device binding"), lang, cx);
     if p.from_plot {
         header = header.child(
-            Button::new("protocol-back-to-plot")
+            regular_button(Button::new("protocol-back-to-plot"))
                 .ghost()
                 .label(w("返回绘图", "Back to plot"))
                 .on_click(cx.listener(|app, _, _, cx| {
@@ -561,8 +569,8 @@ fn check_frame(line: &str) -> FrameCheck {
 
 fn sample_row(t: Tokens, frame: &FrameCheck) -> Div {
     let mut r = row()
-        .px_2()
-        .py(px(t.density.padding(4.)))
+        .px(px(space::SM))
+        .py(px(t.density.padding(space::XS)))
         .border_b_1()
         .border_color(rgb(t.line))
         .child(
@@ -571,7 +579,7 @@ fn sample_row(t: Tokens, frame: &FrameCheck) -> Div {
                     .timestamp
                     .map_or_else(|| "—".into(), |v| v.to_string()),
             )
-            .w(px(114.))
+            .w(px(FIELD_LABEL_WIDTH))
             .flex_shrink_0(),
         );
     for i in 0..5 {
@@ -585,20 +593,24 @@ fn sample_row(t: Tokens, frame: &FrameCheck) -> Div {
 // expands, so longer data or translated status text cannot shift the columns.
 fn rx_history_row(t: Tokens, cells: [&str; 5], valid: Option<bool>) -> Div {
     let [number, time, direction, prefix, status] = cells;
-    let mut r = row().px_1();
-    let mut state = plain(status.to_owned()).w(px(92.)).flex_shrink_0();
+    let mut r = row().px(px(space::XS));
+    let mut state = plain(status.to_owned()).w(px(STATE_WIDTH)).flex_shrink_0();
     if let Some(ok) = valid {
         state = state.text_color(rgb(if ok { t.ok } else { t.danger }));
     } else {
         r = r
-            .py_1()
-            .rounded_md()
+            .py(px(space::XS))
+            .rounded(crate::ui::design::corner::MD)
             .bg(rgb(t.surface_hover))
             .text_color(rgb(t.ink_muted));
     }
-    r.child(plain(number.to_owned()).w(px(34.)).flex_shrink_0())
-        .child(plain(time.to_owned()).w(px(120.)).flex_shrink_0())
-        .child(plain(direction.to_owned()).w(px(60.)).flex_shrink_0())
+    r.child(plain(number.to_owned()).w(px(INDEX_WIDTH)).flex_shrink_0())
+        .child(plain(time.to_owned()).w(px(TIME_WIDTH)).flex_shrink_0())
+        .child(
+            plain(direction.to_owned())
+                .w(px(DIRECTION_WIDTH))
+                .flex_shrink_0(),
+        )
         .child(hint(prefix.to_owned(), t).flex_1().min_w_0().truncate())
         .child(state)
 }
@@ -681,7 +693,7 @@ pub(super) fn example(
         .flex_wrap()
         .child(heading(title))
         .child(div().flex_1());
-    let mut body = stack().gap_2();
+    let mut body = stack().gap(px(space::SM));
     let map = go(w("字段与命令", "Field map"), "proto-fields", Map, None, cx);
     let test = go(w("测试解析", "Test decoding"), "proto-test", Test, None, cx);
     let invalid = go(
@@ -819,11 +831,11 @@ pub(super) fn example(
                 .to_string()
             };
             let mut headers = row()
-                .px_2()
-                .py_1()
+                .px(px(space::SM))
+                .py(px(space::XS))
                 .bg(rgb(t.surface_hover))
-                .rounded_md()
-                .child(plain("Unix ms").w(px(114.)).flex_shrink_0());
+                .rounded(crate::ui::design::corner::MD)
+                .child(plain("Unix ms").w(px(FIELD_LABEL_WIDTH)).flex_shrink_0());
             for key in [
                 "Green · ADC",
                 "Red · ADC",
@@ -836,7 +848,7 @@ pub(super) fn example(
             body = body
                 .child(
                     panel(t)
-                        .gap_1()
+                        .gap(px(space::XS))
                         .child(heading(w(
                             "原始输入 · JSON Lines / UTF-8 / LF",
                             "Input · JSON Lines / UTF-8 / LF",
@@ -846,7 +858,7 @@ pub(super) fn example(
                 )
                 .child(
                     panel(t)
-                        .gap_1()
+                        .gap(px(space::XS))
                         .child(heading(outcome).text_color(rgb(if valid {
                             t.ok
                         } else {
@@ -866,7 +878,7 @@ pub(super) fn example(
         Raw => {
             let sources = p.plot_sources();
             let demo = if let Some(source) = uart_demo(&sources).cloned() {
-                Button::new("proto-raw-source")
+                regular_button(Button::new("proto-raw-source"))
                     .outline()
                     .label(w("串口模拟源", "UART mock source"))
                     .on_click(cx.listener(move |app, _, _, cx| {
@@ -878,14 +890,14 @@ pub(super) fn example(
                         cx.notify();
                     }))
             } else {
-                Button::new("proto-raw-source")
+                regular_button(Button::new("proto-raw-source"))
                     .outline()
                     .disabled(true)
                     .label(w("串口模拟源未绑定", "UART mock unbound"))
             };
             actions = actions
                 .child(
-                    Button::new("proto-raw-uart")
+                    regular_button(Button::new("proto-raw-uart"))
                         .outline()
                         .label(w("返回串口工作区", "UART workspace"))
                         .on_click(cx.listener(|app, _, _, cx| {
@@ -906,7 +918,7 @@ pub(super) fn example(
                     .outline(),
                 );
             let mut history = panel(t)
-                .gap_1()
+                .gap(px(space::XS))
                 .child(
                     row()
                         .flex_wrap()
@@ -939,7 +951,7 @@ pub(super) fn example(
             body = body.child(history);
             let raw = format!("{BAD}\n");
             let mut details = panel(t)
-                .gap_1()
+                .gap(px(space::XS))
                 .child(heading(w("第 1 帧 · ASCII / HEX", "Frame 1 · ASCII / HEX")))
                 .child(plain(format!("ASCII   {BAD}  ␊")));
             for chunk in raw.as_bytes().chunks(16) {
@@ -983,13 +995,15 @@ pub(super) fn example(
                 )
                 .outline()
             });
-            actions = actions.child(Button::new("protocol-no-commit").disabled(true).label(
-                if back {
-                    w("确认回退 · 未接入", "Rollback unavailable")
-                } else {
-                    w("应用 r4 · 未接入", "Apply r4 unavailable")
-                },
-            ));
+            actions = actions.child(
+                regular_button(Button::new("protocol-no-commit"))
+                    .disabled(true)
+                    .label(if back {
+                        w("确认回退 · 未接入", "Rollback unavailable")
+                    } else {
+                        w("应用 r4 · 未接入", "Apply r4 unavailable")
+                    }),
+            );
             let device = w("设备时间优先", "Device first");
             body = body
                 .child(
@@ -1067,7 +1081,7 @@ pub(super) fn example(
         _ => unreachable!(),
     }
     stack()
-        .gap_1()
+        .gap(px(space::XS))
         .w_full()
         .child(nav(true,t, title, lang, cx))
         .child(actions)

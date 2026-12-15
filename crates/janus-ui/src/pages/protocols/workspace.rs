@@ -1,5 +1,8 @@
 //! View leases are independent of device lifetime. Closing a tab never disconnects a device.
 use super::*;
+const FUNCTION_TOGGLE_WIDTH: f32 = 196.;
+const FILE_LABEL_WIDTH: f32 = 148.;
+
 #[path = "commands.rs"]
 mod commands;
 #[path = "simple.rs"]
@@ -335,7 +338,7 @@ pub(super) fn open_after_binding(
 pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
     let w = |z, e| wf(app.language, z, e);
     let mut card = panel(t)
-        .gap_2()
+        .gap(px(space::SM))
         .child(heading(w("已绑定设备", "Bound devices")));
     let names = targets(app);
     for b in app.service.protocol_bindings() {
@@ -354,7 +357,7 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
         let line = row()
             .flex_wrap()
             .child(
-                Button::new(format!("open-bound-{id}"))
+                regular_button(Button::new(format!("open-bound-{id}")))
                     .outline()
                     .label(name)
                     .on_click(cx.listener(move |app, _, window, cx| {
@@ -394,7 +397,7 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
             .child(hint(b.protocol.name.to_string(), t))
             .child(div().flex_1())
             .child(
-                Button::new(format!("locate-bound-{id}"))
+                regular_button(Button::new(format!("locate-bound-{id}")))
                     .label(w("定位", "Locate"))
                     .on_click(cx.listener(move |app, _, window, cx| {
                         if app.binding_open(b) {
@@ -408,7 +411,7 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
             );
         let confirm = app.protocol_panel.live.desk.confirm == Some(b);
         let mut line = line.child(
-            Button::new(format!("unbind-{id}"))
+            regular_button(Button::new(format!("unbind-{id}")))
                 .disabled(blocked)
                 .label(if confirm {
                     w("确认解绑", "Confirm unbind")
@@ -448,7 +451,7 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
         );
         if confirm {
             line = line.child(
-                Button::new(format!("cancel-unbind-{id}"))
+                regular_button(Button::new(format!("cancel-unbind-{id}")))
                     .label(w("取消", "Cancel"))
                     .on_click(cx.listener(|app, _, _, cx| {
                         app.protocol_panel.live.desk.confirm = None;
@@ -463,7 +466,7 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
 pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
     let w = |z, e| wf(app.language, z, e);
     let b = tab.lease.binding;
-    let mut root = stack().w_full().gap_3();
+    let mut root = stack().w_full().gap(px(space::MD));
     if !tab.lease.valid(app) {
         return root.child(commands::history(app, tab, t, cx));
     }
@@ -576,7 +579,7 @@ fn capture(
             tab.capture.functions.contains(&code)
         };
         list = list.child(
-            div().w(px(196.)).child(
+            div().w(px(FUNCTION_TOGGLE_WIDTH)).child(
                 Checkbox::new(format!("cap-{id}-{code}"))
                     .label(label)
                     .checked(selected)
@@ -600,7 +603,7 @@ fn capture(
     let actions = row()
         .flex_wrap()
         .child(
-            Button::new("csv-start")
+            regular_button(Button::new("csv-start"))
                 .primary()
                 .label(w("开始录制", "Start recording"))
                 .disabled(
@@ -628,7 +631,7 @@ fn capture(
                 })),
         )
         .child(
-            Button::new("csv-stop")
+            regular_button(Button::new("csv-stop"))
                 .label(w("停止录制", "Stop recording"))
                 .disabled(!active)
                 .on_click(cx.listener(move |app, _, _, cx| {
@@ -643,7 +646,7 @@ fn capture(
                 })),
         );
     let mut card = panel(t)
-        .gap_2()
+        .gap(px(space::SM))
         .child(heading(if simple.is_some() {
             w("CSV 录制", "CSV recording")
         } else {
@@ -653,7 +656,7 @@ fn capture(
         .child(actions);
     if !busy {
         card = card.child(
-            Button::new("csv-storage-settings")
+            regular_button(Button::new("csv-storage-settings"))
                 .label(w("前往保存设置", "Storage settings"))
                 .on_click(
                     cx.listener(|app, _, _, cx| crate::pages::settings::open_storage(app, cx)),
@@ -677,7 +680,8 @@ fn capture(
                 (label, path.display().to_string())
             })
             .collect::<Vec<_>>();
-        let height = rows.len().min(6) as f32 * 36.;
+        const FILE_ROW_HEIGHT: f32 = control::FORM + space::XXS;
+        let height = rows.len().min(6) as f32 * FILE_ROW_HEIGHT;
         card = card.child(
             uniform_list(("csv-live-files", id), rows.len(), move |range, _, _| {
                 range
@@ -686,10 +690,10 @@ fn capture(
                         let full = path.clone();
                         row()
                             .w_full()
-                            .h(px(36.))
+                            .h(px(FILE_ROW_HEIGHT))
                             .child(
                                 div()
-                                    .w(px(148.))
+                                    .w(px(FILE_LABEL_WIDTH))
                                     .flex_shrink_0()
                                     .truncate()
                                     .child(label.clone()),

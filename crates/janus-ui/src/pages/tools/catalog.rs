@@ -1,6 +1,20 @@
 //! Two catalog levels within the pinned Tools tab.
 use super::*;
 use crate::components::app_icon::{Icon, IconId};
+const CRC_VIOLET: usize = 3;
+const CODEC_TEAL: usize = 5;
+const JOB_MIN_WIDTH: f32 = 280.;
+const JOB_FONT_GROWTH: f32 = 8.;
+const TILE_MIN_EN: f32 = 348.;
+const TILE_MIN_ZH: f32 = 304.;
+const TILE_FONT_GROWTH: f32 = 6.;
+const TILE_GLYPH: f32 = 19.;
+const TILE_TITLE: f32 = 16.;
+const EXAMPLE_HEIGHT: f32 = 46.;
+const EXAMPLE_TEXT: f32 = 17.;
+const DIRECTORY_TITLE: f32 = 22.;
+const LOCAL_RAIL_WIDTH: f32 = 158.;
+const LOCAL_RAIL_TEXT: f32 = 13.;
 fn glyph(tool: Tool) -> Icon {
     match tool {
         Hex => Icon::new(IconId::Code),
@@ -18,18 +32,19 @@ fn glyph(tool: Tool) -> Icon {
         DeviceCatalog => Icon::new(IconId::Connection),
     }
 }
+// Example text sits on the recessed tile. Preserve the palette only if readable.
+fn example_ink(t: Tokens, preferred: u32) -> u32 {
+    let threshold = if t.ink == t.ink_muted { 7.0 } else { 4.5 };
+    if crate::ui::contrast(preferred, t.background) >= threshold {
+        preferred
+    } else {
+        t.ink
+    }
+}
 fn example(tool: Tool, en: bool, t: Tokens) -> (&'static str, &'static str, u32) {
     match tool {
         Hex => ("48 69", "Hi", t.accent),
-        Crc => (
-            "123456789",
-            "0x4B37",
-            if t.ink == Tokens::DARK.ink {
-                0xb699ff
-            } else {
-                0x7450ce
-            },
-        ),
+        Crc => ("123456789", "0x4B37", t.chart_colors()[CRC_VIOLET]),
         Rate => (
             if en {
                 "8 MHz / 69 · 115,200 baud"
@@ -40,15 +55,7 @@ fn example(tool: Tool, en: bool, t: Tokens) -> (&'static str, &'static str, u32)
             t.ok,
         ),
         Timer => (if en { "Paused" } else { "已暂停" }, "00:12:34.560", t.warn),
-        Codec => (
-            "Hi  /  UTF-8",
-            "SGk=",
-            if t.ink == Tokens::DARK.ink {
-                0x54d3df
-            } else {
-                0x007f92
-            },
-        ),
+        Codec => ("Hi  /  UTF-8", "SGk=", t.chart_colors()[CODEC_TEAL]),
         _ => ("", "", t.accent),
     }
 }
@@ -57,27 +64,27 @@ fn title_line(tool: Tool, label: &'static str, color: u32, t: Tokens) -> Div {
     div()
         .flex()
         .items_center()
-        .gap_3()
+        .gap(px(space::MD))
         .child(
             div()
-                .size(px(34.))
-                .rounded_lg()
+                .size(px(control::FORM))
+                .rounded(crate::ui::design::corner::LG)
                 .bg(rgb(t.background))
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(glyph(tool).size(px(19.)).text_color(rgb(color))),
+                .child(glyph(tool).size(px(TILE_GLYPH)).text_color(rgb(color))),
         )
         .child(
             div()
                 .flex_1()
-                .text_size(px(16.))
+                .text_size(px(TILE_TITLE))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(label),
         )
         .child(
             Icon::new(IconId::Right)
-                .size(px(16.))
+                .size(px(control::INLINE_ICON))
                 .text_color(rgb(t.ink_muted)),
         )
 }
@@ -92,16 +99,17 @@ fn tile(
     let (tool, title, _) = CATALOG[index];
     let label = labels::label(en, title);
     let (left, right, color) = example(tool, en, t);
+    let color = example_ink(t, color);
     let mut el = div()
         .id(("tool-tile", index))
         .flex_1()
         .min_w_0()
         .flex()
         .flex_col()
-        .gap_3()
+        .gap(px(space::MD))
         .justify_between()
-        .p_4()
-        .rounded_lg()
+        .p(px(space::LG))
+        .rounded(crate::ui::design::corner::LG)
         .border_1()
         .border_color(rgb(t.line))
         .bg(rgb(t.surface))
@@ -131,15 +139,15 @@ fn tile(
                 .flex()
                 .items_center()
                 .justify_between()
-                .rounded_md()
+                .rounded(crate::ui::design::corner::MD)
                 .bg(rgb(t.background))
-                .h(px(46.))
-                .px_3()
+                .h(px(EXAMPLE_HEIGHT))
+                .px(px(space::MD))
                 .child(div().text_sm().child(left))
                 .child(
                     div()
                         .font_family("Consolas")
-                        .text_size(px(17.))
+                        .text_size(px(EXAMPLE_TEXT))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(color))
                         .child(right),
@@ -148,7 +156,7 @@ fn tile(
     } else {
         // Job cards already describe the operation. Leave the safety boundary
         // in the shared heading rather than repeat a third line per card.
-        el = el.p_2().gap_1();
+        el = el.p(px(space::SM)).gap(px(space::XS));
     }
     el.into_any_element()
 }
@@ -160,10 +168,10 @@ fn gateway(en: bool, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
         .min_w_0()
         .flex()
         .flex_col()
-        .gap_3()
+        .gap(px(space::MD))
         .justify_between()
-        .p_4()
-        .rounded_lg()
+        .p(px(space::LG))
+        .rounded(crate::ui::design::corner::LG)
         .border_1()
         .border_color(rgb(t.line))
         .bg(rgb(t.surface))
@@ -187,24 +195,26 @@ fn gateway(en: bool, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap_2()
-                .min_h(px(46.))
+                .gap(px(space::SM))
+                .min_h(px(EXAMPLE_HEIGHT))
                 .child(
                     div()
                         .id("device-tools")
                         .flex()
                         .items_center()
-                        .gap_2()
-                        .px_3()
-                        .h(px(32.))
-                        .rounded_md()
-                        .bg(rgb(Tokens::LIGHT.accent))
-                        .text_color(rgb(0xffffff))
+                        .gap(px(space::SM))
+                        .px(px(space::MD))
+                        .h(px(control::FORM))
+                        .rounded(crate::ui::design::corner::MD)
+                        .bg(rgb(t.accent))
+                        .text_color(rgb(t.accent_ink))
                         .role(Role::Button)
                         .tab_index(0)
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(0x005da6)))
-                        .focus(move |s| s.border_2().border_color(rgb(t.ink)))
+                        .border_2()
+                        .border_color(rgb(t.accent))
+                        .hover(move |s| s.border_color(rgb(t.accent_ink)))
+                        .focus(move |s| s.border_color(rgb(t.ink)))
                         .on_click(
                             cx.listener(|app, _, w, cx| app.toolbox.open(DeviceCatalog, 0, w, cx)),
                         )
@@ -224,8 +234,8 @@ fn gateway(en: bool, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
                         })
                         .child(
                             Icon::new(IconId::Right)
-                                .size(px(16.))
-                                .text_color(rgb(0xffffff)),
+                                .size(px(control::INLINE_ICON))
+                                .text_color(rgb(t.accent_ink)),
                         ),
                 )
                 .child(go(
@@ -241,11 +251,11 @@ fn gateway(en: bool, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
                 )),
         )
 }
-const DIRECTORY_INSET: f32 = 24.;
+const DIRECTORY_INSET: f32 = space::XXL;
 const TILE_GAP: f32 = 18.;
-const JOB_GAP: f32 = 10.;
+const JOB_GAP: f32 = space::NAV_INSET;
 fn job_columns(area: f32, font: u8) -> usize {
-    let min = 280. + f32::from(font.saturating_sub(14)) * 8.;
+    let min = JOB_MIN_WIDTH + f32::from(font.saturating_sub(14)) * JOB_FONT_GROWTH;
     if area >= 2. * (DIRECTORY_INSET + min) + JOB_GAP {
         2
     } else {
@@ -253,7 +263,8 @@ fn job_columns(area: f32, font: u8) -> usize {
     }
 }
 fn catalog_columns(area: f32, en: bool, font: u8) -> usize {
-    let min_tile = (if en { 348. } else { 304. }) + f32::from(font.saturating_sub(14)) * 6.;
+    let min_tile = (if en { TILE_MIN_EN } else { TILE_MIN_ZH })
+        + f32::from(font.saturating_sub(14)) * TILE_FONT_GROWTH;
     let inner = area - 2. * DIRECTORY_INSET;
     if inner >= 2. * min_tile + TILE_GAP {
         2
@@ -276,14 +287,14 @@ pub(super) fn directory(
     let mut top = div()
         .flex()
         .flex_wrap()
-        .gap_2()
+        .gap(px(space::SM))
         .items_center()
         .border_b_1()
         .border_color(rgb(t.line))
-        .pb_2()
+        .pb(px(space::SM))
         .child(
             Icon::new(IconId::Tools)
-                .size(px(16.))
+                .size(px(control::INLINE_ICON))
                 .text_color(rgb(t.ink_muted)),
         );
     if device {
@@ -313,7 +324,7 @@ pub(super) fn directory(
         .flex()
         .flex_col()
         .gap(px(gap))
-        .px(px(DIRECTORY_INSET - 12.)); // shell supplies p_3
+        .px(px(DIRECTORY_INSET - space::MD)); // shell supplies space::MD
     if device {
         page = page.child(
             top.child(div().flex_1()).child(
@@ -336,10 +347,10 @@ pub(super) fn directory(
             .flex_wrap()
             .items_center()
             .justify_between()
-            .py_1()
+            .py(px(space::XS))
             .child(
                 div()
-                    .text_size(px(22.))
+                    .text_size(px(DIRECTORY_TITLE))
                     .font_weight(FontWeight::BOLD)
                     .child(if device {
                         if en { "Device jobs" } else { "设备任务" }
@@ -372,11 +383,11 @@ pub(super) fn local_navigation(
     let mut rail = div()
         .flex()
         .flex_col()
-        .gap_2()
-        .p_2()
+        .gap(px(space::SM))
+        .p(px(space::SM))
         .bg(rgb(t.background))
-        .rounded_md()
-        .w(px(158.))
+        .rounded(crate::ui::design::corner::MD)
+        .w(px(LOCAL_RAIL_WIDTH))
         .flex_shrink_0()
         .child(note(&t, if en { "Local tools" } else { "本地计算" }));
     for (index, &(tool, label, _)) in CATALOG[..5].iter().enumerate() {
@@ -385,11 +396,11 @@ pub(super) fn local_navigation(
             .id(("local-tool", index))
             .flex()
             .items_center()
-            .gap_2()
-            .rounded_md()
-            .px_2()
-            .h(px(34.))
-            .text_size(px(13.))
+            .gap(px(space::SM))
+            .rounded(crate::ui::design::corner::MD)
+            .px(px(space::SM))
+            .h(px(control::FORM))
+            .text_size(px(LOCAL_RAIL_TEXT))
             .cursor_pointer()
             .tab_index(0)
             .role(Role::Button)
@@ -406,7 +417,7 @@ pub(super) fn local_navigation(
                     cx.stop_propagation()
                 }
             }))
-            .child(glyph(tool).size(px(16.)))
+            .child(glyph(tool).size(px(control::INLINE_ICON)))
             .child(title);
         if active == tool {
             item = item
@@ -444,6 +455,21 @@ fn directory_order(device: bool, hardware: bool) -> &'static [usize] {
 #[cfg(test)]
 mod layout_tests {
     use super::{catalog_columns, directory_order, job_columns};
+    #[test]
+    fn examples_stay_legible_on_the_tile_in_both_contrast_modes() {
+        use super::{Codec, Crc, Hex, Rate, Timer, Tokens, example, example_ink};
+        for base in [Tokens::LIGHT, Tokens::DARK] {
+            for high in [false, true] {
+                let t = base.with_appearance(base.accent, high);
+                for tool in [Hex, Crc, Rate, Timer, Codec] {
+                    let color = example_ink(t, example(tool, true, t).2);
+                    assert!(
+                        crate::ui::contrast(color, t.background) >= if high { 7. } else { 4.5 }
+                    );
+                }
+            }
+        }
+    }
     #[test]
     fn device_demos_are_only_available_in_mock_mode() {
         assert_eq!(directory_order(false, true), &[0, 1, 2, 3, 4]);

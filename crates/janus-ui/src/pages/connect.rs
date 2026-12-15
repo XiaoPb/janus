@@ -62,7 +62,7 @@ pub fn render(context: &PageContext<'_>, cx: &mut gpui_kit::Context<JanusApp>) -
     let mut page = div()
         .flex()
         .flex_col()
-        .gap_4()
+        .gap(crate::ui::design::text_space::LG)
         .child(page_header(
             t!("connect_title", locale = locale).to_string(),
             Some(subtitle.into()),
@@ -102,12 +102,16 @@ fn port_card(
     } else {
         t!("serial_devices", locale = locale).to_string()
     };
-    let mut head = div().flex().items_center().gap_2().child(
-        div()
-            .text_sm()
-            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-            .child(Label::new(title)),
-    );
+    let mut head = div()
+        .flex()
+        .items_center()
+        .gap(crate::ui::design::text_space::SM)
+        .child(
+            div()
+                .text_sm()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .child(Label::new(title)),
+        );
     if context.scan_error.is_some() {
         head = head.child(badge(
             tokens,
@@ -141,7 +145,10 @@ fn port_card(
         )
         .into_any_element()
     } else {
-        let mut rows = div().flex().flex_col().gap_2();
+        let mut rows = div()
+            .flex()
+            .flex_col()
+            .gap(crate::ui::design::text_space::SM);
         for port in ports {
             let status = PortStatus::resolve(
                 &port.port_name,
@@ -170,7 +177,11 @@ fn port_card(
         .into_any_element()
     };
 
-    let mut body = div().flex().flex_col().gap_2().child(body);
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .gap(crate::ui::design::text_space::SM)
+        .child(body);
     if let Some(error) = context.scan_error {
         body = body.child(
             div()
@@ -188,7 +199,7 @@ fn port_card(
         div()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap(crate::ui::design::text_space::MD)
             .child(head)
             .child(body)
             .into_any_element(),
@@ -249,10 +260,10 @@ fn port_row(
         .id(format!("live-uart-port-{port_name}"))
         .flex()
         .items_center()
-        .gap_3()
-        .px_3()
-        .py_2()
-        .rounded_md()
+        .gap(crate::ui::design::text_space::MD)
+        .px(crate::ui::design::text_space::MD)
+        .py(crate::ui::design::text_space::SM)
+        .rounded(crate::ui::design::corner::MD)
         .border_1()
         .border_color(rgb(if row.selected {
             tokens.accent
@@ -269,7 +280,7 @@ fn port_row(
                 .flex()
                 .flex_col()
                 .flex_1()
-                .gap_1()
+                .gap(crate::ui::design::text_space::XS)
                 .child(
                     div()
                         .text_sm()
@@ -316,7 +327,7 @@ fn frame_body(
     div()
         .flex()
         .flex_col()
-        .gap_2()
+        .gap(crate::ui::design::text_space::SM)
         .children(rows)
         .child(divider(tokens))
         .child(kv_row(
@@ -337,7 +348,10 @@ fn recent_card(
     let recent = context.service.settings().recent_connections().to_vec();
     let current = context.serial_params.clone();
 
-    let mut list = div().flex().flex_col().gap_2();
+    let mut list = div()
+        .flex()
+        .flex_col()
+        .gap(crate::ui::design::text_space::SM);
     if recent.is_empty() {
         list = list.child(
             div()
@@ -357,16 +371,16 @@ fn recent_card(
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap_3()
-                .px_3()
-                .py_2()
-                .rounded_md()
+                .gap(crate::ui::design::text_space::MD)
+                .px(crate::ui::design::text_space::MD)
+                .py(crate::ui::design::text_space::SM)
+                .rounded(crate::ui::design::corner::MD)
                 .bg(rgb(tokens.background))
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap_1()
+                        .gap(crate::ui::design::text_space::XS)
                         .child(
                             div()
                                 .text_sm()
@@ -413,10 +427,14 @@ fn status_card(
     let locale = context.locale();
     let params = context.serial_params;
     let _ = cx;
-    let mut body = div().flex().flex_col().gap_2().child(section_label(
-        tokens,
-        t!("current_connection_title", locale = locale).to_string(),
-    ));
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .gap(crate::ui::design::text_space::SM)
+        .child(section_label(
+            tokens,
+            t!("current_connection_title", locale = locale).to_string(),
+        ));
 
     if context.active.connected {
         body = body

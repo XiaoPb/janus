@@ -55,9 +55,9 @@ pub(super) fn view(
         ["时钟频率 · Hz", "分频系数", "过采样倍数", "目标速率 · baud"]
     };
     let values = fields.each_ref().map(|f| f.read(cx).value());
-    let mut body = div().flex().flex_col().gap_2();
+    let mut body = div().flex().flex_col().gap(px(space::SM));
     for pair in [0, 2] {
-        let mut row = div().flex().gap_3();
+        let mut row = div().flex().gap(px(space::MD));
         for i in [pair, pair + 1] {
             row = row.child(
                 div()
@@ -65,10 +65,11 @@ pub(super) fn view(
                     .flex_col()
                     .min_w_0()
                     .flex_1()
-                    .gap_1()
+                    .gap(px(space::XS))
                     .child(note(t, labels[i]))
                     .child(
                         NumberInput::new(&fields[i])
+                            .h(px(control::FORM))
                             .accessibility_label(labels[i])
                             .stepper(false),
                     ),
@@ -79,9 +80,9 @@ pub(super) fn view(
     let mut panel = div()
         .flex()
         .flex_col()
-        .gap_1()
-        .p_3()
-        .rounded_md()
+        .gap(px(space::XS))
+        .p(px(space::MD))
+        .rounded(crate::ui::design::corner::MD)
         .bg(rgb(t.background));
     match compute(values.each_ref().map(|x| x.as_ref())) {
         Ok(v) => {
@@ -118,7 +119,7 @@ pub(super) fn view(
                             div()
                                 .text_color(rgb(t.ink))
                                 .font_family("Consolas")
-                                .text_size(px(15.))
+                                .text_size(px(RESULT_TEXT))
                                 .child(value),
                         ),
                 );

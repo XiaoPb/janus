@@ -3,6 +3,8 @@ use super::*;
 use gpui_kit::base::Disableable;
 use janus_services::{GH_DEFAULT_FPS, GH_FRAME_ID, GhBatch, GhGroup, StreamBinding};
 
+const FPS_FIELD_WIDTH: f32 = 78.;
+
 #[cfg(any(test, debug_assertions))]
 #[path = "function_probe.rs"]
 mod probe;
@@ -401,7 +403,7 @@ impl JanusApp {
             );
             let blocked = full && self.plot_workspace.function_id(&g).is_none();
             out = out.child(
-                Button::new(format!("gh-cross-{i}"))
+                regular_button(Button::new(format!("gh-cross-{i}")))
                     .outline()
                     .label(label)
                     .disabled(blocked)
@@ -425,7 +427,7 @@ impl JanusApp {
         let full = self.plot_workspace.functions.len() >= MAX_TABS;
         if groups.len() > 1 {
             out = out.child(
-                Button::new(format!("gh-all-{}", b.device_id))
+                regular_button(Button::new(format!("gh-all-{}", b.device_id)))
                     .primary()
                     .disabled(full)
                     .label(if en {
@@ -456,7 +458,7 @@ impl JanusApp {
                 .collect::<Vec<_>>()
                 .join(" · ");
             out = out.child(
-                Button::new(format!("gh-{}-{}", b.device_id, g.function_id))
+                regular_button(Button::new(format!("gh-{}-{}", b.device_id, g.function_id)))
                     .outline()
                     .disabled(blocked)
                     .label(label)
@@ -524,14 +526,10 @@ pub(super) fn rate_editor(
     if w.editing_fps == Some(tab) {
         return action_group()
             .child(title)
-            .child(
-                div().w(px(78.)).child(
-                    Input::new(&w.fps)
-                        .aria_label(title)
-                        .with_size(Size::Small)
-                        .h(px(TOOLBAR_HEIGHT)),
-                ),
-            )
+            .child(div().w(px(FPS_FIELD_WIDTH)).child(Styled::h(
+                Input::new(&w.fps).aria_label(title).with_size(Size::Small),
+                px(TOOLBAR_HEIGHT),
+            )))
             .into_any_element();
     }
     let rate = f.fps();
@@ -561,7 +559,7 @@ pub(super) fn rate_editor(
 
 /// When all charts are removed, columns can seed a new editable chart.
 pub(super) fn available(f: &FunctionTab, t: Tokens, en: bool, cx: &mut Cx<'_>) -> gpui_kit::Div {
-    let mut rows = toolbar().gap_2();
+    let mut rows = toolbar().gap(px(space::SM));
     let data = &f.doc.data;
     for (col, key) in data.names.iter().enumerate() {
         let value = data.values[col]

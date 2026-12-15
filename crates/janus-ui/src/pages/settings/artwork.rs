@@ -107,7 +107,7 @@ impl Preferences {
         if route == Route::Home && !record_picker {
             body.child(content)
         } else {
-            body.py_1()
+            body.py(px(space::XS))
                 .child(div().size_full().bg(rgb(t.status_surface())).child(content))
         }
     }
@@ -176,9 +176,9 @@ pub(super) fn panel(p: &Preferences, en: bool, t: Tokens, cx: &mut Context<Janus
         .items_center()
         .flex_wrap()
         .justify_end()
-        .gap_2()
+        .gap(px(space::SM))
         .child(
-            Button::new("art-open")
+            regular_button(Button::new("art-open"))
                 .outline()
                 .label(w("浏览", "Browse"))
                 .disabled(p.artwork.pending)
@@ -186,7 +186,7 @@ pub(super) fn panel(p: &Preferences, en: bool, t: Tokens, cx: &mut Context<Janus
         );
     if s.is_some() || p.artwork.pending {
         controls = controls.child(
-            Button::new("art-clear")
+            regular_button(Button::new("art-clear"))
                 .outline()
                 .label(w("清除", "Clear"))
                 .on_click(cx.listener(|app, _, _, cx| {
@@ -208,9 +208,20 @@ pub(super) fn panel(p: &Preferences, en: bool, t: Tokens, cx: &mut Context<Janus
     if s.is_none() && !p.artwork.pending && !p.artwork.failed {
         return heading;
     }
-    let mut body = div().flex().flex_col().min_w_0().flex_1().gap_2().pb_2();
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .flex_1()
+        .gap(px(space::SM))
+        .pb(px(space::SM));
     if p.artwork.pending {
-        body = body.child(div().h(px(54.)).rounded_md().bg(rgb(t.surface)))
+        body = body.child(
+            div()
+                .h(px(metrics::ART_HEIGHT))
+                .rounded(crate::ui::design::corner::MD)
+                .bg(rgb(t.surface)),
+        )
     } else if p.artwork.failed || (s.is_some() && image.is_none()) {
         body = body.child(
             note(
@@ -229,13 +240,13 @@ pub(super) fn panel(p: &Preferences, en: bool, t: Tokens, cx: &mut Context<Janus
             body = body.child(
                 div()
                     .flex()
-                    .gap_2()
+                    .gap(px(space::SM))
                     .items_center()
                     .child(
                         img(image)
                             .object_fit(ObjectFit::Cover)
-                            .w(px(96.))
-                            .h(px(54.))
+                            .w(px(metrics::ART_WIDTH))
+                            .h(px(metrics::ART_HEIGHT))
                             .opacity(backdrop::opacity(opacity)),
                     )
                     .child(
@@ -271,13 +282,13 @@ pub(super) fn panel(p: &Preferences, en: bool, t: Tokens, cx: &mut Context<Janus
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap_2()
+                .gap(px(space::SM))
                 .child(note(&t, w("图片不透明度", "Image opacity")))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap(px(space::SM))
                         .child(step(false, cx))
                         .child(format!("{opacity}%"))
                         .child(step(true, cx)),
@@ -294,8 +305,8 @@ pub(super) fn panel(p: &Preferences, en: bool, t: Tokens, cx: &mut Context<Janus
     div().flex().flex_col().flex_none().child(heading).child(
         div()
             .flex()
-            .gap_2()
-            .child(div().w(px(16.)).flex_none())
+            .gap(px(space::SM))
+            .child(div().w(px(control::INLINE_ICON)).flex_none())
             .child(body),
     )
 }

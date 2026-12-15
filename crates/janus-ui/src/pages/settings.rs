@@ -1,5 +1,22 @@
 //! One persistent settings tab. Changes are staged until explicitly applied.
 mod appearance;
+/// Settings-specific layout; shared form controls keep the same frame as other pages.
+mod metrics {
+    use super::{control, space};
+    pub const SELECT_WIDTH: f32 = 208.;
+    pub const TTL_WIDTH: f32 = 120.;
+    pub const PATH_WIDTH: f32 = 290.;
+    pub const RETRY_ICON: f32 = 14.;
+    pub const FIELD_CONTENT: f32 = control::FORM + space::XXS + space::HAIRLINE;
+    pub const FIELD_PAD: f32 = space::SM;
+    pub const FIELD_INDENT: f32 = control::INLINE_ICON + space::SM;
+    pub const KEY_WIDTH: f32 = 145.;
+    pub const NUMERIC_WIDTH: f32 = 66.;
+    pub const HEX_WIDTH: f32 = 114.;
+    pub const ART_WIDTH: f32 = 96.;
+    pub const ART_HEIGHT: f32 = 54.;
+    pub const APP_MARK: f32 = 64.;
+}
 mod artwork;
 mod preferences;
 mod recipes;
@@ -28,6 +45,10 @@ macro_rules! toggle_field {
 }
 mod visual;
 use super::PageContext;
+use crate::ui::{
+    design::{control, space},
+    regular_button, regular_input,
+};
 use crate::{
     JanusApp, Route,
     ui::{Tokens, kv_row},
@@ -41,7 +62,6 @@ use gpui_kit::{
     component::{
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
-        input::Input,
         switch::Switch,
     },
     *,
@@ -312,9 +332,13 @@ fn choice(
     // A common trailing edge keeps each settings group aligned. Cap the
     // column on narrow windows to leave room for the label and description.
     div()
-        .w(px(if id == "ttl" { 120. } else { 208. }))
+        .w(px(if id == "ttl" {
+            metrics::TTL_WIDTH
+        } else {
+            metrics::SELECT_WIDTH
+        }))
         .max_w(relative(0.52))
-        .min_h(px(34.))
+        .min_h(px(control::FORM))
         .flex()
         .items_center()
         .min_w_0()
@@ -347,7 +371,7 @@ fn change(
     cx: &mut Context<JanusApp>,
     f: impl Fn(&mut Values) + 'static,
 ) -> Button {
-    Button::new(id)
+    regular_button(Button::new(id))
         .label(label)
         .outline()
         .on_click(cx.listener(move |this, _, _, cx| {
@@ -549,10 +573,10 @@ pub fn render(
                     crate::components::app_icon::Icon::new(
                         crate::components::app_icon::IconId::Retry,
                     )
-                    .size(px(14.)),
+                    .size(px(metrics::RETRY_ICON)),
                 )
                 .child(
-                    Button::new("reset-section")
+                    regular_button(Button::new("reset-section"))
                         .label(l("prefs_reset_this_section"))
                         .ghost()
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -607,14 +631,12 @@ pub fn render(
             let a = change(concat!(stringify!($field), "-"), "−", cx, |d| {
                 d.$field = d.$field.saturating_sub($step).max($min)
             })
-            .min_w(px(34.))
-            .min_h(px(34.))
+            .min_w(px(control::FORM))
             .disabled(v.$field <= $min);
             let b = change(concat!(stringify!($field), "+"), "+", cx, |d| {
                 d.$field = d.$field.saturating_add($step).min($max)
             })
-            .min_w(px(34.))
-            .min_h(px(34.))
+            .min_w(px(control::FORM))
             .disabled(v.$field >= $max);
             body.push(visual::field(
                 t,
@@ -624,7 +646,7 @@ pub fn render(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(px(space::SM))
                     .child(a)
                     .child(
                         div()
@@ -729,8 +751,8 @@ pub fn render(
             div()
                 .flex()
                 .flex_col()
-                .gap_2()
-                .pb_4()
+                .gap(px(space::SM))
+                .pb(px(space::LG))
                 .child(visual::defaults_heading(
                     t,
                     IconId::Terminal,
@@ -848,8 +870,8 @@ pub fn render(
             div()
                 .flex()
                 .flex_col()
-                .gap_2()
-                .pb_4()
+                .gap(px(space::SM))
+                .pb(px(space::LG))
                 .child(visual::defaults_heading(
                     t,
                     crate::components::app_icon::IconId::Uart,
@@ -925,8 +947,8 @@ pub fn render(
             div()
                 .flex()
                 .flex_col()
-                .gap_2()
-                .pb_4()
+                .gap(px(space::SM))
+                .pb(px(space::LG))
                 .child(visual::defaults_heading(
                     t,
                     IconId::Csv,
@@ -950,10 +972,10 @@ pub fn render(
                         "新录制文件的默认保存位置。",
                         "Default folder for new recordings.",
                     ),
-                    div().w(px(290.)).max_w(relative(0.55)).child(
-                        Styled::h(Input::new(input), px(34.))
-                            .aria_label(l("prefs_recording_folder")),
-                    ),
+                    div()
+                        .w(px(metrics::PATH_WIDTH))
+                        .max_w(relative(0.55))
+                        .child(regular_input(input).aria_label(l("prefs_recording_folder"))),
                 )
             } else {
                 visual::field(
@@ -964,8 +986,7 @@ pub fn render(
                         "新录制文件的默认保存位置。",
                         "Default folder for new recordings.",
                     ),
-                    Button::new("path")
-                        .min_h(px(34.))
+                    regular_button(Button::new("path"))
                         .max_w(relative(0.55))
                         .tooltip(v.displayed_folder())
                         .child(div().min_w_0().truncate().child(v.displayed_folder()))
@@ -1023,8 +1044,8 @@ pub fn render(
             div()
                 .flex()
                 .flex_col()
-                .gap_2()
-                .pb_4()
+                .gap(px(space::SM))
+                .pb(px(space::LG))
                 .child(visual::defaults_heading(
                     t,
                     IconId::OpenFolder,
@@ -1039,7 +1060,7 @@ pub fn render(
                 .child(visual::rows(t, body))
                 .children(context.mock().then(|| {
                     visual::group(t)
-                        .py_3()
+                        .py(px(space::MD))
                         .flex_shrink_0()
                         .child(sharing::panel(t, &prefs.sharing, locale == "en", cx))
                 }))
@@ -1047,17 +1068,22 @@ pub fn render(
         Shortcuts => render_section(|| shortcuts::reference(t, locale)),
         About => render_section(|| {
             let (header, updates) = visual::about(prefs, *t, locale, context.mock(), cx);
-            let mut body = div().flex().flex_col().gap_2().flex_none().child(updates);
+            let mut body = div()
+                .flex()
+                .flex_col()
+                .gap(px(space::SM))
+                .flex_none()
+                .child(updates);
             if context.mock() && prefs.summary {
                 let summary = diagnostic(env!("CARGO_PKG_VERSION"), std::env::consts::OS, true);
                 body = body
-                        .child(note(t, summary.clone()).pt_2())
+                        .child(note(t, summary.clone()).pt(px(space::SM)))
                         .child(note(
                             t,
                             l("prefs_the_summary_is_handed_to_the_system_clipboard_only_when_you_click_nothing_is_sent"),
                         ))
                         .child(
-                            Button::new("copy-diagnostics")
+                            regular_button(Button::new("copy-diagnostics"))
                                 .label(l("prefs_copy_diagnostics_summary"))
                                 .outline()
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1077,8 +1103,8 @@ pub fn render(
             div()
                 .flex()
                 .flex_col()
-                .gap_2()
-                .pb_4()
+                .gap(px(space::SM))
+                .pb(px(space::LG))
                 .child(header.flex_none())
                 .child(body)
                 .child(visual::locations(*t, locale, cx).flex_none())
@@ -1093,10 +1119,10 @@ pub fn render(
         .min_w_0()
         .flex()
         .flex_col()
-        .gap_3()
-        .p_3()
+        .gap(px(space::MD))
+        .p(px(space::MD))
         .bg(rgb(t.background))
-        .rounded_lg()
+        .rounded(crate::ui::design::corner::LG)
         .min_h_0()
         .child(head.flex_shrink_0())
         .when_some(prefs.restore_issue, |el, issue| {
@@ -1141,7 +1167,7 @@ pub fn render(
                     .flex_shrink_0()
                     .border_t_1()
                     .border_color(rgb(t.line))
-                    .pt_1()
+                    .pt(px(space::XS))
                     .child(note(t, message).when(warning, |el| el.text_color(rgb(t.warn)))),
             )
             .child(
@@ -1150,9 +1176,9 @@ pub fn render(
                     .justify_end()
                     .flex_wrap()
                     .flex_shrink_0()
-                    .gap_2()
+                    .gap(px(space::SM))
                     .child(
-                        Button::new("discard")
+                        regular_button(Button::new("discard"))
                             .label(l("prefs_discard_changes"))
                             .outline()
                             .disabled(!dirty && !loading)
@@ -1170,14 +1196,14 @@ pub fn render(
                             })),
                     )
                     .child(
-                        Button::new("save-prefs")
+                        regular_button(Button::new("save-prefs"))
                             .label(l("prefs_save_locally"))
                             .outline()
                             .disabled(prefs.memory_only || loading || result.is_err())
                             .on_click(cx.listener(|this, _, _, cx| apply(this, cx, true))),
                     )
                     .child(
-                        Button::new("apply")
+                        regular_button(Button::new("apply"))
                             .label(l("prefs_apply"))
                             .primary()
                             .disabled(loading || !dirty || result.is_err())
@@ -1187,7 +1213,7 @@ pub fn render(
     }
     div()
         .flex()
-        .gap_1()
+        .gap(px(space::XS))
         .items_stretch()
         .size_full()
         .min_h_0()

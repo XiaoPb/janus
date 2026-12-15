@@ -9,6 +9,12 @@ use gpui_kit::{
 };
 use janus_services::{GhGroup, SessionKey, StreamBinding, TransportType};
 
+const SELECT_MIN_WIDTH: f32 = 124.;
+const MENU_WIDTH: f32 = 260.;
+const MENU_MAX_HEIGHT: f32 = 246.;
+const TRANSPORT_WIDTH: f32 = 58.;
+const DEVICE_WIDTH: f32 = 164.;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Source {
     binding: StreamBinding,
@@ -207,8 +213,8 @@ impl RenderOnce for Picker {
                     .id(format!("{key}-field"))
                     .aria_label(field)
                     .flex_1()
-                    .min_w(px(124.))
-                    .h(px(34.))
+                    .min_w(px(SELECT_MIN_WIDTH))
+                    .h(px(control::FORM))
                     .child(
                         Combobox::new(&input)
                             .disabled(empty)
@@ -217,14 +223,14 @@ impl RenderOnce for Picker {
                             .empty(|_, _| div())
                             .placeholder("")
                             .search_placeholder("")
-                            .menu_width(px(260.))
-                            .menu_max_h(px(246.))
+                            .menu_width(px(MENU_WIDTH))
+                            .menu_max_h(px(MENU_MAX_HEIGHT))
                             .w_full()
-                            .h(px(34.)),
+                            .h(px(control::FORM)),
                     ),
             )
             .child(
-                Button::new(format!("{key}-open"))
+                regular_button(Button::new(format!("{key}-open")))
                     .label(if en { "Open plot" } else { "打开绘图" })
                     .disabled(!can_open)
                     .on_click(move |_, _, cx| {
@@ -260,7 +266,7 @@ impl RenderOnce for Picker {
             );
         if multiple {
             controls = controls.child(
-                Button::new(format!("{key}-all"))
+                regular_button(Button::new(format!("{key}-all")))
                     .primary()
                     .label(if en {
                         "Open all functions"
@@ -291,7 +297,7 @@ impl RenderOnce for Picker {
 
 pub(super) fn panel(app: &JanusApp, t: Tokens, en: bool, cx: &mut Cx<'_>) -> gpui_kit::Div {
     let mut body = card(t)
-        .gap_3()
+        .gap(px(space::MD))
         .child(div().font_weight(FontWeight::SEMIBOLD).child(if en {
             "Select protocol source"
         } else {
@@ -332,8 +338,12 @@ pub(super) fn panel(app: &JanusApp, t: Tokens, en: bool, cx: &mut Cx<'_>) -> gpu
         };
         body = body.child(
             toolbar()
-                .child(div().w(px(58.)).child(transport(binding.transport)))
-                .child(div().w(px(164.)).min_w_0().truncate().child(name))
+                .child(
+                    div()
+                        .w(px(TRANSPORT_WIDTH))
+                        .child(transport(binding.transport)),
+                )
+                .child(div().w(px(DEVICE_WIDTH)).min_w_0().truncate().child(name))
                 .child(Picker {
                     app: cx.weak_entity(),
                     source,

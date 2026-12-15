@@ -30,8 +30,8 @@ impl Preview {
 pub(super) fn panel(t: &Tokens, ui: &Preview, en: bool, cx: &mut Context<JanusApp>) -> Div {
     let now = Instant::now();
     let active = ui.active(now);
-    let mut panel = div().flex().flex_col().gap_2().child(
-        Button::new("mcp-preview")
+    let mut panel = div().flex().flex_col().gap(px(space::SM)).child(
+        regular_button(Button::new("mcp-preview"))
             .label(if active {
                 word(en, "MCP · 模拟授权中", "MCP · Mock grant active")
             } else {
@@ -61,9 +61,9 @@ pub(super) fn panel(t: &Tokens, ui: &Preview, en: bool, cx: &mut Context<JanusAp
         panel = panel.child(
             div()
                 .flex()
-                .gap_2()
+                .gap(px(space::SM))
                 .child(
-                    Button::new("mcp-test")
+                    regular_button(Button::new("mcp-test"))
                         .label(word(en, "模拟只读查询", "Test read-only query"))
                         .outline()
                         .on_click(cx.listener(|app, _, _, cx| {
@@ -73,7 +73,7 @@ pub(super) fn panel(t: &Tokens, ui: &Preview, en: bool, cx: &mut Context<JanusAp
                         })),
                 )
                 .child(
-                    Button::new("mcp-revoke")
+                    regular_button(Button::new("mcp-revoke"))
                         .label(word(en, "撤销", "Revoke"))
                         .outline()
                         .on_click(cx.listener(|app, _, _, cx| {
@@ -101,7 +101,7 @@ pub(super) fn panel(t: &Tokens, ui: &Preview, en: bool, cx: &mut Context<JanusAp
         panel = panel.child(
             div()
                 .flex()
-                .gap_2()
+                .gap(px(space::SM))
                 .child(choice(
                     "ttl",
                     if en {
@@ -121,7 +121,7 @@ pub(super) fn panel(t: &Tokens, ui: &Preview, en: bool, cx: &mut Context<JanusAp
                     |p, i| p.sharing.ttl = i,
                 ))
                 .child(
-                    Button::new("mcp-grant")
+                    regular_button(Button::new("mcp-grant"))
                         .label(word(en, "模拟授权此包", "Simulate grant"))
                         .outline()
                         .on_click(cx.listener(|app, _, _, cx| {

@@ -1,6 +1,32 @@
 //! Section navigation and visual settings use the shared Tabler adapter.
 use super::*;
 use crate::components::app_icon::{Icon, IconId};
+mod rail_metrics {
+    pub const BREAKPOINT: f32 = 1040.;
+    pub const WIDTH: f32 = 208.;
+    pub const ROW: f32 = 35.;
+    pub const MARKER_INSET: f32 = 3.;
+    pub const MARKER_HEIGHT: f32 = 17.;
+    pub const DIRTY_DOT: f32 = 5.;
+}
+mod preview_metrics {
+    pub const TILE: f32 = 108.;
+    pub const WINDOW_HEIGHT: f32 = 58.;
+    pub const LABEL_HEIGHT: f32 = 23.;
+    pub const CHECK_ICON: f32 = 14.;
+    pub const MINI_GAP: f32 = 3.;
+    pub const MINI_PAD: f32 = 5.;
+    pub const MINI_LINE: f32 = 3.;
+    pub const MINI_SWITCH_WIDTH: f32 = 13.;
+    pub const MINI_SWITCH_HEIGHT: f32 = 6.;
+    pub const HUE_MIN: f32 = 144.;
+    pub const HUE_MAX: f32 = 288.;
+    pub const HUE_HEIGHT: f32 = 22.;
+    pub const SWATCH: f32 = 28.;
+    pub const SWATCH_TARGET: f32 = SWATCH + 2. * super::space::XS;
+    pub const SWATCH_GAP: f32 = 5.;
+}
+const DIVIDER_ALPHA: u32 = 0x50;
 type Cx<'a> = Context<'a, JanusApp>;
 pub(super) const COLORS: [u32; 10] = [
     0x1265d7, 0x00765f, 0x7248c7, 0xb34d06, 0x5354ae, 0xad3977, 0xaf3436, 0x995800, 0x007f8b,
@@ -10,7 +36,9 @@ pub(super) fn word(en: bool, zh: &'static str, eng: &'static str) -> &'static st
     if en { eng } else { zh }
 }
 fn glyph(id: IconId, col: u32) -> Icon {
-    Icon::new(id).size(px(16.)).text_color(rgb(col))
+    Icon::new(id)
+        .size(px(control::INLINE_ICON))
+        .text_color(rgb(col))
 }
 fn active_key(e: &KeyDownEvent) -> bool {
     !e.is_held
@@ -32,13 +60,13 @@ fn section_icon(section: Section) -> IconId {
 // GPUI already reports logical pixels. Resizing the outer rail must not
 // change the Settings navigation or mutate the current category or draft.
 fn compact_rail(viewport: Pixels) -> bool {
-    viewport < px(1040.)
+    viewport < px(rail_metrics::BREAKPOINT)
 }
 pub(super) fn rail_width(viewport: Pixels) -> Pixels {
     if compact_rail(viewport) {
-        px(56.)
+        px(crate::ui::design::shell::RAIL_COMPACT_WIDTH)
     } else {
-        px(208.)
+        px(rail_metrics::WIDTH)
     }
 }
 fn category_target(index: usize, key: &str) -> Option<usize> {
@@ -70,12 +98,12 @@ pub(super) fn rail(
     let mut nav = div()
         .flex()
         .flex_col()
-        .gap(px(2.))
-        .p(px(8.))
+        .gap(px(space::XXS))
+        .p(px(space::SM))
         .w_full()
         .flex_shrink_0()
         .bg(rgb(t.background))
-        .rounded_md();
+        .rounded(crate::ui::design::corner::MD);
     for (i, section) in SECTIONS.into_iter().enumerate() {
         let selected = section == state.section;
         let title = if section == About {
@@ -88,14 +116,14 @@ pub(super) fn rail(
             .relative()
             .flex()
             .flex_shrink_0()
-            .gap(px(10.))
+            .gap(px(space::NAV_INSET))
             .items_center()
-            .h(px(35.))
+            .h(px(rail_metrics::ROW))
             .when(compact, |s| s.justify_center())
-            .when(!compact, |s| s.px(px(12.)))
+            .when(!compact, |s| s.px(px(space::MD)))
             .border_1()
             .border_color(rgba(0))
-            .rounded_md()
+            .rounded(crate::ui::design::corner::MD)
             .text_size(gpui_kit::rems(13. / 14.))
             .role(Role::Tab)
             .aria_selected(selected)
@@ -142,11 +170,11 @@ pub(super) fn rail(
                 .child(
                     div()
                         .absolute()
-                        .left(px(3.))
-                        .top(px(8.))
-                        .w(px(2.))
-                        .h(px(17.))
-                        .rounded_full()
+                        .left(px(rail_metrics::MARKER_INSET))
+                        .top(px(space::SM))
+                        .w(px(space::XXS))
+                        .h(px(rail_metrics::MARKER_HEIGHT))
+                        .rounded(crate::ui::design::corner::FULL)
                         .bg(rgb(t.accent)),
                 );
         }
@@ -154,10 +182,10 @@ pub(super) fn rail(
             item = item.child(
                 div()
                     .absolute()
-                    .right(px(3.))
-                    .top(px(4.))
-                    .size(px(5.))
-                    .rounded_full()
+                    .right(px(rail_metrics::MARKER_INSET))
+                    .top(px(space::XS))
+                    .size(px(rail_metrics::DIRTY_DOT))
+                    .rounded(crate::ui::design::corner::FULL)
                     .bg(rgb(t.accent)),
             )
         }
@@ -172,8 +200,8 @@ pub(super) fn group(t: &Tokens) -> Div {
         .bg(rgb(t.surface))
         .border_1()
         .border_color(rgb(t.line))
-        .rounded_lg()
-        .px_3()
+        .rounded(crate::ui::design::corner::LG)
+        .px(px(space::MD))
 }
 /// Use the same paper, inset and divider as Appearance, without a second
 /// stroke against the card's bottom edge.
@@ -188,8 +216,8 @@ pub(super) fn defaults_heading(t: &Tokens, icon: IconId, text: &'static str) -> 
     div()
         .flex()
         .items_center()
-        .gap_2()
-        .pt_1()
+        .gap(px(space::SM))
+        .pt(px(space::XS))
         .child(glyph(icon, t.ink_muted))
         .child(caption(text))
 }
@@ -210,7 +238,7 @@ fn copy(t: &Tokens, id: IconId, title: &'static str, _desc: &'static str) -> Div
         .flex_1()
         .min_w_0()
         .flex()
-        .gap_2()
+        .gap(px(space::SM))
         .items_center()
         .child(glyph(id, t.ink_muted))
         .child(
@@ -219,7 +247,7 @@ fn copy(t: &Tokens, id: IconId, title: &'static str, _desc: &'static str) -> Div
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap(px(space::XS))
                 .child(caption(title)),
         )
 }
@@ -234,13 +262,15 @@ pub(super) fn field(
     div()
         .flex()
         .items_center()
-        .gap_2()
+        .gap(px(space::SM))
         .justify_between()
         .flex_shrink_0()
-        .min_h(px(37. + 2. * t.density.padding(8.)))
-        .py(px(t.density.padding(8.)))
+        .min_h(px(
+            metrics::FIELD_CONTENT + 2. * t.density.padding(metrics::FIELD_PAD)
+        ))
+        .py(px(t.density.padding(metrics::FIELD_PAD)))
         .border_b_1()
-        .border_color(rgba((t.ink_muted << 8) | 0x50))
+        .border_color(rgba((t.ink_muted << 8) | DIVIDER_ALPHA))
         .child(copy(t, id, title, desc))
         .child(control)
 }
@@ -252,34 +282,34 @@ fn mode_thumbnail(i: usize, v: &Values) -> Div {
         let shell = v.tinted_shell(t);
         let line = |fraction: f32, color: u32| {
             div()
-                .h(px(3.))
+                .h(px(preview_metrics::MINI_LINE))
                 .w(relative(fraction))
-                .rounded_full()
+                .rounded(crate::ui::design::corner::FULL)
                 .bg(rgb(color))
         };
         let rail = div()
             .w(relative(0.20))
             .flex()
             .flex_col()
-            .pt(px(4.))
-            .gap(px(5.))
+            .pt(px(space::XS))
+            .gap(px(preview_metrics::MINI_PAD))
             .child(line(0.92, t.ink_muted))
             .child(line(0.64, t.ink_muted))
             .child(line(0.8, t.ink_muted));
         let paper = div()
             .flex_1()
             .min_w_0()
-            .rounded_sm()
-            .p(px(4.))
+            .rounded(crate::ui::design::corner::SM)
+            .p(px(space::XS))
             .flex()
             .flex_col()
-            .gap(px(3.))
+            .gap(px(preview_metrics::MINI_GAP))
             .bg(rgb(t.surface))
             .child(
                 div()
                     .bg(rgb(t.accent_soft))
-                    .rounded_sm()
-                    .p(px(2.))
+                    .rounded(crate::ui::design::corner::SM)
+                    .p(px(space::XXS))
                     .child(line(0.59, t.accent)),
             )
             .child(line(0.79, t.line))
@@ -287,21 +317,26 @@ fn mode_thumbnail(i: usize, v: &Values) -> Div {
             .child(
                 div().flex().justify_end().child(
                     div()
-                        .w(px(13.))
-                        .h(px(6.))
-                        .rounded_full()
+                        .w(px(preview_metrics::MINI_SWITCH_WIDTH))
+                        .h(px(preview_metrics::MINI_SWITCH_HEIGHT))
+                        .rounded(crate::ui::design::corner::FULL)
                         .bg(rgb(t.accent))
                         .flex()
                         .justify_end()
-                        .p(px(1.))
-                        .child(div().size(px(4.)).rounded_full().bg(rgb(t.accent_ink))),
+                        .p(px(space::HAIRLINE))
+                        .child(
+                            div()
+                                .size(px(space::XS))
+                                .rounded(crate::ui::design::corner::FULL)
+                                .bg(rgb(t.accent_ink)),
+                        ),
                 ),
             );
         div()
             .size_full()
             .flex()
-            .p(px(5.))
-            .gap(px(5.))
+            .p(px(preview_metrics::MINI_PAD))
+            .gap(px(preview_metrics::MINI_PAD))
             .bg(rgb(shell.background))
             .child(rail)
             .child(paper)
@@ -309,9 +344,9 @@ fn mode_thumbnail(i: usize, v: &Values) -> Div {
     let frame = div()
         .relative()
         .w_full()
-        .h(px(58.))
+        .h(px(preview_metrics::WINDOW_HEIGHT))
         .flex_none()
-        .rounded_sm()
+        .rounded(crate::ui::design::corner::SM)
         .overflow_hidden();
     match i {
         1 => frame.child(window(Tokens::LIGHT)),
@@ -359,11 +394,11 @@ fn preview(i: usize, title: &'static str, v: &Values, t: Tokens, cx: &mut Cx<'_>
     div()
         .id(("scheme", i))
         .flex_none()
-        .size(px(108.))
+        .size(px(preview_metrics::TILE))
         .justify_center()
-        .rounded_md()
-        .p_1()
-        .gap_1()
+        .rounded(crate::ui::design::corner::MD)
+        .p(px(space::XS))
+        .gap(px(space::XS))
         .flex()
         .flex_col()
         .border_2()
@@ -403,17 +438,17 @@ fn preview(i: usize, title: &'static str, v: &Values, t: Tokens, cx: &mut Cx<'_>
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap(px(4.))
+                .gap(px(space::XS))
                 .when(selected, |s| {
                     s.child(
                         Icon::new(IconId::Success)
-                            .size(px(14.))
+                            .size(px(preview_metrics::CHECK_ICON))
                             .text_color(rgb(t.accent)),
                     )
                 })
                 // Allow four CJK glyphs plus the selection icon at the largest UI scale.
                 .text_size(px((v.size as f32 * 12. / 14.).clamp(11., 18.)))
-                .line_height(px(23.))
+                .line_height(px(preview_metrics::LABEL_HEIGHT))
                 .font_weight(if selected {
                     FontWeight::BOLD
                 } else {
@@ -537,12 +572,12 @@ fn hue_strip(v: &Values, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
     let mut strip = div()
         .id("custom-accent-hue")
         .flex_1()
-        .min_w(px(144.))
-        .max_w(px(288.))
+        .min_w(px(preview_metrics::HUE_MIN))
+        .max_w(px(preview_metrics::HUE_MAX))
         .flex()
-        .h(px(22.))
+        .h(px(preview_metrics::HUE_HEIGHT))
         .overflow_hidden()
-        .rounded_full()
+        .rounded(crate::ui::design::corner::FULL)
         .cursor_pointer()
         .tab_index(0)
         .role(Role::Slider)
@@ -601,7 +636,11 @@ fn palette(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
     use gpui_kit::component::tooltip::Tooltip;
     let v = &p.state.draft;
     let current = AccentChoice::current(v);
-    let mut strip = div().pl(px(24.)).flex().flex_wrap().gap(px(5.));
+    let mut strip = div()
+        .pl(px(metrics::FIELD_INDENT))
+        .flex()
+        .flex_wrap()
+        .gap(px(preview_metrics::SWATCH_GAP));
     let choices = [3, 0, 4, 2, 5, 6, 7, 1, 8, 9]
         .map(Swatch)
         .into_iter()
@@ -615,7 +654,10 @@ fn palette(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
             app.preferences.state.note = None;
             cx.notify()
         };
-        let dot = div().size(px(28.)).flex_none().rounded_full();
+        let dot = div()
+            .size(px(preview_metrics::SWATCH))
+            .flex_none()
+            .rounded(crate::ui::design::corner::FULL);
         let content = match choice {
             Swatch(i) => dot.bg(rgb(COLORS[i])),
             Windows => {
@@ -641,13 +683,13 @@ fn palette(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
         strip = strip.child(
             div()
                 .id(("swatch", id))
-                .size(px(36.))
+                .size(px(preview_metrics::SWATCH_TARGET))
                 .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .rounded_full()
+                .rounded(crate::ui::design::corner::FULL)
                 .border_2()
                 .border_color(rgb(if selected { t.ink } else { t.surface }))
                 .focus(move |s| s.border_color(rgb(t.accent)))
@@ -670,8 +712,8 @@ fn palette(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap_1()
-        .py_2()
+        .gap(px(space::XS))
+        .py(px(space::SM))
         .border_b_1()
         .border_color(rgb(t.line))
         .child(
@@ -687,7 +729,8 @@ fn palette(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
                 .child(help(&t, current.label(en)))
                 .when(current != Swatch(0), |row| {
                     row.child(
-                        Button::new("reset-accent")
+                        regular_button(Button::new("reset-accent"))
+                            .w(px(control::FORM))
                             .ghost()
                             .child(glyph(IconId::Retry, t.ink_muted))
                             .accessibility_label(word(en, "重置强调色", "Reset accent"))
@@ -707,15 +750,15 @@ fn palette(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
             s.child(
                 div()
                     .flex()
-                    .pl(px(24.))
+                    .pl(px(metrics::FIELD_INDENT))
                     .items_center()
                     .flex_wrap()
-                    .gap_2()
+                    .gap(px(space::SM))
                     .child(hue_strip(v, t, en, cx))
                     .child(
                         div()
-                            .size(px(16.))
-                            .rounded_full()
+                            .size(px(control::INLINE_ICON))
+                            .rounded(crate::ui::design::corner::FULL)
                             .bg(rgb(v.manual_accent_rgb()))
                             .border_1()
                             .border_color(rgb(t.line)),
@@ -765,8 +808,8 @@ fn material_field(p: &Preferences, t: Tokens, en: bool, cx: &mut Cx<'_>) -> Div 
         div()
             .flex()
             .items_center()
-            .gap_2()
-            .child(div().w(px(16.)).flex_none())
+            .gap(px(space::SM))
+            .child(div().w(px(control::INLINE_ICON)).flex_none())
             .child(
                 div()
                     .flex_1()
@@ -779,15 +822,15 @@ fn material_field(p: &Preferences, t: Tokens, en: bool, cx: &mut Cx<'_>) -> Div 
         .flex()
         .flex_col()
         .flex_shrink_0()
-        .gap_2()
-        .py_2()
+        .gap(px(space::SM))
+        .py(px(space::SM))
         .border_b_1()
-        .border_color(rgba((t.ink_muted << 8) | 0x50))
+        .border_color(rgba((t.ink_muted << 8) | DIVIDER_ALPHA))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap(px(space::SM))
                 .justify_between()
                 .child(copy(&t, IconId::WindowMaximize, label, description))
                 .child(appearance::picker(true, p, en, cx)),
@@ -798,9 +841,11 @@ fn material_field(p: &Preferences, t: Tokens, en: bool, cx: &mut Cx<'_>) -> Div 
                 row(w("自定义色调", "Custom tint"))
                     .child(
                         div()
-                            .size(px(16.))
-                            .rounded_full()
-                            .bg(rgb(v.custom_background.unwrap_or(0x808080)))
+                            .size(px(control::INLINE_ICON))
+                            .rounded(crate::ui::design::corner::FULL)
+                            .bg(rgb(v
+                                .custom_background
+                                .unwrap_or(appearance::CUSTOM_BACKGROUND_DEFAULT)))
                             .border_1()
                             .border_color(rgb(t.line)),
                     )
@@ -815,7 +860,7 @@ fn material_field(p: &Preferences, t: Tokens, en: bool, cx: &mut Cx<'_>) -> Div 
         })
         .child(
             div().flex().items_center().child(
-                Button::new("frame-options")
+                regular_button(Button::new("frame-options"))
                     .track_focus(&focus)
                     .aria_expanded(open)
                     .ghost()
@@ -841,7 +886,7 @@ fn material_field(p: &Preferences, t: Tokens, en: bool, cx: &mut Cx<'_>) -> Div 
                     div()
                         .flex()
                         .items_center()
-                        .gap_1()
+                        .gap(px(space::XS))
                         .child(appearance::entry(
                             3,
                             w("外框覆盖强度 %", "Frame overlay strength %"),
@@ -861,7 +906,11 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
     let en = locale == "en";
     let w = |z, e| word(en, z, e);
     let l = |k| labels(locale, k);
-    let mut strip = div().flex().flex_wrap().gap_2().py_2();
+    let mut strip = div()
+        .flex()
+        .flex_wrap()
+        .gap(px(space::SM))
+        .py(px(space::SM));
     for i in MODES {
         let name = match i {
             1 => l("prefs_light"),
@@ -876,9 +925,9 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
         div()
             .flex()
             .items_center()
-            .gap_2()
-            .py_2()
-            .pl(px(16.))
+            .gap(px(space::SM))
+            .py(px(space::SM))
+            .pl(px(space::LG))
             .child(shade)
             .child(choice(
                 "dark-style",
@@ -892,7 +941,7 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
     let size = div()
         .flex()
         .items_center()
-        .gap_1()
+        .gap(px(space::XS))
         .child(step_size(false, cx).disabled(v.size <= 10))
         .child(appearance::entry(
             0,
@@ -945,7 +994,7 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
     div()
         .flex()
         .flex_col()
-        .gap_2()
+        .gap(px(space::SM))
         .child(caption(w("主题模式", "Theme mode")))
         .child(theme)
         .child(caption(w("颜色与背景", "Colors and background")))
@@ -1047,8 +1096,8 @@ pub(super) fn language(v: &Values, t: Tokens, locale: &'static str, cx: &mut Cx<
     div()
         .flex()
         .flex_col()
-        .gap_2()
-        .pb_4()
+        .gap(px(space::SM))
+        .pb(px(space::LG))
         .child(caption(w("界面语言", "Language")))
         .child(lang)
         .child(caption(w("日期与时间", "Date and time")))
@@ -1072,7 +1121,7 @@ pub(super) fn about(
         ))
     });
     let focus = p.diagnostic_focus.get_or_init(|| cx.focus_handle()).clone();
-    let license = Button::new("license")
+    let license = regular_button(Button::new("license"))
         .label(l("prefs_apache_2_0_view_license"))
         .outline()
         .on_click(cx.listener(|app, _, _, cx| {
@@ -1083,16 +1132,20 @@ pub(super) fn about(
         .w_full()
         .flex()
         .items_center()
-        .gap_4()
-        .p_2()
-        .child(img(image.clone()).size(px(64.)).flex_shrink_0())
+        .gap(px(space::LG))
+        .p(px(space::SM))
+        .child(
+            img(image.clone())
+                .size(px(metrics::APP_MARK))
+                .flex_shrink_0(),
+        )
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap(px(space::XS))
                 .child(
                     div()
                         .text_size(gpui_kit::rems(22. / 14.))
@@ -1101,7 +1154,7 @@ pub(super) fn about(
                 )
                 .child(license),
         );
-    let mut result = div().flex().flex_col().gap_2().child(header);
+    let mut result = div().flex().flex_col().gap(px(space::SM)).child(header);
     if p.license {
         result = result.child(
             group(&t)
@@ -1118,7 +1171,7 @@ pub(super) fn about(
             "重新打开主页，保留当前会话和配置。",
             "Open Home without closing sessions.",
         ),
-        Button::new("home")
+        regular_button(Button::new("home"))
             .label(w("重新打开", "Reopen"))
             .outline()
             .on_click(cx.listener(|app, _, _, cx| {
@@ -1140,7 +1193,7 @@ pub(super) fn about(
                 .items_center()
                 .children((!p.summary).then(|| glyph(IconId::Expand, t.ink)))
                 .child(
-                    Button::new("diagnostics")
+                    regular_button(Button::new("diagnostics"))
                         .track_focus(&focus)
                         .aria_expanded(p.summary)
                         .label(if p.summary {
@@ -1176,16 +1229,17 @@ pub(super) fn locations(t: Tokens, locale: &'static str, cx: &mut Cx<'_>) -> Div
             "在数据与存储中查看或更改默认目录。",
             "View or change defaults in Data and storage.",
         ),
-        Button::new("about-data")
+        regular_button(Button::new("about-data"))
             .label(l("prefs_view_recording_folder"))
             .outline()
             .on_click(cx.listener(|app, _, _, cx| select(app, Storage, cx))),
     ));
-    div().flex().flex_col().gap_2().child(fields)
+    div().flex().flex_col().gap(px(space::SM)).child(fields)
 }
 
 fn step_size(inc: bool, cx: &mut Cx<'_>) -> Button {
-    Button::new(("size-step", inc as usize))
+    regular_button(Button::new(("size-step", inc as usize)))
+        .min_w(px(control::FORM))
         .label(if inc { "+" } else { "−" })
         .outline()
         .on_click(cx.listener(move |app, _, _, cx| {

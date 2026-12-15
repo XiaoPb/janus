@@ -41,9 +41,14 @@ fn key_name(locale: &str, key: &'static str) -> &'static str {
 }
 
 pub(super) fn reference(t: &Tokens, locale: &str) -> Div {
-    let mut body = div().flex().flex_col().gap_2().min_w_0().pb_4();
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .gap(px(space::SM))
+        .min_w_0()
+        .pb(px(space::LG));
     for &(group, entries) in SCOPE {
-        body = body.child(visual::caption(labels(locale, group)).pt_1());
+        body = body.child(visual::caption(labels(locale, group)).pt(px(space::XS)));
         let mut section = Vec::new();
         for &(key, action) in entries {
             section.push(
@@ -51,24 +56,24 @@ pub(super) fn reference(t: &Tokens, locale: &str) -> Div {
                     .flex()
                     .items_center()
                     .flex_wrap()
-                    .gap_2()
+                    .gap(px(space::SM))
                     .flex_none()
-                    .min_h(px(53.))
-                    .py(px(8.))
+                    .min_h(px(metrics::FIELD_CONTENT + 2. * metrics::FIELD_PAD))
+                    .py(px(metrics::FIELD_PAD))
                     .border_b_1()
                     .border_color(rgba((t.ink_muted << 8) | 0x50))
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(145.))
+                            .min_w(px(metrics::KEY_WIDTH))
                             .child(visual::caption(labels(locale, action))),
                     )
                     .child(
                         div()
                             .flex_none()
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
+                            .px(px(space::SM))
+                            .py(px(space::XS))
+                            .rounded(crate::ui::design::corner::MD)
                             .bg(rgb(t.surface_hover))
                             .border_1()
                             .border_color(rgb(t.line))

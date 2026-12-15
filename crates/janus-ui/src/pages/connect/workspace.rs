@@ -4,6 +4,7 @@ use super::presentation::{stamp, tr};
 use super::profiles::{OptionKey, Profile};
 use super::recording::Phase;
 use crate::components::app_icon::{Icon, IconId};
+use crate::ui::design::{control, space};
 use crate::{JanusApp, ui::Tokens};
 use gpui_kit::{
     AnyElement, AppContext, Context, Div, Entity, FocusHandle, InteractiveElement, IntoElement,
@@ -41,6 +42,31 @@ mod scenes;
 mod session_params;
 #[path = "uart_picker.rs"]
 mod uart_picker;
+// Geometry specific to this workspace, in logical pixels. Shared control
+// heights and spacing come from ui::design, including nested menus and popovers.
+const WIDE_PORTS_MIN: f32 = 1160.;
+const DISCOVERY_MIN_WIDTH: f32 = 332.;
+const CONNECTION_DETAILS_WIDTH: f32 = 394.;
+const PORT_FIELD_WIDTH: f32 = 126.;
+const STATUS_COLUMN_WIDTH: f32 = 70.;
+const DIALOG_MAX_WIDTH: f32 = 610.;
+const GATT_DIALOG_MAX_WIDTH: f32 = 490.;
+const PARAMETER_DIALOG_MAX_WIDTH: f32 = 590.;
+const SUBSCRIPTION_FILTER_WIDTH: f32 = 190.;
+const SUBSCRIPTION_NAME_WIDTH: [f32; 2] = [152., 116.];
+const SUBSCRIPTION_QOS_WIDTH: f32 = 62.;
+const SUBSCRIPTION_STATE_WIDTH: f32 = 98.;
+const SUBSCRIPTION_RESULTS_HEIGHT: f32 = 2. * (control::TERMINAL + space::SM);
+const ROUTE_SELECT_WIDTH: f32 = 180.;
+const DISPLAY_SELECT_WIDTH: f32 = 82.;
+const MODE_SELECT_WIDTH: f32 = 118.;
+const EOL_SELECT_WIDTH: f32 = 86.;
+const FORMAT_SELECT_WIDTH: f32 = 78.;
+const DRAFT_MIN_WIDTH: f32 = 126.;
+const TERMINAL_LINE_MIN: f32 = 24.;
+const LOG_EXTRA_INSET: f32 = 26.;
+const LOG_REFLOW_MIN: f32 = 40.;
+
 struct Editor {
     defaults: Option<Profile>,
     opts: Profile,
@@ -95,12 +121,16 @@ impl Editor {
         let mut remaining = self.values.iter();
         for &count in rows {
             let row = remaining.by_ref().take(count);
-            let mut fields = div().flex().w_full().gap(px(14.)).flex_shrink_0();
+            let mut fields = div()
+                .flex()
+                .w_full()
+                .gap(px(space::FORM_GAP))
+                .flex_shrink_0();
             for (column, (label, e)) in row.enumerate() {
                 let caption = tr(en, label);
-                let mut field = col().min_w_0().flex_1().gap(px(6.));
+                let mut field = col().min_w_0().flex_1().gap(px(space::INSET));
                 if matches!(k, "tcp" | "mqtt") && column == 1 && *label == "端口" {
-                    field = field.flex_none().w(px(126.));
+                    field = field.flex_none().w(px(PORT_FIELD_WIDTH));
                 }
                 fields = fields.child(
                     field.child(text(caption, t.ink_muted)).child(
@@ -252,7 +282,7 @@ impl DeviceWorkspace {
         cx: &mut Context<JanusApp>,
     ) {
         self.search_language = Some(language);
-        self.wide_ports = window.viewport_size().width >= px(1160.);
+        self.wide_ports = window.viewport_size().width >= px(WIDE_PORTS_MIN);
         uart_picker::sync(self, window, cx);
         for k in ["ble", "tcp", "mqtt"] {
             if self.searches.contains_key(k) {
@@ -1135,10 +1165,10 @@ enum Action {
 }
 type Cx<'a> = Context<'a, JanusApp>;
 fn line() -> Div {
-    div().flex().items_center().gap_2().flex_wrap()
+    div().flex().items_center().gap(px(space::SM)).flex_wrap()
 }
 fn col() -> Div {
-    div().flex().flex_col().gap_2().w_full()
+    div().flex().flex_col().gap(px(space::SM)).w_full()
 }
 fn text(v: impl Into<String>, color: u32) -> Div {
     div()
@@ -1168,7 +1198,7 @@ fn configured_profile(
     profile
 }
 fn pick(k: &'static str, n: usize, label: &str, disabled: bool, cx: &mut Cx<'_>) -> Button {
-    Button::new(format!("discover-{k}-{n}"))
+    crate::ui::regular_button(Button::new(format!("discover-{k}-{n}")))
         .label(label.to_owned())
         .disabled(disabled)
         .on_click(cx.listener(move |app, _, window, cx| {
@@ -1346,7 +1376,11 @@ fn landing(
     let heading = |label: &str, icon| {
         line()
             .flex_shrink_0()
-            .child(Icon::new(icon).size(px(17.)).text_color(rgb(t.accent)))
+            .child(
+                Icon::new(icon)
+                    .size(px(control::INLINE_ICON))
+                    .text_color(rgb(t.accent)),
+            )
             .child(text(label, t.ink).font_weight(gpui_kit::FontWeight::SEMIBOLD))
     };
     let card = || {
@@ -1354,9 +1388,9 @@ fn landing(
             .border_1()
             .border_color(rgb(t.line))
             .bg(rgb(t.surface))
-            .rounded_lg()
-            .gap(px(14.))
-            .p(px(16.))
+            .rounded(crate::ui::design::corner::LG)
+            .gap(px(space::FORM_GAP))
+            .p(px(space::LG))
             .min_w_0()
     };
     let compact = !ui.wide_ports;
@@ -1367,11 +1401,12 @@ fn landing(
             .flex_col()
             .size_full()
             .overflow_y_scroll()
-            .p_3()
-            .children(
-                (!compact && !matches!(k, "uart" | "ble"))
-                    .then(|| heading(tr(en, title), icon).mb_3().flex_shrink_0()),
-            )
+            .p(px(space::MD))
+            .children((!compact && !matches!(k, "uart" | "ble")).then(|| {
+                heading(tr(en, title), icon)
+                    .mb(px(space::MD))
+                    .flex_shrink_0()
+            }))
     };
     let layout = |page: Div,
                   details: Div,
@@ -1384,16 +1419,21 @@ fn landing(
         let root = root();
         let mut page = page;
         let content = if k == "ble" && ui.network.is_some() {
-            let root = div().id("ble-fixed").flex().p_3().overflow_hidden().gap_3();
+            let root = div()
+                .id("ble-fixed")
+                .flex()
+                .p(px(space::MD))
+                .overflow_hidden()
+                .gap(px(space::MD));
             let rows = rows.flex_1().min_h_0().overflow_hidden();
             if compact {
                 root.child(
                     page.min_h_0()
                         .min_w_0()
-                        .gap_2()
-                        .p_2()
+                        .gap(px(space::SM))
+                        .p(px(space::SM))
                         .children(notice)
-                        .child(details.w_full().gap_1().p_2())
+                        .child(details.w_full().gap(px(space::XS)).p(px(space::SM)))
                         .child(rows)
                         .child(footer),
                 )
@@ -1412,7 +1452,7 @@ fn landing(
                 .values()
                 .any(|s| s.kind == k && s.network.is_some())
             {
-                content = content.child(page.w_full().flex_none().mt_3().child(rows));
+                content = content.child(page.w_full().flex_none().mt(px(space::MD)).child(rows));
             }
             content
         } else if k == "uart" {
@@ -1437,7 +1477,7 @@ fn landing(
                     .flex_shrink_0()
                     .flex()
                     .flex_wrap()
-                    .gap_3()
+                    .gap(px(space::MD))
                     .w_full()
                     .child(page.child(rows).child(div().flex_1()).child(footer))
                     .child(details.children(notice)),
@@ -1450,8 +1490,8 @@ fn landing(
             .child(
                 line()
                     .flex_shrink_0()
-                    .px_3()
-                    .py_2()
+                    .px(px(space::MD))
+                    .py(px(space::SM))
                     .border_t_1()
                     .border_color(rgb(t.line))
                     .child(reset)
@@ -1463,47 +1503,47 @@ fn landing(
     if let Some(net) = &ui.network {
         let page = card()
             .flex_1()
-            .min_w(px(332.))
+            .min_w(px(DISCOVERY_MIN_WIDTH))
             .child(heading(list[en as usize], icon));
-        let details = card().w(px(394.)).flex_shrink_0().child(
-            heading(summary[en as usize], IconId::Settings)
-                .pb_2()
-                .border_b_1()
-                .border_color(rgb(t.line)),
-        );
+        let details = card()
+            .w(px(CONNECTION_DETAILS_WIDTH))
+            .flex_shrink_0()
+            .child(
+                heading(summary[en as usize], IconId::Settings)
+                    .pb(px(space::SM))
+                    .border_b_1()
+                    .border_color(rgb(t.line)),
+            );
         let (page, details, rows, footer, reset, action, notice) =
             net.landing(ui, k, page, details, t, en, cx);
         return layout(page, details, rows, footer, reset, action, notice);
     }
     let mut bar = heading(list[en as usize], icon)
-        .gap(px(12.))
+        .gap(px(space::MD))
         .child(div().flex_1());
     if k == "uart" && !l.empty {
         bar = uart_picker::picker(ui, en, busy, t, l.selected);
     }
     if matches!(k, "uart" | "ble") {
-        bar = bar.child(
-            pick(
-                k,
-                102,
-                if k == "uart" {
-                    if l.empty {
-                        "重新扫描"
-                    } else {
-                        "刷新端口"
-                    }
-                } else if l.scan {
-                    if en { "Pause scan" } else { "暂停扫描" }
-                } else if l.scan_paused() {
-                    if en { "Resume scan" } else { "继续扫描" }
+        bar = bar.child(pick(
+            k,
+            102,
+            if k == "uart" {
+                if l.empty {
+                    "重新扫描"
                 } else {
-                    "扫描设备"
-                },
-                busy,
-                cx,
-            )
-            .h(px(34.)),
-        );
+                    "刷新端口"
+                }
+            } else if l.scan {
+                if en { "Pause scan" } else { "暂停扫描" }
+            } else if l.scan_paused() {
+                if en { "Resume scan" } else { "继续扫描" }
+            } else {
+                "扫描设备"
+            },
+            busy,
+            cx,
+        ));
     }
     let more = ui.expanded_examples.get(k).copied().unwrap_or(false);
     let mut examples = line().child(pick(
@@ -1524,9 +1564,9 @@ fn landing(
             .child(pick(k, 106, "扫描错误", busy, cx))
             .child(pick(k, 107, "模拟移除", busy, cx));
     }
-    let mut page = card().flex_1().min_w(px(332.)).child(bar);
+    let mut page = card().flex_1().min_w(px(DISCOVERY_MIN_WIDTH)).child(bar);
     if compact {
-        page = page.gap(px(12.));
+        page = page.gap(px(space::MD));
     }
     if k == "ble" && l.scan_gen > 0 {
         page = page.child(text(l.scan_label(en), t.ink_muted));
@@ -1536,9 +1576,13 @@ fn landing(
     if (k == "uart" && l.empty) || target_failure {
         let mut alert = line()
             .flex_shrink_0()
-            .px_2()
-            .py_1()
-            .child(Icon::new(icon).size(px(16.)).text_color(rgb(t.danger)))
+            .px(px(space::SM))
+            .py(px(space::XS))
+            .child(
+                Icon::new(icon)
+                    .size(px(control::INLINE_ICON))
+                    .text_color(rgb(t.danger)),
+            )
             .child(text(tr(en, l.message), t.danger).flex_1().min_w_0());
         if k == "mqtt" {
             alert = alert.child(pick(
@@ -1560,8 +1604,8 @@ fn landing(
                 col()
                     .flex_shrink_0()
                     .bg(rgb(t.background))
-                    .rounded_md()
-                    .p_2()
+                    .rounded(crate::ui::design::corner::MD)
+                    .p(px(space::SM))
                     .child(text(tr(en, "检查证书 · 只读模拟"), t.ink))
                     .child(text(
                         tr(
@@ -1605,11 +1649,10 @@ fn landing(
         busy,
         cx,
     )
-    .ghost()
-    .small();
+    .ghost();
     let mut footer = line()
         .flex_shrink_0()
-        .pt_2()
+        .pt(px(space::SM))
         .border_t_1()
         .border_color(rgb(t.line))
         .child(text(
@@ -1682,18 +1725,18 @@ fn landing(
             .into_any_element();
     }
     let spacing = if compact {
-        col().gap_1()
+        col().gap(px(space::XS))
     } else {
-        col().gap_3()
+        col().gap(px(space::MD))
     };
     let mut rows = spacing.flex_shrink_0();
     if k != "uart" {
         rows = rows.child(
             line()
                 .bg(rgb(t.background))
-                .rounded_md()
-                .px_2()
-                .py_1()
+                .rounded(crate::ui::design::corner::MD)
+                .px(px(space::SM))
+                .py(px(space::XS))
                 .child(text(
                     if en {
                         "Target / Device"
@@ -1703,28 +1746,39 @@ fn landing(
                     t.ink_muted,
                 ))
                 .child(div().flex_1())
-                .child(text(if en { "Status" } else { "状态" }, t.ink_muted).w(px(70.))),
+                .child(
+                    text(if en { "Status" } else { "状态" }, t.ink_muted)
+                        .w(px(STATUS_COLUMN_WIDTH)),
+                ),
         );
         for (i, target) in targets(k).iter().enumerate() {
             if !visible(i) || !matches_query(target, &l.query) {
                 continue;
             }
             let identity = if compact {
-                div().flex().items_center().gap_2()
+                div().flex().items_center().gap(px(space::SM))
             } else {
-                col().gap_1().items_start()
+                col().gap(px(space::XS)).items_start()
             };
             rows = rows.child(
                 line()
-                    .px_2()
-                    .py(px(t.density.padding(if compact { 2. } else { 8. })))
-                    .rounded_md()
+                    .px(px(space::SM))
+                    .py(px(t.density.padding(if compact {
+                        space::XXS
+                    } else {
+                        space::SM
+                    })))
+                    .rounded(crate::ui::design::corner::MD)
                     .bg(rgb(if l.selected == i {
                         t.accent_soft
                     } else {
                         t.surface
                     }))
-                    .child(Icon::new(icon).size(px(16.)).text_color(rgb(t.accent)))
+                    .child(
+                        Icon::new(icon)
+                            .size(px(control::INLINE_ICON))
+                            .text_color(rgb(t.accent)),
+                    )
                     .child(
                         identity
                             .min_w_0()
@@ -1750,21 +1804,21 @@ fn landing(
                                 t.ok
                             },
                         )
-                        .w(px(70.)),
+                        .w(px(STATUS_COLUMN_WIDTH)),
                     ),
             )
         }
     }
     let target = &targets(k)[l.selected];
     let mut details = if k == "uart" {
-        col().gap_3().flex_shrink_0()
+        col().gap(px(space::MD)).flex_shrink_0()
     } else {
         card()
-            .w(px(394.))
+            .w(px(CONNECTION_DETAILS_WIDTH))
             .flex_shrink_0()
             .child(
                 heading(summary[en as usize], IconId::Settings)
-                    .pb_2()
+                    .pb(px(space::SM))
                     .border_b_1()
                     .border_color(rgb(t.line)),
             )
@@ -1825,15 +1879,13 @@ fn landing(
         )
         .with_variant(ButtonVariant::Primary)
     };
-    let action = action.h(px(34.));
     let reset = pick(
         k,
         105,
         if en { "Reset defaults" } else { "恢复默认" },
         busy,
         cx,
-    )
-    .h(px(34.));
+    );
     let notice = (!target_failure && !msg.is_empty()).then(|| {
         text(
             tr(en, msg),
@@ -1853,7 +1905,9 @@ fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) 
             && matches!(a, Action::Config)
             && !session_params::available(s)
             && !s.network.as_ref().is_some_and(|link| link.gatt.is_some()));
-    let button = Button::new(format!("terminal-{id}-{a:?}")).small();
+    let button = Button::new(format!("terminal-{id}-{a:?}"))
+        .small()
+        .h(px(control::TERMINAL));
     let icon = match a {
         Action::Pause => Some(if s.paused.is_some() {
             IconId::Resume
@@ -1877,9 +1931,11 @@ fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) 
             let icon_only = matches!(a, Action::HistoryList | Action::Repeat);
             let b = button
                 .accessibility_label(label.to_owned())
-                .child(Icon::new(i).size(px(15.)));
+                .child(Icon::new(i).size(px(control::INLINE_ICON)));
             if icon_only {
-                b.ghost().w(px(30.)).tooltip(label.to_owned())
+                b.ghost()
+                    .w(px(composer_height(TERMINAL_LINE_MIN, 1)))
+                    .tooltip(label.to_owned())
             } else {
                 b.child(label.to_owned())
             }
@@ -1899,12 +1955,12 @@ fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) 
 }
 fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
     let mut content = col()
-        .p_4()
+        .p(px(space::LG))
         .bg(rgb(t.surface))
         .border_1()
         .border_color(rgb(t.line))
-        .rounded_lg()
-        .max_w(px(610.));
+        .rounded(crate::ui::design::corner::LG)
+        .max_w(px(DIALOG_MAX_WIDTH));
     let b = |act, n: &str, off, cx: &mut Cx<'_>| {
         crate::ui::regular_button(action(s, act, tr(en, n), off, cx))
     };
@@ -1933,14 +1989,14 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
         let section = |title: String| {
             text(title, t.ink)
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .px_2()
-                .py_1()
+                .px(px(space::SM))
+                .py(px(space::XS))
                 .bg(rgb(t.background))
-                .rounded_md()
+                .rounded(crate::ui::design::corner::MD)
         };
         content = content
-            .gap(px(14.))
-            .max_w(px(490.))
+            .gap(px(space::FORM_GAP))
+            .max_w(px(GATT_DIALOG_MAX_WIDTH))
             .child(text(
                 format!(
                     "GATT · {} · MTU {} · {}",
@@ -2015,7 +2071,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap(px(space::SM))
                 .child(
                     text(
                         format!(
@@ -2046,7 +2102,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
         );
         let mut content_body = col()
             .flex_shrink_0()
-            .child(Input::new(&f.filter).aria_label(tr(en, "订阅过滤器")))
+            .child(profile_form::parameter_input(&f.filter).aria_label(tr(en, "订阅过滤器")))
             .child(
                 line()
                     .child(panel_selector(s, Field::Request, en, cx))
@@ -2075,14 +2131,14 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
             line()
                 .child(
                     div()
-                        .w(px(if en { 116. } else { 152. }))
+                        .w(px(SUBSCRIPTION_NAME_WIDTH[en as usize]))
                         .truncate()
                         .text_sm()
                         .child(name),
                 )
-                .child(text(requested, t.ink_muted).w(px(62.)))
-                .child(text(granted, t.ink_muted).w(px(62.)))
-                .child(text(state, color).w(px(98.)))
+                .child(text(requested, t.ink_muted).w(px(SUBSCRIPTION_QOS_WIDTH)))
+                .child(text(granted, t.ink_muted).w(px(SUBSCRIPTION_QOS_WIDTH)))
+                .child(text(state, color).w(px(SUBSCRIPTION_STATE_WIDTH)))
         };
         content_body = content_body.child(
             columns(
@@ -2165,7 +2221,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                 .w_full()
                 .min_h_0()
                 .overflow_y_scroll()
-                .py_1()
+                .py(px(space::XS))
                 .child(content_body),
         );
     } else if s.panel == Some(Panel::Config) && session_params::available(s) {
@@ -2176,7 +2232,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
     {
         content = content
             .block_mouse_except_scroll()
-            .gap_3()
+            .gap(px(space::MD))
             .w_full()
             .child(text(
                 if en {
@@ -2208,10 +2264,10 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
         // Protect the entire card (padding included), not its full-width centering
         // wrapper. Wheel events still reach the viewport on short windows.
         content = content
-            .max_w(px(590.))
-            .px(px(16.))
-            .py(px(12.))
-            .gap(px(10.))
+            .max_w(px(PARAMETER_DIALOG_MAX_WIDTH))
+            .px(px(space::LG))
+            .py(px(space::MD))
+            .gap(px(space::NAV_INSET))
             .max_h_full()
             .min_h_0()
             .block_mouse_except_scroll();
@@ -2246,7 +2302,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
             line()
                 .justify_between()
                 .flex_shrink_0()
-                .gap(px(14.))
+                .gap(px(space::FORM_GAP))
                 .child(
                     text(
                         format!(
@@ -2275,11 +2331,11 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                     .ghost(),
                 ),
         );
-        let mut body = col().flex_none().gap(px(12.));
+        let mut body = col().flex_none().gap(px(space::MD));
         if !serial {
             body = body.child(
                 col()
-                    .gap(px(4.))
+                    .gap(px(space::XS))
                     .child(text(
                         if targets(s.kind)[s.target].failure.is_some() {
                             tr(en, "配置草稿 · 未建立连接")
@@ -2323,10 +2379,10 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
         }
         if f.tools.advanced && !serial {
             let section = col()
-                .gap(px(10.))
+                .gap(px(space::NAV_INSET))
                 .border_t_1()
                 .border_color(rgb(t.line))
-                .pt(px(12.));
+                .pt(px(space::MD));
             body = body.child(match s.kind {
                 "ble" if s.native_ble() => section
                     .child(text(
@@ -2385,7 +2441,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                 .id(("parameter-body", s.id))
                 .min_h_0()
                 .w_full()
-                .py_1()
+                .py(px(space::XS))
                 .child(body)
                 .overflow_y_scrollbar(),
         );
@@ -2396,10 +2452,10 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
             line()
                 .justify_end()
                 .flex_shrink_0()
-                .gap(px(14.))
+                .gap(px(space::FORM_GAP))
                 .border_t_1()
                 .border_color(rgb(t.line))
-                .pt(px(8.))
+                .pt(px(space::SM))
                 .child(b(
                     Action::Dismiss,
                     if s.discard { "确认放弃" } else { "取消" },
@@ -2440,6 +2496,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                         let id = s.id;
                         let epoch = s.epoch;
                         Checkbox::new(format!("rec-{id}-{i}"))
+                            .h(px(control::FORM))
                             .label(tr(en, format))
                             .checked(sink.selected)
                             .disabled(r.locked())
@@ -2469,7 +2526,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
         if r.locked() {
             content = content.child(text(r.folder.clone(), t.ink))
         } else {
-            content = content.child(Input::new(&f.folder).aria_label("目标目录"))
+            content = content.child(profile_form::parameter_input(&f.folder).aria_label("目标目录"))
         }
         if !r.locked() {
             content = content.child(
@@ -2570,7 +2627,7 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
         .w_full()
         .flex()
         .justify_center()
-        .pt_3()
+        .pt(px(space::MD))
         .child(content);
     if matches!(s.panel, Some(Panel::Subscriptions | Panel::Config)) {
         dialog.h_full().items_start()
@@ -2685,7 +2742,7 @@ fn selected_mono(index: usize) -> Option<&'static str> {
     }
 }
 fn terminal_line(size: u8) -> f32 {
-    (f32::from(size) * 1.4).ceil().max(24.)
+    (f32::from(size) * 1.4).ceil().max(TERMINAL_LINE_MIN)
 }
 impl TerminalType {
     fn applied(prefs: &crate::pages::settings::Preferences, cx: &Cx<'_>) -> Self {
@@ -2723,7 +2780,7 @@ const fn composer_height(lh: f32, rows: usize) -> f32 {
     } else {
         rows
     };
-    lh * visible as f32 + 2. * (2. + 1.)
+    lh * visible as f32 + 2. * (space::XXS + space::HAIRLINE)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2866,13 +2923,20 @@ fn session_choice(
                 )
             }
         };
-    let compact = match (panel, field) {
-        (Some(Panel::Gatt | Panel::Config), _) => None,
-        (_, Field::Route) => Some((180., TERMINAL_TOOL_HEIGHT)),
-        (_, Field::Display) => Some((82., TERMINAL_TOOL_HEIGHT)),
-        _ => Some((118., TERMINAL_TOOL_HEIGHT)),
-    };
+    let compact = selector_dimensions(panel, field);
     profile_form::session_select(s, panel, key, label, value, options, blocked, compact, cx)
+}
+
+// Stacked fields let the form own width; the subscription dialog keeps its
+// selector beside its actions, with their same height rather than the log bar's.
+fn selector_dimensions(panel: Option<Panel>, field: Field) -> Option<(f32, f32)> {
+    match (panel, field) {
+        (Some(Panel::Subscriptions), _) => Some((MODE_SELECT_WIDTH, control::FORM)),
+        (Some(_), _) => None,
+        (_, Field::Route) => Some((ROUTE_SELECT_WIDTH, control::TERMINAL)),
+        (_, Field::Display) => Some((DISPLAY_SELECT_WIDTH, control::TERMINAL)),
+        _ => Some((MODE_SELECT_WIDTH, control::TERMINAL)),
+    }
 }
 
 fn send_selector(s: &Session, lh: f32, endings: bool, en: bool, cx: &mut Cx<'_>) -> AnyElement {
@@ -2921,7 +2985,11 @@ fn send_selector(s: &Session, lh: f32, endings: bool, en: bool, cx: &mut Cx<'_>)
             )
         })
         .collect();
-    let width = if endings { 86. } else { 78. };
+    let width = if endings {
+        EOL_SELECT_WIDTH
+    } else {
+        FORMAT_SELECT_WIDTH
+    };
     profile_form::session_select(
         s,
         None,
@@ -2939,12 +3007,15 @@ mod live_log;
 #[cfg(test)]
 use live_log::log_text;
 
-const TERMINAL_TOOL_HEIGHT: f32 = 28.;
-
 // Every optional row shares the header inset. Wrap groups before splitting
 // related controls, and let the session scroll rather than squeezing the log.
 fn terminal_row() -> Div {
-    line().px_3().pb_2().gap_x_3().gap_y_2().flex_shrink_0()
+    line()
+        .px(px(space::MD))
+        .pb(px(space::SM))
+        .gap_x(px(space::MD))
+        .gap_y(px(space::SM))
+        .flex_shrink_0()
 }
 
 fn control_group() -> Div {
@@ -3009,17 +3080,17 @@ fn terminal(
     cx: &mut Cx<'_>,
 ) -> AnyElement {
     let b = |act, n: &str, off, cx: &mut Cx<'_>| action(s, act, tr(en, n), off, cx);
-    let tool = |act, n: &str, off, cx: &mut Cx<'_>| b(act, n, off, cx).h(px(TERMINAL_TOOL_HEIGHT));
+    let tool = b;
     let bar = terminal_row()
-        .pt_2()
+        .pt(px(space::SM))
         .items_start()
         .justify_end()
         .child(
             control_group()
-                .min_h(px(TERMINAL_TOOL_HEIGHT))
+                .min_h(px(control::TERMINAL))
                 .child(
                     Icon::new(IconId::Terminal)
-                        .size(px(16.))
+                        .size(px(control::INLINE_ICON))
                         .text_color(rgb(t.accent)),
                 )
                 .child(
@@ -3048,12 +3119,12 @@ fn terminal(
         )
         .child(div().flex_1());
     let actions = line()
-        .gap_x_3()
-        .gap_y_2()
+        .gap_x(px(space::MD))
+        .gap_y(px(space::SM))
         .child(
             control_group()
                 .child(if let Some(recorder) = &f.capture {
-                    recorder.toolbar_button(s, en, TERMINAL_TOOL_HEIGHT, cx)
+                    recorder.toolbar_button(s, en, cx)
                 } else {
                     let live = s.recording.phase == Phase::Live;
                     let button = tool(
@@ -3122,7 +3193,7 @@ fn terminal(
         )
         .child(
             control_group()
-                .gap_x(px(12.))
+                .gap_x(px(space::MD))
                 .child(tool(Action::Config, "参数", false, cx))
                 .child(tool(
                     Action::Connection,
@@ -3142,7 +3213,7 @@ fn terminal(
         .flex_col()
         .max_w_full()
         .min_w_0()
-        .gap_2()
+        .gap(px(space::SM))
         .child(actions);
     if s.extras {
         let (id, epoch) = (s.id, s.epoch);
@@ -3154,16 +3225,12 @@ fn terminal(
                     app.devices_ui.action(id, epoch, act, w, cx);
                     cx.notify();
                 }));
-            if s.kind == "ble" {
-                checkbox.h(px(TERMINAL_TOOL_HEIGHT))
-            } else {
-                checkbox
-            }
+            checkbox.h(px(control::TERMINAL))
         };
         rail = rail.child(
             line()
-                .gap_x_3()
-                .gap_y_2()
+                .gap_x(px(space::MD))
+                .gap_y(px(space::SM))
                 .child(
                     control_group()
                         .child(tool(Action::Latest, "最新", false, cx).ghost())
@@ -3217,7 +3284,7 @@ fn terminal(
     let card = || {
         col()
             .gap_0()
-            .rounded_lg()
+            .rounded(crate::ui::design::corner::LG)
             .border_1()
             .border_color(rgb(t.line))
             .bg(rgb(t.surface))
@@ -3231,7 +3298,7 @@ fn terminal(
             terminal_row()
                 .child(
                     div().flex_1().child(
-                        Input::new(&f.query)
+                        profile_form::terminal_input(&f.query)
                             .aria_label("查找收发记录")
                             .cleanable(true),
                     ),
@@ -3315,57 +3382,57 @@ fn terminal(
     } else if let Some(link) = &s.network {
         page = link.controls(page, s, t, en, cx);
     } else if s.kind == "mqtt" {
-        page =
-            page.child(
-                terminal_row()
-                    .child(
-                        control_group()
-                            .child(text(if en { "Filter" } else { "过滤器" }, t.ink_muted))
-                            .child(div().w(px(190.)).children(
-                                s.panel.is_none().then(|| {
-                                    Input::new(&f.filter).aria_label(tr(en, "订阅过滤器"))
-                                }),
-                            )),
+        page = page.child(
+            terminal_row()
+                .child(
+                    control_group()
+                        .child(text(if en { "Filter" } else { "过滤器" }, t.ink_muted))
+                        .child(div().w(px(SUBSCRIPTION_FILTER_WIDTH)).children(
+                            s.panel.is_none().then(|| {
+                                profile_form::terminal_input(&f.filter)
+                                    .aria_label(tr(en, "订阅过滤器"))
+                            }),
+                        )),
+                )
+                .child(
+                    control_group()
+                        .child(tool(
+                            Action::Subscriptions,
+                            if en {
+                                "Subscriptions"
+                            } else {
+                                "订阅与确认"
+                            },
+                            !s.online,
+                            cx,
+                        ))
+                        .child(selector(s, Field::Request, en, cx))
+                        .child(tool(Action::Subscribe, "订阅", !s.online, cx))
+                        .child(tool(Action::Denied, "拒绝示例", !s.online, cx)),
+                )
+                .child(
+                    control_group()
+                        .child(selector(s, Field::Publish, en, cx))
+                        .child(tool(
+                            Action::Retain,
+                            if s.retain {
+                                "保留：开"
+                            } else {
+                                "保留：关"
+                            },
+                            false,
+                            cx,
+                        )),
+                )
+                .child(
+                    text(
+                        format!("{}{}", if en { "Publish: " } else { "发布：" }, s.applied),
+                        t.ink,
                     )
-                    .child(
-                        control_group()
-                            .child(tool(
-                                Action::Subscriptions,
-                                if en {
-                                    "Subscriptions"
-                                } else {
-                                    "订阅与确认"
-                                },
-                                !s.online,
-                                cx,
-                            ))
-                            .child(selector(s, Field::Request, en, cx))
-                            .child(tool(Action::Subscribe, "订阅", !s.online, cx))
-                            .child(tool(Action::Denied, "拒绝示例", !s.online, cx)),
-                    )
-                    .child(
-                        control_group()
-                            .child(selector(s, Field::Publish, en, cx))
-                            .child(tool(
-                                Action::Retain,
-                                if s.retain {
-                                    "保留：开"
-                                } else {
-                                    "保留：关"
-                                },
-                                false,
-                                cx,
-                            )),
-                    )
-                    .child(
-                        text(
-                            format!("{}{}", if en { "Publish: " } else { "发布：" }, s.applied),
-                            t.ink,
-                        )
-                        .min_w_0()
-                        .truncate(),
-                    ),
-            );
+                    .min_w_0()
+                    .truncate(),
+                ),
+        );
         let mut results = terminal_row();
         for (i, r) in s.subscriptions.iter().enumerate() {
             let filter = &r.filter;
@@ -3386,7 +3453,7 @@ fn terminal(
                 div()
                     .id(("subscription-results", s.id))
                     .flex_shrink_0()
-                    .max_h(px(72.))
+                    .max_h(px(SUBSCRIPTION_RESULTS_HEIGHT))
                     .overflow_y_scroll()
                     .child(results),
             )
@@ -3449,9 +3516,9 @@ fn terminal(
 
     page = page.child(f.log.view(s.id, &typography, en, cx).min_h(px(
         if f.composer_limit.get() == 1 {
-            LOG_VIEWPORT_MIN + 26.
+            LOG_VIEWPORT_MIN + LOG_EXTRA_INSET
         } else {
-            40.
+            LOG_REFLOW_MIN
         },
     )));
     if let Some(reason) = s.uart_open_failure() {
@@ -3477,7 +3544,7 @@ fn terminal(
             },
         );
         page = page.child(if s.kind == "mqtt" {
-            notice.px_3()
+            notice.px(px(space::MD))
         } else {
             notice
         })
@@ -3488,7 +3555,7 @@ fn terminal(
         if !value.is_empty()
             && let Some(reason) = error
         {
-            page = page.child(text(tr(en, reason), t.danger).px_3());
+            page = page.child(text(tr(en, reason), t.danger).px(px(space::MD)));
         }
         error
     } else {
@@ -3499,9 +3566,9 @@ fn terminal(
         && s.mqtt_tls_failure() != Some(s.error)
     {
         page = page.child(if s.listener() && s.error == Session::PEER_CLOSED {
-            text(tr(en, Session::PEER_CLOSED).to_owned(), t.warn).px_3()
+            text(tr(en, Session::PEER_CLOSED).to_owned(), t.warn).px(px(space::MD))
         } else {
-            text(tr(en, s.error), t.danger).px_3()
+            text(tr(en, s.error), t.danger).px(px(space::MD))
         })
     }
     // Normally the read-only editor is the only scroll owner. If the
@@ -3512,14 +3579,18 @@ fn terminal(
         .min_h_0()
         .flex()
         .flex_col()
-        .gap_2()
+        .gap(px(space::SM))
         .overflow_y_scroll()
         .child(page);
     if f.tools.history {
-        let mut menu = card().p_2().flex_shrink_0().gap_1().child(text(
-            if en { "Send history" } else { "发送历史" },
-            t.ink_muted,
-        ));
+        let mut menu = card()
+            .p(px(space::SM))
+            .flex_shrink_0()
+            .gap(px(space::XS))
+            .child(text(
+                if en { "Send history" } else { "发送历史" },
+                t.ink_muted,
+            ));
         for (i, value) in s.history.iter().enumerate().rev().take(5) {
             menu = menu.child(
                 line()
@@ -3566,27 +3637,27 @@ fn terminal(
     });
     let terminal = div()
         .size_full()
-        .p_2()
+        .p(px(space::SM))
         .flex()
         .flex_col()
-        .gap_2()
+        .gap(px(space::SM))
         .child(upper)
         .children(repeat::controls(s, f, t, en, cx))
         .child(
             composer
                 .items_end()
                 .flex_shrink_0()
-                .p_2()
+                .p(px(space::SM))
                 .bg(rgb(t.surface))
                 .border_1()
                 .border_color(rgb(t.line))
-                .rounded_lg()
+                .rounded(crate::ui::design::corner::LG)
                 .child(send_selector(s, lh, false, en, cx))
                 .child(send_selector(s, lh, true, en, cx))
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(126.))
+                        .min_w(px(DRAFT_MIN_WIDTH))
                         .capture_key_down(keyboard)
                         .child(
                             Textarea::new(&f.draft)
@@ -3656,7 +3727,7 @@ fn session_with_panel(
 ) -> AnyElement {
     let mut root = div().relative().size_full().child(terminal);
     if s.panel.is_some() {
-        let viewport = div().id("device-panel").size_full().p_3();
+        let viewport = div().id("device-panel").size_full().p(px(space::MD));
         let dialog = panel(s, f, t, en, cx);
         let viewport = if matches!(s.panel, Some(Panel::Subscriptions | Panel::Config)) {
             viewport.child(dialog)
@@ -3669,7 +3740,7 @@ fn session_with_panel(
             .absolute()
             .inset_0()
             .occlude()
-            .bg(gpui_kit::rgba(0x13243b66))
+            .bg(t.modal_scrim())
             .child(viewport);
         root = if s.panel == Some(Panel::Config) {
             let (id, epoch) = (s.id, s.epoch);
@@ -3878,10 +3949,35 @@ mod defaults_tests {
     }
 
     #[test]
+    fn selector_geometry_tracks_the_host_row_instead_of_the_device_kind() {
+        for field in [
+            Field::Display,
+            Field::Request,
+            Field::Route,
+            Field::Write,
+            Field::Rx,
+        ] {
+            let (_, height) = selector_dimensions(None, field).unwrap();
+            assert_eq!(height, control::TERMINAL);
+            for panel in [Panel::Gatt, Panel::Config] {
+                assert_eq!(selector_dimensions(Some(panel), field), None);
+            }
+        }
+        let (width, height) =
+            selector_dimensions(Some(Panel::Subscriptions), Field::Request).unwrap();
+        assert_eq!((width, height), (MODE_SELECT_WIDTH, control::FORM));
+    }
+
+    #[test]
     fn compact_terminal_wraps_groups_without_losing_insets_or_row_height() {
         let mut row = terminal_row();
         let mut group = control_group();
-        let mut reference = div().px_3().pb_2().gap_x_3().gap_y_2().flex_wrap();
+        let mut reference = div()
+            .px(px(space::MD))
+            .pb(px(space::SM))
+            .gap_x(px(space::MD))
+            .gap_y(px(space::SM))
+            .flex_wrap();
         let expected = reference.style();
         let actual = row.style();
         assert_eq!(actual.padding.left, expected.padding.left);

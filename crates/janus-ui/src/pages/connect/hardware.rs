@@ -286,9 +286,9 @@ impl JanusApp {
         let port = ui.hardware_port.clone().unwrap_or_default();
         let connected = self.is_port_connected(&port);
         let mut form = col()
-            .gap(px(18.))
-            .p_4()
-            .rounded_lg()
+            .gap(px(space::LG + space::XXS))
+            .p(px(space::LG))
+            .rounded(crate::ui::design::corner::LG)
             .border_1()
             .border_color(rgb(t.line))
             .bg(rgb(t.surface));
@@ -299,7 +299,7 @@ impl JanusApp {
             let label = if en { "Serial port" } else { "串口" };
             form = form.child(
                 line()
-                    .child(Icon::new(IconId::Uart).size(px(17.)))
+                    .child(Icon::new(IconId::Uart).size(px(control::INLINE_ICON)))
                     .child(text(label, t.ink))
                     .child(
                         div().flex_1().min_w_0().child(
@@ -310,11 +310,11 @@ impl JanusApp {
                                 .accessibility_label(label)
                                 .placeholder("")
                                 .w_full()
-                                .h(px(34.)),
+                                .h(px(control::FORM)),
                         ),
                     )
                     .child(
-                        Button::new("hardware-scan")
+                        crate::ui::regular_button(Button::new("hardware-scan"))
                             .label(if en { "Refresh" } else { "重新扫描" })
                             .on_click(cx.listener(|app, _, _, cx| {
                                 app.rescan_ports();
@@ -337,7 +337,7 @@ impl JanusApp {
             (false, true) => "Connect",
             (false, false) => "连接串口",
         };
-        let open = Button::new("hardware-connect")
+        let open = crate::ui::regular_button(Button::new("hardware-connect"))
             .label(label)
             .disabled(port.is_empty())
             .with_variant(ButtonVariant::Primary)
@@ -349,7 +349,7 @@ impl JanusApp {
             .id("hardware-form")
             .size_full()
             .overflow_y_scroll()
-            .p_3()
+            .p(px(space::MD))
             .child(form.child(line().justify_end().child(open)))
             .into_any_element()
     }

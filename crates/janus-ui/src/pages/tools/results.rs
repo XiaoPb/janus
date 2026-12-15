@@ -52,10 +52,10 @@ pub(super) fn view(op: Operation, input: &str, t: Tokens, en: bool) -> Div {
     let mut list = div()
         .flex()
         .flex_col()
-        .gap_2()
-        .rounded_md()
+        .gap(px(space::SM))
+        .rounded(crate::ui::design::corner::MD)
         .bg(rgb(t.background))
-        .p_3();
+        .p(px(space::MD));
     match rows(op, input, en) {
         Err(msg) => list.child(
             div()
@@ -65,13 +65,18 @@ pub(super) fn view(op: Operation, input: &str, t: Tokens, en: bool) -> Div {
         Ok(values) => {
             for (name, value) in values {
                 list = list.child(
-                    div().flex().flex_col().gap_1().child(note(&t, name)).child(
-                        div()
-                            .font_family("Consolas")
-                            .text_size(px(15.))
-                            .text_color(rgb(t.ink))
-                            .child(value),
-                    ),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::XS))
+                        .child(note(&t, name))
+                        .child(
+                            div()
+                                .font_family("Consolas")
+                                .text_size(px(RESULT_TEXT))
+                                .text_color(rgb(t.ink))
+                                .child(value),
+                        ),
                 );
             }
             list

@@ -7,7 +7,10 @@ use crate::{
         sidebar,
     },
     state::navigation::*,
-    ui::Tokens,
+    ui::{
+        Tokens,
+        design::{control as metrics, shell, space},
+    },
 };
 use gpui_kit::{
     base::Disableable,
@@ -49,9 +52,9 @@ fn control(
         .flex()
         .items_center()
         .justify_center()
-        .px_2()
-        .gap_2()
-        .rounded_md()
+        .px(crate::ui::design::text_space::SM)
+        .gap(crate::ui::design::text_space::SM)
+        .rounded(crate::ui::design::corner::MD)
         .text_sm()
         .tab_index(0)
         .role(Role::Button)
@@ -62,7 +65,7 @@ fn control(
         .hover(move |s| s.bg(rgb(t.surface_hover)))
         .focus(move |s| s.border_2().border_color(rgb(t.accent)))
         .on_click(click)
-        .child(Icon::new(glyph).size(px(17.)));
+        .child(Icon::new(glyph).size(px(shell::CAPTION_ICON)));
     if show_text {
         e = e
             .child(div().truncate().child(name.clone()))
@@ -125,7 +128,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             .aria_label(name)
             .occlude()
             .window_control_area(area)
-            .w(px(46.))
+            .w(px(shell::CAPTION_BUTTON_WIDTH))
             .h_full()
             .flex()
             .items_center()
@@ -137,7 +140,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                     s.bg(rgb(t.surface_hover))
                 }
             })
-            .child(Icon::new(glyph).size(px(16.)))
+            .child(Icon::new(glyph).size(px(metrics::INLINE_ICON)))
     };
     let maximized = window.is_maximized();
     // Own the whole toggle in row one, including its half beyond the seam.
@@ -184,9 +187,9 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             .accessibility_label(label.clone())
             .tooltip(label.clone())
             .disabled(locked)
-            .child(Icon::new(glyph).size(px(17.)))
+            .child(Icon::new(glyph).size(px(shell::CAPTION_ICON)))
             .children(detailed.then(|| div().child(label)))
-            .children(detailed.then(|| Icon::new(IconId::Expand).size(px(13.))))
+            .children(detailed.then(|| Icon::new(IconId::Expand).size(px(shell::CAPTION_CARET))))
     };
     let lang_view = cx.entity().downgrade();
     let lang_menu = menu_button(
@@ -265,7 +268,11 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             .occlude()
             .bg(rgb(t.background))
             .text_color(rgb(t.ink_muted))
-            .w(px(if detailed { 190. } else { 38. }))
+            .w(px(if detailed {
+                shell::SEARCH_WIDE_WIDTH
+            } else {
+                shell::SEARCH_TIGHT_WIDTH
+            }))
             .aria_keyshortcuts("Control+K"),
         )
         .children(detailed.then(spacer))
@@ -320,10 +327,10 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             .h_full()
             .flex()
             .items_center()
-            .pl(px(6.))
-            .pr(px(4.))
-            .gap(px(8.))
-            .rounded(px(7.))
+            .pl(px(space::INSET))
+            .pr(px(space::XS))
+            .gap(px(space::SM))
+            .rounded(px(shell::GROUP_CAP_RADIUS))
             .border_2()
             .border_color(rgba(0))
             .text_sm()
@@ -342,7 +349,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                 this.focus_tab(id, window, cx);
                 cx.notify()
             }))
-            .child(Icon::new(glyph).size(px(16.)))
+            .child(Icon::new(glyph).size(px(metrics::INLINE_ICON)))
             .child(div().min_w_0().flex_1().truncate().child(title.clone()))
             .tooltip(move |w, cx| Tooltip::new(title.clone()).build(w, cx));
         sidebar::navigation_tile(group.clone(), selected, t)
@@ -352,22 +359,22 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             .flex()
             .items_center()
             .h(px(TAB_HEIGHT))
-            .rounded(px(8.))
+            .rounded(px(shell::TAB_RADIUS))
             // Preserve the former outline inset without painting a frame.
-            .p(px(1.))
+            .p(px(space::HAIRLINE))
             .text_color(rgb(if selected { t.ink } else { t.ink_muted }))
             .child(label)
             .when_some(id, |s, id| {
                 s.child(
                     div()
                         .id(format!("close-{id}"))
-                        .size(px(24.))
-                        .mr(px(4.))
+                        .size(px(metrics::ICON_COMPACT))
+                        .mr(px(space::XS))
                         .flex_shrink_0()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(5.))
+                        .rounded(px(shell::TAB_DISMISS_RADIUS))
                         .border_2()
                         .border_color(rgba(0))
                         .tab_index(0)
@@ -385,7 +392,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                             this.input.tab.focus(window, cx);
                             cx.notify()
                         }))
-                        .child(Icon::new(IconId::Close).size(px(14.)))
+                        .child(Icon::new(IconId::Close).size(px(shell::TAB_DISMISS_ICON)))
                         .tooltip(move |w, cx| Tooltip::new(close_label.clone()).build(w, cx)),
                 )
             })
@@ -418,7 +425,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
         .min_w_0()
         .h(px(TAB_HEIGHT))
         .flex()
-        .gap(px(4.))
+        .gap(px(space::XS))
         .overflow_x_scroll()
         .children(
             tabs.items
@@ -440,13 +447,13 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                 .h(px(TITLE_ROW))
                 .flex()
                 .items_center()
-                .gap(px(4.))
+                .gap(px(space::XS))
                 .relative()
                 .child(
                     observed(app.layout_probe.as_ref(), div(), 0, Part::Slot)
                         .flex_shrink_0()
                         .w(px(rail_width))
-                        .px(px(if compact { 4. } else { RAIL_GUTTER }))
+                        .px(px(if compact { space::XS } else { RAIL_GUTTER }))
                         .flex()
                         .justify_center()
                         .child(home),
@@ -458,7 +465,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                         .absolute()
                         .left(px(RAIL_GUTTER))
                         .bottom_0()
-                        .h(px(1.))
+                        .h(px(space::HAIRLINE))
                         .w(px(rail_width - 2. * RAIL_GUTTER))
                         .bg(rgb(t.line)),
                 ),
@@ -466,14 +473,18 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
     if locked {
         body = body
             .relative()
-            .opacity(0.85)
+            .opacity(shell::INACTIVE_SHELL_OPACITY)
             .child(div().absolute().inset_0().occlude());
     }
     body.into_any_element()
 }
 
 fn module_tab_width(english: bool) -> f32 {
-    if english { 160. } else { 132. }
+    if english {
+        shell::TAB_WIDTH_EN
+    } else {
+        shell::TAB_WIDTH_ZH
+    }
 }
 
 #[cfg(test)]

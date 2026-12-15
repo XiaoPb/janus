@@ -251,19 +251,11 @@ impl Capture {
             ButtonVariant::Default
         }
     }
-    pub(super) fn toolbar_button(
-        &self,
-        s: &Session,
-        en: bool,
-        height: f32,
-        cx: &mut Cx<'_>,
-    ) -> Button {
-        action(s, Action::Recorder, self.label(en), false, cx)
-            .with_variant(self.toolbar_variant())
-            .h(px(height))
+    pub(super) fn toolbar_button(&self, s: &Session, en: bool, cx: &mut Cx<'_>) -> Button {
+        action(s, Action::Recorder, self.label(en), false, cx).with_variant(self.toolbar_variant())
     }
     pub(super) fn summary(&self, t: &Tokens, en: bool) -> Div {
-        let mut info = col().gap_1().child(text(
+        let mut info = col().gap(px(space::XS)).child(text(
             format!("{} · {} · RX + TX", self.port, self.label(en)),
             if self.toolbar_variant() == ButtonVariant::Success {
                 t.ok
@@ -294,14 +286,17 @@ impl Capture {
     }
     pub(super) fn panel(&self, s: &Session, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> Div {
         let (id, epoch) = (s.id, s.epoch);
-        let mut content = col().gap_3().child(self.summary(t, en)).child(text(
-            if en {
-                "Writes RX and TX to disk, including potentially sensitive data."
-            } else {
-                "收发数据将写入磁盘，可能包含敏感内容。"
-            },
-            t.warn,
-        ));
+        let mut content = col()
+            .gap(px(space::MD))
+            .child(self.summary(t, en))
+            .child(text(
+                if en {
+                    "Writes RX and TX to disk, including potentially sensitive data."
+                } else {
+                    "收发数据将写入磁盘，可能包含敏感内容。"
+                },
+                t.warn,
+            ));
         for (i, label) in [
             if en {
                 "Binary · .dat"
@@ -319,6 +314,7 @@ impl Capture {
         {
             content = content.child(
                 Checkbox::new(format!("capture-{id}-{i}"))
+                    .h(px(control::FORM))
                     .checked(self.selected[i])
                     .disabled(self.locked())
                     .label(label)

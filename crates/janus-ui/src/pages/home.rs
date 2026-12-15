@@ -1,3 +1,23 @@
+use crate::ui::design::{control, space};
+const SHORTCUT_MIN_EN: f32 = 158.;
+const SHORTCUT_MIN_ZH: f32 = 142.;
+const SHORTCUT_FONT_GROWTH: f32 = 5.;
+const WIDE_AREA: f32 = 760.;
+const ROOMY_AREA: f32 = 910.;
+const COMPACT_HEIGHT: f32 = 650.;
+const WELCOME_PAD: f32 = 18.;
+const WELCOME_PAD_ROOMY: f32 = 28.;
+const SHORTCUT_HEIGHT: f32 = 64.;
+const SHORTCUT_HEIGHT_ROOMY: f32 = 74.;
+const SHORTCUT_TIGHT_PAD: f32 = 5.;
+const SHORTCUT_TIGHT_GAP: f32 = 3.;
+const RECENT_ROW: f32 = 53.;
+const RECENT_ROW_ROOMY: f32 = 62.;
+const ROUTE_ICON: f32 = 19.;
+const CHEVRON: f32 = 14.;
+const CHEVRON_TIGHT: f32 = 12.;
+const SIDE_MIN: f32 = 244.;
+const SIDE_RATIO: f32 = 0.40;
 use crate::{
     JanusApp, Route,
     components::app_icon::{Icon, IconId},
@@ -6,9 +26,10 @@ use gpui_kit::{prelude::FluentBuilder, *};
 use janus_services::Language;
 
 fn shortcut_columns(inner: f32, en: bool, font: u8, count: usize) -> usize {
-    const GAP: f32 = 8.;
+    const GAP: f32 = space::SM;
     // Budget both icons, the full localized title and horizontal padding.
-    let min_width = (if en { 158. } else { 142. }) + f32::from(font.saturating_sub(14)) * 5.;
+    let min_width = (if en { SHORTCUT_MIN_EN } else { SHORTCUT_MIN_ZH })
+        + f32::from(font.saturating_sub(14)) * SHORTCUT_FONT_GROWTH;
     let fits = |n: usize| inner >= n as f32 * (min_width + GAP) - GAP;
     if fits(count) {
         count
@@ -23,9 +44,13 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
     let en = app.language == Language::English;
     let t = app.ui_tokens();
     let area = super::workspace_width(app, window);
-    let wide = area >= 760.;
-    let roomy = area >= 910.;
-    let welcome_pad = if roomy { 28. } else { 18. };
+    let wide = area >= WIDE_AREA;
+    let roomy = area >= ROOMY_AREA;
+    let welcome_pad = if roomy {
+        WELCOME_PAD_ROOMY
+    } else {
+        WELCOME_PAD
+    };
     let word = |zh: &'static str, eg: &'static str| if en { eg } else { zh };
     let paths = app.plot_workspace.recent_paths();
     let no_recents = paths.is_empty() && app.input.recent.is_empty();
@@ -37,18 +62,18 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
     let section = |title: &'static str| {
         div()
             .min_w_0()
-            .rounded_lg()
+            .rounded(crate::ui::design::corner::LG)
             .border_1()
             .border_color(rgb(t.line))
             .bg(rgb(t.surface))
-            .p_4()
+            .p(px(space::LG))
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(px(space::SM))
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .pb_3()
+                    .pb(px(space::MD))
                     .border_b_1()
                     .border_color(rgb(t.line))
                     .child(title),
@@ -60,10 +85,10 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
         .overflow_y_scroll()
         .flex()
         .flex_col()
-        .p_3()
-        .gap_4();
+        .p(px(space::MD))
+        .gap(px(space::LG));
     // Keep the example above wrapped shortcut rows on short or narrow windows.
-    let compact_example = !wide || window.viewport_size().height < px(650.);
+    let compact_example = !wide || window.viewport_size().height < px(COMPACT_HEIGHT);
     let mut example_link = (app.is_mock() && no_recents && !app.record_picker).then(|| {
         let open_example = |this: &mut JanusApp, cx: &mut Context<JanusApp>| {
             this.goto(Route::Plot);
@@ -77,9 +102,9 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
             .tab_index(0)
             .aria_label(example)
             .cursor_pointer()
-            .rounded_md()
-            .px_2()
-            .py_1()
+            .rounded(crate::ui::design::corner::MD)
+            .px(px(space::SM))
+            .py(px(space::XS))
             .text_sm()
             .text_color(rgb(t.accent))
             .hover(move |s| s.bg(rgb(t.surface_hover)))
@@ -101,7 +126,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
         title = div()
             .flex()
             .flex_wrap()
-            .gap_2()
+            .gap(px(space::SM))
             .items_center()
             .justify_between()
             .child(title)
@@ -111,14 +136,19 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
         .flex()
         .flex_col()
         .flex_shrink_0()
-        .gap_2()
-        .rounded_lg()
+        .gap(px(space::SM))
+        .rounded(crate::ui::design::corner::LG)
         .border_1()
         .border_color(rgb(t.line))
         .bg(rgb(t.surface))
         .p(px(welcome_pad))
         .child(title);
-    let mut shortcuts = div().flex().flex_col().flex_shrink_0().gap(px(8.)).mt_4();
+    let mut shortcuts = div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .gap(px(space::SM))
+        .mt(px(space::LG));
     let routes = [
         Route::Uart,
         Route::Ble,
@@ -128,13 +158,13 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
     ];
     let count = if app.record_picker { 4 } else { routes.len() };
     let columns = shortcut_columns(
-        area - 2. * (12. + welcome_pad + 1.),
+        area - 2. * (space::MD + welcome_pad + space::HAIRLINE),
         en,
         app.service.settings().font_size(),
         count,
     );
     for group in routes[..count].chunks(columns) {
-        let mut row = div().flex().flex_shrink_0().gap(px(8.));
+        let mut row = div().flex().flex_shrink_0().gap(px(space::SM));
         for &route in group {
             let label = match route {
                 Route::Uart if wide || columns < count => word("串口 UART", "UART"),
@@ -171,17 +201,21 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
                     .role(Role::Button)
                     .min_w_0()
                     .flex_1()
-                    .h(px(if roomy { 74. } else { 64. }))
-                    .rounded_lg()
+                    .h(px(if roomy {
+                        SHORTCUT_HEIGHT_ROOMY
+                    } else {
+                        SHORTCUT_HEIGHT
+                    }))
+                    .rounded(crate::ui::design::corner::LG)
                     .bg(rgb(t.background))
                     .px(px(if roomy {
-                        14.
+                        space::FORM_GAP
                     } else if wide {
-                        8.
+                        space::SM
                     } else {
-                        5.
+                        SHORTCUT_TIGHT_PAD
                     }))
-                    .gap(px(if wide { 8. } else { 3. }))
+                    .gap(px(if wide { space::SM } else { SHORTCUT_TIGHT_GAP }))
                     .flex()
                     .items_center()
                     .text_sm()
@@ -200,14 +234,18 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
                     }))
                     .child(
                         Icon::new(glyph)
-                            .size(px(if wide { 19. } else { 16. }))
+                            .size(px(if wide {
+                                ROUTE_ICON
+                            } else {
+                                control::INLINE_ICON
+                            }))
                             .flex_shrink_0()
                             .text_color(rgb(t.accent)),
                     )
                     .child(div().flex_1().truncate().child(label))
                     .child(
                         Icon::new(IconId::Right)
-                            .size(px(if wide { 14. } else { 12. }))
+                            .size(px(if wide { CHEVRON } else { CHEVRON_TIGHT }))
                             .flex_shrink_0()
                             .text_color(rgb(t.ink_muted)),
                     ),
@@ -223,8 +261,8 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_2()
-            .pt_2()
+            .gap(px(space::SM))
+            .pt(px(space::SM))
             .child(
                 div()
                     .text_xs()
@@ -233,7 +271,9 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
             )
     }
     .when(app.preferences.has_artwork(Route::Home), |el| {
-        el.bg(rgb(t.surface)).rounded_lg().p_2()
+        el.bg(rgb(t.surface))
+            .rounded(crate::ui::design::corner::LG)
+            .p(px(space::SM))
     })
     .flex_shrink_0();
     let mut count = 0;
@@ -299,21 +339,25 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
             .flex_shrink_0()
             .flex()
             .items_center()
-            .gap_3()
-            .px_1()
-            .h(px(if roomy { 62. } else { 53. }))
+            .gap(px(space::MD))
+            .px(px(space::XS))
+            .h(px(if roomy { RECENT_ROW_ROOMY } else { RECENT_ROW }))
             .border_b_1()
             .border_color(rgb(t.line))
             .hover(move |s| s.bg(rgb(t.surface_hover)))
             .focus(move |s| s.bg(rgb(t.accent_soft)))
-            .child(Icon::new(glyph).size(px(19.)).text_color(rgb(t.accent)))
+            .child(
+                Icon::new(glyph)
+                    .size(px(ROUTE_ICON))
+                    .text_color(rgb(t.accent)),
+            )
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(space::XS))
                     .child(
                         div()
                             .truncate()
@@ -333,7 +377,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
             )
             .child(
                 Icon::new(IconId::Right)
-                    .size(px(14.))
+                    .size(px(CHEVRON))
                     .text_color(rgb(t.ink_muted)),
             )
     };
@@ -346,7 +390,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
                 .flex_col()
                 .items_center()
                 .when(!compact_example, |body| body.justify_center())
-                .gap_2()
+                .gap(px(space::SM))
                 .children(example_link),
         );
     }
@@ -408,7 +452,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
         recent = recent.child(div().flex_1()).child(sessions);
     }
     let mut shortcuts = section(word("常用功能", "Quick access"))
-        .w(px((area * 0.40).max(244.)))
+        .w(px((area * SIDE_RATIO).max(SIDE_MIN)))
         .flex_shrink_0();
     for (route, glyph, name) in [
         (
@@ -444,7 +488,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
         div()
             .flex()
             .flex_shrink_0()
-            .gap_3()
+            .gap(px(space::MD))
             .child(recent)
             .child(shortcuts),
     );

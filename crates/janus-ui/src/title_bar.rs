@@ -19,18 +19,21 @@ use janus_services::Language;
 
 use crate::{
     theme::{Material, MaterialConfig},
-    ui::Tokens,
+    ui::{
+        Tokens,
+        design::{control, shell, space},
+    },
 };
 
 /// Height of the drawn caption; close enough to the Windows caption metrics
 /// that resizing and dragging feel native.
-pub const TITLE_BAR_HEIGHT: f32 = 40.0;
+pub const TITLE_BAR_HEIGHT: f32 = shell::LEGACY_WINDOW_HEADER_HEIGHT;
 
 /// Width of one window control button, matching the native caption buttons.
-const CONTROL_WIDTH: f32 = 46.0;
+const CONTROL_WIDTH: f32 = shell::CAPTION_BUTTON_WIDTH;
 
 /// App icon size in the title bar
-const ICON_SIZE: f32 = 24.0;
+const ICON_SIZE: f32 = control::ICON_COMPACT;
 
 /// Controls the bar offers for the current window state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,7 +72,7 @@ fn app_icon(tokens: &Tokens) -> AnyElement {
         .items_center()
         .justify_center()
         .flex_shrink_0()
-        .rounded(px(4.0))
+        .rounded(px(space::XS))
         .bg(rgb(tokens.accent))
         .text_color(rgb(tokens.accent_ink))
         .font_weight(gpui_kit::FontWeight::BOLD)
@@ -93,7 +96,11 @@ fn window_control(
     } else {
         tokens.surface_hover
     };
-    let hover_fg = if hover_is_close { 0xffffff } else { tokens.ink };
+    let hover_fg = if hover_is_close {
+        tokens.on_danger()
+    } else {
+        tokens.ink
+    };
     div()
         .id(id)
         .flex()
@@ -218,8 +225,8 @@ pub fn render_with_material(
         .h_full()
         .flex()
         .items_center()
-        .gap_3()
-        .px_4()
+        .gap(crate::ui::design::text_space::MD)
+        .px(crate::ui::design::text_space::LG)
         .window_control_area(WindowControlArea::Drag)
         .on_click(|_, window, _| window.zoom_window())
         .child(icon)

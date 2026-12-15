@@ -59,10 +59,10 @@ pub(super) fn sync(ui: &mut DeviceWorkspace, w: &mut Window, cx: &mut Cx<'_>) {
 pub(super) fn picker(ui: &DeviceWorkspace, en: bool, busy: bool, t: &Tokens, index: usize) -> Div {
     let mut bar = line()
         .flex_shrink_0()
-        .gap_3()
+        .gap(px(space::MD))
         .child(
             Icon::new(IconId::Uart)
-                .size(px(17.))
+                .size(px(control::INLINE_ICON))
                 .text_color(rgb(t.accent)),
         )
         .child(text(if en { "Port" } else { "串口" }, t.ink));
@@ -77,7 +77,7 @@ pub(super) fn picker(ui: &DeviceWorkspace, en: bool, busy: bool, t: &Tokens, ind
                     .search_placeholder("")
                     .disabled(busy)
                     .w_full()
-                    .h(px(34.)),
+                    .h(px(control::FORM)),
             ),
         );
     }

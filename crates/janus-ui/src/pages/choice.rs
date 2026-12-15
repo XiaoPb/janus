@@ -1,7 +1,10 @@
 //! The page draft is authoritative. GPUI Kit owns the trigger, focus,
 //! keyboard navigation, popup position/width, scrolling and dismissal.
 //! https://gpui-kit.com/zh-CN/component/select/
-use crate::JanusApp;
+use crate::{
+    JanusApp,
+    ui::design::{control, space},
+};
 use gpui_kit::{
     component::{
         IndexPath, Sizable,
@@ -48,7 +51,9 @@ impl RenderOnce for Field {
     }
 }
 
-const FIELD_HEIGHT: f32 = 34.;
+const FIELD_HEIGHT: f32 = control::FORM;
+const MENU_MAX_HEIGHT: f32 = 240.;
+const FIELD_PREVIEW_WIDTH: f32 = 248.;
 
 pub(crate) fn select<T: Clone + Eq + 'static>(
     id: impl Into<SharedString>,
@@ -221,7 +226,7 @@ fn build_select<T: Clone + Eq + 'static>(
                 .empty(|_, _| div())
                 .accessibility_label(label)
                 .disabled(blocked)
-                .menu_max_h(px(240.))
+                .menu_max_h(px(MENU_MAX_HEIGHT))
                 .h(px(height))
                 .w_full()
                 .into_any_element()
@@ -252,15 +257,21 @@ pub(super) fn choice_with_placeholder<T: Copy + Eq + 'static>(
         .flex()
         .flex_wrap()
         .items_center()
-        .gap_2()
+        .gap(px(space::SM))
         .child(label)
-        .child(div().w(px(248.)).max_w_full().min_w_0().child(select(
-            id,
-            label,
-            placeholder,
-            selected,
-            options,
-            move |app, value, _, _| change(app, value),
-            cx,
-        )))
+        .child(
+            div()
+                .w(px(FIELD_PREVIEW_WIDTH))
+                .max_w_full()
+                .min_w_0()
+                .child(select(
+                    id,
+                    label,
+                    placeholder,
+                    selected,
+                    options,
+                    move |app, value, _, _| change(app, value),
+                    cx,
+                )),
+        )
 }

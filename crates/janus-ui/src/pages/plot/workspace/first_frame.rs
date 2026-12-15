@@ -127,8 +127,8 @@ pub(super) fn panel(p: &Pending, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyEle
     let bad = source.clone();
     let width = source.projection().map_or(0, |field| field.columns().len());
     let actions = if let Some(actual) = p.bad_width {
-        body=body.child(div().p_3().rounded_md().bg(rgb(t.surface_hover)).border_1().border_color(rgb(t.danger))
-            .child(row().child(Icon::new(IconId::Warning).size(px(18.)).text_color(rgb(t.danger))).child(div().text_color(rgb(t.danger)).child(if en{"Frame decoding failed"}else{"帧解析失败"})))
+        body=body.child(div().p(px(space::MD)).rounded(crate::ui::design::corner::MD).bg(rgb(t.surface_hover)).border_1().border_color(rgb(t.danger))
+            .child(row().child(Icon::new(IconId::Warning).size(px(control::NAV_ICON)).text_color(rgb(t.danger))).child(div().text_color(rgb(t.danger)).child(if en{"Frame decoding failed"}else{"帧解析失败"})))
             .child(div().text_sm().child(if en{format!("Expected {width} decoded field(s), got {actual}. Skipped this frame; no chart or statistics were created.")}else{format!("字段长度不匹配：预期 {width} 个数值，收到 {actual} 个。无效帧已跳过，未创建图表，也未计入统计。")})));
         row().child(
             button(
@@ -149,8 +149,8 @@ pub(super) fn panel(p: &Pending, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyEle
     } else {
         body = body.child(
             div()
-                .p_3()
-                .rounded_md()
+                .p(px(space::MD))
+                .rounded(crate::ui::design::corner::MD)
                 .bg(rgb(t.accent_soft))
                 .text_color(rgb(t.accent))
                 .child(if en {
@@ -198,7 +198,7 @@ pub(super) fn panel(p: &Pending, t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyEle
     body.child(
         actions
             .child(
-                Button::new("plot-open-binding")
+                regular_button(Button::new("plot-open-binding"))
                     .ghost()
                     .label(if en {
                         "View binding"

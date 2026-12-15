@@ -1,5 +1,9 @@
 //! New charts are edited against a per-document draft, never a live chart slot.
 use super::*;
+const CHANNEL_WIDTH: f32 = 165.;
+const UNIT_WIDTH: f32 = 65.;
+const OPTION_WIDTH: f32 = 68.;
+const CHANNEL_LIST_MAX_HEIGHT: f32 = 234.;
 
 pub(super) fn panel(
     doc: &Document,
@@ -10,7 +14,7 @@ pub(super) fn panel(
     cx: &mut Cx<'_>,
 ) -> AnyElement {
     let caption = if en { "Add chart" } else { "添加图" };
-    let mut body = card(t).gap_1().child(
+    let mut body = card(t).gap(px(space::XS)).child(
         row()
             .child(
                 div()
@@ -101,16 +105,28 @@ pub(super) fn assignments(
         .text_color(rgb(t.ink_muted))
         .child(
             div()
-                .w(px(165.))
+                .w(px(CHANNEL_WIDTH))
                 .child(if en { "Channel" } else { "通道分配" }),
         )
-        .child(div().w(px(65.)).child(if en { "Unit" } else { "单位" }))
-        .child(div().w(px(68.)).child(if en { "Axis" } else { "坐标轴" }))
-        .child(div().w(px(68.)).child(if en { "Color" } else { "线色" }))
+        .child(
+            div()
+                .w(px(UNIT_WIDTH))
+                .child(if en { "Unit" } else { "单位" }),
+        )
+        .child(
+            div()
+                .w(px(OPTION_WIDTH))
+                .child(if en { "Axis" } else { "坐标轴" }),
+        )
+        .child(
+            div()
+                .w(px(OPTION_WIDTH))
+                .child(if en { "Color" } else { "线色" }),
+        )
         .child(if en { "Visible" } else { "显示" });
     let mut columns = div()
         .id(SharedString::from(format!("assign-{id:?}")))
-        .max_h(px(234.))
+        .max_h(px(CHANNEL_LIST_MAX_HEIGHT))
         .overflow_y_scroll()
         .flex()
         .flex_col();
@@ -125,16 +141,20 @@ pub(super) fn assignments(
             .border_color(rgb(t.line))
             .child(
                 div()
-                    .w(px(165.))
+                    .w(px(CHANNEL_WIDTH))
                     .truncate()
                     .child(functions::column_label(&doc.data, col)),
             )
-            .child(div().w(px(65.)).child(units.to_owned()))
-            .child(div().w(px(68.)).child(axis));
+            .child(div().w(px(UNIT_WIDTH)).child(units.to_owned()))
+            .child(div().w(px(OPTION_WIDTH)).child(axis));
 
         let key = format!("plot-assign-{id:?}-{col}");
         item = item
-            .child(div().w(px(68.)).child(choices::color(line, id, t, en, cx)))
+            .child(
+                div()
+                    .w(px(OPTION_WIDTH))
+                    .child(choices::color(line, id, t, en, cx)),
+            )
             .child(
                 Switch::new(SharedString::from(format!("{key}-visible")))
                     .with_size(Size::Small)

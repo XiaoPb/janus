@@ -1,5 +1,6 @@
 //! The rail, the expanded Home slot and the fixed entry share one route action.
 use crate::state::shell_input::module_target;
+use crate::ui::design::{shell, space};
 use crate::{JanusApp, Route, components::app_icon::Icon, state::navigation::*, ui::Tokens};
 use gpui_kit::*;
 
@@ -51,13 +52,13 @@ pub fn item(
         .h(px(if route == Route::Home && !compact {
             TAB_HEIGHT
         } else {
-            42.
+            shell::RAIL_ITEM_HEIGHT
         }))
         .flex_shrink_0()
         .flex()
         .items_center()
         .gap(px(RAIL_PAD))
-        .rounded_md()
+        .rounded(crate::ui::design::corner::MD)
         .text_size(px(app.rail.label_size()))
         .font_weight(FontWeight::NORMAL)
         .whitespace_nowrap()
@@ -112,10 +113,10 @@ pub fn item(
             div()
                 .absolute()
                 .left_0()
-                .top(px(9.))
-                .bottom(px(9.))
-                .w(px(2.))
-                .rounded_md()
+                .top(px(shell::RAIL_INDICATOR_INSET))
+                .bottom(px(shell::RAIL_INDICATOR_INSET))
+                .w(px(space::XXS))
+                .rounded(crate::ui::design::corner::MD)
                 .bg(rgb(t.accent)),
         );
     }
@@ -130,7 +131,13 @@ pub fn item(
 pub fn render(app: &JanusApp, t: Tokens, cx: &Context<JanusApp>) -> AnyElement {
     let compact = app.rail.compact;
     let nav = |r| item(r, app, compact, t, cx);
-    let divider = || div().w_full().h(px(1.)).flex_shrink_0().bg(rgb(t.line));
+    let divider = || {
+        div()
+            .w_full()
+            .h(px(space::HAIRLINE))
+            .flex_shrink_0()
+            .bg(rgb(t.line))
+    };
     let mut pane = div()
         .id("module-navigation")
         .role(Role::Navigation)
@@ -144,9 +151,9 @@ pub fn render(app: &JanusApp, t: Tokens, cx: &Context<JanusApp>) -> AnyElement {
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .py_1()
-                .px(px(if compact { 4. } else { RAIL_GUTTER }))
-                .gap_1()
+                .py(crate::ui::design::text_space::XS)
+                .px(px(if compact { space::XS } else { RAIL_GUTTER }))
+                .gap(crate::ui::design::text_space::XS)
                 .child(
                     div()
                         .id("modules")
@@ -156,7 +163,7 @@ pub fn render(app: &JanusApp, t: Tokens, cx: &Context<JanusApp>) -> AnyElement {
                         .overflow_y_scroll()
                         .flex()
                         .flex_col()
-                        .gap_1()
+                        .gap(crate::ui::design::text_space::XS)
                         .children(
                             Route::ALL
                                 .into_iter()

@@ -1,7 +1,11 @@
 //! A workspace-scoped modal. The mounted page and its scroll owner stay
 //! where they are; the rail, title controls and real tab strip remain targets.
 use super::*;
-use gpui_kit::{base::FocusTrapElement as _, component::input::Input};
+use crate::ui::{
+    design::{control, shell},
+    regular_input,
+};
+use gpui_kit::base::FocusTrapElement as _;
 
 impl JanusApp {
     pub(crate) fn dismiss_search_for_navigation(&mut self) {
@@ -86,14 +90,14 @@ impl JanusApp {
             .flex()
             .items_center()
             .justify_center()
-            .p_4()
+            .p(crate::ui::design::text_space::LG)
             .child(
                 div()
                     .id("search-backdrop")
                     .absolute()
                     .inset_0()
                     .occlude()
-                    .bg(rgba(0x13243b66))
+                    .bg(t.modal_scrim())
                     .on_click(cx.listener(|this, _, window, cx| {
                         if this.searching {
                             this.toggle_search(window, cx);
@@ -123,11 +127,11 @@ impl JanusApp {
                     .occlude()
                     .flex()
                     .flex_col()
-                    .w(px(464.))
+                    .w(px(shell::SEARCH_DIALOG_WIDTH))
                     .max_w_full()
                     .max_h_full()
-                    .p_3()
-                    .gap_2()
+                    .p(crate::ui::design::text_space::MD)
+                    .gap(crate::ui::design::text_space::SM)
                     .rounded(px(FRAME_RADIUS))
                     .bg(rgb(t.overlay()))
                     .border_1()
@@ -137,14 +141,14 @@ impl JanusApp {
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap(crate::ui::design::text_space::SM)
                             .flex_shrink_0()
-                            .child(Icon::new(IconId::Search).size(px(18.)))
+                            .child(Icon::new(IconId::Search).size(px(control::NAV_ICON)))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(Input::new(&self.search).aria_label(label)),
+                                    .child(regular_input(&self.search).aria_label(label)),
                             )
                             .child(components::title_bar::action(
                                 "search-close",
@@ -162,8 +166,12 @@ impl JanusApp {
                             .track_scroll(&self.input.search_list)
                             .min_h_0()
                             .overflow_y_scroll()
-                            .max_h(px(9. * 34.))
-                            .children(routes.is_empty().then(|| div().h(px(34.))))
+                            .max_h(px(shell::SEARCH_VISIBLE_ROWS * shell::SEARCH_ROW_HEIGHT))
+                            .children(
+                                routes
+                                    .is_empty()
+                                    .then(|| div().h(px(shell::SEARCH_ROW_HEIGHT))),
+                            )
                             .children(routes.into_iter().enumerate().map(|(i, route)| {
                                 let current = self.input.search_cursor == i;
                                 let name = route.title(self.language);
@@ -173,21 +181,21 @@ impl JanusApp {
                                     .aria_label(name.clone())
                                     .cursor_pointer()
                                     .w_full()
-                                    .h(px(34.))
+                                    .h(px(shell::SEARCH_ROW_HEIGHT))
                                     .flex()
                                     .items_center()
-                                    .gap_3()
-                                    .px_3()
+                                    .gap(crate::ui::design::text_space::MD)
+                                    .px(crate::ui::design::text_space::MD)
                                     .text_sm()
-                                    .rounded_md()
+                                    .rounded(crate::ui::design::corner::MD)
                                     .bg(rgb(if current { t.accent_soft } else { t.overlay() }))
                                     .text_color(rgb(if current { t.accent } else { t.ink }))
                                     .hover(move |s| s.bg(rgb(t.surface_hover)))
-                                    .child(Icon::new(route.icon()).size(px(17.)))
+                                    .child(Icon::new(route.icon()).size(px(shell::CAPTION_ICON)))
                                     .child(div().flex_1().truncate().child(name))
-                                    .children(
-                                        current.then(|| Icon::new(IconId::Right).size(px(16.))),
-                                    )
+                                    .children(current.then(|| {
+                                        Icon::new(IconId::Right).size(px(control::INLINE_ICON))
+                                    }))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.activate_search_result(route, window, cx);
                                     }))

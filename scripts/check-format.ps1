@@ -17,4 +17,5 @@ foreach ($package in $workspace.packages) {
 if ($fmtArgs.Count -eq 3) { throw 'No Janus workspace members found.' }
 
 & cargo @fmtArgs -- --check
-exit $LASTEXITCODE
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& (Join-Path $PSScriptRoot 'check-ui-tokens.ps1')

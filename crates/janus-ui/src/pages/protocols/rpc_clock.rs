@@ -4,6 +4,8 @@ use gpui_kit::component::{
     time_field::TimePrecision,
 };
 
+const CLOCK_MIN_WIDTH: f32 = 205.;
+
 pub(super) fn init(
     tab: &mut Tab,
     r: &'static CommandRow,
@@ -64,8 +66,8 @@ pub(super) fn render(
     let selected = state.read(cx).date_time().start().map(|v| v.to_string());
     let label = local_preview(selected.as_deref(), jiff::Zoned::now(), en);
     stack()
-        .gap_1()
-        .min_w(px(205.))
+        .gap(px(space::XS))
+        .min_w(px(CLOCK_MIN_WIDTH))
         .child(DatePicker::new(state).cleanable(true).placeholder(tr(
             en,
             "电脑当前时间",

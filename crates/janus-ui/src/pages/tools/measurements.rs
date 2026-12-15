@@ -1,5 +1,6 @@
 //! Read-only previews. These are the same fixtures as the simulated jobs.
 use super::{Tokens, kv_row, labels::label};
+use crate::ui::design::space;
 use gpui_kit::*;
 
 struct Check {
@@ -28,7 +29,12 @@ const CHECKS: [Check; 2] = [
 ];
 
 fn columns(cells: [SharedString; 4], color: Option<u32>) -> Div {
-    let mut row = div().flex().items_center().gap_2().py_1().text_sm();
+    let mut row = div()
+        .flex()
+        .items_center()
+        .gap(px(space::SM))
+        .py(px(space::XS))
+        .text_sm();
     for (index, text) in cells.into_iter().enumerate() {
         let mut cell = div().flex_1().min_w_0().child(text);
         if index > 0 {
@@ -74,7 +80,7 @@ pub(super) fn batch(t: &Tokens, en: bool) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap_2()
+        .gap(px(space::SM))
         .child(kv_row(t, tr("目标"), tr("消息端 03")))
         .child(kv_row(
             t,
@@ -125,7 +131,7 @@ pub(super) fn factory(t: &Tokens, en: bool) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap_2()
+        .gap(px(space::SM))
         .child(kv_row(t, tr("目标"), tr("模拟板 01")))
         .child(kv_row(t, tr("计划"), tr("bench.ini · 目录未选择")))
         .child(table)
@@ -139,7 +145,7 @@ pub(super) fn loopback(t: &Tokens, en: bool) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap_2()
+        .gap(px(space::SM))
         .child(kv_row(t, tr("目标"), tr("回环端 02")))
         .child(kv_row(t, tr("序号 / 包长"), "1–100 · 64 B"))
         .child(kv_row(t, tr("吞吐 / 超时"), tr("6.4 kB/s · 0 次")))

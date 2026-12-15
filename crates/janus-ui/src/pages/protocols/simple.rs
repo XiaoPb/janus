@@ -73,7 +73,7 @@ pub(in crate::pages::protocols::live) fn fields(
         } else {
             mapping
         };
-        controls = controls.child(labeled(label, Input::new(state).aria_label(label), t));
+        controls = controls.child(labeled(label, regular_input(state).aria_label(label), t));
     }
     stack().child(controls)
 }
@@ -136,7 +136,7 @@ pub(super) fn render(
     let id = tab.id;
     let Some(d) = &tab.simple else { return stack() };
     let mut card = panel(t)
-        .gap_2()
+        .gap(px(space::SM))
         .child(heading(if lang == Language::English {
             form.title_en.as_str()
         } else {
@@ -146,9 +146,13 @@ pub(super) fn render(
     let sample = w("样本行", "Sample line");
     let mut actions = row()
         .flex_wrap()
-        .child(labeled(sample, Input::new(&d.sample).aria_label(sample), t))
+        .child(labeled(
+            sample,
+            regular_input(&d.sample).aria_label(sample),
+            t,
+        ))
         .child(
-            Button::new("simple-preview")
+            regular_button(Button::new("simple-preview"))
                 .label(w("试解", "Decode"))
                 .on_click(cx.listener(move |app, _, _, cx| {
                     if let Some(d) = draft(app, id, b) {
@@ -170,7 +174,7 @@ pub(super) fn render(
             .protocol_csv_status(b)
             .is_some_and(|s| !s.finished);
         actions = actions.child(
-            Button::new("simple-apply")
+            regular_button(Button::new("simple-apply"))
                 .primary()
                 .label(w("应用规则", "Apply rule"))
                 .disabled(busy)
@@ -207,7 +211,7 @@ pub(super) fn render(
             );
             card = card.child(
                 row().child(div().flex_1().min_w_0().child(chooser)).child(
-                    Button::new("simple-plot")
+                    regular_button(Button::new("simple-plot"))
                         .label(w("打开绘图", "Open plot"))
                         .disabled(selected.is_none())
                         .on_click(cx.listener(move |app, _, _, cx| {

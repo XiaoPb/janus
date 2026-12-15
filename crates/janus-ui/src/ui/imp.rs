@@ -3,7 +3,7 @@
 //! Each helper returns an element the pages can compose; none of them own state
 //! or hard-code copy, so every string arrives from the caller's translation.
 
-use super::{BadgeTone, Tokens};
+use super::{BadgeTone, Tokens, design::space};
 use gpui_kit::{
     AnyElement, Div, ParentElement, SharedString, Styled, component::button::Button, div, px, rgb,
 };
@@ -18,7 +18,11 @@ pub fn page_header(
     subtitle: Option<SharedString>,
     tokens: &Tokens,
 ) -> Div {
-    let mut header = div().flex().flex_col().gap_1().child(text(title));
+    let mut header = div()
+        .flex()
+        .flex_col()
+        .gap(crate::ui::design::text_space::XS)
+        .child(text(title));
     if let Some(subtitle) = subtitle {
         header = header.child(
             div()
@@ -35,9 +39,9 @@ pub fn card(tokens: &Tokens, title: Option<SharedString>, body: AnyElement) -> D
     let mut container = div()
         .flex()
         .flex_col()
-        .gap_3()
-        .p_4()
-        .rounded_lg()
+        .gap(crate::ui::design::text_space::MD)
+        .p(crate::ui::design::text_space::LG)
+        .rounded(crate::ui::design::corner::LG)
         .border_1()
         .border_color(rgb(tokens.line))
         .bg(rgb(tokens.surface));
@@ -62,7 +66,7 @@ pub fn section_label(tokens: &Tokens, value: impl Into<SharedString>) -> Div {
         .child(text(value))
         .border_b_1()
         .border_color(rgb(tokens.line))
-        .pb_1()
+        .pb(crate::ui::design::text_space::XS)
 }
 
 /// Key/value row: muted key on the left, value on the right.
@@ -75,8 +79,8 @@ pub fn kv_row(
         .flex()
         .items_center()
         .justify_between()
-        .gap_3()
-        .py(px(tokens.density.padding(4.)))
+        .gap(crate::ui::design::text_space::MD)
+        .py(px(tokens.density.padding(space::XS)))
         .child(
             div()
                 .text_sm()
@@ -96,10 +100,10 @@ pub fn stat_tile(
     let mut tile = div()
         .flex()
         .flex_col()
-        .gap_1()
-        .px_3()
-        .py_2()
-        .rounded_md()
+        .gap(crate::ui::design::text_space::XS)
+        .px(crate::ui::design::text_space::MD)
+        .py(crate::ui::design::text_space::SM)
+        .rounded(crate::ui::design::corner::MD)
         .bg(rgb(tokens.background))
         .child(
             div()
@@ -122,9 +126,9 @@ pub fn stat_tile(
 /// Status pill.
 pub fn badge(tokens: &Tokens, tone: BadgeTone, value: impl Into<SharedString>) -> Div {
     div()
-        .px_2()
-        .py_1()
-        .rounded_full()
+        .px(crate::ui::design::text_space::SM)
+        .py(crate::ui::design::text_space::XS)
+        .rounded(crate::ui::design::corner::FULL)
         .bg(rgb(tone.background(tokens)))
         .child(
             div()
@@ -146,10 +150,10 @@ pub fn empty_state(
         .flex_col()
         .items_center()
         .justify_center()
-        .gap_2()
-        .py_12()
-        .px_6()
-        .rounded_lg()
+        .gap(crate::ui::design::text_space::SM)
+        .py(crate::ui::design::text_space::EMPTY_STATE)
+        .px(crate::ui::design::text_space::SECTION)
+        .rounded(crate::ui::design::corner::LG)
         .border_1()
         .border_color(rgb(tokens.line))
         .bg(rgb(tokens.surface))
@@ -168,7 +172,10 @@ pub fn empty_state(
 
 /// Horizontal strip that groups controls above a list.
 pub fn toolbar(items: Vec<AnyElement>) -> Div {
-    let mut bar = div().flex().items_center().gap_2();
+    let mut bar = div()
+        .flex()
+        .items_center()
+        .gap(crate::ui::design::text_space::SM);
     for item in items {
         bar = bar.child(item);
     }
@@ -177,7 +184,7 @@ pub fn toolbar(items: Vec<AnyElement>) -> Div {
 
 /// Hairline separator.
 pub fn divider(tokens: &Tokens) -> Div {
-    div().h(px(1.)).w_full().bg(rgb(tokens.line))
+    div().h(px(space::HAIRLINE)).w_full().bg(rgb(tokens.line))
 }
 
 #[cfg(test)]

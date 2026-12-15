@@ -8,6 +8,9 @@ use gpui_kit::{
         select::{SearchableVec, Select, SelectEvent, SelectState},
     },
 };
+const FIELD_MIN_WIDTH: f32 = 164.;
+const MENU_MAX_HEIGHT: f32 = 244.;
+const MENU_MIN_WIDTH: f32 = 112.;
 #[derive(Clone)]
 struct Form {
     kind: &'static str,
@@ -55,7 +58,10 @@ pub(super) fn session_controls(s: &Session, f: &Fields, en: bool, cx: &mut Cx<'_
 // Input::h sets the multiline editor height only. Style the actual
 // single-line frame, without changing the theme's text metrics.
 pub(super) fn parameter_input(state: &Entity<InputState>) -> Input {
-    Styled::h(Input::new(state), px(crate::ui::REGULAR_CONTROL_HEIGHT)).w_full()
+    crate::ui::regular_input(state).w_full()
+}
+pub(super) fn terminal_input(state: &Entity<InputState>) -> Input {
+    Styled::h(Input::new(state).small(), px(control::TERMINAL)).w_full()
 }
 
 // Wrap pairs independently: a wide card never produces a third column,
@@ -63,14 +69,19 @@ pub(super) fn parameter_input(state: &Entity<InputState>) -> Input {
 pub(super) fn field(label: &str, control: impl IntoElement) -> Div {
     col()
         .flex_1()
-        .min_w(px(164.))
+        .min_w(px(FIELD_MIN_WIDTH))
         .max_w_full()
-        .gap(px(6.))
+        .gap(px(space::INSET))
         .child(div().text_sm().child(label.to_owned()))
         .child(control)
 }
 pub(super) fn row() -> Div {
-    div().flex().flex_wrap().w_full().gap(px(14.)).items_start()
+    div()
+        .flex()
+        .flex_wrap()
+        .w_full()
+        .gap(px(space::FORM_GAP))
+        .items_start()
 }
 
 pub(super) fn hardware_controls(e: &Editor, en: bool, cx: &mut Cx<'_>) -> Div {
@@ -162,7 +173,7 @@ impl Form {
     }
     fn render(&self, p: &Profile, cx: &mut Cx<'_>) -> Div {
         use OptionKey::*;
-        let mut bar = col().gap(px(14.));
+        let mut bar = col().gap(px(space::FORM_GAP));
         let mut fields = Vec::new();
         let mut checks = Vec::new();
         let en = self.en;
@@ -262,6 +273,7 @@ impl Form {
                 let form = self.clone();
                 checks.push(
                     Checkbox::new(format!("profile-{:?}-{key:?}", self.field.entity_id()))
+                        .h(px(control::FORM))
                         .label(label)
                         .checked(current == 1)
                         .disabled(self.busy || (key == Rts && p.flow == 1))
@@ -289,10 +301,10 @@ impl Form {
             if !checks.is_empty() {
                 fields.push(
                     line()
-                        .min_w(px(164.))
+                        .min_w(px(FIELD_MIN_WIDTH))
                         .flex_1()
-                        .gap(px(14.))
-                        .min_h(px(34.))
+                        .gap(px(space::FORM_GAP))
+                        .min_h(px(control::FORM))
                         .children(checks),
                 );
             }
@@ -311,7 +323,12 @@ impl Form {
                 bar = bar.child(row().child(first).children(items.next()));
             }
             if !checks.is_empty() {
-                bar = bar.child(line().gap(px(18.)).min_h(px(30.)).children(checks));
+                bar = bar.child(
+                    line()
+                        .gap(px(space::LG + space::XXS))
+                        .min_h(px(control::FORM))
+                        .children(checks),
+                );
             }
         }
         bar
@@ -504,13 +521,18 @@ impl RenderOnce for ParameterSelect {
             .placeholder(placeholder)
             .search_placeholder("")
             .empty(|_, _| div())
-            .menu_max_h(px(244.));
+            .menu_max_h(px(MENU_MAX_HEIGHT));
         if let Some((width, height)) = compact {
             wrapper = wrapper.w(px(width)).h(px(height));
-            select = select.small().h(px(height)).menu_width(px(width.max(112.)));
+            select = select
+                .h(px(height))
+                .menu_width(px(width.max(MENU_MIN_WIDTH)));
+            if height < control::FORM {
+                select = select.small();
+            }
         } else {
-            wrapper = wrapper.w_full().h(px(34.));
-            select = select.h(px(34.));
+            wrapper = wrapper.w_full().h(px(control::FORM));
+            select = select.h(px(control::FORM));
         }
         let wrapper = wrapper.child(select);
         if compact.is_some() || busy {

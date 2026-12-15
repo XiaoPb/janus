@@ -5,6 +5,7 @@ use gpui_kit::prelude::FluentBuilder;
 mod search;
 use state::layout::{Part, observe_pair};
 use state::navigation::{FRAME_INSET, FRAME_RADIUS, FRAME_STROKE, STATUS_HEIGHT, Tabs};
+use ui::design::shell as metrics;
 
 impl JanusApp {
     fn tab_status(&self) -> String {
@@ -264,7 +265,7 @@ impl JanusApp {
             .id(("workspace", self.route as usize))
             .size_full()
             .overflow_y_scroll()
-            .p_3()
+            .p(crate::ui::design::text_space::MD)
             .child(content)
             .into_any_element()
     }
@@ -404,10 +405,10 @@ impl JanusApp {
                                     .w_full()
                                     .h(px(STATUS_HEIGHT - FRAME_STROKE))
                                     .flex_shrink_0()
-                                    .px_3()
+                                    .px(crate::ui::design::text_space::MD)
                                     .flex()
                                     .items_center()
-                                    .gap_3()
+                                    .gap(crate::ui::design::text_space::MD)
                                     .text_xs()
                                     .border_t_1()
                                     .border_color(rgb(t.line))
@@ -416,17 +417,20 @@ impl JanusApp {
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap_1()
+                                            .gap(crate::ui::design::text_space::XS)
                                             .flex_shrink_0()
                                             .text_color(rgb(t.accent))
-                                            .child(Icon::new(IconId::Info).size(px(13.)))
+                                            .child(
+                                                Icon::new(IconId::Info)
+                                                    .size(px(metrics::STATUS_ICON)),
+                                            )
                                             .child(mode)
                                     }))
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap_2()
+                                            .gap(crate::ui::design::text_space::SM)
                                             .flex_1()
                                             .min_w_0()
                                             .overflow_hidden()
@@ -458,12 +462,15 @@ impl JanusApp {
                                                 div()
                                                     .border_l_1()
                                                     .border_color(rgb(t.line))
-                                                    .pl_2()
+                                                    .pl(crate::ui::design::text_space::SM)
                                                     .flex()
                                                     .items_center()
-                                                    .gap_1()
+                                                    .gap(crate::ui::design::text_space::XS)
                                                     .flex_shrink_0()
-                                                    .child(Icon::new(glyph).size(px(13.)))
+                                                    .child(
+                                                        Icon::new(glyph)
+                                                            .size(px(metrics::STATUS_ICON)),
+                                                    )
                                                     .child(value)
                                             })),
                                     )
@@ -471,12 +478,15 @@ impl JanusApp {
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap_1()
+                                            .gap(crate::ui::design::text_space::XS)
                                             .flex_shrink_0()
                                             .border_l_1()
                                             .border_color(rgb(t.line))
-                                            .pl_2()
-                                            .child(Icon::new(IconId::Time).size(px(13.)))
+                                            .pl(crate::ui::design::text_space::SM)
+                                            .child(
+                                                Icon::new(IconId::Time)
+                                                    .size(px(metrics::STATUS_ICON)),
+                                            )
                                             .child(clock)
                                     }))
                                     .children(
@@ -485,8 +495,8 @@ impl JanusApp {
                                             .filter(|_| self.rail.compact && !self.shell_locked())
                                             .map(|r| {
                                                 div()
-                                                    .rounded_md()
-                                                    .px_2()
+                                                    .rounded(crate::ui::design::corner::MD)
+                                                    .px(crate::ui::design::text_space::SM)
                                                     .bg(rgb(t.accent_soft))
                                                     .text_color(rgb(t.accent))
                                                     .child(r.title(self.language))

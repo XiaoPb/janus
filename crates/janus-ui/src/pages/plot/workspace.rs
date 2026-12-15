@@ -2,6 +2,10 @@
 use super::export::{Snapshot, project};
 use super::{YRangeInputs, channel_color, memory::*};
 use crate::pages::PageContext;
+use crate::ui::{
+    design::{control, space},
+    regular_button, regular_input,
+};
 use crate::{
     JanusApp,
     components::app_icon::{Icon, IconId},
@@ -1110,12 +1114,17 @@ fn label(text: impl Into<SharedString>) -> SharedString {
     text.into()
 }
 fn row() -> gpui_kit::Div {
-    div().flex().flex_row().items_center().flex_wrap().gap_2()
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(space::SM))
 }
 // Let the actual content box (after sidebar, card and scrollbar) break rows
 // between action groups. A group never shrinks or splits its controls.
 fn toolbar() -> gpui_kit::Div {
-    row().w_full().flex_none().gap(px(12.))
+    row().w_full().flex_none().gap(px(space::MD))
 }
 fn action_group() -> gpui_kit::Div {
     div()
@@ -1123,22 +1132,58 @@ fn action_group() -> gpui_kit::Div {
         .flex_row()
         .items_center()
         .flex_none()
-        .gap(px(8.))
+        .gap(px(space::SM))
 }
 fn card(t: Tokens) -> gpui_kit::Div {
     div()
         .flex()
         .flex_col()
         .flex_none()
-        .gap_2()
+        .gap(px(space::SM))
         .w_full()
-        .p_3()
-        .rounded_md()
+        .p(px(space::MD))
+        .rounded(crate::ui::design::corner::MD)
         .border_1()
         .border_color(rgb(t.line))
         .bg(rgb(t.surface))
 }
-const TOOLBAR_HEIGHT: f32 = 30.;
+
+const CSV_PREVIEW_KEY_WIDTH: f32 = 113.;
+const CSV_ROW_NUMBER_WIDTH: f32 = 48.;
+const CSV_ROW_ROLE_WIDTH: f32 = 65.;
+const SCALE_LABEL_WIDTH: f32 = 43.;
+const MEASURE_MIN_WIDTH: f32 = 115.;
+const OFFSET_CAPTION_WIDTH: f32 = 42.;
+const TOOLBAR_TEXT_SIZE: f32 = 13.;
+const TRACE_MARKER_SIZE: f32 = space::SM;
+const OVERVIEW_TRACE_STROKE: f32 = space::HAIRLINE;
+const CHART_TRACE_STROKE: f32 = 1.7;
+const OVERVIEW_SAMPLE_RADIUS: f32 = space::XXS;
+const CHART_SAMPLE_RADIUS: f32 = 3.5;
+const OVERVIEW_SAMPLE_STROKE: f32 = 1.5;
+const CHART_SAMPLE_STROKE: f32 = space::XXS;
+const GRID_STROKE: f32 = space::HAIRLINE;
+const GUIDE_STROKE: f32 = space::HAIRLINE;
+const RANGE_STROKE: f32 = space::XXS;
+const LEGEND_NAME_ALLOWANCE: f32 = space::MD;
+const LEGEND_STAT_ALLOWANCE: f32 = 26.;
+
+const TOOLBAR_HEIGHT: f32 = control::PLOT;
+const CSV_SKIP_WIDTH: f32 = 68.;
+const CSV_RATE_WIDTH: f32 = 84.;
+const CSV_TIME_WIDTH: f32 = 62.;
+const CSV_COLUMNS_WIDTH: f32 = 98.;
+const OVERVIEW_HEIGHT: f32 = 16.;
+const CSV_ROW_HEIGHT: f32 = 26.;
+const METRIC_LINE_HEIGHT: f32 = 18.;
+const METRIC_TEXT_SIZE: f32 = 11.;
+const AXIS_TEXT_SIZE: f32 = 10.;
+const AXIS_LINE_HEIGHT: f32 = 16.;
+const OFFSET_HEIGHT: f32 = control::ICON_COMPACT + space::XS;
+const OFFSET_WIDTH: f32 = 210.;
+const OFFSET_FIELD_WIDTH: f32 = 58.;
+const OFFSET_STEP_WIDTH: f32 = 26.;
+const COMPACT_GLYPH: f32 = 13.;
 
 fn toolbar_control(id: &str) -> bool {
     matches!(
@@ -1159,6 +1204,13 @@ fn toolbar_control(id: &str) -> bool {
             | "seek-forward"
             | "loop"
     ) || id.starts_with("edit-csv-")
+}
+
+fn chart_header_control(id: &str) -> bool {
+    id.starts_with("chart-")
+        && ["-zoom", "-channels", "-offset", "-more", "-remove"]
+            .iter()
+            .any(|suffix| id.ends_with(suffix))
 }
 
 fn toolbar_switch(
@@ -1214,8 +1266,32 @@ fn button(
             cx.notify();
         }));
     let is_toolbar = toolbar_control(id);
-    let button = if is_toolbar {
-        button.with_size(Size::Medium).h(px(TOOLBAR_HEIGHT)).px_2()
+    let button = if matches!(
+        id,
+        "head"
+            | "csv-time-mode"
+            | "preview"
+            | "cancel-edit"
+            | "cancel"
+            | "skip-metadata"
+            | "commit"
+            | "discard"
+            | "sample"
+            | "protocol-source"
+            | "active-live"
+            | "source-back"
+            | "return-chart"
+            | "draft-cancel"
+            | "draft-commit"
+    ) {
+        regular_button(button)
+    } else if is_toolbar {
+        button
+            .with_size(Size::Medium)
+            .h(px(TOOLBAR_HEIGHT))
+            .px(px(space::SM))
+    } else if chart_header_control(id) {
+        button.h(px(control::PLOT))
     } else {
         button
     };
@@ -1233,12 +1309,18 @@ fn button(
         _ if id.starts_with("edit-csv-") => IconId::Settings,
         _ => return button,
     };
-    button.child(Icon::new(glyph).size(px(if is_toolbar { 15. } else { 13. })))
+    button.child(Icon::new(glyph).size(px(if is_toolbar {
+        control::INLINE_ICON
+    } else {
+        COMPACT_GLYPH
+    })))
 }
 fn field(name: &'static str, input: &Field, width: f32) -> gpui_kit::Div {
-    row()
-        .child(label(name))
-        .child(div().w(px(width)).child(Input::new(input).aria_label(name)))
+    row().child(label(name)).child(
+        div()
+            .w(px(width))
+            .child(regular_input(input).aria_label(name)),
+    )
 }
 fn unit(axis: &Axis, en: bool) -> &'static str {
     if !en {
@@ -1416,7 +1498,11 @@ fn source_title(entry: SourcePage, en: bool) -> &'static str {
 }
 fn source_header(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> gpui_kit::Div {
     let title = source_title(w.entry, en);
-    let mut bar = row().w_full().pb_2().border_b_1().border_color(rgb(t.line));
+    let mut bar = row()
+        .w_full()
+        .pb(px(space::SM))
+        .border_b_1()
+        .border_color(rgb(t.line));
     if w.entry != SourcePage::Choose {
         bar = bar.child(
             button(
@@ -1449,7 +1535,7 @@ fn choose_sources(t: Tokens, en: bool, cx: &mut Cx<'_>) -> AnyElement {
         .flex()
         .flex_col()
         .w_full()
-        .gap_3()
+        .gap(px(space::MD))
         .child(csv_source_card(t, en, cx))
         .child(
             card(t).child(
@@ -1580,7 +1666,7 @@ fn raw_table(
         .flex_col()
         .border_1()
         .border_color(rgb(t.line))
-        .rounded_md()
+        .rounded(crate::ui::design::corner::MD)
         .overflow_hidden();
     let mut rows = raw_preview(file);
     if let Some((bad, _)) = location
@@ -1596,16 +1682,16 @@ fn raw_table(
                 .flex()
                 .items_center()
                 .w_full()
-                .h(px(26.))
-                .px_2()
+                .h(px(CSV_ROW_HEIGHT))
+                .px(px(space::SM))
                 .text_sm()
                 .text_color(rgb(t.accent))
                 .bg(rgb(t.accent_soft))
-                .child(
-                    div()
-                        .w(px(113.))
-                        .child(if en { "Auto names" } else { "自动列名" }),
-                );
+                .child(div().w(px(CSV_PREVIEW_KEY_WIDTH)).child(if en {
+                    "Auto names"
+                } else {
+                    "自动列名"
+                }));
             for col in 1..=width.min(8) {
                 mapping =
                     mapping.child(div().flex_1().min_w_0().truncate().child(format!("C{col}")));
@@ -1631,8 +1717,8 @@ fn raw_table(
             .flex()
             .items_center()
             .w_full()
-            .h(px(26.))
-            .px_2()
+            .h(px(CSV_ROW_HEIGHT))
+            .px(px(space::SM))
             .text_sm()
             .text_color(rgb(color))
             .bg(rgb(if header {
@@ -1642,8 +1728,8 @@ fn raw_table(
             } else {
                 t.surface
             }))
-            .child(div().w(px(48.)).child(i.to_string()))
-            .child(div().w(px(65.)).child(kind));
+            .child(div().w(px(CSV_ROW_NUMBER_WIDTH)).child(i.to_string()))
+            .child(div().w(px(CSV_ROW_ROLE_WIDTH)).child(kind));
         if i <= skip || line.contains('"') {
             cells = cells.child(
                 div()
@@ -1733,18 +1819,22 @@ fn csv_options(
             .child(field(
                 if en { "Skip rows" } else { "跳过行数" },
                 &w.skip,
-                68.,
+                CSV_SKIP_WIDTH,
             ))
             .child(field(
                 if en { "Rate Hz" } else { "采样率 Hz" },
                 &w.rate,
-                84.,
+                CSV_RATE_WIDTH,
             ))
-            .child(field(if en { "Time #" } else { "时间列 #" }, &w.time, 62.))
+            .child(field(
+                if en { "Time #" } else { "时间列 #" },
+                &w.time,
+                CSV_TIME_WIDTH,
+            ))
             .child(field(
                 if en { "Columns" } else { "数据列" },
                 &w.columns,
-                98.,
+                CSV_COLUMNS_WIDTH,
             ))
             .child(button(
                 "head",
@@ -1909,7 +1999,7 @@ fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, mock: bool, cx: &mut Cx<'
     let entry = div()
         .flex()
         .flex_col()
-        .gap_3()
+        .gap(px(space::MD))
         .w_full()
         .child(source_header(w, t, en, cx));
     if w.entry == SourcePage::Choose {
@@ -1996,7 +2086,7 @@ fn chart_canvas(
                 )
             };
             let project = |x: i64| ((x - a) as f64 / (b - a) as f64) as f32;
-            let mut grid = PathBuilder::stroke(px(1.));
+            let mut grid = PathBuilder::stroke(px(GRID_STROKE));
             for (_, f) in ticks {
                 grid.move_to(pos(f, 0.));
                 grid.line_to(pos(f, 1.));
@@ -2010,7 +2100,11 @@ fn chart_canvas(
                 win.paint_path(p, rgb(t.line));
             }
             for trace in &traces {
-                let mut path = PathBuilder::stroke(px(if overview { 1. } else { 1.7 }));
+                let mut path = PathBuilder::stroke(px(if overview {
+                    OVERVIEW_TRACE_STROKE
+                } else {
+                    CHART_TRACE_STROKE
+                }));
                 for run in trace.runs().filter(|r| r.len() > 1) {
                     path.move_to(pos(run[0].0, run[0].1));
                     for &(x, y, _) in &run[1..] {
@@ -2023,13 +2117,21 @@ fn chart_canvas(
             }
             // A move-only path paints nothing. Batch all isolated marks per trace,
             // clipping at the edges without moving the actual sample coordinate.
-            let radius = px(if overview { 2. } else { 3.5 });
+            let radius = px(if overview {
+                OVERVIEW_SAMPLE_RADIUS
+            } else {
+                CHART_SAMPLE_RADIUS
+            });
             for trace in &traces {
                 let mut singles = trace.runs().filter(|r| r.len() == 1).peekable();
                 if singles.peek().is_none() {
                     continue;
                 }
-                let mut marks = PathBuilder::stroke(px(if overview { 1.5 } else { 2. }));
+                let mut marks = PathBuilder::stroke(px(if overview {
+                    OVERVIEW_SAMPLE_STROKE
+                } else {
+                    CHART_SAMPLE_STROKE
+                }));
                 for run in singles {
                     let p = pos(run[0].0, run[0].1);
                     marks.move_to(point((p.x - radius).max(bounds.origin.x), p.y));
@@ -2048,7 +2150,7 @@ fn chart_canvas(
                 }
             }
             if let Some(x) = cursor {
-                let mut guide = PathBuilder::stroke(px(1.));
+                let mut guide = PathBuilder::stroke(px(GUIDE_STROKE));
                 guide.move_to(pos(project(x), 0.));
                 guide.line_to(pos(project(x), 1.));
                 if let Ok(p) = guide.build() {
@@ -2056,7 +2158,7 @@ fn chart_canvas(
                 }
             }
             if let Some((l, r)) = if overview { Some(range) } else { selected } {
-                let mut boxline = PathBuilder::stroke(px(2.));
+                let mut boxline = PathBuilder::stroke(px(RANGE_STROKE));
                 for x in [l, r] {
                     boxline.move_to(pos(project(x), 0.));
                     boxline.line_to(pos(project(x), 1.));
@@ -2138,7 +2240,7 @@ fn chart_canvas(
     let pane = pane
         .relative()
         .w_full()
-        .h(px(if overview { 16. } else { c.height }))
+        .h(px(if overview { OVERVIEW_HEIGHT } else { c.height }))
         .bg(rgb(if overview { t.background } else { t.surface }))
         .on_mouse_down(
             MouseButton::Left,
@@ -2227,10 +2329,10 @@ fn chart_canvas(
         let mut tip = div()
             .absolute()
             .top_1()
-            .rounded_md()
-            .px_2()
-            .py_1()
-            .text_size(px(11.))
+            .rounded(crate::ui::design::corner::MD)
+            .px(px(space::SM))
+            .py(px(space::XS))
+            .text_size(px(METRIC_TEXT_SIZE))
             .bg(rgb(t.surface))
             .border_1()
             .border_color(rgb(t.line))
@@ -2373,8 +2475,11 @@ impl MetricGrid {
     fn width(self, i: usize) -> f32 {
         // Inherit the 11 px UI font for both captions and values. The caption
         // reservation also covers the fractional advance of nine digits.
-        (if i == 0 { 12. } else { 26. })
-            + self.0[i].min(9) as f32 * 6.5
+        (if i == 0 {
+            LEGEND_NAME_ALLOWANCE
+        } else {
+            LEGEND_STAT_ALLOWANCE
+        }) + self.0[i].min(9) as f32 * 6.5
             + self.0[i].saturating_sub(9) as f32 * 6.6
     }
     fn append(self, mut row: gpui_kit::Div, cells: MetricCells, muted: u32) -> gpui_kit::Div {
@@ -2384,16 +2489,16 @@ impl MetricGrid {
                     .flex()
                     .flex_none()
                     .w(px(self.width(i)))
-                    .min_h(px(18.))
-                    .line_height(px(18.))
+                    .min_h(px(METRIC_LINE_HEIGHT))
+                    .line_height(px(METRIC_LINE_HEIGHT))
                     .justify_between()
                     .items_center()
-                    .text_size(px(11.))
+                    .text_size(px(METRIC_TEXT_SIZE))
                     .child(div().flex_none().text_color(rgb(muted)).child(caption))
                     .child(
                         div()
                             .flex_none()
-                            .line_height(px(18.))
+                            .line_height(px(METRIC_LINE_HEIGHT))
                             .whitespace_nowrap()
                             .child(value),
                     ),
@@ -2404,11 +2509,11 @@ impl MetricGrid {
 }
 fn metric_row() -> gpui_kit::Div {
     div()
-        .min_h(px(18.))
+        .min_h(px(METRIC_LINE_HEIGHT))
         .flex()
         .items_center()
         .flex_wrap()
-        .gap(px(8.))
+        .gap(px(space::SM))
         .w_full()
         .min_w_0()
         .flex_none()
@@ -2549,14 +2654,14 @@ fn scale_labels(stats: Stats, c: &Chart, color: u32, left: bool) -> gpui_kit::Di
         (hi * 0.5 - lo * 0.5) / if c.fixed.is_some() { 1. } else { 0.88 }
     } / c.scale;
     let mut side = div()
-        .w(px(43.))
-        .px(px(4.))
+        .w(px(SCALE_LABEL_WIDTH))
+        .px(px(space::XS))
         .flex_none()
         .flex()
         .flex_col()
         .justify_between()
         .h(px(c.height))
-        .text_size(px(10.))
+        .text_size(px(AXIS_TEXT_SIZE))
         .text_color(rgb(color));
     if left {
         side = side.text_right();
@@ -2619,10 +2724,10 @@ fn plot_frame(
     let mut ticks = div()
         .relative()
         .w_full()
-        .h(px(16.))
+        .h(px(AXIS_LINE_HEIGHT))
         .overflow_hidden()
-        .text_size(px(10.))
-        .line_height(px(16.))
+        .text_size(px(AXIS_TEXT_SIZE))
+        .line_height(px(AXIS_LINE_HEIGHT))
         .text_color(rgb(t.ink_muted));
     let positions = x_ticks(&data.axis, (lo, hi));
     for (k, &(x, _)) in positions.iter().enumerate() {
@@ -2652,7 +2757,7 @@ fn plot_frame(
         .flex()
         .items_center()
         .w_full()
-        .text_size(px(10.))
+        .text_size(px(AXIS_TEXT_SIZE))
         .text_color(rgb(t.ink_muted))
         .child(
             div()
@@ -2675,7 +2780,7 @@ fn plot_frame(
         .flex()
         .flex_col()
         .w_full()
-        .gap_1()
+        .gap(px(space::XS))
         .child(div().flex().w_full().child(left).child(center).child(right))
         .child(overview)
 }
@@ -2777,7 +2882,7 @@ fn render_chart(
         title.into_any_element()
     };
     let mut header = toolbar()
-        .pb_2()
+        .pb(px(space::SM))
         .border_b_1()
         .border_color(rgb(t.line))
         .child(title)
@@ -2815,7 +2920,7 @@ fn render_chart(
         ))
         .child(
             div()
-                .text_size(px(11.))
+                .text_size(px(METRIC_TEXT_SIZE))
                 .text_color(rgb(t.ink_muted))
                 .child(format!(
                     "{visible_samples} {} · {unit_name}",
@@ -2895,7 +3000,7 @@ fn render_chart(
     if d.charts.len() > 1 || matches!(axis, Axis::Frames { .. }) {
         header = header.child(
             action_group()
-                .pl(px(4.))
+                .pl(px(space::XS))
                 .border_l_1()
                 .border_color(rgb(t.line))
                 .child(button(
@@ -2919,7 +3024,7 @@ fn render_chart(
                 )),
         );
     }
-    let mut body = card(t).px(px(12.)).py_2();
+    let mut body = card(t).px(px(space::MD)).py(px(space::SM));
     if !c.offsets {
         body = body.child(header);
     }
@@ -2928,7 +3033,7 @@ fn render_chart(
     }
     if c.configure {
         if let Some((old, new)) = c.replacement {
-            let mut choose = row().gap_1().child(
+            let mut choose = row().gap(px(space::XS)).child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(add_chart::preview(d, c, old, new, en)),
@@ -3096,40 +3201,45 @@ fn render_chart(
         .items_center()
         .flex_wrap()
         .w_full()
-        .text_size(px(11.));
+        .text_size(px(METRIC_TEXT_SIZE));
     // Only whole channel cells wrap; the action rail never moves with a value.
-    let mut adjustments = row().flex_1().min_w(px(210.)).gap(px(4.));
+    let mut adjustments = row().flex_1().min_w(px(OFFSET_WIDTH)).gap(px(space::XS));
     let mut adjustment_error = None;
     let offset_panel = row()
         .flex_none()
-        .gap(px(8.))
-        .min_h(px(28.))
+        .gap(px(space::SM))
+        .min_h(px(OFFSET_HEIGHT))
         .border_1()
         .border_color(rgb(t.line))
-        .py(px(4.))
-        .px_2()
-        .rounded_md()
-        .text_size(px(11.))
+        .py(px(space::XS))
+        .px(px(space::SM))
+        .rounded(crate::ui::design::corner::MD)
+        .text_size(px(METRIC_TEXT_SIZE))
         .w_full()
         .bg(rgb(t.background));
-    let offset_rail = div().flex_none().flex().flex_col().gap(px(4.)).child(
-        div()
-            .text_color(rgb(t.ink))
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(format!(
-                "{} {} · X / {}",
-                if en { "Fig." } else { "图" },
-                c.number,
-                unit(axis, en)
-            )),
-    );
+    let offset_rail = div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(space::XS))
+        .child(
+            div()
+                .text_color(rgb(t.ink))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(format!(
+                    "{} {} · X / {}",
+                    if en { "Fig." } else { "图" },
+                    c.number,
+                    unit(axis, en)
+                )),
+        );
     let grid = MetricGrid::new(d.data.x.len());
     let mut details = grid;
     if let Some(range) = c.selection {
         legend = legend.child(
             div()
                 .w_full()
-                .line_height(px(18.))
+                .line_height(px(METRIC_LINE_HEIGHT))
                 .text_color(rgb(t.accent))
                 .child(selection_caption(axis, range, en)),
         );
@@ -3161,14 +3271,14 @@ fn render_chart(
             _ => 64.,
         };
         let mut metric = if c.selection.is_some() {
-            metric_row().gap(px(4.))
+            metric_row().gap(px(space::XS))
         } else if d.show_stats {
             metric_row()
         } else {
             div()
                 .flex()
                 .items_center()
-                .w(px(label_width + 8.))
+                .w(px(label_width + space::SM))
                 .max_w_full()
                 .flex_grow(1.)
         };
@@ -3198,12 +3308,12 @@ fn render_chart(
                             .w_full()
                             .min_w_0()
                             .items_center()
-                            .gap_1()
+                            .gap(px(space::XS))
                             .child({
                                 let marker = div()
                                     .flex_none()
-                                    .size(px(8.))
-                                    .rounded_full()
+                                    .size(px(TRACE_MARKER_SIZE))
+                                    .rounded(crate::ui::design::corner::FULL)
                                     .border_1()
                                     .border_color(rgb(if line.visible {
                                         color
@@ -3231,8 +3341,8 @@ fn render_chart(
             metric = metric.child(
                 div()
                     .flex_none()
-                    .min_w(px(115.))
-                    .line_height(px(18.))
+                    .min_w(px(MEASURE_MIN_WIDTH))
+                    .line_height(px(METRIC_LINE_HEIGHT))
                     .whitespace_nowrap()
                     .text_color(rgb(t.accent))
                     .child(measurement(d, c, line, range)),
@@ -3331,18 +3441,18 @@ fn render_chart(
             let description = offset_description(c.number, &name, axis, line.delta, en);
             let hint = |zh, english| format!("{description} · {}", if en { english } else { zh });
             let mut editrow = action_group()
-                .w(px(210.))
-                .h(px(28.))
-                .gap(px(2.))
-                .pl(px(4.))
+                .w(px(OFFSET_WIDTH))
+                .h(px(OFFSET_HEIGHT))
+                .gap(px(space::XXS))
+                .pl(px(space::XS))
                 .border_l_1()
                 .border_color(rgb(t.line))
                 .child(
                     div()
-                        .w(px(42.))
+                        .w(px(OFFSET_CAPTION_WIDTH))
                         .flex_none()
                         .truncate()
-                        .text_size(px(11.))
+                        .text_size(px(METRIC_TEXT_SIZE))
                         .text_color(rgb(color))
                         .child(name.clone()),
                 )
@@ -3353,13 +3463,13 @@ fn render_chart(
                         }),
                         hint("减小偏移", "Decrease offset"),
                     )
-                    .w(px(26.))
+                    .w(px(OFFSET_STEP_WIDTH))
                     .flex_none(),
                 );
             if editing {
                 editrow = editrow.child(
                     div()
-                        .w(px(58.))
+                        .w(px(OFFSET_FIELD_WIDTH))
                         .flex_none()
                         .capture_key_down(cx.listener(move |app, e: &KeyDownEvent, win, cx| {
                             let w = &mut app.plot_workspace;
@@ -3403,11 +3513,11 @@ fn render_chart(
             } else {
                 editrow = editrow.child(
                     div()
-                        .rounded_md()
+                        .rounded(crate::ui::design::corner::MD)
                         .border_1()
                         .border_color(rgb(t.line))
                         .bg(rgb(t.surface))
-                        .w(px(58.))
+                        .w(px(OFFSET_FIELD_WIDTH))
                         .flex_none()
                         .overflow_hidden()
                         .text_center()
@@ -3422,7 +3532,7 @@ fn render_chart(
                                 hint("编辑偏移，正值右移", "Edit offset; positive shifts right"),
                             )
                             .w_full()
-                            .px(px(2.))
+                            .px(px(space::XXS))
                             .truncate(),
                         ),
                 );
@@ -3434,7 +3544,7 @@ fn render_chart(
                     }),
                     hint("增大偏移", "Increase offset"),
                 )
-                .w(px(26.))
+                .w(px(OFFSET_STEP_WIDTH))
                 .flex_none(),
             );
             if let Axis::Regular { hz } | Axis::Frames { fps: hz, .. } = axis {
@@ -3549,9 +3659,9 @@ fn render_content(
         .overflow_y_scroll()
         .flex()
         .flex_col()
-        .gap_2()
-        .px(px(12.))
-        .py_2()
+        .gap(px(space::SM))
+        .px(px(space::MD))
+        .py(px(space::SM))
         .text_color(rgb(t.ink));
     let Some(d) = w.current() else {
         return root
@@ -3575,11 +3685,13 @@ fn render_content(
         ))
     };
     let mut header = toolbar()
-        .pb_2()
+        .pb(px(space::SM))
         .border_b_1()
         .border_color(rgb(t.line))
         .child(source_actions);
-    let mut details = toolbar().text_size(px(13.)).text_color(rgb(t.ink_muted));
+    let mut details = toolbar()
+        .text_size(px(TOOLBAR_TEXT_SIZE))
+        .text_color(rgb(t.ink_muted));
     if let Some(f) = function {
         details = details.child(functions::rate_editor(w, f, en, cx));
     }
@@ -3998,6 +4110,9 @@ mod csv_tab_tests {
         }
         assert!(!toolbar_control("chart-1-zoom"));
         assert!(!toolbar_control("chart-2-remove"));
+        assert!(chart_header_control("chart-1-zoom"));
+        assert!(chart_header_control("chart-2-remove"));
+        assert!(!chart_header_control("chart-2-apply-swap"));
     }
 
     #[test]

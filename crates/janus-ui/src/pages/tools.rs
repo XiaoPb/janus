@@ -1,5 +1,9 @@
 //! Single-tab tools directory; mock jobs and replay never own transport handles.
 mod baud;
+const RECORD_MENU_HEIGHT: f32 = 216.;
+const RECORD_MENU_WIDTH: f32 = 320.;
+const RECORD_CARET: f32 = 14.;
+const RESULT_TEXT: f32 = 15.;
 mod catalog;
 mod jobs;
 mod labels;
@@ -8,6 +12,10 @@ mod measurements;
 mod results;
 mod simulation;
 use super::PageContext;
+use crate::ui::{
+    design::{control, space},
+    regular_button, regular_input,
+};
 use crate::{
     JanusApp,
     ui::{Tokens, card, kv_row},
@@ -18,10 +26,8 @@ use gpui_kit::{
         input::{InputEvent, InputState},
     },
     component::{
-        Sizable,
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
-        input::Input,
         menu::{DropdownMenu, PopupMenuItem},
     },
     *,
@@ -211,7 +217,7 @@ fn go(
     label: &'static str,
     cx: &mut Context<JanusApp>,
 ) -> Button {
-    Button::new((id, i))
+    regular_button(Button::new((id, i)))
         .label(label)
         .outline()
         .on_click(cx.listener(move |this, _, window, cx| this.toolbox.open(tool, 0, window, cx)))
@@ -221,16 +227,19 @@ fn record_picker(en: bool, cx: &mut Context<JanusApp>) -> Div {
     use crate::components::app_icon::{Icon, IconId};
     let view = cx.entity().downgrade();
     div().flex().child(
-        Button::new("record-target")
+        regular_button(Button::new("record-target"))
             .outline()
             .label(labels::label(en, "前往会话记录"))
-            .child(Icon::new(IconId::Expand).size(px(14.)))
+            .child(Icon::new(IconId::Expand).size(px(RECORD_CARET)))
             .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, cx| {
                 let Some(app) = view.upgrade() else {
                     return menu;
                 };
                 let app = app.read(cx);
-                menu = menu.max_h(px(216.)).max_w(px(320.)).scrollable(true);
+                menu = menu
+                    .max_h(px(RECORD_MENU_HEIGHT))
+                    .max_w(px(RECORD_MENU_WIDTH))
+                    .scrollable(true);
                 let mut empty = true;
                 for route in crate::Route::ALL.into_iter().filter(|r| r.is_device()) {
                     for (id, label) in app.devices_ui.tabs(route.key(), app.language) {
@@ -270,12 +279,12 @@ fn record_picker(en: bool, cx: &mut Context<JanusApp>) -> Div {
 fn simulation_controls(en: bool, tb: &Toolbox, t: &Tokens, cx: &mut Context<JanusApp>) -> Div {
     let tr = |s| labels::label(en, s);
     let tool = tb.active;
-    let mut panel = div().flex().flex_col().gap_2().child(note(
+    let mut panel = div().flex().flex_col().gap(px(space::SM)).child(note(
         t,
         tr("独立模拟 · 仅在此窗口推演，不发送命令或生成文件。"),
     ));
     if tool == Ota {
-        let mut checks = div().flex().flex_wrap().gap_2();
+        let mut checks = div().flex().flex_wrap().gap(px(space::SM));
         for (i, title) in [
             tr("文件有效"),
             tr("型号匹配"),
@@ -323,9 +332,9 @@ fn simulation_controls(en: bool, tb: &Toolbox, t: &Tokens, cx: &mut Context<Janu
     panel.child(
         div()
             .flex()
-            .gap_2()
+            .gap(px(space::SM))
             .child(
-                Button::new("run-demo")
+                regular_button(Button::new("run-demo"))
                     .label(tr("创建模拟任务"))
                     .primary()
                     .disabled(!tb.sim.eligible(tool))
@@ -347,15 +356,14 @@ fn simulation_controls(en: bool, tb: &Toolbox, t: &Tokens, cx: &mut Context<Janu
 #[inline(never)]
 fn progress(en: bool, i: usize, cx: &mut Context<JanusApp>) -> Div {
     let tr = |s| labels::label(en, s);
-    let mut row = div().flex().flex_wrap().gap_1();
+    let mut row = div().flex().flex_wrap().gap(px(space::XS));
     for (action, label) in [tr("下一步"), tr("模拟故障"), tr("模拟断线")]
         .into_iter()
         .enumerate()
     {
         row = row.child(
-            Button::new(("job-action", i * 3 + action))
+            regular_button(Button::new(("job-action", i * 3 + action)))
                 .label(label)
-                .small()
                 .outline()
                 .on_click(cx.listener(move |app, _, _, cx| {
                     let tb = &mut app.toolbox;
@@ -382,7 +390,7 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
         .tokens
         .with_appearance(appearance.accent_rgb(), appearance.contrast);
     let tb = context.toolbox;
-    let mut page = div().flex().flex_col().gap_3();
+    let mut page = div().flex().flex_col().gap(px(space::MD));
     let hardware = context.service.mode() == janus_services::ServiceMode::Hardware;
     if matches!(tb.active, Catalog | DeviceCatalog)
         || (hardware && !matches!(tb.active, Hex | Crc | Rate | Timer | Codec))
@@ -403,7 +411,7 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
     page = page.child(
         div()
             .flex()
-            .gap_3()
+            .gap(px(space::MD))
             .flex_wrap()
             .items_center()
             .child(
@@ -425,7 +433,7 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
             )
             .child(div().text_xl().child(tr(title))),
     );
-    let mut body = div().flex().flex_col().gap_3();
+    let mut body = div().flex().flex_col().gap(px(space::MD));
     match tb.active {
         Rate => {
             if let Some(fields) = &tb.baud {
@@ -435,14 +443,13 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
         Hex | Crc | Codec => {
             let modes = tb.active.modes();
             let tool = tb.active;
-            let mut actions = div().flex().flex_wrap().gap_2();
+            let mut actions = div().flex().flex_wrap().gap(px(space::SM));
             for (i, &(_, label, _)) in modes.iter().enumerate() {
-                let b =
-                    Button::new(("conversion", i))
-                        .label(tr(label))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.toolbox.open(tool, i, window, cx)
-                        }));
+                let b = regular_button(Button::new(("conversion", i)))
+                    .label(tr(label))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.toolbox.open(tool, i, window, cx)
+                    }));
                 actions = actions.child(if i == tb.mode {
                     b.primary()
                 } else {
@@ -451,7 +458,7 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
             }
             body = body.child(actions);
             if let Some(input) = tb.inputs.get(&(tool as usize, tb.mode)) {
-                body = body.child(Input::new(input).aria_label(tr("本地工具输入")));
+                body = body.child(regular_input(input).aria_label(tr("本地工具输入")));
                 let value = input.read(cx).value().to_string();
                 if !value.is_empty() {
                     body = body.child(results::view(modes[tb.mode].0, &value, *t, en));
@@ -469,7 +476,7 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
                     ms % 1000
                 )))
                 .child(
-                    Button::new("clock-start")
+                    regular_button(Button::new("clock-start"))
                         .label(if tb.clock.running() {
                             tr("暂停")
                         } else if ms == 0 {
@@ -481,7 +488,7 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
                         .on_click(cx.listener(|this, _, _, cx| this.toolbox.toggle(cx))),
                 )
                 .child(
-                    Button::new("clock-reset")
+                    regular_button(Button::new("clock-reset"))
                         .label(tr("归零"))
                         .outline()
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -499,7 +506,7 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
             if let Some(msg) = tb.sim.status {
                 body = body.child(note(t, tr(msg)));
             }
-            body = body.gap_1();
+            body = body.gap(px(space::XS));
             for (i, j) in tb.jobs.jobs().iter().enumerate().rev() {
                 use jobs::Phase::*;
                 let color = match j.state {
@@ -513,16 +520,15 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap_2()
+                    .gap(px(space::SM))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(tr(j.target)))
                     .child(tr(j.name))
                     .child(div().flex_1())
                     .child(div().text_sm().text_color(rgb(color)).child(tr(j.status())));
                 if matches!(j.state, Queued | Running) {
                     heading = heading.child(
-                        Button::new(("cancel-job", i))
+                        regular_button(Button::new(("cancel-job", i)))
                             .label(tr("模拟取消"))
-                            .small()
                             .outline()
                             .disabled(!j.cancellable())
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -538,7 +544,7 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
                     .flex_shrink_0()
                     .border_t_1()
                     .border_color(rgb(t.line))
-                    .pt_1()
+                    .pt(px(space::XS))
                     .child(heading)
                     .child(note(t, tr(j.log)));
                 if j.state == Running && j.step != jobs::Step::Idle {
@@ -549,10 +555,10 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
             // Let the workspace own scrolling, including the final result at capacity.
             return page
                 .flex_shrink_0()
-                .pb_3()
+                .pb(px(space::MD))
                 .child(
                     card(t, None, body.flex_shrink_0().into_any_element())
-                        .p_2()
+                        .p(px(space::SM))
                         .flex_shrink_0(),
                 )
                 .into_any_element();
@@ -607,7 +613,7 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
                         let next = tb.frame.map_or(0, |i| i + 1);
                         let done = source.frame(next).is_none();
                         body = body.child(
-                            Button::new("step")
+                            regular_button(Button::new("step"))
                                 .label(if done {
                                     tr("重新查看")
                                 } else if next == 0 {
@@ -665,7 +671,7 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
     if matches!(tb.active, Timer | Crc | Hex | Rate | Codec) {
         div()
             .flex()
-            .gap_3()
+            .gap(px(space::MD))
             .child(catalog::local_navigation(tb.active, en, *t, cx))
             .child(content)
             .into_any_element()

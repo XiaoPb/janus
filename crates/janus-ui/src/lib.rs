@@ -1240,7 +1240,7 @@ pub fn run() {
                     size(px(width),px(height)),
                     cx,
                 ))),
-                window_min_size: Some(size(px(880.), px(560.))),
+                window_min_size: Some(size(px(ui::design::shell::MIN_WINDOW_WIDTH), px(ui::design::shell::MIN_WINDOW_HEIGHT))),
                 titlebar: Some(TitlebarOptions {
                     title: None,
                     appears_transparent: true,

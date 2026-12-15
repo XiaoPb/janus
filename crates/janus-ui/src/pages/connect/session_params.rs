@@ -1,6 +1,7 @@
 use super::*;
 use janus_services::{ConnectParams, Parity};
 
+const PARAMETER_LABEL_WIDTH: f32 = 110.;
 pub(super) fn available(s: &Session) -> bool {
     s.hardware && matches!(s.kind, "uart" | "tcp")
 }
@@ -40,11 +41,11 @@ pub(super) fn render(
     cx: &mut Cx<'_>,
 ) -> Div {
     let (id, epoch, kind) = (s.id, s.epoch, s.kind);
-    card = card.block_mouse_except_scroll().gap_3();
+    card = card.block_mouse_except_scroll().gap(px(space::MD));
     for (label, value) in rows(s, f.applied_serial.as_ref(), en) {
         card = card.child(
             line()
-                .child(text(label, t.ink_muted).w(px(110.)))
+                .child(text(label, t.ink_muted).w(px(PARAMETER_LABEL_WIDTH)))
                 .child(text(value, t.ink).min_w_0().flex_1()),
         );
     }

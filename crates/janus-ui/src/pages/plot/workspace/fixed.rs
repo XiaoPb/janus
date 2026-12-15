@@ -107,7 +107,7 @@ impl Draft {
     }
     pub(super) fn panel(&self, t: Tokens, en: bool, cx: &mut Cx<'_>) -> gpui_kit::Div {
         let (tab, id) = (self.tab, self.chart);
-        let mut bar = row().gap_2();
+        let mut bar = row().gap(px(space::SM));
         for i in 0..2 {
             let input = self.fields[i].clone();
             let next = self.fields[1].clone();
@@ -157,7 +157,7 @@ impl Draft {
                 cx,
                 move |w, win, cx| finish(w, tab, id, false, win, cx),
             ));
-        let mut panel = div().flex().flex_col().gap_1().child(bar);
+        let mut panel = div().flex().flex_col().gap(px(space::XS)).child(bar);
         if self.invalid {
             panel = panel.child(
                 div()

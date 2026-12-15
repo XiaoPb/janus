@@ -1,11 +1,12 @@
 //! Explicitly isolated fixture editor and live protocol workspace.
+use crate::ui::{
+    design::{control, space},
+    regular_button, regular_input,
+};
 use gpui_kit::{
     AppContext as _, Context, Div, Entity, ParentElement, Styled, Window,
     base::{Disableable, input::InputState},
-    component::{
-        button::{Button, ButtonVariants},
-        input::Input,
-    },
+    component::button::{Button, ButtonVariants},
     div, px, rgb,
 };
 use janus_services::{AppFacade, DecodeEvent, Language, MockFacade, decode_hex};
@@ -411,7 +412,7 @@ pub fn render(
     let mut binding = div()
         .flex()
         .flex_col()
-        .gap_2()
+        .gap(px(space::SM))
         .child(target_choice)
         .child(plain(format!(
             "RX  {}   ·   TX  {}",
@@ -428,8 +429,8 @@ pub fn render(
             "Select a field for plotting · drafts do not affect active sources",
         )))
         .child(fields);
-    let mut actions = div().flex().flex_wrap().gap_2().child(
-        Button::new("protocol-rxtx")
+    let mut actions = div().flex().flex_wrap().gap(px(space::SM)).child(
+        regular_button(Button::new("protocol-rxtx"))
             .disabled(target.tx.is_none())
             .label(if panel.allow_command {
                 "RX + TX"
@@ -464,7 +465,7 @@ pub fn render(
             panel.scope.current().is_none(),
         ),
     ] {
-        let button = Button::new(id).label(title);
+        let button = regular_button(Button::new(id)).label(title);
         let button = match edit {
             Edit::Apply => button.primary(),
             Edit::Rollback => button.outline(),
@@ -486,18 +487,18 @@ pub fn render(
     let mut decode = div()
         .flex()
         .flex_col()
-        .gap_2()
+        .gap(px(space::SM))
         .child(plain(w(
             "输入文本（使用 \\n 表示换行）或 HEX；试解不修改绑定或连接。",
             "Enter text (use \\n for line break) or HEX. Preview changes no binding or connection.",
         )))
-        .child(Input::new(&panel.receive).aria_label(w("试解输入", "Decode input")))
+        .child(regular_input(&panel.receive).aria_label(w("试解输入", "Decode input")))
         .child(
             div()
                 .flex()
-                .gap_2()
+                .gap(px(space::SM))
                 .child(
-                    Button::new("protocol-form")
+                    regular_button(Button::new("protocol-form"))
                         .label(if panel.hex { "HEX" } else { "UTF-8" })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.protocol_panel.hex = !this.protocol_panel.hex;
@@ -506,7 +507,7 @@ pub fn render(
                         })),
                 )
                 .child(
-                    Button::new("protocol-decode")
+                    regular_button(Button::new("protocol-decode"))
                         .label(w("试解", "Preview decode"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let raw = this.protocol_panel.receive.read(cx).value().to_string();
@@ -527,14 +528,14 @@ pub fn render(
     let mut command = div()
         .flex()
         .flex_col()
-        .gap_2()
+        .gap(px(space::SM))
         .child(plain(w(
             "STATUS? → status=OK   ·   RATE=1…1000（整数 Hz）→ rate=OK",
             "STATUS? → status=OK   ·   RATE=1…1000 (integer Hz) → rate=OK",
         )))
-        .child(Input::new(&panel.command).aria_label(w("命令示例", "Command sample")))
+        .child(regular_input(&panel.command).aria_label(w("命令示例", "Command sample")))
         .child(
-            Button::new("protocol-preview-command")
+            regular_button(Button::new("protocol-preview-command"))
                 .label(w("预览编码", "Preview encoding"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let value = this.protocol_panel.command.read(cx).value().to_string();
@@ -563,7 +564,7 @@ pub fn render(
                 preview.expects
             )))
             .child(
-                Button::new("protocol-confirm")
+                regular_button(Button::new("protocol-confirm"))
                     .label(w(
                         "确认模拟执行 · 不写设备",
                         "Confirm simulation · no device I/O",
@@ -608,7 +609,7 @@ pub fn render(
     };
     command = command.child(plain(state_label));
     if let CommandState::Waiting { ticket, revision } = state {
-        let mut controls = div().flex().flex_wrap().gap_2();
+        let mut controls = div().flex().flex_wrap().gap(px(space::SM));
         for (id, label, elapsed, reply) in [
             ("protocol-ack", w("模拟成功应答", "Simulate reply"), 1, true),
             (
@@ -618,14 +619,14 @@ pub fn render(
                 false,
             ),
         ] {
-            controls = controls.child(Button::new(id).label(label).on_click(cx.listener(
-                move |app, _, _, cx| {
+            controls = controls.child(regular_button(Button::new(id)).label(label).on_click(
+                cx.listener(move |app, _, _, cx| {
                     app.protocol_panel
                         .scope
                         .resolve(ticket, revision, elapsed, reply);
                     cx.notify();
-                },
-            )));
+                }),
+            ));
         }
         command = command.child(controls);
     }
@@ -633,10 +634,10 @@ pub fn render(
         div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(px(space::SM))
             .min_w_0()
-            .p_3()
-            .rounded_lg()
+            .p(px(space::MD))
+            .rounded(crate::ui::design::corner::LG)
             .border_1()
             .border_color(rgb(tokens.line))
             .bg(rgb(tokens.surface))
@@ -651,7 +652,7 @@ pub fn render(
     div()
         .flex()
         .flex_col()
-        .gap_2()
+        .gap(px(space::SM))
         .w_full()
         .child(parity::route_details(panel, tokens, language, cx))
         .child(group(w("端点与路由", "Endpoints and routes"), binding))

@@ -202,8 +202,8 @@ impl LiveLog {
             .min_h_0()
             .min_w_0()
             .w_full()
-            .px_2()
-            .pb_2()
+            .px(px(space::SM))
+            .pb(px(space::SM))
             .child(
                 div()
                     .flex_1()

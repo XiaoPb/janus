@@ -2,6 +2,19 @@
 //! profile; wire labels, free text and file paths are never interpreted as commands.
 use super::*;
 use gpui_kit::{Anchor, component::popover::Popover};
+
+const SELECT_MAX_WIDTH: f32 = 136.;
+const COMBO_MAX_WIDTH: f32 = 170.;
+const ENGLISH_OPTION_EXTRA: f32 = 32.;
+const COMMAND_TITLE_WIDTH: f32 = 138.;
+const COMMAND_TITLE_EN_WIDTH: f32 = 178.;
+const SELECT_MIN_WIDTH: f32 = 108.;
+const COMBO_MIN_WIDTH: f32 = 128.;
+const FIELD_MIN_WIDTH: f32 = 132.;
+const INPUT_MIN_WIDTH: f32 = 62.;
+const COMMAND_MIN_WIDTH: f32 = 144.;
+const HELP_WIDTH: f32 = 280.;
+const ACTION_MIN_WIDTH: f32 = 84.;
 #[path = "device_form.rs"]
 mod device_form;
 #[path = "factory_form.rs"]
@@ -326,19 +339,13 @@ impl Form<'_> {
         let k = key(r, c);
         let label = tr(self.en, &c.label, &c.label_en);
         let field = match c.widget {
-            Widget::Select => {
-                div()
-                    .flex_1()
-                    .min_w(px(108.))
-                    .max_w(px(if self.en { 168. } else { 136. }))
-            }
-            Widget::Combobox => {
-                div()
-                    .flex_1()
-                    .min_w(px(128.))
-                    .max_w(px(if self.en { 202. } else { 170. }))
-            }
-            _ => div().flex_1().min_w(px(132.)),
+            Widget::Select => div().flex_1().min_w(px(SELECT_MIN_WIDTH)).max_w(px(
+                SELECT_MAX_WIDTH + if self.en { ENGLISH_OPTION_EXTRA } else { 0. },
+            )),
+            Widget::Combobox => div().flex_1().min_w(px(COMBO_MIN_WIDTH)).max_w(px(
+                COMBO_MAX_WIDTH + if self.en { ENGLISH_OPTION_EXTRA } else { 0. },
+            )),
+            _ => div().flex_1().min_w(px(FIELD_MIN_WIDTH)),
         };
         let ident = format!("schema-{id}-{}-{k}", binding.generation);
         if c.widget == Widget::Combobox
@@ -416,8 +423,8 @@ impl Form<'_> {
                 row()
                     .child(hint(label.clone(), self.t).flex_shrink_0())
                     .child(
-                        div().flex_1().min_w(px(62.)).child(
-                            Input::new(&q.inputs[&k])
+                        div().flex_1().min_w(px(INPUT_MIN_WIDTH)).child(
+                            regular_input(&q.inputs[&k])
                                 .aria_label(label)
                                 .disabled(c.format.as_deref() == Some("path")),
                         ),
@@ -432,7 +439,7 @@ impl Form<'_> {
                 if let Some(value) = value {
                     let text = format!("{label} · {value}");
                     field.child(
-                        Button::new(ident)
+                        regular_button(Button::new(ident))
                             .outline()
                             .w_full()
                             .tooltip(format!(
@@ -450,9 +457,9 @@ impl Form<'_> {
                         div()
                             .flex()
                             .items_center()
-                            .px_3()
-                            .min_h(px(34.))
-                            .rounded_md()
+                            .px(px(space::MD))
+                            .min_h(px(control::FORM))
+                            .rounded(crate::ui::design::corner::MD)
                             .bg(rgb(self.t.surface_hover))
                             .child(hint(label, self.t).min_w_0().truncate()),
                     )
@@ -482,7 +489,7 @@ impl Form<'_> {
         );
         let enabled = !self.app.service.gh_rpc_config_requires_reconnect(binding)
             && (rpc || register || (count.is_none() && q.eligible(r, self.p)));
-        let mut middle = row().flex_1().flex_wrap().min_w(px(144.));
+        let mut middle = row().flex_1().flex_wrap().min_w(px(COMMAND_MIN_WIDTH));
         let mut actions = row().flex_wrap().justify_end();
         let note = if r.capability.as_deref() == Some("gh3220.work_mode") {
             let selected = |key: &str| {
@@ -509,8 +516,12 @@ impl Form<'_> {
         };
         let name = tr(self.en, &r.label, &r.label_en);
         let mut title = row()
-            .gap_1()
-            .w(px(if self.en { 178. } else { 138. }))
+            .gap(px(space::XS))
+            .w(px(if self.en {
+                COMMAND_TITLE_EN_WIDTH
+            } else {
+                COMMAND_TITLE_WIDTH
+            }))
             .flex_shrink_0()
             .child(plain(name.clone()).min_w_0().truncate());
         if let Some(note) = &note {
@@ -520,18 +531,18 @@ impl Form<'_> {
                     .trigger(
                         Button::new(format!("schema-help-{id}-{}", r.id))
                             .ghost()
-                            .w(px(24.))
-                            .h(px(24.))
+                            .w(px(control::ICON_COMPACT))
+                            .h(px(control::ICON_COMPACT))
                             .p_0()
                             .flex_shrink_0()
-                            .child(Icon::new(IconId::Info).size(px(15.)))
+                            .child(Icon::new(IconId::Info).size(px(control::INLINE_ICON)))
                             .tooltip(note.clone())
                             .accessibility_label(format!("{name} · {note}")),
                     )
                     .child(
                         stack()
-                            .p_3()
-                            .w(px(280.))
+                            .p(px(space::MD))
+                            .w(px(HELP_WIDTH))
                             .child(plain(name))
                             .child(hint(note.clone(), self.t)),
                     ),
@@ -546,9 +557,9 @@ impl Form<'_> {
                 } else {
                     tr(self.en, &c.label, &c.label_en)
                 };
-                let action = Button::new(format!("run-{id}-{}", key(r, c)))
+                let action = regular_button(Button::new(format!("run-{id}-{}", key(r, c))))
                     .label(label.clone())
-                    .min_w(px(84.))
+                    .min_w(px(ACTION_MIN_WIDTH))
                     .disabled(!enabled || self.blocked)
                     .tooltip(note.clone().unwrap_or_else(|| label.clone()))
                     .on_click(cx.listener(move |app, _, _, cx| activate(app, id, binding, r, cx)));
@@ -558,8 +569,8 @@ impl Form<'_> {
             }
         }
         let mut line = stack()
-            .gap_1()
-            .py_2()
+            .gap(px(space::XS))
+            .py(px(space::SM))
             .border_t_1()
             .border_color(rgb(self.t.line))
             .child(row().flex_wrap().child(title).child(middle).child(actions));
@@ -601,7 +612,7 @@ pub(in crate::pages::protocols::live::workspace) fn render(
     let binding = tab.lease.binding;
     let mut sections = row().flex_wrap();
     for (i, page) in schema.pages.iter().enumerate() {
-        let button = Button::new(format!("schema-page-{id}-{}", page.id))
+        let button = regular_button(Button::new(format!("schema-page-{id}-{}", page.id)))
             .label(tr(en, &page.title, &page.title_en))
             .on_click(cx.listener(move |app, _, win, cx| {
                 if let Some(tab) = app

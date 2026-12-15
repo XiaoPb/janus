@@ -103,7 +103,12 @@ pub struct Icon(Svg);
 
 impl Icon {
     pub fn new(id: IconId) -> Self {
-        Self(svg().data(id.bytes()).size(px(18.)).flex_none())
+        Self(
+            svg()
+                .data(id.bytes())
+                .size(px(crate::ui::design::control::NAV_ICON))
+                .flex_none(),
+        )
     }
 
     // gpui-pre's inline Svg::paint skips the draw entirely when its *own*
@@ -159,13 +164,14 @@ mod tests {
 
     #[test]
     fn construct_controls_at_supported_sizes_and_contrasts() {
+        const TEST_ICON_COLOR: u32 = 0x010203;
         for id in [IconId::Home, IconId::Close, IconId::Search] {
             for size in [14., 16., 18., 20.] {
                 for ink in [0x18222b, 0xf4f7ff, 0x798392] {
                     let mut glyph = Icon::new(id)
                         .size(px(size))
                         .text_color(rgb(ink))
-                        .into_svg(rgb(0x010203).into());
+                        .into_svg(rgb(TEST_ICON_COLOR).into());
                     assert_eq!(glyph.text_style().color, Some(rgb(ink).into()));
                 }
             }

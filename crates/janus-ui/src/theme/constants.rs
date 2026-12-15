@@ -2,13 +2,14 @@
 
 /// Spacing scale (in pixels)
 pub mod spacing {
+    use crate::ui::design::space;
     pub const SPACE_0: f32 = 0.0;
-    pub const SPACE_1: f32 = 4.0;
-    pub const SPACE_2: f32 = 8.0;
-    pub const SPACE_3: f32 = 12.0;
-    pub const SPACE_4: f32 = 16.0;
-    pub const SPACE_5: f32 = 20.0;
-    pub const SPACE_6: f32 = 24.0;
+    pub const SPACE_1: f32 = space::XS;
+    pub const SPACE_2: f32 = space::SM;
+    pub const SPACE_3: f32 = space::MD;
+    pub const SPACE_4: f32 = space::LG;
+    pub const SPACE_5: f32 = space::XL;
+    pub const SPACE_6: f32 = space::XXL;
     pub const SPACE_7: f32 = 28.0;
     pub const SPACE_8: f32 = 32.0;
     pub const SPACE_9: f32 = 36.0;
@@ -91,14 +92,16 @@ impl Shadow {
 
 /// Layout constants
 pub mod layout {
-    /// TitleBar height
-    pub const TITLE_BAR_HEIGHT: f32 = 40.0;
+    use crate::ui::design::{control, shell};
 
-    /// Toolbar height
-    pub const TOOLBAR_HEIGHT: f32 = 36.0;
+    /// Height of the current title row.
+    pub const TITLE_BAR_HEIGHT: f32 = shell::TITLE_ROW;
 
-    /// StatusBar height
-    pub const STATUS_BAR_HEIGHT: f32 = 32.0;
+    /// Height of a regular control row. Compact and plot variants use their own roles.
+    pub const TOOLBAR_HEIGHT: f32 = control::FORM;
+
+    /// Status bar frame height.
+    pub const STATUS_BAR_HEIGHT: f32 = shell::STATUS_HEIGHT;
 
     /// Sidebar default width
     pub const SIDEBAR_WIDTH: f32 = 220.0;
@@ -110,16 +113,16 @@ pub mod layout {
     pub const SIDEBAR_MAX_WIDTH: f32 = 320.0;
 
     /// Minimum window width
-    pub const MIN_WINDOW_WIDTH: f32 = 800.0;
+    pub const MIN_WINDOW_WIDTH: f32 = shell::MIN_WINDOW_WIDTH;
 
     /// Minimum window height
-    pub const MIN_WINDOW_HEIGHT: f32 = 600.0;
+    pub const MIN_WINDOW_HEIGHT: f32 = shell::MIN_WINDOW_HEIGHT;
 
     /// Default window width
-    pub const DEFAULT_WINDOW_WIDTH: f32 = 1200.0;
+    pub const DEFAULT_WINDOW_WIDTH: f32 = shell::DEFAULT_WINDOW_WIDTH;
 
     /// Default window height
-    pub const DEFAULT_WINDOW_HEIGHT: f32 = 800.0;
+    pub const DEFAULT_WINDOW_HEIGHT: f32 = shell::DEFAULT_WINDOW_HEIGHT;
 }
 
 /// Typography constants
@@ -189,8 +192,8 @@ mod tests {
     #[test]
     fn test_layout_constants() {
         use layout::*;
-        assert_eq!(TITLE_BAR_HEIGHT, 40.0);
-        assert_eq!(TOOLBAR_HEIGHT, 36.0);
+        assert_eq!(TITLE_BAR_HEIGHT, 48.0);
+        assert_eq!(TOOLBAR_HEIGHT, 34.0);
         assert_eq!(STATUS_BAR_HEIGHT, 32.0);
         const { assert!(SIDEBAR_WIDTH >= SIDEBAR_MIN_WIDTH && SIDEBAR_WIDTH <= SIDEBAR_MAX_WIDTH) };
     }

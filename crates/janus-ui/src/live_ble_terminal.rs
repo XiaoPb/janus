@@ -11,6 +11,9 @@ use gpui_kit::{
 };
 use janus_services::ble::{Channel, Path};
 
+const UUID_TRIGGER_WIDTH: f32 = 175.;
+const UUID_MENU_WIDTH: f32 = 360.;
+const UUID_MENU_MAX_HEIGHT: f32 = 258.;
 #[derive(Debug)]
 pub(super) struct GattSession {
     channels: Vec<Channel>,
@@ -95,7 +98,7 @@ impl GattSession {
             row = row.child(
                 control_group().child(text(tx_label, t.ink_muted)).child(
                     choice::select_at_height(
-                        TERMINAL_TOOL_HEIGHT,
+                        control::TERMINAL,
                         format!("ble-tx-{}-{}", key.session_id, key.epoch),
                         tx_label,
                         if en { "Write UUID" } else { "发送 UUID" },
@@ -125,7 +128,7 @@ impl GattSession {
                         },
                         cx,
                     )
-                    .w(px(175.)),
+                    .w(px(UUID_TRIGGER_WIDTH)),
                 ),
             );
         }
@@ -229,9 +232,9 @@ impl RenderOnce for RxPicker {
             state.update(cx, |s, cx| s.set_selected_values(&values, window, cx));
         }
         div()
-            .w(px(175.))
+            .w(px(UUID_TRIGGER_WIDTH))
             .min_w_0()
-            .h(px(TERMINAL_TOOL_HEIGHT))
+            .h(px(control::TERMINAL))
             .child(
                 Combobox::new(&state)
                     .small()
@@ -241,10 +244,10 @@ impl RenderOnce for RxPicker {
                     .placeholder(if en { "All UUIDs" } else { "全部 UUID" })
                     .search_placeholder("")
                     .empty(|_, _| div())
-                    .menu_width(px(360.))
-                    .menu_max_h(px(258.))
+                    .menu_width(px(UUID_MENU_WIDTH))
+                    .menu_max_h(px(UUID_MENU_MAX_HEIGHT))
                     .w_full()
-                    .h(px(TERMINAL_TOOL_HEIGHT)),
+                    .h(px(control::TERMINAL)),
             )
     }
 }

@@ -4,36 +4,32 @@ use crate::Route;
 use gpui_kit::{Font, FontWeight, Window, px};
 use janus_services::Language;
 
-pub const RAIL_GUTTER: f32 = 10.;
+use crate::ui::design::{control, shell, space};
+
+pub const RAIL_GUTTER: f32 = space::NAV_INSET;
 // Reserve the outer half of the expanded hit target in the caption only.
 // The glyph stays 2px inside the live rail seam; the navigation never widens.
 pub const fn caption_width(rail: f32, compact: bool) -> f32 {
     rail + if compact { 0. } else { TAB_HEIGHT / 2. }
 }
-pub const RAIL_TOGGLE_GUTTER: f32 = 2.;
-pub const RAIL_PAD: f32 = 10.;
-pub const RAIL_ICON: f32 = 18.;
-pub const RAIL_HANDLE: f32 = 4.;
-pub const BRAND_LEFT: f32 = 10.;
-pub const BRAND_LOGO: f32 = 24.;
-pub const BRAND_GAP: f32 = 6.;
-pub const BRAND_RIGHT: f32 = RAIL_TOGGLE_GUTTER + TAB_HEIGHT + 6.;
+pub const RAIL_TOGGLE_GUTTER: f32 = shell::RAIL_EDGE_TOGGLE_INSET;
+pub const RAIL_PAD: f32 = space::NAV_INSET;
+pub const RAIL_ICON: f32 = control::NAV_ICON;
+pub const RAIL_HANDLE: f32 = shell::RAIL_HANDLE;
+pub const BRAND_LEFT: f32 = space::NAV_INSET;
+pub const BRAND_LOGO: f32 = control::ICON_COMPACT;
+pub const BRAND_GAP: f32 = space::INSET;
+pub const BRAND_RIGHT: f32 = RAIL_TOGGLE_GUTTER + TAB_HEIGHT + space::INSET;
 
 fn fitted_width(label: f32, brand: f32) -> f32 {
     // Two horizontal insets and the icon gap, plus a 2px focus border per side.
-    let row = 2. * RAIL_GUTTER + RAIL_HANDLE + 3. * RAIL_PAD + RAIL_ICON + label + 4.;
+    let row = 2. * RAIL_GUTTER + RAIL_HANDLE + 3. * RAIL_PAD + RAIL_ICON + label + space::XS;
     let caption = BRAND_LEFT + BRAND_LOGO + BRAND_GAP + brand + BRAND_RIGHT;
-    (row.max(caption) + 2.).ceil()
+    (row.max(caption) + space::XXS).ceil()
 }
-pub const COMPACT_WIDTH: f32 = 56.;
-pub const TITLE_ROW: f32 = 48.;
-pub const TAB_HEIGHT: f32 = 34.;
-// The workspace follows the measured rail in both modes.
-pub const FRAME_INSET: f32 = 8.;
-pub const FRAME_RADIUS: f32 = 10.;
-pub const FRAME_STROKE: f32 = 1.;
-/// Includes the shared frame's bottom stroke, as in workspace-status.
-pub const STATUS_HEIGHT: f32 = 32.;
+pub const COMPACT_WIDTH: f32 = shell::RAIL_COMPACT_WIDTH;
+// Keep the existing public shell geometry names for callers and smoke probes.
+pub use shell::{FRAME_INSET, FRAME_RADIUS, FRAME_STROKE, STATUS_HEIGHT, TAB_HEIGHT, TITLE_ROW};
 
 #[derive(Debug, Clone)]
 struct RailDrag {
@@ -55,7 +51,10 @@ impl Default for Rail {
         Self {
             compact: false,
             drag: None,
-            fitted: fitted_width(56., 42.),
+            fitted: fitted_width(
+                shell::RAIL_LABEL_WIDTH_FALLBACK,
+                shell::BRAND_TEXT_WIDTH_FALLBACK,
+            ),
             manual: None,
             measured: None,
         }
@@ -103,10 +102,12 @@ impl Rail {
         );
     }
     pub fn label_size(&self) -> f32 {
-        self.measured.as_ref().map_or(14., |key| key.2)
+        self.measured
+            .as_ref()
+            .map_or(shell::RAIL_LABEL_FONT_FALLBACK, |key| key.2)
     }
     pub fn brand_size(&self) -> f32 {
-        self.label_size() + 2.
+        self.label_size() + shell::BRAND_FONT_DELTA
     }
     pub fn intrinsic_width(&self) -> f32 {
         self.fitted
@@ -117,7 +118,7 @@ impl Rail {
         } else {
             self.manual
                 .unwrap_or_default()
-                .clamp(self.fitted, self.fitted * 2.)
+                .clamp(self.fitted, self.fitted * shell::RAIL_MAX_WIDTH_FACTOR)
         }
     }
     pub fn toggle(&mut self) {
@@ -151,7 +152,7 @@ impl Rail {
         let delta = x - drag.start_x;
         // A press anywhere inside the handle, including jitter between clicks,
         // must not shift the divider before the second mouse-down arrives.
-        if !delta.is_finite() || (!drag.moved && delta.abs() < 4.) {
+        if !delta.is_finite() || (!drag.moved && delta.abs() < shell::RAIL_DRAG_THRESHOLD) {
             return;
         }
         drag.moved = true;

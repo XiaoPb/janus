@@ -7,18 +7,27 @@
 use gpui_kit::{IntoElement, ParentElement, Styled, div, px, rgb};
 use janus_services::ThemeMode;
 
+pub(crate) mod design;
 pub mod imp;
 
 pub use imp::*;
 
 /// Logical height for regular form fields and dialog actions (not dense toolbars).
-pub(crate) const REGULAR_CONTROL_HEIGHT: f32 = 34.;
-
 pub(crate) fn regular_button(
     button: gpui_kit::component::button::Button,
 ) -> gpui_kit::component::button::Button {
     use gpui_kit::component::{Sizable as _, Size};
-    button.with_size(Size::Medium).h(px(REGULAR_CONTROL_HEIGHT))
+    button.with_size(Size::Medium).h(px(design::control::FORM))
+}
+
+pub(crate) fn regular_input(
+    state: &gpui_kit::Entity<gpui_kit::base::input::InputState>,
+) -> gpui_kit::component::input::Input {
+    // Input::h configures its multiline editor, not the single-line frame.
+    Styled::h(
+        gpui_kit::component::input::Input::new(state),
+        px(design::control::FORM),
+    )
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -206,6 +215,15 @@ impl Tokens {
     pub fn overlay(&self) -> u32 {
         self.overlay
     }
+    pub(crate) fn modal_scrim(&self) -> gpui_kit::Rgba {
+        // Use the same overlay strength for every modal, without tinting it by accent.
+        let ink = if self.surface == Self::LIGHT.surface {
+            0x13243b
+        } else {
+            0x080a0d
+        };
+        gpui_kit::rgba((ink << 8) | 0x66)
+    }
     pub fn focus_ring(&self) -> u32 {
         self.accent
     }
@@ -334,11 +352,11 @@ impl BadgeTone {
 /// the entry's initial, so a tool reads as an icon before one ships.
 pub fn tint_block(letter: &str, color: u32) -> impl IntoElement {
     div()
-        .size(px(20.))
+        .size(px(design::space::XL))
         .flex()
         .items_center()
         .justify_center()
-        .rounded_md()
+        .rounded(crate::ui::design::corner::MD)
         .bg(rgb(color))
         .child(
             gpui_kit::component::label::Label::new(letter.to_uppercase())

@@ -3,6 +3,9 @@
 use super::*;
 use janus_services::protocol_mock::{Field as PublishedField, TARGETS, Target};
 
+const SOURCE_WIDTH: f32 = 208.;
+const PREVIEW_ICON: f32 = 24.;
+
 fn matches_route(source: &Source, target: Target) -> bool {
     source.endpoint == target.id && source.route == target.rx
 }
@@ -84,7 +87,7 @@ fn column(title: &'static str, t: Tokens) -> gpui_kit::Div {
     div()
         .flex()
         .flex_col()
-        .gap_2()
+        .gap(px(space::SM))
         .flex_none()
         .child(div().text_sm().text_color(rgb(t.ink_muted)).child(title))
 }
@@ -120,7 +123,7 @@ pub(super) fn panel(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> 
     let binding = current
         .map(|s| format!("Mock #{} · r{}", s.binding, s.revision))
         .unwrap_or_else(|| if en { "Unbound" } else { "未绑定" }.into());
-    let manage = Button::new("plot-source-manage")
+    let manage = regular_button(Button::new("plot-source-manage"))
         .link()
         .label(match (current.is_some(), en) {
             (false, true) => "Bind protocol",
@@ -135,8 +138,8 @@ pub(super) fn panel(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> 
             }
         }));
     let layout = row()
-        .gap_4()
-        .child(column(name, t).w(px(208.)).child(chooser))
+        .gap(px(space::LG))
+        .child(column(name, t).w(px(SOURCE_WIDTH)).child(chooser))
         .child(
             column(
                 if en {
@@ -146,12 +149,18 @@ pub(super) fn panel(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> 
                 },
                 t,
             )
-            .child(div().h(px(32.)).flex().items_center().child(binding)),
+            .child(
+                div()
+                    .h(px(control::FORM))
+                    .flex()
+                    .items_center()
+                    .child(binding),
+            ),
         )
         .child(
             column(if en { "Output field" } else { "输出字段" }, t).child(
                 div()
-                    .h(px(32.))
+                    .h(px(control::FORM))
                     .flex()
                     .items_center()
                     .child(current.map(output).unwrap_or_else(|| "—".into())),
@@ -161,10 +170,10 @@ pub(super) fn panel(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> 
         .flex()
         .flex_col()
         .items_center()
-        .rounded_md()
+        .rounded(crate::ui::design::corner::MD)
         .bg(rgb(t.surface_hover))
-        .p_4()
-        .gap_2();
+        .p(px(space::LG))
+        .gap(px(space::SM));
     if let Some(source) = current.cloned() {
         let title = if en {
             format!("{} is ready", target.label)
@@ -179,7 +188,7 @@ pub(super) fn panel(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> 
         preview = preview
             .child(
                 Icon::new(IconId::Success)
-                    .size(px(24.))
+                    .size(px(PREVIEW_ICON))
                     .text_color(rgb(t.accent)),
             )
             .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
@@ -206,7 +215,7 @@ pub(super) fn panel(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> 
         preview = preview
             .child(
                 Icon::new(IconId::Warning)
-                    .size(px(24.))
+                    .size(px(PREVIEW_ICON))
                     .text_color(rgb(t.ink_muted)),
             )
             .child(div().font_weight(FontWeight::SEMIBOLD).child(if en {
@@ -221,10 +230,10 @@ pub(super) fn panel(w: &PlotWorkspace, t: Tokens, en: bool, cx: &mut Cx<'_>) -> 
             }));
     }
     card(t)
-        .gap_3()
+        .gap(px(space::MD))
         .child(
             row()
-                .pb_2()
+                .pb(px(space::SM))
                 .border_b_1()
                 .border_color(rgb(t.line))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(if en {

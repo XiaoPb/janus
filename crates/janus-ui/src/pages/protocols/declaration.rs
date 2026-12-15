@@ -34,9 +34,9 @@ fn load(path: &Path) -> Result<Draft, String> {
 pub(super) fn controls(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
     let w = |z, e| wf(app.language, z, e);
     let editor = &app.protocol_panel.live;
-    let mut card = stack().gap_2();
+    let mut card = stack().gap(px(space::SM));
     let open = editor.show_declaration || editor.declaration.is_some();
-    let advanced = Button::new("yaml-advanced")
+    let advanced = regular_button(Button::new("yaml-advanced"))
         .ghost()
         .label(if open {
             w("收起高级选项", "Hide advanced options")
@@ -55,7 +55,7 @@ pub(super) fn controls(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) ->
         return card;
     }
     let mut line = row().flex_wrap().child(
-        Button::new("yaml-file")
+        regular_button(Button::new("yaml-file"))
             .label(w("选择声明文件", "Choose YAML"))
             .on_click(cx.listener(move |app, _, _, cx| {
                 let e = &mut app.protocol_panel.live;
@@ -115,7 +115,7 @@ pub(super) fn controls(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) ->
                 t,
             ))
             .child(
-                Button::new("yaml-clear")
+                regular_button(Button::new("yaml-clear"))
                     .label(w("使用内置声明", "Use built-in"))
                     .on_click(cx.listener(|app, _, _, cx| {
                         app.protocol_panel.live.declaration = None;

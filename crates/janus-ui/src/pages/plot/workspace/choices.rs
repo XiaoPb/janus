@@ -11,6 +11,16 @@ use gpui_kit::{
     },
 };
 
+const MENU_MAX_HEIGHT: f32 = 240.;
+const MENU_MAX_WIDTH: f32 = 320.;
+const SPEED_WIDTH: f32 = 86.;
+const CHANNEL_LIST_MAX_HEIGHT: f32 = 196.;
+const CHANNEL_POPUP_WIDTH: f32 = 252.;
+const BINDING_WIDTH: f32 = 288.;
+const BINDING_LABEL_WIDTH: f32 = 72.;
+const HEIGHT_MENU_WIDTH_ZH: f32 = 128.;
+const HEIGHT_MENU_WIDTH_EN: f32 = 140.;
+
 // The toolkit clamps a legacy corner anchor rather than flipping it. Remember
 // the last painted trigger position without invalidating a frame on scroll.
 #[derive(IntoElement)]
@@ -35,7 +45,7 @@ impl RenderOnce for Anchored {
                 if let Some(bounds) = items.first() {
                     let below = window.viewport_size().height - bounds.bottom();
                     flip.read(cx)
-                        .set(below < px(self.height + 12.) && bounds.top() > below);
+                        .set(below < px(self.height + space::MD) && bounds.top() > below);
                 }
             })
     }
@@ -44,11 +54,28 @@ impl RenderOnce for Anchored {
 fn trigger(key: String, text: String, hint: &str) -> Button {
     Button::new(key)
         .small()
+        .h(px(control::ICON_COMPACT))
         .ghost()
         .label(text.clone())
-        .child(Icon::new(IconId::Expand).size(px(13.)))
+        .child(Icon::new(IconId::Expand).size(px(COMPACT_GLYPH)))
         .accessibility_label(format!("{hint}: {text}"))
         .tooltip(hint.to_owned())
+}
+
+fn chart_choice_height(existing: bool) -> f32 {
+    if existing {
+        control::PLOT
+    } else {
+        control::FORM
+    }
+}
+
+fn chart_choice_button(button: Button, existing: bool) -> Button {
+    if existing {
+        button.h(px(chart_choice_height(true)))
+    } else {
+        regular_button(button)
+    }
 }
 
 pub(super) fn single(
@@ -72,11 +99,14 @@ pub(super) fn single_in(
     let set = Rc::new(set);
     Anchored {
         key: format!("placement-{:?}", button.interactivity().element_id),
-        height: (options.len() as f32 * 34. + 12.).min(240.),
+        height: (options.len() as f32 * control::FORM + space::MD).min(MENU_MAX_HEIGHT),
         build: Box::new(move |anchor| {
             button
                 .dropdown_menu_with_anchor(anchor, move |mut menu, _, _| {
-                    menu = menu.scrollable(true).max_h(px(240.)).max_w(px(320.));
+                    menu = menu
+                        .scrollable(true)
+                        .max_h(px(MENU_MAX_HEIGHT))
+                        .max_w(px(MENU_MAX_WIDTH));
                     for (i, (text, checked, disabled)) in options.iter().enumerate() {
                         let view = view.clone();
                         let set = set.clone();
@@ -131,8 +161,13 @@ pub(super) fn height(
     };
     div()
         .flex_none()
-        .w(px(if en { 140. } else { 128. }))
-        .child(crate::pages::choice::select(
+        .w(px(if en {
+            HEIGHT_MENU_WIDTH_EN
+        } else {
+            HEIGHT_MENU_WIDTH_ZH
+        }))
+        .child(crate::pages::choice::select_at_height(
+            chart_choice_height(matches!(target, HeightTarget::Chart(_))),
             format!("plot-{tab}-{target:?}-height"),
             label,
             title,
@@ -160,7 +195,7 @@ pub(super) fn speed(value: f64, tab: usize, en: bool, cx: &mut Cx<'_>) -> AnyEle
     let label = if en { "Playback speed" } else { "回放倍速" };
     div()
         .flex_none()
-        .w(px(86.))
+        .w(px(SPEED_WIDTH))
         .child(crate::pages::choice::select_at_height(
             TOOLBAR_HEIGHT,
             format!("plot-{tab}-playback-rate"),
@@ -233,10 +268,13 @@ pub(super) fn axis(
         options.push((format!("{}…", labels[2]), index == 2, false));
     }
     single_in(
-        trigger(
-            format!("chart-{id:?}-axis"),
-            labels[index].into(),
-            if en { "Y axis" } else { "Y 轴模式" },
+        chart_choice_button(
+            trigger(
+                format!("chart-{id:?}-axis"),
+                labels[index].into(),
+                if en { "Y axis" } else { "Y 轴模式" },
+            ),
+            id.is_some(),
         ),
         options,
         cx,
@@ -340,10 +378,13 @@ pub(super) fn channels(
         .join(", ");
     let mut popup = Popover::new(format!("choose-{key}"))
         .anchor(Anchor::TopLeft)
-        .trigger(trigger(
-            key.clone(),
-            format!("{}/{} {title}", c.lines.len(), c.trace_limit),
-            &format!("{title}: {summary}"),
+        .trigger(chart_choice_button(
+            trigger(
+                key.clone(),
+                format!("{}/{} {title}", c.lines.len(), c.trace_limit),
+                &format!("{title}: {summary}"),
+            ),
+            id.is_some(),
         ))
         .open(c.channel_draft.is_some())
         .on_open_change(cx.listener(move |app, open: &bool, _, cx| {
@@ -360,8 +401,8 @@ pub(super) fn channels(
             .id(format!("{key}-list"))
             .flex()
             .flex_col()
-            .gap_2()
-            .max_h(px(196.))
+            .gap(px(space::SM))
+            .max_h(px(CHANNEL_LIST_MAX_HEIGHT))
             .overflow_y_scroll();
         for (col, name) in d.data.names.iter().enumerate() {
             let checked = cols.contains(&col);
@@ -386,8 +427,8 @@ pub(super) fn channels(
             div()
                 .flex()
                 .flex_col()
-                .w(px(252.))
-                .gap_2()
+                .w(px(CHANNEL_POPUP_WIDTH))
+                .gap(px(space::SM))
                 .text_sm()
                 .child(list)
                 .child(
@@ -453,15 +494,20 @@ pub(super) fn binding_details(source: &Source, en: bool) -> AnyElement {
             protocol_source::output(source),
         ),
     ];
-    let mut body = div().flex().flex_col().gap_2().w(px(288.)).text_sm();
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .gap(px(space::SM))
+        .w(px(BINDING_WIDTH))
+        .text_sm();
     for (key, value) in fields {
         body = body.child(
             div()
                 .flex()
-                .gap_2()
+                .gap(px(space::SM))
                 .child(
                     div()
-                        .w(px(72.))
+                        .w(px(BINDING_LABEL_WIDTH))
                         .flex_none()
                         .font_weight(FontWeight::MEDIUM)
                         .child(key),

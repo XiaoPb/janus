@@ -9,6 +9,7 @@ use crate::{Direction, Route};
 use janus_services::{Control, NetworkTarget, ScanDevice, SendRequest, SessionKey, TransportEvent};
 use std::collections::{HashMap, HashSet};
 
+const BLE_RESULT_HEIGHT: f32 = 52.;
 #[derive(Debug)]
 pub(crate) struct Link {
     key: SessionKey,
@@ -53,7 +54,7 @@ impl ListDelegate for Nearby {
         let (name, mac, rssi) = self.0.get(ix.row)?;
         Some(
             ListItem::new(ix.row)
-                .h(px(52.))
+                .h(px(BLE_RESULT_HEIGHT))
                 .accessibility_label(format!("{name} {mac} {rssi}"))
                 .child(
                     col()
@@ -63,7 +64,7 @@ impl ListDelegate for Nearby {
                         .child(
                             div()
                                 .flex()
-                                .gap_3()
+                                .gap(px(space::MD))
                                 .text_xs()
                                 .child(mac.clone())
                                 .child(rssi.clone()),
@@ -95,9 +96,9 @@ impl GattDraft {
     }
     pub(super) fn fields(&self, en: bool, busy: bool, t: &Tokens, compact: bool) -> Div {
         let mut fields = if compact {
-            div().flex().gap_3()
+            div().flex().gap(px(space::MD))
         } else {
-            col().gap_2()
+            col().gap(px(space::SM))
         };
         for (label, field) in [
             (
@@ -117,7 +118,7 @@ impl GattDraft {
                 &self.write,
             ),
         ] {
-            let mut item = col().min_w_0().gap_1();
+            let mut item = col().min_w_0().gap(px(space::XS));
             if compact {
                 item = item.flex_1();
             }
@@ -357,7 +358,7 @@ impl Link {
             page = page.child(gatt.controls(self.key, s.online, en, t, cx));
         }
         if let Some(e) = &self.error {
-            page = page.child(text(e.clone(), t.danger).px_3());
+            page = page.child(text(e.clone(), t.danger).px(px(space::MD)));
         }
         page
     }
@@ -628,7 +629,7 @@ impl JanusApp {
             }
         }
         ui.search_language = Some(self.language);
-        ui.wide_ports = w.viewport_size().width >= px(1160.);
+        ui.wide_ports = w.viewport_size().width >= px(WIDE_PORTS_MIN);
         if k != "ble" {
             ui.editors.entry((k, 0)).or_insert_with(|| editor(k, w, cx));
         }
@@ -1370,10 +1371,10 @@ impl Network {
         for r in ui.detached.values().rev().filter(|r| r.belongs_to(k)) {
             details = details.child(r.summary(t, en));
         }
-        let mut rows = col().gap_2();
+        let mut rows = col().gap(px(space::SM));
         let mut footer = line()
             .flex_shrink_0()
-            .pt_2()
+            .pt(px(space::SM))
             .border_t_1()
             .border_color(rgb(t.line));
         let mut notice = self.errors.get(&route).map(|e| text(e.clone(), t.danger));
@@ -1390,7 +1391,7 @@ impl Network {
                 .unwrap_or(0);
             page = page.child(
                 line().flex_shrink_0().child(
-                    Button::new("ble-scan")
+                    crate::ui::regular_button(Button::new("ble-scan"))
                         .label(if busy {
                             w("扫描中…", "Scanning…")
                         } else {
@@ -1400,7 +1401,6 @@ impl Network {
                             busy || (cfg!(debug_assertions)
                                 && std::env::args().any(|s| s == "--ble-list-demo")),
                         )
-                        .h(px(34.))
                         .on_click(cx.listener(|app, _, _, cx| app.start_scan(cx))),
                 ),
             );
@@ -1414,7 +1414,7 @@ impl Network {
                     details = details.child(
                         div()
                             .flex()
-                            .gap_3()
+                            .gap(px(space::MD))
                             .min_w_0()
                             .child(text(name.clone(), t.ink).truncate())
                             .child(text(mac.clone(), t.ink_muted).flex_shrink_0()),
@@ -1441,7 +1441,7 @@ impl Network {
             for s in profiles {
                 let id = s.id;
                 rows = rows.child(
-                    Button::new(format!("session-{id}"))
+                    crate::ui::regular_button(Button::new(format!("session-{id}")))
                         .ghost()
                         .label(s.name().to_owned())
                         .on_click(cx.listener(move |app, _, _, cx| {
@@ -1456,7 +1456,7 @@ impl Network {
             }
             if k == "tcp" {
                 footer = footer.child(
-                    Button::new("network-echo")
+                    crate::ui::regular_button(Button::new("network-echo"))
                         .label(w("本机回显测试", "Local echo test"))
                         .disabled(busy)
                         .on_click(
@@ -1473,14 +1473,13 @@ impl Network {
             },
             t.ink_muted,
         ));
-        let reset = Button::new("network-reset")
+        let reset = crate::ui::regular_button(Button::new("network-reset"))
             .label(if k == "ble" {
                 w("清空结果", "Clear results")
             } else {
                 w("恢复默认", "Reset defaults")
             })
             .disabled(busy)
-            .h(px(34.))
             .on_click(cx.listener(move |app, _, window, cx| {
                 if let Some(net) = &mut app.devices_ui.network {
                     if k == "ble" && !net.scan.busy {
@@ -1492,14 +1491,13 @@ impl Network {
                     cx.notify();
                 }
             }));
-        let action = Button::new("network-connect")
+        let action = crate::ui::regular_button(Button::new("network-connect"))
             .label(if self.busy.contains(&route) {
                 w("连接中…", "Connecting…")
             } else {
                 w("连接", "Connect")
             })
             .with_variant(ButtonVariant::Primary)
-            .h(px(34.))
             .disabled(busy || k == "ble" && self.selected_ble().is_none())
             .on_click(cx.listener(move |app, _, _, cx| app.connect_network(route, false, cx)));
         (page, details, rows, footer, reset, action, notice)
