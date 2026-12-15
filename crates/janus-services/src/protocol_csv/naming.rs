@@ -148,6 +148,11 @@ pub(super) fn validate_root(dir: &Path) -> io::Result<()> {
 pub(super) fn checked_directory(dir: &Path) -> io::Result<Vec<File>> {
     walk(dir, false)
 }
+
+/// Match the CSV writer's local-directory boundary for portable raw captures.
+pub(crate) fn create_recording_directory(dir: &Path) -> io::Result<Vec<File>> {
+    walk(dir, true)
+}
 /// On Windows hold every component without FILE_SHARE_DELETE while creating
 /// and publishing. Do not traverse junctions or other reparse points.
 fn walk(dir: &Path, create: bool) -> io::Result<Vec<File>> {

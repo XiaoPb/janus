@@ -54,10 +54,19 @@ impl Recorder {
         let path = path.to_owned();
         let started = Instant::now();
         Self::spawn(CAPACITY, move |rx, progress| {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
+            let parent_guard = if let Some(parent) = path.parent() {
+                if crate::SettingsStore::data_directory().is_some_and(|dir| parent.starts_with(dir))
+                {
+                    crate::protocol_csv::naming::create_recording_directory(parent)?
+                } else {
+                    std::fs::create_dir_all(parent)?;
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
             let mut sink = RecordingSink::create(&path, key, binary, text)?;
+            drop(parent_guard);
             progress.opened.store(true, Ordering::Release);
             // Separate L1 state: no pre-recording partial line can leak into
             // the segment, and plot rebinding cannot reset our decoder.
