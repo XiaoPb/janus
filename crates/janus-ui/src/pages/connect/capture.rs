@@ -249,7 +249,7 @@ impl Capture {
             Some(Status::Finished) => tr(en, "已停止"),
         }
     }
-    fn toolbar_variant(&self) -> ButtonVariant {
+    pub(super) fn toolbar_variant(&self) -> ButtonVariant {
         if self.status == Some(Status::Active) && self.request_error.is_none() {
             ButtonVariant::Success
         } else {

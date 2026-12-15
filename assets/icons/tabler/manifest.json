@@ -335,6 +335,78 @@
       "name": "plug",
       "upstreamPath": "icons/outline/plug.svg",
       "sha256": "b6df03adcf16818c31c1a96f1006557634da1f5a2aa4846cdc6dbcba713e3c6b"
+    },
+    {
+      "key": "Latest",
+      "name": "arrow-bar-to-down",
+      "upstreamPath": "icons/outline/arrow-bar-to-down.svg",
+      "sha256": "e3f1acf457d401b3d903eec1a90316b379c84a373ef7881a4e7cecbe71bdfe3c"
+    },
+    {
+      "key": "Receive",
+      "name": "arrow-down-right",
+      "upstreamPath": "icons/outline/arrow-down-right.svg",
+      "sha256": "b4aa0dd1f2d8566c6fcb0d91859ab4d8ed77162b54429434107b5a80969e9749"
+    },
+    {
+      "key": "WrapText",
+      "name": "text-wrap",
+      "upstreamPath": "icons/outline/text-wrap.svg",
+      "sha256": "754eb01b8dae67c5f1d184f21c8ae61444b4fe76643482aa1e52f964c24bbc51"
+    },
+    {
+      "key": "FollowTail",
+      "name": "arrow-down",
+      "upstreamPath": "icons/outline/arrow-down.svg",
+      "sha256": "34efc2d5737ffa3f29f8056e6d861ea8218d8f40858539a959a9482811f6bd05"
+    },
+    {
+      "key": "Disconnect",
+      "name": "plug-off",
+      "upstreamPath": "icons/outline/plug-off.svg",
+      "sha256": "8a0c92df87a5b61fc91a11406101d64ff71f972a6db416b21b9f3242c46f0b57"
+    },
+    {
+      "key": "TimeOff",
+      "name": "clock-off",
+      "upstreamPath": "icons/outline/clock-off.svg",
+      "sha256": "50e1a506584351285365e1e43657602e04432de008c389374388c7860196e770"
+    },
+    {
+      "key": "WrapOff",
+      "name": "text-wrap-disabled",
+      "upstreamPath": "icons/outline/text-wrap-disabled.svg",
+      "sha256": "69f92af979471c10c5e535ceea8fc65878c4722e5d8a44a43130192628fdb19d"
+    },
+    {
+      "key": "OptionsUp",
+      "name": "chevron-up",
+      "upstreamPath": "icons/outline/chevron-up.svg",
+      "sha256": "b9a66bccd34ae897a255a38af9e66a1149adf6549f60108907ea3066e5d0e740"
+    },
+    {
+      "key": "SearchOff",
+      "name": "search-off",
+      "upstreamPath": "icons/outline/search-off.svg",
+      "sha256": "cecb20347c390c8352320ff1633f9b9cb32965cac522fbb300f55dda80771dbe"
+    },
+    {
+      "key": "BothDirections",
+      "name": "arrows-exchange",
+      "upstreamPath": "icons/outline/arrows-exchange.svg",
+      "sha256": "67be2e2afc04e53c70a4b81f58b18c232edd5b6124eff81a285fcd513f857016"
+    },
+    {
+      "key": "FollowOff",
+      "name": "arrow-down-dashed",
+      "upstreamPath": "icons/outline/arrow-down-dashed.svg",
+      "sha256": "374958409b8707bdc50d34a991742b5f921297134ec1a833e77173d8eb2c6741"
+    },
+    {
+      "key": "TextMode",
+      "name": "letter-case",
+      "upstreamPath": "icons/outline/letter-case.svg",
+      "sha256": "709ca19b5fdd12937fe0b8d96531267139e087855253d7261cf378f518552952"
     }
   ]
 }

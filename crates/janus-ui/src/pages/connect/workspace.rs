@@ -40,6 +40,8 @@ mod repeat;
 mod scenes;
 #[path = "session_params.rs"]
 mod session_params;
+#[path = "terminal_toolbar.rs"]
+mod terminal_toolbar;
 #[path = "uart_picker.rs"]
 mod uart_picker;
 // Geometry specific to this workspace, in logical pixels. Shared control
@@ -261,6 +263,7 @@ pub struct DeviceWorkspace {
     requests: BTreeMap<&'static str, (u64, Instant, MockDefaults)>,
     last: Option<Instant>,
     composer_probe: Option<ComposerProbe>,
+    toolbar_probe: Option<terminal_toolbar::Probe>,
 }
 impl DeviceWorkspace {
     // A landing is a draft, never an open request. Only replace an untouched
@@ -1995,18 +1998,9 @@ fn landing(
     layout(page, details, rows, footer, reset, action, notice)
 }
 fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) -> Button {
-    let (id, epoch) = (s.id, s.epoch);
-    let disabled = disabled
-        || (s.hardware
-            && matches!(a, Action::Config)
-            && !session_params::available(s)
-            && !s.network.as_ref().is_some_and(|link| link.gatt.is_some()));
-    let action_key = if matches!(a, Action::Display(_)) {
-        format!("terminal-{id}-Display")
-    } else {
-        format!("terminal-{id}-{a:?}")
-    };
-    let button = Button::new(action_key).small().h(px(control::TERMINAL));
+    let button = Button::new(action_id(s.id, a))
+        .small()
+        .h(px(control::TERMINAL));
     let icon = match a {
         Action::Pause => Some(if s.paused.is_some() {
             IconId::Resume
@@ -2041,6 +2035,28 @@ fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) 
         }
         None => button.label(label.to_owned()),
     };
+    attach_terminal_action(button, s, a, disabled, cx)
+}
+fn action_id(id: u64, a: Action) -> String {
+    if matches!(a, Action::Display(_)) {
+        format!("terminal-{id}-Display")
+    } else {
+        format!("terminal-{id}-{a:?}")
+    }
+}
+fn attach_terminal_action(
+    button: Button,
+    s: &Session,
+    a: Action,
+    disabled: bool,
+    cx: &mut Cx<'_>,
+) -> Button {
+    let (id, epoch) = (s.id, s.epoch);
+    let disabled = disabled
+        || (s.hardware
+            && matches!(a, Action::Config)
+            && !session_params::available(s)
+            && !s.network.as_ref().is_some_and(|link| link.gatt.is_some()));
     button
         .disabled(disabled)
         .on_click(cx.listener(move |app, _, w, cx| {
@@ -3160,9 +3176,10 @@ fn terminal(
     f: &Fields,
     t: &Tokens,
     en: bool,
-    probe: Option<&ComposerProbe>,
+    ui: &DeviceWorkspace,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
+    let probe = ui.composer_probe.as_ref();
     let b = |act, n: &str, off, cx: &mut Cx<'_>| action(s, act, tr(en, n), off, cx);
     let tool = |act, n: &str, off, cx: &mut Cx<'_>| b(act, n, off, cx).ghost();
     let bar = terminal_row()
@@ -3202,167 +3219,14 @@ fn terminal(
                 ),
         )
         .child(div().flex_1());
-    let actions = line()
-        .gap_x(px(space::MD))
-        .gap_y(px(space::SM))
-        .child(
-            control_group()
-                .child(if let Some(recorder) = &f.capture {
-                    recorder.toolbar_button(s, en, cx)
-                } else {
-                    let live = s.recording.phase == Phase::Live;
-                    let button = tool(
-                        Action::Recorder,
-                        if live { "记录中" } else { "记录" },
-                        false,
-                        cx,
-                    );
-                    if live { button.success() } else { button }
-                })
-                .child(tool(
-                    Action::Pause,
-                    if s.paused.is_some() {
-                        "继续显示"
-                    } else {
-                        "暂停显示"
-                    },
-                    false,
-                    cx,
-                ))
-                .child(tool(Action::Clear, "清屏", false, cx)),
-        )
-        .child(
-            control_group()
-                .child(tool(
-                    Action::Find,
-                    match (en, f.tools.finding) {
-                        (true, false) => "Find",
-                        (true, true) => "Close find",
-                        (false, true) => "收起查找",
-                        _ => "查找",
-                    },
-                    false,
-                    cx,
-                ))
-                .child(tool(
-                    Action::Preview,
-                    if en { "Export" } else { "导出" },
-                    s.hardware
-                        && (f.tools.export == export::State::Saving
-                            || f.log.editor.read(cx).value().is_empty()),
-                    cx,
-                ))
-                .child(tool(
-                    Action::Extra,
-                    if s.extras {
-                        "收起选项"
-                    } else {
-                        "显示选项"
-                    },
-                    false,
-                    cx,
-                )),
-        )
-        .child(
-            control_group()
-                .gap_x(px(space::MD))
-                .child(tool(Action::Config, "参数", false, cx))
-                .child({
-                    let disabled = s.disconnect_after_flush || (s.network.is_some() && !s.online);
-                    let button = tool(
-                        Action::Connection,
-                        if s.network.is_some() && !s.online {
-                            if en { "Disconnected" } else { "已断开" }
-                        } else {
-                            connection_action(s)
-                        },
-                        disabled,
-                        cx,
-                    );
-                    if s.online && !s.listener() && !disabled {
-                        button.custom(
-                            ButtonCustomVariant::new(cx)
-                                .foreground(rgb(t.danger).into())
-                                .hover(rgb(t.surface_hover).into())
-                                .active(rgb(t.surface_hover).into()),
-                        )
-                    } else {
-                        button
-                    }
-                }),
-        );
-    // Share one intrinsic-width rail: expanded options start under Record,
-    // even when labels or font metrics change. Wrap only between groups.
-    let mut rail = div()
-        .flex()
-        .flex_col()
-        .max_w_full()
-        .min_w_0()
-        .gap(px(space::SM))
-        .child(actions);
-    if s.extras {
-        let toggle = |act, checked, on, off, cx: &mut Cx<'_>| {
-            tool(act, if checked { on } else { off }, false, cx)
-        };
-        rail = rail.child(
-            line()
-                .gap_x(px(space::MD))
-                .gap_y(px(space::SM))
-                .child(
-                    control_group()
-                        .child(tool(Action::Latest, "最新", false, cx))
-                        .child(toggle(
-                            Action::Display(!s.display_hex),
-                            s.display_hex,
-                            "显示 HEX",
-                            "显示文本",
-                            cx,
-                        )),
-                )
-                .child(
-                    control_group()
-                        .child(toggle(
-                            Action::Stamp,
-                            s.stamp,
-                            "显示时间：开",
-                            "显示时间：关",
-                            cx,
-                        ))
-                        .child(toggle(
-                            Action::Scope,
-                            s.rx_only,
-                            "仅接收：开",
-                            "仅接收：关",
-                            cx,
-                        )),
-                )
-                .child(
-                    control_group()
-                        .child(toggle(Action::Wrap, s.wrap, "换行：开", "换行：关", cx))
-                        .child(toggle(Action::Follow, s.scroll, "跟随：开", "跟随：关", cx)),
-                )
-                .children(
-                    s.network
-                        .as_ref()
-                        .and_then(|link| link.rx_control(en, t, cx)),
-                )
-                .children((!s.hardware).then(|| {
-                    control_group()
-                        .child(tool(
-                            Action::Timeout,
-                            if s.simulate_timeout {
-                                "取消模拟超时"
-                            } else {
-                                "模拟发送超时"
-                            },
-                            !s.online,
-                            cx,
-                        ))
-                        .child(tool(Action::Lost, "模拟掉线", !s.online, cx))
-                })),
-        );
-    }
-    let bar = bar.child(rail);
+    let bar = bar.child(terminal_toolbar::render(
+        s,
+        f,
+        t,
+        en,
+        ui.toolbar_probe.as_ref(),
+        cx,
+    ));
     let card = || {
         col()
             .gap_0()
@@ -3899,7 +3763,7 @@ pub fn render_workspace_with_tokens(
             fields,
             &t,
             language == Language::English,
-            ui.composer_probe.as_ref(),
+            ui,
             cx,
         );
     }

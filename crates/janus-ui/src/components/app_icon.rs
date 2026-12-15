@@ -95,6 +95,18 @@ icon_map! {
     World => "outline/world.svg",
     Zoom => "outline/zoom-in.svg",
     Connection => "outline/plug.svg",
+    Latest => "outline/arrow-bar-to-down.svg",
+    Receive => "outline/arrow-down-right.svg",
+    WrapText => "outline/text-wrap.svg",
+    FollowTail => "outline/arrow-down.svg",
+    Disconnect => "outline/plug-off.svg",
+    TimeOff => "outline/clock-off.svg",
+    WrapOff => "outline/text-wrap-disabled.svg",
+    OptionsUp => "outline/chevron-up.svg",
+    SearchOff => "outline/search-off.svg",
+    BothDirections => "outline/arrows-exchange.svg",
+    FollowOff => "outline/arrow-down-dashed.svg",
+    TextMode => "outline/letter-case.svg",
 }
 
 /// Inline GPUI SVG: no filesystem, default icon pack or application asset-source setup.
