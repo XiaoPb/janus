@@ -344,6 +344,7 @@ impl JanusApp {
             None
         };
         div()
+            .relative()
             .id("janus-shell")
             .track_focus(&self.input.shell)
             .size_full()
@@ -515,8 +516,9 @@ impl JanusApp {
                                             }),
                                     ),
                             )
-                            .children(self.searching.then(|| self.search_overlay(t, cx))),
+                            .children(self.searching.then(|| self.search_backdrop(t, cx))),
                     ),
             )
+            .children(self.searching.then(|| self.search_overlay(t, cx)))
     }
 }

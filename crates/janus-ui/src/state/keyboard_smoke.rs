@@ -159,6 +159,11 @@ pub(crate) fn exercise(app: &Entity<JanusApp>, window: &mut Window, cx: &mut App
             app.read(cx).searching,
             "search must open in the local window"
         );
+        app.read(cx)
+            .layout_probe
+            .as_ref()
+            .unwrap()
+            .check_search_center(window);
         press(window, cx, "escape");
         assert!(!app.read(cx).searching, "Esc closes search");
         assert!(

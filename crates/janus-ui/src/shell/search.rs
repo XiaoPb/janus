@@ -1,5 +1,4 @@
-//! A workspace-scoped modal. The mounted page and its scroll owner stay
-//! where they are; the rail, title controls and real tab strip remain targets.
+//! A window-centered dialog with a workspace scrim. The title and rail remain clickable.
 use super::*;
 use crate::ui::{
     design::{control, shell},
@@ -79,32 +78,34 @@ impl JanusApp {
         }
     }
 
+    pub(super) fn search_backdrop(&self, t: ui::Tokens, cx: &Context<Self>) -> impl IntoElement {
+        div()
+            .id("search-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(t.modal_scrim())
+            .on_click(cx.listener(|this, _, window, cx| {
+                if this.searching {
+                    this.toggle_search(window, cx);
+                }
+            }))
+    }
+
     pub(super) fn search_overlay(&self, t: ui::Tokens, cx: &Context<Self>) -> Div {
+        use crate::state::layout::{Part, observed};
         let routes = self.matches(self.search.read(cx).value().as_ref());
         let en = self.language == Language::English;
         let label = self.search_label();
-        // The scrim is a sibling, not an ancestor: clicks inside the dialog
-        // never dismiss it and clicks on the scrim never reach the page.
-        div()
+        // Only the dialog intercepts clicks at this level. The workspace scrim
+        // dismisses search without taking over the title or sidebar hit targets.
+        observed(self.layout_probe.as_ref(), div(), 0, Part::SearchDialog)
             .absolute()
             .inset_0()
             .flex()
             .items_center()
             .justify_center()
             .p(crate::ui::design::text_space::LG)
-            .child(
-                div()
-                    .id("search-backdrop")
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .bg(t.modal_scrim())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.searching {
-                            this.toggle_search(window, cx);
-                        }
-                    })),
-            )
             .child(
                 div()
                     .id("search-dialog")

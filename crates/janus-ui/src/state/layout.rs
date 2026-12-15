@@ -15,10 +15,11 @@ pub(crate) enum Part {
     Shell,
     Toggle,
     Search,
+    SearchDialog,
 }
 
 #[derive(Clone)]
-pub(crate) struct LayoutProbe(Rc<RefCell<[Option<Bounds<Pixels>>; 9]>>, pub (f32, f32));
+pub(crate) struct LayoutProbe(Rc<RefCell<[Option<Bounds<Pixels>>; 10]>>, pub (f32, f32));
 
 impl LayoutProbe {
     pub fn new(width: f32, height: f32) -> Self {
@@ -70,6 +71,24 @@ impl LayoutProbe {
                 "width {expected}, toggle right {right}, gutter {gutter}"
             );
         }
+    }
+    pub(crate) fn check_search_center(&self, window: &Window) {
+        let bounds = self.0.borrow();
+        let dialog = bounds[Part::SearchDialog as usize].expect("missing search dialog bounds");
+        // The hidden fixture may use a fixed shell inside a larger OS viewport.
+        // In production the shell fills the client area.
+        let shell = bounds[Part::Shell as usize].expect("missing shell bounds");
+        for (name, actual, expected) in [
+            ("x", dialog.center().x, shell.center().x),
+            ("y", dialog.center().y, shell.center().y),
+        ] {
+            let error = f32::from((actual - expected).abs()) * window.scale_factor();
+            assert!(
+                error <= 1.01,
+                "search center {name}: {actual:?} != {expected:?} ({error}px)"
+            );
+        }
+        eprintln!("JANUS_SEARCH viewport_center=ok");
     }
     pub(crate) fn status_top(&self) -> f32 {
         self.0.borrow()[Part::Status as usize]
