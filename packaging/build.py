@@ -1,0 +1,140 @@
+"""Package only the release executable and explicit public assets, never user data."""
+import hashlib
+import os
+import platform
+import plistlib
+import re
+import shutil
+import subprocess
+import tempfile
+import tomllib
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / "target/packages"
+ICON = ROOT / "assets/icons"
+VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text("utf8"))["workspace"]["package"]["version"]
+NUMERIC = VERSION.split("-")[0]
+SYSTEM = platform.system()
+ARCH = {"amd64": "x86_64", "arm64": "aarch64"}.get(platform.machine().lower(), platform.machine().lower())
+STEM = f"janus-{VERSION}-{SYSTEM.lower().replace('darwin', 'macos')}-{ARCH}"
+BINARY = ROOT / "target/release" / ("janus-ui.exe" if SYSTEM == "Windows" else "janus-ui")
+
+
+def run(*cmd, cwd=None):
+    return subprocess.run(cmd, cwd=cwd, check=True, text=True, stdout=subprocess.PIPE).stdout
+
+
+def put(src, dst):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+
+
+def licenses(dst):
+    put(ROOT / "LICENSE", dst / "LICENSE")
+    put(ICON / "tabler/LICENSE", dst / "Tabler-LICENSE")
+
+
+def windows(tmp):
+    source = tmp / "Janus"
+    put(BINARY, source / BINARY.name)
+    licenses(source)
+    archive = OUT / f"{STEM}-portable.zip"
+    shutil.make_archive(str(archive.with_suffix("")), "zip", tmp, "Janus")
+    with zipfile.ZipFile(archive) as z:
+        if z.testzip() or "Janus/janus-ui.exe" not in z.namelist():
+            raise ValueError("Invalid portable ZIP")
+    installer = OUT / f"{STEM}-setup.exe"
+    subprocess.run(["makensis", "/V2", f"/DSOURCE={source}", f"/DOUTPUT={installer}",
+                    f"/DVERSION={VERSION}", f"/DNUMERIC={NUMERIC}",
+                    f"/DICONFILE={ICON / 'app_icon.ico'}", ROOT / "packaging/windows.nsi"], check=True)
+    return archive, installer
+
+
+def macos(tmp):
+    app = tmp / "Janus.app"
+    contents = app / "Contents"
+    resources = contents / "Resources"
+    put(BINARY, contents / "MacOS/janus-ui")
+    licenses(resources)
+    iconset = tmp / "Janus.iconset"
+    iconset.mkdir()
+    for size in (16, 32, 64, 128, 256, 512):
+        for scale in (1, 2):
+            suffix = "@2x" if scale == 2 else ""
+            run("sips", "-Z", str(size * scale), ICON / "app_icon_128.png", "--out",
+                iconset / f"icon_{size}x{size}{suffix}.png")
+    run("iconutil", "-c", "icns", iconset, "-o", resources / "Janus.icns")
+    bundle_id = "io.github.xiaopb.janus"
+    info = dict(CFBundleIdentifier=bundle_id, CFBundleName="Janus", CFBundleExecutable="janus-ui",
+                CFBundleIconFile="Janus.icns", CFBundlePackageType="APPL", CFBundleVersion=NUMERIC,
+                CFBundleShortVersionString=NUMERIC, NSHighResolutionCapable=True,
+                NSBluetoothAlwaysUsageDescription="Connect to Bluetooth devices selected in Janus.",
+                NSBluetoothPeripheralUsageDescription="Connect to Bluetooth devices selected in Janus.")
+    (contents / "Info.plist").write_bytes(plistlib.dumps(info))
+    run("plutil", "-lint", contents / "Info.plist")
+    run("codesign", "--force", "--sign", "-", app)
+    run("codesign", "--verify", "--strict", app)
+    archive = OUT / f"{STEM}-portable.zip"
+    installer = OUT / f"{STEM}.pkg"
+    run("ditto", "-c", "-k", "--keepParent", app, archive)
+    run("unzip", "-tq", archive)
+    run("pkgbuild", "--component", app, "--identifier", bundle_id, "--version", NUMERIC,
+        "--install-location", "/Applications", installer)
+    if "Janus.app/Contents/MacOS/janus-ui" not in run("pkgutil", "--payload-files", installer):
+        raise ValueError("Missing executable in PKG")
+    return archive, installer
+
+
+def linux(tmp):
+    portable = tmp / "Janus"
+    put(BINARY, portable / "janus-ui")
+    licenses(portable)
+    archive = OUT / f"{STEM}-portable.tar.gz"
+    run("tar", "-czf", archive, "-C", tmp, "Janus")
+    run("tar", "-tzf", archive)
+    root = tmp / "pkg"
+    exe = root / "usr/bin/janus-ui"
+    put(BINARY, exe)
+    licenses(root / "usr/share/doc/janus-ui")
+    put(ICON / "app_icon_128.png", root / "usr/share/icons/hicolor/128x128/apps/janus-ui.png")
+    desktop = root / "usr/share/applications/janus-ui.desktop"
+    desktop.parent.mkdir(parents=True)
+    desktop.write_text("[Desktop Entry]\nType=Application\nName=Janus\nExec=janus-ui\n"
+                       "Icon=janus-ui\nTerminal=false\nCategories=Development;\n")
+    (tmp / "debian").mkdir()
+    (tmp / "debian/control").write_text("Source: janus-ui\n\nPackage: janus-ui\nArchitecture: any\n")
+    deps = run("dpkg-shlibdeps", "-O", "-e" + str(exe), cwd=tmp).strip().removeprefix("shlibs:Depends=")
+    if not deps or "\n" in deps:
+        raise ValueError("Invalid Debian dependency list")
+    (root / "DEBIAN").mkdir()
+    (root / "DEBIAN/control").write_text(
+        f"Package: janus-ui\nVersion: {VERSION.replace('-', '~', 1)}\n"
+        f"Architecture: {run('dpkg', '--print-architecture').strip()}\n"
+        "Maintainer: XiaoPb <XiaoPb@users.noreply.github.com>\n"
+        f"Depends: {deps}, libvulkan1, libxkbcommon0, libwayland-client0\n"
+        "Description: Janus device communication and plotting tool\n")
+    installer = OUT / f"{STEM}.deb"
+    run("dpkg-deb", "--root-owner-group", "--build", root, installer)
+    if "./usr/bin/janus-ui" not in run("dpkg-deb", "--contents", installer):
+        raise ValueError("Missing executable in DEB")
+    return archive, installer
+
+
+if __name__ == "__main__":
+    if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?", VERSION):
+        raise ValueError("Unsupported package version")
+    if os.getenv("GITHUB_REF_TYPE") == "tag" and os.getenv("GITHUB_REF_NAME") != f"v{VERSION}":
+        raise ValueError("Release tag must match workspace version")
+    OUT.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as temp:
+        files = {"Windows": windows, "Darwin": macos, "Linux": linux}[SYSTEM](Path(temp))
+    checksums = []
+    for path in files:
+        if not path.stat().st_size:
+            raise ValueError(f"Empty artifact: {path}")
+        with path.open("rb") as f:
+            checksums.append(f"{hashlib.file_digest(f, 'sha256').hexdigest()}  {path.name}\n")
+    (OUT / f"{STEM}-SHA256SUMS").write_text("".join(checksums), encoding="ascii", newline="\n")
+    print("".join(checksums))

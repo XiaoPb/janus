@@ -1,0 +1,45 @@
+name: Desktop packages
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install Linux build and packaging dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev build-essential clang libclang-dev pkg-config libdbus-1-dev libudev-dev libfontconfig1-dev libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libegl1-mesa-dev libvulkan-dev
+      - name: Locate or install NSIS
+        if: runner.os == 'Windows'
+        run: |
+          $nsis = "${env:ProgramFiles(x86)}\NSIS"
+          if (!(Test-Path "$nsis\makensis.exe")) { choco install nsis -y --no-progress }
+          if (!(Test-Path "$nsis\makensis.exe")) { throw "NSIS not found" }
+          $nsis >> $env:GITHUB_PATH
+      - run: rustup show
+      - run: cargo build --locked --release -p janus-ui --bin janus-ui
+      - run: python packaging/build.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: janus-${{ runner.os }}-${{ runner.arch }}-${{ github.run_attempt }}
+          path: target/packages/*
+          if-no-files-found: error
+          compression-level: 0
