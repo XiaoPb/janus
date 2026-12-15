@@ -10,6 +10,7 @@
 | 设计边界 | [分层架构](02-architecture.md)、[传输](03-transport.md)、[协议](04-protocol.md)、[应用服务](05-services.md)、[UI 框架](06-ui-framework.md)、[多语言](08-i18n.md)、[绘图](09-chart.md)、[工具箱](10-tools.md) |
 | 更新与反馈 | [检查更新、反馈与发布边界](36-updates-and-feedback.md) |
 | OTA 接入计划 | [双协议接入、页面布局与分期验收](32-ota-integration-plan.md) |
+| 设备自动化执行计划 | [定时发送、命令序列、自动回复与 Lua](37-automation-execution-plan.md) |
 | 存储与运行日志 | [统一根目录、日志等级、迁移和验证边界](33-unified-storage-and-runtime-logging.md) |
 | 当前通讯实现与验收 | [统一 L0 会话与真实端点记录](l0-sessions.md)。按条区分服务测试、实际通讯和界面验证 |
 | 执行与 UI 验收 | [总计划](../tasks/plan.md)、[任务清单](../tasks/todo.md)、[执行进度](../tasks/execution/implementation-progress.md)、[UI 验收](14-ui-acceptance.md)、[实现边界](15-ui-implementation.md)、[原型差异队列](16-ui-parity-queue.md) |
