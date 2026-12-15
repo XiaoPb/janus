@@ -29,6 +29,12 @@ impl JanusApp {
             window,
             |this, input, event: &InputEvent, window, cx| {
                 if this.terminal_input == *input
+                    && this.terminal_format.is_hex()
+                    && matches!(event, InputEvent::Change)
+                {
+                    crate::pages::terminal::clean_hex_input(input, window, cx);
+                }
+                if this.terminal_input == *input
                     && is_submit_enter(event)
                     && !input.read(cx).is_composing()
                 {

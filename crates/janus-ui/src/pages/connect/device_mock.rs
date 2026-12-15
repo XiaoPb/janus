@@ -499,22 +499,7 @@ impl Session {
             return Err("单次发送最多 4096 字节");
         }
         let bytes = if self.send_hex {
-            let mut v = Vec::new();
-            let mut hi = None;
-            for c in text.chars().filter(|x| !x.is_ascii_whitespace()) {
-                let n = c
-                    .to_digit(16)
-                    .ok_or("HEX 仅允许 0–9、A–F、a–f 和空白字符")? as u8;
-                if let Some(a) = hi.take() {
-                    v.push(a * 16 + n)
-                } else {
-                    hi = Some(n)
-                }
-            }
-            if hi.is_some() {
-                return Err("HEX 需要完整字节（每字节两位，如 41 42）");
-            }
-            v
+            crate::pages::terminal::terminal_hex_bytes(text)
         } else if text.is_empty() {
             vec![]
         } else {
@@ -1108,7 +1093,7 @@ mod framing_tests {
         s.hardware = true;
         assert_eq!(s.payload(&text).unwrap(), text.as_bytes());
         s.send_hex = true;
-        assert!(s.payload("1").is_err());
+        assert_eq!(s.payload("1").unwrap(), [1]);
     }
     #[test]
     fn incomplete_lines_have_a_bound_and_do_not_survive_disconnect() {

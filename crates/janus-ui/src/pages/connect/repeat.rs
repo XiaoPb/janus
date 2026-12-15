@@ -524,15 +524,15 @@ mod tests {
         session.network = Some(network::Link::new(key, "loopback".into()));
         session.send_hex = true;
         let start = Instant::now();
-        let mut run = Run::start_live(&session, "41 00", "100", "", start, &service).unwrap();
+        let mut run = Run::start_live(&session, "41 c", "100", "", start, &service).unwrap();
         let now = start + Duration::from_secs(3);
-        assert!(run.poll_live(&mut session, "41 00", "", now, &mut service));
+        assert!(run.poll_live(&mut session, "41 c", "", now, &mut service));
         let mut bytes = [0; 2];
         peer.read_exact(&mut bytes).unwrap();
-        assert_eq!(bytes, [65, 0]);
+        assert_eq!(bytes, [65, 12]);
         let first = run.live.as_ref().unwrap().pending.unwrap();
         let later = now + Duration::from_secs(1);
-        assert!(run.poll_live(&mut session, "41 00", "", later, &mut service));
+        assert!(run.poll_live(&mut session, "41 c", "", later, &mut service));
         assert_eq!(run.live.as_ref().unwrap().pending, Some(first));
         let deadline = Instant::now() + Duration::from_secs(3);
         while run.live.as_ref().unwrap().pending.is_some() {
@@ -553,13 +553,13 @@ mod tests {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert!(run.poll_live(&mut session, "41 00", "", later, &mut service));
+        assert!(run.poll_live(&mut session, "41 c", "", later, &mut service));
         peer.read_exact(&mut bytes).unwrap();
-        assert_eq!(bytes, [65, 0]);
+        assert_eq!(bytes, [65, 12]);
         assert_eq!(session.history.len(), 1);
         assert!(!run.poll_live(
             &mut session,
-            "41 00",
+            "41 c",
             "",
             later + WRITE_TIMEOUT,
             &mut service
@@ -567,7 +567,7 @@ mod tests {
         assert!(!session.error.is_empty());
         assert!(!run.poll_live(&mut session, "42 00", "", later, &mut service));
         session.epoch += 1;
-        assert!(!run.poll_live(&mut session, "41 00", "", later, &mut service));
+        assert!(!run.poll_live(&mut session, "41 c", "", later, &mut service));
     }
     #[test]
     fn guarded_repeat_deadlines_and_history() {
@@ -614,7 +614,8 @@ mod tests {
         let mut a = Session::new(1, "uart", 0);
         assert!(Run::start(&a, "", "1000", now).is_none());
         a.send_hex = true;
-        assert!(Run::start(&a, "a", "1000", now).is_none());
+        assert!(Run::start(&a, "a", "1000", now).is_some());
+        assert!(Run::start(&a, "z", "1000", now).is_none());
         let run = Run::start(&a, "ab", "60000", now).unwrap();
         let mut b = Session::new(2, "uart", 0);
         b.send_hex = true;

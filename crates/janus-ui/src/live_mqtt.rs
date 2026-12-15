@@ -1074,9 +1074,12 @@ pub(in super::super) fn session(
         "Text",
         Some(mode),
         vec![(0, "Text".into()), (1, "HEX".into()), (2, "JSON".into())],
-        move |a, v, _, cx| {
+        move |a, v, w, cx| {
             if let Some(f) = a.devices_ui.fields.get_mut(&id) {
                 f.repeat = None;
+                if v == 1 {
+                    super::super::clean_hex_draft(&f.draft, w, cx);
+                }
             }
             mutate(a, id, |view| view.json = v == 2, cx);
             if let Some(s) = a.devices_ui.mock.sessions.get_mut(&id) {

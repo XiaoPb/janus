@@ -562,8 +562,7 @@ impl JanusApp {
 
     /// Parses the terminal input and sends it to `device_id`.
     ///
-    /// Invalid HEX stays in the input so the operator can fix it; a successful
-    /// send records history and clears the field.
+    /// A successful send records history and clears the field.
     pub fn submit_terminal_input(
         &mut self,
         device_id: DeviceId,
@@ -583,10 +582,6 @@ impl JanusApp {
         match pages::terminal::parse_payload(&raw, self.terminal_format) {
             TerminalPayload::Empty => {
                 self.terminal_input_error = None;
-            }
-            TerminalPayload::InvalidHex(error) => {
-                self.terminal_input_error = Some(error.message(locale));
-                self.terminal_history_cursor = None;
             }
             TerminalPayload::Ready(bytes) => match self.service.send(device_id, &bytes) {
                 Ok(()) => {
@@ -621,6 +616,9 @@ impl JanusApp {
         self.terminal_input.update(cx, |input, cx| {
             input.set_value(text, window, cx);
         });
+        if self.terminal_format.is_hex() {
+            pages::terminal::clean_hex_input(&self.terminal_input, window, cx);
+        }
     }
 
     /// Sends one line of text to a connected device, appending a newline.
@@ -1699,6 +1697,14 @@ pub fn run() {
                         handle.update(cx,|_,window,cx|state::keyboard_smoke::exercise(&app,window,cx)).expect("hidden keyboard exercises");
                         draws
                     });
+                    // Deferred edit events run between separate application updates.
+                    for verify in [false, true] {
+                        cx.update(|cx| {
+                            handle.update(cx, |_, window, cx| {
+                                pages::connect::DeviceWorkspace::smoke_hex_input(&app, window, cx, verify);
+                            }).expect("hidden hex editor");
+                        });
+                    }
                     // A dismissal emits a deferred GPUI event: finish each update
                     // before probing focus or sending the following keystroke.
                     for route in [Route::Settings, Route::Protocols] {

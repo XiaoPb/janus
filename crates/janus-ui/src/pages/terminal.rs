@@ -231,7 +231,7 @@ pub enum TerminalSendFormat {
     /// 按 UTF-8 文本发送，末尾追加换行。
     #[default]
     Text,
-    /// 按十六进制字节发送，非法字符给出提示。
+    /// 按十六进制字节发送，自动过滤非十六进制字符。
     Hex,
 }
 
@@ -263,41 +263,63 @@ pub enum TerminalPayload {
     Ready(Vec<u8>),
     /// 空输入，不发也不报错。
     Empty,
-    /// HEX 输入里有非法字符或奇数个半字节。
-    InvalidHex(TerminalHexError),
 }
 
-/// HEX 校验失败的原因。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TerminalHexError {
-    /// 含有不是 `0-9a-fA-F`、空格或分隔符的字符。
-    IllegalChar(char),
-    /// 半字节数为奇数（例如 `A` 或 `ABC`）。
-    OddDigits(usize),
+/// Only the terminal pads the last incomplete byte. Protocol fields use strict decoders.
+pub(crate) fn terminal_hex_bytes(input: &str) -> Vec<u8> {
+    let mut digits = input
+        .chars()
+        .filter_map(|ch| ch.to_digit(16).map(|n| n as u8));
+    let mut bytes = Vec::with_capacity(input.len().div_ceil(2));
+    while let Some(first) = digits.next() {
+        bytes.push(digits.next().map_or(first, |second| first << 4 | second));
+    }
+    bytes
 }
 
-impl TerminalHexError {
-    /// 面向用户的提示文案。
-    pub fn message(&self, locale: &str) -> String {
-        match self {
-            Self::IllegalChar(ch) => t!(
-                "terminal_hex_invalid_char",
-                locale = locale,
-                ch = ch.to_string()
-            )
-            .to_string(),
-            Self::OddDigits(count) => {
-                t!("terminal_hex_odd_digits", locale = locale, count = *count).to_string()
-            }
-        }
+type Selection = (std::ops::Range<usize>, bool);
+
+/// GPUI selection endpoints are UTF-8 byte offsets, including when pasting Unicode.
+pub(crate) fn filtered_hex(
+    input: &str,
+    mut selections: Vec<Selection>,
+) -> Option<(String, Vec<Selection>)> {
+    if input.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let map = |offset| {
+        input
+            .bytes()
+            .take(offset)
+            .filter(u8::is_ascii_hexdigit)
+            .count()
+    };
+    for (range, _) in &mut selections {
+        *range = map(range.start)..map(range.end);
+    }
+    Some((
+        input.chars().filter(char::is_ascii_hexdigit).collect(),
+        selections,
+    ))
+}
+
+pub(crate) fn clean_hex_input(
+    input: &Entity<InputState>,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::Context<crate::JanusApp>,
+) {
+    let state = input.read(cx);
+    if !state.is_composing()
+        && let Some((text, ranges)) = filtered_hex(&state.value(), state.selections())
+    {
+        input.update(cx, |state, cx| {
+            state.set_value(text, window, cx);
+            state.set_selections(ranges, cx);
+        });
     }
 }
 
-/// 按发送格式把输入框文本解析成字节。
-///
-/// 文本格式原样返回 UTF-8 并追加换行（与 `JanusApp::send_line` 行为一致）；
-/// HEX 格式接受 `0-9a-fA-F`，分隔符 ` ` / `\t` / `,` / `-` / `:` / `_` 忽略，
-/// 其余字符报错。
+/// 文本格式保留换行语义，HEX 格式在发送时补足末尾单个半字节。
 pub fn parse_payload(input: &str, format: TerminalSendFormat) -> TerminalPayload {
     match format {
         TerminalSendFormat::Text => {
@@ -312,30 +334,10 @@ pub fn parse_payload(input: &str, format: TerminalSendFormat) -> TerminalPayload
             }
         }
         TerminalSendFormat::Hex => {
-            let mut nibbles: Vec<u8> = Vec::with_capacity(input.len());
-            for ch in input.chars() {
-                match ch {
-                    ' ' | '\t' | '\r' | '\n' | ',' | '-' | ':' | '_' => continue,
-                    '0'..='9' => nibbles.push(ch as u8 - b'0'),
-                    'a'..='f' => nibbles.push(ch as u8 - b'a' + 10),
-                    'A'..='F' => nibbles.push(ch as u8 - b'A' + 10),
-                    other => {
-                        return TerminalPayload::InvalidHex(TerminalHexError::IllegalChar(other));
-                    }
-                }
-            }
-            if nibbles.is_empty() {
+            let bytes = terminal_hex_bytes(input);
+            if bytes.is_empty() {
                 return TerminalPayload::Empty;
             }
-            if !nibbles.len().is_multiple_of(2) {
-                return TerminalPayload::InvalidHex(TerminalHexError::OddDigits(nibbles.len()));
-            }
-            let bytes = nibbles
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|pair| (pair[0] << 4) | pair[1])
-                .collect();
             TerminalPayload::Ready(bytes)
         }
     }
@@ -728,19 +730,17 @@ fn send_panel(
             regular_button(Button::new("terminal-toggle-format"))
                 .label(format.label(locale))
                 .tooltip(t!("terminal_toggle_format_hint", locale = locale).to_string())
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_click(cx.listener(|this, _, window, cx| {
                     this.toggle_terminal_format();
+                    if this.terminal_format.is_hex() {
+                        clean_hex_input(&this.terminal_input, window, cx);
+                    }
                     cx.notify();
                 })),
         );
 
     if let Some(input) = terminal.input {
-        // HEX 模式下提示可以带分隔符，文本模式下提示回车发送。
-        let placeholder = if format.is_hex() {
-            t!("terminal_input_placeholder_hex", locale = locale).to_string()
-        } else {
-            t!("terminal_input_placeholder", locale = locale).to_string()
-        };
+        let placeholder = t!("terminal_send", locale = locale).to_string();
         controls = controls.child(
             div()
                 .flex_1()
@@ -955,7 +955,7 @@ mod tests {
     }
 
     #[test]
-    fn hex_payload_accepts_separators_and_rejects_bad_input() {
+    fn hex_payload_filters_and_pads_the_last_nibble() {
         assert_eq!(
             parse_payload("01 ff, 0A-7E", TerminalSendFormat::Hex),
             TerminalPayload::Ready(vec![0x01, 0xff, 0x0a, 0x7e])
@@ -966,26 +966,23 @@ mod tests {
         );
         assert_eq!(
             parse_payload("01 zz", TerminalSendFormat::Hex),
-            TerminalPayload::InvalidHex(TerminalHexError::IllegalChar('z'))
+            TerminalPayload::Ready(vec![1])
         );
         assert_eq!(
             parse_payload("ABC", TerminalSendFormat::Hex),
-            TerminalPayload::InvalidHex(TerminalHexError::OddDigits(3))
+            TerminalPayload::Ready(vec![0xab, 0x0c])
         );
     }
 
     #[test]
-    fn hex_errors_render_a_message() {
-        assert!(
-            TerminalHexError::IllegalChar('z')
-                .message("en")
-                .contains('z')
+    fn hex_filter_preserves_selection_direction_and_maps_unicode_paste() {
+        assert_eq!(filtered_hex("aB9", vec![]), None);
+        assert_eq!(
+            filtered_hex("A中GXb 🙂9", vec![(1..7, true), (12..12, false)]),
+            Some(("Ab9".into(), vec![(1..2, true), (2..2, false)]))
         );
-        assert!(
-            TerminalHexError::OddDigits(3)
-                .message("zh-CN")
-                .contains('3')
-        );
+        assert_eq!(terminal_hex_bytes("!x中"), Vec::<u8>::new());
+        assert_eq!(terminal_hex_bytes("zA Gf 9"), [0xaf, 9]);
     }
 
     #[test]

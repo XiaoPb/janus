@@ -532,10 +532,7 @@ mod tests {
             assert_eq!(s.recording.phase, Phase::Idle);
             if sc.state == Hex {
                 assert!(s.error.is_empty());
-                assert_eq!(
-                    s.hex_error(&draft),
-                    Some("HEX 需要完整字节（每字节两位，如 41 42）")
-                );
+                assert_eq!(s.hex_error(&draft), None);
             }
             if s.native_ble() {
                 assert!(s.notify && s.route == 1);

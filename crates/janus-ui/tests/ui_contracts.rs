@@ -85,7 +85,7 @@ fn collapsed_rail_ignores_drag_and_preserves_custom_width() {
 }
 
 #[test]
-fn hex_input_is_byte_exact_and_bad_digits_are_not_sendable() {
+fn hex_input_filters_non_ascii_digits_and_pads_the_final_nibble() {
     let hex = |s| parse_payload(s, TerminalSendFormat::Hex);
     assert_eq!(hex("48 69"), TerminalPayload::Ready(b"Hi".to_vec()));
     let encoded = (0u8..=255)
@@ -93,7 +93,14 @@ fn hex_input_is_byte_exact_and_bad_digits_are_not_sendable() {
         .collect::<Vec<_>>()
         .join(" ");
     assert_eq!(hex(&encoded), TerminalPayload::Ready((0u8..=255).collect()));
-    for malformed in ["4G", "A", "48 6", "48 ６９", "00 🛑"] {
-        assert!(matches!(hex(malformed), TerminalPayload::InvalidHex(_)));
+    for (input, expected) in [
+        ("4G", vec![4]),
+        ("A", vec![10]),
+        ("48 6", vec![0x48, 6]),
+        ("48 ６９", vec![0x48]),
+        ("00 🛑", vec![0]),
+    ] {
+        assert_eq!(hex(input), TerminalPayload::Ready(expected));
     }
+    assert_eq!(hex("🛑 GG"), TerminalPayload::Empty);
 }

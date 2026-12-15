@@ -357,6 +357,46 @@ pub(super) fn render(
 }
 
 impl DeviceWorkspace {
+    pub(crate) fn smoke_hex_input(
+        app: &Entity<JanusApp>,
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+        verify: bool,
+    ) {
+        assert!(app.read(cx).is_mock());
+        app.update(cx, |model, cx| {
+            let ui = &mut model.devices_ui;
+            let id = ui.active_tab("uart").unwrap();
+            let epoch = ui.mock.sessions[&id].epoch;
+            if verify {
+                assert!(
+                    ui.fields[&id]
+                        .draft
+                        .read(cx)
+                        .value()
+                        .eq_ignore_ascii_case("ABC")
+                );
+                ui.action(id, epoch, Action::Send, window, cx);
+                let tx = ui.mock.sessions[&id]
+                    .lines
+                    .iter()
+                    .rfind(|line| line.tx)
+                    .unwrap();
+                assert_eq!(tx.data, [0xAB, 0x0C]);
+                assert!(ui.fields[&id].draft.read(cx).value().is_empty());
+                ui.action(id, epoch, Action::Format(false), window, cx);
+            } else {
+                ui.action(id, epoch, Action::Format(true), window, cx);
+                ui.fields[&id].draft.update(cx, |input, cx| {
+                    input.replace_all("A zB_中文c", window, cx);
+                });
+            }
+        });
+        if verify {
+            eprintln!("JANUS_HEX_DRAFT_OK filtered=true wire=AB0C");
+        }
+    }
+
     pub(crate) fn smoke_toolbar(
         app: &Entity<JanusApp>,
         window: &mut Window,

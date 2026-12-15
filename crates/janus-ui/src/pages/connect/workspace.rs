@@ -24,6 +24,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn clean_hex_draft(input: &Entity<TextareaState>, window: &mut Window, cx: &mut Cx<'_>) {
+    let state = input.read(cx);
+    if !state.is_composing()
+        && let Some((text, ranges)) =
+            crate::pages::terminal::filtered_hex(&state.value(), state.selections())
+    {
+        input.update(cx, |state, cx| {
+            state.set_value(text, window, cx);
+            state.set_selections(ranges, cx);
+        });
+    }
+}
+
 #[path = "capture.rs"]
 mod capture;
 #[path = "export.rs"]
@@ -659,6 +672,9 @@ impl DeviceWorkspace {
             move |this, input, event: &InputEvent, window, cx| {
                 let ui = &mut this.devices_ui;
                 if matches!(event, InputEvent::Change) && ui.active_tab(k) == Some(id) {
+                    if ui.mock.sessions.get(&id).is_some_and(|s| s.send_hex) {
+                        clean_hex_draft(input, window, cx);
+                    }
                     if let Some(f) = ui.fields.get_mut(&id) {
                         f.repeat = None;
                     }
@@ -821,6 +837,9 @@ impl DeviceWorkspace {
             }
             Action::Format(hex) => {
                 s.send_hex = hex;
+                if hex {
+                    clean_hex_draft(&f.draft, w, cx);
+                }
             }
             Action::Eol(n) => {
                 if !s.send_hex && n < 4 {
@@ -872,6 +891,9 @@ impl DeviceWorkspace {
                     s.history_idx = Some(i);
                     f.draft
                         .update(cx, |input, cx| input.set_value(entry, w, cx));
+                    if s.send_hex {
+                        clean_hex_draft(&f.draft, w, cx);
+                    }
                     f.tools.history = false;
                 }
             }
@@ -882,6 +904,9 @@ impl DeviceWorkspace {
                 ) {
                     f.draft
                         .update(cx, |input, cx| input.set_value(entry, w, cx));
+                    if s.send_hex {
+                        clean_hex_draft(&f.draft, w, cx);
+                    }
                 }
             }
             Action::SetRx(indicate) => s.select_rx(indicate),
@@ -3058,11 +3083,10 @@ fn selector_dimensions(panel: Option<Panel>, field: Field) -> Option<(f32, f32)>
 
 fn send_ending(s: &Session, lh: f32, en: bool, cx: &mut Cx<'_>) -> AnyElement {
     let values = [if en { "None" } else { "无" }, "LF", "CR", "CRLF"];
-    let label = match (s.send_hex, en) {
-        (true, true) => "HEX sends exact bytes without a line ending",
-        (true, false) => "HEX 按字节发送，不追加行尾",
-        (false, true) => "Send line ending",
-        (false, false) => "发送行尾",
+    let label = if en {
+        "Send line ending"
+    } else {
+        "发送行尾"
     };
     let shown = values[if s.send_hex { 0 } else { s.eol }].to_owned();
     let options = values

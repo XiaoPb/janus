@@ -143,13 +143,10 @@ terminal_format_text: Text
 terminal_format_hex: HEX
 terminal_toggle_format_hint: Switch between text and HEX sending
 terminal_input_placeholder: Type a command, Enter to send
-terminal_hex_invalid_char: "HEX input contains an invalid character: %{ch}"
-terminal_hex_odd_digits: "HEX input has %{count} digits; pairs of digits are required"
 terminal_history_empty: No send history yet
 terminal_history_count: "History: %{count}/10"
 terminal_ready: Ready
 terminal_not_connected: Not connected
-terminal_input_placeholder_hex: "HEX bytes, e.g. 01 ff 0A"
 terminal_history_last: "Last sent: %{line}"
 terminal_line_range: "Lines %{first}–%{last} · %{total} in buffer"
 title_bar_minimize: Minimize

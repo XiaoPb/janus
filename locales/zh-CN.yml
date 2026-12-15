@@ -143,13 +143,10 @@ terminal_format_text: 文本
 terminal_format_hex: 十六进制
 terminal_toggle_format_hint: 在文本与十六进制发送之间切换
 terminal_input_placeholder: 输入命令，回车发送
-terminal_hex_invalid_char: 十六进制输入包含非法字符：%{ch}
-terminal_hex_odd_digits: 十六进制输入为 %{count} 位，必须是偶数位
 terminal_history_empty: 暂无发送历史
 terminal_history_count: 历史：%{count}/10
 terminal_ready: 就绪
 terminal_not_connected: 未连接
-terminal_input_placeholder_hex: 十六进制字节，例如 01 ff 0A
 terminal_history_last: "最近发送：%{line}"
 terminal_line_range: 第 %{first}–%{last} 行 · 共 %{total} 行
 title_bar_minimize: 最小化
