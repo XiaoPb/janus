@@ -300,7 +300,6 @@ struct FormTracks {
     label: Option<f32>,
     field: f32,
     inset_width: f32,
-    address: f32,
     gutter: f32,
 }
 
@@ -310,8 +309,8 @@ impl FormTracks {
         let grid = Grid::new(content, Columns::Twelve);
         let font_growth = f32::from(font_size.saturating_sub(14));
         let minimum_label = FORM_LABEL_MIN + font_growth * space::XS;
-        let compact_address = ADDRESS_WIDTH + font_growth * space::XS;
-        let aligned = grid.fits(&[(4, minimum_label), (8, compact_address)]);
+        let minimum_field = FORM_FIELD_MIN + font_growth * space::XS;
+        let aligned = grid.fits(&[(4, minimum_label), (8, minimum_field)]);
         let label = aligned.then(|| grid.span(4));
         // Full-size controls and right-aligned actions share the card’s inner edge.
         let field = label.map_or(content, |left| content - left - grid.gutter());
@@ -319,15 +318,17 @@ impl FormTracks {
             label,
             field,
             inset_width: content,
-            address: field.min(compact_address),
             gutter: grid.gutter(),
         }
     }
 
-    fn row(self, label: &'static str, control: impl IntoElement, compact: bool) -> Div {
-        let width = if compact { self.address } else { self.field };
+    fn row(self, label: &'static str, control: impl IntoElement) -> Div {
         let label_view = div().min_w_0().child(label);
-        let input = div().min_w_0().w(px(width)).max_w_full().child(control);
+        let input = div()
+            .min_w_0()
+            .w(px(self.field))
+            .max_w_full()
+            .child(control);
         if let Some(label_width) = self.label {
             div()
                 .w(px(self.inset_width))
@@ -344,7 +345,7 @@ impl FormTracks {
 }
 
 const FORM_LABEL_MIN: f32 = 3. * control::FORM;
-const ADDRESS_WIDTH: f32 = 6. * control::FORM;
+const FORM_FIELD_MIN: f32 = 6. * control::FORM;
 
 fn stage_label(stage: &str, en: bool) -> &str {
     let (zh, eng) = match stage {
@@ -512,12 +513,11 @@ fn device(
         }
     }
     let selected = d.selected(&devices);
-    let mut panel =
-        stack().child(tracks.row(tr("协议", "Protocol"), div().child(protocol_label), false));
+    let mut panel = stack().child(tracks.row(tr("协议", "Protocol"), div().child(protocol_label)));
     let title = tr("设备", "Device");
     if d.busy() {
         if let Some((_, name)) = devices.iter().find(|(k, _)| Some(*k) == selected) {
-            panel = panel.child(tracks.row(title, div().truncate().child(name.clone()), false));
+            panel = panel.child(tracks.row(title, div().truncate().child(name.clone())));
         }
     } else {
         let control = crate::pages::choice::select(
@@ -538,7 +538,7 @@ fn device(
             },
             cx,
         );
-        panel = panel.child(tracks.row(title, control, false));
+        panel = panel.child(tracks.row(title, control));
     }
     panel = panel.child(
         actions()
@@ -655,7 +655,7 @@ fn settings(
         let current = choices.iter().find(|(k, _)| *k == value).copied();
         if d.busy() {
             if let Some((_, label)) = current {
-                fields = fields.child(tracks.row(title, div().truncate().child(label), false));
+                fields = fields.child(tracks.row(title, div().truncate().child(label)));
             }
         } else {
             let control = crate::pages::choice::select(
@@ -682,7 +682,7 @@ fn settings(
                 },
                 cx,
             );
-            fields = fields.child(tracks.row(title, control, false));
+            fields = fields.child(tracks.row(title, control));
         }
     }
     let label = tr("写入地址", "Target address");
@@ -694,7 +694,6 @@ fn settings(
                     .w_full()
                     .aria_label(label)
                     .disabled(d.busy() || bank == "single"),
-                true,
             ),
         );
     }
@@ -920,7 +919,7 @@ pub(super) fn view(
         }
         firmware = firmware.child(hash);
     }
-    let mut target = stack().child(tracks.row(tr("协议", "Protocol"), div().child(mode), false));
+    let mut target = stack().child(tracks.row(tr("协议", "Protocol"), div().child(mode)));
     if ctx.mock() {
         if let Some(run) = draft.running.as_ref() {
             let sent = run.sent.load(Ordering::Relaxed);
@@ -1016,20 +1015,17 @@ mod tests {
     use super::{Arc, FormTracks, OtaError, Pages, Protocol, SessionKey, message};
 
     #[test]
-    fn goodix_address_is_compact_and_rows_fit_when_aligned_or_stacked() {
+    fn ota_fields_share_the_card_edge_when_aligned_or_stacked() {
         for font in [14, 20, 24] {
             for width in [280., 400., 620., 900.] {
                 let form = FormTracks::new(width, font);
-                assert!(form.address <= form.field);
-                assert!(form.address <= 232.);
                 let right_edge = form.label.map_or(0., |label| label + form.gutter) + form.field;
                 assert!((right_edge - form.inset_width).abs() < 0.001);
             }
         }
         let desktop = FormTracks::new(450., 14);
         assert!(desktop.label.is_some());
-        assert_eq!(desktop.address, 192.);
-        assert!(desktop.address < desktop.field);
+        assert!(desktop.field >= super::FORM_FIELD_MIN);
         assert!(FormTracks::new(260., 14).label.is_none());
     }
     #[test]
