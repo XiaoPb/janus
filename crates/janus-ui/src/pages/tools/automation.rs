@@ -680,7 +680,7 @@ fn run(app: &mut JanusApp, once: bool, cx: &App) -> Result<(), ()> {
     };
     let validation_rx = scoped_routes(&app.devices_ui, key, ws.rx.as_ref(), cx)
         .map_or_else(|| rx.clone(), |(_, rx)| rx);
-    let validate = |b| {
+    let validate = |b: Option<&DeviceBinding>| {
         app.service
             .automation_validate_device_binding(key, &req.route, &validation_rx, b)
             .is_ok()
