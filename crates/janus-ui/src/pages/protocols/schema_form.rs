@@ -690,7 +690,7 @@ pub(in crate::pages::protocols::live::workspace) fn render(
             card = card.child(form.row(r, cx));
         }
     }
-    card.child(history(app, tab, t, cx))
+    card
 }
 
 #[cfg(test)]

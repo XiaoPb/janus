@@ -2065,43 +2065,24 @@ fn source_page(w: &PlotWorkspace, t: Tokens, en: bool, mock: bool, cx: &mut Cx<'
             .child(first_frame::panel(wait, t, en, cx))
             .into_any_element();
     }
-    if w.live.is_none() {
-        return entry
-            .child(protocol_source::panel(w, t, en, cx))
-            .into_any_element();
-    }
-    let mut live = card(t).child(label(if en {
-        "Live sources · Published fields / Mock 10 Hz"
-    } else {
-        "实时窗口  ·  已发布协议字段 / Mock 10 Hz"
-    }));
-    if let Some(doc) = &w.live {
-        live = live
-            .child(label(if doc.stale {
-                if en {
-                    "Binding expired. Close the retained plot to choose another source."
-                } else {
-                    "原绑定已失效，关闭保留的实时图后可选择新来源"
-                }
+    let mut entry = entry.children(
+        w.live
+            .is_none()
+            .then(|| protocol_source::panel(w, t, en, cx)),
+    );
+    if w.live.is_some() {
+        entry = entry.child(row().child(button(
+            "active-live",
+            if en {
+                "Show current plot"
             } else {
-                if en {
-                    "Close the current live plot to change source."
-                } else {
-                    "关闭当前实时图后可切换来源"
-                }
-            }))
-            .child(button(
-                "active-live",
-                if en {
-                    "Show current plot"
-                } else {
-                    "查看当前图"
-                },
-                cx,
-                |w, _, _| w.select_tab(LIVE_TAB),
-            ));
+                "查看当前图"
+            },
+            cx,
+            |w, _, _| w.select_tab(LIVE_TAB),
+        )));
     }
-    entry.child(live).into_any_element()
+    entry.into_any_element()
 }
 
 use gpui_kit::{
@@ -3466,6 +3447,7 @@ fn render_chart(
                 }
                 doc.notice = None;
                 doc.output = Some(text);
+                doc.chart_scroll.scroll_to_item(0);
             },
         ));
         if c.tools && !c.configure {
@@ -4045,19 +4027,6 @@ fn render_content(
             .child(functions::available(f, t, en, cx))
             .into_any_element();
     }
-    // Separate the draft scroll from the per-document chart viewport. Reveal once
-    // on commit, accounting for optional rows and an open CSV snapshot below it.
-    root = root.track_scroll(&d.chart_scroll);
-    if let Some(index) = d.reveal_chart.take() {
-        let prior = 2
-            + usize::from(d.playback_tools || d.running)
-            + usize::from(d.notice.is_some())
-            + usize::from(w.error.is_some());
-        d.chart_scroll.scroll_to_item(prior + index);
-    }
-    for id in 0..d.charts.len() {
-        root = root.child(render_chart(id, d, w, t, en, cx));
-    }
     if let Some(output) = &d.output {
         root = root.child(
             card(t)
@@ -4096,6 +4065,20 @@ fn render_content(
                 )
                 .child(label(output.lines().take(6).collect::<Vec<_>>().join("\n"))),
         );
+    }
+    // Separate the draft scroll from the per-document chart viewport. Reveal once
+    // on commit, accounting for optional rows and an open CSV snapshot above it.
+    root = root.track_scroll(&d.chart_scroll);
+    if let Some(index) = d.reveal_chart.take() {
+        let prior = 2
+            + usize::from(d.playback_tools || d.running)
+            + usize::from(d.notice.is_some())
+            + usize::from(w.error.is_some())
+            + usize::from(d.output.is_some());
+        d.chart_scroll.scroll_to_item(prior + index);
+    }
+    for id in 0..d.charts.len() {
+        root = root.child(render_chart(id, d, w, t, en, cx));
     }
     root.into_any_element()
 }

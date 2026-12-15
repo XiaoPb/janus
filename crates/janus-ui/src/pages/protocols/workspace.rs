@@ -471,9 +471,6 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
         return root.child(commands::history(app, tab, t, cx));
     }
     let declared = app.service.bound_profile(b).ok();
-    if let Some(profile) = &declared {
-        root = root.child(commands::render(app, tab, profile, t, cx));
-    }
     if b.protocol.id == "gh-uprotocol" {
         root = root.child(
             panel(t)
@@ -483,10 +480,13 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
     }
     if let Some(form) = simple_schema::builtin(b.protocol.id) {
         root = root
-            .child(simple::render(app, tab, form, t, cx))
-            .child(capture(app, tab, None, t, cx));
+            .child(capture(app, tab, None, t, cx))
+            .child(simple::render(app, tab, form, t, cx));
     } else if let Some(profile) = declared {
-        root = root.child(capture(app, tab, Some(&profile), t, cx));
+        root = root
+            .child(capture(app, tab, Some(&profile), t, cx))
+            .child(commands::render(app, tab, &profile, t, cx))
+            .child(commands::history(app, tab, t, cx));
     }
     root
 }

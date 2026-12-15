@@ -352,6 +352,18 @@ impl JanusApp {
             .gap(px(space::MD))
             .p(px(space::MD))
             .child(csv_source_card(t, en, cx))
+            .children(w.live.as_ref().map(|_| {
+                row().child(button(
+                    "active-live",
+                    if en {
+                        "Show current plot"
+                    } else {
+                        "查看当前图"
+                    },
+                    cx,
+                    |w, _, _| w.select_tab(LIVE_TAB),
+                ))
+            }))
             .child(source_devices::panel(self, t, en, cx))
             .into_any_element()
     }

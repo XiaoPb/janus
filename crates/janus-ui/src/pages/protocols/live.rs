@@ -658,8 +658,19 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
                 lang == Language::English,
                 cx,
             ));
-        } else if let Some(b) = active.filter(|b| b.protocol.id == "gh-uprotocol") {
-            functions = functions.child(app.function_buttons(b, lang == Language::English, cx));
+        } else {
+            for (binding, name) in gh_sources {
+                functions = functions.child(
+                    stack()
+                        .gap(px(space::XS))
+                        .child(
+                            div()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .child(name),
+                        )
+                        .child(app.function_buttons(binding, lang == Language::English, cx)),
+                );
+            }
         }
         root = root.child(functions);
     }

@@ -125,6 +125,7 @@ fn fits(w: &PlotWorkspace, groups: &[GhGroup]) -> bool {
 
 #[derive(IntoElement)]
 struct Picker {
+    generic_occupied: bool,
     app: WeakEntity<JanusApp>,
     source: Source,
     new_tabs: Vec<Value>,
@@ -137,6 +138,7 @@ struct Picker {
 impl RenderOnce for Picker {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let Self {
+            generic_occupied,
             app,
             source,
             new_tabs,
@@ -232,7 +234,7 @@ impl RenderOnce for Picker {
             .child(
                 regular_button(Button::new(format!("{key}-open")))
                     .label(if en { "Open plot" } else { "打开绘图" })
-                    .disabled(!can_open)
+                    .disabled(!can_open || !multiple && generic_occupied)
                     .on_click(move |_, _, cx| {
                         let selection = input.read(cx).selected_values();
                         let _ = app.update(cx, |app, cx| {
@@ -250,7 +252,8 @@ impl RenderOnce for Picker {
                                 {
                                     app.open_plot_groups(b, requested);
                                 }
-                            } else if let [Value::Field(field)] = selection.as_slice()
+                            } else if app.plot_workspace.live.is_none()
+                                && let [Value::Field(field)] = selection.as_slice()
                                 && let Some(port) = source.name(app)
                             {
                                 app.open_protocol_plot(
@@ -345,6 +348,7 @@ pub(super) fn panel(app: &JanusApp, t: Tokens, en: bool, cx: &mut Cx<'_>) -> gpu
                 )
                 .child(div().w(px(DEVICE_WIDTH)).min_w_0().truncate().child(name))
                 .child(Picker {
+                    generic_occupied: app.plot_workspace.live.is_some(),
                     app: cx.weak_entity(),
                     source,
                     new_tabs,
