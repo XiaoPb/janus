@@ -6,7 +6,7 @@ use crate::{
 use janus_protocols::PlainTextProtocol;
 use janus_transports::DataPacket;
 use std::{
-    io::{self, Write},
+    io::{self, BufWriter, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
@@ -219,15 +219,23 @@ impl Recorder {
                 }
                 if let Some((service, characteristic)) = gatt.filter(|_| flat) {
                     if ble_routes.is_none() {
-                        let mut file = std::fs::File::create_new(terminal_file(&path, "ble.tsv"))?;
-                        writeln!(file, "ms\tdirection\tlength\tservice\tcharacteristic")?;
+                        let mut file = BufWriter::new(std::fs::File::create_new(terminal_file(
+                            &path, "ble.tsv",
+                        ))?);
+                        writeln!(file, "ms\tdirection\tlength\tservice\tcharacteristic\tdata")?;
                         ble_routes = Some(file);
                     }
-                    writeln!(
-                        ble_routes.as_mut().unwrap(),
-                        "{ms}\t{direction:?}\t{}\t{service:032x}\t{characteristic:032x}",
+                    let sidecar = ble_routes.as_mut().unwrap();
+                    write!(
+                        sidecar,
+                        "{ms}\t{direction:?}\t{}\t{service:032x}\t{characteristic:032x}\t",
                         packet.payload.len()
                     )?;
+                    for byte in &packet.payload {
+                        write!(sidecar, "{byte:02X}")?;
+                    }
+                    writeln!(sidecar)?;
+                    sidecar.flush()?;
                     if text {
                         let payload = ascii_payload(&packet.payload);
                         sink.line(
@@ -308,8 +316,12 @@ impl Recorder {
                 sink.line(key, ms, Direction::Rx, &line.text.replace('\r', "\\r"))?
             }
             sink.finish()?;
-            for file in [routes, ble_routes].into_iter().flatten() {
+            if let Some(file) = routes {
                 file.sync_all()?;
+            }
+            if let Some(mut file) = ble_routes {
+                file.flush()?;
+                file.get_ref().sync_all()?;
             }
             Ok(())
         })?;
@@ -396,7 +408,9 @@ impl Recorder {
         self.offer_route(packet, Some((service, characteristic)));
     }
     fn offer_route(&mut self, packet: &DataPacket, gatt: Option<(u128, u128)>) {
-        if self.queue.is_none() || packet.payload.is_empty() {
+        if self.queue.is_none()
+            || (packet.payload.is_empty() && !(self.since.is_some() && gatt.is_some()))
+        {
             return;
         }
         self.enqueue(Capture {
@@ -479,6 +493,76 @@ impl Drop for Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "ble-native")]
+    #[test]
+    fn flat_ble_sidecar_preserves_six_fields_for_rx_tx_and_empty_payload() {
+        let dir = std::env::temp_dir().join(format!(
+            "janus-ble-sidecar-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let prefix = dir.join("ble-fixture");
+        let key = SessionKey {
+            session_id: 1,
+            epoch: 1,
+        };
+        let mut recorder = Recorder::start(&prefix, key, true, false, true).unwrap();
+        for (direction, bytes, characteristic) in [
+            (Direction::Rx, vec![0, 0x8f], 2),
+            (Direction::Tx, vec![0xff, 0x0a], 3),
+            (Direction::Rx, vec![], 2),
+        ] {
+            recorder.offer_gatt(
+                &DataPacket {
+                    timestamp: Instant::now(),
+                    direction,
+                    payload: bytes,
+                },
+                1,
+                characteristic,
+            );
+        }
+        drop(recorder);
+        let text = std::fs::read_to_string(terminal_file(&prefix, "ble.tsv")).unwrap();
+        let mut rows = text.lines();
+        assert_eq!(
+            rows.next(),
+            Some("ms\tdirection\tlength\tservice\tcharacteristic\tdata")
+        );
+        for (row, (dir, len, characteristic, data)) in rows.by_ref().zip([
+            ("Rx", "2", 2, "008F"),
+            ("Tx", "2", 3, "FF0A"),
+            ("Rx", "0", 2, ""),
+        ]) {
+            let fields: Vec<_> = row.split('\t').collect();
+            assert_eq!(fields.len(), 6);
+            assert!(fields[0].parse::<u64>().is_ok());
+            assert_eq!(
+                &fields[1..],
+                &[
+                    dir,
+                    len,
+                    &format!("{:032x}", 1),
+                    &format!("{characteristic:032x}"),
+                    data
+                ]
+            );
+        }
+        assert_eq!(text.lines().count(), 4);
+        assert_eq!(
+            std::fs::read(terminal_file(&prefix, "dat")).unwrap(),
+            [0, 0x8f, 0xff, 0x0a]
+        );
+        assert!(!terminal_file(&prefix, "log").exists());
+        for ext in ["dat", "idx", "ble.tsv"] {
+            std::fs::remove_file(terminal_file(&prefix, ext)).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn flat_mqtt_accepts_transport_limit_and_bounds_queued_bytes() {
         let (release, gate) = mpsc::channel();

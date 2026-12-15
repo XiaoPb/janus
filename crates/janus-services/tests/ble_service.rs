@@ -720,7 +720,7 @@ fn ble_terminal_recording_saves_exact_bytes_text_and_notify_route() {
         sidecar
             .lines()
             .skip(1)
-            .filter(|line| line.ends_with(&route))
+            .filter(|line| line.contains(&format!("{route}\t")))
             .count(),
         3
     );
