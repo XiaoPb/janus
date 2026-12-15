@@ -51,7 +51,9 @@ mod recorder;
 pub use recorder::RecordingStatus;
 
 #[cfg(feature = "ble-native")]
-pub use ble_scan::{GhStats, ScanDevice, gh3220_target, scan_ble};
+pub use ble_scan::{
+    BleScanCancel, BleScanUpdate, GhStats, ScanDevice, gh3220_target, scan_ble, scan_ble_stream,
+};
 #[cfg(feature = "ble-native")]
 pub use device_manager::PreparedBle;
 #[cfg(feature = "ble-native")]

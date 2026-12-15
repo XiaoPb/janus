@@ -9,6 +9,22 @@ use crate::{Direction, Route};
 use janus_services::{Control, NetworkTarget, ScanDevice, SendRequest, SessionKey, TransportEvent};
 use std::collections::{HashMap, HashSet};
 
+const BLE_SCAN_INPUT_WIDTH: f32 = 92.;
+static BLE_SCAN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn scan_rows(devices: &[ScanDevice]) -> Vec<(String, String, String)> {
+    devices
+        .iter()
+        .map(|d| {
+            (
+                d.name.clone().unwrap_or_default(),
+                d.mac.clone().unwrap_or_default(),
+                d.rssi.map(|v| format!("{v} dBm")).unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
 const BLE_RESULT_HEIGHT: f32 = 52.;
 #[derive(Debug)]
 pub(crate) struct Link {
@@ -75,6 +91,9 @@ impl ListDelegate for Nearby {
 }
 #[derive(Default)]
 struct Scan {
+    id: u64,
+    seconds: u16,
+    cancel: Option<janus_services::BleScanCancel>,
     list: Option<Entity<ListState<Nearby>>>,
     en: bool,
     busy: bool,
@@ -142,6 +161,8 @@ pub(super) struct Network {
     book: Option<mqtt::Book>,
     ca_pick: Option<String>,
     scan: Scan,
+    scan_seconds: Option<u16>,
+    default_scan_seconds: u16,
 }
 #[path = "tcp_address.rs"]
 mod tcp_address;
@@ -517,7 +538,14 @@ impl JanusApp {
                 } else if k == "ble" {
                     match &net.scan.result {
                         _ if net.scan.busy => {
-                            summary.push_str(if en { " · Scanning" } else { " · 扫描中" })
+                            summary.push_str(if en { " · Scanning" } else { " · 扫描中" });
+                            if let Some(Ok(rows)) = &net.scan.result {
+                                summary.push_str(&if en {
+                                    format!(" · {} found", rows.len())
+                                } else {
+                                    format!(" · 发现 {}", rows.len())
+                                });
+                            }
                         }
                         Some(Ok(rows)) => summary.push_str(&if en {
                             format!(" · {} found", rows.len())
@@ -570,6 +598,11 @@ impl JanusApp {
         let ui = &mut self.devices_ui;
         let net = ui.network.get_or_insert_with(Default::default);
         if k == "ble" {
+            let default = self.preferences.applied().ble.clamp(1, 60);
+            if net.default_scan_seconds != 0 && net.default_scan_seconds != default {
+                net.scan_seconds = None;
+            }
+            net.default_scan_seconds = default;
             let en = self.language == Language::English;
             if let Some(peer) = net.selected_ble()
                 && net.draft(&peer).is_none()
@@ -604,20 +637,7 @@ impl JanusApp {
                         })
                         .collect()
                 } else {
-                    scan.result
-                        .as_ref()
-                        .unwrap()
-                        .as_ref()
-                        .unwrap()
-                        .iter()
-                        .map(|d| {
-                            (
-                                d.name.clone().unwrap_or_default(),
-                                d.mac.clone().unwrap_or_default(),
-                                d.rssi.map(|v| format!("{v} dBm")).unwrap_or_default(),
-                            )
-                        })
-                        .collect()
+                    scan_rows(scan.result.as_ref().unwrap().as_ref().unwrap())
                 };
                 let state = cx.new(|cx| {
                     ListState::new(Nearby(rows), w, cx)
@@ -730,32 +750,134 @@ impl JanusApp {
         let Some(net) = &mut self.devices_ui.network else {
             return;
         };
-        if net.scan.busy || net.busy.contains(&Route::Ble) {
+        if net.scan.busy {
+            if let Some(cancel) = net.scan.cancel.take() {
+                cancel.cancel();
+                cx.notify();
+            }
+            // Wait for the native watcher to release before starting another
+            // scan or allowing the user to connect.
             return;
         }
+        if net.busy.contains(&Route::Ble) {
+            return;
+        }
+        let id = BLE_SCAN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let seconds = net
+            .scan_seconds
+            .unwrap_or(self.preferences.applied().ble)
+            .clamp(1, 60);
         net.scan = Scan {
-            busy: true,
+            id,
+            seconds,
             ..Default::default()
         };
-        let scan = janus_services::scan_ble(Duration::from_secs(10));
+        let rx = match janus_services::scan_ble_stream(Duration::from_secs(u64::from(seconds))) {
+            Ok((rx, cancel)) => {
+                net.scan.busy = true;
+                net.scan.cancel = Some(cancel);
+                crate::runtime_log::emit(crate::runtime_log::Event::BleScanStarted);
+                rx
+            }
+            Err(e) => {
+                crate::runtime_log::emit(crate::runtime_log::Event::BleScanFailed);
+                net.scan.result = Some(Err(e));
+                cx.notify();
+                return;
+            }
+        };
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = match scan {
-                Ok(rx) => rx.recv_async().await.unwrap_or_else(|e| Err(e.to_string())),
-                Err(e) => Err(e),
-            };
-            let _ = this.update(cx, |app, cx| {
-                if let Some(net) = &mut app.devices_ui.network {
-                    net.scan = Scan {
-                        result: Some(result),
-                        ..Default::default()
-                    };
-                    cx.notify();
+            loop {
+                use janus_services::BleScanUpdate;
+                let (result, done) = match rx.recv_async().await {
+                    Ok(BleScanUpdate::Devices(devices)) => (Ok(devices), false),
+                    Ok(BleScanUpdate::Finished(result)) => (result, true),
+                    Err(e) => (Err(e.to_string()), true),
+                };
+                let keep = this
+                    .update(cx, |app, cx| {
+                        let Some(scan) = app
+                            .devices_ui
+                            .network
+                            .as_mut()
+                            .map(|net| &mut net.scan)
+                            .filter(|scan| scan.busy && scan.id == id)
+                        else {
+                            return false;
+                        };
+                        if !done && scan.cancel.is_none() {
+                            return true;
+                        }
+                        match result {
+                            Ok(devices) => {
+                                let mut current =
+                                    scan.result.take().and_then(Result::ok).unwrap_or_default();
+                                for device in devices {
+                                    if let Some(old) =
+                                        current.iter_mut().find(|old| old.same_device(&device))
+                                    {
+                                        *old = device;
+                                    } else {
+                                        current.push(device);
+                                    }
+                                }
+                                if let Some(list) = &scan.list {
+                                    let rows = scan_rows(&current);
+                                    list.update(cx, |state, cx| {
+                                        state.delegate_mut().0 = rows;
+                                        cx.notify();
+                                    });
+                                }
+                                scan.result = Some(Ok(current));
+                            }
+                            Err(e) => {
+                                crate::runtime_log::emit(crate::runtime_log::Event::BleScanFailed);
+                                scan.list = None;
+                                scan.selected = None;
+                                scan.result = Some(Err(e));
+                            }
+                        }
+                        if done {
+                            scan.busy = false;
+                            scan.cancel.take();
+                        }
+                        cx.notify();
+                        !done
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
                 }
-            });
+            }
         })
         .detach();
     }
+    /// Opt-in hidden Windows smoke path; does not connect to discovered devices.
+    pub(crate) fn smoke_start_ble_scan(&mut self, cx: &mut Cx<'_>) {
+        if let Some(net) = &mut self.devices_ui.network {
+            net.scan_seconds = Some(10);
+        }
+        self.start_scan(cx);
+    }
+
+    pub(crate) fn smoke_ble_scan_state(&self, cx: &gpui_kit::App) -> Result<(bool, usize), String> {
+        let scan = &self
+            .devices_ui
+            .network
+            .as_ref()
+            .ok_or("missing BLE scan state")?
+            .scan;
+        let visible = scan
+            .list
+            .as_ref()
+            .map_or(0, |list| list.read(cx).delegate().0.len());
+        if let Some(Err(error)) = &scan.result {
+            return Err(error.clone());
+        }
+        Ok((scan.busy, visible))
+    }
+
     #[cfg(debug_assertions)]
     pub(crate) fn is_workspace_fixture(&self, id: u64) -> bool {
         self.devices_ui
@@ -1412,20 +1534,65 @@ impl Network {
                 .as_ref()
                 .map(|l| l.read(cx).delegate().0.len())
                 .unwrap_or(0);
+            let default_seconds = if self.default_scan_seconds == 0 {
+                10
+            } else {
+                self.default_scan_seconds
+            };
+            let seconds = if self.scan.busy {
+                self.scan.seconds
+            } else {
+                self.scan_seconds.unwrap_or(default_seconds).clamp(1, 60)
+            };
+            let unit = if en { "s" } else { "秒" };
+            let duration = crate::pages::choice::select_at_height(
+                control::FORM,
+                "ble-scan-seconds",
+                w("扫描时长", "Scan duration"),
+                w("扫描时长", "Scan duration"),
+                Some(seconds),
+                (1u16..=60).map(|n| (n, format!("{n} {unit}"))).collect(),
+                |app, n, _, cx| {
+                    if let Some(net) = app.devices_ui.network.as_mut().filter(|net| !net.scan.busy)
+                    {
+                        net.scan_seconds = Some(n);
+                        cx.notify();
+                    }
+                },
+                cx,
+            )
+            .w(px(BLE_SCAN_INPUT_WIDTH));
             page = page.child(
-                line().flex_shrink_0().child(
-                    crate::ui::regular_button(Button::new("ble-scan"))
-                        .label(if busy {
-                            w("扫描中…", "Scanning…")
-                        } else {
-                            w("扫描设备", "Scan devices")
-                        })
-                        .disabled(
-                            busy || (cfg!(debug_assertions)
-                                && std::env::args().any(|s| s == "--ble-list-demo")),
-                        )
-                        .on_click(cx.listener(|app, _, _, cx| app.start_scan(cx))),
-                ),
+                line()
+                    .flex_shrink_0()
+                    .child(if self.scan.busy {
+                        div()
+                            .w(px(BLE_SCAN_INPUT_WIDTH))
+                            .h(px(control::FORM))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(rgb(t.ink_muted))
+                            .child(format!("{seconds} {unit}"))
+                            .into_any_element()
+                    } else {
+                        duration.into_any_element()
+                    })
+                    .child(
+                        crate::ui::regular_button(Button::new("ble-scan"))
+                            .label(if self.scan.busy {
+                                w("停止扫描", "Stop scan")
+                            } else {
+                                w("扫描设备", "Scan devices")
+                            })
+                            .disabled(
+                                self.busy.contains(&route)
+                                    || (self.scan.busy && self.scan.cancel.is_none())
+                                    || (cfg!(debug_assertions)
+                                        && std::env::args().any(|s| s == "--ble-list-demo")),
+                            )
+                            .on_click(cx.listener(|app, _, _, cx| app.start_scan(cx))),
+                    ),
             );
             if let Some(list) = &self.scan.list {
                 rows = rows.child(List::new(list).size_full());

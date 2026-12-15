@@ -1408,6 +1408,34 @@ pub fn run() {
                     return;
                 }
                 if live_smoke {
+                    if std::env::var_os("JANUS_SMOKE_BLE_SCAN").is_some() {
+                        cx.update(|cx| handle.update(cx, |_, window, cx| {
+                            app.update(cx, |model, cx| { model.goto(Route::Ble); cx.notify(); });
+                            window.refresh();
+                            window.draw(cx).clear(cx);
+                            app.update(cx, |model, cx| model.smoke_start_ble_scan(cx));
+                        }).expect("open BLE scan workspace"));
+                        let started = Instant::now();
+                        let mut first = None;
+                        loop {
+                            cx.background_executor().timer(Duration::from_millis(35)).await;
+                            let (running, count) = cx.update(|cx| handle.update(cx, |_, window, cx| {
+                                window.refresh();
+                                window.draw(cx).clear(cx);
+                                app.read(cx).smoke_ble_scan_state(cx).expect("native BLE scan")
+                            }).expect("draw BLE device list"));
+                            if running && count > 0 {
+                                first.get_or_insert(started.elapsed());
+                            }
+                            if !running {
+                                let first = first.expect("BLE device list must populate before scan completes");
+                                eprintln!("JANUS_BLE_SCAN_OK first_ms={} finished_ms={} count={count}",
+                                    first.as_millis(), started.elapsed().as_millis());
+                                break;
+                            }
+                            assert!(started.elapsed() < Duration::from_secs(18), "BLE scan timed out");
+                        }
+                    }
                     if let Some(path) = std::env::var_os("JANUS_SMOKE_CSV") {
                         let path = std::path::PathBuf::from(path);
                         let mut first = None;

@@ -11,61 +11,235 @@ pub struct ScanDevice {
     pub rssi: Option<i16>,
 }
 
-/// Scan in the background and deliver the de-duplicated devices once complete.
-/// This only listens for advertisements; it never connects to a device.
+/// A bounded, incremental scan result. Finished always carries the final
+/// de-duplicated set so a slow receiver need not see every intermediate snapshot.
+#[cfg(feature = "ble-native")]
+#[derive(Debug)]
+pub enum BleScanUpdate {
+    Devices(Vec<ScanDevice>),
+    Finished(Result<Vec<ScanDevice>, String>),
+}
+
+/// Stopping or dropping this handle releases the watcher. This never connects
+/// to a peripheral, including when the scan finds a known device.
+#[cfg(feature = "ble-native")]
+pub struct BleScanCancel(tokio::sync::oneshot::Sender<()>);
+
+#[cfg(feature = "ble-native")]
+impl BleScanCancel {
+    pub fn cancel(self) {
+        let _ = self.0.send(());
+    }
+}
+
+#[cfg(feature = "ble-native")]
+pub fn scan_ble_stream(
+    duration: Duration,
+) -> Result<(flume::Receiver<BleScanUpdate>, BleScanCancel), String> {
+    // At most one queued preview plus one reserved terminal slot.
+    let (sender, receiver) = flume::bounded(2);
+    let (cancel, stop) = tokio::sync::oneshot::channel();
+    spawn_scan(move || {
+        let result = native_scan(duration, stop, Some(&sender));
+        // A final slot is reserved even if the UI has stopped polling.
+        let _ = sender.try_send(BleScanUpdate::Finished(result));
+    })?;
+    Ok((receiver, BleScanCancel(cancel)))
+}
+
+/// Compatibility for acceptance tools that only want the final scan snapshot.
 #[cfg(feature = "ble-native")]
 pub fn scan_ble(
     duration: Duration,
 ) -> Result<flume::Receiver<Result<Vec<ScanDevice>, String>>, String> {
     let (sender, receiver) = flume::bounded(1);
+    let (keep, stop) = tokio::sync::oneshot::channel();
+    spawn_scan(move || {
+        let result = native_scan(duration, stop, None);
+        drop(keep);
+        let _ = sender.send(result);
+    })?;
+    Ok(receiver)
+}
+
+#[cfg(feature = "ble-native")]
+fn spawn_scan(run: impl FnOnce() + Send + 'static) -> Result<(), String> {
     std::thread::Builder::new()
         .name("janus-ble-scan".into())
-        .spawn(move || {
-            let result = tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .build()
-                .map_err(|error| error.to_string())
-                .and_then(|runtime| {
-                    runtime.block_on(async move {
-                        let backend = tokio::time::timeout(
-                            Duration::from_secs(5),
-                            janus_transports::ble::NativeBle::new(),
-                        )
-                        .await
-                        .map_err(|_| "BLE adapter initialization timed out".to_string())?
-                        .map_err(|error| error.to_string())?;
-                        let mut devices = HashMap::new();
-                        let (_keep_scan_alive, stop) = tokio::sync::oneshot::channel();
-                        janus_transports::ble::scan(&backend, duration, stop, |advertisement| {
-                            let id = advertisement.id;
-                            let entry = devices.entry(id.clone()).or_insert(ScanDevice {
-                                #[cfg(windows)]
-                                mac: windows_remote_mac(&id.to_string()),
-                                #[cfg(not(windows))]
-                                mac: None,
-                                native_id: id,
-                                name: None,
-                                rssi: None,
-                            });
-                            if let Some(name) = advertisement.name.filter(|s| !s.trim().is_empty())
-                            {
-                                entry.name = Some(name);
-                            }
-                            if advertisement.rssi.is_some() {
-                                entry.rssi = advertisement.rssi;
-                            }
-                        })
-                        .await
-                        .map_err(|error| error.to_string())?;
-                        let mut devices: Vec<_> = devices.into_values().collect();
-                        devices.sort_by(|a, b| b.rssi.cmp(&a.rssi).then_with(|| a.mac.cmp(&b.mac)));
-                        Ok(devices)
-                    })
-                });
-            let _ = sender.send(result);
+        .spawn(run)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(feature = "ble-native")]
+#[derive(Default)]
+struct Observed {
+    devices: HashMap<crate::ble::NativeDeviceId, ScanDevice>,
+    dirty: bool,
+}
+
+#[cfg(feature = "ble-native")]
+impl Observed {
+    fn observe(&mut self, advertisement: crate::ble::Advertisement<crate::ble::NativeDeviceId>) {
+        use std::collections::hash_map::Entry;
+        const DEVICE_LIMIT: usize = 512;
+        let admits = self.devices.len() < DEVICE_LIMIT;
+        let id = advertisement.id;
+        let entry = match self.devices.entry(id.clone()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) if admits => {
+                self.dirty = true;
+                entry.insert(ScanDevice {
+                    #[cfg(windows)]
+                    mac: windows_remote_mac(&id.to_string()),
+                    #[cfg(not(windows))]
+                    mac: None,
+                    native_id: id,
+                    name: None,
+                    rssi: None,
+                })
+            }
+            Entry::Vacant(_) => return,
+        };
+        if let Some(name) = advertisement.name.filter(|name| !name.trim().is_empty())
+            && entry.name.as_ref() != Some(&name)
+        {
+            entry.name = Some(name);
+            self.dirty = true;
+        }
+        if let Some(rssi) = advertisement.rssi
+            && entry.rssi != Some(rssi)
+        {
+            entry.rssi = Some(rssi);
+            self.dirty = true;
+        }
+    }
+
+    fn snapshot(&self) -> Vec<ScanDevice> {
+        let mut rows = self.devices.values().cloned().collect::<Vec<_>>();
+        rows.sort_by(|a, b| {
+            b.rssi
+                .cmp(&a.rssi)
+                .then_with(|| a.mac.cmp(&b.mac))
+                .then_with(|| a.native_id.to_string().cmp(&b.native_id.to_string()))
+        });
+        rows
+    }
+}
+
+#[cfg(feature = "ble-native")]
+async fn publish_while<T>(
+    scan: impl std::future::Future<Output = T>,
+    mut publish: impl FnMut(),
+) -> T {
+    let cadence = Duration::from_millis(125);
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + cadence, cadence);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tokio::pin!(scan);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut scan => return result,
+            _ = tick.tick() => publish(),
+        }
+    }
+}
+
+#[cfg(feature = "ble-native")]
+fn native_scan(
+    duration: Duration,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+    updates: Option<&flume::Sender<BleScanUpdate>>,
+) -> Result<Vec<ScanDevice>, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .map_err(|error| error.to_string())?
+        .block_on(async move {
+            let backend = tokio::select! {
+                biased;
+                _ = &mut stop => return Ok(Vec::new()),
+                backend = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    janus_transports::ble::NativeBle::new(),
+                ) => backend
+                    .map_err(|_| "BLE adapter initialization timed out".to_string())?
+                    .map_err(|error| error.to_string())?,
+            };
+            let seen = std::cell::RefCell::new(Observed::default());
+            let scan = janus_transports::ble::scan(&backend, duration, stop, |advertisement| {
+                seen.borrow_mut().observe(advertisement)
+            });
+            if let Some(sender) = updates {
+                publish_while(scan, || {
+                    let mut seen = seen.borrow_mut();
+                    if seen.dirty
+                        && sender.is_empty()
+                        && sender
+                            .try_send(BleScanUpdate::Devices(seen.snapshot()))
+                            .is_ok()
+                    {
+                        seen.dirty = false;
+                    }
+                })
+                .await
+            } else {
+                scan.await
+            }
+            .map_err(|error| error.to_string())?;
+            Ok(seen.into_inner().snapshot())
         })
-        .map_err(|error| error.to_string())?;
-    Ok(receiver)
+}
+
+#[cfg(all(test, feature = "ble-native"))]
+#[tokio::test]
+async fn update_is_published_before_scan_finishes() {
+    let (seen, ready) = tokio::sync::oneshot::channel::<()>();
+    let mut seen = Some(seen);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let scan = publish_while(async { stopped.await.unwrap() }, || {
+        if let Some(seen) = seen.take() {
+            seen.send(()).unwrap();
+        }
+    });
+    tokio::pin!(scan);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::select! {
+            _ = &mut scan => panic!("scan completed before the first incremental update"),
+            result = ready => result.unwrap(),
+        }
+        stop.send(()).unwrap();
+        scan.await;
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(all(test, feature = "ble-native"))]
+#[test]
+#[ignore = "requires a local BLE adapter and nearby advertisements; scan only"]
+fn native_scan_publishes_updates_before_the_deadline() {
+    let start = std::time::Instant::now();
+    let (updates, _cancel) = scan_ble_stream(Duration::from_secs(10)).unwrap();
+    let mut first = None;
+    let mut batches = 0;
+    let (count, elapsed) = loop {
+        let remaining = Duration::from_secs(18).saturating_sub(start.elapsed());
+        match updates.recv_timeout(remaining).unwrap() {
+            BleScanUpdate::Devices(rows) => {
+                if !rows.is_empty() {
+                    first.get_or_insert(start.elapsed());
+                    batches += 1;
+                }
+            }
+            BleScanUpdate::Finished(result) => break (result.unwrap().len(), start.elapsed()),
+        }
+    };
+    println!(
+        "BLE streaming: first={first:?}, batches={batches}, devices={count}, finished={elapsed:?}"
+    );
+    assert!(first.is_some_and(|first| first < elapsed && first < Duration::from_secs(10)));
+    assert!(count > 0);
 }
 
 #[cfg(test)]
