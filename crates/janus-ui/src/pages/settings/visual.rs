@@ -1123,6 +1123,41 @@ pub(super) fn language(v: &Values, t: Tokens, locale: &'static str, cx: &mut Cx<
         .child(caption(w("日期与时间", "Date and time")))
         .child(date)
 }
+// Like Arke's expander, the entire header is a single focusable button.
+fn about_expander(
+    t: Tokens,
+    id: &'static str,
+    icon: IconId,
+    title: &'static str,
+    expanded: bool,
+) -> Button {
+    regular_button(Button::new(id))
+        .ghost()
+        .w_full()
+        .min_h(px(
+            metrics::FIELD_CONTENT + 2. * t.density.padding(metrics::FIELD_PAD)
+        ))
+        .cursor_pointer()
+        .accessibility_label(title)
+        .aria_expanded(expanded)
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(space::SM))
+                .child(copy(&t, icon, title, ""))
+                .child(div().flex_none().child(glyph(
+                    if expanded {
+                        IconId::Expand
+                    } else {
+                        IconId::Right
+                    },
+                    t.ink_muted,
+                ))),
+        )
+}
+
 #[inline(never)]
 pub(super) fn about(
     p: &Preferences,
@@ -1211,32 +1246,19 @@ pub(super) fn about(
                 .child(note(&t, crate::components::app_icon::TABLER_LICENSE)),
         );
     }
-    let info = group(&t).child(field(
-        &t,
-        IconId::Export,
-        w("更新", "Updates"),
-        w(
-            "版本检查与更新说明",
-            "Version checks and release information",
-        ),
-        div()
-            .flex()
-            .items_center()
-            .children((!p.update_info).then(|| glyph(IconId::Expand, t.ink)))
-            .child(
-                regular_button(Button::new("update-details"))
-                    .ghost()
-                    .label(if p.update_info {
-                        w("收起", "Hide")
-                    } else {
-                        w("查看说明", "Details")
-                    })
-                    .on_click(cx.listener(|app, _, _, cx| {
-                        app.preferences.update_info = !app.preferences.update_info;
-                        cx.notify()
-                    })),
-            ),
-    ));
+    let info = group(&t).child(
+        about_expander(
+            t,
+            "update-details",
+            IconId::Export,
+            w("更新", "Updates"),
+            p.update_info,
+        )
+        .on_click(cx.listener(|app, _, _, cx| {
+            app.preferences.update_info = !app.preferences.update_info;
+            cx.notify()
+        })),
+    );
     let info = if p.update_info {
         info.child(
             note(
@@ -1268,37 +1290,22 @@ pub(super) fn about(
                     cx.notify()
                 })),
         ))
-        .child(field(
-            &t,
-            IconId::Info,
-            w("反馈问题", "Feedback"),
-            w(
-                "先查看摘要，再手动复制。",
-                "Preview diagnostics before copying.",
-            ),
-            div()
-                .flex()
-                .items_center()
-                .children((!p.summary).then(|| glyph(IconId::Expand, t.ink)))
-                .child(
-                    regular_button(Button::new("diagnostics"))
-                        .track_focus(&focus)
-                        .aria_expanded(p.summary)
-                        .label(if p.summary {
-                            w("收起", "Hide")
-                        } else {
-                            w("诊断摘要", "Diagnostics")
-                        })
-                        .ghost()
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            app.preferences.toggle_diagnostics();
-                            // Preserve the same disclosure target across Hide/Show;
-                            // Tab reaches Copy next, without activating it.
-                            window.focus(&focus, cx);
-                            cx.notify()
-                        })),
-                ),
-        ));
+        .child(
+            about_expander(
+                t,
+                "diagnostics",
+                IconId::Info,
+                w("反馈问题", "Feedback"),
+                p.summary,
+            )
+            .track_focus(&focus)
+            .on_click(cx.listener(move |app, _, window, cx| {
+                app.preferences.toggle_diagnostics();
+                // The header stays focused; copying is a separate action.
+                window.focus(&focus, cx);
+                cx.notify()
+            })),
+        );
     (
         result.child(caption(w("更新与帮助", "Updates and help"))),
         info,
