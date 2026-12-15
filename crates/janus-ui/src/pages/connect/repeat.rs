@@ -1,5 +1,6 @@
 //! Session-owned repeat tool, driven by the app's 100 ms event pump.
 use super::*;
+use crate::Route;
 use gpui_kit::component::input::NumberInput;
 
 const INTERVAL_WIDTH: f32 = 104.;
@@ -262,6 +263,35 @@ impl DeviceWorkspace {
 }
 
 impl JanusApp {
+    /// Hidden native Mock smoke: navigating away must not retarget or stop a run.
+    pub(crate) fn smoke_repeat_navigation(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
+        self.goto(Route::Uart);
+        assert!(self.devices_ui.smoke_open_session("uart", window, cx));
+        let id = self.devices_ui.active_tab("uart").unwrap();
+        let start = Instant::now();
+        let fields = self.devices_ui.fields.get_mut(&id).unwrap();
+        let session = &self.devices_ui.mock.sessions[&id];
+        let before = session.tx;
+        fields.draft.update(cx, |input, cx| {
+            input.set_value("fixture", window, cx);
+        });
+        fields.repeat = Run::start(session, "fixture", "100", start);
+        assert!(fields.repeat.is_some());
+        self.devices_ui.select_tab("uart", None);
+        self.goto(Route::Home);
+        self.devices_ui
+            .poll_repeats(start + Duration::from_millis(100), cx);
+        assert!(self.devices_ui.mock.sessions[&id].tx > before);
+        assert!(self.devices_ui.fields[&id].repeat.is_some());
+        self.goto(Route::Uart);
+        self.devices_ui.select_tab("uart", Some(id));
+        let next = self.devices_ui.mock.sessions[&id].tx;
+        self.devices_ui
+            .poll_repeats(start + Duration::from_millis(200), cx);
+        assert!(self.devices_ui.mock.sessions[&id].tx > next);
+        self.devices_ui.fields.get_mut(&id).unwrap().repeat = None;
+    }
+
     pub(super) fn live_repeat_action(
         &mut self,
         id: u64,
@@ -313,32 +343,23 @@ impl JanusApp {
     }
 
     pub(crate) fn poll_live_repeats(&mut self, cx: &Cx<'_>) -> bool {
-        let kind = self.route.key();
         let ui = &mut self.devices_ui;
-        let active = ui.active_tab(kind);
         let now = Instant::now();
         let mut changed = false;
         for (&id, f) in &mut ui.fields {
             let Some(run) = &mut f.repeat else { continue };
-            let valid = !self.searching
-                && !self.record_picker
-                && active == Some(id)
-                && (kind != "uart" || self.live_tab == Some(id))
-                && !f.draft.read(cx).is_composing()
-                && ui
-                    .mock
-                    .sessions
-                    .get_mut(&id)
-                    .filter(|s| s.kind == kind)
-                    .is_some_and(|s| {
-                        run.poll_live(
-                            s,
-                            &f.draft.read(cx).value(),
-                            &f.config.read(cx).value(),
-                            now,
-                            &mut self.service,
-                        )
-                    });
+            // Navigation only changes what is displayed. A run remains bound to
+            // its original session, epoch, target and payload.
+            let valid = !f.draft.read(cx).is_composing()
+                && ui.mock.sessions.get_mut(&id).is_some_and(|s| {
+                    run.poll_live(
+                        s,
+                        &f.draft.read(cx).value(),
+                        &f.config.read(cx).value(),
+                        now,
+                        &mut self.service,
+                    )
+                });
             if !valid {
                 f.repeat = None;
                 changed = true;
@@ -349,28 +370,16 @@ impl JanusApp {
 }
 
 impl DeviceWorkspace {
-    pub(crate) fn stop_repeats(&mut self) {
-        for f in self.fields.values_mut() {
-            f.repeat = None;
-        }
-    }
-    pub(super) fn poll_repeats(
-        &mut self,
-        visible: Option<&str>,
-        now: Instant,
-        cx: &Cx<'_>,
-    ) -> bool {
-        let active = visible.and_then(|k| self.active_tab(k));
+    pub(super) fn poll_repeats(&mut self, now: Instant, cx: &Cx<'_>) -> bool {
         let mut changed = false;
         for (&id, f) in &mut self.fields {
             let Some(run) = &mut f.repeat else { continue };
             changed |= now >= run.due;
-            if active != Some(id)
-                || !self
-                    .mock
-                    .sessions
-                    .get_mut(&id)
-                    .is_some_and(|s| run.poll(s, &f.draft.read(cx).value(), now, self.mock.time))
+            if !self
+                .mock
+                .sessions
+                .get_mut(&id)
+                .is_some_and(|s| run.poll(s, &f.draft.read(cx).value(), now, self.mock.time))
             {
                 f.repeat = None;
                 changed = true;

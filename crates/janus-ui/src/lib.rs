@@ -247,11 +247,7 @@ impl JanusApp {
                     view.status_second = second;
                     if view.drain_events()
                         | (!view.is_mock() && view.poll_live_repeats(cx))
-                        | (view.is_mock()
-                            && view.devices_ui.tick(
-                                (!view.searching && !view.record_picker).then(|| view.route.key()),
-                                cx,
-                            ))
+                        | (view.is_mock() && view.devices_ui.tick(cx))
                         | show_clock
                     {
                         cx.notify();
@@ -787,7 +783,6 @@ impl JanusApp {
         self.record_picker = false;
         if self.route != route {
             runtime_log::emit(runtime_log::Event::Navigate(route));
-            self.devices_ui.stop_repeats();
             if self.route == Route::Plot {
                 self.plot_workspace.dismiss_import();
             }
@@ -1697,6 +1692,10 @@ pub fn run() {
                             }
                         }
                         assert_eq!(draws, 78);
+                        handle.update(cx, |_, window, cx| {
+                            app.update(cx, |model, cx| model.smoke_repeat_navigation(window, cx));
+                        }).expect("repeat continues across navigation");
+                        eprintln!("JANUS_REPEAT_NAVIGATION_OK");
                         handle.update(cx,|_,window,cx|state::keyboard_smoke::exercise(&app,window,cx)).expect("hidden keyboard exercises");
                         draws
                     });

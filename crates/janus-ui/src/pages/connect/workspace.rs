@@ -428,9 +428,6 @@ impl DeviceWorkspace {
     }
     pub fn select_tab(&mut self, kind: &str, id: Option<u64>) {
         if id.is_none_or(|id| self.mock.sessions.get(&id).is_some_and(|s| s.kind == kind)) {
-            if self.active_tab(kind) != id {
-                self.stop_repeats();
-            }
             self.mock.land.entry(kind.into()).or_default().active = id
         }
     }
@@ -557,7 +554,7 @@ impl DeviceWorkspace {
             s.recording.summary(en)
         )
     }
-    pub(crate) fn tick(&mut self, visible: Option<&str>, cx: &Cx<'_>) -> bool {
+    pub(crate) fn tick(&mut self, cx: &Cx<'_>) -> bool {
         let now = Instant::now();
         let mut changed = false;
         self.requests.retain(|&kind, (id, due, defaults)| {
@@ -588,7 +585,7 @@ impl DeviceWorkspace {
                 changed |= before != (s.seq, s.recording.phase)
             }
         }
-        changed | self.poll_repeats(visible, now, cx)
+        changed | self.poll_repeats(now, cx)
     }
     fn begin(
         &mut self,

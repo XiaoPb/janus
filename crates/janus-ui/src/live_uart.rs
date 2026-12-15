@@ -105,9 +105,6 @@ impl JanusApp {
             };
             self.active_port = params.port_name.clone();
         }
-        if self.live_tab != id {
-            self.devices_ui.stop_repeats();
-        }
         self.live_tab = id;
         self.terminal_input_error = None;
         self.terminal_scroll.scroll_to_bottom();
