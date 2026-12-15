@@ -35,6 +35,31 @@ pub(crate) fn initial_search(app: &Entity<JanusApp>, window: &mut Window, cx: &m
     eprintln!("JANUS_KEYBOARD startup_search=ok unfocused_search=ok");
 }
 
+pub(crate) fn search_header(app: &Entity<JanusApp>, window: &mut Window, cx: &mut App) {
+    for compact in [false, true] {
+        app.update(cx, |m, cx| {
+            m.rail.compact = compact;
+            cx.notify();
+        });
+        draw(window, cx);
+        let m = app.read(cx);
+        let probe = m.layout_probe.as_ref().expect("search layout probe");
+        probe.check_search_trigger(window);
+        probe.check_toggle(window, m.rail.width(), compact);
+        press(window, cx, "ctrl-k");
+        draw(window, cx);
+        assert!(app.read(cx).searching);
+        app.read(cx)
+            .layout_probe
+            .as_ref()
+            .unwrap()
+            .check_search_center(window);
+        press(window, cx, "escape");
+        assert!(!app.read(cx).searching);
+    }
+    eprintln!("JANUS_SEARCH_HEADER_OK expanded/compact");
+}
+
 pub(crate) fn exercise(app: &Entity<JanusApp>, window: &mut Window, cx: &mut App) {
     assert!(app.read(cx).is_mock());
 

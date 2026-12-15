@@ -16,10 +16,11 @@ pub(crate) enum Part {
     Toggle,
     Search,
     SearchDialog,
+    CaptionActions,
 }
 
 #[derive(Clone)]
-pub(crate) struct LayoutProbe(Rc<RefCell<[Option<Bounds<Pixels>>; 10]>>, pub (f32, f32));
+pub(crate) struct LayoutProbe(Rc<RefCell<[Option<Bounds<Pixels>>; 11]>>, pub (f32, f32));
 
 impl LayoutProbe {
     pub fn new(width: f32, height: f32) -> Self {
@@ -71,6 +72,15 @@ impl LayoutProbe {
                 "width {expected}, toggle right {right}, gutter {gutter}"
             );
         }
+    }
+    pub(crate) fn check_search_trigger(&self, window: &Window) {
+        let b = self.0.borrow();
+        let search = b[Part::Search as usize].expect("missing search trigger");
+        let shell = b[Part::Shell as usize].expect("missing shell bounds");
+        let right = b[Part::CaptionActions as usize].expect("missing caption actions");
+        assert!(search.right() <= right.left());
+        let error = f32::from((search.center().x - shell.center().x).abs()) * window.scale_factor();
+        assert!(error <= 1.01, "search trigger center error: {error}px");
     }
     pub(crate) fn check_search_center(&self, window: &Window) {
         let bounds = self.0.borrow();
@@ -170,6 +180,17 @@ pub(crate) fn observe_pair(probe: Option<&LayoutProbe>, first: Part, second: Par
         let mut bounds = probe.0.borrow_mut();
         bounds[first as usize] = children.first().copied();
         bounds[second as usize] = children.get(1).copied();
+    })
+}
+
+pub(crate) fn observe_header(probe: Option<&LayoutProbe>) -> Div {
+    let Some(probe) = probe.cloned() else {
+        return gpui_kit::div();
+    };
+    gpui_kit::div().on_children_prepainted(move |children, _, _| {
+        let mut bounds = probe.0.borrow_mut();
+        bounds[Part::Search as usize] = children.get(1).copied();
+        bounds[Part::CaptionActions as usize] = children.get(2).copied();
     })
 }
 

@@ -1,5 +1,5 @@
 //! The entire first row is a native caption except for its controls.
-use crate::state::layout::{Part, observed};
+use crate::state::layout::{Part, observe_header, observed};
 use crate::{
     JanusApp, Route,
     components::{
@@ -83,13 +83,16 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
     let en = app.language == Language::English;
     let word = move |cn: &'static str, eng: &'static str| if en { eng } else { cn };
     let locked = app.shell_locked();
-    let detailed = !compact
-        && app
-            .layout_probe
-            .as_ref()
-            .map_or_else(|| f32::from(window.viewport_size().width), |p| p.1.0)
-            - caption_width
-            > 670.;
+    let width = app
+        .layout_probe
+        .as_ref()
+        .map_or_else(|| f32::from(window.viewport_size().width), |p| p.1.0);
+    let (detailed, search_width, search_left) = search_geometry(width, caption_width, compact);
+    let menu_width = if detailed {
+        shell::CAPTION_MENU_WIDE
+    } else {
+        shell::CAPTION_MENU_TIGHT
+    };
     let toggle = || {
         control(
             "rail-toggle",
@@ -180,15 +183,15 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             )
             .child(toggle());
     }
-    let spacer = || div().flex_1().h_full();
     let menu_button = |id: &'static str, label: String, glyph| {
         Button::new(id)
             .ghost()
+            .w(px(menu_width))
             .accessibility_label(label.clone())
             .tooltip(label.clone())
             .disabled(locked)
             .child(Icon::new(glyph).size(px(shell::CAPTION_ICON)))
-            .children(detailed.then(|| div().child(label)))
+            .children(detailed.then(|| div().min_w_0().truncate().child(label)))
             .children(detailed.then(|| Icon::new(IconId::Expand).size(px(shell::CAPTION_CARET))))
     };
     let lang_view = cx.entity().downgrade();
@@ -244,7 +247,8 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
     // GPUI picks the first registered control in the mouse hit chain. Occlude
     // the caption under each button (including menu triggers), not under the
     // brand or spacers. A closing modal must not expose a drag target either.
-    let row = observed(app.layout_probe.as_ref(), div(), 2, Part::Search)
+    let row = observe_header(app.layout_probe.as_ref())
+        .relative()
         .w_full()
         .h(px(TITLE_ROW))
         .flex()
@@ -253,13 +257,12 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             row.window_control_area(WindowControlArea::Drag)
         })
         .child(brand)
-        .child(spacer())
         .child(
             control(
                 "search",
                 word("搜索页面", "Find module").into(),
                 IconId::Search,
-                detailed,
+                search_width == shell::SEARCH_WIDE_WIDTH,
                 app.searching,
                 t,
                 cx.listener(|this, _, window, cx| this.toggle_search(window, cx)),
@@ -268,42 +271,47 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             .occlude()
             .bg(rgb(t.background))
             .text_color(rgb(t.ink_muted))
-            .w(px(if detailed {
-                shell::SEARCH_WIDE_WIDTH
-            } else {
-                shell::SEARCH_TIGHT_WIDTH
-            }))
+            .absolute()
+            .left(px(search_left))
+            .top(px((TITLE_ROW - TAB_HEIGHT) / 2.))
+            .w(px(search_width))
             .aria_keyshortcuts("Control+K"),
         )
-        .children(detailed.then(spacer))
-        .child(div().occlude().child(lang_menu))
-        .child(div().occlude().child(theme_menu))
-        .child(controls(
-            "window-min",
-            word("最小化", "Minimize"),
-            IconId::WindowMinimize,
-            WindowControlArea::Min,
-        ))
-        .child(controls(
-            "window-max",
-            if maximized {
-                word("还原", "Restore")
-            } else {
-                word("最大化", "Maximize")
-            },
-            if maximized {
-                IconId::WindowRestore
-            } else {
-                IconId::WindowMaximize
-            },
-            WindowControlArea::Max,
-        ))
-        .child(controls(
-            "window-close",
-            word("关闭", "Close"),
-            IconId::Close,
-            WindowControlArea::Close,
-        ));
+        .child(
+            div()
+                .ml_auto()
+                .flex()
+                .items_center()
+                .h_full()
+                .child(div().occlude().w(px(menu_width)).child(lang_menu))
+                .child(div().occlude().w(px(menu_width)).child(theme_menu))
+                .child(controls(
+                    "window-min",
+                    word("最小化", "Minimize"),
+                    IconId::WindowMinimize,
+                    WindowControlArea::Min,
+                ))
+                .child(controls(
+                    "window-max",
+                    if maximized {
+                        word("还原", "Restore")
+                    } else {
+                        word("最大化", "Maximize")
+                    },
+                    if maximized {
+                        IconId::WindowRestore
+                    } else {
+                        IconId::WindowMaximize
+                    },
+                    WindowControlArea::Max,
+                ))
+                .child(controls(
+                    "window-close",
+                    word("关闭", "Close"),
+                    IconId::Close,
+                    WindowControlArea::Close,
+                )),
+        );
 
     let tabs = app.tabs();
     let route = app.route;
@@ -510,6 +518,30 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             .child(div().absolute().inset_0().occlude());
     }
     body.into_any_element()
+}
+
+// Anchor the search to the whole client area. Reserve only enough room for
+// the independent caption groups; shrink to icon form before clamping.
+fn search_geometry(width: f32, brand: f32, compact: bool) -> (bool, f32, f32) {
+    let right = |menu| 2. * menu + 3. * shell::CAPTION_BUTTON_WIDTH + space::SM;
+    let left = brand + space::SM;
+    let detailed = !compact
+        && (width - shell::SEARCH_WIDE_WIDTH) / 2. >= left.max(right(shell::CAPTION_MENU_WIDE));
+    let reserved = right(if detailed {
+        shell::CAPTION_MENU_WIDE
+    } else {
+        shell::CAPTION_MENU_TIGHT
+    });
+    let size = if !compact && (width - shell::SEARCH_WIDE_WIDTH) / 2. >= left.max(reserved) {
+        shell::SEARCH_WIDE_WIDTH
+    } else {
+        shell::SEARCH_TIGHT_WIDTH
+    };
+    let safe_right = (width - reserved - size).max(0.);
+    let x = ((width - size) / 2.)
+        .max(left.min(safe_right))
+        .min(safe_right);
+    (detailed, size, x)
 }
 
 fn module_tab_width(english: bool) -> f32 {

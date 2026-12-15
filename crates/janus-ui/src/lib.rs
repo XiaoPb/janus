@@ -1618,6 +1618,7 @@ pub fn run() {
                         app.update(cx,|m,_|m.layout_probe=Some(probe.clone()));
                         if focused_smoke {
                             handle.update(cx, |_, window, cx| {
+                                state::keyboard_smoke::search_header(&app, window, cx);
                                 pages::connect::DeviceWorkspace::smoke_toolbar(&app, window, cx);
                             }).expect("hidden terminal toolbar");
                             return 0;
