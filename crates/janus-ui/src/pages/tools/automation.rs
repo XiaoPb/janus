@@ -392,6 +392,13 @@ impl Workspace {
     }
     fn refresh_catalog(&mut self, section: usize) {
         self.catalog[section] = files(self.file.as_deref(), section);
+        if let Some(slot) = self.local_files.get_mut(section)
+            && slot
+                .as_ref()
+                .is_some_and(|(token, _)| !self.catalog[section].contains(token))
+        {
+            *slot = None;
+        }
     }
     fn refresh_saved_library(&mut self) {
         let Some(result) = saved_library(self.file.as_deref()) else {
@@ -1298,7 +1305,6 @@ fn directory(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
                 .map(|(i, x)| (4, i, "", x.name.as_str())),
         );
     let section = ws.section;
-    let browsing_local = local.is_some();
     for (kind, i, g, name) in entries {
         let caption = if g.is_empty() {
             name.to_owned()
@@ -1313,6 +1319,8 @@ fn directory(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
         {
             continue;
         }
+        let browsing_local = local.is_some();
+        let expected_file = local.map(|(file, _)| file.clone());
         let title = div().flex_1().min_w(px(MS)).max_w_full().child(
             regular_button(Button::new(format!("auto-item-{kind}-{i}")))
                 .outline()
@@ -1324,15 +1332,29 @@ fn directory(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
                     let ws = app.toolbox.automation.as_mut().unwrap();
                     ws.preview = None;
                     ws.notice = None;
-                    if browsing_local {
+                    if let Some(expected) = &expected_file {
                         if ws.has_draft(cx) {
                             ws.notice = Some(("请先保存草稿", "Save the draft first"));
                             cx.notify();
                             return;
                         }
-                        if let Some((_, lib)) = ws.local_files[section].clone() {
+                        if !ws.local_files[section]
+                            .as_ref()
+                            .is_some_and(|(actual, _)| actual == expected)
+                        {
+                            return;
+                        }
+                        let library = ws
+                            .file
+                            .as_deref()
+                            .and_then(|root| load_local_file(root, section, expected).ok());
+                        if let Some(lib) = library {
                             ws.load_from_library(kind, i, &lib, true, w, cx);
                             ws.dirty = true;
+                        } else {
+                            ws.local_files[section] = None;
+                            ws.refresh_catalog(section);
+                            ws.notice = Some(("命令库读取失败", "Could not load library"));
                         }
                     } else {
                         ws.load_item(kind, i, w, cx);
@@ -2011,6 +2033,32 @@ fn binding_buttons(ws: &Workspace, k: usize, i: usize, en: bool, cx: &mut Ctx<'_
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn refreshed_file_catalog_rejects_the_old_row_token() {
+        use janus_services::automation_plans::Library;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        Library::install_workspace_defaults(root).unwrap();
+        let path = root.join("scripts/commands/commands.json");
+        let token = super::files(Some(root), 1)
+            .into_iter()
+            .find(|file| file.name == "commands.json")
+            .unwrap();
+        assert!(super::load_local_file(root, 1, &token).is_ok());
+        let mut external = super::load_local_file(root, 1, &token).unwrap();
+        external.commands[0].body = "AT+GMR".into();
+        std::fs::write(&path, serde_json::to_vec(&external).unwrap()).unwrap();
+        assert!(!super::files(Some(root), 1).contains(&token));
+        assert!(super::load_local_file(root, 1, &token).is_err());
+        let refreshed = super::files(Some(root), 1)
+            .into_iter()
+            .find(|file| file.name == "commands.json")
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(!super::files(Some(root), 1).contains(&refreshed));
+        assert!(super::load_local_file(root, 1, &refreshed).is_err());
+    }
+
     #[test]
     fn per_mode_file_choices_load_editable_data_without_writing() {
         use janus_services::automation_plans::Library;
