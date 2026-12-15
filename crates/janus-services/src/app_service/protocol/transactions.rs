@@ -512,6 +512,9 @@ impl AppService {
         })
     }
     pub fn submit_typed(&mut self, ticket: TypedPreview) -> Result<RequestId, Error> {
+        if self.automation.active(ticket.session) {
+            return Err(Error::Operation("automation busy".into()));
+        }
         let b = ticket.binding;
         let profile = self.bound_profile(b)?;
         let mut rpc_config_change = None;

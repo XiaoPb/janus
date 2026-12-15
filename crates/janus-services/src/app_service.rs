@@ -358,6 +358,7 @@ pub use network::{NetworkTarget, PreparedNetwork};
 
 /// Coordinates devices, the event bus, settings and the plot cache.
 pub struct AppService {
+    pub(crate) automation: crate::automation::Manager,
     mode: ServiceMode,
     event_bus: EventBus,
     settings: SettingsStore,
@@ -389,6 +390,7 @@ impl AppService {
     pub fn with_mode(mode: ServiceMode) -> Self {
         Self {
             mode,
+            automation: Default::default(),
             event_bus: EventBus::default(),
             settings: SettingsStore::load(),
             devices: DeviceManager::new(),
@@ -626,6 +628,12 @@ impl AppService {
                 {
                     stream.history.transactions.before_external()?;
                 }
+                if self
+                    .session_key(device_id)
+                    .is_some_and(|k| self.automation.exclusive(k))
+                {
+                    return Err(Error::Operation("automation busy".into()));
+                }
                 self.devices.send(device_id, data)
             }
         }
@@ -731,11 +739,22 @@ impl AppService {
         self.devices.capabilities(id)
     }
 
+    pub(crate) fn automation_ready(&self, key: crate::SessionKey) -> bool {
+        #[cfg(feature = "ble-native")]
+        if self.devices.ble_session(key).is_some_and(|s| s.gatt_busy()) {
+            return false;
+        }
+        self.live_session(key)
+            .is_some_and(|s| s.state == crate::TransportState::Open)
+    }
     pub fn send_request(
         &mut self,
         key: crate::SessionKey,
         request: crate::SendRequest,
     ) -> Result<crate::RequestId, Error> {
+        if self.automation.exclusive(key) {
+            return Err(Error::Operation("automation busy".into()));
+        }
         if self.session_key(key.session_id) == Some(key)
             && let Some(Connection::Hardware { stream, .. }) =
                 self.connections.get_mut(&key.session_id)
@@ -786,6 +805,7 @@ impl AppService {
         };
         match event {
             DeviceEvent::Transport(session, sequence, event) => {
+                self.automation.observe(session, sequence, &event);
                 stream.history.transactions.transport(session, &event);
                 if stream.source == "mqtt" {
                     self.mqtt_views.observe(session, sequence, &event);
@@ -900,6 +920,7 @@ impl AppService {
                     // not recursively drain when the last event is a close.
                     writer.stop();
                 }
+                self.automation.disconnected(device_id);
                 self.connections.remove(&device_id);
                 self.event_bus
                     .publish(AppEvent::Disconnected { device_id, reason });

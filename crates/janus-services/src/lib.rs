@@ -3,6 +3,8 @@
 //! [`AppService`] owns live state. [`AppFacade`] exposes isolated protocol previews.
 
 mod app_service;
+pub mod automation;
+pub use janus_tools::automation as automation_plans;
 #[cfg(feature = "ble-native")]
 mod ble_scan;
 mod device_manager;

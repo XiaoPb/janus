@@ -201,6 +201,9 @@ impl AppService {
         protocol: Protocol,
         operation: Option<(ota::Package, ota::UpgradeOptions)>,
     ) -> Result<OtaJob, String> {
+        if self.automation.active(key) {
+            return Err("automation busy".into());
+        }
         if !self.ota_devices(protocol).iter().any(|(k, _)| *k == key) {
             return Err("OTA GATT service unavailable".into());
         }

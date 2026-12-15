@@ -90,6 +90,12 @@ impl Session {
         let address = port.state.lock().address.clone();
         (!address.is_empty()).then_some(address)
     }
+    pub fn gatt_busy(&self) -> bool {
+        self.gatt
+            .as_ref()
+            .and_then(|c| c.lock().port.clone())
+            .is_none_or(|p| p.leased() || p.retired.load(Ordering::Acquire))
+    }
     pub fn lease_gatt(&self) -> Result<GattLease> {
         let port = self
             .gatt
