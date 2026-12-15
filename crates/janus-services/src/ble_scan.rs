@@ -143,6 +143,93 @@ fn resolve_selected(
     Ok(pair)
 }
 
+fn parse_characteristic(input: &str) -> Result<Option<u128>, String> {
+    let raw = input.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let raw = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .unwrap_or(raw);
+    let invalid = "Invalid UUID / 请输入 4、8 或 32 位十六进制 UUID";
+    if raw.len() == 36
+        && !raw.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+    {
+        return Err(invalid.into());
+    }
+    if raw.len() != 36 && !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid.into());
+    }
+    let hex = raw.replace('-', "");
+    let id = u128::from_str_radix(&hex, 16).map_err(|_| invalid)?;
+    match hex.len() {
+        4 | 8 => Ok(Some((id << 96) | 0x1000_8000_0080_5f9b_34fb)),
+        32 => Ok(Some(id)),
+        _ => Err(invalid.into()),
+    }
+}
+
+fn configured_pair(
+    ch: &[crate::ble::Channel],
+    requested: (Option<u128>, Option<u128>),
+) -> Result<(crate::ble::Path, crate::ble::Path, bool), String> {
+    if requested == (None, None) {
+        return resolve_selected(ch);
+    }
+    let (rx, tx) = requested;
+    // Explicit UUIDs identify independent paths. Never guess a service
+    // when more than one compatible endpoint matches either UUID.
+    let explicit = rx.is_some() && tx.is_some();
+    let mut pairs = ch
+        .iter()
+        .filter(|r| r.notify && rx.is_none_or(|v| v == r.path.characteristic))
+        .flat_map(|r| {
+            ch.iter()
+                .filter(move |w| {
+                    (explicit || w.path.service == r.path.service)
+                        && (w.write || w.write_without_response)
+                        && tx.is_none_or(|v| v == w.path.characteristic)
+                })
+                .map(move |w| (r.path, w.path, !w.write))
+        });
+    let pair = pairs
+        .next()
+        .ok_or("No matching Notify/Write pair / 指定 UUID 未匹配可用的收发特征")?;
+    if pairs.next().is_some() {
+        return Err("Ambiguous UUID pair / 收发特征不唯一，请检查 UUID".into());
+    }
+    Ok(pair)
+}
+
+#[test]
+fn configured_uuids_parse_and_normalize() {
+    for raw in [
+        "0003",
+        "0x00000003",
+        "00000003-0000-1000-8000-00805F9B34FB",
+        "0000000300001000800000805f9b34fb",
+    ] {
+        assert_eq!(parse_characteristic(raw), Ok(Some(RX)));
+    }
+    assert_eq!(parse_characteristic(" "), Ok(None));
+    for bad in [
+        "0x",
+        "123",
+        "12-34",
+        "00000003-0000-1000-8000-00805F9B34FZ",
+        "+001",
+    ] {
+        assert!(parse_characteristic(bad).is_err());
+    }
+}
+
 /// Resolves a unique target from the latest complete scan. Call open on a worker.
 pub fn gh3220_target(devices: &[ScanDevice]) -> Option<ScanDevice> {
     let mut hits = devices.iter().filter(|d| d.name.as_deref() == Some(TARGET));
@@ -214,7 +301,8 @@ fn smoke_flags_are_exclusive_and_plot_is_debug_only() {
 
 impl ScanDevice {
     pub fn open_gh3220(self) -> Result<crate::PreparedBle, String> {
-        self.open_checked(false, true).map(|(ready, _, _, _)| ready)
+        self.open_checked(false, true, (None, None))
+            .map(|(ready, _, _, _)| ready)
     }
 
     /// Dedicated acceptance path: refuse a shared or indeterminate connection.
@@ -227,7 +315,19 @@ impl ScanDevice {
     }
 
     pub fn open_selected(self) -> Result<(crate::PreparedBle, u128, u128, bool), String> {
-        self.open_checked(false, false)
+        self.open_checked(false, false, (None, None))
+    }
+
+    /// Empty fields retain automatic discovery. Explicit choices never fall
+    /// back to an unrelated route, including the preferred GH pair.
+    pub fn open_with_characteristics(
+        self,
+        notify: &str,
+        write: &str,
+    ) -> Result<(crate::PreparedBle, u128, u128, bool), String> {
+        let rx = parse_characteristic(notify).map_err(|msg| format!("Notify: {msg}"))?;
+        let tx = parse_characteristic(write).map_err(|msg| format!("Write: {msg}"))?;
+        self.open_checked(false, false, (rx, tx))
     }
 
     pub fn open_selected_for_smoke(self) -> Result<(crate::PreparedBle, u128, u128, bool), String> {
@@ -239,13 +339,14 @@ impl ScanDevice {
         ) {
             return Err("smoke gated".into());
         }
-        self.open_checked(true, true)
+        self.open_checked(true, true, (None, None))
     }
 
     fn open_checked(
         self,
         smoke: bool,
         gh_only: bool,
+        requested: (Option<u128>, Option<u128>),
     ) -> Result<(crate::PreparedBle, u128, u128, bool), String> {
         if smoke && self.name.as_deref() != Some(TARGET) {
             return Err("Not GH3220_Nordic".into());
@@ -272,7 +373,7 @@ impl ScanDevice {
         let (rx, tx, without_response) = if gh_only {
             resolve(&ch)?
         } else {
-            resolve_selected(&ch)?
+            configured_pair(&ch, requested)?
         };
         crate::PreparedBle::open(
             backend,
@@ -288,7 +389,7 @@ impl ScanDevice {
                 ready,
                 rx.characteristic,
                 tx.characteristic,
-                rx.characteristic == RX && tx.characteristic == TX,
+                rx.service == tx.service && rx.characteristic == RX && tx.characteristic == TX,
             )
         })
         .map_err(|e| e.to_string())
@@ -341,6 +442,34 @@ fn native_routes_choose_by_capability_not_name() {
     assert!(resolve_selected(&[rx, gh_tx]).is_err());
     assert!(resolve_selected(&[rx, tx, tx]).is_err());
     assert!(resolve_selected(&[gh_rx, gh_tx, gh_tx]).is_err());
+    let mix = [rx, tx, gh_rx, gh_tx];
+    assert_eq!(
+        configured_pair(&mix, (None, None)).unwrap(),
+        (gh_rx.path, gh_tx.path, false)
+    );
+    for choice in [(Some(10), Some(11)), (Some(10), None), (None, Some(11))] {
+        assert_eq!(
+            configured_pair(&mix, choice).unwrap(),
+            (rx.path, tx.path, true)
+        );
+    }
+    assert_eq!(
+        configured_pair(&mix, (Some(10), Some(TX))).unwrap(),
+        (rx.path, gh_tx.path, false)
+    );
+    assert!(configured_pair(&[rx, gh_tx], (Some(10), None)).is_err());
+    let duplicate = Channel {
+        path: Path {
+            service: 2,
+            ..rx.path
+        },
+        ..rx
+    };
+    assert!(configured_pair(&[rx, duplicate, tx], (Some(10), Some(11))).is_err());
+    for wrong in [(Some(11), Some(10)), (None, Some(999))] {
+        assert!(configured_pair(&mix, wrong).is_err());
+    }
+    assert!(configured_pair(&[rx, tx, tx], (Some(10), Some(11))).is_err());
     let both = Channel { write: true, ..rx };
     assert_eq!(
         resolve_selected(&[both]).unwrap(),

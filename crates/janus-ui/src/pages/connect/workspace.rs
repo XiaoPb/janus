@@ -1814,7 +1814,10 @@ fn landing(
 fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) -> Button {
     let (id, epoch) = (s.id, s.epoch);
     let disabled = disabled
-        || (s.hardware && matches!(a, Action::Config | Action::Repeat | Action::Preview))
+        || (s.hardware && matches!(a, Action::Repeat | Action::Preview))
+        || (s.hardware
+            && matches!(a, Action::Config)
+            && !s.network.as_ref().is_some_and(|link| link.gatt.is_some()))
         || (s.network.is_some() && matches!(a, Action::Recorder));
     let button = Button::new(format!("terminal-{id}-{a:?}")).small();
     let icon = match a {
@@ -1847,7 +1850,9 @@ fn action(s: &Session, a: Action, label: &str, disabled: bool, cx: &mut Cx<'_>) 
                         | Action::Preview
                         | Action::Connection
                 ) {
-                if s.kind == "tcp" {
+                if s.kind == "ble" {
+                    "此蓝牙会话暂不支持该操作 / Not available for this BLE session"
+                } else if s.kind == "tcp" {
                     "当前 TCP 仅支持手动收发，参数请在连接页设置 / TCP: manual I/O only; edit on the connection tab"
                 } else {
                     "当前 MQTT 仅支持手动收发与订阅，参数请在连接页设置 / MQTT: manual I/O and subscribe only; edit on the connection tab"
@@ -2146,6 +2151,38 @@ fn panel(s: &Session, f: &Fields, t: &Tokens, en: bool, cx: &mut Cx<'_>) -> AnyE
                 .py_1()
                 .child(content_body),
         );
+    } else if s.panel == Some(Panel::Config)
+        && let Some(link) = &s.network
+        && let Some(gatt) = &link.gatt
+    {
+        content = content
+            .block_mouse_except_scroll()
+            .gap_3()
+            .w_full()
+            .child(text(
+                if en {
+                    "Current GATT route"
+                } else {
+                    "当前收发特征"
+                },
+                t.ink_muted,
+            ))
+            .child(text(link.ble_route.clone().unwrap_or_default(), t.ink))
+            .child(text(
+                if en {
+                    "Next connection"
+                } else {
+                    "下次连接生效"
+                },
+                t.ink_muted,
+            ))
+            .child(gatt.fields(en, false, t, false))
+            .child(b(
+                Action::Dismiss,
+                if en { "Done" } else { "完成" },
+                false,
+                cx,
+            ));
     } else if s.panel == Some(Panel::Config) {
         use gpui_kit::component::{scroll::ScrollableElement, tooltip::Tooltip};
         let serial = s.kind == "uart" || (s.kind == "ble" && !s.native_ble());

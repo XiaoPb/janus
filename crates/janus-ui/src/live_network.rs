@@ -19,6 +19,7 @@ pub(crate) struct Link {
     profile_id: Option<String>,
     close_tab: bool,
     ble_peer: Option<ScanDevice>,
+    pub(super) gatt: Option<GattDraft>,
     pub(crate) ble_route: Option<String>,
     gh: Option<janus_services::GhStats>,
 }
@@ -76,8 +77,66 @@ struct Scan {
     result: Option<Result<Vec<ScanDevice>, String>>,
     selected: Option<usize>,
 }
+#[derive(Debug, Clone)]
+pub(super) struct GattDraft {
+    notify: Entity<InputState>,
+    write: Entity<InputState>,
+}
+impl GattDraft {
+    fn new(w: &mut Window, cx: &mut Cx<'_>, en: bool) -> Self {
+        let mut field = || {
+            cx.new(|cx| {
+                InputState::new(w, cx).placeholder(if en { "Automatic" } else { "自动匹配" })
+            })
+        };
+        Self {
+            notify: field(),
+            write: field(),
+        }
+    }
+    pub(super) fn fields(&self, en: bool, busy: bool, t: &Tokens, compact: bool) -> Div {
+        let mut fields = if compact {
+            div().flex().gap_3()
+        } else {
+            col().gap_2()
+        };
+        for (label, field) in [
+            (
+                if en {
+                    "Notify UUID · RX"
+                } else {
+                    "接收 UUID · Notify"
+                },
+                &self.notify,
+            ),
+            (
+                if en {
+                    "Write UUID · TX"
+                } else {
+                    "发送 UUID · Write"
+                },
+                &self.write,
+            ),
+        ] {
+            let mut item = col().min_w_0().gap_1();
+            if compact {
+                item = item.flex_1();
+            }
+            fields = fields.child(
+                item.child(text(label, t.ink_muted)).child(
+                    profile_form::parameter_input(field)
+                        .aria_label(label)
+                        .disabled(busy),
+                ),
+            );
+        }
+        fields.w_full()
+    }
+}
 #[derive(Default)]
 pub(super) struct Network {
+    // Scope drafts by native peer, not mutable scan index or advertised name.
+    gatt_drafts: Vec<(ScanDevice, GattDraft)>,
     busy: HashSet<Route>,
     errors: HashMap<Route, String>,
     book: Option<mqtt::Book>,
@@ -181,7 +240,12 @@ fn exact(topic: &str) -> bool {
 
 fn gatt_label(id: u128) -> String {
     if id & ((1_u128 << 96) - 1) == 0x1000_8000_0080_5f9b_34fb {
-        format!("{:04X}", id >> 96)
+        let assigned = id >> 96;
+        if assigned <= u128::from(u16::MAX) {
+            format!("{assigned:04X}")
+        } else {
+            format!("{assigned:08X}")
+        }
     } else {
         format!("{id:032X}")
     }
@@ -199,6 +263,7 @@ impl Link {
             profile_id: None,
             close_tab: false,
             ble_peer: None,
+            gatt: None,
             ble_route: None,
             gh: None,
         }
@@ -379,6 +444,22 @@ impl JanusApp {
         let net = ui.network.get_or_insert_with(Default::default);
         if k == "ble" {
             let en = self.language == Language::English;
+            if let Some(peer) = net.selected_ble()
+                && net.draft(&peer).is_none()
+            {
+                if net.gatt_drafts.len() >= 64 {
+                    net.gatt_drafts.remove(0);
+                }
+                let draft = ui
+                    .mock
+                    .sessions
+                    .values()
+                    .filter_map(|s| s.network.as_ref())
+                    .find(|l| l.ble_peer.as_ref().is_some_and(|p| p.same_device(&peer)))
+                    .and_then(|l| l.gatt.clone())
+                    .unwrap_or_else(|| GattDraft::new(w, cx, en));
+                net.gatt_drafts.push((peer, draft));
+            }
             let scan = &mut net.scan;
             let fixture =
                 cfg!(debug_assertions) && std::env::args().any(|s| s == "--ble-list-demo");
@@ -590,6 +671,16 @@ impl JanusApp {
                 cx.notify();
                 return;
             }
+            let gatt = net.draft(&device).cloned();
+            let requested = gatt
+                .as_ref()
+                .map(|draft| {
+                    (
+                        draft.notify.read(cx).value().to_string(),
+                        draft.write.read(cx).value().to_string(),
+                    )
+                })
+                .unwrap_or_default();
             let device_name = device.name.clone();
             let peer = device.clone();
             cx.notify();
@@ -600,7 +691,7 @@ impl JanusApp {
                         if crate::real_gh_plot() || crate::real_gh_smoke() {
                             device.open_selected_for_smoke()
                         } else {
-                            device.open_selected()
+                            device.open_with_characteristics(&requested.0, &requested.1)
                         }
                     })
                     .await;
@@ -623,6 +714,7 @@ impl JanusApp {
                                 Link::new(key, device_name.clone().unwrap_or_else(|| "BLE".into()));
                             link.recording_alias = device_name;
                             link.ble_peer = Some(peer);
+                            link.gatt = gatt;
                             link.ble_route = Some(format!(
                                 "Notify {} · Write {}",
                                 gatt_label(rx),
@@ -789,6 +881,11 @@ impl JanusApp {
         }
         let key = s.network.as_ref().unwrap().key;
         match a {
+            Action::Config | Action::Dismiss
+                if k == "ble" && s.network.as_ref().is_some_and(|l| l.gatt.is_some()) =>
+            {
+                ui.action(id, epoch, a, w, cx)
+            }
             Action::Connection => self.close_network(id, false),
             Action::Send | Action::Subscribe
                 if s.can_send()
@@ -1081,6 +1178,12 @@ fn ble_hint(selected: bool, can_connect: bool, en: bool) -> Option<&'static str>
 }
 
 impl Network {
+    fn draft(&self, peer: &ScanDevice) -> Option<&GattDraft> {
+        self.gatt_drafts
+            .iter()
+            .find(|(p, _)| p.same_device(peer))
+            .map(|(_, draft)| draft)
+    }
     fn selected_ble(&self) -> Option<ScanDevice> {
         let devices = self.scan.result.as_ref()?.as_ref().ok()?;
         devices.get(self.scan.selected?).cloned()
@@ -1167,6 +1270,9 @@ impl Network {
                             .child(text(mac.clone(), t.ink_muted).flex_shrink_0()),
                     );
                 }
+            }
+            if let Some(draft) = self.selected_ble().and_then(|peer| self.draft(&peer)) {
+                details = details.child(draft.fields(en, busy, t, !ui.wide_ports));
             }
             if let Some(hint) = ble_hint(
                 self.scan.selected.is_some(),
@@ -1302,6 +1408,10 @@ mod tests {
     fn gatt_label_uses_the_actual_characteristic() {
         assert_eq!(gatt_label(0x0000ffe1_0000_1000_8000_00805f9b34fb), "FFE1");
         assert_eq!(gatt_label(0x00000004_0000_1000_8000_00805f9b34fb), "0004");
+        assert_eq!(
+            gatt_label(0x00012345_0000_1000_8000_00805f9b34fb),
+            "00012345"
+        );
         assert_eq!(
             gatt_label(0x12340000_0000_1111_2222_333344445555),
             "12340000000011112222333344445555"
