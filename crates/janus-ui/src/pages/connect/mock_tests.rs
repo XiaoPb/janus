@@ -87,7 +87,7 @@ fn live_hex_validation_recovers_without_changing_text_or_appending_eol() {
         assert_eq!(s.lines.back().unwrap().data, b"AB");
         assert_eq!(s.tx, 2);
         s.send(s.epoch, "41 54 0", 3).unwrap();
-        assert_eq!(s.lines.back().unwrap().data, [65, 84, 0]);
+        assert_eq!(s.lines.back().unwrap().data, [0x04, 0x15, 0x40]);
         s.send_hex = false;
         assert_eq!(s.hex_error("GG"), None);
         s.send(s.epoch, "GG", 3).unwrap();
