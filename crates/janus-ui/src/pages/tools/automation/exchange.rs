@@ -85,7 +85,13 @@ fn merge(base: &Library, mut incoming: Library, replace: bool) -> Result<(Librar
     Ok((lib, conflicts))
 }
 
-fn import(_w: &Window, root: Option<std::path::PathBuf>, section: usize, cx: &mut Ctx<'_>) {
+fn import(
+    _w: &Window,
+    root: Option<std::path::PathBuf>,
+    section: usize,
+    owner: u64,
+    cx: &mut Ctx<'_>,
+) {
     #[cfg(windows)]
     let picker = crate::pages::file_picker::pick(_w, crate::pages::file_picker::Filter::Json);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -131,43 +137,54 @@ fn import(_w: &Window, root: Option<std::path::PathBuf>, section: usize, cx: &mu
             })
             .await;
         let _ = this.update(cx, |app, cx| {
-            let scope = if section == 1 {
+            // An inactive editor may receive its own file result but must not bind against the now-visible device.
+            let source_active = app
+                .toolbox
+                .automation
+                .as_ref()
+                .is_some_and(|ws| ws.editor.owner == owner && ws.file == root);
+            let scope = if section == 1 && source_active {
                 incoming
                     .as_ref()
                     .ok()
-                    .and_then(|(file, _)| file.as_ref())
+                    .and_then(|(f, _)| f.as_ref())
                     .and_then(|f| app.command_catalog_scope(f, cx))
             } else {
                 None
             };
-            if let Some(ws) = app
+            let Some(ws) = app
                 .toolbox
-                .automation
-                .as_mut()
-                .filter(|ws| ws.file == root && ws.section == section)
-            {
-                ws.notice = None;
-                ws.import = None;
-                match incoming {
-                    Ok((Some(file), lib)) => {
-                        let canonical = matches!(
-                            (section, file.name.as_str()),
-                            (0, "timer.json") | (1, "library.json") | (2, "rules.json")
-                        );
-                        ws.local_files[section] = (!canonical).then_some((file, lib));
-                        if !canonical && let Some(scope) = scope {
-                            ws.remember_catalog_scope(scope, &app.service);
-                        }
-                    }
-                    Ok((None, lib)) if !empty(&lib) => {
-                        ws.import = merge(&ws.library, lib.clone(), false)
-                            .ok()
-                            .map(|(_, n)| (lib, n))
-                    }
-                    _ => ws.notice = Some(("导入失败", "Import failed")),
-                }
-                cx.notify()
+                .workspace_for_editor_mut(owner)
+                .filter(|ws| ws.file == root)
+            else {
+                return;
+            };
+            if let Some(scope) = scope {
+                ws.remember_catalog_scope(scope, &app.service);
             }
+            let pending = match incoming.as_ref() {
+                Ok((None, lib)) if !empty(lib) => merge(&ws.library, lib.clone(), false)
+                    .ok()
+                    .map(|(_, n)| (lib.clone(), n)),
+                _ => None,
+            };
+            let Some(editor) = ws.draft_for_mut(owner) else {
+                return;
+            };
+            editor.notice = None;
+            editor.import = None;
+            match incoming {
+                Ok((Some(file), lib)) => {
+                    let canonical = matches!(
+                        (section, file.name.as_str()),
+                        (0, "timer.json") | (1, "library.json") | (2, "rules.json")
+                    );
+                    editor.local_files[section] = (!canonical).then_some((file, lib));
+                }
+                Ok((None, _)) if pending.is_some() => editor.import = pending,
+                _ => editor.notice = Some(("导入失败", "Import failed")),
+            }
+            cx.notify()
         });
     })
     .detach()
@@ -196,6 +213,7 @@ fn export(app: &mut JanusApp, cx: &mut Ctx<'_>) {
     let Some(ws) = app.toolbox.automation.as_ref() else {
         return;
     };
+    let owner = ws.owner;
     let mut lib = mode_export(
         ws.local_files[ws.section]
             .as_ref()
@@ -236,7 +254,7 @@ fn export(app: &mut JanusApp, cx: &mut Ctx<'_>) {
             })
             .await;
         let _ = this.update(cx, |app, cx| {
-            if let Some(ws) = app.toolbox.automation.as_mut() {
+            if let Some(ws) = app.toolbox.editor_for_mut(owner) {
                 ws.notice = Some(if ok {
                     ("已导出", "Exported")
                 } else {
@@ -249,6 +267,7 @@ fn export(app: &mut JanusApp, cx: &mut Ctx<'_>) {
     .detach()
 }
 pub(super) fn controls(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
+    let owner = ws.owner;
     let mut row = line()
         .justify_end()
         .child(
@@ -290,7 +309,9 @@ pub(super) fn controls(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
                     .outline()
                     .label(label)
                     .on_click(cx.listener(move |app, _, _, cx| {
-                        let ws = app.toolbox.automation.as_mut().unwrap();
+                        let Some(ws) = current_editor(app, owner) else {
+                            return;
+                        };
                         if let Some((input, _)) = ws.import.take()
                             && id != 0
                         {
@@ -312,14 +333,18 @@ pub(super) fn controls(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
                 .outline()
                 .label(tr(en, "导入", "Import"))
                 .disabled(ws.file.is_none())
-                .on_click(cx.listener(|app, _, w, cx| {
+                .on_click(cx.listener(move |app, _, w, cx| {
+                    if current_editor(app, owner).is_none() {
+                        return;
+                    }
                     let root = app
                         .toolbox
                         .automation
                         .as_ref()
                         .and_then(|ws| ws.file.clone());
                     let section = app.toolbox.automation.as_ref().map_or(0, |ws| ws.section);
-                    import(w, root, section, cx)
+                    let owner = app.toolbox.automation.as_ref().map_or(0, |ws| ws.owner);
+                    import(w, root, section, owner, cx)
                 })),
         )
         .child(
@@ -327,7 +352,11 @@ pub(super) fn controls(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
                 .outline()
                 .label(tr(en, "导出", "Export"))
                 .disabled(ws.file.is_none())
-                .on_click(cx.listener(|app, _, _, cx| export(app, cx))),
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if current_editor(app, owner).is_some() {
+                        export(app, cx)
+                    }
+                })),
         )
     }
 }

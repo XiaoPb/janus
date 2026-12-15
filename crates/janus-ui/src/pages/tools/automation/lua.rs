@@ -77,16 +77,16 @@ pub(super) struct Editor {
     output: Vec<String>,
 }
 impl Editor {
-    pub(super) fn new(w: &mut Window, cx: &mut Context<JanusApp>) -> Self {
+    pub(super) fn new(w: &mut Window, cx: &mut Context<JanusApp>, owner: u64) -> Self {
         let source = cx.new(|cx| {
             TextareaState::new(w, cx)
                 .rows(10)
                 .soft_wrap(true)
                 .submit_on_enter(false)
         });
-        cx.subscribe(&source, |app, _, e: &InputEvent, cx| {
+        cx.subscribe(&source, move |app, _, e: &InputEvent, cx| {
             if matches!(e, InputEvent::Change)
-                && let Some(ws) = app.toolbox.automation.as_mut()
+                && let Some(ws) = app.toolbox.editor_for_mut(owner)
             {
                 ws.lua.grant = Grant::default();
                 cx.notify();
@@ -94,9 +94,9 @@ impl Editor {
         })
         .detach();
         let parameters = cx.new(|cx| TextareaState::new(w, cx).rows(2).submit_on_enter(false));
-        cx.subscribe(&parameters, |app, _, e: &InputEvent, cx| {
+        cx.subscribe(&parameters, move |app, _, e: &InputEvent, cx| {
             if matches!(e, InputEvent::Change)
-                && let Some(ws) = app.toolbox.automation.as_mut()
+                && let Some(ws) = app.toolbox.editor_for_mut(owner)
             {
                 ws.lua.grant = Grant::default();
                 cx.notify();
@@ -322,6 +322,7 @@ fn import_script(app: &mut JanusApp, w: &mut Window, cx: &mut Context<JanusApp>)
     };
     let before = ws.lua.source.read(cx).value().to_string();
     let root = ws.file.clone();
+    let owner = ws.owner;
     #[cfg(windows)]
     let picker = crate::pages::file_picker::pick(w, crate::pages::file_picker::Filter::Lua);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -384,12 +385,11 @@ fn import_script(app: &mut JanusApp, w: &mut Window, cx: &mut Context<JanusApp>)
             })
             .await;
         let _ = this.update_in(cx, |app, w, cx| {
-            if let Some(ws) = app.toolbox.automation.as_mut().filter(|ws| ws.file == root) {
+            if let Some(ws) = app.toolbox.editor_for_mut(owner) {
                 if let Some((file, script)) = script
                     && ws.lua.source.read(cx).value().as_str() == before.as_str()
                 {
                     if let Some(file) = file {
-                        ws.refresh_catalog(3);
                         ws.lua.choose_file(ScriptChoice::File(file), script, w, cx);
                     } else {
                         ws.lua.load(script, w, cx);
@@ -413,6 +413,7 @@ fn export_script(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
         return;
     };
     let source = ws.lua.source.read(cx).value().to_string();
+    let owner = ws.owner;
     let picker = cx.prompt_for_new_path(std::path::Path::new("."), Some("script.lua"));
     cx.spawn(async move |this, cx| {
         let Ok(Ok(Some(mut path))) = picker.await else {
@@ -431,7 +432,7 @@ fn export_script(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
             })
             .await;
         let _ = this.update(cx, |app, cx| {
-            if let Some(ws) = app.toolbox.automation.as_mut() {
+            if let Some(ws) = app.toolbox.editor_for_mut(owner) {
                 ws.notice = Some(if done {
                     ("已导出", "Exported")
                 } else {
@@ -556,6 +557,12 @@ fn parse_parameters(text: &str, options: &mut Options) -> Result<(), ()> {
 }
 fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
     let Some(path) = worker_path() else { return };
+    let Some(owner) = app.toolbox.automation.as_ref().map(|ws| ws.owner) else {
+        return;
+    };
+    if current_editor(app, owner).is_none() {
+        return;
+    }
     if action == Action::Live
         && let Some(ws) = app.toolbox.automation.as_mut()
         && !ws.saved_library_current()
@@ -660,6 +667,8 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
     ws.lua.grant = Grant::default();
     ws.lua.output.clear();
     ws.notice = None;
+    let owner = ws.owner;
+    let expected_cancel = cancel.clone();
     cx.spawn(async move |this, cx| {
         let result = cx
             .background_spawn(async move {
@@ -689,7 +698,13 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
             })
             .await;
         let _ = this.update(cx, |app, cx| {
-            if let Some(ws) = app.toolbox.automation.as_mut() {
+            if let Some(ws) = app.toolbox.editor_for_mut(owner)
+                && ws
+                    .lua
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|cancel| Arc::ptr_eq(cancel, &expected_cancel))
+            {
                 ws.lua.cancel = None;
                 match result {
                     Ok((failure, rows)) => {
@@ -747,6 +762,7 @@ fn output(report: Report, preview: Preview) -> Vec<String> {
     rows
 }
 pub(super) fn run_button(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Button {
+    let owner = ws.owner;
     let e = &ws.lua;
     let source = e.source.read(cx).value();
     let disabled = e.cancel.is_some()
@@ -757,7 +773,11 @@ pub(super) fn run_button(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Button {
         .label(tr(en, "运行", "Run"))
         .primary()
         .disabled(disabled)
-        .on_click(cx.listener(|app, _, _, cx| launch(app, Action::Live, cx)))
+        .on_click(cx.listener(move |app, _, _, cx| {
+            if current_editor(app, owner).is_some() {
+                launch(app, Action::Live, cx)
+            }
+        }))
 }
 pub(super) fn view(
     ctx: &PageContext<'_>,
@@ -768,6 +788,7 @@ pub(super) fn view(
 ) -> Div {
     let tr = |zh, eng| if en { eng } else { zh };
     let ws = ctx.toolbox.automation.as_ref().unwrap();
+    let owner = ws.owner;
     let e = &ws.lua;
     let busy = e.cancel.is_some();
     let source = e.source.read(cx).value();
@@ -807,13 +828,15 @@ pub(super) fn view(
     .collect();
     let label = tr("脚本文件", "Script file");
     let selector = select(
-        "lua-files",
+        format!("lua-files-{owner}"),
         label,
         label,
         Some(e.file_choice()),
         entries,
-        |app, choice, w, cx| {
-            let ws = app.toolbox.automation.as_mut().unwrap();
+        move |app, choice, w, cx| {
+            let Some(ws) = current_editor(app, owner) else {
+                return;
+            };
             let source = match &choice {
                 ScriptChoice::Original => Some(Script::default()),
                 ScriptChoice::Managed(id, rev) => ws
@@ -851,8 +874,8 @@ pub(super) fn view(
             regular_button(Button::new("lua-new"))
                 .label(tr("新建", "New"))
                 .outline()
-                .on_click(JanusApp::window_listener(cx, |app, _, w, cx| {
-                    if let Some(ws) = app.toolbox.automation.as_mut() {
+                .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
+                    if let Some(ws) = current_editor(app, owner) {
                         ws.lua.load(Script::default(), w, cx);
                     }
                 })),
@@ -862,7 +885,11 @@ pub(super) fn view(
                 .label(tr("保存版本", "Save version"))
                 .outline()
                 .disabled(blank)
-                .on_click(cx.listener(|app, _, _, cx| save(app, cx))),
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if current_editor(app, owner).is_some() {
+                        save(app, cx)
+                    }
+                })),
         );
     let file_row = row()
         .justify_end()
@@ -873,8 +900,10 @@ pub(super) fn view(
                 .outline()
                 .label(tr("导入", "Import"))
                 .disabled(busy)
-                .on_click(JanusApp::window_listener(cx, |app, _, w, cx| {
-                    import_script(app, w, cx)
+                .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
+                    if current_editor(app, owner).is_some() {
+                        import_script(app, w, cx)
+                    }
                 })),
         )
         .child(
@@ -882,7 +911,11 @@ pub(super) fn view(
                 .outline()
                 .label(tr("导出", "Export"))
                 .disabled(blank)
-                .on_click(cx.listener(|app, _, _, cx| export_script(app, cx))),
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if current_editor(app, owner).is_some() {
+                        export_script(app, cx)
+                    }
+                })),
         );
     let mut actions = row().justify_end();
     for (id, label, write) in [
@@ -901,9 +934,9 @@ pub(super) fn view(
                         .as_ref()
                         .and_then(|ws| ws.routes(app, cx))
                         .map(|(req, rx)| (req.route, rx));
-                    if let Some(ws) = app.toolbox.automation.as_mut() {
+                    if let Some(ws) = current_editor(app, owner) {
                         let source = ws.lua.source.read(cx).value().to_string();
-                        let g = &mut ws.lua.grant;
+                        let g = &mut ws.editor.lua.grant;
                         if !g.current(&source, ws.key) || routes != g.routes {
                             *g = Grant {
                                 source,
@@ -931,7 +964,11 @@ pub(super) fn view(
                 .label(label)
                 .outline()
                 .disabled(busy || blank)
-                .on_click(cx.listener(move |app, _, _, cx| launch(app, action, cx))),
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if current_editor(app, owner).is_some() {
+                        launch(app, action, cx)
+                    }
+                })),
         );
     }
     if let Some(cancel) = e.cancel.clone() {
@@ -958,13 +995,13 @@ pub(super) fn view(
             .map(|c| (Some(c.clone()), format!("{} · v{}", c.name, c.revision))),
     );
     let binding = select(
-        "lua-command",
+        format!("lua-command-{owner}"),
         tr("命令", "Command"),
         "",
         Some(e.command.clone()),
         choices,
-        |app, cmd, _, cx| {
-            if let Some(ws) = app.toolbox.automation.as_mut() {
+        move |app, cmd, _, cx| {
+            if let Some(ws) = current_editor(app, owner) {
                 ws.lua.command = cmd;
                 ws.lua.grant = Grant::default();
                 cx.notify();

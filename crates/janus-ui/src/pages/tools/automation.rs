@@ -11,6 +11,7 @@ use janus_services::{
     AppService, Route as Wire, SendRequest, SessionKey, automation::AutomationState as State,
 };
 use std::path::PathBuf;
+mod device_state;
 mod exchange;
 mod lua;
 
@@ -147,6 +148,28 @@ fn status(svc: &AppService, key: SessionKey, en: bool) -> Option<String> {
 }
 
 impl Toolbox {
+    fn workspace_for_editor_mut(&mut self, owner: u64) -> Option<&mut Workspace> {
+        if self
+            .automation
+            .as_ref()
+            .is_some_and(|ws| ws.owns_editor(owner))
+        {
+            return self.automation.as_mut();
+        }
+        self.automation_drafts
+            .values_mut()
+            .find(|ws| ws.owns_editor(owner))
+    }
+    fn editor_for_mut(&mut self, owner: u64) -> Option<&mut device_state::Draft> {
+        self.automation
+            .as_mut()
+            .and_then(|ws| ws.draft_for_mut(owner))
+            .or_else(|| {
+                self.automation_drafts
+                    .values_mut()
+                    .find_map(|ws| ws.draft_for_mut(owner))
+            })
+    }
     pub(crate) fn with_automation_root(root: Option<PathBuf>) -> Self {
         Self {
             automation_boot_root: root,
@@ -162,9 +185,7 @@ impl Toolbox {
         if self.automation.as_ref().is_some_and(|ws| ws.file == root) {
             return;
         }
-        if let Some(ws) = self.automation.take()
-            && (ws.has_draft(cx) || !ws.catalog_scopes.entries.is_empty())
-        {
+        if let Some(ws) = self.automation.take() {
             self.automation_drafts.insert(ws.file.clone(), ws);
         }
         let legacy = if root.is_some() && root == self.automation_boot_root {
@@ -182,12 +203,59 @@ impl Toolbox {
         );
     }
 
+    fn smoke_editor_devices(ws: &mut Workspace, w: &mut Window, cx: &mut Ctx<'_>) {
+        let a = SessionKey {
+            session_id: u64::MAX - 8,
+            epoch: 1,
+        };
+        let b = SessionKey {
+            session_id: u64::MAX - 7,
+            epoch: 1,
+        };
+        if ws
+            .drafts
+            .get(device_state::Address {
+                key: Some(a),
+                section: 0,
+            })
+            .is_some()
+        {
+            return;
+        }
+        ws.switch(Some(a), 0, w, cx);
+        let a_owner = ws.owner;
+        ws.f[NAME].update(cx, |input, cx| input.set_value("COM9 timer", w, cx));
+        ws.dirty = true;
+        ws.switch(Some(b), 0, w, cx);
+        assert_ne!(ws.owner, a_owner);
+        assert!(ws.val(NAME, cx).is_empty());
+        ws.f[NAME].update(cx, |input, cx| input.set_value("COM10 timer", w, cx));
+        ws.draft_for_mut(a_owner).unwrap().preview = Some("A response".into());
+        assert!(ws.preview.is_none());
+        ws.switch(Some(a), 2, w, cx);
+        assert!(ws.val(NAME, cx).is_empty());
+        ws.switch(Some(a), 0, w, cx);
+        assert_eq!(ws.val(NAME, cx), "COM9 timer");
+        assert_eq!(ws.preview.as_deref(), Some("A response"));
+        assert!(ws.dirty);
+        ws.switch(Some(b), 0, w, cx);
+        assert_eq!(ws.val(NAME, cx), "COM10 timer");
+        ws.switch(None, 0, w, cx);
+    }
     pub(crate) fn smoke_automation(&mut self, section: usize, w: &mut Window, cx: &mut Ctx<'_>) {
         self.automation
             .get_or_insert_with(|| Workspace::init(w, cx, None, None));
         self.open(Automation, 0, w, cx);
         if let Some(ws) = self.automation.as_mut() {
-            ws.section = section.min(if lua::available() { 3 } else { 2 });
+            if section == 0 {
+                Self::smoke_editor_devices(ws, w, cx);
+            }
+            ws.switch(
+                None,
+                section.min(if lua::available() { 3 } else { 2 }),
+                w,
+                cx,
+            );
             assert!(ws.library.commands.iter().any(|item| item.name == "AT"));
             assert!(
                 !ws.library.rules.is_empty()
@@ -249,13 +317,16 @@ impl Toolbox {
     }
 }
 impl JanusApp {
-    pub(crate) fn ensure_automation_storage(&mut self, w: &mut Window, cx: &mut Ctx<'_>) {
-        let root = if self.is_mock() {
+    fn effective_automation_root(&self) -> Option<PathBuf> {
+        if self.is_mock() {
             None
         } else {
             self.preferences.applied().storage_root()
-        };
-        self.toolbox.ensure_automation(root, w, cx);
+        }
+    }
+    pub(crate) fn ensure_automation_storage(&mut self, w: &mut Window, cx: &mut Ctx<'_>) {
+        self.toolbox
+            .ensure_automation(self.effective_automation_root(), w, cx);
     }
     pub(crate) fn open_automation(
         &mut self,
@@ -271,17 +342,7 @@ impl JanusApp {
         self.toolbox.open(Automation, 0, w, cx);
         self.ensure_automation_storage(w, cx);
         let ws = self.toolbox.automation.as_mut().unwrap();
-        if ws.key != Some(key)
-            && !ws.has_draft(cx)
-            && !ws
-                .key
-                .and_then(|k| self.service.automation_snapshot(k))
-                .is_some_and(|s| active(s.state))
-        {
-            ws.key = Some(key);
-            ws.rx = None;
-            ws.notice = None;
-        }
+        ws.select_target(Some(key), w, cx);
         self.focus_tab(Some(Automation as u64), w, cx);
     }
 }
@@ -320,33 +381,26 @@ impl CatalogScopes {
     }
 }
 pub(super) struct Workspace {
-    body: Entity<gpui_kit::base::input::TextareaState>,
     section: usize,
     key: Option<SessionKey>,
-    rx: Option<Wire>,
-    f: [Entity<InputState>; 12],
-    choice: [usize; 5],
-    immediate: bool,
-    dirty: bool,
     library: Library,
-    import: Option<(Library, usize)>,
-    local_files: [Option<(WorkspaceFile, Library)>; 3],
     catalog: [Vec<WorkspaceFile>; 4],
     catalog_scopes: CatalogScopes,
-    draft_catalog: Option<WorkspaceFile>,
-    sequence_catalog: Option<WorkspaceFile>,
-    local_payload: bool,
-    local_steps: bool,
-
-    picked: Option<(usize, String)>,
-    payload_source: Option<(usize, String)>,
-    sequence_sources: Vec<(usize, String)>,
     file: Option<PathBuf>,
-    steps: Vec<Step>,
-    selected: Option<usize>,
-    notice: Option<(&'static str, &'static str)>,
-    preview: Option<String>,
-    lua: lua::Editor,
+    editor: device_state::Draft,
+    drafts: device_state::DraftShelf<device_state::Draft>,
+    previous_modes: std::collections::HashMap<Option<SessionKey>, usize>,
+}
+impl std::ops::Deref for Workspace {
+    type Target = device_state::Draft;
+    fn deref(&self) -> &Self::Target {
+        &self.editor
+    }
+}
+impl std::ops::DerefMut for Workspace {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.editor
+    }
 }
 impl Workspace {
     fn init(
@@ -355,79 +409,75 @@ impl Workspace {
         file: Option<PathBuf>,
         legacy: Option<&std::path::Path>,
     ) -> Self {
-        let defaults = ["", "1000", "0", "", "", "", "", "1000", "0", "0", "", ""];
-        let f = std::array::from_fn(|i| {
-            let v = defaults[i];
-            let e = cx.new(|cx| InputState::new(w, cx).default_value(v));
-            cx.subscribe_in(&e, w, move |app, _, ev: &InputEvent, _, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    if i != QUERY
-                        && let Some(ws) = app.toolbox.automation.as_mut()
-                    {
-                        ws.dirty = true;
-                        ws.preview = None;
-                        ws.notice = None;
-                    }
-                    cx.notify()
-                }
-            })
-            .detach();
-            e
-        });
-        let body = cx.new(|cx| {
-            gpui_kit::base::input::TextareaState::new(w, cx)
-                .auto_grow(2, 6)
-                .soft_wrap(true)
-                .submit_on_enter(false)
-        });
-        cx.subscribe_in(&body, w, |app, _, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::Change) {
-                if let Some(ws) = app.toolbox.automation.as_mut() {
-                    ws.dirty = true;
-                    ws.preview = None;
-                    ws.notice = None;
-                }
-                cx.notify()
-            }
-        })
-        .detach();
         let lib = if let Some(path) = &file {
             setup_library(path, legacy)
         } else {
             let mut lib = Library::default();
             add_factory(&mut lib, true, true).map(|()| lib)
         };
-        let notice = lib
+        let mut editor = device_state::Draft::new(w, cx);
+        editor.notice = lib
             .is_err()
             .then_some(("命令库读取失败", "Could not load library"));
         Self {
-            body,
             section: 0,
             key: None,
-            rx: None,
-            f,
-            choice: [0; 5],
-            immediate: false,
-            dirty: false,
-            import: None,
-            local_files: [None, None, None],
+            library: lib.unwrap_or_default(),
             catalog: std::array::from_fn(|section| files(file.as_deref(), section)),
             catalog_scopes: CatalogScopes::default(),
-            draft_catalog: None,
-            sequence_catalog: None,
-            local_payload: false,
-            local_steps: false,
-
-            picked: None,
-            payload_source: None,
-            sequence_sources: Vec::new(),
-            library: lib.unwrap_or_default(),
             file,
-            steps: vec![],
-            selected: None,
-            notice,
-            preview: None,
-            lua: lua::Editor::new(w, cx),
+            editor,
+            drafts: Default::default(),
+            previous_modes: Default::default(),
+        }
+    }
+    fn address(&self) -> device_state::Address {
+        device_state::Address {
+            key: self.key,
+            section: self.section,
+        }
+    }
+    fn switch(
+        &mut self,
+        key: Option<SessionKey>,
+        section: usize,
+        w: &mut Window,
+        cx: &mut Ctx<'_>,
+    ) {
+        let target = device_state::Address { key, section };
+        let old = self.address();
+        if old == target {
+            return;
+        }
+        let draft = self
+            .drafts
+            .take(target)
+            .unwrap_or_else(|| device_state::Draft::new(w, cx));
+        let parked = std::mem::replace(&mut self.editor, draft);
+        self.drafts.park(old, parked);
+        self.key = key;
+        self.section = section;
+        self.previous_modes.insert(key, section);
+    }
+    fn select_target(&mut self, key: Option<SessionKey>, w: &mut Window, cx: &mut Ctx<'_>) {
+        self.switch(
+            key,
+            self.previous_modes
+                .get(&key)
+                .copied()
+                .unwrap_or(self.section),
+            w,
+            cx,
+        );
+    }
+    fn owns_editor(&self, owner: u64) -> bool {
+        self.editor.owner == owner || self.drafts.any(|draft| draft.owner == owner)
+    }
+    fn draft_for_mut(&mut self, owner: u64) -> Option<&mut device_state::Draft> {
+        if self.editor.owner == owner {
+            Some(&mut self.editor)
+        } else {
+            self.drafts.find_mut(|draft| draft.owner == owner)
         }
     }
     fn refresh_catalog(&mut self, section: usize) {
@@ -437,7 +487,7 @@ impl Workspace {
                 .entries
                 .retain(|scope| self.catalog[1].contains(&scope.file));
         }
-        if let Some(slot) = self.local_files.get_mut(section)
+        if let Some(slot) = self.editor.local_files.get_mut(section)
             && slot
                 .as_ref()
                 .is_some_and(|(token, _)| !self.catalog[section].contains(token))
@@ -462,7 +512,6 @@ impl Workspace {
             }
         };
         self.library = latest;
-        self.key = None;
         self.rx = None;
         self.picked = None;
         self.import = None;
@@ -604,7 +653,6 @@ impl Workspace {
             0 => self.load_cmd(source.commands[i].clone(), w, cx),
             1 => {
                 let s = source.sequences[i].clone();
-                self.section = 1;
                 self.steps = s.steps;
                 self.selected = None;
                 self.dirty = true;
@@ -743,7 +791,7 @@ impl Workspace {
                     self.picked = Some((4, timer.id.clone()));
                     self.payload_source = self.picked.clone();
                     self.local_payload = false;
-                    self.local_files[self.section.min(2)] = None;
+                    self.editor.local_files[self.section.min(2)] = None;
                 }
             }
             "save" => {
@@ -781,7 +829,7 @@ impl Workspace {
                     self.picked = Some((0, mark.clone()));
                     self.payload_source = Some((0, mark));
                     self.local_payload = false;
-                    self.local_files[self.section.min(2)] = None;
+                    self.editor.local_files[self.section.min(2)] = None;
                 }
             }
             "rule" => {
@@ -883,6 +931,17 @@ impl Workspace {
                 self.dirty = true;
             }
             "lines" => {
+                if self
+                    .drafts
+                    .get(device_state::Address {
+                        key: self.key,
+                        section: 1,
+                    })
+                    .is_some_and(|draft| draft.dirty)
+                {
+                    self.notice = Some(("请先保存草稿", "Save the draft first"));
+                    return Ok(());
+                }
                 let step = self.num(INTERVAL, cx)?;
                 let mut list = vec![];
                 for line in c.body.lines().filter(|x| !x.is_empty()) {
@@ -899,12 +958,15 @@ impl Workspace {
                     ));
                 }
                 compile_sequence(&list).map_err(|_| ())?;
+                let sources = self.payload_source.iter().cloned().collect();
+                let local = self.local_payload;
+                let file = self.draft_catalog.clone();
+                self.switch(self.key, 1, w, cx);
                 self.steps = list;
-                self.sequence_sources = self.payload_source.iter().cloned().collect();
-                self.local_steps = self.local_payload;
-                self.sequence_catalog = self.draft_catalog.clone();
+                self.sequence_sources = sources;
+                self.local_steps = local;
+                self.sequence_catalog = file;
                 self.selected = None;
-                self.section = 1;
                 self.dirty = true;
             }
             "send" | "wait" | "expect" | "label" | "repeat" | "replace" => {
@@ -946,13 +1008,14 @@ impl Workspace {
                     self.local_steps = true;
                 }
                 if act == "send"
-                    && let Some(owner) = &self.payload_source
+                    && let Some(owner) = &self.editor.payload_source
                     && !self.sequence_sources.contains(owner)
                 {
-                    self.sequence_sources.push(owner.clone());
+                    self.editor.sequence_sources.push(owner.clone());
                 }
                 if replacing {
-                    self.steps[self.selected.take().ok_or(())?] = step;
+                    let index = self.selected.take().ok_or(())?;
+                    self.steps[index] = step;
                 } else {
                     self.steps.push(step);
                     self.selected = None;
@@ -985,10 +1048,26 @@ fn field(ws: &Workspace, i: usize, label: &'static str) -> Div {
         d.child(regular_input(&ws.f[i]).aria_label(label).w_full())
     }
 }
+fn editor_is_current(
+    active: u64,
+    expected: u64,
+    file: Option<&std::path::Path>,
+    effective: Option<&std::path::Path>,
+) -> bool {
+    active == expected && file == effective
+}
+fn current_editor(app: &mut JanusApp, owner: u64) -> Option<&mut Workspace> {
+    let effective = app.effective_automation_root();
+    app.toolbox
+        .automation
+        .as_mut()
+        .filter(|ws| editor_is_current(ws.owner, owner, ws.file.as_deref(), effective.as_deref()))
+}
 fn pick(ws: &Workspace, i: usize, label: &'static str, cx: &mut Ctx<'_>) -> Div {
+    let owner = ws.owner;
     let opts = [FORMAT, ENCODING, EOL, SUM, MATCH][i];
     col().flex_1().min_w(px(MS)).child(label).child(select(
-        format!("auto-choice-{i}"),
+        format!("auto-choice-{owner}-{i}"),
         label,
         "",
         Some(ws.choice[i]),
@@ -997,7 +1076,9 @@ fn pick(ws: &Workspace, i: usize, label: &'static str, cx: &mut Ctx<'_>) -> Div 
             .map(|(n, v)| (n, v.to_string()))
             .collect(),
         move |app, v, _, cx| {
-            let ws = app.toolbox.automation.as_mut().unwrap();
+            let Some(ws) = current_editor(app, owner) else {
+                return;
+            };
             ws.choice[i] = v;
             ws.preview = None;
             ws.dirty = true;
@@ -1007,12 +1088,15 @@ fn pick(ws: &Workspace, i: usize, label: &'static str, cx: &mut Ctx<'_>) -> Div 
         cx,
     ))
 }
-fn action(id: &'static str, label: &'static str, cx: &mut Ctx<'_>) -> Button {
-    regular_button(Button::new(format!("auto-{id}")))
+fn action(ws: &Workspace, id: &'static str, label: &'static str, cx: &mut Ctx<'_>) -> Button {
+    let owner = ws.owner;
+    regular_button(Button::new(format!("auto-{owner}-{id}")))
         .outline()
         .label(label)
         .on_click(cx.listener(move |app, _, w, cx| {
-            let ws = app.toolbox.automation.as_mut().unwrap();
+            let Some(ws) = current_editor(app, owner) else {
+                return;
+            };
             if ws.edit(id, w, cx).is_err() {
                 ws.preview = None;
                 ws.notice = Some(("参数无效", "Invalid parameters"))
@@ -1027,6 +1111,10 @@ fn saved_library_current(root: Option<&std::path::Path>, snapshot: &Library) -> 
     saved_library(root).is_none_or(|value| value.is_ok_and(|lib| lib == *snapshot))
 }
 fn run(app: &mut JanusApp, once: bool, cx: &App) -> Result<(), ()> {
+    let owner = app.toolbox.automation.as_ref().ok_or(())?.owner;
+    if current_editor(app, owner).is_none() {
+        return Err(());
+    }
     if let Some(ws) = app.toolbox.automation.as_mut()
         && !ws.saved_library_current()
     {
@@ -1101,9 +1189,8 @@ fn run(app: &mut JanusApp, once: bool, cx: &App) -> Result<(), ()> {
         .collect::<Vec<_>>();
     let now = Instant::now();
     let result = if once {
-        let data = ws.command(cx).compile().map_err(|_| ())?;
-        app.service
-            .automation_sequence(key, req, rx, &[Step::Send(data)], now)
+        req.payload = ws.command(cx).compile().map_err(|_| ())?.into();
+        app.service.automation_send_once(key, req, now)
     } else {
         match ws.section {
             0 => {
@@ -1129,7 +1216,7 @@ fn run(app: &mut JanusApp, once: bool, cx: &App) -> Result<(), ()> {
     };
     result.map(|_| ()).map_err(|_| ())
 }
-fn start_button(once: bool, disabled: bool, en: bool, cx: &mut Ctx<'_>) -> Button {
+fn start_button(owner: u64, once: bool, disabled: bool, en: bool, cx: &mut Ctx<'_>) -> Button {
     let b = regular_button(Button::new(if once { "auto-once" } else { "auto-run" }));
     let b = if once {
         b.outline().label(tr(en, "发送", "Send"))
@@ -1138,6 +1225,9 @@ fn start_button(once: bool, disabled: bool, en: bool, cx: &mut Ctx<'_>) -> Butto
     };
     b.disabled(disabled)
         .on_click(cx.listener(move |app, _, _, cx| {
+            if current_editor(app, owner).is_none() {
+                return;
+            }
             let err = run(app, once, cx).is_err();
             app.toolbox.automation.as_mut().unwrap().notice =
                 err.then_some(("无法启动", "Could not start"));
@@ -1157,15 +1247,17 @@ fn toolbar(ctx: &PageContext<'_>, ws: &Workspace, en: bool, cx: &mut Ctx<'_>) ->
             target,
             ws.key,
             devices,
-            |app, key, _, cx| {
+            |app, key, w, cx| {
+                if app.service.session_key(key.session_id) != Some(key) {
+                    return;
+                }
                 let ws = app.toolbox.automation.as_mut().unwrap();
-                ws.key = Some(key);
-                ws.rx = None;
-                ws.notice = None;
+                ws.select_target(Some(key), w, cx);
                 cx.notify()
             },
             cx,
         ));
+    let owner = ws.owner;
     let mut row = line();
     let routes = ws.key.and_then(|k| ctx.devices_ui.automation_routes(k, cx));
     let mut rx_ready = false;
@@ -1184,7 +1276,7 @@ fn toolbar(ctx: &PageContext<'_>, ws: &Workspace, en: bool, cx: &mut Ctx<'_>) ->
         if req.route != Wire::Default {
             row = row.child(
                 div().min_w(px(MS)).flex_1().child(select(
-                    "auto-rx",
+                    format!("auto-rx-{}", ws.owner),
                     "RX",
                     "RX",
                     chosen,
@@ -1192,8 +1284,10 @@ fn toolbar(ctx: &PageContext<'_>, ws: &Workspace, en: bool, cx: &mut Ctx<'_>) ->
                         .iter()
                         .map(|r| (r.clone(), route_label(r)))
                         .collect(),
-                    |app, v, _, cx| {
-                        app.toolbox.automation.as_mut().unwrap().rx = Some(v);
+                    move |app, v, _, cx| {
+                        if let Some(ws) = current_editor(app, owner) {
+                            ws.rx = Some(v);
+                        }
                         cx.notify()
                     },
                     cx,
@@ -1240,13 +1334,15 @@ fn toolbar(ctx: &PageContext<'_>, ws: &Workspace, en: bool, cx: &mut Ctx<'_>) ->
                 .label(tr(en, "停止", "Stop"))
                 .on_click(cx.listener(move |app, _, _, cx| {
                     app.service.automation_stop(key, id, Instant::now());
-                    app.toolbox.automation.as_mut().unwrap().notice = None;
+                    if let Some(ws) = current_editor(app, owner) {
+                        ws.notice = None;
+                    }
                     cx.notify()
                 })),
         );
     } else if ws.section != 3 {
         if ws.section == 1 {
-            buttons = buttons.child(start_button(true, routes.is_none(), en, cx))
+            buttons = buttons.child(start_button(ws.owner, true, routes.is_none(), en, cx))
         }
         let unavailable = match ws.section {
             1 => {
@@ -1256,7 +1352,13 @@ fn toolbar(ctx: &PageContext<'_>, ws: &Workspace, en: bool, cx: &mut Ctx<'_>) ->
             2 => !rx_ready || !ws.library.rules.iter().any(|r| r.enabled),
             _ => false,
         };
-        buttons = buttons.child(start_button(false, routes.is_none() || unavailable, en, cx));
+        buttons = buttons.child(start_button(
+            ws.owner,
+            false,
+            routes.is_none() || unavailable,
+            en,
+            cx,
+        ));
     }
     (selector, row, buttons)
 }
@@ -1312,6 +1414,7 @@ fn load_local_file(
     Library::load_workspace_file(root, mode(section), file)
 }
 fn local_file_select(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
+    let owner = ws.owner;
     let section = ws.section;
     let standard = match section {
         0 => "timer.json",
@@ -1332,16 +1435,32 @@ fn local_file_select(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
         .collect();
     let label = tr(en, "文件", "File");
     select(
-        format!("auto-source-{section}"),
+        format!("auto-source-{owner}-{section}"),
         label,
         label,
         Some(selected),
         choices,
         move |app, file, _, cx| {
+            if app
+                .toolbox
+                .automation
+                .as_mut()
+                .filter(|ws| ws.owner == owner)
+                .is_none()
+            {
+                return;
+            }
             let scope = (section == 1)
                 .then(|| file.as_ref().and_then(|f| app.command_catalog_scope(f, cx)))
                 .flatten();
-            let ws = app.toolbox.automation.as_mut().unwrap();
+            let Some(ws) = app
+                .toolbox
+                .automation
+                .as_mut()
+                .filter(|ws| ws.owner == owner)
+            else {
+                return;
+            };
             ws.notice = None;
             if let Some(file) = file {
                 match ws
@@ -1367,18 +1486,27 @@ fn local_file_select(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
     )
 }
 fn bind_catalog_button(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Button {
+    let owner = ws.owner;
     regular_button(Button::new("auto-bind-catalog"))
         .outline()
         .label(tr(en, "绑定当前设备", "Bind device"))
         .disabled(ws.key.is_none())
-        .on_click(cx.listener(|app, _, _, cx| {
+        .on_click(cx.listener(move |app, _, _, cx| {
+            if current_editor(app, owner).is_none() {
+                return;
+            }
             let scope = app
                 .toolbox
                 .automation
                 .as_ref()
                 .and_then(|ws| ws.local_files[1].as_ref())
                 .and_then(|(f, _)| app.command_catalog_scope(f, cx));
-            if let Some(ws) = app.toolbox.automation.as_mut() {
+            if let Some(ws) = app
+                .toolbox
+                .automation
+                .as_mut()
+                .filter(|ws| ws.owner == owner)
+            {
                 if let Some(scope) = scope {
                     ws.remember_catalog_scope(scope, &app.service);
                 } else {
@@ -1389,6 +1517,7 @@ fn bind_catalog_button(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Button {
         }))
 }
 fn directory(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
+    let owner = ws.owner;
     let query = ws.val(QUERY, cx).to_lowercase();
     let mut d = col().child(exchange::controls(ws, en, cx)).child(field(
         ws,
@@ -1445,7 +1574,9 @@ fn directory(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
                 .tooltip(caption.clone())
                 .child(div().min_w_0().w_full().truncate().child(caption))
                 .on_click(cx.listener(move |app, _, w, cx| {
-                    let ws = app.toolbox.automation.as_mut().unwrap();
+                    let Some(ws) = current_editor(app, owner) else {
+                        return;
+                    };
                     ws.preview = None;
                     ws.notice = None;
                     if let Some(expected) = &expected_file {
@@ -1489,7 +1620,9 @@ fn directory(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
                 Checkbox::new(format!("auto-enable-{i}"))
                     .checked(ws.library.rules[i].enabled)
                     .on_change(cx.listener(move |app, on: &bool, _, cx| {
-                        let ws = app.toolbox.automation.as_mut().unwrap();
+                        let Some(ws) = current_editor(app, owner) else {
+                            return;
+                        };
                         let mut lib = ws.library.clone();
                         lib.rules[i].enabled = *on;
                         lib.rules[i].revision += 1;
@@ -1502,13 +1635,14 @@ fn directory(ws: &Workspace, en: bool, cx: &mut Ctx<'_>) -> Div {
             label_action_row().child(title).child(
                 actions
                     .child(binding_buttons(ws, kind, i, en, cx))
-                    .child(moves(kind, i, en, cx)),
+                    .child(moves(ws, kind, i, en, cx)),
             ),
         );
     }
     d
 }
-fn moves(kind: usize, i: usize, en: bool, cx: &mut Ctx<'_>) -> Div {
+fn moves(ws: &Workspace, kind: usize, i: usize, en: bool, cx: &mut Ctx<'_>) -> Div {
+    let owner = ws.owner;
     let mut d = line();
     for (act, label) in [
         tr(en, "上移", "Up"),
@@ -1538,7 +1672,9 @@ fn moves(kind: usize, i: usize, en: bool, cx: &mut Ctx<'_>) -> Div {
                             }
                         }
                     }
-                    let ws = app.toolbox.automation.as_mut().unwrap();
+                    let Some(ws) = current_editor(app, owner) else {
+                        return;
+                    };
                     if kind == 3 {
                         apply(&mut ws.steps, i, act);
                         ws.selected = None;
@@ -1560,18 +1696,19 @@ fn moves(kind: usize, i: usize, en: bool, cx: &mut Ctx<'_>) -> Div {
     d
 }
 fn sequence(ws: &Workspace, width: f32, en: bool, cx: &mut Ctx<'_>) -> Div {
+    let owner = ws.owner;
     let toolbar = line()
         .justify_end()
-        .child(action("send", tr(en, "添加命令", "Add command"), cx))
-        .child(action("wait", tr(en, "等待", "Wait"), cx))
-        .child(action("expect", tr(en, "等待接收", "Expect"), cx))
-        .child(action("label", tr(en, "标签", "Label"), cx))
-        .child(action("repeat", tr(en, "循环", "Repeat"), cx))
+        .child(action(ws, "send", tr(en, "添加命令", "Add command"), cx))
+        .child(action(ws, "wait", tr(en, "等待", "Wait"), cx))
+        .child(action(ws, "expect", tr(en, "等待接收", "Expect"), cx))
+        .child(action(ws, "label", tr(en, "标签", "Label"), cx))
+        .child(action(ws, "repeat", tr(en, "循环", "Repeat"), cx))
         .when(ws.selected.is_some(), |row| {
-            row.child(action("replace", tr(en, "更新步骤", "Update step"), cx))
+            row.child(action(ws, "replace", tr(en, "更新步骤", "Update step"), cx))
         })
-        .child(action("clear", tr(en, "清空", "Clear"), cx))
-        .child(action("seq", tr(en, "保存序列", "Save sequence"), cx));
+        .child(action(ws, "clear", tr(en, "清空", "Clear"), cx))
+        .child(action(ws, "seq", tr(en, "保存序列", "Save sequence"), cx));
     let mut d = col()
         .child(form_row(
             width,
@@ -1617,16 +1754,14 @@ fn sequence(ws: &Workspace, width: f32, en: bool, cx: &mut Ctx<'_>) -> Div {
                                     .child(format!("{}. {caption}", i + 1)),
                             )
                             .on_click(cx.listener(move |app, _, w, cx| {
-                                app.toolbox
-                                    .automation
-                                    .as_mut()
-                                    .unwrap()
-                                    .select_step(i, w, cx);
+                                if let Some(ws) = current_editor(app, owner) {
+                                    ws.select_step(i, w, cx);
+                                }
                                 cx.notify()
                             })),
                     ),
                 )
-                .child(moves(3, i, en, cx)),
+                .child(moves(ws, 3, i, en, cx)),
         );
     }
     d
@@ -1686,18 +1821,157 @@ fn setup_library(
     Library::install_workspace_defaults(root)?;
     Ok(lib)
 }
+fn overview_fits(grid: Grid) -> bool {
+    grid.fits(&[(4, MS + control::FORM * 2.), (8, MS * 4.)])
+}
+fn device_overview(
+    ctx: &PageContext<'_>,
+    ws: &Workspace,
+    t: &Tokens,
+    en: bool,
+    cx: &mut Ctx<'_>,
+) -> Div {
+    use crate::components::app_icon::{Icon, IconId};
+    let mut rows = col();
+    for (key, name) in ctx.devices_ui.automation_targets(ctx.service) {
+        let is_current = ws.key == Some(key);
+        let title = regular_button(Button::new(("auto-overview-device", key.session_id)))
+            .accessibility_label(name.clone())
+            .tooltip(name.clone())
+            .child(div().truncate().min_w_0().child(name));
+        let title = if is_current {
+            title.primary()
+        } else {
+            title.outline()
+        };
+        let title = title.w_full().on_click(cx.listener(move |app, _, w, cx| {
+            if app.service.session_key(key.session_id) == Some(key)
+                && let Some(ws) = app.toolbox.automation.as_mut()
+            {
+                ws.select_target(Some(key), w, cx);
+                cx.notify();
+            }
+        }));
+        let snap = ctx
+            .service
+            .automation_snapshot(key)
+            .filter(|run| run.active());
+        let state = (!is_current)
+            .then(|| {
+                snap.as_ref().map(|run| match run.state {
+                    State::Paused => tr(en, "已暂停", "Paused"),
+                    State::Stopping => tr(en, "停止中", "Stopping"),
+                    _ => tr(en, "运行中", "Running"),
+                })
+            })
+            .flatten();
+        let placeholder = div().w(px(control::FORM)).flex_shrink_0();
+        let stop = if let Some(snap) = snap
+            && !is_current
+        {
+            let run = snap.id;
+            let label = tr(en, "停止", "Stop");
+            placeholder.child(
+                regular_button(Button::new(("auto-overview-stop", key.session_id)))
+                    .ghost()
+                    .w(px(control::FORM))
+                    .tooltip(label)
+                    .accessibility_label(label)
+                    .disabled(snap.state == State::Stopping)
+                    .child(Icon::new(IconId::RecordStop).size(px(control::INLINE_ICON)))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.service.automation_stop(key, run, Instant::now());
+                        cx.notify();
+                    })),
+            )
+        } else {
+            placeholder
+        };
+        rows = rows.child(
+            div()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(space::SM))
+                .child(div().min_w_0().flex_1().child(title))
+                .child(
+                    div()
+                        .w(px(control::FORM * 2.))
+                        .flex_shrink_0()
+                        .truncate()
+                        .children(state),
+                )
+                .child(stop),
+        );
+    }
+    card(
+        t,
+        Some(tr(en, "设备", "Device").into()),
+        rows.into_any_element(),
+    )
+}
+fn compact_overview(
+    ctx: &PageContext<'_>,
+    ws: &Workspace,
+    en: bool,
+    cx: &mut Ctx<'_>,
+) -> AnyElement {
+    use gpui_kit::{
+        Anchor,
+        component::menu::{DropdownMenu, PopupMenuItem},
+    };
+    let active = ctx
+        .devices_ui
+        .automation_targets(ctx.service)
+        .into_iter()
+        .filter_map(|(key, name)| {
+            let snap = ctx
+                .service
+                .automation_snapshot(key)
+                .filter(|s| s.active())?;
+            Some((key, name, snap.id))
+        })
+        .collect::<Vec<_>>();
+    let current = ws.key;
+    let app = cx.weak_entity();
+    regular_button(Button::new("auto-active-devices"))
+        .outline()
+        .label(format!("{} {}", tr(en, "运行中", "Running"), active.len()))
+        .disabled(active.is_empty())
+        .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
+            for (key, name, run) in &active {
+                let (key, run) = (*key, *run);
+                if current == Some(key) {
+                    menu = menu.label(name.clone());
+                    continue;
+                }
+                let app = app.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(format!("{name} · {}", tr(en, "停止", "Stop"))).on_click(
+                        move |_, _, cx| {
+                            let _ = app.update(cx, |app, cx| {
+                                app.service.automation_stop(key, run, Instant::now());
+                                cx.notify();
+                            });
+                        },
+                    ),
+                );
+            }
+            menu
+        })
+        .into_any_element()
+}
 pub(super) fn view(ctx: &PageContext<'_>, area: f32, t: Tokens, en: bool, cx: &mut Ctx<'_>) -> Div {
     let ws = ctx.toolbox.automation.as_ref().unwrap();
-    let grid = Grid::new(area, Columns::Twelve);
+    let owner = ws.owner;
+    let shell_grid = Grid::new(area, Columns::Twelve);
+    let show_sidebar = overview_fits(shell_grid);
+    let content_area = shell_grid.span(if show_sidebar { 8 } else { 12 });
+    let grid = Grid::new(content_area, Columns::Twelve);
     let wide = side_by_side(grid);
     let form_width = grid.span(if wide { 7 } else { 12 }) - (space::LG + space::HAIRLINE) * 2.;
-    let compact = area < control::FORM * 20.;
-    let mut nav = div()
-        .flex()
-        .items_center()
-        .gap(px(space::SM))
-        .flex_shrink_0();
-    for (i, title) in [
+    let compact = content_area < control::FORM * 20.;
+    let modes = [
         tr(en, "定时发送", "Timer"),
         if compact {
             tr(en, "序列", "Sequence")
@@ -1713,57 +1987,107 @@ pub(super) fn view(ctx: &PageContext<'_>, area: f32, t: Tokens, en: bool, cx: &m
     ]
     .into_iter()
     .enumerate()
-    {
-        if i == 3 && !lua::available() {
-            continue;
+    .filter(|(i, _)| *i != 3 || lua::available())
+    .collect::<Vec<_>>();
+    let select_mode = |app: &mut JanusApp, i: usize, w: &mut Window, cx: &mut Ctx<'_>| {
+        let Some(ws) = app.toolbox.automation.as_mut() else {
+            return;
+        };
+        ws.switch(ws.key, i, w, cx);
+        ws.refresh_catalog(i);
+        cx.notify();
+    };
+    let segmented = grid.fits(&[
+        (8, if en { MS * 2.5 } else { MS * 2. }),
+        (4, control::FORM * 4.),
+    ]);
+    let nav = if segmented {
+        let mut nav = div()
+            .flex()
+            .items_center()
+            .gap(px(space::SM))
+            .flex_shrink_0();
+        for (i, title) in modes {
+            let b = regular_button(Button::new(format!("auto-section-{i}"))).label(title);
+            nav = nav.child(
+                if ws.section == i {
+                    b.primary()
+                } else {
+                    b.outline()
+                }
+                .on_click(cx.listener(move |app, _, w, cx| select_mode(app, i, w, cx))),
+            );
         }
-        let b = regular_button(Button::new(format!("auto-section-{i}"))).label(title);
-        nav = nav.child(
-            if ws.section == i {
-                b.primary()
-            } else {
-                b.outline()
-            }
-            .on_click(cx.listener(move |app, _, _, cx| {
-                let ws = app.toolbox.automation.as_mut().unwrap();
-                ws.section = i;
-                ws.refresh_catalog(i);
-
-                ws.notice = None;
-                ws.preview = None;
-                cx.notify()
-            })),
-        );
-    }
+        nav
+    } else {
+        div().min_w(px(MS)).flex_1().child(select(
+            "auto-mode",
+            tr(en, "模式", "Mode"),
+            "",
+            Some(ws.section),
+            modes
+                .into_iter()
+                .map(|(i, name)| (i, name.into()))
+                .collect(),
+            select_mode,
+            cx,
+        ))
+    };
     let (target, top, buttons) = toolbar(ctx, ws, en, cx);
-    let buttons = if ws.section == 3 {
+    let buttons = if ws.section == 3
+        && !ws
+            .key
+            .and_then(|key| ctx.service.automation_snapshot(key))
+            .is_some_and(|run| run.active())
+    {
         buttons.child(lua::run_button(ws, en, cx))
     } else {
         buttons
     };
-    let page = col().size_full().min_h_0().child(
-        div()
-            .min_w_0()
-            .flex()
-            .items_center()
-            .gap(px(space::SM))
-            .child(target)
-            .child(nav)
-            .child(div().flex_1())
-            .child(buttons),
-    );
+    let mode_row = line().justify_between().child(nav).child(buttons);
+    let page = col()
+        .size_full()
+        .min_h_0()
+        .when(!show_sidebar, |page| {
+            page.child(
+                line()
+                    .justify_between()
+                    .child(target)
+                    .child(compact_overview(ctx, ws, en, cx)),
+            )
+        })
+        .child(mode_row);
+    let overview = show_sidebar.then(|| device_overview(ctx, ws, &t, en, cx));
     let layout = |content: Div| {
-        page.child(
+        let right = page.child(
             div()
-                .id(("automation-section", ws.section))
+                .id(("automation-section", ws.owner))
                 .min_h_0()
                 .flex_1()
                 .overflow_y_scroll()
                 .child(col().child(top).child(content)),
-        )
+        );
+        if let Some(overview) = overview {
+            div()
+                .size_full()
+                .min_h_0()
+                .flex()
+                .gap(px(shell_grid.gutter()))
+                .child(
+                    div()
+                        .id("auto-device-overview")
+                        .w(px(shell_grid.span(4)))
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(overview),
+                )
+                .child(div().w(px(content_area)).min_w_0().min_h_0().child(right))
+        } else {
+            right
+        }
     };
     if ws.section == 3 {
-        return layout(col().child(lua::view(ctx, area, t, en, cx)));
+        return layout(col().child(lua::view(ctx, content_area, t, en, cx)));
     }
     let mut body = col();
     if ws.section != 0 {
@@ -1791,16 +2115,19 @@ pub(super) fn view(ctx: &PageContext<'_>, area: f32, t: Tokens, en: bool, cx: &m
                 .min_h(px(control::FORM * 2.))
                 .w_full(),
         );
-    let mut actions = line()
-        .justify_end()
-        .child(action("preview", tr(en, "预览", "Preview"), cx));
+    let mut actions =
+        line()
+            .justify_end()
+            .child(action(ws, "preview", tr(en, "预览", "Preview"), cx));
     if ws.section == 0 {
         let immediate = col().justify_end().h(px(control::FORM)).child(
             Checkbox::new("auto-immediate")
                 .label(tr(en, "立即发送", "Immediate"))
                 .checked(ws.immediate)
-                .on_change(cx.listener(|app, v: &bool, _, cx| {
-                    app.toolbox.automation.as_mut().unwrap().immediate = *v;
+                .on_change(cx.listener(move |app, v: &bool, _, cx| {
+                    if let Some(ws) = current_editor(app, owner) {
+                        ws.immediate = *v;
+                    }
                     cx.notify();
                 })),
         );
@@ -1814,17 +2141,23 @@ pub(super) fn view(ctx: &PageContext<'_>, area: f32, t: Tokens, en: bool, cx: &m
             ],
         ));
         actions = actions
-            .child(action("new", tr(en, "新建", "New"), cx))
-            .child(action("timer", tr(en, "保存定时任务", "Save timer"), cx));
+            .child(action(ws, "new", tr(en, "新建", "New"), cx))
+            .child(action(
+                ws,
+                "timer",
+                tr(en, "保存定时任务", "Save timer"),
+                cx,
+            ));
         actions = actions.child(action(
+            ws,
             "lines",
             tr(en, "按行生成序列", "Split into steps"),
             cx,
         ));
     } else if ws.section == 1 {
         actions = actions
-            .child(action("new", tr(en, "新建", "New"), cx))
-            .child(action("save", tr(en, "保存命令", "Save command"), cx));
+            .child(action(ws, "new", tr(en, "新建", "New"), cx))
+            .child(action(ws, "save", tr(en, "保存命令", "Save command"), cx));
     } else {
         body = body
             .child(form_row(
@@ -1844,8 +2177,8 @@ pub(super) fn view(ctx: &PageContext<'_>, area: f32, t: Tokens, en: bool, cx: &m
                 ],
             ));
         actions = actions
-            .child(action("test", tr(en, "测试", "Test"), cx))
-            .child(action("rule", tr(en, "保存规则", "Save rule"), cx));
+            .child(action(ws, "test", tr(en, "测试", "Test"), cx))
+            .child(action(ws, "rule", tr(en, "保存规则", "Save rule"), cx));
     }
     body = body.child(actions);
     if let Some(s) = &ws.preview {
@@ -2073,6 +2406,7 @@ impl JanusApp {
         });
         self.open_automation(id, epoch, w, cx);
         let ws = self.toolbox.automation.as_mut().unwrap();
+        ws.switch(ws.key, section, w, cx);
         if ws.key.map(|k| (k.session_id, k.epoch)) != Some((id, epoch)) || ws.has_draft(cx) {
             ws.notice = Some(if ws.has_draft(cx) {
                 ("请先保存草稿", "Save the draft first")
@@ -2086,7 +2420,6 @@ impl JanusApp {
             ws.rx = Some(scope.rx);
             ws.load_catalog_item(k, i, &scope.file, &lib, w, cx);
             ws.local_files[1] = Some((scope.file, lib));
-            ws.section = 1;
             ws.dirty = false;
             cx.notify();
             return true;
@@ -2132,13 +2465,13 @@ impl JanusApp {
         };
         ws.rx = Some(rx);
         ws.load_item(k, i, w, cx);
-        ws.section = section;
         ws.dirty = false;
         cx.notify();
         true
     }
 }
 fn binding_buttons(ws: &Workspace, k: usize, i: usize, en: bool, cx: &mut Ctx<'_>) -> Div {
+    let owner = ws.owner;
     let Some((id, _, bound)) = ws.library.entries(k).get(i).copied() else {
         return div();
     };
@@ -2169,7 +2502,17 @@ fn binding_buttons(ws: &Workspace, k: usize, i: usize, en: bool, cx: &mut Ctx<'_
                 .label(label)
                 .disabled(!clear && ws.key.is_none())
                 .on_click(cx.listener(move |app, _, _, cx| {
-                    let ws = app.toolbox.automation.as_ref().unwrap();
+                    if current_editor(app, owner).is_none() {
+                        return;
+                    }
+                    let Some(ws) = app
+                        .toolbox
+                        .automation
+                        .as_ref()
+                        .filter(|ws| ws.owner == owner)
+                    else {
+                        return;
+                    };
                     let binding = if clear {
                         Some(None)
                     } else {
@@ -2181,7 +2524,9 @@ fn binding_buttons(ws: &Workspace, k: usize, i: usize, en: bool, cx: &mut Ctx<'_
                                 .map(Some)
                         })
                     };
-                    let ws = app.toolbox.automation.as_mut().unwrap();
+                    let Some(ws) = current_editor(app, owner) else {
+                        return;
+                    };
                     if let Some(binding) = binding {
                         let mut lib = ws.library.clone();
                         macro_rules! set {
@@ -2222,6 +2567,18 @@ fn binding_buttons(ws: &Workspace, k: usize, i: usize, en: bool, cx: &mut Ctx<'_
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stale_editor_controls_reject_previous_effective_root_even_with_same_owner() {
+        use std::path::Path;
+        let a = Some(Path::new("capture-A"));
+        let b = Some(Path::new("capture-B"));
+        assert!(super::editor_is_current(14, 14, a, a));
+        assert!(!super::editor_is_current(14, 14, a, b));
+        assert!(!super::editor_is_current(14, 15, a, a));
+        assert!(super::editor_is_current(1, 1, None, None));
+        assert!(!super::editor_is_current(1, 1, None, b));
+    }
+
     #[test]
     fn two_device_catalogs_remain_independent_and_old_menu_ids_expire() {
         use janus_services::automation_plans::Library;
@@ -2424,6 +2781,7 @@ mod tests {
             // The workspace excludes the caption frame and navigation rail.
             let content = window - MS - (space::LG + space::HAIRLINE) * 2.;
             let grid = Grid::new(content, Columns::Twelve);
+            assert_eq!(super::overview_fits(grid), window == 1280.);
             let wide = side_by_side(grid);
             assert_eq!(wide, window == 1280.);
             let editor = Grid::new(
