@@ -186,7 +186,7 @@ impl Default for Values {
             stats: true,
             linked: true,
             window: 10,
-            path: "Documents/Janus".into(),
+            path: janus_services::SettingsStore::DATA_ALIAS.into(),
             lines: 2000,
             mib: 64,
             raw: true,
@@ -200,6 +200,14 @@ impl Default for Values {
 pub(super) const TERMINAL_ENDINGS: [usize; 4] = [1, 3, 0, 2];
 
 impl Values {
+    pub(super) fn displayed_folder(&self) -> String {
+        if self.path == janus_services::SettingsStore::DATA_ALIAS {
+            janus_services::SettingsStore::default_data_path()
+        } else {
+            self.path.clone()
+        }
+    }
+
     pub(crate) fn session_ending(&self) -> usize {
         TERMINAL_ENDINGS.get(self.ending).copied().unwrap_or(1)
     }
@@ -328,6 +336,9 @@ impl Values {
     }
 }
 fn valid_directory(path: &str) -> bool {
+    if path == janus_services::SettingsStore::DATA_ALIAS {
+        return janus_services::SettingsStore::data_directory().is_some();
+    }
     let path = path.replace('\\', "/");
     let bytes = path.as_bytes();
     let tail = if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1..3] == *b":/" {
@@ -589,7 +600,7 @@ mod tests {
         p.draft.size = 20;
         p.draft.path = "D:/logs".into();
         p.apply(&mut MemoryOnly).unwrap();
-        assert_eq!(p.applied.path, "Documents/Janus");
+        assert_eq!(p.applied.path, janus_services::SettingsStore::DATA_ALIAS);
         p.reset();
         assert_eq!(p.draft.size, 14);
         assert_eq!(p.applied.size, 20);
@@ -602,6 +613,32 @@ mod tests {
         assert_ne!(active.path, p.applied.path);
         assert!(!p.dirty(Storage));
     }
+    #[test]
+    fn portable_default_follows_binary_but_explicit_folders_survive_reload() {
+        let mut p = Drafts {
+            section: Storage,
+            ..Default::default()
+        };
+        let exe = std::env::current_exe().unwrap();
+        let expected = exe.parent().unwrap().join("data");
+        assert_eq!(std::path::Path::new(&p.draft.displayed_folder()), expected);
+        for path in ["Documents/Janus", "D:/logs"] {
+            p.draft.path = path.into();
+            p.apply(&mut MemoryOnly).unwrap();
+            let saved = serde_json::to_vec(&p.applied).unwrap();
+            let restored: Values = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(restored.displayed_folder(), path);
+        }
+        p.reset();
+        p.apply(&mut MemoryOnly).unwrap();
+        assert_eq!(p.applied.path, "data");
+        assert_eq!(
+            std::path::Path::new(&p.applied.displayed_folder()),
+            expected
+        );
+        assert!(!valid_directory("data/private"));
+    }
+
     #[test]
     fn rejects_invalid_input_and_failed_save() {
         struct Fail(&'static str);
@@ -629,7 +666,7 @@ mod tests {
         p.draft.path = r"D:\data".into();
         for error in ["denied", "disk full"] {
             assert_eq!(p.apply(&mut Fail(error)), Err(error));
-            assert_eq!(p.applied.path, "Documents/Janus");
+            assert_eq!(p.applied.path, janus_services::SettingsStore::DATA_ALIAS);
             assert!(p.dirty(Storage));
         }
         p.section = Appearance;

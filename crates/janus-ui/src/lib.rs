@@ -786,7 +786,7 @@ impl JanusApp {
 
     pub fn reset_data_path(&mut self) {
         let settings = self.service.settings_mut();
-        settings.set_data_path("Documents/Janus".to_owned());
+        settings.set_data_path(janus_services::SettingsStore::default_data_path());
         settings.save();
     }
 

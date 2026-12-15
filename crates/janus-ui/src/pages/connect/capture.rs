@@ -184,6 +184,16 @@ impl Capture {
 }
 
 impl JanusApp {
+    pub(crate) fn update_recording_folder(&mut self, folder: &str) {
+        let directory = resolve(folder, std::env::home_dir());
+        for fields in self.devices_ui.fields.values_mut() {
+            if let Some(capture) = &mut fields.capture {
+                // The open segment owns its original path. Only new starts use this one.
+                capture.directory.clone_from(&directory);
+            }
+        }
+    }
+
     pub(crate) fn poll_captures(&mut self) -> bool {
         let ui = &mut self.devices_ui;
         let mut changed = false;
@@ -218,7 +228,16 @@ impl JanusApp {
 mod tests {
     use super::*;
     #[test]
-    fn recording_resolves_only_explicit_or_documents_paths() {
+    fn recording_resolves_portable_explicit_and_documents_paths() {
+        let expected = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("data");
+        assert_eq!(resolve("data", None).as_ref(), Some(&expected));
+        let rec = Capture::new("fixture", "data", true, false);
+        assert_eq!(rec.directory, Some(expected));
+        assert!(resolve("data/../private", None).is_none());
         let home = std::env::temp_dir();
         assert_eq!(
             resolve("Documents/Janus", Some(home.clone())),

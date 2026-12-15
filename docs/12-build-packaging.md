@@ -5,6 +5,10 @@
 
 ---
 
+## 便携版录制目录
+
+默认录制目录为可执行文件旁的 `data\`，即由 Rust [`std::env::current_exe()`](https://doc.rust-lang.org/std/env/fn.current_exe.html) 定位正在运行的程序，再按需建目录；不会以快捷方式的工作目录为基准。Windows 在实际写入时检查权限，构建不赋予目录权限，不请求管理员运行。Microsoft [建议桌面应用用正常权限运行](https://learn.microsoft.com/en-us/windows/win32/secbp/running-with-administrator-privileges)，且[不把用户数据写进 Program Files](https://learn.microsoft.com/en-us/windows/win32/shell/sec-shell)。若程序放在受保护或只读目录，请在设置中选择可写的本地目录；安装版可由部署方案选用每用户应用数据目录。Janus 不自动切换目录或复制历史文件。
+
 ## 1. Rust 构建命令
 
 ### 1.1 常用命令

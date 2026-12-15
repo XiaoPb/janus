@@ -174,7 +174,7 @@ struct MockDefaults {
 }
 impl MockDefaults {
     fn apply(&self, session: &mut Session) {
-        // The settings default "Documents/Janus" is an alias. This simulated
+        // Portable and legacy Documents settings are aliases. This simulated
         // Windows recorder uses its example drive until a concrete path is chosen.
         if self.folder.as_bytes().get(1) == Some(&b':') {
             session.recording.folder.clone_from(&self.folder);

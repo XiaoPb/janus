@@ -6,8 +6,11 @@
 
 use std::path::{Path, PathBuf};
 
-/// The only relative settings alias is Documents, never the process working directory.
+/// Resolve the portable default and preserve existing Documents aliases; never use CWD.
 pub(crate) fn resolve_recording_root(folder: &str, home: Option<PathBuf>) -> Option<PathBuf> {
+    if folder == janus_services::SettingsStore::DATA_ALIAS {
+        return janus_services::SettingsStore::data_directory();
+    }
     let path = Path::new(folder);
     if path
         .components()

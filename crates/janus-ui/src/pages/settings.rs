@@ -394,13 +394,16 @@ fn apply(this: &mut JanusApp, cx: &mut Context<JanusApp>, persist: bool) {
             );
         }
         Language => this.set_language_choice(v.language(), cx),
-        Storage => this.service.settings_mut().set_data_path(v.path),
+        Storage => {
+            this.update_recording_folder(&v.path);
+            this.service.settings_mut().set_data_path(v.path);
+        }
         _ => {}
     }
     cx.notify();
 }
 fn editor(this: &mut JanusApp, window: &mut Window, cx: &mut Context<JanusApp>) {
-    let value = this.preferences.state.draft.path.clone();
+    let value = this.preferences.state.draft.displayed_folder();
     let input = cx.new(|cx| InputState::new(window, cx).default_value(value));
     cx.subscribe_in(&input, window, |this, input, event: &InputEvent, _, cx| {
         if matches!(event, InputEvent::Change) && this.preferences.path.as_ref() == Some(input) {
@@ -964,8 +967,8 @@ pub fn render(
                     Button::new("path")
                         .min_h(px(34.))
                         .max_w(relative(0.55))
-                        .tooltip(v.path.clone())
-                        .child(div().min_w_0().truncate().child(v.path.clone()))
+                        .tooltip(v.displayed_folder())
+                        .child(div().min_w_0().truncate().child(v.displayed_folder()))
                         .accessibility_label(l("prefs_recording_folder"))
                         .outline()
                         .on_click(cx.listener(|this, _, window, cx| editor(this, window, cx))),

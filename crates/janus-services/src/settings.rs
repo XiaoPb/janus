@@ -47,7 +47,7 @@ impl Default for SettingsStore {
             theme_mode: ThemeMode::default(),
             window_bounds: WindowBounds::default(),
             font_size: 14,
-            data_path: "Documents/Janus".to_owned(),
+            data_path: Self::default_data_path(),
             recent_connections: Vec::new(),
         }
     }
@@ -95,12 +95,31 @@ impl SettingsStore {
         self.font_size = font_size.clamp(10, 24);
     }
 
+    /// Persist a location token for portable installations, never a CWD-relative path.
+    pub const DATA_ALIAS: &'static str = "data";
+
+    pub fn data_directory() -> Option<std::path::PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let parent = exe.parent().filter(|dir| dir.is_absolute())?;
+        Some(parent.join(Self::DATA_ALIAS))
+    }
+
+    pub fn default_data_path() -> String {
+        Self::data_directory()
+            .and_then(|p| p.into_os_string().into_string().ok())
+            .unwrap_or_default()
+    }
+
     pub fn data_path(&self) -> &str {
         &self.data_path
     }
 
     pub fn set_data_path(&mut self, data_path: String) {
-        self.data_path = data_path;
+        self.data_path = if data_path == Self::DATA_ALIAS {
+            Self::default_data_path()
+        } else {
+            data_path
+        };
     }
 
     pub fn recent_connections(&self) -> &[ConnectParams] {
@@ -125,7 +144,14 @@ mod tests {
         assert_eq!(settings.language(), Language::SimplifiedChinese);
         assert_eq!(settings.window_bounds(), WindowBounds::default());
         assert_eq!(settings.font_size(), 14);
-        assert_eq!(settings.data_path(), "Documents/Janus");
+        assert_eq!(
+            std::path::Path::new(settings.data_path()),
+            std::env::current_exe()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("data")
+        );
         assert!(settings.recent_connections().is_empty());
     }
 

@@ -759,11 +759,6 @@ mod tests {
 
     #[test]
     fn binding_callback_starts_lazy_recording_and_tracks_only_live_paths() {
-        use std::{
-            io::Write,
-            net::{Ipv4Addr, TcpListener},
-            time::{Duration, Instant},
-        };
         let dir = std::env::temp_dir().join(format!(
             "janus-csv-bind-{}-{}",
             std::process::id(),
@@ -772,7 +767,27 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let folder = dir.to_str().unwrap();
+        exercise_capture(&dir, dir.to_str().unwrap());
+    }
+
+    #[test]
+    #[ignore = "copy this test binary to a fresh JANUS_TEST_EXE_DIR, then run from a different CWD"]
+    fn portable_binding_saves_beside_the_executable() {
+        let scratch = std::path::PathBuf::from(std::env::var_os("JANUS_TEST_EXE_DIR").unwrap());
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(exe.parent(), Some(scratch.as_path()));
+        assert_ne!(std::env::current_dir().unwrap(), scratch);
+        let dir = scratch.join("data");
+        assert!(!dir.try_exists().unwrap());
+        exercise_capture(&dir, janus_services::SettingsStore::DATA_ALIAS);
+    }
+
+    fn exercise_capture(dir: &std::path::Path, folder: &str) {
+        use std::{
+            io::Write,
+            net::{Ipv4Addr, TcpListener},
+            time::{Duration, Instant},
+        };
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let mut service = janus_services::AppService::new();
         let device = service.connect_tcp(listener.local_addr().unwrap()).unwrap();
@@ -838,7 +853,7 @@ mod tests {
         Capture::after_binding(&mut service, b, folder, "Bench");
         assert!(service.protocol_csv_status(b).unwrap().finished);
         for file in published.files {
-            assert!(file.starts_with(&dir));
+            assert!(file.starts_with(dir));
             std::fs::remove_file(file).unwrap();
         }
         for name in ["HR", "HRV"] {
