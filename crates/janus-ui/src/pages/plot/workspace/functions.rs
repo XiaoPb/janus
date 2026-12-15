@@ -27,6 +27,7 @@ pub(super) struct FunctionTab {
     group: GhGroup,
     pub(super) doc: Document,
     cursor: u64,
+    received: u64,
     #[cfg(debug_assertions)]
     first: Option<(std::time::Instant, u64)>,
 }
@@ -51,8 +52,8 @@ fn empty(g: &GhGroup) -> Dataset {
 
 /// Keep one X per actual decoded record, even for sparse or non-finite fields.
 /// Breaks do not add artificial samples to the axis, stats or exported CSV.
-fn append(d: &mut Dataset, g: &GhGroup, batch: GhBatch, after: u64) -> bool {
-    let mut changed = false;
+fn append(d: &mut Dataset, g: &GhGroup, batch: GhBatch, after: u64) -> usize {
+    let mut accepted = 0;
     let mut prev = after;
     for r in batch.records {
         let Some(f) = r.gh else { continue };
@@ -68,7 +69,7 @@ fn append(d: &mut Dataset, g: &GhGroup, batch: GhBatch, after: u64) -> bool {
         let Ok(x) = i64::try_from(f.ordinal) else {
             continue;
         };
-        if !changed {
+        if accepted == 0 {
             for name in g.columns() {
                 if !d.names.contains(&name) {
                     d.names.push(name);
@@ -76,7 +77,7 @@ fn append(d: &mut Dataset, g: &GhGroup, batch: GhBatch, after: u64) -> bool {
                 }
             }
         }
-        if (f.discontinuity || f.ordinal != prev + 1 || (!changed && batch.dropped > 0))
+        if (f.discontinuity || f.ordinal != prev + 1 || (accepted == 0 && batch.dropped > 0))
             && let Axis::Frames { breaks, .. } = &mut d.axis
         {
             breaks.insert(x);
@@ -97,11 +98,11 @@ fn append(d: &mut Dataset, g: &GhGroup, batch: GhBatch, after: u64) -> bool {
                 d.values[i][index] = Some(*v);
             }
         }
-        changed = true;
+        accepted += 1;
         prev = f.ordinal;
     }
     if d.x.len() > MAX_SAMPLES {
-        let trim = d.x.len() - MAX_SAMPLES + MAX_SAMPLES / 8;
+        let trim = d.x.len() - MAX_SAMPLES;
         d.x.drain(..trim);
         for col in &mut d.values {
             col.drain(..trim);
@@ -110,7 +111,7 @@ fn append(d: &mut Dataset, g: &GhGroup, batch: GhBatch, after: u64) -> bool {
             *breaks = breaks.split_off(&d.x[0]);
         }
     }
-    changed
+    accepted
 }
 
 /// Reserve real column keys before the first frame containing optional data.
@@ -149,7 +150,8 @@ impl FunctionTab {
     fn create(g: GhGroup, batch: GhBatch, defaults: Defaults) -> Option<Self> {
         let mut d = empty(&g);
         let cursor = batch.cursor;
-        if g.fields.is_empty() || !append(&mut d, &g, batch, 0) {
+        let received = append(&mut d, &g, batch, 0) as u64;
+        if g.fields.is_empty() || received == 0 {
             return None;
         }
         let mut doc = Document::build(d);
@@ -162,6 +164,7 @@ impl FunctionTab {
             group: g,
             doc,
             cursor,
+            received,
             #[cfg(debug_assertions)]
             first: None,
         })
@@ -212,15 +215,16 @@ impl FunctionTab {
         // The per-function ordinal is cumulative even when the device ID wraps.
         // A paused chart retains the displayed frame while its queue keeps filling.
         let cached = self.doc.queued.as_ref().unwrap_or(data).x.len();
-        let total = self.cursor;
+        // The source cursor includes history evicted before this tab opened.
+        let total = self.received;
         if en {
             format!(
-                "{} · {cached} cached frames · RX {total} frames · Frame ID {id} · {n} signals · ≈{seconds:.3} s",
+                "{} · {cached} cached frames · Plot received {total} frames · Frame ID {id} · {n} signals · ≈{seconds:.3} s",
                 self.title(en)
             )
         } else {
             format!(
-                "{} · 缓存 {cached} 帧 · RX 总计 {total} 帧 · Frame ID {id} · {n} 路信号 · ≈{seconds:.3} s",
+                "{} · 缓存 {cached} 帧 · 绘图已接收 {total} 帧 · Frame ID {id} · {n} 路信号 · ≈{seconds:.3} s",
                 self.title(en)
             )
         }
@@ -256,7 +260,9 @@ impl FunctionTab {
         } else {
             &mut d.data
         };
-        if append(target, &g, b, after)
+        let accepted = append(target, &g, b, after);
+        self.received = self.received.saturating_add(accepted as u64);
+        if accepted != 0
             && !d.paused
             && (d.follow || d.charts.iter().any(|chart| chart.range.1 <= d.data.x[0]))
         {

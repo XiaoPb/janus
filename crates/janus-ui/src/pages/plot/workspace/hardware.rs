@@ -9,7 +9,6 @@ struct Feed {
     binding: StreamBinding,
     route: String,
     cursor: u64,
-    received: u64,
     series: ChannelSeries,
     stale: bool,
 }
@@ -27,7 +26,6 @@ impl Feed {
             }
             for (k, v) in r.fields {
                 if k == field && v.is_finite() {
-                    self.received = self.received.saturating_add(1);
                     self.series.push(r.time_ms as f64 / 1000., v, 8192);
                 }
             }
@@ -89,14 +87,14 @@ impl Binding {
         // Protocol snapshots may contain other fields/routes: count only the
         // selected numeric stream, never the global record sequence.
         let (cached, total) = match &self.feed {
-            Some(feed) => (feed.series.len(), feed.received),
+            Some(feed) => (feed.series.len(), feed.series.samples()),
             None => (doc.queued.as_ref().unwrap_or(&doc.data).x.len(), self.seen),
         };
         // Generic protocol snapshots contain only retained history plus subsequent
         // updates. The count cannot recover per-field points evicted before opening.
         match (self.feed.is_some(), en) {
-            (true, true) => format!(" · {cached} cached samples · Plot received {total} samples"),
-            (true, false) => format!(" · 缓存 {cached} 点 · 本图已接收 {total} 点"),
+            (true, true) => format!(" · {cached} cached samples · Current span RX {total} samples"),
+            (true, false) => format!(" · 缓存 {cached} 点 · 当前段已接收 {total} 点"),
             (false, true) => format!(" · {cached} cached samples · RX {total} samples"),
             (false, false) => format!(" · 缓存 {cached} 点 · RX 总计 {total} 点"),
         }
@@ -139,7 +137,6 @@ impl JanusApp {
             binding,
             route,
             cursor: 0,
-            received: 0,
             series: ChannelSeries::new(0),
             stale: false,
         };
@@ -362,6 +359,7 @@ impl JanusApp {
 
 pub(super) fn manage(en: bool, cx: &mut Cx<'_>) -> Button {
     Button::new("live-manage-source")
+        .h(px(super::TOOLBAR_HEIGHT))
         .label(if en {
             "Select protocol source"
         } else {
@@ -386,6 +384,7 @@ pub(super) fn selector(b: &Binding, en: bool, cx: &mut Cx<'_>) -> AnyElement {
     choices::single_in(
         Button::new("uart-plot-channel")
             .small()
+            .h(px(super::TOOLBAR_HEIGHT))
             .label(b.name.clone())
             .child(Icon::new(IconId::Expand).size(px(13.)))
             .accessibility_label(if en { "Protocol field" } else { "协议字段" }),
@@ -434,7 +433,6 @@ mod tests {
             binding: s.binding,
             route: s.records[0].route.clone(),
             cursor: 0,
-            received: 0,
             series: ChannelSeries::new(0),
             stale: false,
         };
@@ -446,7 +444,22 @@ mod tests {
         s.records[0].seq = 3;
         f.consume(s, "a");
         assert_eq!(f.series.samples(), 1);
-        assert_eq!(f.received, 1);
+        let mut gap = janus_services::preview_protocol(
+            janus_services::ProtocolConfig {
+                id: "plain-text".into(),
+                version: 1,
+                line: None,
+            },
+            b"a=2\n",
+        )
+        .unwrap();
+        gap.binding = f.binding;
+        gap.cursor = 12;
+        gap.dropped = 10;
+        gap.records[0].seq = 12;
+        gap.records[0].route.clone_from(&f.route);
+        f.consume(gap, "a");
+        assert_eq!((f.series.len(), f.series.samples()), (1, 1));
     }
     #[test]
     fn uart_dataset_preserves_duplicate_read_timestamps_and_alignment() {

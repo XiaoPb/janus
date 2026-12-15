@@ -1125,6 +1125,67 @@ fn card(t: Tokens) -> gpui_kit::Div {
         .border_color(rgb(t.line))
         .bg(rgb(t.surface))
 }
+const TOOLBAR_HEIGHT: f32 = 30.;
+
+fn toolbar_control(id: &str) -> bool {
+    matches!(
+        id,
+        "open-file"
+            | "picker"
+            | "switch-source"
+            | "playback-toggle"
+            | "workspace-zoom"
+            | "workspace-reset"
+            | "add-chart"
+            | "pause"
+            | "follow"
+            | "gh-rate"
+            | "play"
+            | "stop"
+            | "seek-back"
+            | "seek-forward"
+            | "loop"
+    ) || id.starts_with("edit-csv-")
+}
+
+fn toolbar_switch(
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+    apply: fn(&mut Document, bool),
+    cx: &mut Cx<'_>,
+) -> AnyElement {
+    // Kit styles the switch wrapper, not the inner hit area. Extend the
+    // target into the padding using the same captured value, not a second toggle.
+    let switch = Switch::new(id)
+        .with_size(Size::Medium)
+        .checked(checked)
+        .label(label)
+        .accessibility_label(label)
+        .on_change(cx.listener(move |app, v: &bool, _, cx| {
+            cx.stop_propagation();
+            if let Some(doc) = app.plot_workspace.current_mut() {
+                apply(doc, *v);
+                cx.notify();
+            }
+        }));
+    div()
+        .id(SharedString::from(format!("{id}-target")))
+        .h(px(TOOLBAR_HEIGHT))
+        .flex_none()
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .child(switch)
+        .on_click(cx.listener(move |app, _, _, cx| {
+            if let Some(doc) = app.plot_workspace.current_mut() {
+                apply(doc, !checked);
+                cx.notify();
+            }
+        }))
+        .into_any_element()
+}
+
 fn button(
     id: &str,
     title: impl Into<SharedString>,
@@ -1139,6 +1200,12 @@ fn button(
             f(&mut app.plot_workspace, w, cx);
             cx.notify();
         }));
+    let is_toolbar = toolbar_control(id);
+    let button = if is_toolbar {
+        button.with_size(Size::Medium).h(px(TOOLBAR_HEIGHT)).px_2()
+    } else {
+        button
+    };
     let glyph = match id {
         "open-file" | "picker" => IconId::OpenFolder,
         "add-chart" => IconId::Add,
@@ -1153,7 +1220,7 @@ fn button(
         _ if id.starts_with("edit-csv-") => IconId::Settings,
         _ => return button,
     };
-    button.child(Icon::new(glyph).size(px(13.)))
+    button.child(Icon::new(glyph).size(px(if is_toolbar { 15. } else { 13. })))
 }
 fn field(name: &'static str, input: &Field, width: f32) -> gpui_kit::Div {
     row()
@@ -1595,7 +1662,7 @@ fn csv_file_button(en: bool, reselect: bool, cx: &mut Cx<'_>) -> Button {
         (true, true) => ("picker", "Choose CSV…"),
         (true, false) => ("picker", "选择 CSV…"),
     };
-    let button = button(id, title, cx, |w, window, cx| w.choose_csv(window, cx)).h(px(24.));
+    let button = button(id, title, cx, |w, window, cx| w.choose_csv(window, cx));
     if reselect { button } else { button.outline() }
 }
 
@@ -3495,7 +3562,7 @@ fn render_content(
         .border_b_1()
         .border_color(rgb(t.line))
         .child(source_actions);
-    let mut details = toolbar().text_size(px(11.)).text_color(rgb(t.ink_muted));
+    let mut details = toolbar().text_size(px(13.)).text_color(rgb(t.ink_muted));
     if let Some(f) = function {
         details = details.child(functions::rate_editor(w, f, en, cx));
     }
@@ -3516,6 +3583,7 @@ fn render_content(
         };
         details = details.child(
             Button::new("plot-live-review-source")
+                .h(px(TOOLBAR_HEIGHT))
                 .link()
                 .label(action)
                 .on_click(cx.listener(move |app, _, _, cx| {
@@ -3580,7 +3648,7 @@ fn render_content(
             (false, true) => "含表头",
             (false, false) => "无表头",
         };
-        let mut import = action_group();
+        let mut import = action_group().flex_wrap().max_w_full();
         for (i, title) in [
             if en {
                 format!("Rate  {axis_caption}")
@@ -3711,31 +3779,21 @@ fn render_content(
     }
     let link_name = if en { "Link X" } else { "联动 X 轴" };
     let stats_name = if en { "Statistics" } else { "显示统计" };
-    let link = Switch::new("plot-link")
-        .with_size(Size::Small)
-        .checked(d.linked)
-        .label(link_name)
-        .accessibility_label(link_name)
-        .on_change(cx.listener(|app, v: &bool, _, cx| {
-            if let Some(doc) = app.plot_workspace.current_mut() {
-                doc.set_linked(*v);
-                cx.notify();
-            }
-        }));
-    // Keep both switches on the settings row, leaving room for Add chart.
-    details = details.child(link).child(
-        Switch::new("plot-stats")
-            .with_size(Size::Small)
-            .checked(d.show_stats)
-            .label(stats_name)
-            .accessibility_label(stats_name)
-            .on_change(cx.listener(|app, v: &bool, _, cx| {
-                if let Some(doc) = app.plot_workspace.current_mut() {
-                    doc.show_stats = *v;
-                    cx.notify();
-                }
-            })),
-    );
+    details = details
+        .child(toolbar_switch(
+            "plot-link",
+            link_name,
+            d.linked,
+            Document::set_linked,
+            cx,
+        ))
+        .child(toolbar_switch(
+            "plot-stats",
+            stats_name,
+            d.show_stats,
+            |doc, v| doc.show_stats = v,
+            cx,
+        ));
     header = header.child(button(
         "add-chart",
         if en { "Add chart" } else { "添加图表" },
@@ -3875,6 +3933,27 @@ mod csv_tab_tests {
     }
 
     use super::*;
+
+    #[test]
+    fn source_and_toolbar_share_button_metrics_without_changing_chart_actions() {
+        for id in [
+            "open-file",
+            "picker",
+            "switch-source",
+            "playback-toggle",
+            "workspace-zoom",
+            "workspace-reset",
+            "add-chart",
+            "edit-csv-0",
+            "edit-csv-1",
+            "edit-csv-2",
+            "gh-rate",
+        ] {
+            assert!(toolbar_control(id));
+        }
+        assert!(!toolbar_control("chart-1-zoom"));
+        assert!(!toolbar_control("chart-2-remove"));
+    }
 
     #[test]
     fn status_follows_source_and_current_chart_count() {

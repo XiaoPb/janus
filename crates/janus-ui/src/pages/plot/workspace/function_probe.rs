@@ -231,14 +231,20 @@ mod tests {
         let mut tab = FunctionTab::create(g, b, defaults()).unwrap();
         assert!(
             tab.description(false)
-                .contains("缓存 1 帧 · RX 总计 257 帧 · Frame ID 1")
+                .contains("缓存 1 帧 · 绘图已接收 1 帧 · Frame ID 1")
         );
         tab.doc.paused = true;
         let (g, b) = fixture(6, 3, 258);
         tab.update(g, b, defaults());
         let status = tab.description(true);
-        assert!(status.contains("2 cached frames · RX 258 frames · Frame ID 1"));
+        assert!(status.contains("2 cached frames · Plot received 2 frames · Frame ID 1"));
         assert!(!status.contains("dropped"));
+        let (g, mut b) = fixture(6, 3, 270);
+        b.dropped = 11;
+        tab.update(g, b, defaults());
+        assert_eq!(tab.cursor, 270);
+        assert_eq!(tab.received, 3);
+        assert_eq!(tab.doc.queued.as_ref().unwrap().x, [257, 258, 270]);
     }
     #[test]
     fn interleaved_functions_share_neither_channels_nor_session_identity() {
@@ -389,7 +395,8 @@ mod tests {
         }
         assert_eq!(tab.doc.data.x, [1]);
         tab.doc.toggle_live_pause();
-        assert!(tab.doc.data.x.len() <= MAX_SAMPLES);
+        assert_eq!(tab.doc.data.x.len(), MAX_SAMPLES);
+        assert_eq!(tab.received, 2199);
         assert_eq!(tab.doc.data.x.last(), Some(&2199));
         tab.freeze();
         let (g, b) = fixture(2, 2, 2200);
