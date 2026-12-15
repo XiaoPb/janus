@@ -7,11 +7,7 @@ pub(super) fn allowed(r: &CommandRow, p: &Profile, gate: bool, started: Option<u
         && p.commands
             .iter()
             .any(|spec| Some(&spec.id) == r.capability.as_ref())
-        && (started.is_none()
-            || matches!(
-                r.id.as_str(),
-                "report_event" | "switch_slot_func" | "fifo_thr"
-            ))
+        && (started.is_none() || r.id != "chip_ctrl")
 }
 fn packet(raw: &str) -> Option<Vec<u8>> {
     let hex = raw

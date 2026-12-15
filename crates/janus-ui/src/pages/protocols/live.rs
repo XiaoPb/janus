@@ -398,6 +398,7 @@ fn labeled(label: &'static str, control: impl gpui_kit::IntoElement, t: Tokens) 
     stack()
         .flex_1()
         .min_w(px(182.))
+        .max_w(px(292.))
         .child(hint(label, t))
         .child(control)
 }
@@ -744,13 +745,36 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
                     .child(Input::new(&e.params).aria_label("HEX"));
             }
         }
-        cmd = cmd.child(
-            row()
-                .flex_wrap()
-                .child(
-                    Button::new("live-encode")
-                        .label(w("预览编码", "Preview bytes"))
-                        .on_click(cx.listener(move |app, _, _, cx| {
+        cmd =
+            cmd.child(
+                row()
+                    .flex_wrap()
+                    .child(
+                        Button::new("live-encode")
+                            .label(w("预览编码", "Preview bytes"))
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                if !app.binding_open(b) {
+                                    return;
+                                }
+                                let e = &mut app.protocol_panel.live;
+                                if e.target != Some(b) || e.id != b.protocol.id {
+                                    return;
+                                }
+                                e.message = None;
+                                e.preview = None;
+                                match e.command(cx).and_then(|cmd| {
+                                    app.service
+                                        .preview_command(b, cmd)
+                                        .map_err(|err| err.to_string())
+                                }) {
+                                    Ok(preview) => e.preview = Some(preview),
+                                    Err(err) => e.message = Some(err),
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(Button::new("live-send").label(w("发送", "Send")).on_click(
+                        cx.listener(move |app, _, _, cx| {
                             if !app.binding_open(b) {
                                 return;
                             }
@@ -758,41 +782,25 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
                             if e.target != Some(b) || e.id != b.protocol.id {
                                 return;
                             }
-                            e.message = None;
                             e.preview = None;
-                            match e.command(cx).and_then(|cmd| {
-                                app.service
-                                    .preview_command(b, cmd)
-                                    .map_err(|err| err.to_string())
-                            }) {
-                                Ok(preview) => e.preview = Some(preview),
-                                Err(err) => e.message = Some(err),
-                            }
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("live-send")
-                        .label(w("确认发送", "Confirm send"))
-                        .disabled(e.preview.is_none())
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            if !app.binding_open(b) {
-                                return;
-                            }
-                            let e = &mut app.protocol_panel.live;
-                            if e.target != Some(b) {
-                                return;
-                            }
-                            if let Some(preview) = e.preview.take().filter(|p| p.binding() == b) {
-                                e.message = Some(match app.service.send_command(preview) {
+                            e.message = Some(
+                                match e.command(cx).and_then(|cmd| {
+                                    let preview = app
+                                        .service
+                                        .preview_command(b, cmd)
+                                        .map_err(|err| err.to_string())?;
+                                    app.service
+                                        .send_command(preview)
+                                        .map_err(|err| err.to_string())
+                                }) {
                                     Ok(_) => wf(lang, "已提交发送", "Send submitted").into(),
-                                    Err(err) => err.to_string(),
-                                });
-                                cx.notify();
-                            }
-                        })),
-                ),
-        );
+                                    Err(err) => err,
+                                },
+                            );
+                            cx.notify();
+                        }),
+                    )),
+            );
         if let Some(p) = &e.preview {
             for chunk in p.bytes().chunks(12) {
                 cmd = cmd.child(plain(

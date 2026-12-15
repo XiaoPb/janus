@@ -1,24 +1,22 @@
 use super::*;
 use janus_services::Gh3220Command;
 
-pub(super) fn allowed(r: &CommandRow, p: &Profile, session: bool, started: Option<u32>) -> bool {
+pub(super) fn allowed(r: &CommandRow, p: &Profile, session: bool) -> bool {
     session
         && r.state == RowState::Sampling
         && p.protocol == "gh-uprotocol"
         && p.commands
             .iter()
             .any(|spec| Some(&spec.id) == r.capability.as_ref())
-        && match r.capability.as_deref() {
-            Some("gh3220.start" | "gh3220.work_mode") => started.is_none(),
-            Some("gh3220.stop") => started.is_some(),
-            _ => false,
-        }
+        && matches!(
+            r.capability.as_deref(),
+            Some("gh3220.start" | "gh3220.work_mode" | "gh3220.stop")
+        )
 }
 pub(super) fn draft(
     q: &Queries,
     r: &CommandRow,
     en: bool,
-    started: Option<u32>,
     resolve: impl FnOnce(&[u8]) -> Option<u32>,
 ) -> Result<Gh3220Command, String> {
     let invalid = || {
@@ -28,11 +26,6 @@ pub(super) fn draft(
             "Select valid functions, mode and slots",
         )
     };
-    if r.id == "stop" {
-        return started
-            .map(|mask| Gh3220Command::Stop { mask })
-            .ok_or_else(invalid);
-    }
     let ids = |name: &str| {
         q.functions
             .get(&format!("{}.{}", r.id, name))
@@ -42,6 +35,7 @@ pub(super) fn draft(
         .filter(|v| *v != 0)
         .ok_or_else(invalid)?;
     match r.id.as_str() {
+        "stop" => Ok(Gh3220Command::Stop { mask }),
         "start" => {
             let slot_en = ids("slot_en")
                 .iter()
@@ -65,7 +59,7 @@ pub(super) fn draft(
 mod tests {
     use super::*;
     #[test]
-    fn start_uses_slot_bits_stop_uses_only_matched_start() {
+    fn start_uses_slot_bits_stop_uses_its_own_selection() {
         let schema = command_schema::builtin("gh-uprotocol").unwrap();
         let row = |name: &str| {
             schema
@@ -79,7 +73,7 @@ mod tests {
         q.functions.insert("start.func_mask".into(), vec![1, 6]);
         q.functions.insert("start.slot_en".into(), vec![0, 7]);
         assert_eq!(
-            draft(&q, row("start"), true, None, |ids| (ids == [1, 6])
+            draft(&q, row("start"), true, |ids| (ids == [1, 6])
                 .then_some(0x42))
             .unwrap(),
             Gh3220Command::Start {
@@ -87,13 +81,15 @@ mod tests {
                 mask: 0x42
             }
         );
+        assert!(draft(&q, row("stop"), true, |_| None).is_err());
+        q.functions.insert("stop.func_mask".into(), vec![1]);
         assert_eq!(
-            draft(&q, row("stop"), true, Some(2), |_| unreachable!()).unwrap(),
+            draft(&q, row("stop"), true, |ids| (ids == [1]).then_some(2)).unwrap(),
             Gh3220Command::Stop { mask: 2 }
         );
-        assert!(draft(&q, row("stop"), true, None, |_| unreachable!()).is_err());
-        assert!(draft(&q, row("work_mode"), true, None, |_| Some(0)).is_err());
+
+        assert!(draft(&q, row("work_mode"), true, |_| Some(0)).is_err());
         q.functions.insert("start.slot_en".into(), vec![8]);
-        assert!(draft(&q, row("start"), true, None, |_| Some(2)).is_err());
+        assert!(draft(&q, row("start"), true, |_| Some(2)).is_err());
     }
 }

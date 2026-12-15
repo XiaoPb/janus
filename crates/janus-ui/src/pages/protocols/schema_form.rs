@@ -198,7 +198,6 @@ fn activate(
     id: u64,
     binding: StreamBinding,
     r: &'static CommandRow,
-    confirm: bool,
     cx: &mut Context<JanusApp>,
 ) {
     let desk = &app.protocol_panel.live.desk;
@@ -237,7 +236,7 @@ fn activate(
     let register = factory_form::allowed(r, &profile, gate, started, factory)
         || (!factory
             && (register_form::allowed(r, &profile, gate)
-                || sampling_form::allowed(r, &profile, gate, started)
+                || sampling_form::allowed(r, &profile, gate)
                 || device_form::allowed(r, &profile, gate, started)));
     let en = app.language == Language::English;
     let Some(tab) = app.protocol_panel.live.desk.lookup(id) else {
@@ -249,63 +248,58 @@ fn activate(
     {
         return;
     }
-    if !confirm {
-        q.reset();
-        q.focus = Some(&r.id);
-        let prepared = if rpc {
-            rpc_form::draft(q, r, en, cx, count, |ids| {
+    q.reset();
+    q.focus = Some(&r.id);
+    q.output.remove(&r.id);
+    let prepared = if rpc {
+        rpc_form::draft(q, r, en, cx, count, |ids| {
+            app.service.protocol_function_mask(b, ids).ok()
+        })
+        .and_then(|cmd| {
+            app.service
+                .prepare_gh_rpc(b, &cmd)
+                .map_err(|e| e.to_string())
+        })
+    } else if register {
+        let draft = if r.state == RowState::Factory {
+            factory_form::draft(q, r, en)
+        } else if r.state == RowState::DeviceAction {
+            device_form::draft(q, r, en, cx, |ids| {
                 app.service.protocol_function_mask(b, ids).ok()
             })
-            .and_then(|cmd| {
-                app.service
-                    .prepare_gh_rpc(b, &cmd)
-                    .map_err(|e| e.to_string())
-            })
-        } else if register {
-            let draft = if r.state == RowState::Factory {
-                factory_form::draft(q, r, en)
-            } else if r.state == RowState::DeviceAction {
-                device_form::draft(q, r, en, cx, |ids| {
-                    app.service.protocol_function_mask(b, ids).ok()
-                })
-            } else if r.state == RowState::Sampling {
-                sampling_form::draft(q, r, en, started, |ids| {
-                    app.service.protocol_function_mask(b, ids).ok()
-                })
-            } else {
-                register_form::draft(q, r, en, cx)
-            };
-            draft.and_then(|cmd| {
-                app.service
-                    .prepare_gh3220(b, &cmd)
-                    .map_err(|e| e.to_string())
+        } else if r.state == RowState::Sampling {
+            sampling_form::draft(q, r, en, |ids| {
+                app.service.protocol_function_mask(b, ids).ok()
             })
         } else {
-            app.service
-                .prepare_typed(b, command, q.kind(r))
-                .map_err(|e| e.to_string())
+            register_form::draft(q, r, en, cx)
         };
-        match prepared {
-            Ok(ticket) => q.ticket = Some(ticket),
-            Err(err) => q.error = Some(err),
-        }
-    } else if (rpc || register || q.may_send(r, &profile))
-        && q.focus == Some(r.id.as_str())
-        && q.ticket.as_ref().is_some_and(|ticket| {
-            !ticket.is_expired() && ticket.binding() == b && ticket.id() == command
+        draft.and_then(|cmd| {
+            app.service
+                .prepare_gh3220(b, &cmd)
+                .map_err(|e| e.to_string())
         })
-        && let Some(ticket) = q.ticket.take()
-    {
-        let bytes = hex(ticket.bytes());
-        if let Some(s) = app.service.typed_status(b) {
-            q.remember(s);
-        }
-        match app.service.submit_typed(ticket) {
-            Ok(rid) => {
-                q.sent = Some((rid, bytes));
-                q.output.insert(r.id.clone(), (rid, q.kind(r)));
+    } else {
+        app.service
+            .prepare_typed(b, command, q.kind(r))
+            .map_err(|e| e.to_string())
+    };
+    match prepared {
+        Err(err) => q.error = Some(err),
+        Ok(ticket) if !(rpc || register || q.may_send(r, &profile)) => q.ticket = Some(ticket),
+        Ok(ticket) => {
+            // The service validates the freshly prepared single-use ticket at submission.
+            let bytes = hex(ticket.bytes());
+            if let Some(s) = app.service.typed_status(b) {
+                q.remember(s);
             }
-            Err(err) => q.error = Some(err.to_string()),
+            match app.service.submit_typed(ticket) {
+                Ok(rid) => {
+                    q.sent = Some((rid, bytes));
+                    q.output.insert(r.id.clone(), (rid, q.kind(r)));
+                }
+                Err(err) => q.error = Some(err.to_string()),
+            }
         }
     }
     cx.notify();
@@ -333,7 +327,21 @@ impl Form<'_> {
         let binding = self.tab.lease.binding;
         let k = key(r, c);
         let label = tr(self.en, &c.label, &c.label_en);
-        let field = div().flex_1().min_w(px(132.));
+        let field = match c.widget {
+            Widget::Select => {
+                div()
+                    .flex_1()
+                    .min_w(px(108.))
+                    .max_w(px(if self.en { 168. } else { 136. }))
+            }
+            Widget::Combobox => {
+                div()
+                    .flex_1()
+                    .min_w(px(128.))
+                    .max_w(px(if self.en { 202. } else { 170. }))
+            }
+            _ => div().flex_1().min_w(px(132.)),
+        };
         let ident = format!("schema-{id}-{}-{k}", binding.generation);
         if c.widget == Widget::Combobox
             && (c.options_from.as_deref() == Some("protocol_functions")
@@ -420,9 +428,6 @@ impl Form<'_> {
             Widget::ReadOnly => {
                 let value = if local_readout::supported(binding.protocol.id, r) {
                     local_readout::value(self.app, self.tab, r, self.en)
-                } else if r.state == RowState::Sampling && r.id == "stop" {
-                    self.started
-                        .map(|mask| function_picker::summary(self.p.protocol, mask, self.en))
                 } else {
                     readout(q, r, c, self.last.as_ref(), self.p.protocol, self.en)
                 };
@@ -467,7 +472,7 @@ impl Form<'_> {
             factory_form::allowed(r, self.p, self.register_allowed, self.started, factory)
                 || (!factory
                     && (register_form::allowed(r, self.p, self.register_allowed)
-                        || sampling_form::allowed(r, self.p, self.register_allowed, self.started)
+                        || sampling_form::allowed(r, self.p, self.register_allowed)
                         || device_form::allowed(r, self.p, self.register_allowed, self.started)));
         let count = self.app.service.gh_rpc_config_count(binding);
         let rpc = rpc_form::allowed(
@@ -550,23 +555,19 @@ impl Form<'_> {
         }
         for c in &r.controls {
             if c.widget == Widget::Button {
-                let label =
-                    if r.state == RowState::RpcAction && r.id == "download" && count.is_some() {
-                        tr(self.en, "结束下载", "Finish transfer")
-                    } else {
-                        tr(self.en, &c.label, &c.label_en)
-                    };
+                let label = if !rpc && r.state == RowState::Preview {
+                    tr(self.en, "预览", "Preview")
+                } else if r.state == RowState::RpcAction && r.id == "download" && count.is_some() {
+                    tr(self.en, "结束下载", "Finish transfer")
+                } else {
+                    tr(self.en, &c.label, &c.label_en)
+                };
                 let action = Button::new(format!("run-{id}-{}", key(r, c)))
-                    .label(label)
+                    .label(label.clone())
                     .min_w(px(84.))
                     .disabled(!enabled || self.blocked)
-                    .tooltip(
-                        note.clone()
-                            .unwrap_or_else(|| tr(self.en, "预览编码", "Preview bytes")),
-                    )
-                    .on_click(
-                        cx.listener(move |app, _, _, cx| activate(app, id, binding, r, false, cx)),
-                    );
+                    .tooltip(note.clone().unwrap_or_else(|| label.clone()))
+                    .on_click(cx.listener(move |app, _, _, cx| activate(app, id, binding, r, cx)));
                 actions = actions.child(if enabled { action.outline() } else { action });
             } else {
                 middle = middle.child(self.control(r, c, cx));
@@ -607,17 +608,6 @@ impl Form<'_> {
                         tr(self.en, "已过期，请重新预览", "Expired. Preview again."),
                         self.t,
                     ));
-                }
-                if rpc || register || q.may_send(r, self.p) {
-                    preview = preview.child(
-                        Button::new(format!("submit-{id}-{}", r.id))
-                            .primary()
-                            .label(tr(self.en, "确认发送", "Confirm send"))
-                            .disabled(self.blocked || ticket.is_expired())
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                activate(app, id, binding, r, true, cx)
-                            })),
-                    );
                 }
                 line = line.child(preview);
             }
@@ -721,7 +711,7 @@ mod tests {
         assert!(!q.eligible(&row, &profile));
     }
     #[test]
-    fn only_registered_gh_queries_accept_approval() {
+    fn only_registered_gh_queries_dispatch_directly() {
         for protocol in ["gh-uprotocol", "gh-rpc"] {
             let profile = janus_services::profile::builtin(protocol).unwrap();
             let schema = command_schema::builtin(protocol).unwrap();
