@@ -1732,3 +1732,5 @@ mod serial_tests {
 
 #[cfg(feature = "ble-native")]
 mod ble_service;
+#[cfg(feature = "ble-native")]
+mod ota_target;

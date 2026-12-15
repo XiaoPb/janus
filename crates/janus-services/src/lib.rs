@@ -32,6 +32,7 @@ pub use janus_protocols::capabilities::{Gh3220Command, GhRpcCommand};
 pub use janus_protocols::line_rules;
 pub use janus_protocols::session::NumericMapping;
 pub use janus_protocols::{CodecError, DecodeEvent, ProtocolDescriptor};
+pub use janus_tools::ota;
 pub use janus_transports::session::{
     Boundary, Capabilities, Control, Event as TransportEvent, Packet, RequestId, Route,
     SendRequest, Session as TransportSession, State as TransportState, Transport,

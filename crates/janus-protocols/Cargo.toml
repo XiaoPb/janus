@@ -18,3 +18,7 @@ serde_json.workspace = true
 regex = "1"
 serde_yaml = "0.9"
 serde.workspace = true
+ciborium = "0.2.2"
+mcumgr-toolkit = { version = "=0.20.0", default-features = false }
+sha2 = "0.10"
+thiserror.workspace = true

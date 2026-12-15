@@ -13,6 +13,7 @@ flume.workspace = true
 janus-core.workspace = true
 janus-transports.workspace = true
 janus-protocols.workspace = true
+janus-tools = { path = "../janus-tools" }
 
 [features]
 ble-native = ["janus-transports/ble-native","dep:futures-util","dep:tokio"]
