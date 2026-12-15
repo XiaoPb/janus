@@ -75,7 +75,11 @@ impl Binding {
             return "PlainText".into();
         };
         let status = if f.stale {
-            if en { "Disconnected" } else { "已断开" }
+            if en {
+                " · Disconnected"
+            } else {
+                " · 已断开"
+            }
         } else {
             ""
         };
@@ -84,10 +88,7 @@ impl Binding {
         } else {
             format!(" · {} {}", if en { "Dropped" } else { "丢弃" }, f.lost)
         };
-        format!(
-            "{} · r{} {status}{lost}",
-            f.binding.protocol.name, f.binding.generation
-        )
+        format!("{}{status}{lost}", f.binding.protocol.name)
     }
     fn matches(&self, device: u64, view: &DeviceView) -> bool {
         self.device == device && self.generation == view.plot_generation
@@ -345,15 +346,13 @@ impl JanusApp {
             }
         }
         if let Some(b) = &w.uart {
-            if b.feed.is_some() {
+            if let Some(feed) = &b.feed {
                 return div()
                     .size_full()
                     .p_3()
                     .child(content.child(format!(
                         "{} · {} · {}",
-                        b.port,
-                        b.protocol_label(en),
-                        b.name
+                        b.port, feed.binding.protocol.name, b.name
                     )))
                     .into_any_element();
             }
@@ -376,12 +375,6 @@ impl JanusApp {
                             })),
                     ),
             );
-        } else {
-            content = content.child(if en {
-                "Choose a device, binding and numeric field in Protocols."
-            } else {
-                "请在设备协议中选择会话、绑定和数值字段。"
-            });
         }
         div().size_full().p_3().child(content).into_any_element()
     }

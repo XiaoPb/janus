@@ -245,20 +245,14 @@ impl DeviceWorkspace {
         window: &mut Window,
         cx: &mut Context<JanusApp>,
     ) {
-        let language_changed = self.search_language.replace(language) != Some(language);
-        let placeholder = tr(language == Language::English, "搜索名称、端口或地址");
+        self.search_language = Some(language);
         self.wide_ports = window.viewport_size().width >= px(1160.);
         uart_picker::sync(self, window, cx);
         for k in ["ble", "tcp", "mqtt"] {
-            if let Some(input) = self.searches.get(k) {
-                if language_changed {
-                    input.update(cx, |state, cx| {
-                        state.set_placeholder(placeholder, window, cx)
-                    });
-                }
+            if self.searches.contains_key(k) {
                 continue;
             }
-            let e = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+            let e = cx.new(|cx| InputState::new(window, cx));
             cx.subscribe(&e, move |app, entity, event: &InputEvent, cx| {
                 if !matches!(event, InputEvent::Change) {
                     return;
@@ -455,6 +449,16 @@ impl DeviceWorkspace {
             .filter(|s| s.online && s.kind == kind)
             .count()
     }
+    pub(crate) fn terminal_history_status(&self, kind: &str, id: u64, en: bool) -> String {
+        if self.active_tab(kind) != Some(id) {
+            return String::new();
+        }
+        self.mock
+            .sessions
+            .get(&id)
+            .filter(|s| s.kind == kind)
+            .map_or_else(String::new, |s| status_config::history_summary(s, en))
+    }
     pub fn status(&self, kind: &str, language: Language) -> String {
         let en = language == Language::English;
         let Some(s) = self
@@ -464,7 +468,7 @@ impl DeviceWorkspace {
             return tr(en, "离线演示 · 未访问设备或网络").into();
         };
         format!(
-            "{} · {}{}{}    RX {} B    TX {} B    {}",
+            "{} · {}{}{}{}    RX {} B    TX {} B    {}",
             tr(en, s.name()),
             tr(
                 en,
@@ -482,6 +486,7 @@ impl DeviceWorkspace {
             ),
             peer_summary(s, en),
             status_config::summary(s, en),
+            status_config::history_summary(s, en),
             s.rx,
             s.tx,
             s.recording.summary(en)
@@ -554,7 +559,6 @@ impl DeviceWorkspace {
                 .auto_grow(1, COMPOSER_MAX_ROWS)
                 .soft_wrap(true)
                 .submit_on_enter(!(fixture.hardware && k == "mqtt"))
-                .placeholder("输入发送内容")
         });
         let filter = cx.new(|cx| {
             InputState::new(w, cx).default_value(if fixture.hardware {
@@ -601,13 +605,7 @@ impl DeviceWorkspace {
             },
         )
         .detach();
-        let query = cx.new(|cx| {
-            InputState::new(w, cx).placeholder(if k == "mqtt" && fixture.hardware {
-                "过滤主题或内容 / Filter"
-            } else {
-                "查找 · TX / RX / 文本 / HEX"
-            })
-        });
+        let query = cx.new(|cx| InputState::new(w, cx));
         cx.subscribe(&query, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify()
@@ -2838,9 +2836,7 @@ fn session_choice(
         (_, Field::Display) => Some((82., 28.)),
         _ => Some((118., 28.)),
     };
-    profile_form::session_select(
-        s, panel, key, label, value, options, blocked, en, compact, cx,
-    )
+    profile_form::session_select(s, panel, key, label, value, options, blocked, compact, cx)
 }
 
 fn send_selector(s: &Session, lh: f32, endings: bool, en: bool, cx: &mut Cx<'_>) -> AnyElement {
@@ -2898,7 +2894,6 @@ fn send_selector(s: &Session, lh: f32, endings: bool, en: bool, cx: &mut Cx<'_>)
         value,
         options,
         blocked,
-        en,
         Some((width, composer_height(lh, 1))),
         cx,
     )
@@ -3400,16 +3395,13 @@ fn terminal(
         cx.notify();
     });
 
-    page = page.child(f.log.view(s.id, &typography, en, t, cx).min_h(px(
+    page = page.child(f.log.view(s.id, &typography, en, cx).min_h(px(
         if f.composer_limit.get() == 1 {
             LOG_VIEWPORT_MIN + 26.
         } else {
             40.
         },
     )));
-    if s.dropped > 0 {
-        page = page.child(text(format!("较早记录已淘汰 {} 行", s.dropped), t.warn))
-    }
     if let Some(reason) = s.uart_open_failure() {
         page = page.child(
             terminal_row()

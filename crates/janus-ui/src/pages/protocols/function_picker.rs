@@ -203,20 +203,15 @@ impl RenderOnce for Picker {
                 .cleanable(true)
                 .highlight_matches(true)
                 .disabled(catalog.is_empty())
+                .empty(|_, _| div())
                 .placeholder(if events {
                     tr(en, "关闭事件上报", "Disable event reporting")
                 } else if slots.is_some() {
                     tr(en, "默认槽位", "Default slots")
                 } else {
-                    tr(en, "可选协议功能", "Protocol functions")
+                    String::new()
                 })
-                .search_placeholder(if events {
-                    tr(en, "搜索事件", "Search events")
-                } else if slots.is_some() {
-                    tr(en, "搜索槽位", "Search slots")
-                } else {
-                    tr(en, "搜索协议功能", "Search protocol functions")
-                })
+                .search_placeholder("")
                 .menu_width(px(290.))
                 .menu_max_h(px(258.))
                 .w_full()

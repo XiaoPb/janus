@@ -86,12 +86,8 @@ pub(super) struct GattDraft {
     write: Entity<InputState>,
 }
 impl GattDraft {
-    fn new(w: &mut Window, cx: &mut Cx<'_>, en: bool) -> Self {
-        let mut field = || {
-            cx.new(|cx| {
-                InputState::new(w, cx).placeholder(if en { "Automatic" } else { "自动匹配" })
-            })
-        };
+    fn new(w: &mut Window, cx: &mut Cx<'_>) -> Self {
+        let mut field = || cx.new(|cx| InputState::new(w, cx));
         Self {
             notify: field(),
             write: field(),
@@ -176,12 +172,6 @@ fn defaults_with_route(k: &str, route: impl FnOnce() -> Option<std::net::IpAddr>
 fn editor(k: &'static str, w: &mut Window, cx: &mut Cx<'_>) -> Editor {
     // Constructed once per landing draft, or on explicit reset; never on tab changes.
     let mut e = Editor::new(k, 0, defaults(k), w, cx);
-    if k == "tcp" {
-        let hint = "IP / Host";
-        e.values[0]
-            .1
-            .update(cx, |input, cx| input.set_placeholder(hint, w, cx));
-    }
     e.values.pop(); // Hardware timeouts are fixed by the service.
     if k == "mqtt" {
         let path = String::new();
@@ -521,7 +511,7 @@ impl JanusApp {
             _ => "已连接",
         };
         format!(
-            "{} · {state}{}{}{}    RX {} B    TX {} B",
+            "{} · {state}{}{}{}{}    RX {} B    TX {} B",
             if !s.online || k == "ble" {
                 s.name()
             } else if k == "mqtt" {
@@ -532,6 +522,7 @@ impl JanusApp {
             ble_footer(s, en),
             mqtt_footer(s, en),
             status_config::summary(s, en),
+            status_config::history_summary(s, en),
             s.rx,
             s.tx
         )
@@ -558,7 +549,7 @@ impl JanusApp {
                     .filter_map(|s| s.network.as_ref())
                     .find(|l| l.ble_peer.as_ref().is_some_and(|p| p.same_device(&peer)))
                     .and_then(|l| l.gatt.clone())
-                    .unwrap_or_else(|| GattDraft::new(w, cx, en));
+                    .unwrap_or_else(|| GattDraft::new(w, cx));
                 net.gatt_drafts.push((peer, draft));
             }
             let scan = &mut net.scan;
@@ -586,20 +577,8 @@ impl JanusApp {
                         .iter()
                         .map(|d| {
                             (
-                                d.name.clone().unwrap_or_else(|| {
-                                    if en {
-                                        "Unnamed device".into()
-                                    } else {
-                                        "未命名设备".into()
-                                    }
-                                }),
-                                d.mac.clone().unwrap_or_else(|| {
-                                    if en {
-                                        "MAC unavailable".into()
-                                    } else {
-                                        "MAC 地址不可用".into()
-                                    }
-                                }),
+                                d.name.clone().unwrap_or_default(),
+                                d.mac.clone().unwrap_or_default(),
                                 d.rssi.map(|v| format!("{v} dBm")).unwrap_or_default(),
                             )
                         })
@@ -1298,8 +1277,7 @@ impl JanusApp {
 
 fn ble_hint(selected: bool, can_connect: bool, en: bool) -> Option<&'static str> {
     match (selected, can_connect, en) {
-        (false, _, true) => Some("Select a device"),
-        (false, _, false) => Some("请选择设备"),
+        (false, _, _) => None,
         (true, false, true) => Some("Connection unavailable for this device"),
         (true, false, false) => Some("此设备暂不可连接"),
         (true, true, _) => None,
@@ -1370,19 +1348,6 @@ impl Network {
                         .on_click(cx.listener(|app, _, _, cx| app.start_scan(cx))),
                 ),
             );
-            if !busy && count == 0 {
-                rows = rows.child(text(
-                    if self.scan.result.is_some() {
-                        w("未发现设备", "No devices found")
-                    } else {
-                        w(
-                            "点击扫描设备获取附近广播",
-                            "Scan to discover nearby devices",
-                        )
-                    },
-                    t.ink_muted,
-                ));
-            }
             if let Some(list) = &self.scan.list {
                 rows = rows.child(List::new(list).size_full());
                 if let Some((name, mac, _)) = self
@@ -1417,15 +1382,6 @@ impl Network {
                 .values()
                 .filter(|s| s.kind == k && s.network.is_some());
             count = profiles.clone().count();
-            if k == "mqtt" {
-                rows = rows.child(text(
-                    w(
-                        "MQTT 3.1.1 · TCP / TLS · 暂不支持账户认证",
-                        "MQTT 3.1.1 · TCP / TLS · no account authentication",
-                    ),
-                    t.ink_muted,
-                ));
-            }
             for s in profiles {
                 let id = s.id;
                 rows = rows.child(
@@ -1547,9 +1503,9 @@ mod tests {
         );
     }
     #[test]
-    fn ble_details_prompt_only_for_missing_or_unavailable_selection() {
-        assert_eq!(ble_hint(false, false, false), Some("请选择设备"));
-        assert_eq!(ble_hint(false, false, true), Some("Select a device"));
+    fn ble_details_only_report_unavailable_selection() {
+        assert_eq!(ble_hint(false, false, false), None);
+        assert_eq!(ble_hint(false, false, true), None);
         for en in [false, true] {
             assert_eq!(ble_hint(true, true, en), None);
             assert!(ble_hint(true, false, en).is_some());

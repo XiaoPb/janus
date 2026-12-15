@@ -288,14 +288,11 @@ impl JanusApp {
                     .child(
                         div().flex_1().min_w_0().child(
                             Select::new(picker)
-                                .search_placeholder(if en {
-                                    "Search ports"
-                                } else {
-                                    "搜索串口"
-                                })
+                                .search_placeholder("")
+                                .empty(|_, _| div())
                                 .id("hardware-port")
                                 .accessibility_label(label)
-                                .placeholder(if en { "Select a port" } else { "选择串口" })
+                                .placeholder("")
                                 .w_full()
                                 .h(px(34.)),
                         ),
@@ -317,15 +314,6 @@ impl JanusApp {
         }
         if let Some(msg) = self.scan_error.as_ref().or(self.last_error.as_ref()) {
             form = form.child(text(msg.to_owned(), t.danger));
-        } else if self.available_ports.is_empty() {
-            form = form.child(text(
-                if en {
-                    "No serial ports found"
-                } else {
-                    "未发现串口"
-                },
-                t.ink_muted,
-            ));
         }
         let label = match (connected, en) {
             (true, true) => "Show session",

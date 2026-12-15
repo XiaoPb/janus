@@ -63,7 +63,6 @@ pub struct Preferences {
     restore_issue: Option<&'static str>,
     path: Option<Entity<InputState>>,
     edits: appearance::Edits,
-    version_copied: bool,
     summary: bool,
     about_scroll: ScrollHandle,
     category_focus: std::cell::OnceCell<[FocusHandle; SECTIONS.len()]>,
@@ -71,8 +70,6 @@ pub struct Preferences {
     diagnostic_focus: std::cell::OnceCell<FocusHandle>,
     transfer: Option<&'static str>,
     license: bool,
-    update_info: bool,
-    uninstall: bool,
     sharing: sharing::Preview,
 }
 impl Values {
@@ -186,8 +183,6 @@ impl Preferences {
         self.sharing.open = false;
         self.summary = false;
         self.license = false;
-        self.update_info = false;
-        self.version_copied = false;
         true
     }
     pub fn load_local() -> Self {
@@ -488,11 +483,7 @@ impl Preferences {
         let section = self.state.section;
         let en = locale == "en";
         let name = if section == About {
-            if en {
-                "About & updates"
-            } else {
-                "关于与更新"
-            }
+            if en { "About" } else { "关于" }
         } else {
             labels(locale, section.label_key())
         };
@@ -505,8 +496,6 @@ impl Preferences {
                     "有未应用的更改"
                 }
             )
-        } else if section == About {
-            format!("{name} · Janus {}", env!("CARGO_PKG_VERSION"))
         } else {
             format!("{} · {name}", if en { "Settings" } else { "设置" })
         }
@@ -516,7 +505,7 @@ impl Preferences {
 fn labels(locale: &str, key: &'static str) -> &'static str {
     match rust_i18n::t!(key, locale = locale) {
         std::borrow::Cow::Borrowed(label) => label,
-        std::borrow::Cow::Owned(_) => "—",
+        std::borrow::Cow::Owned(_) => "",
     }
 }
 
@@ -542,11 +531,7 @@ pub fn render(
             .text_size(gpui_kit::rems(22. / 14.))
             .font_weight(FontWeight::BOLD)
             .child(if section == About {
-                if locale == "en" {
-                    "About & updates"
-                } else {
-                    "关于与更新"
-                }
+                w("关于", "About")
             } else {
                 l(section.label_key())
             }),
@@ -743,7 +728,6 @@ pub fn render(
                 .flex_col()
                 .gap_2()
                 .pb_4()
-                .child(visual::help(t, l("prefs_new_terminal_help")))
                 .child(visual::defaults_heading(
                     t,
                     IconId::Terminal,
@@ -756,7 +740,6 @@ pub fn render(
                     l("prefs_log_and_input"),
                 ))
                 .child(visual::rows(t, body))
-                .child(visual::help(t, l("prefs_terminal_bytes_help")))
         }),
         Connection => render_section(|| {
             let rates = baud_options(v.baud);
@@ -864,10 +847,6 @@ pub fn render(
                 .flex_col()
                 .gap_2()
                 .pb_4()
-                .child(visual::help(
-                    t,
-                    l("prefs_existing_connections_are_unchanged_credentials_are_not_saved"),
-                ))
                 .child(visual::defaults_heading(
                     t,
                     crate::components::app_icon::IconId::Uart,
@@ -940,15 +919,23 @@ pub fn render(
                 3600,
                 1
             );
-            div().flex().flex_col().gap_2().pb_4()
-                .child(visual::help(t,
-                    l("prefs_for_new_plots_and_import_previews_existing_column_selections_offsets_and_views_are_unchanged"),
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .pb_4()
+                .child(visual::defaults_heading(
+                    t,
+                    IconId::Csv,
+                    w("CSV 导入", "CSV import"),
                 ))
-                .child(visual::defaults_heading(t,IconId::Csv,w("CSV 导入", "CSV import")))
-                .child(visual::rows(t,csv))
-                .child(visual::defaults_heading(t,IconId::Plot,w("图表显示","Chart display")))
-                .child(visual::rows(t,body))
-                .child(visual::help(t,w("统计使用可视范围内的有效原始样本。仅同一文档内共用 X 轴基准的图表联动缩放和平移。","Statistics use valid raw samples in view. Linked zoom and pan apply only to charts sharing this document’s X axis.")))
+                .child(visual::rows(t, csv))
+                .child(visual::defaults_heading(
+                    t,
+                    IconId::Plot,
+                    w("图表显示", "Chart display"),
+                ))
+                .child(visual::rows(t, body))
         }),
         Storage => render_section(|| {
             body.push(if let Some(input) = prefs.path.as_ref() {
@@ -1030,26 +1017,36 @@ pub fn render(
                     "Write a readable, searchable text log."
                 )
             );
-            div().flex().flex_col().gap_2().pb_4()
-                .child(visual::defaults_heading(t,IconId::OpenFolder,w("记录与分段","Recording and segments")))
-                .child(visual::rows(t,storage))
-                .child(visual::defaults_heading(t,IconId::Save,w("预选录制格式 · 可多选","Recording formats · select one or both")))
-                .child(visual::rows(t,body))
-                .child(visual::help(t,
-                    l("prefs_the_recording_directory_format_is_checked_without_accessing_it_preselecting_does_not_start_or_move_recordings"),
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .pb_4()
+                .child(visual::defaults_heading(
+                    t,
+                    IconId::OpenFolder,
+                    w("记录与分段", "Recording and segments"),
                 ))
-                .children(context.mock().then(|| visual::group(t).py_3().flex_shrink_0().child(sharing::panel(t,&prefs.sharing,locale=="en",cx))))
+                .child(visual::rows(t, storage))
+                .child(visual::defaults_heading(
+                    t,
+                    IconId::Save,
+                    w("预选录制格式", "Recording formats"),
+                ))
+                .child(visual::rows(t, body))
+                .children(context.mock().then(|| {
+                    visual::group(t)
+                        .py_3()
+                        .flex_shrink_0()
+                        .child(sharing::panel(t, &prefs.sharing, locale == "en", cx))
+                }))
         }),
         Shortcuts => render_section(|| shortcuts::reference(t, locale)),
         About => render_section(|| {
-            let summary = diagnostic(
-                env!("CARGO_PKG_VERSION"),
-                std::env::consts::OS,
-                context.mock(),
-            );
-            let (header, updates) = visual::about(prefs, *t, locale, summary.clone(), cx);
+            let (header, updates) = visual::about(prefs, *t, locale, context.mock(), cx);
             let mut body = div().flex().flex_col().gap_2().flex_none().child(updates);
-            if prefs.summary {
+            if context.mock() && prefs.summary {
+                let summary = diagnostic(env!("CARGO_PKG_VERSION"), std::env::consts::OS, true);
                 body = body
                         .child(note(t, summary.clone()).pt_2())
                         .child(note(
@@ -1081,7 +1078,7 @@ pub fn render(
                 .pb_4()
                 .child(header.flex_none())
                 .child(body)
-                .child(visual::locations(prefs, *t, locale, cx).flex_none())
+                .child(visual::locations(*t, locale, cx).flex_none())
         }),
     };
     let contents = match section {
@@ -1130,18 +1127,11 @@ pub fn render(
             state.draft.validate(section)
         };
         let warning = result.is_err() || matches!(state.note, Some(Feedback::SaveFailed(_)));
-        let message = result.err()
+        let message = result
+            .err()
             .map(|value| localized_feedback(value, locale == "en").to_owned())
             .or_else(|| prefs.feedback(locale == "en"))
-            .unwrap_or_else(|| {
-                if dirty && section == Appearance {
-                    if locale == "en" { "Previewing appearance. Apply for this run or save locally." } else { "正在预览外观。可仅应用于本次运行，或保存到本机。" }
-                } else if dirty {
-                    l("prefs_this_section_has_unapplied_changes")
-                } else {
-                    l("prefs_apply_for_this_run_only_saving_commits_this_section_and_stores_all_applied_values")
-                }.to_owned()
-            });
+            .unwrap_or_default();
         content = content
             .child(
                 div()

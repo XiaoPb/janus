@@ -1,6 +1,14 @@
 //! Only committed settings of the open session are eligible for display.
 use super::Session;
 
+pub(super) fn history_summary(s: &Session, en: bool) -> String {
+    match (s.dropped, en) {
+        (0, _) => String::new(),
+        (n, true) => format!(" · {n} history evicted"),
+        (n, false) => format!(" · 历史淘汰 {n}"),
+    }
+}
+
 fn endpoint(host: &str, port: &str) -> String {
     // Even if validation changes, never echo URLs, credentials or query strings.
     let Ok(port) = port.parse::<u16>() else {

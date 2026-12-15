@@ -381,12 +381,6 @@ pub(super) fn channels(
                 ),
             );
         }
-        let hint = match (full, en) {
-            (true, true) => format!("{limit}/{limit} · Uncheck a channel to swap"),
-            (true, false) => format!("已满 {limit} 路 · 请先取消一个勾选"),
-            (_, true) => format!("Select 1–{limit} · Hidden lines count"),
-            (_, false) => format!("选择 1–{limit} 路 · 隐藏通道也占名额"),
-        };
         popup = popup.child(
             div()
                 .flex()
@@ -394,7 +388,6 @@ pub(super) fn channels(
                 .w(px(252.))
                 .gap_2()
                 .text_sm()
-                .child(hint)
                 .child(list)
                 .child(
                     row()
@@ -453,11 +446,6 @@ pub(super) fn binding_details(source: &Source, en: bool) -> AnyElement {
         (
             if en { "Endpoint" } else { "端口" },
             protocol_source::endpoint_label(source).to_owned(),
-        ),
-        (if en { "Route" } else { "路由" }, source.route.clone()),
-        (
-            if en { "Binding" } else { "绑定" },
-            format!("#{} · r{}", source.binding, source.revision),
         ),
         (
             if en { "Field" } else { "字段" },

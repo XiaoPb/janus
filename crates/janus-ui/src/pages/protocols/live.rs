@@ -263,32 +263,14 @@ impl ProtocolPanel {
 fn binary(id: &str) -> bool {
     matches!(id, "rpc" | "gh-rpc" | "gh-uprotocol")
 }
-fn preview_lines(snap: &ProtocolSnapshot, lang: Language) -> Vec<String> {
-    let mut lines = vec![summary(snap, lang)];
+fn preview_lines(snap: &ProtocolSnapshot, _lang: Language) -> Vec<String> {
+    let mut lines = Vec::new();
     for r in snap.records.iter().take(8) {
         let mut parts: Vec<_> = r.fields.iter().map(|(k, v)| format!("{k} = {v}")).collect();
         parts.extend(r.text.iter().map(|(k, v)| format!("{k} = {v}")));
         lines.push(parts.join(" · ").chars().take(256).collect());
     }
     lines
-}
-fn summary(s: &ProtocolSnapshot, l: Language) -> String {
-    let w = |zh, en| wf(l, zh, en);
-    format!(
-        "{} {} · {} {} · {} {} · {} {} · {} {} · {} {}",
-        w("记录", "Records"),
-        s.cursor,
-        w("控制帧", "Control"),
-        s.replies,
-        w("未匹配", "Unmatched"),
-        s.unmatched,
-        w("未知", "Unknown"),
-        s.unknown,
-        w("错误", "Errors"),
-        s.errors,
-        w("丢弃", "Dropped"),
-        s.dropped
-    )
 }
 impl JanusApp {
     pub(crate) fn binding_open(&self, b: StreamBinding) -> bool {
@@ -415,7 +397,7 @@ impl JanusApp {
         }
     }
 }
-fn targets(app: &JanusApp) -> Vec<(StreamBinding, String)> {
+pub(crate) fn targets(app: &JanusApp) -> Vec<(StreamBinding, String)> {
     let mut out = vec![];
     for route in [Route::Uart, Route::Ble, Route::Tcp] {
         let tabs = if route == Route::Uart {
@@ -430,7 +412,7 @@ fn targets(app: &JanusApp) -> Vec<(StreamBinding, String)> {
             if let Ok(b) = app.service.stream_binding(id)
                 && app.binding_open(b)
             {
-                out.push((b, format!("{} · {label}  #{id}", route.title(app.language))));
+                out.push((b, format!("{} · {label}", route.title(app.language))));
             }
         }
     }
@@ -462,22 +444,17 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
         .find(|(b, _)| Some(*b) == active)
         .map(|(_, n)| n.clone())
         .unwrap_or_default();
-    let empty = options.is_empty();
     let gh_sources: Vec<_> = options
         .iter()
         .filter(|(b, _)| b.protocol.id == "gh-uprotocol")
         .cloned()
         .collect();
-    let target = w("设备与接收路由", "Device and RX route");
+    let target = w("设备", "Device");
     let protocol = w("协议", "Protocol");
     let choose_target = select(
         "live-device",
         target,
-        if empty {
-            w("暂无可用连接", "No available sessions")
-        } else {
-            w("选择会话", "Select session")
-        },
+        "",
         active,
         options,
         |app, b, w, cx| {
@@ -520,7 +497,7 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
                 .iter()
                 .any(|d| d.id == *id && d.version == 1)
         })
-        .map(|(id, label)| (id, format!("{label} · v1")))
+        .map(|(id, label)| (id, label.to_owned()))
         .collect(),
         |app, id, w, cx| app.protocol_panel.live.choose(id, w, cx),
         cx,
@@ -533,12 +510,6 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
                 .child(heading(w("协议绑定", "Protocol binding")))
                 .child(div().flex_1());
             if let Some(b) = active {
-                let kind = match b.transport {
-                    janus_services::TransportType::BleNative => "BLE",
-                    janus_services::TransportType::Serial => "UART",
-                    _ => "TCP",
-                };
-                bar = bar.child(hint(format!("{} {}", kind, w("草稿", "draft")), t));
                 for (id, label, save) in [
                     ("live-load", w("读取", "Load"), false),
                     ("live-save", w("保存", "Save"), true),
@@ -624,27 +595,6 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
         }
         card = card.child(routes);
     }
-    if active.is_none() {
-        card = card.child(hint(
-            if e.target.is_some() {
-                w(
-                    "原会话已断开或绑定已更改，请重新选择。",
-                    "Session closed or binding changed. Select again.",
-                )
-            } else if empty {
-                w(
-                    "请先连接串口、蓝牙或 TCP 设备。",
-                    "Connect a serial, BLE or TCP device first.",
-                )
-            } else {
-                w(
-                    "选择设备后可应用配置。",
-                    "Choose a device to apply changes.",
-                )
-            },
-            t,
-        ));
-    }
     if let Some(form) = simple_schema::builtin(e.id) {
         card = card.child(workspace::simple::fields(
             form, &e.pattern, &e.mapping, lang, t,
@@ -673,23 +623,9 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
             button.primary()
         });
     }
-    if let Some(b) = active {
-        actions = actions.child(hint(
-            format!(
-                "{}  {} · v{}",
-                w("生效", "Active"),
-                b.protocol.name,
-                b.protocol.version
-            ),
-            t,
-        ));
-    }
     card = card.child(actions);
     if matches!(e.id, "gh-uprotocol" | "gh-rpc") {
         card = card.child(declaration::controls(app, t, cx));
-    }
-    if let Some(msg) = &e.feedback {
-        card = card.child(plain(msg.clone()));
     }
     let mut root = stack().w_full().gap_3().child(card);
     if !gh_sources.is_empty() {
@@ -721,14 +657,6 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
             ));
         } else if let Some(b) = active.filter(|b| b.protocol.id == "gh-uprotocol") {
             functions = functions.child(app.function_buttons(b, lang == Language::English, cx));
-        } else {
-            functions = functions.child(hint(
-                w(
-                    "请在上方选择已绑定 GH µProtocol 的设备",
-                    "Choose a GH µProtocol session above",
-                ),
-                t,
-            ));
         }
         root = root.child(functions);
     }
@@ -754,12 +682,12 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
         let chooser = select(
             "live-field",
             label,
-            w("选择数值字段", "Select a numeric field"),
+            "",
             e.field.clone(),
             fields
                 .into_iter()
                 .map(|f| {
-                    let name = format!("{} · {}", f.1, f.0);
+                    let name = f.1.clone();
                     (f, name)
                 })
                 .collect(),
@@ -783,7 +711,7 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
     let sample = if binary(e.id) {
         "HEX"
     } else {
-        w("文本行（自动补 LF）", "Text line (LF appended)")
+        w("文本行", "Text line")
     };
     let mut preview = panel(t).child(heading(w("试解", "Decode preview"))).child(
         row()

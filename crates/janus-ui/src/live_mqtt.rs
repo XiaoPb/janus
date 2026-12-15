@@ -368,12 +368,6 @@ pub(in super::super) fn landing(
                     })),
             );
         }
-        if b.profiles.is_empty() {
-            list = list.child(text(
-                l("暂无已保存的连接", "No saved connections"),
-                t.ink_muted,
-            ))
-        }
         body = body.child(
             pane(t)
                 .w(px(if ui.wide_ports { 218. } else { 174. }))
@@ -538,25 +532,16 @@ pub(in super::super) fn landing(
         );
     if b.advanced {
         form = form.child(
-            pane(t)
-                .flex_shrink_0()
-                .child(
-                    row()
-                        .child(fixed(
-                            l("账户认证", "Authentication"),
-                            l("暂不支持", "Unavailable"),
-                            t,
-                        ))
-                        .child(fixed("Keep Alive", "0 s", t))
-                        .child(fixed("Clean Session", l("开启", "On"), t)),
-                )
-                .child(text(
-                    l(
-                        "手动连接和订阅 · MQTT 5 与遗嘱暂不可用",
-                        "Manual connect and subscribe · MQTT 5 and Will unavailable",
-                    ),
-                    t.ink_muted,
-                )),
+            pane(t).flex_shrink_0().child(
+                row()
+                    .child(fixed(
+                        l("账户认证", "Authentication"),
+                        l("暂不支持", "Unavailable"),
+                        t,
+                    ))
+                    .child(fixed("Keep Alive", "0 s", t))
+                    .child(fixed("Clean Session", l("开启", "On"), t)),
+            ),
         )
     }
     main = main.child(title).child(form);
@@ -638,7 +623,6 @@ pub(super) struct View {
     dir: u8,
     topic: Option<String>,
     collapsed: Option<bool>,
-    logs: bool,
     reverse: bool,
     selected: Option<u64>,
     pub(super) json: bool,
@@ -692,7 +676,6 @@ fn cell(s: impl Into<String>, width: f32, c: u32) -> Div {
 fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'_>) -> Div {
     let l = |zh, eng| tr2(en, zh, eng);
     let id = s.id;
-    let link = s.network.as_ref().unwrap();
     let q = value(&f.query, cx);
     let mut rows = v
         .paused
@@ -726,19 +709,6 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
         );
     }
     let bar = row()
-        .child(
-            Button::new("mqtt-log")
-                .small()
-                .ghost()
-                .label(if v.logs {
-                    l("消息流", "Messages")
-                } else {
-                    l("日志", "Log")
-                })
-                .on_click(
-                    cx.listener(move |app, _, _, cx| mutate(app, id, |v| v.logs = !v.logs, cx)),
-                ),
-        )
         .child(div().flex_1())
         .child(
             Button::new("mqtt-freeze")
@@ -782,32 +752,6 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
                 })),
         );
     wrap = wrap.child(bar);
-    if v.logs {
-        return wrap
-            .child(text(
-                if s.online && s.profile.tls {
-                    "CONNACK · MQTT 3.1.1 / TLS"
-                } else if s.online {
-                    "CONNACK · MQTT 3.1.1 / TCP"
-                } else {
-                    "Disconnected"
-                },
-                t.ink,
-            ))
-            .child(
-                div()
-                    .id("mqtt-log-rows")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .children(
-                        v.snapshot
-                            .subscriptions
-                            .iter()
-                            .map(|name| text(format!("SUBACK · QoS 0 · {name}"), t.ink)),
-                    )
-                    .children(link.error.as_ref().map(|e| text(e.clone(), t.danger))),
-            );
-    }
     header = header.child(
         div().flex_1().min_w_0().child(
             Input::new(&f.query)
@@ -847,17 +791,7 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
         .child(text(l("负载", "Payload"), muted).flex_1().min_w_0());
     wrap = wrap.child(headings);
     if rows.is_empty() {
-        return wrap.child(stack().flex_1().justify_center().items_center().child(text(
-            if q.is_empty() && v.topic.is_none() && v.dir == 0 {
-                l(
-                    "暂无消息，订阅后将在此显示",
-                    "No messages yet. Subscribe to receive data.",
-                )
-            } else {
-                l("没有匹配的消息", "No matching messages")
-            },
-            muted,
-        )));
+        return wrap;
     }
     let selected = v
         .selected
@@ -1045,9 +979,6 @@ pub(in super::super) fn session(
                         mutate(a, id, |v| v.topic = Some(topic.clone()), cx)
                     })),
             );
-        }
-        if v.snapshot.subscriptions.is_empty() && v.snapshot.pending.is_empty() {
-            items = items.child(text(l("尚未订阅", "No subscriptions"), t.ink_muted))
         }
         rail = rail.child(
             items.children(

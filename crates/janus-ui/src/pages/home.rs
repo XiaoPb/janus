@@ -31,15 +31,8 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
     let no_recents = paths.is_empty() && app.input.recent.is_empty();
     let heading = if app.record_picker {
         word("选择记录会话", "Choose a recording session")
-    } else if no_recents
-        && !Route::ALL
-            .into_iter()
-            .filter(|r| r.is_device())
-            .any(|r| !app.devices_ui.tabs(r.key(), app.language).is_empty())
-    {
-        word("欢迎使用 Janus", "Welcome to Janus")
     } else {
-        word("欢迎回来", "Welcome back")
+        "Janus"
     };
     let section = |title: &'static str| {
         div()
@@ -124,30 +117,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
         .border_color(rgb(t.line))
         .bg(rgb(t.surface))
         .p(px(welcome_pad))
-        .child(title)
-        .child(
-            div()
-                .text_color(rgb(t.ink_muted))
-                .text_sm()
-                .child(if app.record_picker {
-                    word(
-                        "只打开记录面板，不会自动开始保存。",
-                        "Opens recording controls without starting capture.",
-                    )
-                } else {
-                    if !app.is_mock() {
-                        word(
-                            "连接设备、查看协议或分析串口波形。",
-                            "Connect a device, inspect protocols or plot UART data.",
-                        )
-                    } else {
-                        word(
-                            "连接设备、调试协议，或直接从 CSV 文件开始分析。",
-                            "Connect a device, debug a protocol or analyze a CSV file.",
-                        )
-                    }
-                }),
-        );
+        .child(title);
     let mut shortcuts = div().flex().flex_col().flex_shrink_0().gap(px(8.)).mt_4();
     let routes = [
         Route::Uart,
@@ -297,15 +267,9 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
             count += 1;
         }
     }
-    if count == 0 && app.record_picker {
-        sessions = sessions.child(div().text_sm().text_color(rgb(t.ink_muted)).child(word(
-            "暂无会话，请先选择连接方式。",
-            "No sessions yet. Choose a connection above.",
-        )));
-    }
     if app.record_picker {
         return pane
-            .child(sessions)
+            .when(count > 0, |page| page.child(sessions))
             .child(crate::components::title_bar::action(
                 "cancel-record-picker",
                 word("返回工具箱", "Back to tools").into(),
@@ -326,7 +290,11 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
             .id(id)
             .role(Role::Button)
             .tab_index(0)
-            .aria_label(format!("{name} · {detail}"))
+            .aria_label(if detail.is_empty() {
+                name.clone()
+            } else {
+                format!("{name} · {detail}")
+            })
             .cursor_pointer()
             .flex_shrink_0()
             .flex()
@@ -353,13 +321,15 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(name),
                     )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(rgb(t.ink_muted))
-                            .child(detail),
-                    ),
+                    .when(!detail.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgb(t.ink_muted))
+                                .child(detail),
+                        )
+                    }),
             )
             .child(
                 Icon::new(IconId::Right)
@@ -377,27 +347,6 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
                 .items_center()
                 .when(!compact_example, |body| body.justify_center())
                 .gap_2()
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(word("暂无最近记录", "No recent items")),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(t.ink_muted))
-                        .child(if app.is_mock() {
-                            word(
-                                "打开文件或创建连接后，可从这里继续。",
-                                "Open a file or connect a device to continue here later.",
-                            )
-                        } else {
-                            word(
-                                "创建连接后，可从这里继续。",
-                                "Connect a device to continue here later.",
-                            )
-                        }),
-                )
                 .children(example_link),
         );
     }
@@ -432,11 +381,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
         );
     }
     for (i, (route, target)) in app.input.recent.iter().cloned().enumerate() {
-        let detail = format!(
-            "{} · {}",
-            route.title(app.language),
-            word("回填连接目标，不自动连接", "Prefill only, no connection")
-        );
+        let detail = route.title(app.language).to_owned();
         let item = row(
             format!("recent-session-{i}"),
             route.icon(),
@@ -465,46 +410,22 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
     let mut shortcuts = section(word("常用功能", "Quick access"))
         .w(px((area * 0.40).max(244.)))
         .flex_shrink_0();
-    for (route, glyph, name, detail) in [
+    for (route, glyph, name) in [
         (
             Route::Protocols,
             IconId::Protocols,
             word("协议管理", "Protocols"),
-            if app.is_mock() {
-                word("配置字段与端口绑定", "Fields and port bindings")
-            } else {
-                word("查看当前协议绑定", "Inspect current bindings")
-            },
         ),
-        (
-            Route::Plot,
-            IconId::Plot,
-            word("绘图分析", "Plot analysis"),
-            if app.is_mock() {
-                word("CSV 文件或协议数据", "CSV or protocol data")
-            } else {
-                word("串口协议数据", "UART protocol data")
-            },
-        ),
-        (
-            Route::Tools,
-            IconId::Tools,
-            word("工具箱", "Toolbox"),
-            word("转换、计算与校验", "Convert, calculate and verify"),
-        ),
-        (
-            Route::Settings,
-            IconId::Settings,
-            word("设置", "Settings"),
-            word("调整外观和使用偏好", "Appearance and preferences"),
-        ),
+        (Route::Plot, IconId::Plot, word("绘图分析", "Plot analysis")),
+        (Route::Tools, IconId::Tools, word("工具箱", "Toolbox")),
+        (Route::Settings, IconId::Settings, word("设置", "Settings")),
     ] {
         shortcuts = shortcuts.child(
             row(
                 format!("quick-{}", route.key()),
                 glyph,
                 name.to_owned(),
-                detail.to_owned(),
+                String::new(),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.goto(route);

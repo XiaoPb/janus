@@ -204,6 +204,8 @@ fn build_select<T: Clone + Eq + 'static>(
             Select::new(&state)
                 .id(id)
                 .placeholder(placeholder)
+                .search_placeholder("")
+                .empty(|_, _| div())
                 .accessibility_label(label)
                 .disabled(blocked)
                 .menu_max_h(px(240.))
@@ -221,7 +223,7 @@ pub(super) fn choice<T: Copy + Eq + 'static>(
     change: impl Fn(&mut JanusApp, T) + Copy + 'static,
     cx: &mut Context<JanusApp>,
 ) -> Div {
-    choice_with_placeholder(id, label, "…", selected, options, change, cx)
+    choice_with_placeholder(id, label, "", selected, options, change, cx)
 }
 
 pub(super) fn choice_with_placeholder<T: Copy + Eq + 'static>(

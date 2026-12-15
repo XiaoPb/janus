@@ -19,9 +19,9 @@ impl JanusApp {
                     .map(|kind| self.devices_ui.online_count(kind))
                     .sum::<usize>();
                 if en {
-                    format!("Janus {} · {count} connected", env!("CARGO_PKG_VERSION"))
+                    format!("Janus · {count} connected")
                 } else {
-                    format!("Janus {} · 已连接 {count}", env!("CARGO_PKG_VERSION"))
+                    format!("Janus · 已连接 {count}")
                 }
             }
             Route::Plot => self.plot_workspace.tab_status(en),
@@ -145,9 +145,7 @@ impl JanusApp {
         if self.searching {
             self.input.previous_focus = window.focused(cx);
             self.reset_search_cursor();
-            let label = self.search_label();
             self.search.update(cx, |input, cx| {
-                input.set_placeholder(label, window, cx);
                 input.set_value("", window, cx);
                 input.focus(window, cx);
             });

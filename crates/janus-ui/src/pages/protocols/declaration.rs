@@ -50,19 +50,7 @@ pub(super) fn controls(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) ->
             editor.show_declaration = !editor.show_declaration;
             cx.notify();
         }));
-    card = card.child(
-        row()
-            .flex_wrap()
-            .child(hint(
-                if editor.declaration.is_some() {
-                    w("自定义声明", "Custom declaration")
-                } else {
-                    w("自动使用内置声明", "Using built-in declaration")
-                },
-                t,
-            ))
-            .child(advanced),
-    );
+    card = card.child(row().flex_wrap().child(advanced));
     if !open {
         return card;
     }
@@ -136,9 +124,6 @@ pub(super) fn controls(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) ->
                         cx.notify();
                     })),
             );
-        for msg in &p.warnings {
-            card = card.child(hint(msg.clone(), t));
-        }
     }
 
     card.child(line)

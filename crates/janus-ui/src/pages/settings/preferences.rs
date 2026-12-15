@@ -306,6 +306,7 @@ impl Values {
             _ => Ok(()),
         }
     }
+    #[cfg(test)]
     pub fn example(&self) -> String {
         let date = if self.slash {
             "2026/12/13"

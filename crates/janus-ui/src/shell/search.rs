@@ -78,11 +78,6 @@ impl JanusApp {
         let routes = self.matches(self.search.read(cx).value().as_ref());
         let en = self.language == Language::English;
         let label = self.search_label();
-        let empty = if en {
-            "No matching pages"
-        } else {
-            "没有匹配的页面"
-        };
         // The scrim is a sibling, not an ancestor: clicks inside the dialog
         // never dismiss it and clicks on the scrim never reach the page.
         div()
@@ -168,13 +163,7 @@ impl JanusApp {
                             .min_h_0()
                             .overflow_y_scroll()
                             .max_h(px(9. * 34.))
-                            .children(routes.is_empty().then(|| {
-                                div()
-                                    .p_4()
-                                    .text_sm()
-                                    .text_color(rgb(t.ink_muted))
-                                    .child(empty)
-                            }))
+                            .children(routes.is_empty().then(|| div().h(px(34.))))
                             .children(routes.into_iter().enumerate().map(|(i, route)| {
                                 let current = self.input.search_cursor == i;
                                 let name = route.title(self.language);
@@ -203,20 +192,6 @@ impl JanusApp {
                                         this.activate_search_result(route, window, cx);
                                     }))
                             })),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .border_t_1()
-                            .border_color(rgb(t.line))
-                            .pt_2()
-                            .text_xs()
-                            .text_color(rgb(t.ink_muted))
-                            .child(if en {
-                                "↑ ↓  Select     Enter  Open     Esc  Close"
-                            } else {
-                                "↑ ↓  选择     Enter  打开     Esc  关闭"
-                            }),
                     ),
             )
     }

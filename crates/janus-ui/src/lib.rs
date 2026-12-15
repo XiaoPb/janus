@@ -291,7 +291,7 @@ impl JanusApp {
                 }
             });
 
-        let terminal_input = Self::new_terminal_input(language, window, cx);
+        let terminal_input = Self::new_terminal_input(window, cx);
         Self {
             service,
 
@@ -331,8 +331,8 @@ impl JanusApp {
             terminal_history_cursor: None,
             terminal_input_error: None,
             terminal_scroll: ScrollHandle::default(),
-            plot_y_min_input: cx.new(|cx| InputState::new(window, cx).placeholder("min")),
-            plot_y_max_input: cx.new(|cx| InputState::new(window, cx).placeholder("max")),
+            plot_y_min_input: cx.new(|cx| InputState::new(window, cx)),
+            plot_y_max_input: cx.new(|cx| InputState::new(window, cx)),
             plot_y_error: None,
             layout_probe: None,
             material_report_pending: false,

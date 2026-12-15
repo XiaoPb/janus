@@ -169,7 +169,14 @@ impl ProtocolPanel {
                 .page_title(id, en)
                 .unwrap_or(if en { "Bound" } else { "已绑定" })
         };
-        let label = format!("{} · {id} · {state}", tab.title);
+        let b = tab.lease.binding;
+        let mut label = format!("{} · {} · {state}", tab.title, b.protocol.name);
+        if tab.capture.feedback.is_some() {
+            label.push_str(" · CSV ×");
+        } else if let Some(csv) = app.service.protocol_csv_status(b) {
+            label.push_str(" · ");
+            label.push_str(&csv_text(Some(&csv), app.language));
+        }
         if valid && let Ok(stats) = app.service.protocol_summary(tab.lease.binding) {
             return protocol_status(label, &stats, en);
         }
@@ -209,7 +216,7 @@ pub(super) fn open_after_binding(
     let title = targets(app)
         .into_iter()
         .find_map(|(b, name)| (b == binding).then_some(name))
-        .unwrap_or_else(|| format!("#{}", binding.device_id));
+        .unwrap_or_else(|| binding.protocol.name.to_string());
     let applied = app
         .protocol_panel
         .live
@@ -230,17 +237,15 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
         .gap_2()
         .child(heading(w("已绑定设备", "Bound devices")));
     let names = targets(app);
-    let mut any = false;
     for b in app.service.protocol_bindings() {
         let Some(lease) = Lease::read(app, b) else {
             continue;
         };
-        any = true;
         let name = names
             .iter()
             .find(|(k, _)| *k == b)
             .map(|(_, name)| name.clone())
-            .unwrap_or_else(|| format!("#{}", b.device_id));
+            .unwrap_or_else(|| b.protocol.name.to_string());
         let display = name.clone();
         let id = b.device_id;
         let csv = app.service.protocol_csv_status(b);
@@ -251,7 +256,6 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
                 Button::new(format!("open-bound-{id}"))
                     .outline()
                     .label(name)
-                    .tooltip(lease.route.clone())
                     .on_click(cx.listener(move |app, _, window, cx| {
                         if lease.valid(app) {
                             app.protocol_panel.live.preview = None;
@@ -270,11 +274,7 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
                         }
                     })),
             )
-            .child(hint(
-                format!("{} v{}", b.protocol.name, b.protocol.version),
-                t,
-            ))
-            .child(hint(csv_text(csv.as_ref(), app.language), t))
+            .child(hint(b.protocol.name.to_string(), t))
             .child(div().flex_1())
             .child(
                 Button::new(format!("locate-bound-{id}"))
@@ -341,15 +341,6 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
         }
         card = card.child(line);
     }
-    if !any {
-        card = card.child(hint(
-            w(
-                "请先连接设备并应用协议。",
-                "Connect a device and apply a protocol first.",
-            ),
-            t,
-        ));
-    }
     card
 }
 pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<JanusApp>) -> Div {
@@ -357,12 +348,7 @@ pub(super) fn render(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Janu
     let b = tab.lease.binding;
     let mut root = stack().w_full().gap_3();
     if !tab.lease.valid(app) {
-        if let Some(s) = app.service.protocol_csv_status(b) {
-            root = root.child(hint(csv_text(Some(&s), app.language), t));
-        }
-        return root
-            .child(plain(w("会话已失效 · 只读", "Session expired · Read only")))
-            .child(commands::history(app, tab, t, cx));
+        return root.child(commands::history(app, tab, t, cx));
     }
     let declared = app.service.bound_profile(b).ok();
     if let Some(profile) = &declared {
@@ -424,20 +410,10 @@ fn capture(
     let busy = state.as_ref().is_some_and(|s| !s.finished);
     let active = state.as_ref().is_some_and(|s| s.active && !s.finished);
     let simple = simple_schema::builtin(b.protocol.id);
-    let groups = app.service.gh_groups(b).unwrap_or_default();
     let mut list = row().flex_wrap();
     for f in profile.into_iter().flat_map(|p| &p.functions) {
         let code = f.id;
-        let samples = groups
-            .iter()
-            .find(|g| g.function_id == code)
-            .map_or(0, |g| g.cursor);
-        let status = if samples == 0 {
-            w("待观察", "Waiting").to_owned()
-        } else {
-            format!("{samples} {}", w("帧", "frames"))
-        };
-        let label = format!("{} · {}", f.label, status);
+        let label = f.label.clone();
         let selected = if busy {
             state.as_ref().is_some_and(|s| s.selected.contains(&code))
         } else {
@@ -449,7 +425,6 @@ fn capture(
                     .label(label)
                     .checked(selected)
                     .disabled(busy)
-                    .tooltip(format!("{} · 0x{code:02X}", f.name))
                     .on_change(cx.listener(move |app, _, _, cx| {
                         if let Some(tab) = app.protocol_panel.live.desk.lookup(id) {
                             if !tab.capture.functions.remove(&code) {
@@ -513,8 +488,7 @@ fn capture(
                         cx.notify();
                     }
                 })),
-        )
-        .child(hint(csv_text(state.as_ref(), app.language), t));
+        );
     let mut card = panel(t)
         .gap_2()
         .child(heading(if simple.is_some() {
@@ -524,104 +498,14 @@ fn capture(
         }))
         .child(list)
         .child(actions);
-    let mut paths = stack().gap_1();
-    if let Some(path) = root {
-        let mut count = 0;
-        for f in profile.into_iter().flat_map(|p| &p.functions) {
-            let selected = if busy {
-                state.as_ref().is_some_and(|s| s.selected.contains(&f.id))
-            } else {
-                tab.capture.functions.contains(&f.id)
-            };
-            if selected {
-                count += 1;
-                let target = path.join(f.name.to_ascii_uppercase()).join("*.csv");
-                let rows = state
-                    .as_ref()
-                    .filter(|s| s.root == path)
-                    .and_then(|s| s.by_function.get(&f.id))
-                    .copied()
-                    .unwrap_or(0);
-                paths = paths.child(hint(
-                    format!("{} · {} {}", target.display(), rows, w("行", "rows")),
-                    t,
-                ));
-            }
-        }
-        if let Some(form) = simple {
-            paths = paths
-                .child(hint(
-                    path.join(&form.function)
-                        .join("*.csv")
-                        .display()
-                        .to_string(),
-                    t,
-                ))
-                .child(hint(
-                    w(
-                        "每个字段一行 · 接收时间（毫秒）、字段、数值、文本",
-                        "One row per field · TimeMs, Field, Value, Text",
-                    ),
-                    t,
-                ));
-        } else if count == 0 {
-            paths = paths.child(hint(
-                format!("{} · {}", w("保存目录", "Recording folder"), path.display()),
-                t,
-            ));
-        }
-    } else {
-        paths = paths.child(hint(
-            w(
-                "请在设置中配置有效保存目录。",
-                "Configure a valid recording folder in Settings.",
-            ),
-            t,
-        ));
-    }
     if !busy {
-        paths = paths.child(
+        card = card.child(
             Button::new("csv-storage-settings")
                 .label(w("前往保存设置", "Storage settings"))
                 .on_click(
                     cx.listener(|app, _, _, cx| crate::pages::settings::open_storage(app, cx)),
                 ),
         );
-    }
-    card = card.child(paths);
-    if let Some(s) = state {
-        if s.finished {
-            card = card.child(hint(
-                format!("{} · {}", w("上次录制", "Last recording"), s.root.display()),
-                t,
-            ));
-        }
-        card = card.child(hint(
-            format!(
-                "{} {} · {} {} · {} {} · {} {}",
-                w("入队", "Queued"),
-                s.queued,
-                w("写入", "Written"),
-                s.written,
-                w("未映射", "Unmapped"),
-                s.unmapped,
-                w("文件", "Files"),
-                s.files.len()
-            ),
-            t,
-        ));
-        if let Some(error) = s.error {
-            card = card.child(plain(error));
-        }
-    }
-    if let Some(error) = &tab.capture.feedback {
-        card = card.child(plain(error.clone())).child(hint(
-            w(
-                "请检查保存路径及写入权限，并核对所选功能。",
-                "Check the recording path, write access and selected functions.",
-            ),
-            t,
-        ));
     }
     card
 }

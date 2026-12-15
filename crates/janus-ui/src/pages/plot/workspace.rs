@@ -370,7 +370,7 @@ impl PlotWorkspace {
             }
             title
         } else {
-            stream_tab(doc, en).1
+            live_source_name(doc, en)
         };
         document_status(&title, doc, en)
     }
@@ -1090,6 +1090,16 @@ fn document_status(title: &str, doc: &Document, en: bool) -> String {
     } else {
         format!("{title} · {n} 行 · {charts} 张图{state}")
     }
+}
+fn live_source_name(doc: &Document, en: bool) -> String {
+    if let Some(source) = &doc.source {
+        return format!(
+            "{} · {}",
+            protocol_source::endpoint_label(source),
+            protocol_source::output(source),
+        );
+    }
+    if en { "Data source" } else { "数据源" }.into()
 }
 fn source_title(entry: SourcePage, en: bool) -> &'static str {
     match (entry, en) {
@@ -2769,13 +2779,7 @@ fn render_chart(
                     ),
             );
         } else {
-            body = body
-                .child(div().text_sm().text_color(rgb(t.ink_muted)).child(if en {
-                    "Hidden channels still count toward the four-channel limit."
-                } else {
-                    "每图最多 4 个通道，隐藏仍占用名额。"
-                }))
-                .child(add_chart::assignments(d, c, Some(id), t, en, cx));
+            body = body.child(add_chart::assignments(d, c, Some(id), t, en, cx));
         }
         if let Some(e) = &c.error {
             body = body.child(div().text_color(rgb(t.danger)).child(label(status(e, en))))
@@ -2905,13 +2909,6 @@ fn render_chart(
         .flex_wrap()
         .w_full()
         .text_size(px(11.));
-    if !c.lines.iter().any(|l| l.visible) {
-        body = body.child(label(if en {
-            "No visible curves. Add or show a channel."
-        } else {
-            "没有可见曲线，请选择通道或恢复显示。"
-        }));
-    }
     // Only whole channel cells wrap; the action rail never moves with a value.
     let mut adjustments = row().flex_1().min_w(px(210.)).gap(px(4.));
     let mut adjustment_error = None;
@@ -3412,13 +3409,7 @@ pub fn render(
                 })),
         );
     }
-    if d.stale {
-        header = header.child(div().text_color(rgb(t.danger)).child(label(if en {
-            "Binding changed · view frozen"
-        } else {
-            "绑定已变更 · 视图已冻结"
-        })));
-    } else if w.active == LIVE_TAB || function.is_some() {
+    if !d.stale && (w.active == LIVE_TAB || function.is_some()) {
         let (action, hint) = match (d.paused, en) {
             (true, true) => ("Resume", "Resume at the newest buffered sample"),
             (true, false) => ("继续", "恢复到最新缓存样本"),
@@ -3484,16 +3475,12 @@ pub fn render(
         .into_iter()
         .enumerate()
         {
-            import = import.child(
-                button(&format!("edit-csv-{i}"), title, cx, move |w, win, cx| {
-                    w.edit_draft(i, win, cx)
-                })
-                .tooltip(if en {
-                    "Edit an import draft, preserving this chart"
-                } else {
-                    "编辑导入草稿，原图保持不变"
-                }),
-            );
+            import = import.child(button(
+                &format!("edit-csv-{i}"),
+                title,
+                cx,
+                move |w, win, cx| w.edit_draft(i, win, cx),
+            ));
         }
         details = details.child(import);
     }
@@ -3566,12 +3553,6 @@ pub fn render(
                             },
                         )),
                 );
-        } else {
-            details = details.child(label(if en {
-                "Row index · Set a sample rate to play"
-            } else {
-                "行号轴 · 设置采样率后可回放"
-            }))
         }
     }
     let zooming = !d.charts.is_empty() && d.charts.iter().all(|chart| chart.box_zoom);
@@ -3788,6 +3769,19 @@ mod csv_tab_tests {
         assert!(document_status(title, doc, true).contains("0 charts"));
         doc.stale = true;
         assert!(document_status(title, doc, false).ends_with("已冻结"));
+    }
+
+    #[test]
+    fn paused_plot_status_does_not_mix_live_and_paused_labels() {
+        let mut doc = Document::live();
+        doc.paused = true;
+        let summary = document_status(&live_source_name(&doc, false), &doc, false);
+        assert!(summary.ends_with("已暂停"));
+        assert!(!summary.contains("实时"));
+        doc.stale = true;
+        let summary = document_status(&live_source_name(&doc, true), &doc, true);
+        assert!(summary.ends_with("Frozen"));
+        assert!(!summary.contains("Paused"));
     }
 
     #[test]

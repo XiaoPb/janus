@@ -1,7 +1,7 @@
 //! The rail, the expanded Home slot and the fixed entry share one route action.
 use crate::state::shell_input::module_target;
 use crate::{JanusApp, Route, components::app_icon::Icon, state::navigation::*, ui::Tokens};
-use gpui_kit::{component::tooltip::Tooltip, *};
+use gpui_kit::*;
 
 /// Share one borderless selection paint across rail and tab strip.
 /// Keyboard focus belongs to the focusable target, not to its selection.
@@ -184,7 +184,6 @@ pub fn render(app: &JanusApp, t: Tokens, cx: &Context<JanusApp>) -> AnyElement {
             div()
                 .id("rail-resize")
                 .aria_label(hint)
-                .tooltip(move |w, cx| Tooltip::new(hint).build(w, cx))
                 .w(px(RAIL_HANDLE))
                 .flex_shrink_0()
                 .h_full()

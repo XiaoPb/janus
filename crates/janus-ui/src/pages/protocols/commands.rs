@@ -93,10 +93,21 @@ pub(super) fn history(app: &JanusApp, tab: &Tab, t: Tokens, cx: &mut Context<Jan
             .flex_wrap()
             .child(hint(
                 format!(
-                    "#{rid} · {} · {} · {} ms",
-                    s.id,
-                    phase(&s.phase, app.language),
-                    s.elapsed_ms
+                    "{} · {}",
+                    janus_services::command_schema::builtin(tab.lease.binding.protocol.id)
+                        .ok()
+                        .and_then(|schema| schema
+                            .pages
+                            .iter()
+                            .flat_map(|page| &page.rows)
+                            .find(|r| r.capability.as_deref() == Some(s.id.as_str())))
+                        .map(|r| if app.language == Language::English {
+                            r.label_en.as_str()
+                        } else {
+                            r.label.as_str()
+                        })
+                        .unwrap_or(tab.lease.binding.protocol.name),
+                    phase(&s.phase, app.language)
                 ),
                 t,
             ))

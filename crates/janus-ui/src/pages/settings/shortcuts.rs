@@ -41,13 +41,7 @@ fn key_name(locale: &str, key: &'static str) -> &'static str {
 }
 
 pub(super) fn reference(t: &Tokens, locale: &str) -> Div {
-    let mut body = div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .min_w_0()
-        .pb_4()
-        .child(visual::help(t, labels(locale, "prefs_keys_read_only")));
+    let mut body = div().flex().flex_col().gap_2().min_w_0().pb_4();
     for &(group, entries) in SCOPE {
         body = body.child(visual::caption(labels(locale, group)).pt_1());
         let mut section = Vec::new();

@@ -61,7 +61,6 @@ pub(in crate::pages::protocols::live) fn fields(
     lang: Language,
     t: Tokens,
 ) -> Div {
-    let w = |z, e| wf(lang, z, e);
     let mut controls = row().flex_wrap();
     for field in &form.fields {
         let label = if lang == Language::English {
@@ -76,22 +75,7 @@ pub(in crate::pages::protocols::live) fn fields(
         };
         controls = controls.child(labeled(label, Input::new(state).aria_label(label), t));
     }
-    let note = match form.id.as_str() {
-        "line-delimited" => w(
-            r"列从 1 开始，如 1:temp,2:name:text · 制表符用 \t",
-            r"Columns start at 1, e.g. 1:temp,2:name:text · use \t for tab",
-        ),
-        "line-regex" => w(
-            "按组号或组名映射，如 1:temp,name:label:text",
-            "Map by group number or name, e.g. 1:temp,name:label:text",
-        ),
-        "json-lines" => w(
-            "每行一个 JSON 对象，指针指向数值，如 /sample/value",
-            "One JSON value per line · numeric pointer, e.g. /sample/value",
-        ),
-        _ => w("按行读取 UTF-8 文本 · LF / CRLF", "UTF-8 text · LF / CRLF"),
-    };
-    stack().child(controls).child(hint(note, t))
+    stack().child(controls)
 }
 fn apply(
     app: &mut JanusApp,
@@ -188,11 +172,7 @@ pub(super) fn render(
         actions = actions.child(
             Button::new("simple-apply")
                 .primary()
-                .label(if busy {
-                    w("请先停止录制", "Stop recording first")
-                } else {
-                    w("应用规则", "Apply rule")
-                })
+                .label(w("应用规则", "Apply rule"))
                 .disabled(busy)
                 .on_click(cx.listener(move |app, _, win, cx| apply(app, id, b, win, cx))),
         );
@@ -209,7 +189,7 @@ pub(super) fn render(
             let chooser = select(
                 "simple-field",
                 w("绘图字段", "Plot field"),
-                w("选择数值字段", "Select numeric field"),
+                "",
                 selected.clone(),
                 fields
                     .into_iter()

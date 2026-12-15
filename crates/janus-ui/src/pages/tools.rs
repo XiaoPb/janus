@@ -166,9 +166,9 @@ impl Toolbox {
         if tool == Rate {
             self.baud.get_or_insert_with(|| baud::fields(window, cx));
         }
-        if let Some((_, _, sample)) = tool.modes().get(mode) {
+        if tool.modes().get(mode).is_some() {
             self.inputs.entry((tool as usize, mode)).or_insert_with(|| {
-                let e = cx.new(|cx| InputState::new(window, cx).default_value(*sample));
+                let e = cx.new(|cx| InputState::new(window, cx));
                 cx.subscribe_in(&e, window, |_, _, event: &InputEvent, _, cx| {
                     if matches!(event, InputEvent::Change) {
                         cx.notify()
@@ -237,35 +237,29 @@ fn record_picker(en: bool, cx: &mut Context<JanusApp>) -> Div {
                         empty = false;
                         let view = view.clone();
                         menu = menu.item(
-                            PopupMenuItem::new(format!(
-                                "{} · #{id} · {label}",
-                                route.title(app.language)
-                            ))
-                            .on_click(move |_, _, cx| {
-                                let _ = view.update(cx, |app, cx| {
-                                    let kind = route.key();
-                                    if app.devices_ui.open_record_target(kind, id) {
-                                        app.goto(route);
-                                        cx.notify();
-                                    } else {
-                                        app.open_record_panel(cx);
-                                    }
-                                });
-                            }),
+                            PopupMenuItem::new(format!("{} · {label}", route.title(app.language)))
+                                .on_click(move |_, _, cx| {
+                                    let _ = view.update(cx, |app, cx| {
+                                        let kind = route.key();
+                                        if app.devices_ui.open_record_target(kind, id) {
+                                            app.goto(route);
+                                            cx.notify();
+                                        } else {
+                                            app.open_record_panel(cx);
+                                        }
+                                    });
+                                }),
                         );
                     }
                 }
                 if empty {
                     let view = view.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(if en {
-                            "No sessions · Open picker"
-                        } else {
-                            "暂无会话 · 打开选择器"
-                        })
-                        .on_click(move |_, _, cx| {
-                            let _ = view.update(cx, |app, cx| app.open_record_panel(cx));
-                        }),
+                        PopupMenuItem::new(if en { "Open picker" } else { "打开选择器" }).on_click(
+                            move |_, _, cx| {
+                                let _ = view.update(cx, |app, cx| app.open_record_panel(cx));
+                            },
+                        ),
                     );
                 }
                 menu
@@ -403,7 +397,7 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
             cx,
         );
     }
-    let Some(&(_, title, desc)) = CATALOG.iter().find(|entry| entry.0 == tb.active) else {
+    let Some(&(_, title, _)) = CATALOG.iter().find(|entry| entry.0 == tb.active) else {
         return page.into_any_element();
     };
     page = page.child(
@@ -431,9 +425,6 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
             )
             .child(div().text_xl().child(tr(title))),
     );
-    if tb.active != Queue {
-        page = page.child(note(t, tr(desc)));
-    }
     let mut body = div().flex().flex_col().gap_3();
     match tb.active {
         Rate => {
@@ -462,13 +453,9 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
             if let Some(input) = tb.inputs.get(&(tool as usize, tb.mode)) {
                 body = body.child(Input::new(input).aria_label(tr("本地工具输入")));
                 let value = input.read(cx).value().to_string();
-                body = body.child(results::view(modes[tb.mode].0, &value, *t, en));
-            }
-            if tool == Crc {
-                body = body.child(note(
-                    t,
-                    tr("CRC-16/MODBUS · 初值 FFFF · 反射多项式 A001 · 异或输出 0000"),
-                ));
+                if !value.is_empty() {
+                    body = body.child(results::view(modes[tb.mode].0, &value, *t, en));
+                }
             }
         }
         Timer => {

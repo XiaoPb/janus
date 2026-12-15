@@ -89,7 +89,7 @@ fn tile(
     hardware: bool,
     cx: &mut Context<JanusApp>,
 ) -> AnyElement {
-    let (tool, title, desc) = CATALOG[index];
+    let (tool, title, _) = CATALOG[index];
     let label = labels::label(en, title);
     let (left, right, color) = example(tool, en, t);
     let mut el = div()
@@ -121,8 +121,7 @@ fn tile(
                 cx.stop_propagation();
             }
         }))
-        .child(title_line(tool, label, color, t))
-        .child(note(&t, labels::label(en, desc)));
+        .child(title_line(tool, label, color, t));
     if hardware {
         return el.into_any_element();
     }
@@ -329,16 +328,7 @@ pub(super) fn directory(
             ),
         );
     } else {
-        page = page.child(top.child(div().flex_1()).child(note(
-            &t,
-            if hardware {
-                if en { "Local tools" } else { "本地计算" }
-            } else if en {
-                "Local tools and simulated jobs"
-            } else {
-                "离线计算与设备任务 / 模拟数据"
-            },
-        )));
+        page = page.child(top);
     }
     page = page.child(
         div()
@@ -356,24 +346,7 @@ pub(super) fn directory(
                     } else {
                         title
                     }),
-            )
-            .child(note(
-                &t,
-                if hardware {
-                    if en {
-                        "5 local tools"
-                    } else {
-                        "5 个本地工具"
-                    }
-                } else {
-                    match (device, en) {
-                        (false, false) => "5 个本地工具 · 5 个设备任务",
-                        (false, true) => "5 local tools · 5 device jobs",
-                        (true, true) => "Simulated · No hardware access",
-                        _ => "仅模拟 · 不访问硬件",
-                    }
-                },
-            )),
+            ),
     );
     for line in directory_order(device, hardware).chunks(columns) {
         let mut row = div().flex().flex_shrink_0().gap(px(gap));

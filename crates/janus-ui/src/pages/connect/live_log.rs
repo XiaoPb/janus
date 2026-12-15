@@ -5,7 +5,7 @@ use super::*;
 use std::fmt::Write as _;
 
 // Avoid turning a large binary ring into an unbounded, 3x-expanded editable
-// document. Keep complete newest records and surface the cap explicitly.
+// document. Keep complete newest records.
 const VIEW_BYTES: usize = 1024 * 1024;
 
 #[derive(PartialEq, Eq)]
@@ -130,7 +130,6 @@ pub(super) struct LiveLog {
     // the new drag starts. Only resume on release (including outside).
     pressed: bool,
     resume_on_clear: bool,
-    limited: bool,
     pub(super) matches: usize,
     pub(super) latest: bool,
 }
@@ -173,7 +172,6 @@ impl LiveLog {
             holding: false,
             pressed: false,
             resume_on_clear: false,
-            limited: false,
             matches: 0,
             latest: false,
         }
@@ -184,7 +182,6 @@ impl LiveLog {
         id: u64,
         typography: &TerminalType,
         en: bool,
-        t: &Tokens,
         cx: &mut Cx<'_>,
     ) -> Div {
         use gpui_kit::MouseButton;
@@ -241,26 +238,6 @@ impl LiveLog {
                             .h(gpui_kit::relative(1.)),
                     ),
             )
-            .children(self.limited.then(|| {
-                text(
-                    if en {
-                        "Showing the latest 1 MiB of display text"
-                    } else {
-                        "当前仅展示最近 1 MiB 的显示文本"
-                    },
-                    t.warn,
-                )
-            }))
-            .children(self.holding.then(|| {
-                text(
-                    if en {
-                        "Selection held during rollover; click in the log to resume"
-                    } else {
-                        "滚动缓冲已更新，单击日志取消选区后恢复显示"
-                    },
-                    t.ink_muted,
-                )
-            }))
     }
 }
 
@@ -282,18 +259,6 @@ impl DeviceWorkspace {
         let p = prefs.applied();
         // Match the shell locale, including screenshot overrides and live changes.
         let english = self.search_language == Some(Language::English);
-        if f.log
-            .key
-            .as_ref()
-            .is_none_or(|k| k.format.english != english)
-        {
-            f.draft.update(cx, |state, cx| {
-                state.set_placeholder(tr(english, "输入发送内容"), window, cx)
-            });
-            f.query.update(cx, |state, cx| {
-                state.set_placeholder(tr(english, "查找 · TX / RX / 文本 / HEX"), window, cx)
-            });
-        }
         let query = if f.tools.finding {
             f.query.read(cx).value().trim().to_owned()
         } else {
@@ -361,18 +326,6 @@ impl DeviceWorkspace {
             log.holding = true;
             return;
         }
-        let placeholder = match (
-            english,
-            key.format.query.is_empty() && key.format.rx_paths.is_empty(),
-            s.rx_only,
-        ) {
-            (true, false, _) => "No matching records",
-            (false, false, _) => "无匹配记录",
-            (true, true, true) => "Waiting for received data",
-            (false, true, true) => "等待接收数据",
-            (true, true, false) => "Waiting for data",
-            (false, true, false) => "等待收发数据",
-        };
         let changed =
             log.first != projection.first || log.matches != projection.matches || !same_format;
         let pinned = at_bottom(state);
@@ -387,16 +340,11 @@ impl DeviceWorkspace {
         log.holding = false;
         log.matches = projection.matches;
         log.first = projection.first;
-        log.limited = projection.limited;
-        let placeholder_changed = !same_format;
         log.key = Some(key);
-        if !changed && !wrap_changed && !latest && !resume && !placeholder_changed {
+        if !changed && !wrap_changed && !latest && !resume {
             return;
         }
         log.editor.update(cx, |state, cx| {
-            if placeholder_changed {
-                state.set_placeholder(placeholder, window, cx);
-            }
             if wrap_changed {
                 state.set_soft_wrap(s.wrap, window, cx);
             }

@@ -72,19 +72,9 @@ pub(super) fn picker(ui: &DeviceWorkspace, en: bool, busy: bool, t: &Tokens, ind
                 Select::new(state)
                     .id("uart-port-picker")
                     .accessibility_label(if en { "Serial port" } else { "串口" })
-                    .placeholder(if en { "Select a port" } else { "选择串口" })
-                    .empty(move |_, _| {
-                        div().p_3().text_sm().child(if en {
-                            "No matching ports"
-                        } else {
-                            "没有匹配的串口"
-                        })
-                    })
-                    .search_placeholder(if en {
-                        "Port, chip or VID:PID"
-                    } else {
-                        "搜索串口、芯片或 VID:PID"
-                    })
+                    .placeholder("")
+                    .empty(|_, _| div())
+                    .search_placeholder("")
                     .disabled(busy)
                     .w_full()
                     .h(px(34.)),

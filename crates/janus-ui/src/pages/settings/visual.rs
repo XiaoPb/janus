@@ -79,7 +79,7 @@ pub(super) fn rail(
     for (i, section) in SECTIONS.into_iter().enumerate() {
         let selected = section == state.section;
         let title = if section == About {
-            word(locale == "en", "关于与更新", "About & updates")
+            word(locale == "en", "关于", "About")
         } else {
             labels(locale, section.label_key())
         };
@@ -205,7 +205,7 @@ pub(super) fn help(t: &Tokens, text: &'static str) -> Div {
         .text_color(rgb(t.ink_muted))
         .child(text)
 }
-fn copy(t: &Tokens, id: IconId, title: &'static str, desc: &'static str) -> Div {
+fn copy(t: &Tokens, id: IconId, title: &'static str, _desc: &'static str) -> Div {
     div()
         .flex_1()
         .min_w_0()
@@ -220,8 +220,7 @@ fn copy(t: &Tokens, id: IconId, title: &'static str, desc: &'static str) -> Div 
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(caption(title))
-                .when(!desc.is_empty(), |text| text.child(help(t, desc))),
+                .child(caption(title)),
         )
 }
 #[inline(never)]
@@ -1045,41 +1044,22 @@ pub(super) fn language(v: &Values, t: Tokens, locale: &'static str, cx: &mut Cx<
             ),
         ],
     );
-    let sample = v.example();
     div()
         .flex()
         .flex_col()
         .gap_2()
         .pb_4()
-        .child(help(
-            &t,
-            w(
-                "仅调整显示格式，不改采集时间。",
-                "Display formatting never changes the capture time.",
-            ),
-        ))
         .child(caption(w("界面语言", "Language")))
         .child(lang)
         .child(caption(w("日期与时间", "Date and time")))
         .child(date)
-        .child(caption(l("prefs_format_preview")))
-        .child(rows(
-            &t,
-            vec![field(
-                &t,
-                IconId::Time,
-                w("采集时间样例", "Sample timestamp"),
-                w("按当前选择预览。", "Preview the selected format."),
-                div().text_sm().child(sample),
-            )],
-        ))
 }
 #[inline(never)]
 pub(super) fn about(
     p: &Preferences,
     t: Tokens,
     locale: &'static str,
-    summary: String,
+    mock: bool,
     cx: &mut Cx<'_>,
 ) -> (Div, Div) {
     let w = |z, e| word(locale == "en", z, e);
@@ -1119,35 +1099,7 @@ pub(super) fn about(
                         .font_weight(FontWeight::BOLD)
                         .child("Janus"),
                 )
-                .child(div().w_full().whitespace_normal().text_sm().child(w(
-                    "用于设备调试、协议解析与波形分析的 Windows 工作台",
-                    "A Windows workspace for device debugging, protocols and waveform analysis.",
-                )))
-                .child(note(&t, summary))
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(license)
-                        .child(
-                            Button::new("copy-version")
-                                .outline()
-                                .label(if p.version_copied {
-                                    w("已请求复制版本", "Copy requested")
-                                } else {
-                                    w("复制版本", "Copy version")
-                                })
-                                .on_click(cx.listener(|app, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        concat!("Janus ", env!("CARGO_PKG_VERSION")).to_owned(),
-                                    ));
-                                    app.preferences.version_copied = true;
-                                    cx.notify();
-                                })),
-                        ),
-                ),
+                .child(license),
         );
     let mut result = div().flex().flex_col().gap_2().child(header);
     if p.license {
@@ -1160,62 +1112,22 @@ pub(super) fn about(
     }
     let info = group(&t).child(field(
         &t,
-        IconId::Export,
-        w("更新", "Updates"),
+        IconId::Home,
+        w("欢迎页", "Welcome"),
         w(
-            "版本检查与更新说明",
-            "Version checks and release information",
+            "重新打开主页，保留当前会话和配置。",
+            "Open Home without closing sessions.",
         ),
-        div()
-            .flex()
-            .items_center()
-            .children((!p.update_info).then(|| glyph(IconId::Expand, t.ink)))
-            .child(
-                Button::new("update-details")
-                    .ghost()
-                    .label(if p.update_info {
-                        w("收起", "Hide")
-                    } else {
-                        w("查看说明", "Details")
-                    })
-                    .on_click(cx.listener(|app, _, _, cx| {
-                        app.preferences.update_info = !app.preferences.update_info;
-                        cx.notify()
-                    })),
-            ),
+        Button::new("home")
+            .label(w("重新打开", "Reopen"))
+            .outline()
+            .on_click(cx.listener(|app, _, _, cx| {
+                app.goto(Route::Home);
+                cx.notify()
+            })),
     ));
-    let info = if p.update_info {
-        info.child(
-            note(
-                &t,
-                w(
-                    "暂不支持在线检查更新。",
-                    "Online update checks are unavailable.",
-                ),
-            )
-            .py_2(),
-        )
-    } else {
-        info
-    };
-    let info = info
-        .child(field(
-            &t,
-            IconId::Home,
-            w("欢迎页", "Welcome"),
-            w(
-                "重新打开主页，保留当前会话和配置。",
-                "Open Home without closing sessions.",
-            ),
-            Button::new("home")
-                .label(w("重新打开", "Reopen"))
-                .outline()
-                .on_click(cx.listener(|app, _, _, cx| {
-                    app.goto(Route::Home);
-                    cx.notify()
-                })),
-        ))
-        .child(field(
+    let info = if mock {
+        info.child(field(
             &t,
             IconId::Info,
             w("反馈问题", "Feedback"),
@@ -1245,71 +1157,31 @@ pub(super) fn about(
                             cx.notify()
                         })),
                 ),
-        ));
-    (
-        result.child(caption(w("更新与帮助", "Updates and help"))),
-        info,
-    )
+        ))
+    } else {
+        info
+    };
+    (result, info)
 }
 #[inline(never)]
-pub(super) fn locations(p: &Preferences, t: Tokens, locale: &'static str, cx: &mut Cx<'_>) -> Div {
+pub(super) fn locations(t: Tokens, locale: &'static str, cx: &mut Cx<'_>) -> Div {
     let w = |z, e| word(locale == "en", z, e);
     let l = |k| labels(locale, k);
 
-    let mut fields = group(&t)
-        .child(field(
-            &t,
-            IconId::World,
-            w("更新网络", "Update network"),
-            w("暂不支持在线更新。", "Online updates are unavailable."),
-            note(&t, w("未启用", "Disabled")),
-        ))
-        .child(field(
-            &t,
-            IconId::Save,
-            l("prefs_settings_file"),
-            "%LOCALAPPDATA% / Janus / preferences-v1.json",
-            div(),
-        ))
-        .child(field(
-            &t,
-            IconId::OpenFolder,
-            w("记录目录", "Recording folder"),
-            w(
-                "在数据与存储中查看或更改默认目录。",
-                "View or change defaults in Data and storage.",
-            ),
-            Button::new("about-data")
-                .label(l("prefs_view_recording_folder"))
-                .outline()
-                .on_click(cx.listener(|app, _, _, cx| select(app, Storage, cx))),
-        ))
-        .child(field(
-            &t,
-            IconId::Info,
-            w("卸载说明", "Uninstall"),
-            w("仅提供操作说明。", "Instructions only."),
-            Button::new("uninstall-help")
-                .label(if p.uninstall {
-                    w("收起  ∧", "Hide  ∧")
-                } else {
-                    w("查看", "Show")
-                })
-                .ghost()
-                .on_click(cx.listener(|app, _, _, cx| {
-                    app.preferences.uninstall = !app.preferences.uninstall;
-                    cx.notify()
-                })),
-        ));
-    if p.uninstall {
-        fields=fields.child(note(&t,w("安装版请在 Windows 设置 → 应用 → 已安装的应用中管理。此处不会卸载应用或删除记录。","For installed builds, use Windows Settings → Apps → Installed apps. No data is removed here.")).py_2());
-    }
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .child(caption(w("网络与文件位置", "Network and files")))
-        .child(fields)
+    let fields = group(&t).child(field(
+        &t,
+        IconId::OpenFolder,
+        w("记录目录", "Recording folder"),
+        w(
+            "在数据与存储中查看或更改默认目录。",
+            "View or change defaults in Data and storage.",
+        ),
+        Button::new("about-data")
+            .label(l("prefs_view_recording_folder"))
+            .outline()
+            .on_click(cx.listener(|app, _, _, cx| select(app, Storage, cx))),
+    ));
+    div().flex().flex_col().gap_2().child(fields)
 }
 
 fn step_size(inc: bool, cx: &mut Cx<'_>) -> Button {
@@ -1337,15 +1209,6 @@ fn custom_colors(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
     group(&t)
         .child(palette(p, en, t, cx))
         .child(material_field(p, t, en, cx))
-        .when(v.contrast, |el| {
-            el.child(help(
-                &t,
-                w(
-                    "高对比度下停用外框色调和覆盖强度。",
-                    "Frame tint and overlay strength are disabled in high contrast.",
-                ),
-            ))
-        })
         .child(toggle_field!(
             Switch,
             contrast,

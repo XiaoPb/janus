@@ -76,14 +76,6 @@ pub(super) fn view(
         }
         body = body.child(row);
     }
-    body = body.child(note(
-        t,
-        if en {
-            "Rate = clock ÷ (divider × oversampling)"
-        } else {
-            "实际速率 = 时钟频率 ÷（分频系数 × 过采样倍数）"
-        },
-    ));
     let mut panel = div()
         .flex()
         .flex_col()
@@ -144,14 +136,7 @@ pub(super) fn view(
             )));
         }
     }
-    body.child(panel).child(note(
-        t,
-        if en {
-            "Local estimate only. Device settings are not changed."
-        } else {
-            "仅作本地估算，不修改设备参数。"
-        },
-    ))
+    body.child(panel)
 }
 
 #[cfg(test)]

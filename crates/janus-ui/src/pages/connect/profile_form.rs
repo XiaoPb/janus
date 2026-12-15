@@ -333,7 +333,6 @@ impl Form {
             compact: None,
             placeholder: None,
             busy: self.busy,
-            en: self.en,
             confirm: Box::new(move |i, app, w, cx| form.apply(key, i, app, w, cx)),
             label: label.to_owned(),
             values,
@@ -355,7 +354,6 @@ pub(super) fn session_select(
     value: String,
     options: Vec<(String, Action)>,
     blocked: bool,
-    en: bool,
     compact: Option<(f32, f32)>,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
@@ -374,7 +372,6 @@ pub(super) fn session_select(
         busy: blocked
             || s.panel != panel
             || (panel == Some(Panel::Config) && s.config_epoch != epoch),
-        en,
         label: label.to_owned(),
         current: values.iter().position(|v| v == &value),
         values,
@@ -445,7 +442,6 @@ struct ParameterSelect {
     compact: Option<(f32, f32)>,
     placeholder: Option<String>,
     session: Option<(u64, u64, Option<Panel>)>,
-    en: bool,
     busy: bool,
     confirm: Confirm,
     label: String,
@@ -461,7 +457,6 @@ impl RenderOnce for ParameterSelect {
             compact,
             placeholder,
             session,
-            en,
             busy,
             confirm,
             values,
@@ -469,9 +464,7 @@ impl RenderOnce for ParameterSelect {
             current,
             view,
         } = self;
-        let placeholder =
-            placeholder.unwrap_or_else(|| if en { "Custom" } else { "自定义" }.to_owned());
-        let search = if en { "Search" } else { "搜索" };
+        let placeholder = placeholder.unwrap_or_default();
         let selected = current.and_then(|i| values.get(i)).cloned();
         // Rebuild only when the delegate changes (locale, epoch or 5-bit stop options).
         // Do not treat a keyboard cursor or filtered row index as a committed value.
@@ -509,7 +502,8 @@ impl RenderOnce for ParameterSelect {
             .disabled(busy)
             .accessibility_label(label.clone())
             .placeholder(placeholder)
-            .search_placeholder(search)
+            .search_placeholder("")
+            .empty(|_, _| div())
             .menu_max_h(px(244.));
         if let Some((width, height)) = compact {
             wrapper = wrapper.w(px(width)).h(px(height));

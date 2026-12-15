@@ -210,7 +210,7 @@ pub(super) fn panel(p: &Preferences, en: bool, t: Tokens, cx: &mut Context<Janus
     }
     let mut body = div().flex().flex_col().min_w_0().flex_1().gap_2().pb_2();
     if p.artwork.pending {
-        body = body.child(note(&t, w("正在载入…", "Loading…")))
+        body = body.child(div().h(px(54.)).rounded_md().bg(rgb(t.surface)))
     } else if p.artwork.failed || (s.is_some() && image.is_none()) {
         body = body.child(
             note(

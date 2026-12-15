@@ -17,14 +17,13 @@ fn format_matches(a: &GhGroup, b: &GhGroup) -> bool {
     a.channel_mask == b.channel_mask && a.revision == b.revision
 }
 fn title(g: &GhGroup, en: bool) -> String {
-    let function = g
-        .name
+    g.name
         .map(str::to_owned)
-        .unwrap_or_else(|| format!("{} {}", if en { "Function" } else { "功能" }, g.function_id));
-    format!("{function} · #{}", g.binding.device_id)
+        .unwrap_or_else(|| format!("{} {}", if en { "Function" } else { "功能" }, g.function_id))
 }
 
 pub(super) struct FunctionTab {
+    device_name: String,
     group: GhGroup,
     pub(super) doc: Document,
     cursor: u64,
@@ -161,6 +160,7 @@ impl FunctionTab {
         defaults.apply(&mut doc);
         doc.latest();
         Some(Self {
+            device_name: String::new(),
             group: g,
             doc,
             cursor,
@@ -193,7 +193,12 @@ impl FunctionTab {
         }
     }
     pub(super) fn title(&self, en: bool) -> String {
-        title(&self.group, en)
+        let name = title(&self.group, en);
+        if self.device_name.is_empty() {
+            name
+        } else {
+            format!("{name} · {}", self.device_name)
+        }
     }
     pub(super) fn description(&self, en: bool) -> String {
         let n = self.group.fields.len();
@@ -240,6 +245,7 @@ impl FunctionTab {
         if !format_matches(&self.group, &g) {
             if let Some(mut replacement) = Self::create(g, b, defaults) {
                 replacement.set_fps(&self.fps().to_string());
+                replacement.device_name.clone_from(&self.device_name);
                 replacement.doc.saving = self.doc.saving;
                 *self = replacement;
             } else {
@@ -299,6 +305,10 @@ impl JanusApp {
         let Ok(groups) = self.service.gh_groups(b) else {
             return;
         };
+        let device_name = crate::pages::protocols::targets(self)
+            .into_iter()
+            .find_map(|(binding, name)| (binding == b).then_some(name))
+            .unwrap_or_default();
         let mut focus = None;
         for g in groups {
             if desired.is_some_and(|v| !same(v, &g)) {
@@ -309,6 +319,9 @@ impl JanusApp {
                 let batch = self.service.gh_records(&g, 0).ok()?;
                 w.add_function(g, batch)
             });
+            if let Some(tab) = id.and_then(|id| w.functions.get_mut(&id)) {
+                tab.device_name.clone_from(&device_name);
+            }
             focus = focus.or(id);
         }
         if let Some(id) = focus {
@@ -365,13 +378,6 @@ impl JanusApp {
             }
         }
         let mut out = toolbar().flex_wrap();
-        if entries.is_empty() {
-            return out.child(if en {
-                "Waiting for numeric channels"
-            } else {
-                "等待功能通道数据"
-            });
-        }
         entries.sort_by_key(|(g, _)| (g.function_id, g.binding.device_id));
         let full = self.plot_workspace.functions.len() >= MAX_TABS;
         for (i, (g, device)) in entries.into_iter().enumerate() {
@@ -397,13 +403,6 @@ impl JanusApp {
                     })),
             );
         }
-        if full {
-            out = out.child(if en {
-                "Close a function tab to open another."
-            } else {
-                "请先关闭一个功能标签。"
-            })
-        }
         out
     }
     pub(crate) fn function_buttons(
@@ -414,13 +413,6 @@ impl JanusApp {
     ) -> gpui_kit::Div {
         let groups = self.service.gh_groups(b).unwrap_or_default();
         let mut out = toolbar().flex_wrap();
-        if groups.is_empty() {
-            return out.child(if en {
-                "Waiting for numeric channels"
-            } else {
-                "等待功能通道数据"
-            });
-        }
         let full = self.plot_workspace.functions.len() >= MAX_TABS;
         if groups.len() > 1 {
             out = out.child(
@@ -465,13 +457,6 @@ impl JanusApp {
                         cx.notify();
                     })),
             );
-        }
-        if full {
-            out = out.child(if en {
-                "Close a function tab to open another."
-            } else {
-                "请先关闭一个功能标签。"
-            })
         }
         out
     }

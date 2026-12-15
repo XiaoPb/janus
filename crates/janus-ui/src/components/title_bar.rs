@@ -265,16 +265,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             .occlude()
             .bg(rgb(t.background))
             .text_color(rgb(t.ink_muted))
-            .w(px(if detailed { 268. } else { 38. }))
-            .children(detailed.then(|| div().flex_1()))
-            .children(detailed.then(|| {
-                div()
-                    .rounded_md()
-                    .bg(rgb(t.surface))
-                    .text_xs()
-                    .px_2()
-                    .child("Ctrl + K")
-            }))
+            .w(px(if detailed { 190. } else { 38. }))
             .aria_keyshortcuts("Control+K"),
         )
         .children(detailed.then(spacer))

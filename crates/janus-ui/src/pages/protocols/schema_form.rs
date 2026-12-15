@@ -91,9 +91,7 @@ pub(in crate::pages::protocols::live::workspace) fn initialize(
                 continue;
             }
             tab.queries.inputs.entry(key(r, c)).or_insert_with(|| {
-                let state = cx.new(|cx| {
-                    InputState::new(win, cx).placeholder(c.format.clone().unwrap_or_default())
-                });
+                let state = cx.new(|cx| InputState::new(win, cx));
                 if (r.state == RowState::Register && c.id == "count")
                     || (r.state == RowState::RpcAction && c.id == "read_len")
                 {
@@ -456,7 +454,7 @@ impl Form<'_> {
                             .min_h(px(34.))
                             .rounded_md()
                             .bg(rgb(self.t.surface_hover))
-                            .child(hint(format!("{label} · —"), self.t).min_w_0().truncate()),
+                            .child(hint(label, self.t).min_w_0().truncate()),
                     )
                 }
             }
@@ -648,10 +646,7 @@ pub(in crate::pages::protocols::live::workspace) fn render(
     let en = app.language == Language::English;
     let mut card = panel(t);
     let Ok(schema) = command_schema::builtin(p.protocol) else {
-        return card.child(hint(
-            tr(en, "暂无可用的命令声明", "No command schema available"),
-            t,
-        ));
+        return card;
     };
     let id = tab.id;
     let binding = tab.lease.binding;

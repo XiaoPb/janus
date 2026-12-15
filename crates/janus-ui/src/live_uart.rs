@@ -20,13 +20,10 @@ pub(super) struct Draft {
 }
 impl JanusApp {
     pub(super) fn new_terminal_input(
-        language: Language,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
-        let placeholder =
-            t!("terminal_input_placeholder", locale = locale_id(language)).to_string();
-        let terminal_input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let terminal_input = cx.new(|cx| InputState::new(window, cx));
         cx.subscribe_in(
             &terminal_input,
             window,
@@ -57,7 +54,7 @@ impl JanusApp {
             .live_tab
             .and_then(|id| self.live_drafts.remove(&id))
             .unwrap_or_else(|| Draft {
-                input: Self::new_terminal_input(self.language, window, cx),
+                input: Self::new_terminal_input(window, cx),
                 history: TerminalHistory::new(),
                 format: TerminalSendFormat::Text,
             });
@@ -142,7 +139,15 @@ impl JanusApp {
         {
             let frame = pages::connect::live_frame(params, locale_id(self.language));
             let (rx, tx) = self.live_wire;
-            return format!("{} · {}    RX {rx} B    TX {tx} B", params.port_name, frame);
+            let history = self.devices_ui.terminal_history_status(
+                "uart",
+                id,
+                self.language == Language::English,
+            );
+            return format!(
+                "{} · {frame}{history}    RX {rx} B    TX {tx} B",
+                params.port_name
+            );
         }
         if self.route == Route::Uart {
             let ports = self.available_ports.len();
