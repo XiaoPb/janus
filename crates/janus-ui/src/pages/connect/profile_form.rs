@@ -162,6 +162,10 @@ pub(super) fn smoke_inline_columns(window: &mut Window, cx: &mut App) {
         assert!((f32::from(left.left() - rows[0][0].left())).abs() <= 1.);
         assert!((f32::from(right.left() - rows[0][1].left())).abs() <= 1.);
     }
+    for pair in rows.windows(2) {
+        let gap = pair[1][0].top() - pair[0][0].bottom();
+        assert!((f32::from(gap) - space::SM).abs() <= 1.);
+    }
 }
 
 impl Form {
@@ -235,7 +239,11 @@ impl Form {
     }
     fn render(&self, p: &Profile, grid: Option<Grid>, cx: &mut Cx<'_>) -> Div {
         use OptionKey::*;
-        let mut bar = col().gap(px(space::FORM_GAP));
+        let mut bar = col().gap(px(if self.inline {
+            space::SM
+        } else {
+            space::FORM_GAP
+        }));
         let mut fields = Vec::new();
         let mut checks = Vec::new();
         let en = self.en;
@@ -244,7 +252,7 @@ impl Form {
             if self.inline {
                 // Inline UART has two equal tracks even at the splitter's
                 // minimum width; the landing form keeps its own wider minimum.
-                field.min_w_0()
+                field.min_w_0().gap(px(space::XS))
             } else {
                 field
             }

@@ -268,22 +268,32 @@ fn controls(
     let record = b(Action::Recorder, record_label, IconId::Record, false, cx);
     let record = if recording { record.success() } else { record };
     let connection_disabled = s.disconnect_after_flush || (s.network.is_some() && !s.online);
-    let mut connection = b(
-        Action::Connection,
-        if s.network.is_some() && !s.online {
-            l("已断开", "Disconnected")
-        } else {
-            tr(en, connection_action(s))
-        },
-        match (s.online, s.listener()) {
-            (true, false) => IconId::Disconnect,
-            (true, true) => IconId::Pause,
-            (false, _) => IconId::Retry,
-        },
-        connection_disabled,
-        cx,
-    );
-    if s.online && !s.listener() && !connection_disabled {
+    let connection_label = if s.network.is_some() && !s.online {
+        l("已断开", "Disconnected")
+    } else {
+        tr(en, connection_action(s))
+    };
+    let mut connection = if named {
+        let button = crate::ui::regular_button(Button::new(action_id(s.id, Action::Connection)))
+            .w_full()
+            .label(connection_label);
+        attach_terminal_action(button, s, Action::Connection, connection_disabled, cx)
+    } else {
+        b(
+            Action::Connection,
+            connection_label,
+            match (s.online, s.listener()) {
+                (true, false) => IconId::Disconnect,
+                (true, true) => IconId::Pause,
+                (false, _) => IconId::Retry,
+            },
+            connection_disabled,
+            cx,
+        )
+    };
+    if named && s.online && !s.listener() {
+        connection = connection.danger().outline();
+    } else if s.online && !s.listener() && !connection_disabled {
         connection = connection.custom(
             ButtonCustomVariant::new(cx)
                 .foreground(rgb(t.danger).into())
@@ -616,7 +626,7 @@ pub(super) fn sidebar_groups(
             .and_then(|link| link.sidebar_rx_control(en, t, cx)),
     );
     SidebarGroups {
-        connection: grid.render([connection.into_any_element()]),
+        connection: col().w_full().child(connection),
         receive,
     }
 }
