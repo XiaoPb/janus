@@ -102,12 +102,25 @@ fn uuid(value: u128) -> String {
         value & 0x0000_ffff_ffff_ffff
     )
 }
+fn stream_target(identity: &DeviceIdentity) -> Option<&str> {
+    match identity {
+        DeviceIdentity::Tcp { endpoint } => Some(endpoint),
+        DeviceIdentity::Uart { port } => Some(port),
+        _ => None,
+    }
+}
 fn tx_routes(app: &JanusApp, key: SessionKey, cx: &gpui_kit::App) -> Vec<(Wire, String)> {
     let Some(s) = app.devices_ui.mock.sessions.get(&key.session_id) else {
         return vec![];
     };
     match s.kind {
-        "uart" | "tcp" => vec![(Wire::Default, s.route_label())],
+        "uart" | "tcp" => app
+            .service
+            .live_device_identity(key)
+            .and_then(stream_target)
+            .map(|target| (Wire::Default, target.to_owned()))
+            .into_iter()
+            .collect(),
         "ble" => {
             let mut out = Vec::new();
             for channel in app.service.ble_channels(key) {
@@ -251,7 +264,7 @@ pub(super) fn add_catalog(
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Legacy {
     Command(Command),
-    Timer(janus_services::automation_plans::TimerProfile),
+    Timer(Box<janus_services::automation_plans::TimerProfile>),
     Sequence(janus_services::automation_plans::Sequence),
     Rule(janus_services::automation_plans::Rule),
 }
@@ -299,7 +312,7 @@ fn legacy(lib: &Library, id: &str) -> Option<Legacy> {
             .iter()
             .find(|x| x.id == id)
             .cloned()
-            .map(Legacy::Timer),
+            .map(|timer| Legacy::Timer(Box::new(timer))),
         _ => None,
     }
 }
@@ -410,6 +423,17 @@ pub(super) fn start_saved(intent: &SavedIntent, app: &mut JanusApp, cx: &mut Cx<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stream_send_titles_are_applied_endpoints_not_generic_route_names() {
+        let tcp = DeviceIdentity::Tcp {
+            endpoint: "127.0.0.1:9340".into(),
+        };
+        let uart = DeviceIdentity::Uart {
+            port: "COM9".into(),
+        };
+        assert_eq!(stream_target(&tcp), Some("127.0.0.1:9340"));
+        assert_eq!(stream_target(&uart), Some("COM9"));
+    }
     #[test]
     fn shipped_at_payloads_only_and_crlf_exact() {
         let mut count = 0;
