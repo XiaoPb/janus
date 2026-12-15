@@ -538,9 +538,13 @@ fn search_geometry(width: f32, brand: f32, compact: bool) -> (bool, f32, f32) {
         shell::SEARCH_TIGHT_WIDTH
     };
     let safe_right = (width - reserved - size).max(0.);
-    let x = ((width - size) / 2.)
-        .max(left.min(safe_right))
-        .min(safe_right);
+    let x = if compact {
+        safe_right
+    } else {
+        ((width - size) / 2.)
+            .max(left.min(safe_right))
+            .min(safe_right)
+    };
     (detailed, size, x)
 }
 

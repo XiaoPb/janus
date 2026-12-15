@@ -44,7 +44,7 @@ pub(crate) fn search_header(app: &Entity<JanusApp>, window: &mut Window, cx: &mu
         draw(window, cx);
         let m = app.read(cx);
         let probe = m.layout_probe.as_ref().expect("search layout probe");
-        probe.check_search_trigger(window);
+        probe.check_search_trigger(window, compact);
         probe.check_toggle(window, m.rail.width(), compact);
         press(window, cx, "ctrl-k");
         draw(window, cx);

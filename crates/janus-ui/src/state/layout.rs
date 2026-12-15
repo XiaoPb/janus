@@ -73,14 +73,19 @@ impl LayoutProbe {
             );
         }
     }
-    pub(crate) fn check_search_trigger(&self, window: &Window) {
+    pub(crate) fn check_search_trigger(&self, window: &Window, compact: bool) {
         let b = self.0.borrow();
         let search = b[Part::Search as usize].expect("missing search trigger");
         let shell = b[Part::Shell as usize].expect("missing shell bounds");
         let right = b[Part::CaptionActions as usize].expect("missing caption actions");
         assert!(search.right() <= right.left());
-        let error = f32::from((search.center().x - shell.center().x).abs()) * window.scale_factor();
-        assert!(error <= 1.01, "search trigger center error: {error}px");
+        let delta = if compact {
+            right.left() - search.right() - gpui_kit::px(crate::ui::design::space::SM)
+        } else {
+            search.center().x - shell.center().x
+        };
+        let error = f32::from(delta.abs()) * window.scale_factor();
+        assert!(error <= 1.01, "search trigger alignment error: {error}px");
     }
     pub(crate) fn check_search_center(&self, window: &Window) {
         let bounds = self.0.borrow();
