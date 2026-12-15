@@ -84,6 +84,8 @@ impl AppService {
         {
             return Err(Error::Disconnected(id));
         }
+        #[cfg(feature = "ble-native")]
+        self.require_live_routes(preview.binding, preview.session)?;
         let stream = self.checked_stream(preview.binding)?;
         if stream.history.profile.is_some() || stream.history.transactions.busy() {
             return Err(Error::InvalidConfiguration(
@@ -106,6 +108,7 @@ impl AppService {
             return Err(Error::Operation("protocol command rate limit".into()));
         }
         stream.history.last_command = Some(Instant::now());
-        self.send_request(preview.session, crate::SendRequest::bytes(preview.bytes))
+        let request = stream.protocol_request(preview.bytes);
+        self.send_request(preview.session, request)
     }
 }

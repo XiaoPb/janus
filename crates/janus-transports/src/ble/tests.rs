@@ -17,8 +17,17 @@ fn config() -> BleConfig<u8> {
         without_response: true,
     }
 }
+const EXTRA: Path = Path {
+    service: 4,
+    characteristic: 2,
+};
+const FAIL: Path = Path {
+    service: 5,
+    characteristic: 2,
+};
 #[derive(Default, Clone)]
 struct Fake {
+    multi: bool,
     calls: Arc<Mutex<Vec<&'static str>>>,
     ends: bool,
     burst: Option<Arc<Burst>>,
@@ -65,7 +74,7 @@ impl BleBackend for Fake {
 impl Gatt for Fake {
     async fn discover(&mut self) -> Result<Vec<Channel>> {
         self.log("discover");
-        Ok(vec![
+        let mut channels = vec![
             Channel {
                 path: RX,
                 notify: true,
@@ -78,10 +87,28 @@ impl Gatt for Fake {
                 write: false,
                 write_without_response: true,
             },
-        ])
+        ];
+        if self.multi {
+            channels.push(Channel {
+                path: EXTRA,
+                notify: true,
+                write: true,
+                write_without_response: false,
+            });
+            channels.push(Channel {
+                path: FAIL,
+                notify: true,
+                write: false,
+                write_without_response: false,
+            });
+        }
+        Ok(channels)
     }
     async fn subscribe(&self, path: Path) -> Result<impl Stream<Item = Result<Vec<u8>>> + '_> {
-        assert_eq!(path, RX);
+        if self.multi && path == FAIL {
+            return Err(Error::Unsupported);
+        }
+        assert!(path == RX || self.multi && path == EXTRA);
         self.log("subscribe");
         let lease = Lease(self.clone());
         let tail = if self.ends {
@@ -106,6 +133,12 @@ impl Gatt for Fake {
             .right_stream())
     }
     async fn write(&self, path: Path, data: &[u8], without: bool) -> Result<()> {
+        if self.multi && path == EXTRA {
+            assert!(!without);
+            assert_eq!(data, [4]);
+            self.log("extra-write");
+            return Ok(());
+        }
         assert_eq!(path, TX);
         assert_eq!(data, [1, 2]);
         assert!(without);
@@ -326,4 +359,76 @@ fn session_drains_notify_and_cancels_a_slow_write() {
     assert!(matches!(next(),Event::SendFailed {request_id,..} if request_id==id));
     assert_eq!(next(), Event::Closing);
     assert!(matches!(next(), Event::Closed { .. }));
+}
+
+#[test]
+fn multiple_notifications_keep_full_paths_and_address_writes_independently() {
+    use crate::session::{Event, Transport as _};
+    let fake = Fake {
+        multi: true,
+        ..Default::default()
+    };
+    let mut session = Session::from(BleTransport::new(fake.clone(), config()));
+    let events = session.take_events().unwrap();
+    let next = || events.recv_timeout(Duration::from_secs(2)).unwrap();
+    session.open().unwrap();
+    assert_eq!(next(), Event::Opening);
+    assert_eq!(next(), Event::Opened);
+    let mut seen = vec![];
+    for _ in 0..2 {
+        let Event::Data {
+            packet,
+            request_id: None,
+        } = next()
+        else {
+            panic!("expected RX")
+        };
+        seen.push(Path::from_route(&packet.route).unwrap());
+    }
+    assert!(seen.contains(&RX) && seen.contains(&EXTRA));
+    assert_eq!(session.ble_unavailable_notifications(), vec![FAIL]);
+    assert!(
+        !session
+            .ble_channels()
+            .iter()
+            .find(|c| c.path == FAIL)
+            .unwrap()
+            .notify
+    );
+    for path in [RX, FAIL] {
+        assert!(matches!(
+            session.send(SendRequest {
+                route: path.into(),
+                ..SendRequest::bytes(vec![4])
+            }),
+            Err(Error::Unsupported)
+        ));
+    }
+    for (request, expected) in [
+        (
+            SendRequest {
+                route: EXTRA.into(),
+                ..SendRequest::bytes(vec![4])
+            },
+            EXTRA,
+        ),
+        (SendRequest::bytes(vec![1, 2]), TX),
+    ] {
+        let id = session.send(request).unwrap();
+        assert!(
+            matches!(next(),Event::Data{packet,request_id:Some(req)} if req==id && packet.route==expected.into())
+        );
+    }
+    session.close().unwrap();
+    assert_eq!(next(), Event::Closing);
+    assert!(matches!(next(), Event::Closed { .. }));
+    assert_eq!(
+        fake.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&&s| s == "release")
+            .count(),
+        2
+    );
 }

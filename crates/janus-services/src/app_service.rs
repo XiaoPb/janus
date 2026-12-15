@@ -91,10 +91,19 @@ impl Connection {
     }
 }
 
+#[cfg(feature = "ble-native")]
+#[derive(Default)]
+struct BleLineState {
+    partial: std::collections::HashSet<crate::ble::Path>,
+    text: Option<janus_protocols::PlainTextProtocol>,
+}
+
 /// One decoder per connection, never shared with the lossy display decoder.
 struct PlainStream {
     #[cfg(feature = "ble-native")]
     paths: Option<[crate::ble::Path; 2]>,
+    #[cfg(feature = "ble-native")]
+    ble_lines: Box<BleLineState>,
     source: &'static str,
     started: Instant,
     boundary: Instant,
@@ -113,6 +122,8 @@ impl PlainStream {
         Self {
             #[cfg(feature = "ble-native")]
             paths: None,
+            #[cfg(feature = "ble-native")]
+            ble_lines: Default::default(),
             source,
             started,
             boundary: started,
@@ -158,6 +169,13 @@ impl PlainStream {
                 let _ = codec.finish();
             }
         }
+        #[cfg(feature = "ble-native")]
+        {
+            self.ble_lines.text = None;
+            if let Some([rx, _]) = self.paths {
+                self.partial = is_line(self.protocol.id) && self.ble_lines.partial.contains(&rx);
+            }
+        }
         self.skip_tail = self.partial;
     }
 
@@ -188,6 +206,21 @@ impl PlainStream {
             }
         } else if packet.timestamp < self.boundary {
             return;
+        }
+        #[cfg(feature = "ble-native")]
+        if self.paths.is_some() && is_line(self.protocol.id) {
+            for line in self
+                .ble_lines
+                .text
+                .get_or_insert_with(Default::default)
+                .feed(bytes)
+            {
+                bus.publish(AppEvent::TextLine {
+                    device_id,
+                    direction: Direction::Rx,
+                    line: line.text,
+                });
+            }
         }
         let time_ms = packet
             .timestamp
@@ -745,6 +778,58 @@ impl AppService {
                     event,
                 });
             }
+            #[cfg(feature = "ble-native")]
+            DeviceEvent::GattPacket(packet, path) => {
+                if let Some(writer) = self.recordings.get_mut(&device_id) {
+                    writer.offer(&packet);
+                }
+                // Track partial lines even on unselected paths to avoid decoding old tails on rebind.
+                if packet.direction == Direction::Rx && !packet.payload.is_empty() {
+                    if packet.payload.ends_with(b"\n") {
+                        stream.ble_lines.partial.remove(&path);
+                    } else {
+                        stream.ble_lines.partial.insert(path);
+                    }
+                }
+                if packet.direction == Direction::Tx
+                    && packet.timestamp >= stream.boundary
+                    && is_line(stream.protocol.id)
+                    && stream.paths.is_some_and(|[_, tx]| tx == path)
+                {
+                    self.event_bus.publish(AppEvent::TextLine {
+                        device_id,
+                        direction: Direction::Tx,
+                        line: String::from_utf8_lossy(&packet.payload).into_owned(),
+                    });
+                }
+                if stream.paths.is_some_and(|[rx, _]| rx == path) {
+                    stream.receive(
+                        &packet,
+                        device_id,
+                        generation.load(Ordering::Acquire),
+                        &self.event_bus,
+                        &mut self.pipeline,
+                    );
+                }
+                let suffix = match packet.direction {
+                    Direction::Rx => "rx",
+                    Direction::Tx => "tx",
+                };
+                self.event_bus.publish(AppEvent::FrameReceived {
+                    device_id,
+                    frame: janus_core::Frame {
+                        device_id,
+                        timestamp: packet.timestamp,
+                        channel: format!(
+                            "ble/{:032x}/{:032x}/{suffix}",
+                            path.service, path.characteristic
+                        ),
+                        value: None,
+                        raw: packet.payload,
+                        direction: packet.direction,
+                    },
+                });
+            }
             DeviceEvent::Packet(packet) => {
                 if let Some(writer) = self.recordings.get_mut(&device_id) {
                     writer.offer(&packet);
@@ -779,6 +864,16 @@ impl AppService {
                 });
             }
             DeviceEvent::Disconnected { reason } => {
+                #[cfg(feature = "ble-native")]
+                if let Some(mut codec) = stream.ble_lines.text.take()
+                    && let Some(line) = codec.flush()
+                {
+                    self.event_bus.publish(AppEvent::TextLine {
+                        device_id,
+                        direction: Direction::Rx,
+                        line: line.text,
+                    });
+                }
                 self.pipeline.remove_stream(stream.source, device_id);
                 self.retire_query(device_id);
                 let _ = self.stop_recording(device_id);

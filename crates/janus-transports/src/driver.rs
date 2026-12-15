@@ -10,6 +10,8 @@ type Result = std::result::Result<(), TransportError>;
 pub(crate) enum Notice {
     Rx(Vec<u8>),
     #[cfg(feature = "ble-native")]
+    GattRx(crate::ble::Path, Vec<u8>),
+    #[cfg(feature = "ble-native")]
     Written(RequestId, SendRequest, Result),
     End(Result),
 }
@@ -27,6 +29,8 @@ impl Notice {
     fn forward(self, out: &Output, route: &Route) -> Option<Result> {
         match self {
             Self::Rx(bytes) => out.rx(route.clone(), bytes, false),
+            #[cfg(feature = "ble-native")]
+            Self::GattRx(path, bytes) => out.rx(path.into(), bytes, false),
             #[cfg(feature = "ble-native")]
             Self::Written(id, request, result) => out.sent(id, request, result),
             Self::End(result) => return Some(result),

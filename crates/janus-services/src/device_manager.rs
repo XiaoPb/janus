@@ -18,8 +18,15 @@ const EVENT_BUDGET: usize = 32;
 #[derive(Clone, Debug, PartialEq)]
 pub enum DeviceEvent {
     Packet(DataPacket),
-    Text { line: String, direction: Direction },
-    Disconnected { reason: String },
+    #[cfg(feature = "ble-native")]
+    GattPacket(DataPacket, crate::ble::Path),
+    Text {
+        line: String,
+        direction: Direction,
+    },
+    Disconnected {
+        reason: String,
+    },
     Error(Error),
     Transport(SessionKey, u64, Event),
 }
@@ -244,6 +251,12 @@ impl SessionManager {
                 direction: packet.direction,
                 payload: packet.payload.to_vec(),
             };
+            #[cfg(feature = "ble-native")]
+            if let Some(path) = crate::ble::Path::from_route(&packet.route) {
+                out.push(DeviceEvent::GattPacket(legacy, path));
+                out.push(DeviceEvent::Transport(handle.key, sequence, event));
+                return;
+            }
             match packet.direction {
                 Direction::Tx => out.push(DeviceEvent::Text {
                     line: String::from_utf8_lossy(&packet.payload).into_owned(),
@@ -383,10 +396,22 @@ mod ble {
             backend: B,
             cfg: BleConfig<B::Id>,
         ) -> Result<Self, Error> {
+            Self::with_scope(backend, cfg, false)
+        }
+        pub(crate) fn with_scope<B: BleBackend>(
+            backend: B,
+            cfg: BleConfig<B::Id>,
+            primary_only: bool,
+        ) -> Result<Self, Error> {
             let started = std::time::Instant::now();
             let paths = [cfg.rx, cfg.tx];
-            let handle = DeviceHandle::open(Session::from(BleTransport::new(backend, cfg)))
-                .map_err(|e| Error::Operation(e.to_string()))?;
+            let transport = BleTransport::new(backend, cfg);
+            let handle = DeviceHandle::open(Session::from(if primary_only {
+                transport.primary_only()
+            } else {
+                transport
+            }))
+            .map_err(|e| Error::Operation(e.to_string()))?;
             Ok(Self {
                 handle,
                 paths,
@@ -395,6 +420,16 @@ mod ble {
         }
     }
     impl SessionManager {
+        pub(crate) fn ble_session(&self, key: SessionKey) -> Option<&Session> {
+            self.devices
+                .get(&key.session_id)
+                .filter(|h| {
+                    h.key == key
+                        && h.ble
+                        && h.session.state() == janus_transports::session::State::Open
+                })
+                .map(|h| &h.session)
+        }
         pub(crate) fn attach_ble(&mut self, id: DeviceId, ready: PreparedBle) -> Result<(), Error> {
             if self.devices.contains_key(&id) {
                 return Err(Error::AlreadyConnected(id));

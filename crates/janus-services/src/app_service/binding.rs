@@ -132,3 +132,107 @@ impl AppService {
             .unwrap_or_default())
     }
 }
+
+impl PlainStream {
+    pub(super) fn protocol_request(&self, payload: Vec<u8>) -> crate::SendRequest {
+        #[cfg(feature = "ble-native")]
+        if let Some([_, tx]) = self.paths {
+            return crate::SendRequest {
+                route: tx.into(),
+                ..crate::SendRequest::bytes(payload)
+            };
+        }
+        crate::SendRequest::bytes(payload)
+    }
+}
+
+#[cfg(feature = "ble-native")]
+impl AppService {
+    pub(super) fn require_live_routes(
+        &self,
+        binding: StreamBinding,
+        key: crate::SessionKey,
+    ) -> Result<(), Error> {
+        if let Some(paths) = self.protocol_ble_paths(binding) {
+            self.validate_ble_routes(key, paths)?;
+        }
+        Ok(())
+    }
+    fn validate_ble_routes(
+        &self,
+        key: crate::SessionKey,
+        paths: [crate::ble::Path; 2],
+    ) -> Result<(), Error> {
+        let channels = self.ble_channels(key);
+        if channels
+            .iter()
+            .filter(|c| c.path == paths[0] && c.notify)
+            .count()
+            != 1
+            || channels
+                .iter()
+                .filter(|c| c.path == paths[1] && (c.write || c.write_without_response))
+                .count()
+                != 1
+        {
+            return Err(Error::InvalidConfiguration(
+                "BLE RX/TX unavailable; rebind protocol".into(),
+            ));
+        }
+        Ok(())
+    }
+    pub fn protocol_ble_paths(&self, expected: StreamBinding) -> Option<[crate::ble::Path; 2]> {
+        if self.stream_binding(expected.device_id).ok()? != expected {
+            return None;
+        }
+        match self.connections.get(&expected.device_id)? {
+            Connection::Hardware { stream, .. } => stream.paths,
+            _ => None,
+        }
+    }
+    /// Validate both routes before replacing any state. The decoder and paths
+    /// become visible together in a fresh binding generation.
+    pub fn bind_ble_protocol(
+        &mut self,
+        expected: StreamBinding,
+        paths: [crate::ble::Path; 2],
+        config: ProtocolConfig,
+        mapping: Option<NumericMapping<'_>>,
+        yaml: Option<&str>,
+    ) -> Result<StreamBinding, Error> {
+        let prior = self
+            .protocol_ble_paths(expected)
+            .ok_or(Error::Disconnected(expected.device_id))?;
+        let key = self
+            .session_key(expected.device_id)
+            .ok_or(Error::Disconnected(expected.device_id))?;
+        self.validate_ble_routes(key, paths)?;
+        let next = if let Some(yaml) = yaml {
+            let profile =
+                janus_protocols::profile::parse(yaml).map_err(Error::InvalidConfiguration)?;
+            if config.id != profile.protocol
+                || config.version != 1
+                || mapping.is_some()
+                || config.line.is_some()
+            {
+                return Err(Error::InvalidConfiguration("Profile mismatch".into()));
+            }
+            self.bind_profile(expected, yaml)?
+        } else if mapping.is_some() {
+            if config.id != "json-lines" || config.line.is_some() {
+                return Err(Error::InvalidConfiguration("Unexpected mapping".into()));
+            }
+            self.bind_protocol(expected, &config.id, config.version, mapping)?
+        } else {
+            self.bind_protocol_config(expected, config)?
+        };
+        let stream = self.checked_stream(next)?;
+        if prior[0] != paths[0] {
+            stream.partial =
+                is_line(stream.protocol.id) && stream.ble_lines.partial.contains(&paths[0]);
+            stream.skip_tail = stream.partial;
+        }
+        stream.paths = Some(paths);
+        Ok(next)
+    }
+}

@@ -176,6 +176,41 @@ fn parse_characteristic(input: &str) -> Result<Option<u128>, String> {
     }
 }
 
+// Only the raw terminal may preselect a visible route without a unique
+// inference. No write is submitted by discovery or by this choice.
+fn terminal_default(
+    ch: &[crate::ble::Channel],
+) -> Result<(crate::ble::Path, crate::ble::Path, bool), String> {
+    let mut sorted = ch.to_vec();
+    sorted.sort_by_key(|c| (c.path.service, c.path.characteristic));
+    let unique = sorted
+        .chunk_by(|a, b| a.path == b.path)
+        .filter_map(|g| match g {
+            [only] => Some(*only),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let mut fallback = None;
+    let mut same = None;
+    for rx in unique.iter().filter(|c| c.notify) {
+        for tx in unique
+            .iter()
+            .filter(|c| c.write || c.write_without_response)
+        {
+            let pair = (rx.path, tx.path, !tx.write);
+            if rx.path.service == tx.path.service {
+                if rx.path.characteristic == RX && tx.path.characteristic == TX {
+                    return Ok(pair);
+                }
+                same.get_or_insert(pair);
+            }
+            fallback.get_or_insert(pair);
+        }
+    }
+    same.or(fallback)
+        .ok_or_else(|| "No unambiguous GATT endpoints / 无可用收发特征".into())
+}
+
 fn configured_pair(
     ch: &[crate::ble::Channel],
     requested: (Option<u128>, Option<u128>),
@@ -301,7 +336,7 @@ fn smoke_flags_are_exclusive_and_plot_is_debug_only() {
 
 impl ScanDevice {
     pub fn open_gh3220(self) -> Result<crate::PreparedBle, String> {
-        self.open_checked(false, true, (None, None))
+        self.open_checked(false, true, None)
             .map(|(ready, _, _, _)| ready)
     }
 
@@ -315,7 +350,7 @@ impl ScanDevice {
     }
 
     pub fn open_selected(self) -> Result<(crate::PreparedBle, u128, u128, bool), String> {
-        self.open_checked(false, false, (None, None))
+        self.open_checked(false, false, None)
     }
 
     /// Empty fields retain automatic discovery. Explicit choices never fall
@@ -327,7 +362,7 @@ impl ScanDevice {
     ) -> Result<(crate::PreparedBle, u128, u128, bool), String> {
         let rx = parse_characteristic(notify).map_err(|msg| format!("Notify: {msg}"))?;
         let tx = parse_characteristic(write).map_err(|msg| format!("Write: {msg}"))?;
-        self.open_checked(false, false, (rx, tx))
+        self.open_checked(false, false, Some((rx, tx)))
     }
 
     pub fn open_selected_for_smoke(self) -> Result<(crate::PreparedBle, u128, u128, bool), String> {
@@ -339,14 +374,14 @@ impl ScanDevice {
         ) {
             return Err("smoke gated".into());
         }
-        self.open_checked(true, true, (None, None))
+        self.open_checked(true, true, None)
     }
 
     fn open_checked(
         self,
         smoke: bool,
         gh_only: bool,
-        requested: (Option<u128>, Option<u128>),
+        requested: Option<(Option<u128>, Option<u128>)>,
     ) -> Result<(crate::PreparedBle, u128, u128, bool), String> {
         if smoke && self.name.as_deref() != Some(TARGET) {
             return Err("Not GH3220_Nordic".into());
@@ -373,9 +408,13 @@ impl ScanDevice {
         let (rx, tx, without_response) = if gh_only {
             resolve(&ch)?
         } else {
-            configured_pair(&ch, requested)?
+            match requested {
+                Some((None, None)) => terminal_default(&ch)?,
+                Some(explicit) => configured_pair(&ch, explicit)?,
+                None => resolve_selected(&ch)?,
+            }
         };
-        crate::PreparedBle::open(
+        crate::PreparedBle::with_scope(
             backend,
             crate::ble::BleConfig {
                 id: self.native_id,
@@ -383,6 +422,7 @@ impl ScanDevice {
                 tx,
                 without_response,
             },
+            gh_only,
         )
         .map(|ready| {
             (
@@ -395,6 +435,44 @@ impl ScanDevice {
         .map_err(|e| e.to_string())
     }
 }
+#[test]
+fn raw_terminal_choices_are_stable_and_do_not_relax_protocol_inference() {
+    use crate::ble::{Channel, Path};
+    let endpoint = |service, characteristic, notify| Channel {
+        path: Path {
+            service,
+            characteristic,
+        },
+        notify,
+        write: !notify,
+        write_without_response: false,
+    };
+    let a = endpoint(1, 1, true);
+    let b = endpoint(2, 4, true);
+    let c = endpoint(2, 6, false);
+    let d = endpoint(2, 5, false);
+    let mix = [c, b, a, d];
+    assert_eq!(terminal_default(&mix).unwrap(), (b.path, d.path, false));
+    assert_eq!(
+        terminal_default(&[d, a, b, c]).unwrap(),
+        (b.path, d.path, false)
+    );
+    assert_eq!(terminal_default(&[a, c]).unwrap(), (a.path, c.path, false));
+    assert_eq!(
+        terminal_default(&[b, c, d, d]).unwrap(),
+        (b.path, c.path, false)
+    );
+    assert!(terminal_default(&[a, a, c]).is_err());
+    assert!(configured_pair(&mix, (None, None)).is_err());
+    assert!(configured_pair(&mix, (Some(4), None)).is_err());
+    let gh_rx = endpoint(9, RX, true);
+    let gh_tx = endpoint(9, TX, false);
+    assert_eq!(
+        terminal_default(&[a, b, c, d, gh_tx, gh_rx]).unwrap(),
+        (gh_rx.path, gh_tx.path, false)
+    );
+}
+
 #[test]
 fn native_routes_choose_by_capability_not_name() {
     use crate::ble::{Channel, Path};

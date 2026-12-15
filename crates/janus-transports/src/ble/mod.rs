@@ -29,17 +29,57 @@ pub struct Advertisement<I> {
     pub name: Option<String>,
     pub rssi: Option<i16>,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Path {
     pub service: u128,
     pub characteristic: u128,
 }
-#[derive(Debug, Clone, Copy)]
+impl Path {
+    pub fn from_route(route: &Route) -> Option<Self> {
+        match *route {
+            Route::Gatt {
+                service,
+                characteristic,
+            } => Some(Self {
+                service,
+                characteristic,
+            }),
+            _ => None,
+        }
+    }
+}
+impl From<Path> for Route {
+    fn from(path: Path) -> Self {
+        Route::Gatt {
+            service: path.service,
+            characteristic: path.characteristic,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Channel {
     pub path: Path,
     pub notify: bool,
     pub write: bool,
     pub write_without_response: bool,
+}
+#[derive(Default, Clone)]
+pub(crate) struct Catalog {
+    pub channels: Vec<Channel>,
+    pub unavailable: Vec<Path>,
+}
+pub(crate) type SharedCatalog = std::sync::Arc<parking_lot::Mutex<Catalog>>;
+impl Catalog {
+    fn fail(&mut self, path: Path) {
+        if let Some(c) = self
+            .channels
+            .iter_mut()
+            .find(|c| c.path == path && c.notify)
+        {
+            c.notify = false;
+            self.unavailable.push(path);
+        }
+    }
 }
 #[derive(Clone)]
 pub struct BleConfig<I> {
@@ -159,6 +199,8 @@ struct Worker {
 }
 #[derive(Clone, Default)]
 struct Output {
+    catalog: SharedCatalog,
+    primary_only: bool,
     rx: std::sync::Arc<std::sync::atomic::AtomicU64>,
     tx: std::sync::Arc<std::sync::atomic::AtomicU64>,
     packets: Subscribers<DataPacket>,
@@ -166,7 +208,7 @@ struct Output {
     session: Option<flume::Sender<driver::Notice>>,
 }
 impl Output {
-    fn packet(&self, direction: Direction, payload: Vec<u8>) {
+    fn packet(&self, direction: Direction, path: Path, payload: Vec<u8>) {
         match direction {
             Direction::Rx => &self.rx,
             Direction::Tx => &self.tx,
@@ -175,7 +217,7 @@ impl Output {
         if direction == Direction::Rx
             && let Some(sender) = &self.session
         {
-            let _ = sender.send(driver::Notice::Rx(payload.clone()));
+            let _ = sender.send(driver::Notice::GattRx(path, payload.clone()));
         }
         self.packets.publish(&DataPacket {
             timestamp: Instant::now(),
@@ -194,9 +236,46 @@ async fn run<B: BleBackend>(
 ) -> Result<()> {
     let mut conn = bounded(backend.connect(&cfg.id)).await?;
     let result = async {
-        validate(&bounded(conn.discover()).await?, &cfg)?;
-        let rx = bounded(conn.subscribe(cfg.rx)).await?;
-        tokio::pin!(rx);
+        let mut discovered=bounded(conn.discover()).await?;
+        validate(&discovered,&cfg)?;
+        discovered.sort_by_key(|c|(c.path.service,c.path.characteristic));
+        let mut catalog=Catalog::default();
+        for group in discovered.chunk_by(|a,b|a.path==b.path) {
+            if let [single]=group {
+                catalog.channels.push(*single);
+            } else if group.iter().any(|c|c.notify) {
+                catalog.unavailable.push(group[0].path);
+            }
+        }
+        // All subscriptions share a single opening budget. A failed optional
+        // subscription remains visible as unavailable, never as active.
+        let deadline=tokio::time::Instant::now()+LIMIT;
+        let mut rx=futures_util::stream::SelectAll::new();
+        let paths=std::iter::once(cfg.rx).chain(
+            catalog.channels.iter().filter(|c|c.notify && c.path!=cfg.rx).map(|c|c.path)
+        ).collect::<Vec<_>>();
+        for path in paths {
+            if path!=cfg.rx && (out.primary_only || out.session.is_none() || tokio::time::Instant::now()>=deadline) {
+                catalog.fail(path);
+                continue;
+            }
+            let sub=tokio::time::timeout_at(deadline,conn.subscribe(path)).await
+                .map_err(|_|Error::Operation("BLE subscription timeout".into())).and_then(|r|r);
+            match sub {
+                Ok(stream)=>{
+                    let stream=futures_util::stream::unfold(Some(Box::pin(stream)),move |next|async move {
+                        let mut stream=next?;
+                        let item=stream.next().await;
+                        let next=matches!(item,Some(Ok(_))).then_some(stream);
+                        Some(((path,item),next))
+                    });
+                    rx.push(Box::pin(stream));
+                }
+                Err(e) if path==cfg.rx=>return Err(e),
+                Err(_)=>catalog.fail(path),
+            }
+        }
+        *out.catalog.lock()=catalog;
         out.events.publish(&TransportEvent::Open);
         ready
             .take()
@@ -207,9 +286,13 @@ async fn run<B: BleBackend>(
         // Dropping this future cancels the pending acknowledgement exactly once.
         let writer = async {
             while let Some(mut req) = commands.recv().await {
-                let result = bounded(conn.write(cfg.tx, &req.bytes, cfg.without_response)).await;
+                let path=req.session.as_ref().and_then(|(_,_,r)|Path::from_route(&r.route)).unwrap_or(cfg.tx);
+                let without_response=if path==cfg.tx {cfg.without_response}
+                else if let Some(c)=discovered.iter().find(|c|c.path==path && (c.write||c.write_without_response)){!c.write}
+                else {req.complete(Err(Error::Unsupported));continue;};
+                let result = bounded(conn.write(path, &req.bytes, without_response)).await;
                 if result.is_ok() {
-                    out.packet(Direction::Tx, std::mem::take(&mut req.bytes));
+                    out.packet(Direction::Tx,path, std::mem::take(&mut req.bytes));
                 }
                 req.complete(result.clone());
                 result?;
@@ -225,8 +308,13 @@ async fn run<B: BleBackend>(
                 _ = &mut cancel => return Ok(()),
                 result = &mut writer => return result,
                 packet = rx.next() => {
-                    let bytes = packet.ok_or_else(|| Error::Operation("BLE disconnected".into()))??;
-                    out.packet(Direction::Rx, bytes);
+                    let (path,item)=packet.ok_or_else(||Error::Operation("BLE disconnected".into()))?;
+                    match item {
+                        Some(Ok(bytes))=>out.packet(Direction::Rx,path,bytes),
+                        _ if path!=cfg.rx =>out.catalog.lock().fail(path),
+                        Some(Err(e))=>return Err(e),
+                        None=>return Err(Error::Operation("BLE disconnected".into())),
+                    }
                 }
             }
         }
@@ -241,6 +329,10 @@ pub struct BleTransport<B: BleBackend = NativeBle> {
     out: Output,
 }
 impl<B: BleBackend> BleTransport<B> {
+    pub fn primary_only(mut self) -> Self {
+        self.out.primary_only = true;
+        self
+    }
     pub fn stats(&self) -> (u64, u64) {
         use std::sync::atomic::Ordering::Relaxed;
         (self.out.rx.load(Relaxed), self.out.tx.load(Relaxed))
@@ -392,7 +484,8 @@ impl<B: BleBackend> From<BleTransport<B>> for Session {
             service: transport.cfg.tx.service,
             characteristic: transport.cfg.tx.characteristic,
         };
-        Session::new(
+        let catalog = transport.out.catalog.clone();
+        let mut session = Session::new(
             Capabilities {
                 boundary: Boundary::Notification,
                 rx: rx.clone(),
@@ -429,7 +522,9 @@ impl<B: BleBackend> From<BleTransport<B>> for Session {
                     },
                 )
             },
-        )
+        );
+        session.gatt = Some(catalog);
+        session
     }
 }
 

@@ -542,6 +542,8 @@ impl AppService {
         {
             return Err(denied());
         }
+        #[cfg(feature = "ble-native")]
+        self.require_live_routes(b, ticket.session)?;
         let stream = self.checked_stream(b)?;
         let tx = &mut stream.history.transactions;
         if tx.serial != ticket.serial || tx.busy() || ticket.issued < stream.boundary {
@@ -598,9 +600,8 @@ impl AppService {
                 value: None,
             },
         });
-        let sent = self
-            .devices
-            .send_request(ticket.session, crate::SendRequest::bytes(bytes));
+        let request = self.checked_stream(b)?.protocol_request(bytes);
+        let sent = self.devices.send_request(ticket.session, request);
         let p = self
             .checked_stream(b)?
             .history

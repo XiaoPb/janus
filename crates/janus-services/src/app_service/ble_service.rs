@@ -5,6 +5,18 @@ use crate::{
 };
 
 impl AppService {
+    pub fn ble_channels(&self, key: crate::SessionKey) -> Vec<crate::ble::Channel> {
+        self.devices
+            .ble_session(key)
+            .map(|s| s.ble_channels())
+            .unwrap_or_default()
+    }
+    pub fn ble_unavailable_notifications(&self, key: crate::SessionKey) -> Vec<crate::ble::Path> {
+        self.devices
+            .ble_session(key)
+            .map(|s| s.ble_unavailable_notifications())
+            .unwrap_or_default()
+    }
     /// Start an explicit GATT connection without scanning or waiting on the caller.
     /// Poll with try_recv, then call attach_ble. Drop the receiver to abandon opening.
     pub fn begin_ble<B: BleBackend>(

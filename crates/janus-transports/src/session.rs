@@ -239,6 +239,8 @@ type Driver = Box<dyn FnMut(Receiver<Command>, Output) -> Result<()> + Send>;
 /// Shared nonblocking handle. Calling open after Closed starts a fresh cycle.
 /// Each cycle owns the driver until its final event has been queued.
 pub struct Session {
+    #[cfg(feature = "ble-native")]
+    pub(crate) gatt: Option<crate::ble::SharedCatalog>,
     capabilities: Capabilities,
     driver: Arc<Mutex<Driver>>,
     output: Output,
@@ -249,6 +251,33 @@ pub struct Session {
 const LIMIT: usize = 32;
 
 impl Session {
+    #[cfg(feature = "ble-native")]
+    pub fn ble_channels(&self) -> Vec<crate::ble::Channel> {
+        self.gatt
+            .as_ref()
+            .map(|v| v.lock().channels.clone())
+            .unwrap_or_default()
+    }
+    #[cfg(feature = "ble-native")]
+    pub fn ble_unavailable_notifications(&self) -> Vec<crate::ble::Path> {
+        self.gatt
+            .as_ref()
+            .map(|v| v.lock().unavailable.clone())
+            .unwrap_or_default()
+    }
+    fn addressed_write(&self, route: &Route) -> bool {
+        #[cfg(feature = "ble-native")]
+        if let (Some(gatt), Some(path)) = (&self.gatt, crate::ble::Path::from_route(route)) {
+            return gatt
+                .lock()
+                .channels
+                .iter()
+                .any(|c| c.path == path && (c.write || c.write_without_response));
+        }
+        let _ = route;
+        false
+    }
+
     pub(crate) fn new(
         capabilities: Capabilities,
         driver: impl FnMut(Receiver<Command>, Output) -> Result<()> + Send + 'static,
@@ -261,6 +290,8 @@ impl Session {
                 progress: Default::default(),
                 boundary: capabilities.boundary,
             },
+            #[cfg(feature = "ble-native")]
+            gatt: None,
             capabilities,
             driver: Arc::new(Mutex::new(Box::new(driver))),
             events: Some(rx),
@@ -378,7 +409,8 @@ impl Transport for Session {
             if request.route == Route::Default {
                 request.route = caps.tx.clone();
             }
-            if request.route != caps.tx || request.retain {
+            if request.retain || (request.route != caps.tx && !self.addressed_write(&request.route))
+            {
                 return Err(TransportError::Unsupported);
             }
         }
