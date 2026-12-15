@@ -262,17 +262,29 @@ pub(crate) fn emit(event: Event) {
     emit_fields(level, code, Detail::Static(detail));
 }
 
+#[cfg(windows)]
+pub(crate) fn folder_opened_via(route: &'static str) {
+    let route = match route {
+        "registered_manager" | "system_folder" => route,
+        _ => "unknown",
+    };
+    if cfg!(debug_assertions) && std::env::var_os("JANUS_DEBUG_FOLDERS").is_some() {
+        eprintln!("JANUS_FOLDER open_folder_accepted route={route}");
+    }
+    emit_fields(Level::Debug, "open_folder_accepted", Detail::Static(route));
+}
+
 pub(crate) fn folder_open_failed(
     stage: &'static str,
     platform: &'static str,
     kind: io::ErrorKind,
     code: Option<i32>,
 ) {
-    emit_fields(
-        Level::Warn,
-        "open_folder_failed",
-        folder_failure(stage, platform, kind, code),
-    );
+    let detail = folder_failure(stage, platform, kind, code);
+    if cfg!(debug_assertions) && std::env::var_os("JANUS_DEBUG_FOLDERS").is_some() {
+        eprintln!("JANUS_FOLDER open_folder_failed {detail}");
+    }
+    emit_fields(Level::Warn, "open_folder_failed", detail);
 }
 
 fn folder_failure(
@@ -282,8 +294,22 @@ fn folder_failure(
     code: Option<i32>,
 ) -> Detail {
     let stage = match stage {
-        "validate" | "create_directory" | "initialize_com" | "parse_pidl" | "open_pidl"
-        | "reveal_pidl" | "shell_execute" | "desktop_explore" | "launch" | "exit" => stage,
+        "validate"
+        | "create_directory"
+        | "initialize_com"
+        | "parse_pidl"
+        | "open_pidl"
+        | "reveal_pidl"
+        | "system_folder_class"
+        | "system_folder_open"
+        | "pick_folder"
+        | "registered_handler"
+        | "registered_launch"
+        | "registered_exit"
+        | "shell_execute"
+        | "desktop_explore"
+        | "launch"
+        | "exit" => stage,
         _ => "unknown",
     };
     let platform = match platform {

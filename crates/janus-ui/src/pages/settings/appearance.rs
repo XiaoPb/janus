@@ -1,5 +1,6 @@
 use super::preferences::Tint;
 use super::*;
+use gpui_kit::base::input::{InputEvent, InputState};
 
 // Fallbacks for optional theme recipes; never paint controls directly with these.
 pub(super) const CUSTOM_BACKGROUND_DEFAULT: u32 = 0x808080;

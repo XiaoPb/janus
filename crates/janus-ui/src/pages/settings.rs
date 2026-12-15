@@ -5,7 +5,6 @@ mod metrics {
     use super::{control, space};
     pub const SELECT_WIDTH: f32 = 208.;
     pub const TTL_WIDTH: f32 = 120.;
-    pub const PATH_WIDTH: f32 = 290.;
     pub const RETRY_ICON: f32 = 14.;
     pub const FIELD_CONTENT: f32 = control::FORM + space::XXS + space::HAIRLINE;
     pub const FIELD_PAD: f32 = space::SM;
@@ -56,10 +55,7 @@ use crate::{
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    base::{
-        Disableable,
-        input::{InputEvent, InputState},
-    },
+    base::Disableable,
     component::{
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
@@ -82,7 +78,8 @@ pub struct Preferences {
     revision: u64,
     // Section changes and session-only actions must not dismiss a failed startup restore.
     restore_issue: Option<&'static str>,
-    path: Option<Entity<InputState>>,
+    storage_picker_generation: u64,
+    storage_picker_pending: bool,
     edits: appearance::Edits,
     summary: bool,
     about_scroll: ScrollHandle,
@@ -300,6 +297,11 @@ impl Preferences {
             self.applied()
         }
     }
+    pub(crate) fn cancel_storage_picker(&mut self) {
+        self.storage_picker_generation = self.storage_picker_generation.wrapping_add(1);
+        self.storage_picker_pending = false;
+    }
+
     pub fn applied(&self) -> &Values {
         &self.state.applied
     }
@@ -388,6 +390,9 @@ pub(crate) fn open_storage(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
     select(app, Storage, cx);
 }
 fn select(this: &mut JanusApp, section: Section, cx: &mut Context<JanusApp>) {
+    if this.preferences.state.section != section {
+        this.preferences.cancel_storage_picker();
+    }
     this.preferences.state.section = section;
     this.preferences.state.note = None;
     cx.notify();
@@ -396,6 +401,9 @@ fn apply(this: &mut JanusApp, cx: &mut Context<JanusApp>, persist: bool) {
     let p = &mut this.preferences;
     if p.state.section == Appearance && p.edits.invalid() {
         return;
+    }
+    if p.state.section == Storage {
+        p.cancel_storage_picker();
     }
     let dirty = p.state.dirty(p.state.section);
     if p.commit(persist.then(storage::location)).is_err() {
@@ -426,20 +434,74 @@ fn apply(this: &mut JanusApp, cx: &mut Context<JanusApp>, persist: bool) {
     }
     cx.notify();
 }
-fn editor(this: &mut JanusApp, window: &mut Window, cx: &mut Context<JanusApp>) {
-    let value = this.preferences.state.draft.displayed_folder();
-    let input = cx.new(|cx| InputState::new(window, cx).default_value(value));
-    cx.subscribe_in(&input, window, |this, input, event: &InputEvent, _, cx| {
-        if matches!(event, InputEvent::Change) && this.preferences.path.as_ref() == Some(input) {
-            this.preferences.state.draft.path = input.read(cx).value().to_string();
-            this.preferences.state.note = None;
+fn choose_storage_root(this: &mut JanusApp, _window: &mut Window, cx: &mut Context<JanusApp>) {
+    let prefs = &mut this.preferences;
+    if prefs.storage_picker_pending || prefs.state.section != Storage {
+        return;
+    }
+    prefs.storage_picker_generation = prefs.storage_picker_generation.wrapping_add(1);
+    prefs.storage_picker_pending = true;
+    let generation = prefs.storage_picker_generation;
+    let draft_root = prefs.state.draft.path.clone();
+    #[cfg(windows)]
+    let picker = folder_open::pick_root(
+        prefs.state.draft.storage_root(),
+        folder_open::owner_window(_window),
+        if this.language == janus_services::Language::English {
+            "Choose storage root"
+        } else {
+            "选择存储根目录"
+        },
+    );
+    #[cfg(not(windows))]
+    let picker = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: None,
+    });
+    cx.notify();
+    cx.spawn(async move |this, cx| {
+        let picked = match picker.await {
+            Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
+                let path = paths.remove(0);
+                cx.background_spawn(async move {
+                    if path.is_absolute() && path.is_dir() {
+                        path.to_str().map(str::to_owned).map(Some).ok_or(())
+                    } else {
+                        Err(())
+                    }
+                })
+                .await
+            }
+            Ok(Ok(None)) => Ok(None),
+            _ => Err(()),
+        };
+        let _ = this.update(cx, |app, cx| {
+            let prefs = &mut app.preferences;
+            if !prefs.storage_picker_pending || prefs.storage_picker_generation != generation {
+                return;
+            }
+            prefs.storage_picker_pending = false;
+            if app.route == Route::Settings
+                && prefs.state.section == Storage
+                && prefs.state.draft.path == draft_root
+            {
+                match picked {
+                    Ok(Some(path)) => {
+                        prefs.state.draft.path = path;
+                        prefs.state.note = None;
+                    }
+                    Ok(None) => {}
+                    Err(()) => prefs.state.note = Some(Feedback::Message("无法选择目录。")),
+                }
+            }
             cx.notify();
-        }
+        });
     })
     .detach();
-    this.preferences.path = Some(input);
-    cx.notify();
 }
+
 fn note(t: &Tokens, s: impl Into<SharedString>) -> Div {
     let text: SharedString = s.into();
     div().text_sm().text_color(rgb(t.ink_muted)).child(text)
@@ -456,6 +518,7 @@ fn localized_feedback(message: &'static str, en: bool) -> &'static str {
         return message;
     }
     match message {
+        "无法选择目录。" => "Could not choose the folder.",
         "无法打开目录。" => "Could not open the folder.",
         "已应用于当前进程，未写入磁盘。" => {
             "Applied for this run. No settings were saved."
@@ -589,7 +652,7 @@ pub fn render(
                                 p.edits = Default::default();
                             }
                             if p.state.section == Storage {
-                                p.path = None
+                                p.cancel_storage_picker()
                             }
                             cx.notify();
                         })),
@@ -965,32 +1028,38 @@ pub fn render(
                 .child(visual::rows(t, body))
         }),
         Storage => render_section(|| {
-            body.push(if let Some(input) = prefs.path.as_ref() {
-                visual::field(
-                    t,
-                    IconId::OpenFolder,
-                    w("存储根目录", "Storage root"),
-                    "",
-                    div()
-                        .w(px(metrics::PATH_WIDTH))
-                        .max_w(relative(0.55))
-                        .child(regular_input(input).aria_label(w("存储根目录", "Storage root"))),
-                )
-            } else {
-                visual::field(
-                    t,
-                    IconId::OpenFolder,
-                    w("存储根目录", "Storage root"),
-                    "",
-                    regular_button(Button::new("path"))
-                        .max_w(relative(0.55))
-                        .tooltip(v.displayed_folder())
-                        .child(div().min_w_0().truncate().child(v.displayed_folder()))
-                        .accessibility_label(w("存储根目录", "Storage root"))
-                        .outline()
-                        .on_click(cx.listener(|this, _, window, cx| editor(this, window, cx))),
-                )
-            });
+            let current_root = v.displayed_folder();
+            body.push(visual::field(
+                t,
+                IconId::OpenFolder,
+                w("存储根目录", "Storage root"),
+                "",
+                div()
+                    .id("storage-root-path")
+                    .flex()
+                    .items_center()
+                    .gap(px(space::SM))
+                    .min_w_0()
+                    .max_w(relative(0.55))
+                    .tooltip({
+                        let path = current_root.clone();
+                        move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(path.clone())
+                                .build(window, cx)
+                        }
+                    })
+                    .child(div().min_w_0().truncate().child(current_root))
+                    .child(
+                        regular_button(Button::new("path"))
+                            .label(w("选择", "Choose"))
+                            .accessibility_label(w("选择存储根目录", "Choose storage root"))
+                            .outline()
+                            .disabled(prefs.storage_picker_pending)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                choose_storage_root(this, window, cx)
+                            })),
+                    ),
+            ));
             let root = v.storage_root();
             let paths = [
                 (
@@ -1040,15 +1109,18 @@ pub fn render(
                             .label(label)
                             .outline()
                             .disabled(path.is_none() || state.applied.path != v.path)
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 let Some(path) = path.clone() else { return };
+                                let owner = folder_open::owner_window(window);
                                 if this.preferences.state.applied.path != expected_root {
                                     return;
                                 }
                                 let original_root = expected_root.clone();
                                 cx.spawn(async move |this, cx| {
                                     if cx
-                                        .background_spawn(async move { folder_open::open(&path) })
+                                        .background_spawn(
+                                            async move { folder_open::open(&path, owner) },
+                                        )
                                         .await
                                         .is_err()
                                     {
@@ -1296,7 +1368,7 @@ pub fn render(
                                     p.edits = Default::default();
                                 }
                                 if p.state.section == Storage {
-                                    p.path = None
+                                    p.cancel_storage_picker()
                                 }
                                 cx.notify();
                             })),

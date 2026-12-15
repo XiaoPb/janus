@@ -23,4 +23,4 @@
 - Plot: 打开 CSV / Open CSV; 查看当前图 / Show current plot.
 - Toolbox: 选择记录会话 / Choose a recording session; 返回工具箱 / Back to tools.
 - BLE 扫描：扫描时长 / Scan duration；停止扫描 / Stop scan；当前时长及发现设备的实际数量。
-- 存储：存储根目录 / Storage root；数据目录 / Data folder；日志目录 / Log folder；应用日志目录 / Application log folder；应用日志级别 / Application log level；等级 Off / Error / Warn / Info / Debug / Trace；打开 / Open；应用日志无法写入 / Cannot write application logs；无法打开目录 / Could not open the folder。
+- 存储：存储根目录 / Storage root；选择 / Choose；选择存储根目录 / Choose storage root；无法选择目录 / Could not choose the folder；数据目录 / Data folder；日志目录 / Log folder；应用日志目录 / Application log folder；应用日志级别 / Application log level；等级 Off / Error / Warn / Info / Debug / Trace；打开 / Open；应用日志无法写入 / Cannot write application logs；无法打开目录 / Could not open the folder。

@@ -775,6 +775,9 @@ impl JanusApp {
     }
 
     pub fn goto(&mut self, route: Route) {
+        if self.route == Route::Settings && route != Route::Settings {
+            self.preferences.cancel_storage_picker();
+        }
         if route != Route::Protocols {
             self.protocol_panel.from_plot = false;
             self.protocol_panel.dismiss_previews();
