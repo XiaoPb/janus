@@ -1,10 +1,11 @@
 # Janus desktop packages
 
-GitHub Actions → Desktop packages → Run workflow. Alternatively, pushing a tag
-matching the workspace version (e.g. v0.1.0) builds the same artifacts. The job
-uses read-only repository permissions. It does not push commits, create releases,
-publish assets or access signing keys. Desktop checks remains a separate test gate;
-verify both workflows for the same commit before distributing anything.
+In GitHub Actions, open **Desktop checks**, choose **Run workflow**, and enable
+**Build portable and installer artifacts after tests**. Pushing a version tag
+matching the workspace version (e.g. v0.1.0) runs the same packaging jobs.
+Branch pushes and pull requests only run tests. All three platform tests must
+pass before packaging starts. The workflow only uploads Actions artifacts; it
+does not push commits, create a GitHub Release, or access signing keys.
 
 | Runner | Portable | Installer |
 | --- | --- | --- |
@@ -22,7 +23,7 @@ ad hoc signing only, not Developer ID or notarization. No auto-install authoriza
 
 Use the host platform's pinned rustup toolchain, Python 3.11+ and native tools
 (NSIS 3 makensis on PATH; macOS command-line tools; or Ubuntu desktop libraries
-and dpkg-dev as listed in packages.yml). From the repository root:
+and dpkg-dev as listed in .github/workflows/desktop.yml). From the repository root:
 
     cargo build --locked --release -p janus-ui --bin janus-ui
     python packaging/build.py
