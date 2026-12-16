@@ -708,7 +708,7 @@ pub(super) struct Rfc2217Servers {
     servers: std::collections::BTreeMap<u64, ManagedRfc2217Server>,
 }
 
-fn serial_lease_key(path: &str) -> String {
+pub(super) fn serial_lease_key(path: &str) -> String {
     // Windows COM namespace aliases name the same exclusive device.
     if cfg!(windows) {
         let path = path
@@ -749,6 +749,16 @@ impl AppService {
             ));
         }
         Ok(())
+    }
+
+    /// A preview cannot prove a raw alias names a different endpoint. Refuse
+    /// while a same-port or unrecognized path already has a logical lease.
+    #[cfg(all(windows, feature = "mcp-local-dev"))]
+    pub(super) fn any_rfc_uart_lease(&self, clashes: impl Fn(&str) -> bool) -> bool {
+        self.rfc2217_servers
+            .servers
+            .values()
+            .any(|srv| clashes(&srv.lease_key))
     }
 
     pub fn start_rfc2217_server(
@@ -792,6 +802,9 @@ impl AppService {
         super::validate_params(&serial)
             .map_err(|e| StartFailure::new(Reason::InvalidSerialSettings, e))?;
         self.ensure_serial_not_bridged(&serial.port_name)
+            .map_err(|e| StartFailure::new(Reason::SerialPortLeased, e))?;
+        #[cfg(all(windows, feature = "mcp-local-dev"))]
+        self.ensure_mcp_uart_reservation_free()
             .map_err(|e| StartFailure::new(Reason::SerialPortLeased, e))?;
         let lease_key = serial_lease_key(&serial.port_name);
         if self.automation_devices.iter().any(|(&id, identity)| {

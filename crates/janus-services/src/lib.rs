@@ -30,6 +30,11 @@ pub use app_service::{McpCaptureAction, McpCaptureConsent, McpCaptureStatus, Mcp
 pub use app_service::{McpGhRpcLinkStatusConsent, McpGhRpcQueryRefusal};
 #[cfg(all(windows, feature = "mcp-local-dev"))]
 pub use app_service::{McpUartCloseConsent, McpUartCloseRefusal};
+#[cfg(all(windows, feature = "mcp-local-dev"))]
+pub use app_service::{
+    McpUartOpenConsent, McpUartOpenGrant, McpUartOpenRefusal, McpUartOpenState, McpUartOpened,
+};
+
 pub use device_manager::{DeviceEvent, DeviceManager, LiveSession, SessionManager};
 pub use event_bus::{
     AppEvent, AppEventKind, BoundedRecvError, BoundedSubscription, EventBus, EventFilter,

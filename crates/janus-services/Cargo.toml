@@ -16,7 +16,7 @@ janus-protocols.workspace = true
 janus-tools = { path = "../janus-tools" }
 
 [features]
-mcp-local-dev = []
+mcp-local-dev = ["janus-transports/mcp-serial-configured-handoff"]
 ble-native = ["janus-transports/ble-native","dep:futures-util","dep:tokio"]
 
 [dependencies.futures-util]

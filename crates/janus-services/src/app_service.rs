@@ -33,26 +33,33 @@ use crate::{
 };
 use janus_protocols::{DecodeEvent, TextCodec, session::Session};
 mod binding;
+#[cfg(all(windows, feature = "mcp-local-dev"))]
+mod mcp_uart_open;
+#[cfg(all(windows, feature = "mcp-local-dev"))]
+pub use mcp_uart_open::{
+    McpUartOpenConsent, McpUartOpenGrant, McpUartOpenRefusal, McpUartOpenState, McpUartOpened,
+};
+
 mod commands;
 #[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
 mod mcp_recording;
 #[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
 mod mcp_uart_close;
-#[cfg(all(windows, feature = "mcp-local-dev"))]
-pub use mcp_uart_close::{McpUartCloseConsent, McpUartCloseRefusal};
 pub use commands::{CommandPreview, ProtocolCommand};
 #[cfg(all(windows, feature = "mcp-local-dev"))]
 pub use mcp_recording::{
     McpCaptureAction, McpCaptureConsent, McpCaptureStatus, McpUartCaptureGrant,
 };
-mod protocol;
 #[cfg(all(windows, feature = "mcp-local-dev"))]
-pub use protocol::{McpGhRpcLinkStatusConsent, McpGhRpcQueryRefusal};
+pub use mcp_uart_close::{McpUartCloseConsent, McpUartCloseRefusal};
+mod protocol;
 pub use protocol::{
     GH_DEFAULT_FPS, GH_FRAME_ID, GhBatch, GhFrame, GhGroup, ProtocolConfig, ProtocolRecord,
     ProtocolSnapshot, ProtocolSummary, TypedPhase, TypedPreview, TypedStatus, gh_field_label,
     preview_json_lines, preview_protocol,
 };
+#[cfg(all(windows, feature = "mcp-local-dev"))]
+pub use protocol::{McpGhRpcLinkStatusConsent, McpGhRpcQueryRefusal};
 fn is_line(id: &str) -> bool {
     matches!(
         id,
@@ -385,6 +392,8 @@ pub struct AppService {
     recording_epoch: u64,
     #[cfg(all(windows, feature = "mcp-local-dev"))]
     mcp_capture: mcp_recording::Runtime,
+    #[cfg(all(windows, feature = "mcp-local-dev"))]
+    mcp_uart_open: mcp_uart_open::Runtime,
     #[cfg(all(test, windows))]
     fixture_uart_registry: HashMap<DeviceId, (crate::SessionKey, Arc<AtomicBool>)>,
     retired_queries: std::collections::VecDeque<(StreamBinding, TypedStatus)>,
@@ -423,6 +432,8 @@ impl AppService {
             recording_epoch: 0,
             #[cfg(all(windows, feature = "mcp-local-dev"))]
             mcp_capture: Default::default(),
+            #[cfg(all(windows, feature = "mcp-local-dev"))]
+            mcp_uart_open: Default::default(),
             #[cfg(all(test, windows))]
             fixture_uart_registry: HashMap::new(),
             retired_queries: Default::default(),
@@ -472,6 +483,8 @@ impl AppService {
     pub fn connect(&mut self, params: ConnectParams) -> Result<DeviceId, Error> {
         validate_params(&params)?;
         self.ensure_serial_not_bridged(&params.port_name)?;
+        #[cfg(all(windows, feature = "mcp-local-dev"))]
+        self.ensure_mcp_uart_reservation_free()?;
 
         let started = Instant::now();
         let device_id = self.next_device_id;
@@ -488,37 +501,63 @@ impl AppService {
                     )));
                 }
             }
-            ServiceMode::Hardware => self.devices.connect(device_id, &params)?,
+            ServiceMode::Hardware => {
+                let serial = DeviceManager::prepare_serial(&params)?;
+                self.attach_opened_serial(&params, serial, started)?;
+                self.settings.remember_connection(params);
+                return Ok(device_id);
+            }
         }
 
         self.next_device_id += 1;
         let generation = Arc::new(AtomicU64::new(0));
-        let connection = match self.mode {
-            ServiceMode::Mock => Connection::Mock {
+        self.connections.insert(
+            device_id,
+            Connection::Mock {
                 stop: Arc::new(AtomicBool::new(false)),
                 generation,
                 worker: None,
             },
-            ServiceMode::Hardware => Connection::Hardware {
-                generation,
-                stream: PlainStream::new("serial", started),
-            },
-        };
-        self.connections.insert(device_id, connection);
-
-        if self.mode == ServiceMode::Mock {
-            self.start_stub(device_id, &params.port_name)?;
-        }
-
-        if self.mode == ServiceMode::Hardware {
-            self.automation_devices.insert(
-                device_id,
-                crate::automation::serial_identity(&params.port_name),
-            );
-        }
+        );
+        self.start_stub(device_id, &params.port_name)?;
         self.settings.remember_connection(params);
         self.publish_connected(device_id, TransportType::Serial);
         Ok(device_id)
+    }
+
+    fn attach_opened_serial(
+        &mut self,
+        params: &ConnectParams,
+        ready: crate::device_manager::DeviceHandle,
+        started: Instant,
+    ) -> Result<crate::SessionKey, Error> {
+        let id = self.next_device_id;
+        let next = id
+            .checked_add(1)
+            .ok_or_else(|| Error::Operation("UART session capacity exhausted".into()))?;
+        if self.mode != ServiceMode::Hardware
+            || self.connections.contains_key(&id)
+            || self.devices.key(id).is_some()
+        {
+            return Err(Error::Operation("UART attachment unavailable".into()));
+        }
+        let key = crate::SessionKey {
+            session_id: id,
+            epoch: 1,
+        };
+        self.devices.register_opened(key, ready);
+        self.next_device_id = next;
+        self.connections.insert(
+            id,
+            Connection::Hardware {
+                generation: Arc::new(AtomicU64::new(0)),
+                stream: PlainStream::new("serial", started),
+            },
+        );
+        self.automation_devices
+            .insert(id, crate::automation::serial_identity(&params.port_name));
+        self.publish_connected(id, TransportType::Serial);
+        Ok(key)
     }
 
     /// Open a TCP client explicitly, without changing saved serial settings.
@@ -871,7 +910,10 @@ impl AppService {
     pub fn pump(&mut self) {
         self.dispatch_ready();
         #[cfg(all(windows, feature = "mcp-local-dev"))]
-        self.poll_mcp_uart_capture();
+        {
+            self.poll_mcp_uart_capture();
+            self.settle_mcp_uart_open(Instant::now());
+        }
     }
 
     /// Dispatch one fair, bounded batch after a readiness notification.
@@ -1257,6 +1299,8 @@ impl AppService {
 
 impl Drop for AppService {
     fn drop(&mut self) {
+        #[cfg(all(windows, feature = "mcp-local-dev"))]
+        self.mcp_uart_open.cancel();
         self.drain_csv();
         for (_, connection) in self.connections.drain() {
             if let Connection::Mock {

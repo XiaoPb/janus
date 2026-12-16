@@ -106,6 +106,16 @@ impl SessionManager {
             session_id: device_id,
             epoch: 1,
         };
+        // Keep the public synchronous helper on the same ordinary path.
+        if self.devices.contains_key(&device_id) {
+            return Err(Error::Operation("session already connected".into()));
+        }
+        let ready = Self::prepare_serial(params)?;
+        self.register_opened(key, ready);
+        Ok(())
+    }
+
+    pub(crate) fn prepare_serial(params: &ConnectParams) -> Result<DeviceHandle, Error> {
         let transport = SerialTransport::new(SerialConfig {
             port_name: params.port_name.clone(),
             baud_rate: params.baud_rate,
@@ -113,7 +123,7 @@ impl SessionManager {
             parity: params.parity,
             stop_bits: params.stop_bits,
         });
-        self.connect_session(key, Session::from(transport))
+        DeviceHandle::open(Session::from(transport)).map_err(|e| Error::Operation(e.to_string()))
     }
 
     pub fn connect_tcp(
@@ -391,6 +401,11 @@ fn transport_io(error: janus_transports::TransportError) -> io::Error {
 }
 
 impl DeviceHandle {
+    #[cfg(all(windows, feature = "mcp-local-dev"))]
+    pub(crate) fn is_open(&self) -> bool {
+        self.session.state() == crate::TransportState::Open
+    }
+
     pub(crate) fn open(mut session: Session) -> io::Result<Self> {
         let events = session.take_events().map_err(transport_io)?;
         session.open().map_err(transport_io)?;
