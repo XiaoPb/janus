@@ -354,7 +354,10 @@ impl PlainStream {
 
 pub(crate) mod mqtt_service;
 mod network;
-pub use network::{NetworkTarget, PreparedNetwork, TcpAcceptedPeer, TcpListenerStatus};
+pub use network::{
+    NetworkTarget, PreparedNetwork, Rfc2217ServerState, Rfc2217ServerStatus, TcpAcceptedPeer,
+    TcpListenerStatus,
+};
 
 /// Coordinates devices, the event bus, settings and the plot cache.
 pub struct AppService {
@@ -374,6 +377,7 @@ pub struct AppService {
     mqtt_sessions: HashMap<DeviceId, mqtt_service::Actor>,
     next_device_id: DeviceId,
     tcp_listeners: network::TcpListeners,
+    rfc2217_servers: network::Rfc2217Servers,
 }
 
 impl Default for AppService {
@@ -407,6 +411,7 @@ impl AppService {
             mqtt_sessions: HashMap::new(),
             next_device_id: 1,
             tcp_listeners: Default::default(),
+            rfc2217_servers: Default::default(),
         }
     }
 
@@ -446,6 +451,7 @@ impl AppService {
 
     pub fn connect(&mut self, params: ConnectParams) -> Result<DeviceId, Error> {
         validate_params(&params)?;
+        self.ensure_serial_not_bridged(&params.port_name)?;
 
         let started = Instant::now();
         let device_id = self.next_device_id;

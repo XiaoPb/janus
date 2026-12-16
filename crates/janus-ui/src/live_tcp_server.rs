@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 
-fn listener_address(host: &str, port: &str) -> Option<SocketAddr> {
+pub(super) fn listener_address(host: &str, port: &str) -> Option<SocketAddr> {
     let host = host.trim();
     let host = host
         .strip_prefix('[')
@@ -30,6 +30,7 @@ struct ListenerTab {
 pub(super) struct ServerUi {
     server: bool,
     rfc_client: bool,
+    pub(super) rfc_server: bool,
     pub(super) rfc_failure: Option<bool>,
     draft: Option<Draft>,
     error: Option<&'static str>,
@@ -104,7 +105,7 @@ impl JanusApp {
         let Some(net) = self.devices_ui.network.as_mut() else {
             return false;
         };
-        let mut changed = false;
+        let mut changed = net.rfc_server.poll(&self.service);
         for tab in net.tcp_server.tabs.values_mut().filter(|t| !t.stopped) {
             if self.service.poll_tcp_listener(tab.listener_id).is_err() {
                 let _ = self.service.stop_tcp_listener(tab.listener_id);
@@ -239,6 +240,9 @@ impl JanusApp {
     pub(super) fn tcp_listener_footer(&self, en: bool) -> Option<String> {
         let net = self.devices_ui.network.as_ref()?;
         let Some(id) = self.devices_ui.active_tab("tcp") else {
+            if net.tcp_server.rfc_server {
+                return net.rfc_server.entry_status(en);
+            }
             if net.tcp_server.rfc_client_selected() {
                 return net.tcp_server.rfc_failure.map(|invalid| {
                     match (invalid, en) {
@@ -264,6 +268,9 @@ impl JanusApp {
                     .into()
                 });
         };
+        if let Some(status) = self.rfc2217_server_footer(id, en) {
+            return Some(status);
+        }
         let tab = net.tcp_server.tabs.get(&id)?;
         Some(if tab.stopped {
             format!(
@@ -295,7 +302,7 @@ impl JanusApp {
         let Some(net) = &self.devices_ui.network else {
             return client(cx);
         };
-        let mut modes = div().flex().gap(px(space::SM));
+        let mut modes = div().flex().flex_wrap().gap(px(space::SM));
         for (mode, label) in [
             (0, if en { "Client" } else { "客户端" }),
             (1, if en { "Server" } else { "服务端" }),
@@ -307,6 +314,14 @@ impl JanusApp {
                     "RFC 2217 客户端"
                 },
             ),
+            (
+                3,
+                if en {
+                    "RFC 2217 Server"
+                } else {
+                    "RFC 2217 服务端"
+                },
+            ),
         ] {
             modes = modes.child(
                 crate::ui::regular_button(Button::new(("tcp-mode", mode as usize)))
@@ -314,13 +329,22 @@ impl JanusApp {
                     .toggled(match mode {
                         1 => net.tcp_server.server,
                         2 => net.tcp_server.rfc_client,
-                        _ => !net.tcp_server.server && !net.tcp_server.rfc_client,
+                        3 => net.tcp_server.rfc_server,
+                        _ => {
+                            !net.tcp_server.server
+                                && !net.tcp_server.rfc_client
+                                && !net.tcp_server.rfc_server
+                        }
                     })
                     .disabled(net.busy.contains(&Route::Tcp))
                     .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
                         if let Some(net) = &mut app.devices_ui.network {
                             net.tcp_server.server = mode == 1;
                             net.tcp_server.rfc_client = mode == 2;
+                            net.tcp_server.rfc_server = mode == 3;
+                            if mode == 3 {
+                                net.rfc_server.refresh(&app.service);
+                            }
                             net.tcp_server.error = None;
                             cx.notify();
                         }
@@ -334,9 +358,14 @@ impl JanusApp {
             .p(px(space::MD))
             .gap(px(space::MD))
             .child(modes);
+        if net.tcp_server.rfc_server {
+            return body
+                .child(super::rfc2217::form(self, t, true, cx))
+                .into_any_element();
+        }
         if net.tcp_server.rfc_client {
             return body
-                .child(super::rfc2217::client_form(self, t, cx))
+                .child(super::rfc2217::form(self, t, false, cx))
                 .into_any_element();
         }
         if !net.tcp_server.server {
@@ -390,6 +419,9 @@ impl JanusApp {
     }
     pub(crate) fn render_tcp_listener_tab(&self, t: Tokens, cx: &mut Cx<'_>) -> Option<AnyElement> {
         let id = self.devices_ui.active_tab("tcp")?;
+        if let Some(server) = self.render_rfc2217_server_tab(id, t, cx) {
+            return Some(server);
+        }
         let tab = self.devices_ui.network.as_ref()?.tcp_server.tabs.get(&id)?;
         let en = self.language == Language::English;
         let stop = crate::ui::regular_button(Button::new("tcp-stop-listener"))

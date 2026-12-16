@@ -17,9 +17,10 @@ mod settings;
 pub use app_service::{
     AppService, CommandPreview, GH_DEFAULT_FPS, GH_FRAME_ID, GhBatch, GhFrame, GhGroup,
     NetworkTarget, PreparedNetwork, ProtocolCommand, ProtocolConfig, ProtocolRecord,
-    ProtocolSnapshot, ProtocolSummary, RpcBatch, STUB_CHANNEL, ServiceMode, StreamBinding,
-    TEXT_CHANNEL, TcpAcceptedPeer, TcpListenerStatus, TypedPhase, TypedPreview, TypedStatus,
-    gh_field_label, parse_key_value, preview_json_lines, preview_protocol, validate_params,
+    ProtocolSnapshot, ProtocolSummary, Rfc2217ServerState, Rfc2217ServerStatus, RpcBatch,
+    STUB_CHANNEL, ServiceMode, StreamBinding, TEXT_CHANNEL, TcpAcceptedPeer, TcpListenerStatus,
+    TypedPhase, TypedPreview, TypedStatus, gh_field_label, parse_key_value, preview_json_lines,
+    preview_protocol, validate_params,
 };
 pub use device_manager::{DeviceEvent, DeviceManager, LiveSession, SessionManager};
 pub use event_bus::{

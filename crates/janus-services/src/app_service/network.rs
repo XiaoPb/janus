@@ -417,3 +417,313 @@ mod rfc2217_target_tests {
         drop(peer);
     }
 }
+
+use janus_transports::rfc2217::Rfc2217Server;
+pub use janus_transports::rfc2217::ServerStatus as Rfc2217ServerState;
+
+const RFC2217_SERVER_MAX: usize = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rfc2217ServerStatus {
+    pub id: u64,
+    pub endpoint: SocketAddr,
+    pub serial_path: String,
+    pub state: Rfc2217ServerState,
+    pub last_error: Option<String>,
+    pub peer: Option<SocketAddr>,
+}
+
+struct ManagedRfc2217Server {
+    server: Rfc2217Server,
+    serial_path: String,
+    lease_key: String,
+}
+
+#[derive(Default)]
+pub(super) struct Rfc2217Servers {
+    next: u64,
+    servers: std::collections::BTreeMap<u64, ManagedRfc2217Server>,
+}
+
+fn serial_lease_key(path: &str) -> String {
+    // Windows COM namespace aliases name the same exclusive device.
+    if cfg!(windows) {
+        let path = path
+            .strip_prefix(r"\\.\")
+            .or_else(|| path.strip_prefix(r"\\?\"))
+            .unwrap_or(path);
+        let name = path.strip_suffix(':').unwrap_or(path);
+        return name.to_ascii_uppercase();
+    }
+    std::fs::canonicalize(path).map_or_else(
+        |_| path.to_owned(),
+        |canonical| canonical.to_string_lossy().into_owned(),
+    )
+}
+
+fn rfc_server_missing() -> Error {
+    Error::InvalidConfiguration("unknown RFC 2217 server".into())
+}
+
+fn rfc_server_io(e: io::Error) -> Error {
+    Error::Operation(format!("RFC 2217 server: {e}"))
+}
+
+impl AppService {
+    pub(super) fn ensure_serial_not_bridged(&self, path: &str) -> Result<(), Error> {
+        if self.rfc2217_servers.servers.is_empty() {
+            return Ok(());
+        }
+        let key = serial_lease_key(path);
+        if self
+            .rfc2217_servers
+            .servers
+            .values()
+            .any(|srv| srv.lease_key == key)
+        {
+            return Err(Error::InvalidConfiguration(
+                "serial port reserved by an RFC 2217 server".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn start_rfc2217_server(
+        &mut self,
+        bind: SocketAddr,
+        serial: janus_core::ConnectParams,
+    ) -> Result<Rfc2217ServerStatus, Error> {
+        self.start_rfc2217_server_with(bind, serial, Rfc2217Server::start)
+    }
+
+    fn start_rfc2217_server_with(
+        &mut self,
+        bind: SocketAddr,
+        serial: janus_core::ConnectParams,
+        launch: impl FnOnce(SocketAddr, janus_transports::SerialConfig) -> io::Result<Rfc2217Server>,
+    ) -> Result<Rfc2217ServerStatus, Error> {
+        if self.mode != ServiceMode::Hardware {
+            return Err(Error::InvalidConfiguration("requires hardware mode".into()));
+        }
+        let ip = bind.ip().to_canonical();
+        if ip.is_unspecified() || ip.is_multicast() || ip == std::net::Ipv4Addr::BROADCAST {
+            return Err(Error::InvalidConfiguration(
+                "RFC 2217 server needs a concrete unicast address".into(),
+            ));
+        }
+        super::validate_params(&serial)?;
+        self.ensure_serial_not_bridged(&serial.port_name)?;
+        let lease_key = serial_lease_key(&serial.port_name);
+        if self.automation_devices.iter().any(|(&id, identity)| {
+            use crate::automation_plans::DeviceIdentity;
+            matches!(identity, DeviceIdentity::Uart { port } if serial_lease_key(port) == lease_key)
+                && self.session_key(id).is_some()
+        }) {
+            return Err(Error::InvalidConfiguration(
+                "serial port already owned by a Janus session".into(),
+            ));
+        }
+        if self.rfc2217_servers.servers.len() >= RFC2217_SERVER_MAX {
+            return Err(Error::InvalidConfiguration(
+                "RFC 2217 server limit reached".into(),
+            ));
+        }
+        let id = self
+            .rfc2217_servers
+            .next
+            .checked_add(1)
+            .ok_or_else(rfc_server_missing)?;
+        // Startup binds and spawns the owner; the backend opens the serial
+        // endpoint only after a negotiated client arrives. AppService is
+        // exclusively borrowed until the lease is published below.
+        let serial_path = serial.port_name;
+        let server = launch(
+            bind,
+            janus_transports::SerialConfig {
+                port_name: serial_path.clone(),
+                baud_rate: serial.baud_rate,
+                parity: serial.parity,
+                data_bits: serial.data_bits,
+                stop_bits: serial.stop_bits,
+            },
+        )
+        .map_err(rfc_server_io)?;
+        self.rfc2217_servers.next = id;
+        let status = Rfc2217ServerStatus {
+            id,
+            endpoint: server.local_addr(),
+            serial_path: serial_path.clone(),
+            state: server.status(),
+            last_error: server.last_error(),
+            peer: server.peer_addr(),
+        };
+        self.rfc2217_servers.servers.insert(
+            id,
+            ManagedRfc2217Server {
+                server,
+                serial_path,
+                lease_key,
+            },
+        );
+        Ok(status)
+    }
+
+    pub fn rfc2217_server_status(&self, id: u64) -> Option<Rfc2217ServerStatus> {
+        let server = self.rfc2217_servers.servers.get(&id)?;
+        Some(Rfc2217ServerStatus {
+            id,
+            endpoint: server.server.local_addr(),
+            serial_path: server.serial_path.clone(),
+            state: server.server.status(),
+            last_error: server.server.last_error(),
+            peer: server.server.peer_addr(),
+        })
+    }
+
+    pub fn stop_rfc2217_server(&mut self, id: u64) -> Result<(), Error> {
+        let mut managed = self
+            .rfc2217_servers
+            .servers
+            .remove(&id)
+            .ok_or_else(rfc_server_missing)?;
+        // Even a worker error is reported only after join; no serial lease survives.
+        managed.server.stop().map_err(rfc_server_io)
+    }
+}
+
+#[cfg(test)]
+mod rfc_server_tests {
+    use super::*;
+    use janus_transports::rfc2217::{Command, Rfc2217Client, SerialEndpoint};
+    use janus_transports::session::{Event, SendRequest, Transport as _};
+    use std::{
+        collections::VecDeque,
+        io::{Read, Write},
+        sync::atomic::AtomicUsize,
+    };
+
+    #[derive(Default)]
+    struct FakeSerial(VecDeque<u8>);
+
+    impl Read for FakeSerial {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.0.is_empty() {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            self.0.read(buf)
+        }
+    }
+
+    impl Write for FakeSerial {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.extend(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl SerialEndpoint for FakeSerial {
+        fn command(&mut self, request: Command) -> io::Result<Option<Command>> {
+            Ok(Some(request))
+        }
+    }
+
+    #[test]
+    fn rfc_server_leases_exact_serial_path_and_bridges_only_after_negotiation() {
+        let bind = "127.0.0.1:0".parse().unwrap();
+        let mut app = AppService::new();
+        let params = ConnectParams {
+            port_name: "JANUS-RFC-FAKE".to_owned(),
+            ..Default::default()
+        };
+        let count = Arc::new(AtomicUsize::new(0));
+        let factories = count.clone();
+        let status = app
+            .start_rfc2217_server_with(bind, params.clone(), move |bind, serial| {
+                assert_eq!(serial.port_name, "JANUS-RFC-FAKE");
+                Rfc2217Server::start_with(bind, move || {
+                    factories.fetch_add(1, Ordering::Relaxed);
+                    Ok(Box::<FakeSerial>::default())
+                })
+            })
+            .unwrap();
+        assert_eq!(status.state, Rfc2217ServerState::Listening);
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        assert!(
+            app.start_rfc2217_server_with(bind, params.clone(), |_, _| {
+                panic!("duplicate serial lease must not launch")
+            })
+            .is_err()
+        );
+        assert!(matches!(
+            app.connect(params.clone()),
+            Err(Error::InvalidConfiguration(_))
+        ));
+        assert!(app.ensure_serial_not_bridged("OTHER-FAKE").is_ok());
+        assert!(
+            app.start_rfc2217_server_with("0.0.0.0:0".parse().unwrap(), params.clone(), |_, _| {
+                panic!("wildcard bind must not launch")
+            })
+            .is_err()
+        );
+
+        let mut client =
+            TransportSession::from(Rfc2217Client::new(status.endpoint, params.clone()).unwrap());
+        let events = client.take_events().unwrap();
+        client.open().unwrap();
+        let wait = Duration::from_secs(5);
+        assert_eq!(events.recv_timeout(wait).unwrap(), Event::Opening);
+        assert_eq!(events.recv_timeout(wait).unwrap(), Event::Opened);
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        let connected = app.rfc2217_server_status(status.id).unwrap();
+        assert_eq!(connected.state, Rfc2217ServerState::Connected);
+        assert!(connected.peer.unwrap().ip().is_loopback());
+        assert!(
+            app.protocol_bindings().is_empty(),
+            "server cable does not register as a Janus capture target"
+        );
+        client.send(SendRequest::bytes(vec![1, 255, 7])).unwrap();
+        let until = Instant::now() + wait;
+        let mut incoming = Vec::new();
+        while incoming.len() < 3 {
+            if let Event::Data {
+                packet,
+                request_id: None,
+            } = events
+                .recv_timeout(until.saturating_duration_since(Instant::now()))
+                .unwrap()
+            {
+                incoming.extend_from_slice(&packet.payload);
+            }
+        }
+        assert_eq!(incoming, [1, 255, 7]);
+        app.stop_rfc2217_server(status.id).unwrap();
+        assert!(app.rfc2217_server_status(status.id).is_none());
+        assert!(TcpListener::bind(status.endpoint).is_ok());
+        assert!(app.ensure_serial_not_bridged(&params.port_name).is_ok());
+    }
+
+    #[test]
+    fn rfc_server_never_starts_when_an_app_session_owns_the_path() {
+        let mut app = AppService::new();
+        let key = app
+            .attach_network(NetworkTarget::LocalEcho.open().unwrap())
+            .unwrap();
+        let params = ConnectParams {
+            port_name: "JANUS-OWNED-FAKE".to_owned(),
+            ..Default::default()
+        };
+        app.automation_devices.insert(
+            key.session_id,
+            crate::automation::serial_identity(&params.port_name),
+        );
+        let result =
+            app.start_rfc2217_server_with("127.0.0.1:0".parse().unwrap(), params, |_, _| {
+                panic!("existing ordinary serial session owns the leased path")
+            });
+        assert!(matches!(result, Err(Error::InvalidConfiguration(_))));
+        app.disconnect(key.session_id).unwrap();
+    }
+}

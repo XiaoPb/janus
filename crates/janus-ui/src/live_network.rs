@@ -171,6 +171,7 @@ pub(super) struct Network {
     default_scan_seconds: u16,
     tcp_server: tcp_server::ServerUi,
     rfc_client: Option<rfc2217::Draft>,
+    rfc_server: rfc2217::ServerUi,
 }
 #[path = "tcp_address.rs"]
 mod tcp_address;
@@ -666,6 +667,7 @@ impl JanusApp {
             net.tcp_server.ensure(w, cx);
             net.rfc_client
                 .get_or_insert_with(|| rfc2217::Draft::new(w, cx));
+            net.rfc_server.ensure(w, cx);
         }
         if k == "ble" && !detached {
             let default = self.preferences.applied().ble.clamp(1, 60);
@@ -802,7 +804,8 @@ impl JanusApp {
         }
     }
     pub(crate) fn close_network(&mut self, id: u64, close_tab: bool) {
-        if self.stop_tcp_listener_tab(id, close_tab) {
+        if self.stop_rfc2217_server_tab(id, close_tab) || self.stop_tcp_listener_tab(id, close_tab)
+        {
             return;
         }
         let k = self.route.key();
