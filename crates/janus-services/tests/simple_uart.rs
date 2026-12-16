@@ -241,6 +241,57 @@ fn simple_pair() {
         "Delimited",
         &["temp,-1.5,", "hum,42,", "temp,7,", "hum,9,"],
     );
+    let first = {
+        let mut current = first;
+        for (mapping, alias) in [
+            (vec![], "ch1"),
+            (
+                vec![LineField {
+                    source: LineSource::Column(1),
+                    alias: "temperature".into(),
+                    kind: LineKind::Number,
+                }],
+                "temperature",
+            ),
+        ] {
+            current = app
+                .bind_protocol_config(
+                    current,
+                    ProtocolConfig {
+                        id: "line-delimited".into(),
+                        version: 1,
+                        line: Some(LineRule::comma(mapping)),
+                    },
+                )
+                .unwrap();
+            start(&mut app, current);
+            incoming(&mut app, b"1,20,3\n4,,6\n7,NaN,9\n");
+            let rows = app.protocol_snapshot(current, 0).unwrap();
+            assert_eq!(rows.records.len(), 3);
+            let mut first_row = vec![("ch0".into(), 1.), (alias.into(), 20.), ("ch2".into(), 3.)];
+            if alias == "temperature" {
+                first_row.swap(0, 1);
+            }
+            assert_eq!(rows.records[0].fields, first_row);
+            assert_eq!(
+                rows.records[1].fields,
+                [("ch0".into(), 4.), ("ch2".into(), 6.)]
+            );
+            assert_eq!(
+                rows.records[2].fields,
+                [("ch0".into(), 7.), ("ch2".into(), 9.)]
+            );
+            let named = format!("{alias},20,");
+            let mut csv = [
+                "ch0,1,", &named, "ch2,3,", "ch0,4,", "ch2,6,", "ch0,7,", "ch2,9,",
+            ];
+            if alias == "temperature" {
+                csv.swap(0, 1);
+            }
+            verify(&mut app, current, "Delimited", &csv);
+        }
+        current
+    };
     let stale = app
         .preview_command(first, ProtocolCommand::Line("old".into()))
         .unwrap();

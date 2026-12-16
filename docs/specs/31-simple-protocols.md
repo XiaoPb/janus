@@ -5,7 +5,7 @@
 |协议 ID|pattern|mapping|function|
 |---|---|---|---|
 |plain-text|无|无；键值行如 temp=23.5，左侧作通道，右侧须为有限数值|PlainText|
-|line-delimited|1–16 字节字面分隔符，默认逗号，支持 `\t`；不是带引号转义的 CSV 语法|例如 `1:temp,3:note:text`，空列仍计位置|Delimited|
+|line-delimited|1–16 字节字面分隔符，默认逗号，支持 `\t`；不是带引号转义的 CSV 语法|映射留空时有限数字按原列生成零起点的 `chN`；一基映射（如 `1:temp,3:note:text`）仅修改指定列，`:text` 不生成数字通道，空列仍计位置|Delimited|
 |line-regex|最多 4096 字节，默认 `^(.+)$`|例如 `(?<t>.+)` 对应 `t:temp`，或按组号 `1:temp`|Regex|
 |json-lines|最多 1024 字节的 RFC 6901 指针，默认 `/value`，空指针指根|单个数值通道，默认 value，最长 128 字节；不转换带引号的数字|JsonLines|
 
@@ -16,6 +16,6 @@
 
 ## 保存规则与本机验收
 
-录制复用 GH 的后台写入、分段、先同步再发布和不覆盖规则。CSV 编码 UTF-8、换行 CRLF，表头固定 `TimeMs,Field,Value,Text`：每个已解析字段一行，保留小数；只有文本的行数值填 0，数值行的文本列为空。键和值按 CSV 安全转义，非法或未匹配的配置行不落盘。切换绑定或录制起点前的半行不会混进新文件。路径为 `<记录目录>/<分类>/<分类>-<设备>-<协议>-<UTC时间>.csv`。四种分类是 PlainText、Delimited、Regex、JsonLines。JSON Lines 可在设备 Tab 试解、修改和应用指针及通道，旧 UART 草稿文件格式不保存 JSON 映射（当前仅为会话配置）。
+录制复用 GH 的后台写入、分段、先同步再发布和不覆盖规则。CSV 编码 UTF-8、换行 CRLF，表头固定 `TimeMs,Field,Value,Text`：每个已解析字段一行，保留小数；只有文本的行数值填 0，数值行的文本列为空。键和值按 CSV 安全转义，非法或未匹配的配置行不落盘。切换绑定或录制起点前的半行不会混进新文件。路径为 `<记录目录>/<分类>/<分类>-<设备>-<协议>-<UTC时间>.csv`。四种分类是 PlainText、Delimited、Regex、JsonLines。分隔符的显式映射维持原有顺序，自动列随后按实际列序输出；自动别名与显式别名冲突时追加下划线直至唯一。已保存的显式别名和映射语法保持有效，其他有限数字列也会自动出现。分隔符解码每行最多支持 256 列，逐字段 CSV 可保存可解析的列；设备快捷绘图最多显示 32 路，不能据此判断录制字段被截断。JSON Lines 可在设备 Tab 试解、修改和应用指针及通道，旧 UART 草稿文件格式不保存 JSON 映射（当前仅为会话配置）。
 
-Windows COM9/COM10 实测四种模式各生成一个文件，共 11 行：Delimited 4、Regex 2、PlainText 3、JsonLines 2。包含无数据不建文件、旧半包不跨绑定、启动前/停止后不写、错误行不落盘和字符转义。Windows 正式界面另用分号、`1:temp,3:hum` 完成试解、绑定、显式录制和停止；COM10 实收 `read LF`，有效两行生成四个字段，写入 `temp=-1.5, hum=42, temp=7, hum=9`，无效行未保存。
+此前 Windows COM9/COM10 验证的四种模式各生成一个文件，共 11 行：Delimited 4、Regex 2、PlainText 3、JsonLines 2。包含无数据不建文件、旧半包不跨绑定、启动前/停止后不写、错误行不落盘和字符转义。Windows 正式界面另用分号、`1:temp,3:hum` 完成试解、绑定、显式录制和停止；COM10 实收 `read LF`，有效两行生成四个字段，写入 `temp=-1.5, hum=42, temp=7, hum=9`，无效行未保存。

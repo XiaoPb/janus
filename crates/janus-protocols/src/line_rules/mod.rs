@@ -103,6 +103,7 @@ pub struct LineDecoder {
     framer: TextCodec,
     extractor: Extractor,
     mappings: Vec<Mapping>,
+    automatic: Vec<Option<String>>,
 }
 impl LineDecoder {
     /// Compile and validate the complete rule before replacing a live binding.
@@ -131,7 +132,7 @@ impl LineDecoder {
                 (Extractor::Pattern(regex), fields)
             }
         };
-        if fields.is_empty() {
+        if fields.is_empty() && matches!(extractor, Extractor::Pattern(_)) {
             return Err(invalid);
         }
         let mut schema_bytes = match &extractor {
@@ -178,7 +179,24 @@ impl LineDecoder {
                 kind: field.kind,
             });
         }
+        let mut automatic = Vec::new();
+        if matches!(extractor, Extractor::Literal(_)) {
+            let mapped: HashSet<_> = mappings.iter().map(|m| m.index).collect();
+            for index in 0..MAX_COLUMNS {
+                if mapped.contains(&index) {
+                    automatic.push(None);
+                    continue;
+                }
+                let mut name = format!("ch{index}");
+                while aliases.contains(&name) {
+                    name.push('_');
+                }
+                aliases.insert(name.clone());
+                automatic.push(Some(name));
+            }
+        }
         Ok(Self {
+            automatic,
             framer: TextCodec::default(),
             extractor,
             mappings,
@@ -247,6 +265,7 @@ impl LineDecoder {
             return false;
         }
         let mut values = Vec::with_capacity(self.mappings.len());
+        let mut automatic = Vec::new();
         match &self.extractor {
             Extractor::Literal(delim) => {
                 let columns: Vec<_> = line.split(delim).take(MAX_COLUMNS + 1).collect();
@@ -256,6 +275,16 @@ impl LineDecoder {
                 }
                 for mapping in &self.mappings {
                     values.push(columns.get(mapping.index).copied());
+                }
+                // Unmapped columns are numeric only. Missing/text cells keep
+                // their positions but do not emit points or diagnostics.
+                for (raw, name) in columns.iter().zip(&self.automatic) {
+                    if let Some(name) = name
+                        && let Ok(value) = raw.trim().parse::<f64>()
+                        && value.is_finite()
+                    {
+                        automatic.push((name, value));
+                    }
                 }
             }
             Extractor::Pattern(re) => {
@@ -268,6 +297,14 @@ impl LineDecoder {
                 }
             }
         }
+        if self.mappings.len() + automatic.len() > budget.events {
+            return false;
+        }
+        let auto_bytes = automatic.iter().map(|(name, _)| name.len()).sum::<usize>();
+        if auto_bytes > budget.bytes {
+            return false;
+        }
+        budget.bytes -= auto_bytes;
         // Different aliases may intentionally expose one source as text and
         // number. Charge every projected copy (even overlapping captures)
         // before allocating any owned output for this row.
@@ -284,6 +321,14 @@ impl LineDecoder {
             budget.bytes -= cost;
         }
         out.extend(self.mappings.iter().zip(values).map(|(m, v)| m.convert(v)));
+        out.extend(
+            automatic
+                .into_iter()
+                .map(|(name, value)| LineEvent::Number {
+                    channel: name.clone(),
+                    value,
+                }),
+        );
         true
     }
 }

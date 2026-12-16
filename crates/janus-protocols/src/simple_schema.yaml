@@ -11,7 +11,7 @@
   function: Delimited
   fields:
     - { id: pattern, label: 分隔符, label_en: Delimiter, default: ',', max_bytes: 16 }
-    - { id: mapping, label: 列映射, label_en: Column mapping, default: '1:value', max_bytes: 4096 }
+    - { id: mapping, label: 列映射, label_en: Column mapping, default: '', max_bytes: 4096 }
 - id: line-regex
   version: 1
   title: 正则表达式

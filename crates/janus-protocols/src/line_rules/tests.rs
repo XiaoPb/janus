@@ -254,3 +254,102 @@ fn projected_text_bytes_checked_before_copying() {
     );
     assert_eq!(d.feed(b"ok\n").len(), 32);
 }
+
+#[test]
+fn delimited_aliases_overlay_numeric_columns() {
+    let mut d = LineDecoder::new(literal(
+        ",",
+        vec![field(Column(1), "temperature", LineKind::Number)],
+    ))
+    .unwrap();
+    let values: Vec<_> = d
+        .feed(b"label,temperature,humidity\n0,2,3\n4,5,,6\n")
+        .into_iter()
+        .filter_map(|event| match event {
+            Number { channel, value } => Some((channel, value)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        values,
+        [
+            ("temperature".into(), 2.),
+            ("ch0".into(), 0.),
+            ("ch2".into(), 3.),
+            ("temperature".into(), 5.),
+            ("ch0".into(), 4.),
+            ("ch3".into(), 6.)
+        ]
+    );
+    let rule = crate::simple_schema::parse("line-delimited", ",", " \t ");
+    assert!(rule.is_ok());
+}
+
+#[test]
+fn aliases_and_automatic_names_never_share_a_channel() {
+    let mut d = LineDecoder::new(literal(
+        ",",
+        vec![
+            field(Column(1), "ch0", LineKind::Number),
+            field(Column(2), "ch0_", LineKind::Text),
+            field(Column(2), "same_column", LineKind::Number),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(
+        d.feed(b"0,1,2,3\n"),
+        [
+            Number {
+                channel: "ch0".into(),
+                value: 1.
+            },
+            Text {
+                channel: "ch0_".into(),
+                value: "2".into()
+            },
+            Number {
+                channel: "same_column".into(),
+                value: 2.
+            },
+            Number {
+                channel: "ch0__".into(),
+                value: 0.
+            },
+            Number {
+                channel: "ch3".into(),
+                value: 3.
+            },
+        ]
+    );
+}
+
+#[test]
+fn automatic_projection_bounds_entire_rows() {
+    let mut d = LineDecoder::new(literal(",", vec![])).unwrap();
+    let width = |n: usize| format!("{}\n", vec!["0"; n].join(","));
+    let rows = d.feed_rows(
+        width(MAX_COLUMNS)
+            .repeat(MAX_EVENTS / MAX_COLUMNS + 1)
+            .as_bytes(),
+    );
+    assert_eq!(
+        rows.last().unwrap(),
+        &[Diagnostic(CodecError::FrameTooLong)]
+    );
+    assert!(
+        rows[..rows.len() - 1]
+            .iter()
+            .all(|r| r.len() == MAX_COLUMNS)
+    );
+    assert_eq!(
+        d.feed(width(MAX_COLUMNS + 1).as_bytes()),
+        [Diagnostic(CodecError::InvalidField)]
+    );
+    assert_eq!(
+        d.feed(b"3\n"),
+        [Number {
+            channel: "ch0".into(),
+            value: 3.
+        }]
+    );
+}

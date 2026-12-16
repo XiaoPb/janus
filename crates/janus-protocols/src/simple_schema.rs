@@ -124,7 +124,10 @@ pub fn parse(id: &str, pattern: &str, mapping: &str) -> Result<Rule, CodecError>
     }
     let regex = id == "line-regex";
     let mut fields = Vec::new();
-    for item in mapping.split(',') {
+    for item in mapping
+        .split(',')
+        .filter(|_| regex || !mapping.trim().is_empty())
+    {
         if fields.len() >= 32 {
             return Err(InvalidField);
         }

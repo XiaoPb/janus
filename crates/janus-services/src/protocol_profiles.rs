@@ -350,6 +350,45 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
     #[test]
+    fn delimited_profiles_preserve_empty_and_explicit_mappings() {
+        let path = scratch("delimited-aliases");
+        let cases = [
+            (
+                "unnamed",
+                vec![],
+                vec![("ch0".into(), 1.0), ("ch2".into(), 3.0)],
+            ),
+            (
+                "renamed",
+                vec![LineField {
+                    source: LineSource::Column(2),
+                    alias: "temperature".into(),
+                    kind: LineKind::Number,
+                }],
+                vec![("temperature".into(), 3.0), ("ch0".into(), 1.0)],
+            ),
+        ];
+        for (name, fields, expected) in cases {
+            let config = ProtocolConfig {
+                id: "line-delimited".into(),
+                version: 1,
+                line: Some(LineRule::comma(fields)),
+            };
+            save_protocol_profile(&path, name, "serial/rx", &config).unwrap();
+            let (_, loaded) = load_protocol_profile(&path, name).unwrap();
+            assert_eq!(loaded.line, config.line);
+            assert_eq!(
+                crate::preview_protocol(loaded, b"1,,3\n").unwrap().records[0].fields,
+                expected
+            );
+        }
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.contains("\"schemaVersion\": 1"));
+        assert!(content.contains("\"fields\": []"));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn corrupt_unknown_duplicate_or_busy_files_are_not_overwritten() {
         let path = scratch("invalid");
         let draft = r#"{"name":"x","route":"ble","id":"gh-uprotocol","version":1}"#;
