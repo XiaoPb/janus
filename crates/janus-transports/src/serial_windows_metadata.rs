@@ -359,7 +359,24 @@ pub(super) mod mcp_serial_identity {
         /// Only the already approved local owner may call this. No name,
         /// caller path, retry, fallback, DCB write, or serial traffic.
         pub fn acquire_unconfigured(self) -> Result<WindowsUnconfiguredSerial> {
-            let handle = acquire(&self.snapshot, &NativeProvider, &NativeOpen)?;
+            self.acquire_unconfigured_if(|| true)
+        }
+
+        /// Same owned acquisition, guarded by a caller's local approval.
+        /// The gate must include the caller's deadline (rechecked after any
+        /// long approval/liveness operation). It is rechecked after metadata
+        /// calls, before dispatching Open/probe, and before returning ownership.
+        /// A synchronous driver call already dispatched cannot be cancelled.
+        pub fn acquire_unconfigured_if(
+            self,
+            current_local_approval: impl Fn() -> bool,
+        ) -> Result<WindowsUnconfiguredSerial> {
+            let handle = acquire(
+                &self.snapshot,
+                &NativeProvider,
+                &NativeOpen,
+                current_local_approval,
+            )?;
             Ok(WindowsUnconfiguredSerial {
                 _handle: handle,
                 identity: self,
@@ -379,10 +396,20 @@ pub(super) mod mcp_serial_identity {
         snapshot: &Snapshot,
         provider: &impl Provider,
         backend: &B,
+        current_local_approval: impl Fn() -> bool,
     ) -> Result<B::Handle> {
-        if !snapshot.current(provider) {
-            return Err(Stale);
-        }
+        let guard = || {
+            if current_local_approval()
+                && snapshot.current(provider)
+                && current_local_approval()
+                && provider.epoch() == snapshot.epoch
+            {
+                Ok(())
+            } else {
+                Err(Stale)
+            }
+        };
+        guard()?;
         // SetupAPI path retained exactly, with only one C terminator added.
         let path = snapshot
             .identity
@@ -394,14 +421,13 @@ pub(super) mod mcp_serial_identity {
         if checked_text(&path)?.len() + 1 != path.len() {
             return Err(Unavailable);
         }
+        if !current_local_approval() || provider.epoch() != snapshot.epoch {
+            return Err(Stale);
+        }
         let handle = backend.open(&path)?;
-        if !snapshot.current(provider) {
-            return Err(Stale);
-        }
+        guard()?;
         backend.check_communications(&handle)?;
-        if !snapshot.current(provider) {
-            return Err(Stale);
-        }
+        guard()?;
         Ok(handle)
     }
 
@@ -1228,6 +1254,8 @@ pub(super) mod mcp_serial_identity {
         struct FakePortMap {
             epoch: Rc<Cell<u64>>,
             rows: Vec<Interface>,
+            scan_revokes: Cell<bool>,
+            approval_current: Cell<bool>,
         }
 
         impl Provider for FakePortMap {
@@ -1235,6 +1263,9 @@ pub(super) mod mcp_serial_identity {
                 self.epoch.get()
             }
             fn scan(&self) -> Result<Vec<Interface>> {
+                if self.scan_revokes.get() {
+                    self.approval_current.set(false);
+                }
                 Ok(self.rows.clone())
             }
         }
@@ -1299,6 +1330,8 @@ pub(super) mod mcp_serial_identity {
             let epoch = Rc::new(Cell::new(1));
             let source = FakePortMap {
                 epoch: epoch.clone(),
+                scan_revokes: Cell::new(false),
+                approval_current: Cell::new(true),
                 rows: vec![Interface {
                     registry_port: Some("COM9".into()),
                     interface_port: Some("COM9".into()),
@@ -1322,15 +1355,47 @@ pub(super) mod mcp_serial_identity {
             let (source, backend) = fake(Change::None);
             let old = observe(&source, "COM9").unwrap();
             source.epoch.set(2);
-            assert!(matches!(acquire(&old, &source, &backend), Err(Stale)));
+            assert!(matches!(
+                acquire(&old, &source, &backend, || true),
+                Err(Stale)
+            ));
             assert!(backend.trace.borrow().is_empty());
+        }
+
+        #[test]
+        fn mcp_serial_acquire_fake_revoked_in_metadata_scan_never_dispatches_open() {
+            let (source, backend) = fake(Change::None);
+            let old = observe(&source, "COM9").unwrap();
+            source.scan_revokes.set(true);
+            assert!(matches!(
+                acquire(&old, &source, &backend, || source.approval_current.get()),
+                Err(Stale),
+            ));
+            assert!(backend.trace.borrow().is_empty());
+        }
+
+        #[test]
+        fn mcp_serial_acquire_fake_revoke_after_dispatch_releases_without_handoff() {
+            for (until, expected) in [
+                (0, &["open", "close"][..]),
+                (1, &["open", "check", "close"][..]),
+            ] {
+                let (source, backend) = fake(Change::None);
+                let old = observe(&source, "COM9").unwrap();
+                assert!(matches!(
+                    acquire(&old, &source, &backend, || backend.trace.borrow().len()
+                        <= until),
+                    Err(Stale),
+                ));
+                assert_eq!(*backend.trace.borrow(), expected);
+            }
         }
 
         #[test]
         fn mcp_serial_acquire_fake_uses_only_exact_path_and_owns_one_handle() {
             let (source, backend) = fake(Change::None);
             let old = observe(&source, "COM9").unwrap();
-            let handle = acquire(&old, &source, &backend).unwrap();
+            let handle = acquire(&old, &source, &backend, || true).unwrap();
             let expected = "device-interface-not-the-DOS-alias"
                 .encode_utf16()
                 .chain([0])
@@ -1346,7 +1411,7 @@ pub(super) mod mcp_serial_identity {
             let (mut source, backend) = fake(Change::OpenFails);
             let old = observe(&source, "COM9").unwrap();
             assert!(matches!(
-                acquire(&old, &source, &backend),
+                acquire(&old, &source, &backend, || true),
                 Err(HandleUnavailable)
             ));
             assert_eq!(*backend.trace.borrow(), ["open"]);
@@ -1354,7 +1419,7 @@ pub(super) mod mcp_serial_identity {
             let malformed = observe(&source, "COM9").unwrap();
             backend.trace.borrow_mut().clear();
             assert!(matches!(
-                acquire(&malformed, &source, &backend),
+                acquire(&malformed, &source, &backend, || true),
                 Err(Unavailable)
             ));
             assert!(backend.trace.borrow().is_empty());
@@ -1373,7 +1438,9 @@ pub(super) mod mcp_serial_identity {
             ] {
                 let (source, backend) = fake(change);
                 let old = observe(&source, "COM9").unwrap();
-                assert!(matches!(acquire(&old, &source, &backend), Err(error) if error == fail));
+                assert!(
+                    matches!(acquire(&old, &source, &backend, || true), Err(error) if error == fail)
+                );
                 assert_eq!(*backend.trace.borrow(), stages);
             }
         }
