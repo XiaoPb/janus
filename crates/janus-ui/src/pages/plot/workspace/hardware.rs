@@ -13,6 +13,11 @@ struct Feed {
     wave: janus_services::WaveTable,
     stale: bool,
 }
+pub(super) struct DeviceWave {
+    pub(super) binding: StreamBinding,
+    feed: Feed,
+}
+
 pub(super) fn wave_data(table: &janus_services::WaveTable) -> Dataset {
     let mut values = (0..table.names.len())
         .map(|_| Vec::with_capacity(table.rows.len()))
@@ -28,7 +33,15 @@ pub(super) fn wave_data(table: &janus_services::WaveTable) -> Dataset {
         }
     }
     Dataset {
-        axis: Axis::Regular { hz: 25. },
+        axis: if x.is_empty() {
+            Axis::Frames {
+                function_id: 0,
+                fps: 25.,
+                breaks: Default::default(),
+            }
+        } else {
+            Axis::Regular { hz: 25. }
+        },
         x,
         names: table.names.clone(),
         values,
@@ -58,6 +71,23 @@ impl Feed {
         } else {
             snapshot(name, &self.series)
         }
+    }
+    fn consume_wave(&mut self, s: ProtocolSnapshot) {
+        if s.binding != self.binding || s.cursor < self.cursor {
+            return;
+        }
+        if s.dropped > 0 {
+            self.wave.rows.clear();
+        }
+        for row in s.records {
+            if row.route == self.route && row.seq > self.cursor && !row.fields.is_empty() {
+                if self.wave.rows.len() >= 8192 {
+                    self.wave.rows.pop_front();
+                }
+                self.wave.push(row.seq, row.fields);
+            }
+        }
+        self.cursor = s.cursor;
     }
     fn consume(&mut self, s: ProtocolSnapshot, field: &str) {
         if self.stale || s.binding != self.binding || s.cursor < self.cursor {
@@ -272,7 +302,170 @@ impl JanusApp {
             w.select_tab(LIVE_TAB);
         }
     }
+    pub(crate) fn open_device_waveform_window(
+        &mut self,
+        binding: StreamBinding,
+        window: &mut Window,
+        cx: &mut Cx<'_>,
+    ) -> bool {
+        self.open_device_wave_window(binding, None, window, cx)
+    }
+    pub(super) fn open_device_wave_window(
+        &mut self,
+        binding: StreamBinding,
+        group: Option<&janus_services::GhGroup>,
+        window: &mut Window,
+        cx: &mut Cx<'_>,
+    ) -> bool {
+        if !self.binding_open(binding) || matches!(binding.protocol.id, "raw" | "rpc") {
+            return false;
+        }
+        self.sync_device_waves();
+        let Ok(route) = self.service.protocol_route(binding) else {
+            return false;
+        };
+        let name = crate::pages::protocols::targets(self)
+            .into_iter()
+            .find_map(|(b, n)| (b == binding).then_some(n))
+            .unwrap_or_else(|| binding.protocol.name.into());
+        if binding.protocol.id == "gh-uprotocol" {
+            let groups = self.service.gh_groups(binding).unwrap_or_default();
+            let mut primary = None;
+            for g in groups
+                .into_iter()
+                .filter(|g| group.is_none_or(|want| want.function_id == g.function_id))
+            {
+                if let Some(id) = self.attach_wave_function(g, &name, None)
+                    && (primary.is_none()
+                        || self.plot_workspace.dock.reserved(id)
+                            && !primary.is_some_and(|selected| {
+                                self.plot_workspace.dock.reserved(selected)
+                            }))
+                {
+                    primary = Some(id);
+                }
+            }
+            if let Some(id) = primary {
+                self.detach_plot_beside(id, window, cx);
+                return true;
+            }
+            if group.is_some() {
+                return false;
+            }
+        }
+        let w = &mut self.plot_workspace;
+        if let Some((&id, _)) = w.device_waves.iter().find(|(_, f)| f.binding == binding) {
+            self.detach_plot_beside(id, window, cx);
+            return true;
+        }
+        let mut feed = Feed {
+            binding,
+            route,
+            cursor: 0,
+            series: ChannelSeries::new(0),
+            wave: Default::default(),
+            stale: false,
+        };
+        if let Ok(s) = self.service.protocol_snapshot(binding, 0) {
+            feed.consume_wave(s);
+        }
+        let data = wave_data(&feed.wave);
+        if w.device_waves.len() >= 8 {
+            let reclaim = w.device_waves.keys().copied().find(|&id| {
+                w.pane.active != id
+                    && !w.dock.reserved(id)
+                    && w.document(id)
+                        .is_some_and(|doc| doc.stale && !doc.saving && doc.data.x.is_empty())
+            });
+            let Some(id) = reclaim else { return false };
+            w.close_tab(id);
+        }
+        let id = w.csv.next;
+        let Some(next) = id.checked_add(1) else {
+            return false;
+        };
+        w.csv.next = next;
+        w.csv.documents.insert(id, (name, Document::build(data)));
+        if let Some((_, doc)) = w.csv.documents.get_mut(&id) {
+            w.defaults.apply(doc);
+            doc.uart = true;
+            if !doc.data.x.is_empty() {
+                doc.latest();
+            }
+        }
+        w.device_waves.insert(id, DeviceWave { binding, feed });
+        self.detach_plot_beside(id, window, cx);
+        true
+    }
+    fn sync_device_waves(&mut self) {
+        let ids = self
+            .plot_workspace
+            .device_waves
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
+        for id in ids {
+            let b = self.plot_workspace.device_waves[&id].binding;
+            let open = self.binding_open(b);
+            if open && b.protocol.id == "gh-uprotocol" {
+                let found = self
+                    .service
+                    .gh_groups(b)
+                    .ok()
+                    .and_then(|groups| groups.into_iter().find(|g| g.cursor > 0));
+                if let Some(g) = found {
+                    let name = self.plot_workspace.csv.documents[&id].0.clone();
+                    if self.attach_wave_function(g, &name, Some(id)) == Some(id) {
+                        self.plot_workspace.device_waves.remove(&id);
+                        self.plot_workspace.csv.documents.remove(&id);
+                    }
+                }
+                continue;
+            }
+            let w = &mut self.plot_workspace;
+            let wave = w.device_waves.get_mut(&id).unwrap();
+            let Some((_, doc)) = w.csv.documents.get_mut(&id) else {
+                continue;
+            };
+            if doc.stale {
+                continue;
+            }
+            let Ok(s) = (if open {
+                self.service.protocol_snapshot(b, wave.feed.cursor)
+            } else {
+                doc.stale = true;
+                doc.queued = None;
+                continue;
+            }) else {
+                doc.stale = true;
+                doc.queued = None;
+                continue;
+            };
+            if wave.feed.cursor == s.cursor {
+                continue;
+            }
+            wave.feed.consume_wave(s);
+            let data = wave_data(&wave.feed.wave);
+            if data.x.is_empty() {
+                continue;
+            }
+            if doc.data.x.is_empty() {
+                *doc = Document::build(data);
+                w.defaults.apply(doc);
+                doc.uart = true;
+                doc.latest();
+            } else if doc.paused {
+                doc.queued = Some(data);
+            } else {
+                doc.data = data;
+                if doc.follow {
+                    doc.latest();
+                }
+            }
+        }
+    }
     pub(crate) fn sync_uart_plot(&mut self) {
+        self.sync_device_waves();
         self.sync_function_tabs();
         if !self.plot_workspace.functions.is_empty()
             && self
@@ -585,6 +778,45 @@ mod tests {
         gap.records[0].route.clone_from(&f.route);
         f.consume(gap, "a");
         assert_eq!((f.series.len(), f.series.samples()), (1, 1));
+    }
+    #[test]
+    fn device_feed_accepts_only_its_own_route_and_binding() {
+        let mut snapshot = janus_services::preview_protocol(
+            janus_services::ProtocolConfig {
+                id: "wave-text".into(),
+                version: 1,
+                line: None,
+            },
+            b"a:1\nb:2\nc:4\n",
+        )
+        .unwrap();
+        let mut feed = Feed {
+            binding: snapshot.binding,
+            route: snapshot.records[0].route.clone(),
+            cursor: 0,
+            series: ChannelSeries::new(0),
+            wave: Default::default(),
+            stale: false,
+        };
+        let mut other = snapshot.clone();
+        other.binding.device_id += 1;
+        feed.consume_wave(other);
+        assert!(feed.wave.rows.is_empty());
+        snapshot.records[1].route = "another-route".into();
+        feed.consume_wave(snapshot.clone());
+        feed.consume_wave(snapshot);
+        assert_eq!(feed.wave.names, ["a", "c"]);
+        assert_eq!(
+            feed.wave.rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+            [1, 3]
+        );
+        assert_eq!(feed.cursor, 3);
+    }
+    #[test]
+    fn waiting_wave_builds_without_rows_or_chart_extent() {
+        let doc = Document::build(wave_data(&janus_services::WaveTable::default()));
+        assert!(doc.data.x.is_empty());
+        assert!(doc.charts.is_empty());
     }
     #[test]
     fn sparse_wave_rows_are_aligned_and_survive_new_channels() {

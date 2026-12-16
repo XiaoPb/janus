@@ -131,10 +131,11 @@ mod workspace;
 
 #[path = "sidebar.rs"]
 mod sidebar;
-pub(crate) use sidebar::{applied_protocol_name, protocol_sidebar};
+pub(crate) use sidebar::{applied_protocol_name, protocol_sidebar, waveform_action};
 
 pub(super) struct Editor {
     sidebars: std::collections::HashMap<u64, sidebar::Draft>,
+    popups: std::collections::HashMap<u64, sidebar::Popup>,
     revision: u64,
     declaration: Option<declaration::Draft>,
     show_declaration: bool,
@@ -172,6 +173,7 @@ impl Editor {
         Self {
             revision: 0,
             sidebars: Default::default(),
+            popups: Default::default(),
             declaration: None,
             show_declaration: false,
             desk: workspace::Desk::default(),
@@ -278,6 +280,7 @@ impl ProtocolPanel {
         self.live.desk.disconnect(id);
         self.live.applied.remove(&id);
         self.live.sidebars.remove(&id);
+        self.live.popups.remove(&id);
         if self.live.target.is_some_and(|b| b.device_id == id) {
             self.live.invalidate();
             self.live.field = None;
@@ -344,6 +347,7 @@ impl JanusApp {
     ) {
         let e = &mut self.protocol_panel.live;
         e.sidebars.remove(&next.device_id);
+        e.popups.remove(&next.device_id);
         e.desk.disconnect(next.device_id);
         if sidebar.is_none()
             || e.target

@@ -498,6 +498,73 @@ fn controls(
     }
 }
 
+#[derive(IntoElement)]
+struct WaveformAction {
+    app: gpui_kit::WeakEntity<JanusApp>,
+    id: u64,
+    epoch: u64,
+    trigger: Button,
+    tokens: Tokens,
+}
+
+fn waveform_session(s: &Session, epoch: u64) -> bool {
+    s.epoch == epoch
+        && s.hardware
+        && s.online
+        && !s.listener()
+        && !s.disconnect_after_flush
+        && session_sidebar::supported(s.kind)
+}
+
+#[test]
+fn waveform_requires_current_live_device() {
+    for kind in ["uart", "ble", "tcp"] {
+        let mut s = Session::new(42, kind, 0);
+        assert!(!waveform_session(&s, s.epoch));
+        s.hardware = true;
+        assert!(waveform_session(&s, s.epoch));
+        assert!(!waveform_session(&s, s.epoch + 1));
+        s.disconnect_after_flush = true;
+        assert!(!waveform_session(&s, s.epoch));
+        s.disconnect_after_flush = false;
+        s.online = false;
+        assert!(!waveform_session(&s, s.epoch));
+    }
+    for (kind, target) in [("mqtt", 0), ("tcp", 1)] {
+        let mut s = Session::new(42, kind, target);
+        s.hardware = true;
+        assert!(!waveform_session(&s, s.epoch));
+    }
+}
+
+impl JanusApp {
+    pub(crate) fn waveform_session_current(&self, id: u64, epoch: u64) -> bool {
+        self.devices_ui
+            .mock
+            .sessions
+            .get(&id)
+            .is_some_and(|s| waveform_session(s, epoch))
+    }
+}
+
+// Like choice::Field, defer construction until the host has finished rendering.
+impl gpui_kit::RenderOnce for WaveformAction {
+    fn render(self, _: &mut Window, cx: &mut gpui_kit::App) -> impl IntoElement {
+        self.app
+            .update(cx, |app, cx| {
+                crate::pages::protocols::waveform_action(
+                    app,
+                    self.id,
+                    self.epoch,
+                    self.trigger,
+                    self.tokens,
+                    cx,
+                )
+            })
+            .unwrap_or_else(|_| div().into_any_element())
+    }
+}
+
 pub(super) fn render(
     s: &Session,
     f: &Fields,
@@ -522,7 +589,24 @@ pub(super) fn render(
     // The splitter is the sole entry to inline connection parameters.
     // MQTT retains its existing protocol-specific workspace controls.
     let has_legacy_dialog = !session_sidebar::supported(s.kind);
-    let count = TRACKS + OPTIONS - usize::from(!has_legacy_dialog);
+    let count = TRACKS + OPTIONS;
+    let waveform = || {
+        let label = if en { "Waveform" } else { "波形" };
+        let trigger = Button::new(("terminal-waveform", s.id))
+            .small()
+            .ghost()
+            .p_0()
+            .accessibility_label(label)
+            .tooltip(label);
+        WaveformAction {
+            app: cx.weak_entity(),
+            id: s.id,
+            epoch: s.epoch,
+            trigger: compact_contents(trigger, Icon::new(IconId::Plot)),
+            tokens: *t,
+        }
+        .into_any_element()
+    };
     let viewport = visible_width(ui.workspace_width, count);
     toolbar = toolbar.child(
         div()
@@ -545,14 +629,13 @@ pub(super) fn render(
                                     .flatten()
                             }),
                     )
-                    .children(
-                        actions
-                            .into_iter()
-                            .enumerate()
-                            .filter_map(|(index, button)| {
-                                (has_legacy_dialog || index != 5).then_some(button)
-                            }),
-                    ),
+                    .children(actions.into_iter().enumerate().map(|(index, button)| {
+                        if !has_legacy_dialog && index == 5 {
+                            waveform()
+                        } else {
+                            button.into_any_element()
+                        }
+                    })),
             ),
     );
     if let Some(rx) = s
@@ -704,7 +787,7 @@ impl DeviceWorkspace {
                 {
                     let m = probe.borrow();
                     let bounds = &m.bounds;
-                    assert_eq!(bounds.len(), TRACKS + OPTIONS - 1);
+                    assert_eq!(bounds.len(), TRACKS + OPTIONS);
                     for b in bounds {
                         assert!((f32::from(b.size.width) - TRACK).abs() <= 1.);
                         assert!(b.top() == bounds[0].top());

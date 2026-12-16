@@ -32,6 +32,9 @@ impl Dock {
         }
     }
 
+    pub(super) fn reserved(&self, tab: usize) -> bool {
+        self.windows.contains_key(&tab)
+    }
     pub(super) fn away(&self, tab: usize) -> bool {
         self.windows.get(&tab).is_some_and(Option::is_some)
     }
@@ -198,18 +201,27 @@ impl JanusApp {
         }
         let (_, start) = w.dock.drag.take().expect("matching drag checked");
         if outside && outside_tab_strip(start, finish, window.viewport_size()) {
-            self.detach_plot_tab(tab, finish, window, cx);
+            self.detach_plot_tab(tab, finish, false, window, cx);
         }
+    }
+
+    pub(super) fn detach_plot_beside(&mut self, tab: usize, window: &mut Window, cx: &mut Cx<'_>) {
+        if let Some(handle) = self.plot_workspace.dock.handle(tab) {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+            return;
+        }
+        self.detach_plot_tab(tab, point(px(0.), px(0.)), true, window, cx);
     }
 
     fn detach_plot_tab(
         &mut self,
         tab: usize,
         drop: gpui_kit::Point<Pixels>,
+        beside: bool,
         window: &mut Window,
         cx: &mut Cx<'_>,
     ) {
-        if self.route != crate::Route::Plot || self.shell_locked() {
+        if (!beside && self.route != crate::Route::Plot) || self.shell_locked() {
             return;
         }
         let w = &mut self.plot_workspace;
@@ -235,6 +247,9 @@ impl JanusApp {
                 |screen| {
                     let area = screen.visible_bounds();
                     let fitted = requested.min(&area.size);
+                    if beside {
+                        return beside_bounds(window.bounds(), area, fitted);
+                    }
                     Bounds::new(
                         point(
                             (drop.x - px(space::PAGE))
@@ -304,9 +319,49 @@ impl JanusApp {
     }
 }
 
+fn beside_bounds(
+    parent: Bounds<Pixels>,
+    area: Bounds<Pixels>,
+    fitted: gpui_kit::Size<Pixels>,
+) -> Bounds<Pixels> {
+    let gap = px(space::PAGE);
+    let right = parent.right() + gap;
+    let left = parent.left() - fitted.width - gap;
+    let x = if right + fitted.width <= area.right() {
+        right
+    } else if left >= area.left() {
+        left
+    } else {
+        right.clamp(area.left(), area.right() - fitted.width)
+    };
+    Bounds::new(
+        point(
+            x,
+            parent
+                .top()
+                .clamp(area.top(), area.bottom() - fitted.height),
+        ),
+        fitted,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn app_relative_position_prefers_right_then_left_then_fits() {
+        let area = Bounds::new(point(px(-500.), px(0.)), size(px(1500.), px(800.)));
+        let child = size(px(400.), px(300.));
+        for (x, w, expected) in [
+            (-300., 400., 100. + space::PAGE),
+            (350., 600., -50. - space::PAGE),
+            (-450., 1400., 600.),
+        ] {
+            let parent = Bounds::new(point(px(x), px(620.)), size(px(w), px(180.)));
+            let result = beside_bounds(parent, area, child);
+            assert_eq!(result.origin, point(px(expected), px(500.)));
+        }
+    }
     #[test]
     fn only_vertical_exit_or_desktop_exit_detaches() {
         let viewport = size(px(1024.), px(768.));

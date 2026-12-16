@@ -105,6 +105,9 @@ impl Default for CsvTabs {
 }
 
 impl CsvTabs {
+    fn file_count(&self) -> usize {
+        self.documents.values().filter(|(_, doc)| !doc.uart).count()
+    }
     fn example(&mut self, defaults: Defaults) -> Result<usize, &'static str> {
         if let Some((&id, _)) = self.documents.iter().find(|(_, (_, doc))| doc.is_example) {
             return Ok(id);
@@ -121,7 +124,7 @@ impl CsvTabs {
     }
 
     fn insert(&mut self, label: String, data: Dataset) -> Result<usize, &'static str> {
-        if self.documents.len() >= MAX_CSV_TABS {
+        if self.file_count() >= MAX_CSV_TABS {
             return Err("已达 8 个 CSV 标签上限，请先关闭一个标签");
         }
         let key = self.next;
@@ -168,6 +171,7 @@ pub struct PlotWorkspace {
     live: Option<Document>,
     uart: Option<hardware::Binding>,
     functions: BTreeMap<usize, functions::FunctionTab>,
+    device_waves: BTreeMap<usize, hardware::DeviceWave>,
     defaults: Defaults,
     // The demo clock never calls a device or legacy parse_key_value path.
     origins: BTreeMap<usize, PathBuf>,
@@ -340,6 +344,7 @@ impl PlotWorkspace {
             live: None,
             uart: None,
             functions: BTreeMap::new(),
+            device_waves: BTreeMap::new(),
             defaults: Defaults {
                 skip: 0,
                 header: true,
@@ -607,6 +612,7 @@ impl PlotWorkspace {
             self.csv.documents.keys().next_back().copied()
         } else if self.csv.documents.contains_key(&index) {
             self.origins.remove(&index);
+            self.device_waves.remove(&index);
             self.csv.close(index)
         } else {
             return;
@@ -862,7 +868,7 @@ impl PlotWorkspace {
                 .as_deref()
                 .and_then(|path| self.open_csv_tab(path))
         });
-        if existing.is_none() && self.csv.documents.len() >= MAX_CSV_TABS {
+        if existing.is_none() && self.csv.file_count() >= MAX_CSV_TABS {
             return Err("已达 8 个 CSV 标签上限，请先关闭一个标签".into());
         }
         if existing
@@ -3893,6 +3899,9 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
             .child(source_page(w, t, en, context.mock(), cx))
             .into_any_element();
     };
+    if d.data.x.is_empty() {
+        return root.into_any_element();
+    }
     let function = w.functions.get(&w.pane.active);
     let source_actions = action_group().child(csv_file_button(en, false, cx));
     let source_actions = if function.is_some() {
@@ -3956,7 +3965,11 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
                 })),
         );
     }
-    if !d.stale && (w.pane.active == LIVE_TAB || function.is_some()) {
+    if !d.stale
+        && (w.pane.active == LIVE_TAB
+            || function.is_some()
+            || w.device_waves.contains_key(&w.pane.active))
+    {
         let (action, hint) = match (d.paused, en) {
             (true, true) => ("Resume", "Resume at the newest buffered sample"),
             (true, false) => ("继续", "恢复到最新缓存样本"),
@@ -4880,6 +4893,24 @@ mod csv_tab_tests {
         assert_eq!(chart_x(bounds, px(10.), (2000, 1000)), None);
     }
 
+    #[test]
+    fn active_device_wave_documents_do_not_use_file_capacity() {
+        let mut tabs = CsvTabs::default();
+        let id = tabs
+            .insert("device".into(), Import::sample().parse().unwrap())
+            .unwrap();
+        tabs.documents.get_mut(&id).unwrap().1.uart = true;
+        assert_eq!(tabs.file_count(), 0);
+        for i in 0..MAX_CSV_TABS {
+            tabs.insert(format!("{i}.csv"), Import::sample().parse().unwrap())
+                .unwrap();
+        }
+        assert_eq!(tabs.file_count(), MAX_CSV_TABS);
+        assert!(
+            tabs.insert("extra.csv".into(), Import::sample().parse().unwrap())
+                .is_err()
+        );
+    }
     #[test]
     fn opening_and_closing_csv_tabs_does_not_replace_existing_data_or_reuse_ids() {
         let mut tabs = CsvTabs::default();

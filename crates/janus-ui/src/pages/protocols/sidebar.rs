@@ -1,6 +1,97 @@
 //! Device-local editing; only Apply publishes a new stream generation.
 use super::*;
 
+use gpui_kit::{Anchor, AnyElement, IntoElement, component::popover::Popover};
+
+fn waveform_supported(id: &str) -> bool {
+    !matches!(id, "raw" | "rpc")
+}
+
+pub(super) struct Popup {
+    epoch: u64,
+    binding: StreamBinding,
+    previous: Option<Draft>,
+}
+
+pub(crate) fn waveform_action(
+    app: &JanusApp,
+    id: u64,
+    epoch: u64,
+    trigger: Button,
+    t: Tokens,
+    cx: &mut Context<JanusApp>,
+) -> AnyElement {
+    let Some(b) = app
+        .service
+        .stream_binding(id)
+        .ok()
+        .filter(|b| app.waveform_session_current(id, epoch) && app.binding_open(*b))
+    else {
+        return trigger.disabled(true).into_any_element();
+    };
+    let open = app
+        .protocol_panel
+        .live
+        .popups
+        .get(&id)
+        .is_some_and(|p| p.binding == b && p.epoch == epoch);
+    let mut popup = Popover::new(format!("wave-protocol-{id}-{epoch}"))
+        .anchor(Anchor::TopRight)
+        .trigger(trigger)
+        .open(open)
+        .on_open_change(JanusApp::window_listener(
+            cx,
+            move |app, show: &bool, w, cx| {
+                if !app.waveform_session_current(id, epoch) || !app.binding_open(b) {
+                    return;
+                }
+                let e = &mut app.protocol_panel.live;
+                if *show {
+                    if e.popups.contains_key(&id) {
+                        return;
+                    }
+                    let previous = e.sidebars.remove(&id).filter(|d| d.binding == b);
+                    e.popups.insert(
+                        id,
+                        Popup {
+                            epoch,
+                            binding: b,
+                            previous,
+                        },
+                    );
+                    let protocol = if !waveform_supported(b.protocol.id) {
+                        "wave-text"
+                    } else {
+                        b.protocol.id
+                    };
+                    choose(app, b, protocol, w, cx);
+                } else if e
+                    .popups
+                    .get(&id)
+                    .is_some_and(|p| p.binding == b && p.epoch == epoch)
+                {
+                    cancel_popup(e, id);
+                    cx.notify();
+                }
+            },
+        ));
+    if open {
+        popup = popup.child(
+            div()
+                .w(px(FIELD_MAX_WIDTH))
+                .child(protocol_sidebar(app, id, t, cx)),
+        );
+    }
+    popup.into_any_element()
+}
+
+fn cancel_popup(e: &mut Editor, id: u64) {
+    e.sidebars.remove(&id);
+    if let Some(previous) = e.popups.remove(&id).and_then(|p| p.previous) {
+        e.sidebars.insert(id, previous);
+    }
+}
+
 pub(super) struct Draft {
     binding: StreamBinding,
     failed: bool,
@@ -129,28 +220,74 @@ impl Draft {
         }
     }
 }
+fn unchanged(app: &JanusApp, b: StreamBinding, d: &Draft, cx: &Context<JanusApp>) -> bool {
+    d.id == b.protocol.id
+        && d.paths == app.service.protocol_ble_paths(b)
+        && app
+            .protocol_panel
+            .live
+            .applied
+            .get(&b.device_id)
+            .is_some_and(|(old, pattern, mapping)| {
+                *old == b
+                    && d.pattern.read(cx).value().as_ref() == pattern.as_str()
+                    && d.mapping.read(cx).value().as_ref() == mapping.as_str()
+            })
+}
+
 fn apply(app: &mut JanusApp, b: StreamBinding, window: &mut Window, cx: &mut Context<JanusApp>) {
     if !app.binding_open(b) {
         return;
     }
-    let Some(d) = app
+    let draft = app
         .protocol_panel
         .live
         .sidebars
         .get(&b.device_id)
-        .filter(|d| d.binding == b)
-    else {
+        .filter(|d| d.binding == b);
+    let Some(d) = draft else {
+        if waveform_supported(b.protocol.id)
+            && !app.protocol_panel.live.popups.contains_key(&b.device_id)
+        {
+            app.open_device_waveform_window(b, window, cx);
+            cx.notify();
+        }
         return;
     };
+    if let Some(p) = app.protocol_panel.live.popups.get(&b.device_id)
+        && (p.binding != b || !app.waveform_session_current(b.device_id, p.epoch))
+    {
+        return;
+    }
+    if unchanged(app, b, d, cx) {
+        if !waveform_supported(b.protocol.id) || app.open_device_waveform_window(b, window, cx) {
+            cancel_popup(&mut app.protocol_panel.live, b.device_id);
+        }
+        cx.notify();
+        return;
+    }
     let request = d.request(cx);
     match request.bind(&mut app.service, b, false) {
-        Ok(next) => app.finish_protocol_binding(
-            next,
-            false,
-            Some((request.pattern, request.mapping)),
-            window,
-            cx,
-        ),
+        Ok(next) => {
+            let popup = app.protocol_panel.live.popups.remove(&b.device_id);
+            app.finish_protocol_binding(
+                next,
+                false,
+                Some((request.pattern, request.mapping)),
+                window,
+                cx,
+            );
+            if waveform_supported(next.protocol.id)
+                && !app.open_device_waveform_window(next, window, cx)
+                && let Some(mut popup) = popup
+            {
+                // Binding succeeded; allow retry without restarting capture.
+                popup.binding = next;
+                popup.previous = None;
+                app.protocol_panel.live.popups.insert(next.device_id, popup);
+                choose(app, next, next.protocol.id, window, cx);
+            }
+        }
         Err(_) => {
             if let Some(d) = app.protocol_panel.live.sidebars.get_mut(&b.device_id) {
                 d.failed = true;
@@ -177,6 +314,7 @@ pub(crate) fn protocol_sidebar(
         .sidebars
         .get(&device_id)
         .filter(|d| d.binding == b);
+    let popup = app.protocol_panel.live.popups.contains_key(&device_id);
     let label = wf(app.language, "协议", "Protocol");
     let mut card = stack().child(heading(label)).child(select(
         format!("sidebar-protocol-{device_id}"),
@@ -185,6 +323,7 @@ pub(crate) fn protocol_sidebar(
         draft.map(|d| d.id),
         protocol_choices(app)
             .into_iter()
+            .filter(|(id, _)| !popup || waveform_supported(id))
             .map(|(id, name)| (id, name.to_owned()))
             .collect(),
         move |app, id, w, cx| choose(app, b, id, w, cx),
@@ -209,7 +348,8 @@ pub(crate) fn protocol_sidebar(
     }
     let capture = app.service.protocol_csv_status(b);
     let idle = capture.as_ref().is_none_or(|status| status.finished);
-    if !idle && draft.is_some() {
+    let reuse = draft.is_some_and(|d| unchanged(app, b, d, cx));
+    if !idle && draft.is_some() && !reuse {
         card = card.child(
             regular_button(Button::new(("sidebar-stop-csv", device_id)))
                 .label(wf(app.language, "停止录制", "Stop recording"))
@@ -226,8 +366,8 @@ pub(crate) fn protocol_sidebar(
                 })),
         );
     }
-    let enabled = idle
-        && draft.is_some()
+    let enabled = (draft.is_some() && (idle || reuse)
+        || !popup && draft.is_none() && waveform_supported(b.protocol.id))
         && (b.transport != janus_services::TransportType::BleNative || paths.is_some());
     if draft.is_some_and(|d| d.failed) {
         card = card.child(div().text_color(rgb(t.danger)).child(wf(
@@ -236,13 +376,23 @@ pub(crate) fn protocol_sidebar(
             "Failed",
         )));
     }
+    let draft_id = draft.map(|d| d.pattern.entity_id());
     card.child(
         regular_button(Button::new(("sidebar-apply", device_id)))
             .primary()
-            .label(wf(app.language, "应用绑定", "Apply"))
+            .label(if popup {
+                wf(app.language, "保存", "Save")
+            } else {
+                wf(app.language, "应用绑定", "Apply")
+            })
             .disabled(!enabled)
             .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
-                apply(app, b, w, cx)
+                let e = &app.protocol_panel.live;
+                if popup == e.popups.contains_key(&device_id)
+                    && draft_id == e.sidebars.get(&device_id).map(|d| d.pattern.entity_id())
+                {
+                    apply(app, b, w, cx)
+                }
             })),
     )
 }
@@ -287,6 +437,26 @@ impl JanusApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_numeric_protocols_offer_the_waveform_shortcut() {
+        for id in ["raw", "rpc"] {
+            assert!(!waveform_supported(id));
+        }
+        for id in [
+            "gh-rpc",
+            "gh-uprotocol",
+            "wave-text",
+            "wave-regex",
+            "wave-binary",
+            "justfloat",
+            "plain-text",
+            "line-delimited",
+            "line-regex",
+            "json-lines",
+        ] {
+            assert!(waveform_supported(id), "{id}");
+        }
+    }
     #[test]
     fn sidebar_binding_is_scoped_and_rejects_stale_or_invalid_requests() {
         let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();

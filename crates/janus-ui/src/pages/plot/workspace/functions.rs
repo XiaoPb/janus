@@ -301,20 +301,42 @@ impl PlotWorkspace {
     }
 }
 impl JanusApp {
-    fn open_functions(&mut self, b: StreamBinding, desired: Option<&GhGroup>, cx: &mut Cx<'_>) {
-        if !self.binding_open(b) {
-            return;
-        }
-        let Ok(groups) = self.service.gh_groups(b) else {
-            return;
+    pub(super) fn attach_wave_function(
+        &mut self,
+        g: GhGroup,
+        device: &str,
+        reuse: Option<usize>,
+    ) -> Option<usize> {
+        let w = &mut self.plot_workspace;
+        let id = if let Some(id) = w.function_id(&g) {
+            id
+        } else {
+            let batch = self.service.gh_records(&g, 0).ok()?;
+            if let Some(id) = reuse {
+                if w.functions.len() >= MAX_TABS {
+                    return None;
+                }
+                w.functions
+                    .insert(id, FunctionTab::create(g, batch, w.defaults)?);
+                id
+            } else {
+                w.add_function(g, batch)?
+            }
         };
-        let groups = groups
+        w.functions.get_mut(&id)?.device_name = device.into();
+        Some(id)
+    }
+    #[cfg(any(test, debug_assertions))]
+    fn open_functions(&mut self, b: StreamBinding, desired: Option<&GhGroup>, cx: &mut Cx<'_>) {
+        let groups = self
+            .service
+            .gh_groups(b)
+            .unwrap_or_default()
             .into_iter()
-            .filter(|g| desired.is_none_or(|v| same(v, g)))
+            .filter(|g| desired.is_none_or(|want| same(g, want)))
             .collect();
         self.open_plot_groups(b, groups, cx);
     }
-
     pub(super) fn open_plot_groups(
         &mut self,
         b: StreamBinding,
@@ -412,8 +434,8 @@ impl JanusApp {
                     .label(label)
                     .disabled(blocked)
                     .tooltip(g.columns().join(" · "))
-                    .on_click(pane::listen(cx, move |app, _, _, cx| {
-                        app.open_functions(g.binding, Some(&g), cx);
+                    .on_click(pane::listen(cx, move |app, _, window, cx| {
+                        app.open_device_wave_window(g.binding, Some(&g), window, cx);
                         cx.notify();
                     })),
             );
@@ -439,8 +461,8 @@ impl JanusApp {
                     } else {
                         "打开全部功能"
                     })
-                    .on_click(pane::listen(cx, move |app, _, _, cx| {
-                        app.open_functions(b, None, cx);
+                    .on_click(pane::listen(cx, move |app, _, window, cx| {
+                        app.open_device_waveform_window(b, window, cx);
                         cx.notify();
                     })),
             );
@@ -467,8 +489,8 @@ impl JanusApp {
                     .disabled(blocked)
                     .label(label)
                     .tooltip(tooltip)
-                    .on_click(pane::listen(cx, move |app, _, _, cx| {
-                        app.open_functions(b, Some(&g), cx);
+                    .on_click(pane::listen(cx, move |app, _, window, cx| {
+                        app.open_device_wave_window(b, Some(&g), window, cx);
                         cx.notify();
                     })),
             );
