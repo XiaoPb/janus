@@ -22,6 +22,12 @@ fn action(request: wire::Request) -> Call {
         wire::RequestBody::ChartSummary => Call::Summary,
         wire::RequestBody::ChartStatistics => Call::Statistics,
         wire::RequestBody::ChartPause { expected_revision } => Call::Pause { expected_revision },
+        wire::RequestBody::FactoryOfflineOpen
+        | wire::RequestBody::FactoryOfflineRun
+        | wire::RequestBody::FactoryOfflineReport
+        | wire::RequestBody::FactoryOfflineCancel => {
+            panic!("factory request on chart-only fixture")
+        }
     }
 }
 

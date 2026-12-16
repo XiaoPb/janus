@@ -4,6 +4,10 @@ mod baud;
 const RESULT_TEXT: f32 = 15.;
 mod catalog;
 mod factory;
+#[cfg(all(windows, feature = "mcp-local-dev"))]
+pub(crate) fn mcp_synthetic_factory() -> Option<janus_services::factory::Rehearsal> {
+    factory::mcp_synthetic_factory()
+}
 mod jobs;
 mod labels;
 mod local;

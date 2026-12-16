@@ -191,6 +191,12 @@ impl Workspace {
     }
 }
 
+#[cfg(all(windows, feature = "mcp-local-dev"))]
+pub(super) fn mcp_synthetic_factory() -> Option<Rehearsal> {
+    let (plan, fixture) = bundled();
+    Rehearsal::new(plan, fixture).ok()
+}
+
 fn bundled() -> (Plan, Fixture) {
     let identity = Identity {
         model: Model::Gh3220,

@@ -67,6 +67,85 @@ fn row(action: impl IntoElement) -> Div {
         .child(action)
 }
 
+fn factory_controls(state: &Desktop, en: bool, cx: &mut Context<JanusApp>) -> Div {
+    use janus_core::mcp_bridge::FactoryPhase;
+    let l = |cn, english| super::word(en, cn, english);
+    let generation = state.generation();
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .gap(px(space::SM))
+        .child(l("离线产测演练", "Offline Factory Rehearsal"));
+    if let Some(status) = state.factory_status() {
+        let caption = match status.phase() {
+            FactoryPhase::NotOpen => l("未打开", "Not Open"),
+            FactoryPhase::Ready => l("就绪", "Ready"),
+            FactoryPhase::Running => l("运行中", "Running"),
+            FactoryPhase::AwaitingEnvironment => {
+                l("等待环境确认", "Awaiting Environment Confirmation")
+            }
+            FactoryPhase::Pass => l("通过", "Pass"),
+            FactoryPhase::Fail => l("不通过", "Fail"),
+            FactoryPhase::Error => l("错误", "Error"),
+            FactoryPhase::Cancelled => l("已取消", "Cancelled"),
+        };
+        body = body.child(if status.total() == 0 {
+            caption.to_string()
+        } else {
+            format!("{} · {}/{}", caption, status.completed(), status.total())
+        });
+        if status.phase() == FactoryPhase::AwaitingEnvironment {
+            body = body.child(row(regular_button(Button::new("mcp-factory-environment"))
+                .label(l("确认环境切换", "Confirm Environment Change"))
+                .primary()
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    if window.is_window_active()
+                        && app.route == Route::Settings
+                        && app.preferences.mcp_storage_visible()
+                    {
+                        app.preferences
+                            .mcp_local
+                            .confirm_factory_environment(generation, Instant::now());
+                        cx.notify();
+                    }
+                }))));
+        }
+    }
+    if let Some(ticket) = state.factory_pending() {
+        let choice = |id, label, allow| {
+            regular_button(Button::new(id))
+                .label(label)
+                .when(allow, |button| button.primary())
+                .when(!allow, |button| button.outline())
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    if window.is_window_active()
+                        && app.route == Route::Settings
+                        && app.preferences.mcp_storage_visible()
+                    {
+                        app.preferences.mcp_local.respond_factory(
+                            generation,
+                            ticket,
+                            allow,
+                            Instant::now(),
+                        );
+                        cx.notify();
+                    }
+                }))
+        };
+        body = body.child(row(div()
+            .flex()
+            .gap(px(space::SM))
+            .flex_wrap()
+            .child(choice("mcp-factory-deny", l("拒绝", "Deny"), false))
+            .child(choice(
+                "mcp-factory-approve",
+                l("允许运行合成演练", "Approve Synthetic Rehearsal"),
+                true,
+            ))));
+    }
+    body
+}
+
 pub(in crate::pages::settings) fn panel(
     t: &Tokens,
     state: &Desktop,
@@ -76,36 +155,51 @@ pub(in crate::pages::settings) fn panel(
     let l = |cn, english| super::word(en, cn, english);
     let generation = state.generation();
     let phase = state.phase();
+    let factory_scope = state.factory_scope();
     let mut body = div().flex().flex_col().gap(px(space::SM));
     match phase {
         Phase::Idle | Phase::Failed => {
             let selected = state.selected();
             let selected_trace = state.selected_trace();
             body = body.child(crate::pages::choice::choice(
-                "mcp-local-view",
-                l("波形", "Waveform"),
-                selected,
-                state.candidates().to_vec(),
-                |app, target| app.preferences.mcp_local.select(target),
+                "mcp-local-scope",
+                l("共享范围", "Sharing Scope"),
+                Some(factory_scope),
+                vec![
+                    (false, l("波形", "Waveform").into()),
+                    (true, l("离线产测演练", "Offline Factory Rehearsal").into()),
+                ],
+                |app, factory| app.preferences.mcp_local.select_factory_scope(factory),
                 cx,
             ));
-            if let Some(target) = selected {
-                let choices = std::iter::once((None, l("不共享统计", "No Statistics").to_string()))
-                    .chain(
-                        state
-                            .traces()
-                            .iter()
-                            .map(|(trace, label)| (Some(*trace), label.clone())),
-                    )
-                    .collect();
+            if !factory_scope {
                 body = body.child(crate::pages::choice::choice(
-                    "mcp-local-statistics-trace",
-                    l("冻结视口统计", "Frozen Viewport Statistics"),
-                    Some(state.selected_trace()),
-                    choices,
-                    move |app, trace| app.preferences.mcp_local.select_trace(target, trace),
+                    "mcp-local-view",
+                    l("波形", "Waveform"),
+                    selected,
+                    state.candidates().to_vec(),
+                    |app, target| app.preferences.mcp_local.select(target),
                     cx,
                 ));
+                if let Some(target) = selected {
+                    let choices =
+                        std::iter::once((None, l("不共享统计", "No Statistics").to_string()))
+                            .chain(
+                                state
+                                    .traces()
+                                    .iter()
+                                    .map(|(trace, label)| (Some(*trace), label.clone())),
+                            )
+                            .collect();
+                    body = body.child(crate::pages::choice::choice(
+                        "mcp-local-statistics-trace",
+                        l("冻结视口统计", "Frozen Viewport Statistics"),
+                        Some(state.selected_trace()),
+                        choices,
+                        move |app, trace| app.preferences.mcp_local.select_trace(target, trace),
+                        cx,
+                    ));
+                }
             }
             if phase == Phase::Failed {
                 body = body.child(
@@ -117,13 +211,20 @@ pub(in crate::pages::settings) fn panel(
             body = body.child(row(regular_button(Button::new("mcp-local-start"))
                 .label(l("开始配对", "Start Pairing"))
                 .primary()
-                .disabled(selected.is_none())
+                .disabled(!factory_scope && selected.is_none())
                 .on_click(cx.listener(move |app, _, window, cx| {
                     if window.is_window_active()
-                        && app.preferences.mcp_local.selected_trace() == selected_trace
-                        && let Some(target) = selected
+                        && app.route == Route::Settings
+                        && app.preferences.mcp_storage_visible()
+                        && app.preferences.mcp_local.factory_scope() == factory_scope
+                        && (factory_scope
+                            || app.preferences.mcp_local.selected_trace() == selected_trace)
                     {
-                        app.start_local_mcp(target);
+                        if factory_scope {
+                            app.preferences.mcp_local.start_factory(Instant::now());
+                        } else if let Some(target) = selected {
+                            app.start_local_mcp(target);
+                        }
                         cx.notify();
                     }
                 }))));
@@ -152,17 +253,23 @@ pub(in crate::pages::settings) fn panel(
         }
         Phase::Confirm => {
             body = body.child(l("Janus MCP 配对请求", "Janus MCP pairing request"));
-            if let Some((_, name)) = state
+            if factory_scope {
+                body = body.child(l(
+                    "离线产测演练 · 允许取消本次演练",
+                    "Offline Factory Rehearsal · Allow Cancelling This Rehearsal",
+                ));
+            } else if let Some((_, name)) = state
                 .candidates()
                 .iter()
                 .find(|(target, _)| Some(*target) == state.selected())
             {
                 body = body.child(div().truncate().child(name.clone()));
             }
-            if let Some((_, name)) = state
-                .traces()
-                .iter()
-                .find(|(trace, _)| Some(*trace) == state.selected_trace())
+            if !factory_scope
+                && let Some((_, name)) = state
+                    .traces()
+                    .iter()
+                    .find(|(trace, _)| Some(*trace) == state.selected_trace())
             {
                 body = body.child(div().truncate().child(format!(
                     "{}: {}",
@@ -185,7 +292,9 @@ pub(in crate::pages::settings) fn panel(
         }
         Phase::Connected => {
             body = body.child(l("已连接", "Connected"));
-            if let Some((_, name)) = state
+            if factory_scope {
+                body = body.child(factory_controls(state, en, cx));
+            } else if let Some((_, name)) = state
                 .candidates()
                 .iter()
                 .find(|(target, _)| Some(*target) == state.selected())

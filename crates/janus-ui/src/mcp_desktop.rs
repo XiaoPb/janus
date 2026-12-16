@@ -2,6 +2,7 @@
 //! independent. This module never asks AppService to write to a device.
 use crate::{
     JanusApp, Route,
+    mcp_factory::{Factory, RunTicket},
     mcp_live::{
         Call, HostEpoch, Reducer, Rejected, Reply, Target, Ticket, Trace, View, ViewTransport,
     },
@@ -103,12 +104,13 @@ enum Event {
     Paired(Connection),
     Ready,
     Action(Call),
+    FactoryAction(FactoryCall),
     Closed,
 }
 
 enum Directive {
     Pair,
-    Grant(wire::ChartRoster),
+    Grant(wire::GrantRoster),
     Answer(wire::ReplyBody),
 }
 
@@ -270,11 +272,25 @@ fn emit(events: &SyncSender<Event>, event: Event) -> io::Result<()> {
     events.try_send(event).map_err(|_| denied())
 }
 
-fn local_call(body: wire::RequestBody) -> Call {
+#[derive(Clone, Copy)]
+enum FactoryCall {
+    Open,
+    Run,
+    Report,
+    Cancel,
+}
+
+fn request_event(body: wire::RequestBody) -> Event {
     match body {
-        wire::RequestBody::ChartSummary => Call::Summary,
-        wire::RequestBody::ChartStatistics => Call::Statistics,
-        wire::RequestBody::ChartPause { expected_revision } => Call::Pause { expected_revision },
+        wire::RequestBody::FactoryOfflineOpen => Event::FactoryAction(FactoryCall::Open),
+        wire::RequestBody::FactoryOfflineRun => Event::FactoryAction(FactoryCall::Run),
+        wire::RequestBody::FactoryOfflineReport => Event::FactoryAction(FactoryCall::Report),
+        wire::RequestBody::FactoryOfflineCancel => Event::FactoryAction(FactoryCall::Cancel),
+        wire::RequestBody::ChartSummary => Event::Action(Call::Summary),
+        wire::RequestBody::ChartStatistics => Event::Action(Call::Statistics),
+        wire::RequestBody::ChartPause { expected_revision } => {
+            Event::Action(Call::Pause { expected_revision })
+        }
     }
 }
 
@@ -351,7 +367,7 @@ async fn worker(
     let grant_end = Instant::now() + GRANT_TTL;
     loop {
         let request = cancellable(pipe.receive_request(grant_end), stop).await?;
-        emit(events, Event::Action(local_call(request.body)))?;
+        emit(events, request_event(request.body))?;
         let reply_by = grant_end.min(Instant::now() + PAUSE_DECISION + REPLY_TTL);
         let Directive::Answer(body) =
             cancellable(next(commands, reply_by, Some(&connection)), stop).await?
@@ -413,6 +429,9 @@ impl Task {
 #[derive(Default)]
 pub(crate) struct Desktop {
     enabled: bool,
+    factory_scope: bool,
+    factory: Factory,
+    factory_until: Option<Instant>,
     candidates: Vec<(Target, String)>,
     selected: Option<Target>,
     traces: Vec<(Trace, String)>,
@@ -450,6 +469,27 @@ impl Desktop {
     pub(crate) fn candidates(&self) -> &[(Target, String)] {
         &self.candidates
     }
+    pub(crate) fn factory_scope(&self) -> bool {
+        self.factory_scope
+    }
+
+    pub(crate) fn select_factory_scope(&mut self, selected: bool) {
+        if self.enabled && self.task.is_none() {
+            self.factory_scope = selected;
+            self.phase = Phase::Idle;
+        }
+    }
+
+    pub(crate) fn factory_status(&self) -> Option<wire::FactoryOfflineStatus> {
+        (self.factory_scope && self.phase == Phase::Connected)
+            .then(|| self.factory.status())
+            .flatten()
+    }
+
+    pub(crate) fn factory_pending(&self) -> Option<RunTicket> {
+        self.factory.pending().map(|(ticket, _)| ticket)
+    }
+
     pub(crate) fn selected(&self) -> Option<Target> {
         self.selected
     }
@@ -527,6 +567,8 @@ impl Desktop {
 
     fn close(&mut self, next: Phase) {
         self.permit.revoke();
+        self.factory.retire(Instant::now());
+        self.factory_until = None;
         self.task = None;
         self.phase = next;
         self.published_target = None;
@@ -555,6 +597,7 @@ impl Desktop {
 
     pub(crate) fn start(&mut self, expected: Target, now: Instant, view: &impl View) {
         if !self.enabled
+            || self.factory_scope
             || self.task.is_some()
             || self.selected != Some(expected)
             || view.observe(expected).is_none()
@@ -570,6 +613,21 @@ impl Desktop {
         } else {
             None
         };
+        self.start_task(Some(expected), frozen, now);
+    }
+
+    pub(crate) fn start_factory(&mut self, now: Instant) {
+        if self.enabled && self.factory_scope && self.task.is_none() {
+            self.start_task(None, None, now);
+        }
+    }
+
+    fn start_task(
+        &mut self,
+        target: Option<Target>,
+        frozen: Option<(Trace, wire::ChartStatistics)>,
+        now: Instant,
+    ) {
         let Some(generation) = self.generation.checked_add(1) else {
             self.close(Phase::Failed);
             return;
@@ -578,7 +636,7 @@ impl Desktop {
         match Task::start(now) {
             Ok(task) => {
                 self.task = Some(task);
-                self.published_target = Some(expected);
+                self.published_target = target;
                 self.frozen = frozen;
                 self.time_invitation(now);
                 self.phase = Phase::Starting;
@@ -625,6 +683,69 @@ impl Desktop {
         }
     }
 
+    fn factory_live(&self, now: Instant) -> bool {
+        self.factory_scope
+            && self.phase == Phase::Connected
+            && self.factory_until.is_some_and(|until| now < until)
+            && self.connection.as_ref().is_some_and(Connection::alive)
+    }
+
+    fn factory_action(&mut self, call: FactoryCall, now: Instant) {
+        if !self.factory_live(now) {
+            self.close(Phase::Idle);
+            return;
+        }
+        let status = match call {
+            FactoryCall::Open => self.factory.open(),
+            FactoryCall::Report => self.factory.status(),
+            FactoryCall::Cancel => self.factory.cancel(now),
+            FactoryCall::Run => {
+                if self.factory.request(now).is_some() {
+                    return;
+                }
+                None
+            }
+        };
+        self.send(Directive::Answer(
+            status
+                .map(wire::ReplyBody::FactoryOffline)
+                .unwrap_or(wire::ReplyBody::Refused(wire::Refusal::Stale)),
+        ));
+    }
+
+    pub(crate) fn respond_factory(
+        &mut self,
+        generation: u64,
+        ticket: RunTicket,
+        allow: bool,
+        now: Instant,
+    ) {
+        if generation != self.generation || self.factory_pending() != Some(ticket) {
+            return;
+        }
+        if !self.factory_live(now) {
+            self.close(Phase::Idle);
+            return;
+        }
+        let body = self
+            .factory
+            .decide(ticket, allow, now)
+            .map(wire::ReplyBody::FactoryOffline)
+            .unwrap_or(wire::ReplyBody::Refused(wire::Refusal::Cancelled));
+        self.send(Directive::Answer(body));
+    }
+
+    pub(crate) fn confirm_factory_environment(&mut self, generation: u64, now: Instant) {
+        if generation != self.generation || !self.factory.waiting_for_environment() {
+            return;
+        }
+        if !self.factory_live(now) {
+            self.close(Phase::Idle);
+            return;
+        }
+        let _ = self.factory.confirm_environment(now);
+    }
+
     fn elapsed(&self, now: Instant) -> Duration {
         self.clock_origin
             .and_then(|start| now.checked_duration_since(start))
@@ -639,6 +760,7 @@ impl Desktop {
         view: &mut impl View,
     ) -> bool {
         let old = (self.phase, self.selected, self.waiting(), self.reveal_until);
+        let old_factory = (self.factory_status(), self.factory_pending());
         let candidates_changed = self.candidates != candidates;
         self.candidates = candidates;
         if let Some(selected) = self.selected
@@ -654,7 +776,22 @@ impl Desktop {
         if !settings_visible || self.reveal_until.is_some_and(|until| now >= until) {
             self.hide();
         }
-        if self.task.is_some() {
+        if self.task.is_some() && self.factory_scope {
+            if !settings_visible
+                || (self.phase == Phase::Connected && !self.factory_live(now))
+                || (self.phase != Phase::Connected
+                    && self.invite_by.is_none_or(|until| now >= until))
+            {
+                self.close(Phase::Idle);
+            } else if self.phase == Phase::Connected {
+                if let Some((ticket, until)) = self.factory.pending()
+                    && now >= until
+                {
+                    self.respond_factory(self.generation, ticket, false, now);
+                }
+                self.factory.tick(now);
+            }
+        } else if self.task.is_some() {
             let elapsed = self.elapsed(now);
             if self
                 .published_target
@@ -691,6 +828,12 @@ impl Desktop {
                 Ok(Event::Paired(connection))
                     if self.phase == Phase::Pairing && settings_visible && connection.alive() =>
                 {
+                    if self.factory_scope {
+                        self.factory_until = Some(now + GRANT_TTL);
+                        self.connection = Some(connection);
+                        self.send(Directive::Grant(wire::GrantRoster::FactoryOffline));
+                        continue;
+                    }
                     let elapsed = self.elapsed(now);
                     let permit =
                         self.published_target
@@ -701,9 +844,9 @@ impl Desktop {
                     if let Ok(epoch) = permit {
                         self.epoch = Some(epoch);
                         self.connection = Some(connection);
-                        self.send(Directive::Grant(wire::ChartRoster::with_statistics(
-                            self.frozen.is_some(),
-                        )));
+                        self.send(Directive::Grant(
+                            wire::ChartRoster::with_statistics(self.frozen.is_some()).into(),
+                        ));
                     } else {
                         self.close(Phase::Idle);
                     }
@@ -711,12 +854,19 @@ impl Desktop {
                 Ok(Event::Ready)
                     if self.phase == Phase::Pairing
                         && settings_visible
-                        && self.epoch.is_some()
+                        && (self.epoch.is_some() || self.factory_until.is_some())
                         && self.connection.as_ref().is_some_and(Connection::alive) =>
                 {
                     self.phase = Phase::Connected;
                 }
-                Ok(Event::Action(call)) if self.phase == Phase::Connected => {
+                Ok(Event::FactoryAction(call))
+                    if self.phase == Phase::Connected && self.factory_scope && settings_visible =>
+                {
+                    self.factory_action(call, now);
+                }
+                Ok(Event::Action(call))
+                    if self.phase == Phase::Connected && !self.factory_scope =>
+                {
                     let elapsed = self.elapsed(now);
                     let result = if matches!(call, Call::Pause { .. }) && !settings_visible {
                         Err(Rejected::InvalidTicket)
@@ -741,7 +891,9 @@ impl Desktop {
                 _ => self.close(Phase::Failed),
             }
         }
-        candidates_changed || old != (self.phase, self.selected, self.waiting(), self.reveal_until)
+        candidates_changed
+            || old != (self.phase, self.selected, self.waiting(), self.reveal_until)
+            || old_factory != (self.factory_status(), self.factory_pending())
     }
 }
 
@@ -949,6 +1101,42 @@ mod tests {
     }
 
     #[test]
+    fn factory_run_approval_cannot_override_revoked_or_closed_scope() {
+        let now = Instant::now();
+        let (task, events, decisions, stopped) = channel(now);
+        let alive = Arc::new(AtomicBool::new(true));
+        let mut desktop = Desktop {
+            enabled: true,
+            factory_scope: true,
+            phase: Phase::Connected,
+            generation: 8,
+            factory_until: Some(now + GRANT_TTL),
+            task: Some(task),
+            connection: Some(Connection::Fixture(alive.clone())),
+            ..Desktop::default()
+        };
+        let target = crate::mcp_live::tests::target(1, 2, 3);
+        let mut chart_view = crate::pages::plot::PlotWorkspace::private_mcp_fixture_view(target);
+        assert!(desktop.factory.open().is_some());
+        events.send(Event::FactoryAction(FactoryCall::Run)).unwrap();
+        desktop.poll(Vec::new(), true, now, &mut chart_view);
+        let ticket = desktop.factory_pending().unwrap();
+        desktop.respond_factory(7, ticket, true, now);
+        assert_eq!(desktop.factory_pending(), Some(ticket));
+        assert!(decisions.try_recv().is_err());
+        alive.store(false, Ordering::Release);
+        desktop.respond_factory(8, ticket, true, now);
+        assert_eq!(desktop.phase(), Phase::Idle);
+        assert!(desktop.factory_pending().is_none());
+        assert_eq!(
+            desktop.factory.status().unwrap().phase(),
+            wire::FactoryPhase::NotOpen
+        );
+        assert!(stopped.load(Ordering::Acquire));
+        assert!(!chart_view.observe(target).unwrap().paused);
+    }
+
+    #[test]
     fn fresh_pair_after_revoke_uses_the_existing_lifetime_clock() {
         let now = Instant::now();
         let target = crate::mcp_live::tests::target(1, 2, 3);
@@ -1121,9 +1309,7 @@ mod tests {
                     desktop.time_invitation(now);
                     desktop.epoch =
                         Some(desktop.permit.issue(target, Duration::ZERO, &view).unwrap());
-                    events
-                        .send(Event::Action(local_call(incoming.body)))
-                        .unwrap();
+                    events.send(request_event(incoming.body)).unwrap();
                     desktop.poll(choices, true, Instant::now(), &mut view);
                     let shown = desktop
                         .waiting()
@@ -1209,6 +1395,9 @@ mod assembled_fixture {
 
     const ARTIFACT: &str = "JANUS_MCP_OWNED_ADAPTER_ARTIFACT";
     const ENTRY: &str = "mcp_desktop::assembled_fixture::desktop_fixture_entry";
+    const FACTORY_ENTRY: &str = "mcp_desktop::assembled_fixture::desktop_factory_fixture_entry";
+    const FACTORY_CANCEL_ENTRY: &str =
+        "mcp_desktop::assembled_fixture::desktop_factory_cancel_entry";
     const WINDOWLESS: u32 = 0x0800_0000;
     const PROTOCOL: &str = "2026-07-28";
     const MAX_MCP_LINE: usize = 65_536;
@@ -1258,6 +1447,22 @@ mod assembled_fixture {
     #[test]
     #[ignore = "requires the explicitly assembled harness-free Windows MCP adapter"]
     fn assembled_live_mcp_owned_stdio() -> io::Result<()> {
+        assemble(ENTRY)
+    }
+
+    #[test]
+    #[ignore = "requires the explicitly assembled harness-free Windows MCP adapter"]
+    fn assembled_offline_factory_owned_stdio() -> io::Result<()> {
+        assemble(FACTORY_ENTRY)
+    }
+
+    #[test]
+    #[ignore = "requires the explicitly assembled harness-free Windows MCP adapter"]
+    fn assembled_offline_factory_cancel_owned_stdio() -> io::Result<()> {
+        assemble(FACTORY_CANCEL_ENTRY)
+    }
+
+    fn assemble(entry: &str) -> io::Result<()> {
         let raw_target = Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
             .nth(2)
@@ -1285,7 +1490,7 @@ mod assembled_fixture {
         std::fs::copy(source, temp.path().join("janus-mcp.exe"))?;
         let mut process = OwnedChild(
             child(&desktop)?
-                .args(["--exact", ENTRY, "--nocapture"])
+                .args(["--exact", entry, "--nocapture"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::piped())
@@ -1521,6 +1726,212 @@ mod assembled_fixture {
                 && reason.is_none_or(|code| payload["structuredContent"]["code"] == code),
             "refusal missing or leaks chart state",
         )
+    }
+
+    #[test]
+    fn desktop_factory_fixture_entry() -> io::Result<()> {
+        factory_fixture(FACTORY_ENTRY, false)
+    }
+
+    #[test]
+    fn desktop_factory_cancel_entry() -> io::Result<()> {
+        factory_fixture(FACTORY_CANCEL_ENTRY, true)
+    }
+
+    fn factory_fixture(entry: &str, cancel: bool) -> io::Result<()> {
+        if std::env::args()
+            .skip(1)
+            .ne(["--exact", entry, "--nocapture"])
+        {
+            return Ok(());
+        }
+        let exe = std::env::current_exe()?;
+        require(
+            exe.file_name() == Some(std::ffi::OsStr::new("janus-ui.exe")),
+            "wrong desktop fixture name",
+        )?;
+        let target = crate::mcp_live::tests::target(31, 32, 33);
+        let view = crate::pages::plot::PlotWorkspace::private_mcp_fixture_view(target);
+        let mut world = FixtureWorld {
+            target,
+            view,
+            desktop: Desktop::default(),
+        };
+        world.desktop.enable(true);
+        world.desktop.select_factory_scope(true);
+        world.desktop.start_factory(Instant::now());
+        staged(world.phase(Phase::Invite), "waiting for factory listener")?;
+        let invitation = &world.desktop.task.as_ref().ok_or_else(denied)?.host;
+        let mut client = Client::open(&exe.with_file_name("janus-mcp.exe"), invitation)?;
+        staged(world.phase(Phase::Confirm), "waiting for factory pairing")?;
+        client.send(1, "tools/list", json!({}))?;
+        let before = world.response(&client, 1)?;
+        require(
+            before["result"]["tools"].as_array().is_some_and(|list| {
+                list.iter().all(|tool| {
+                    tool["name"]
+                        .as_str()
+                        .is_some_and(|name| !name.starts_with("factory_"))
+                })
+            }),
+            "factory roster visible before consent",
+        )?;
+        let generation = world.desktop.generation();
+        world.desktop.confirm(generation);
+        world.phase(Phase::Connected)?;
+        let mut id = 2;
+        tick(|| {
+            client.send(id, "tools/list", json!({}))?;
+            let response = world.response(&client, id)?;
+            id += 1;
+            Ok(response["result"]["tools"].as_array().is_some_and(|list| {
+                let names = list
+                    .iter()
+                    .filter_map(|tool| tool["name"].as_str())
+                    .collect::<Vec<_>>();
+                names
+                    == [
+                        "factory_offline_open",
+                        "factory_offline_run",
+                        "factory_offline_report",
+                        "factory_offline_cancel",
+                    ]
+            }))
+        })?;
+        client.call(id, "chart_summary", json!({}))?;
+        require(
+            world.response(&client, id)?["error"]["code"] == -32602,
+            "factory scope retained chart authority",
+        )?;
+        id += 1;
+        client.call(id, "factory_offline_open", json!({"file":"external.json"}))?;
+        require(
+            world.response(&client, id)?["error"]["code"] == -32602,
+            "factory accepted external files",
+        )?;
+        id += 1;
+        client.call(id, "factory_offline_open", json!({}))?;
+        require(
+            world.response(&client, id)?["result"]["structuredContent"]
+                == json!({
+                    "synthetic":true,"phase":"ready","total":6,"completed":0,"passed":0,"failed":0,"errors":0,"cleanupComplete":false
+                }),
+            "open did not prepare only the built-in fixture",
+        )?;
+        id += 1;
+        client.call(id, "factory_offline_run", json!({}))?;
+        tick(|| {
+            world.poll();
+            Ok(world.desktop.factory_pending().is_some())
+        })?;
+        let ticket = world.desktop.factory_pending().ok_or_else(denied)?;
+        require(
+            world
+                .desktop
+                .factory_status()
+                .is_some_and(|status| status.phase() == wire::FactoryPhase::Ready)
+                && client.responses.try_recv().is_err(),
+            "factory ran before explicit approval",
+        )?;
+        world
+            .desktop
+            .respond_factory(generation, ticket, false, Instant::now());
+        let refused = world.response(&client, id)?;
+        require(
+            refused["result"]["isError"] == true,
+            "local denial did not refuse run",
+        )?;
+        id += 1;
+        client.call(id, "factory_offline_run", json!({}))?;
+        tick(|| {
+            world.poll();
+            Ok(world.desktop.factory_pending().is_some())
+        })?;
+        let current = world.desktop.factory_pending().ok_or_else(denied)?;
+        world
+            .desktop
+            .respond_factory(generation, ticket, true, Instant::now());
+        require(
+            world.desktop.factory_pending() == Some(current),
+            "old approval could start a newer run",
+        )?;
+        world
+            .desktop
+            .respond_factory(generation, current, true, Instant::now());
+        let started = world.response(&client, id)?;
+        require(
+            started["result"]["structuredContent"]["phase"] == "running",
+            "approved synthetic run did not start",
+        )?;
+        id += 1;
+        tick(|| {
+            world.poll();
+            Ok(world
+                .desktop
+                .factory_status()
+                .is_some_and(|status| status.phase() == wire::FactoryPhase::AwaitingEnvironment))
+        })?;
+        client.call(id, "factory_offline_report", json!({}))?;
+        let paused = world.response(&client, id)?;
+        require(
+            paused["result"]["structuredContent"]["phase"] == "awaitingEnvironment",
+            "factory report skipped local environment confirmation",
+        )?;
+        id += 1;
+        client.call(id, "factory_offline_confirm_environment", json!({}))?;
+        require(
+            world.response(&client, id)?["error"]["code"] == -32602,
+            "environment confirmation exposed remotely",
+        )?;
+        id += 1;
+        let (phase, completed) = if cancel {
+            client.call(id, "factory_offline_cancel", json!({}))?;
+            require(
+                world.response(&client, id)?["result"]["structuredContent"]
+                    == json!({
+                        "synthetic":true,"phase":"cancelled","total":6,"completed":5,"passed":5,"failed":0,"errors":0,"cleanupComplete":true
+                    }),
+                "cancel did not clean up the owned run",
+            )?;
+            id += 1;
+            world
+                .desktop
+                .confirm_factory_environment(generation, Instant::now());
+            ("cancelled", 5)
+        } else {
+            world
+                .desktop
+                .confirm_factory_environment(generation, Instant::now());
+            tick(|| {
+                world.poll();
+                Ok(world
+                    .desktop
+                    .factory_status()
+                    .is_some_and(|status| status.phase() == wire::FactoryPhase::Pass))
+            })?;
+            ("pass", 6)
+        };
+        client.call(id, "factory_offline_report", json!({}))?;
+        require(
+            world.response(&client, id)?["result"]["structuredContent"]
+                == json!({
+                    "synthetic":true,"phase":phase,"total":6,"completed":completed,"passed":completed,"failed":0,"errors":0,"cleanupComplete":true
+                }),
+            "factory report disclosed extra fields or omitted terminal cleanup",
+        )?;
+        id += 1;
+        world.check_chart(false, 0)?;
+        world.desktop.stop(generation);
+        client.call(id, "factory_offline_report", json!({}))?;
+        let revoked = world.response(&client, id)?;
+        require(
+            revoked["result"]["structuredContent"]
+                .get("phase")
+                .is_none(),
+            "revoked scope disclosed old factory report",
+        )?;
+        staged(client.finish(), "waiting for factory adapter stdio EOF")?;
+        io::stderr().write_all(PASS)
     }
 
     #[test]

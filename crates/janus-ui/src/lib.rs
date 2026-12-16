@@ -10,6 +10,8 @@ pub mod components;
 mod live_uart;
 #[cfg(all(windows, feature = "mcp-local-dev"))]
 mod mcp_desktop;
+#[cfg(all(windows, feature = "mcp-local-dev"))]
+mod mcp_factory;
 #[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
 mod mcp_live;
 pub mod pages;
