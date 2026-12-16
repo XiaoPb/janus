@@ -10,7 +10,11 @@ use std::{
     ffi::c_void,
     io,
     mem::size_of,
-    os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle},
+    os::windows::{
+        ffi::OsStringExt,
+        io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle},
+    },
+    path::PathBuf,
     ptr,
     time::Instant,
 };
@@ -39,12 +43,19 @@ use windows::{
         System::{
             Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId},
             Threading::{
-                GetCurrentProcess, GetProcessId, OpenProcess, OpenProcessToken,
-                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+                GetCurrentProcess, GetProcessId, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+                WaitForSingleObject,
             },
         },
     },
     core::{PCWSTR, PWSTR},
+};
+
+mod handshake;
+pub use handshake::{
+    AdapterCandidate, AdapterPending, AuthenticatedPipe, HostCandidate, HostPending,
+    connect_candidate,
 };
 
 const PIPE_BUFFER: usize = 1024;
@@ -268,6 +279,28 @@ impl ExpectedPeer {
         Ok(peer)
     }
 
+    fn image_path(&self) -> io::Result<PathBuf> {
+        let mut text = vec![0; 32_768];
+        let mut length = text.len() as u32;
+        // SAFETY: retained process handle and a live writable UTF-16 buffer.
+        unsafe {
+            QueryFullProcessImageNameW(
+                HANDLE(self.process.as_raw_handle()),
+                PROCESS_NAME_WIN32,
+                PWSTR(text.as_mut_ptr()),
+                &mut length,
+            )
+        }
+        .map_err(sys)?;
+        let path = PathBuf::from(std::ffi::OsString::from_wide(
+            text.get(..length as usize).ok_or_else(denied)?,
+        ));
+        if !path.is_absolute() {
+            return Err(denied());
+        }
+        Ok(path)
+    }
+
     fn verify(&self, observed_pid: u32) -> io::Result<()> {
         let process = HANDLE(self.process.as_raw_handle());
         // SAFETY: owned process handle remains open; zero timeout probes process liveness.
@@ -284,7 +317,7 @@ impl ExpectedPeer {
     }
 }
 
-pub struct PrivateServer(NamedPipeServer);
+pub struct PrivateServer(NamedPipeServer, [u8; 16]);
 
 impl PrivateServer {
     pub fn create(locator: [u8; 16]) -> io::Result<Self> {
@@ -324,16 +357,21 @@ impl PrivateServer {
                     ptr::from_mut(&mut attributes).cast(),
                 )
         }?;
-        Ok(Self(server))
+        Ok(Self(server, locator))
     }
 
-    pub async fn accept(self, peer: ExpectedPeer, deadline: Instant) -> io::Result<PrivatePipe> {
+    async fn accept_io(self, deadline: Instant) -> io::Result<PipeIo> {
         check_deadline(deadline)?;
         timeout_at(deadline.into(), self.0.connect())
             .await
             .map_err(|_| expired())??;
+        check_deadline(deadline)?;
+        Ok(PipeIo::Server(self.0))
+    }
+
+    pub async fn accept(self, peer: ExpectedPeer, deadline: Instant) -> io::Result<PrivatePipe> {
         let mut pipe = PrivatePipe {
-            io: Some(PipeIo::Server(self.0)),
+            io: Some(self.accept_io(deadline).await?),
             peer,
         };
         pipe.peer_context()?;
@@ -348,6 +386,16 @@ pub async fn connect(
     deadline: Instant,
 ) -> io::Result<PrivatePipe> {
     check_deadline(deadline)?;
+    let mut pipe = PrivatePipe {
+        io: Some(open_client(locator)?),
+        peer,
+    };
+    pipe.peer_context()?;
+    check_deadline(deadline)?;
+    Ok(pipe)
+}
+
+fn open_client(locator: [u8; 16]) -> io::Result<PipeIo> {
     let name = utf16(&address(locator));
     // SAFETY: name is local, fixed-format and NUL-terminated. No broad GENERIC_WRITE;
     // identification SQOS and no SECURITY_ATTRIBUTES prohibit impersonation as client and inheritance.
@@ -367,13 +415,7 @@ pub async fn connect(
     // exactly once from it. from_raw_handle consumes it even if registration fails.
     let owned = unsafe { OwnedHandle::from_raw_handle(raw.0) };
     let client = unsafe { NamedPipeClient::from_raw_handle(owned.into_raw_handle()) }?;
-    let mut pipe = PrivatePipe {
-        io: Some(PipeIo::Client(client)),
-        peer,
-    };
-    pipe.peer_context()?;
-    check_deadline(deadline)?;
-    Ok(pipe)
+    Ok(PipeIo::Client(client))
 }
 
 enum PipeIo {
@@ -382,7 +424,7 @@ enum PipeIo {
 }
 
 impl PipeIo {
-    fn context(&self, peer: &ExpectedPeer) -> io::Result<PeerContext> {
+    fn remote_ids(&self) -> io::Result<(u32, u32, u32)> {
         let mut observed = 0;
         // SAFETY: each raw handle is borrowed from a live, connected pipe of the matching role.
         let (host, client) = unsafe {
@@ -399,6 +441,11 @@ impl PipeIo {
                 }
             }
         };
+        Ok((host, client, observed))
+    }
+
+    fn context(&self, peer: &ExpectedPeer) -> io::Result<PeerContext> {
+        let (host, client, observed) = self.remote_ids()?;
         peer.verify(observed)?;
         PeerContext::new(host, client, peer.identity.session).map_err(|_| denied())
     }

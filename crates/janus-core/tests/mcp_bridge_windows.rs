@@ -376,3 +376,202 @@ fn same_logon_wrong_owned_process_never_gets_a_channel() -> io::Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn candidate_entry_is_not_a_raw_pipe() {
+    fn host_entry(
+        server: janus_core::mcp_bridge::windows::PrivateServer,
+        deadline: std::time::Instant,
+    ) -> impl std::future::Future<Output = io::Result<janus_core::mcp_bridge::windows::HostCandidate>>
+    {
+        server.accept_candidate(deadline)
+    }
+    let _ = host_entry;
+}
+
+#[test]
+#[ignore = "sealed candidate subprocess, not a standalone test"]
+fn sealed_candidate_child() -> io::Result<()> {
+    use janus_core::mcp_bridge::{pairing::Client, windows::connect_candidate};
+    use std::{io::Read as _, time::Instant};
+    let Some(mode) = std::env::var_os("JANUS_PRIVATE_CANDIDATE_TEST") else {
+        return Ok(());
+    };
+    let mut bootstrap = io::stdin().lock();
+    let mut invite = [0; 32];
+    bootstrap.read_exact(&mut invite)?;
+    test_runtime()?.block_on(async {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(3);
+        let mut client = Client::from_direct_invitation(invite, now).unwrap();
+        let candidate = connect_candidate(&mut client, deadline).await?;
+        let pending = candidate.prove(client, deadline).await?;
+        let channel = pending.confirm_locally(deadline).await;
+        if mode == "deny" {
+            assert!(channel.is_err());
+            return Ok(());
+        }
+        let mut channel = channel?;
+        let reply = channel
+            .round_trip(
+                Request {
+                    id: 81,
+                    body: RequestBody::ChartSummary,
+                },
+                deadline,
+            )
+            .await?;
+        assert_eq!(reply, ReplyBody::Refused(Refusal::Unauthorized));
+        Ok(())
+    })
+}
+
+#[test]
+fn sealed_candidate_requires_both_local_confirmations() -> io::Result<()> {
+    use janus_core::mcp_bridge::{pairing::Host, windows::PrivateServer};
+    use std::{io::Write as _, time::Instant};
+    test_runtime()?.block_on(async {
+        for mode in ["deny", "allow"] {
+            let now = Instant::now();
+            let deadline = now + Duration::from_secs(3);
+            let mut host = Host::new(now).unwrap();
+            let server = PrivateServer::create(host.locator(now).unwrap())?;
+            let mut child = Reap(
+                Command::new(std::env::current_exe()?)
+                    .args([
+                        "--ignored",
+                        "--exact",
+                        "sealed_candidate_child",
+                        "--nocapture",
+                    ])
+                    .env("JANUS_PRIVATE_CANDIDATE_TEST", mode)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .spawn()?,
+            );
+            let mut bootstrap = child.0.stdin.take().unwrap();
+            bootstrap.write_all(host.direct_invitation(now).unwrap())?;
+            drop(bootstrap);
+            let candidate = server.accept_candidate(deadline).await?;
+            let mut pending = candidate.prove(&mut host, deadline).await?;
+            assert_eq!(pending.peer_pid()?, child.0.id());
+            assert_eq!(
+                pending.peer_image_path()?.canonicalize()?,
+                std::env::current_exe()?.canonicalize()?
+            );
+            assert!(host.direct_invitation(Instant::now()).is_err());
+            if mode == "deny" {
+                drop(pending);
+            } else {
+                let mut channel = pending.confirm_locally(deadline).await?;
+                assert_eq!(
+                    channel.receive_request(deadline).await?,
+                    Request {
+                        id: 81,
+                        body: RequestBody::ChartSummary
+                    }
+                );
+                channel
+                    .reply(ReplyBody::Refused(Refusal::Unauthorized), deadline)
+                    .await?;
+                // Keep this process/channel live while the child receives the actual reply.
+                loop {
+                    if let Some(status) = child.0.try_wait()? {
+                        assert!(status.success());
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                continue;
+            }
+            loop {
+                if let Some(status) = child.0.try_wait()? {
+                    assert!(status.success());
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "owned pre-confirmation transport fixture"]
+fn early_chart_child() -> io::Result<()> {
+    use janus_core::mcp_bridge::windows::{ExpectedPeer, connect};
+    use std::{io::Read as _, time::Instant};
+    if std::env::var_os("JANUS_PRIVATE_EARLY_CHART_TEST").is_none() {
+        return Ok(());
+    }
+    let mut bytes = [0; 20];
+    io::stdin().read_exact(&mut bytes)?;
+    test_runtime()?.block_on(async {
+        let peer = ExpectedPeer::open(u32::from_le_bytes(bytes[..4].try_into().unwrap()))?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut pipe = connect(bytes[4..].try_into().unwrap(), peer, deadline).await?;
+        let mut request = Vec::new();
+        write_request(
+            &mut request,
+            Request {
+                id: 1,
+                body: RequestBody::ChartSummary,
+            },
+        )?;
+        pipe.write_all(&request, deadline).await?;
+        let mut response = [0xAA; 1];
+        let error = pipe.read_exact(&mut response, deadline).await.unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(response, [0xAA]);
+        Ok(())
+    })
+}
+
+#[test]
+fn pre_confirmation_chart_frame_yields_no_metadata() -> io::Result<()> {
+    use janus_core::mcp_bridge::{pairing::Host, windows::PrivateServer};
+    use std::{io::Write as _, time::Instant};
+    test_runtime()?.block_on(async {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(3);
+        let mut host = Host::new(now).unwrap();
+        let locator = host.locator(now).unwrap();
+        let server = PrivateServer::create(locator)?;
+        let mut child = Reap(
+            Command::new(std::env::current_exe()?)
+                .args(["--ignored", "--exact", "early_chart_child", "--nocapture"])
+                .env("JANUS_PRIVATE_EARLY_CHART_TEST", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()?,
+        );
+        let mut bootstrap = child.0.stdin.take().unwrap();
+        bootstrap.write_all(&std::process::id().to_le_bytes())?;
+        bootstrap.write_all(&locator)?;
+        drop(bootstrap);
+        let candidate = server.accept_candidate(deadline).await?;
+        let error = candidate
+            .prove(&mut host, deadline)
+            .await
+            .err()
+            .expect("cannot relay pre-confirmation");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        loop {
+            if let Some(status) = child.0.try_wait()? {
+                assert!(status.success());
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Ok(())
+    })
+}
