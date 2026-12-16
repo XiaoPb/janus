@@ -461,6 +461,53 @@ fn sealed_candidate_child() -> io::Result<()> {
             }
             return Ok(());
         }
+        if mode == "factory" || mode == "factory-cross" || mode == "chart-factory-cross" {
+            let roster = channel.receive_roster(deadline).await?;
+            assert_eq!(roster.is_factory(), mode != "chart-factory-cross");
+            if mode != "factory" {
+                let body = if mode == "factory-cross" {
+                    RequestBody::ChartSummary
+                } else {
+                    RequestBody::FactoryOfflineRun
+                };
+                assert!(
+                    channel
+                        .round_trip(Request { id: 91, body }, deadline)
+                        .await
+                        .is_err()
+                );
+                return Ok(());
+            }
+            for (index, (body, phase)) in [
+                (RequestBody::FactoryOfflineOpen, FactoryPhase::Ready),
+                (RequestBody::FactoryOfflineRun, FactoryPhase::Running),
+                (
+                    RequestBody::FactoryOfflineReport,
+                    FactoryPhase::AwaitingEnvironment,
+                ),
+                (RequestBody::FactoryOfflineCancel, FactoryPhase::Cancelled),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let reply = channel
+                    .round_trip(
+                        Request {
+                            id: 91 + index as u32,
+                            body,
+                        },
+                        deadline,
+                    )
+                    .await?;
+                let ReplyBody::FactoryOffline(status) = reply else {
+                    panic!("wrong typed reply");
+                };
+                assert_eq!(status.phase(), phase);
+                assert_eq!(status.total(), 6);
+                assert_eq!(status.cleanup_complete(), phase == FactoryPhase::Cancelled);
+            }
+            return Ok(());
+        }
         if mode == "stats" || mode == "stats-off" {
             let roster = channel.receive_roster(deadline).await?;
             assert_eq!(roster.has_statistics(), mode == "stats");
@@ -508,7 +555,16 @@ fn sealed_candidate_requires_both_local_confirmations() -> io::Result<()> {
     use janus_core::mcp_bridge::{pairing::Host, windows::PrivateServer};
     use std::{io::Write as _, time::Instant};
     test_runtime()?.block_on(async {
-        for mode in ["deny", "allow", "stats", "stats-off", "legacy"] {
+        for mode in [
+            "deny",
+            "allow",
+            "stats",
+            "stats-off",
+            "legacy",
+            "factory",
+            "factory-cross",
+            "chart-factory-cross",
+        ] {
             let now = Instant::now();
             let deadline = now + Duration::from_secs(3);
             let mut host = Host::new(now).unwrap();
@@ -542,6 +598,64 @@ fn sealed_candidate_requires_both_local_confirmations() -> io::Result<()> {
             } else {
                 let mut channel = pending.confirm_locally(deadline).await?;
                 match mode {
+                    "factory" => {
+                        channel
+                            .publish_roster(GrantRoster::FactoryOffline, deadline)
+                            .await?;
+                        for (index, (body, phase, counted)) in [
+                            (RequestBody::FactoryOfflineOpen, FactoryPhase::Ready, 0),
+                            (RequestBody::FactoryOfflineRun, FactoryPhase::Running, 0),
+                            (
+                                RequestBody::FactoryOfflineReport,
+                                FactoryPhase::AwaitingEnvironment,
+                                5,
+                            ),
+                            (
+                                RequestBody::FactoryOfflineCancel,
+                                FactoryPhase::Cancelled,
+                                5,
+                            ),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            assert_eq!(
+                                channel.receive_request(deadline).await?,
+                                Request {
+                                    id: 91 + index as u32,
+                                    body
+                                }
+                            );
+                            channel
+                                .reply(
+                                    ReplyBody::FactoryOffline(
+                                        FactoryOfflineStatus::new(
+                                            phase,
+                                            6,
+                                            counted,
+                                            0,
+                                            0,
+                                            phase == FactoryPhase::Cancelled,
+                                        )
+                                        .unwrap(),
+                                    ),
+                                    deadline,
+                                )
+                                .await?;
+                        }
+                    }
+                    "factory-cross" => {
+                        channel
+                            .publish_roster(GrantRoster::FactoryOffline, deadline)
+                            .await?;
+                        assert!(channel.receive_request(deadline).await.is_err());
+                    }
+                    "chart-factory-cross" => {
+                        channel
+                            .publish_roster(ChartRoster::with_statistics(true), deadline)
+                            .await?;
+                        assert!(channel.receive_request(deadline).await.is_err());
+                    }
                     "legacy" => {
                         assert!(
                             channel

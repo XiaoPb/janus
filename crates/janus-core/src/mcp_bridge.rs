@@ -21,6 +21,10 @@ pub enum RequestBody {
     ChartSummary,
     ChartStatistics,
     ChartPause { expected_revision: u64 },
+    FactoryOfflineOpen,
+    FactoryOfflineRun,
+    FactoryOfflineReport,
+    FactoryOfflineCancel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +104,159 @@ impl ChartRoster {
         self.0
     }
 }
+/// Authenticated native grants are exclusive, not accumulated capabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantRoster {
+    Chart(ChartRoster),
+    FactoryOffline,
+}
+impl From<ChartRoster> for GrantRoster {
+    fn from(value: ChartRoster) -> Self {
+        Self::Chart(value)
+    }
+}
+impl GrantRoster {
+    pub const fn has_statistics(self) -> bool {
+        matches!(self, Self::Chart(chart) if chart.has_statistics())
+    }
+    pub const fn is_factory(self) -> bool {
+        matches!(self, Self::FactoryOffline)
+    }
+    pub const fn allows(self, body: RequestBody) -> bool {
+        match (self, body) {
+            (Self::Chart(_), RequestBody::ChartSummary | RequestBody::ChartPause { .. }) => true,
+            (Self::Chart(chart), RequestBody::ChartStatistics) => chart.has_statistics(),
+            (
+                Self::FactoryOffline,
+                RequestBody::FactoryOfflineOpen
+                | RequestBody::FactoryOfflineRun
+                | RequestBody::FactoryOfflineReport
+                | RequestBody::FactoryOfflineCancel,
+            ) => true,
+            _ => false,
+        }
+    }
+
+    #[cfg(windows)]
+    fn wire(self) -> u8 {
+        match self {
+            Self::Chart(chart) => u8::from(chart.has_statistics()),
+            Self::FactoryOffline => 2,
+        }
+    }
+
+    #[cfg(windows)]
+    fn from_wire(value: u8) -> Option<Self> {
+        match value {
+            0 | 1 => Some(Self::Chart(ChartRoster::with_statistics(value == 1))),
+            2 => Some(Self::FactoryOffline),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FactoryPhase {
+    NotOpen = 0,
+    Ready = 1,
+    Running = 2,
+    AwaitingEnvironment = 3,
+    Pass = 4,
+    Fail = 5,
+    Error = 6,
+    Cancelled = 7,
+}
+
+impl FactoryPhase {
+    fn from_wire(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::NotOpen),
+            1 => Some(Self::Ready),
+            2 => Some(Self::Running),
+            3 => Some(Self::AwaitingEnvironment),
+            4 => Some(Self::Pass),
+            5 => Some(Self::Fail),
+            6 => Some(Self::Error),
+            7 => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+}
+
+/// Coarse status of the single bundled synthetic fixture, never of hardware.
+/// Only measured-step counts; preparation/environment/cleanup are not readings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FactoryOfflineStatus {
+    phase: FactoryPhase,
+    total: u8,
+    passed: u8,
+    failed: u8,
+    errors: u8,
+    cleanup_complete: bool,
+}
+impl FactoryOfflineStatus {
+    pub const BUNDLED_MEASUREMENTS: u8 = 6;
+
+    pub fn new(
+        phase: FactoryPhase,
+        total: u8,
+        passed: u8,
+        failed: u8,
+        errors: u8,
+        cleanup_complete: bool,
+    ) -> Option<Self> {
+        use FactoryPhase::*;
+        let completed = passed.checked_add(failed)?.checked_add(errors)?;
+        if total
+            != if phase == NotOpen {
+                0
+            } else {
+                Self::BUNDLED_MEASUREMENTS
+            }
+            || completed > total
+            || cleanup_complete != matches!(phase, Pass | Fail | Error | Cancelled)
+            || !match phase {
+                NotOpen | Ready => completed == 0,
+                Running | AwaitingEnvironment => completed < total && failed == 0 && errors == 0,
+                Pass => passed == total,
+                Fail => failed > 0 && errors == 0,
+                Error | Cancelled => true,
+            }
+        {
+            return None;
+        }
+        Some(Self {
+            phase,
+            total,
+            passed,
+            failed,
+            errors,
+            cleanup_complete,
+        })
+    }
+    pub fn phase(self) -> FactoryPhase {
+        self.phase
+    }
+    pub fn total(self) -> u8 {
+        self.total
+    }
+    pub fn completed(self) -> u8 {
+        self.passed + self.failed + self.errors
+    }
+    pub fn passed(self) -> u8 {
+        self.passed
+    }
+    pub fn failed(self) -> u8 {
+        self.failed
+    }
+    pub fn errors(self) -> u8 {
+        self.errors
+    }
+    pub fn cleanup_complete(self) -> bool {
+        self.cleanup_complete
+    }
+}
 /// Stable coarse failures, never peer names, policy details or local paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
@@ -114,6 +271,7 @@ pub enum ReplyBody {
     ChartSummary(ChartState),
     ChartStatistics(ChartStatistics),
     ChartPaused(ChartState),
+    FactoryOffline(FactoryOfflineStatus),
     Refused(Refusal),
 }
 
@@ -129,11 +287,12 @@ fn invalid() -> io::Error {
 
 fn body_len(kind: u8) -> Option<usize> {
     match kind {
-        1 | 3 => Some(0),
+        1 | 3..=7 => Some(0),
         2 => Some(8),
         0x81 | 0x82 => Some(10),
         0x83 => Some(1),
         0x84 => Some(28),
+        0x85 => Some(6),
         _ => None,
     }
 }
@@ -193,6 +352,10 @@ pub fn read_request(input: &mut impl Read) -> io::Result<Option<Request>> {
         body: match frame.kind {
             1 => RequestBody::ChartSummary,
             3 => RequestBody::ChartStatistics,
+            4 => RequestBody::FactoryOfflineOpen,
+            5 => RequestBody::FactoryOfflineRun,
+            6 => RequestBody::FactoryOfflineReport,
+            7 => RequestBody::FactoryOfflineCancel,
             _ => RequestBody::ChartPause {
                 expected_revision: u64::from_le_bytes(frame.body[..8].try_into().unwrap()),
             },
@@ -204,6 +367,10 @@ pub fn write_request(out: &mut impl Write, request: Request) -> io::Result<()> {
     match request.body {
         RequestBody::ChartSummary => write_frame(out, 1, request.id, &[]),
         RequestBody::ChartStatistics => write_frame(out, 3, request.id, &[]),
+        RequestBody::FactoryOfflineOpen => write_frame(out, 4, request.id, &[]),
+        RequestBody::FactoryOfflineRun => write_frame(out, 5, request.id, &[]),
+        RequestBody::FactoryOfflineReport => write_frame(out, 6, request.id, &[]),
+        RequestBody::FactoryOfflineCancel => write_frame(out, 7, request.id, &[]),
         RequestBody::ChartPause { expected_revision } => {
             write_frame(out, 2, request.id, &expected_revision.to_le_bytes())
         }
@@ -250,6 +417,21 @@ pub fn read_reply(input: &mut impl Read) -> io::Result<Option<Reply>> {
             )
             .ok_or_else(invalid)?,
         ),
+        0x85 => ReplyBody::FactoryOffline(
+            FactoryOfflineStatus::new(
+                FactoryPhase::from_wire(frame.body[0]).ok_or_else(invalid)?,
+                frame.body[1],
+                frame.body[2],
+                frame.body[3],
+                frame.body[4],
+                match frame.body[5] {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(invalid()),
+                },
+            )
+            .ok_or_else(invalid)?,
+        ),
         0x83 => ReplyBody::Refused(match frame.body[0] {
             1 => Refusal::Unauthorized,
             2 => Refusal::Stale,
@@ -287,6 +469,19 @@ pub fn write_reply(out: &mut impl Write, reply: Reply) -> io::Result<()> {
             body[20..].copy_from_slice(&stats.mean.to_le_bytes());
             write_frame(out, 0x84, reply.id, &body)
         }
+        ReplyBody::FactoryOffline(status) => write_frame(
+            out,
+            0x85,
+            reply.id,
+            &[
+                status.phase as u8,
+                status.total,
+                status.passed,
+                status.failed,
+                status.errors,
+                u8::from(status.cleanup_complete),
+            ],
+        ),
         ReplyBody::Refused(reason) => write_frame(
             out,
             0x83,
@@ -370,6 +565,35 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn factory_wire_rejects_inconsistent_status_and_scope() -> io::Result<()> {
+        use FactoryPhase::*;
+        assert!(FactoryOfflineStatus::new(Pass, 6, 5, 0, 0, true).is_none());
+        assert!(FactoryOfflineStatus::new(Cancelled, 6, 5, 0, 0, false).is_none());
+        assert!(FactoryOfflineStatus::new(Ready, 6, 0, 1, 0, false).is_none());
+        assert!(FactoryOfflineStatus::new(Error, 6, 3, 4, 0, true).is_none());
+        assert!(FactoryOfflineStatus::new(NotOpen, 6, 0, 0, 0, false).is_none());
+        let valid = FactoryOfflineStatus::new(Cancelled, 6, 5, 0, 0, true).unwrap();
+        let reply = Reply {
+            id: 8,
+            body: ReplyBody::FactoryOffline(valid),
+        };
+        let mut frame = Vec::new();
+        write_reply(&mut frame, reply)?;
+        assert_eq!(read_reply(&mut &frame[..])?, Some(reply));
+        frame[HEADER + 5] = 2;
+        assert_eq!(
+            read_reply(&mut &frame[..]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(GrantRoster::FactoryOffline.allows(RequestBody::FactoryOfflineReport));
+        assert!(!GrantRoster::FactoryOffline.allows(RequestBody::ChartSummary));
+        assert!(
+            !GrantRoster::Chart(ChartRoster::with_statistics(true))
+                .allows(RequestBody::FactoryOfflineRun)
+        );
+        Ok(())
+    }
     #[test]
     fn chart_statistics_are_bounded_finite_and_round_trip() -> io::Result<()> {
         for (count, min, max, mean) in [

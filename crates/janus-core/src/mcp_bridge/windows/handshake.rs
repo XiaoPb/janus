@@ -5,7 +5,7 @@ use super::{
     open_client,
 };
 use crate::mcp_bridge::{
-    ChartRoster, HEADER, MAX_BODY, Reply, ReplyBody, Request, RequestBody,
+    ChartRoster, GrantRoster, HEADER, MAX_BODY, Reply, ReplyBody, Request, RequestBody,
     pairing::{AwaitingApproval, Challenge, Client, Host},
     read_reply, read_request, write_reply, write_request,
 };
@@ -225,7 +225,7 @@ impl<const IS_HOST: bool> Pending<IS_HOST> {
 pub struct AuthenticatedPipe<const IS_HOST: bool> {
     pipe: Option<PrivatePipe>,
     pending_request: Option<Request>,
-    roster: Option<ChartRoster>,
+    roster: Option<GrantRoster>,
     started: bool,
 }
 
@@ -253,6 +253,13 @@ fn valid_reply(request: Request, body: ReplyBody) -> bool {
             | (RequestBody::ChartSummary, ReplyBody::ChartSummary(_))
             | (RequestBody::ChartPause { .. }, ReplyBody::ChartPaused(_))
             | (RequestBody::ChartStatistics, ReplyBody::ChartStatistics(_))
+            | (
+                RequestBody::FactoryOfflineOpen
+                    | RequestBody::FactoryOfflineRun
+                    | RequestBody::FactoryOfflineReport
+                    | RequestBody::FactoryOfflineCancel,
+                ReplyBody::FactoryOffline(_)
+            )
     )
 }
 
@@ -267,14 +274,15 @@ impl AuthenticatedPipe<true> {
     /// Publish the locally granted scope once before any v2 requests.
     pub async fn publish_roster(
         &mut self,
-        roster: ChartRoster,
+        roster: impl Into<GrantRoster>,
         deadline: Instant,
     ) -> io::Result<()> {
         let mut pipe = self.pipe.take().ok_or_else(denied)?;
         if self.roster.is_some() || self.started {
             return Err(denied());
         }
-        let claimed = [u8::from(roster.has_statistics())];
+        let roster = roster.into();
+        let claimed = [roster.wire()];
         send(&mut pipe, ROSTER, &claimed, deadline).await?;
         if receive::<1>(&mut pipe, ROSTER_ACK, deadline).await? != claimed {
             return Err(denied());
@@ -291,8 +299,10 @@ impl AuthenticatedPipe<true> {
         }
         let (frame, len) = read_frame(&mut pipe, deadline).await?;
         let request = read_request(&mut &frame[..len])?.ok_or_else(denied)?;
-        if request.body == RequestBody::ChartStatistics
-            && !self.roster.is_some_and(ChartRoster::has_statistics)
+        if !self
+            .roster
+            .unwrap_or_else(|| ChartRoster::with_statistics(false).into())
+            .allows(request.body)
         {
             return Err(denied());
         }
@@ -325,17 +335,13 @@ impl AuthenticatedPipe<true> {
 impl AuthenticatedPipe<false> {
     /// Strict versioned handshake; never infer capabilities from tool names or
     /// fall back after an unexpected or missing roster.
-    pub async fn receive_roster(&mut self, deadline: Instant) -> io::Result<ChartRoster> {
+    pub async fn receive_roster(&mut self, deadline: Instant) -> io::Result<GrantRoster> {
         let mut pipe = self.pipe.take().ok_or_else(denied)?;
         if self.roster.is_some() || self.started {
             return Err(denied());
         }
         let claimed = receive::<1>(&mut pipe, ROSTER, deadline).await?;
-        let roster = match claimed {
-            [0] => ChartRoster::with_statistics(false),
-            [1] => ChartRoster::with_statistics(true),
-            _ => return Err(denied()),
-        };
+        let roster = GrantRoster::from_wire(claimed[0]).ok_or_else(denied)?;
         send(&mut pipe, ROSTER_ACK, &claimed, deadline).await?;
         self.roster = Some(roster);
         self.pipe = Some(pipe);
@@ -347,8 +353,10 @@ impl AuthenticatedPipe<false> {
         deadline: Instant,
     ) -> io::Result<ReplyBody> {
         let mut pipe = self.pipe.take().ok_or_else(denied)?;
-        if request.body == RequestBody::ChartStatistics
-            && !self.roster.is_some_and(ChartRoster::has_statistics)
+        if !self
+            .roster
+            .unwrap_or_else(|| ChartRoster::with_statistics(false).into())
+            .allows(request.body)
         {
             return Err(denied());
         }

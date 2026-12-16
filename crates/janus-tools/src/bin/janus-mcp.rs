@@ -504,9 +504,10 @@ impl State {
                     )
                 };
                 #[cfg(windows)]
-                let tools = self.live.as_ref().map_or_else(synthetic, |live| {
-                    windows_live::tools(live.statistics_visible())
-                });
+                let tools = self
+                    .live
+                    .as_ref()
+                    .map_or_else(synthetic, |live| windows_live::tools(live.scope()));
                 #[cfg(not(windows))]
                 let tools = synthetic();
                 let mut result = json!({"tools":tools});
@@ -526,7 +527,7 @@ impl State {
                 }
                 #[cfg(windows)]
                 if let Some(live) = self.live.as_ref() {
-                    let statistics = live.statistics_visible();
+                    let scope = live.scope();
                     let empty = Map::new();
                     let arguments = match params.get("arguments") {
                         Some(Value::Object(args)) => args,
@@ -536,14 +537,14 @@ impl State {
                     let Some(request) = params
                         .get("name")
                         .and_then(Value::as_str)
-                        .and_then(|name| windows_live::request(name, arguments, statistics))
+                        .and_then(|name| windows_live::request(name, arguments, scope))
                     else {
                         return reply(error(id, -32602, "Unknown tool or invalid arguments"));
                     };
                     if !self.allow_call(start) {
                         return reply(ok(
                             id,
-                            tool_error("rateLimited", "Too many chart requests.").response,
+                            tool_error("rateLimited", "Too many local Janus requests.").response,
                             era,
                         ));
                     }
