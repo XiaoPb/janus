@@ -4,7 +4,12 @@ use crate::TransportError;
 use flume::{Receiver, Sender};
 use janus_core::Direction;
 use parking_lot::Mutex;
-use std::{collections::BTreeMap, sync::Arc, thread, time::Instant};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+    thread,
+    time::Instant,
+};
 
 pub type RequestId = u64;
 type Result<T> = std::result::Result<T, TransportError>;
@@ -140,6 +145,7 @@ pub enum State {
 #[derive(Default)]
 struct Progress {
     state: State,
+    open_cycle: u64,
     mqtt_recovering: bool,
     next: RequestId,
     pending: BTreeMap<RequestId, Operation>,
@@ -347,7 +353,60 @@ pub struct Session {
 
 const LIMIT: usize = 32;
 
+/// Session-local, non-cloneable observation of one open cycle.
+pub struct IdleCloseWitness {
+    owner: Weak<Mutex<Progress>>,
+    cycle: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use]
+pub enum IdleCloseOutcome {
+    /// Close was queued; the worker has not confirmed shutdown.
+    Requested,
+    Busy,
+    Stale,
+    Unavailable,
+}
+
 impl Session {
+    /// Capture the exact open cycle for an operator's later idle-close action.
+    /// Does not reserve the transport or change what the ordinary UI can do.
+    pub fn idle_close_witness(&self) -> Option<IdleCloseWitness> {
+        let p = self.output.progress.lock();
+        (p.state == State::Open && p.open_cycle != u64::MAX).then(|| IdleCloseWitness {
+            owner: Arc::downgrade(&self.output.progress),
+            cycle: p.open_cycle,
+        })
+    }
+
+    /// Enqueue close only if this exact cycle remains open and has no pending
+    /// send/control. Uses the same admission lock as both operations; does not
+    /// wait for the device, change normal close, or cancel any queued work.
+    pub fn close_if_idle(&self, witness: IdleCloseWitness) -> IdleCloseOutcome {
+        use IdleCloseOutcome::*;
+        let progress = &self.output.progress;
+        if !Weak::ptr_eq(&witness.owner, &Arc::downgrade(progress)) {
+            return Stale;
+        }
+        let mut p = progress.lock();
+        if p.state != State::Open || p.open_cycle == u64::MAX || p.open_cycle != witness.cycle {
+            return Stale;
+        }
+        if p.mqtt_recovering || !p.pending.is_empty() {
+            return Busy;
+        }
+        if !self
+            .commands
+            .as_ref()
+            .is_some_and(|queue| queue.try_send(Command::Close).is_ok())
+        {
+            return Unavailable;
+        }
+        p.state = State::Closing;
+        Requested
+    }
+
     #[cfg(feature = "ble-native")]
     pub fn ble_channels(&self) -> Vec<crate::ble::Channel> {
         self.gatt
@@ -493,6 +552,9 @@ impl Transport for Session {
             })
             .map_err(|e| TransportError::OpenFailed(e.to_string()))?;
         p.state = State::Opening;
+        // Exhausted identity never becomes eligible again, without changing
+        // the semantics of the application's ordinary open/close actions.
+        p.open_cycle = p.open_cycle.saturating_add(1);
         p.rx = 0;
         p.tx = 0;
         self.commands = Some(tx);
@@ -590,6 +652,166 @@ mod tests {
     use super::*;
     use std::time::Duration;
     const WAIT: Duration = Duration::from_secs(3);
+
+    fn stream_caps() -> Capabilities {
+        Capabilities {
+            boundary: Boundary::Stream,
+            rx: Route::Default,
+            tx: Route::Default,
+            topics: false,
+        }
+    }
+
+    #[test]
+    fn idle_close_refuses_both_pending_work_classes_then_enqueues_only_once() {
+        let (release, gate) = flume::bounded(0);
+        let mut session = Session::new(stream_caps(), move |commands, out| {
+            out.opened();
+            gate.recv_timeout(WAIT).unwrap();
+            let Command::Send(id, payload) = commands.recv_timeout(WAIT).unwrap() else {
+                panic!("write expected")
+            };
+            out.sent(id, payload, Ok(()));
+            gate.recv_timeout(WAIT).unwrap();
+            let Command::ConfigureSerial(id, _) = commands.recv_timeout(WAIT).unwrap() else {
+                panic!("control expected")
+            };
+            out.completed(id, Ok(()));
+            assert!(matches!(
+                commands.recv_timeout(WAIT).unwrap(),
+                Command::Close
+            ));
+            assert!(commands.try_recv().is_err());
+            Ok(())
+        });
+        let events = session.take_events().unwrap();
+        assert!(session.idle_close_witness().is_none());
+        session.open().unwrap();
+        let next = || events.recv_timeout(WAIT).unwrap();
+        assert_eq!(next(), Event::Opening);
+        assert_eq!(next(), Event::Opened);
+        let send = session.send(SendRequest::bytes([8])).unwrap();
+        let control = session
+            .execute(Control::ConfigureSerial(
+                janus_core::ConnectParams::default(),
+            ))
+            .unwrap();
+        assert_eq!(
+            session.close_if_idle(session.idle_close_witness().unwrap()),
+            IdleCloseOutcome::Busy
+        );
+        assert_eq!(session.state(), State::Open);
+        release.send_timeout((), WAIT).unwrap();
+        assert!(matches!(next(), Event::Data { request_id: Some(id), .. } if id == send));
+        assert_eq!(
+            session.close_if_idle(session.idle_close_witness().unwrap()),
+            IdleCloseOutcome::Busy
+        );
+        release.send_timeout((), WAIT).unwrap();
+        assert!(
+            matches!(next(), Event::CommandCompleted { request_id, .. } if request_id == control)
+        );
+        let repeat = session.idle_close_witness().unwrap();
+        assert_eq!(
+            session.close_if_idle(session.idle_close_witness().unwrap()),
+            IdleCloseOutcome::Requested
+        );
+        assert_eq!(session.close_if_idle(repeat), IdleCloseOutcome::Stale);
+        assert_eq!(
+            session.send(SendRequest::bytes([9])),
+            Err(TransportError::NotOpen)
+        );
+        assert_eq!(next(), Event::Closing);
+        assert!(matches!(next(), Event::Closed { .. }));
+    }
+
+    #[test]
+    fn idle_close_rejects_wrong_session_and_prior_open_cycle() {
+        let mut session = Session::new(stream_caps(), |commands, out| {
+            out.opened();
+            assert!(matches!(
+                commands.recv_timeout(WAIT).unwrap(),
+                Command::Close
+            ));
+            assert!(commands.try_recv().is_err());
+            Ok(())
+        });
+        let mut other = Session::new(stream_caps(), |commands, out| {
+            out.opened();
+            assert!(matches!(
+                commands.recv_timeout(WAIT).unwrap(),
+                Command::Close
+            ));
+            Ok(())
+        });
+        let events = session.take_events().unwrap();
+        let other_events = other.take_events().unwrap();
+        let opened = |rx: &Receiver<Event>| {
+            assert_eq!(rx.recv_timeout(WAIT).unwrap(), Event::Opening);
+            assert_eq!(rx.recv_timeout(WAIT).unwrap(), Event::Opened);
+        };
+        let closed = |rx: &Receiver<Event>| {
+            assert_eq!(rx.recv_timeout(WAIT).unwrap(), Event::Closing);
+            assert!(matches!(
+                rx.recv_timeout(WAIT).unwrap(),
+                Event::Closed { .. }
+            ));
+        };
+        session.open().unwrap();
+        opened(&events);
+        other.open().unwrap();
+        opened(&other_events);
+        assert_eq!(
+            other.close_if_idle(session.idle_close_witness().unwrap()),
+            IdleCloseOutcome::Stale
+        );
+        assert_eq!(other.state(), State::Open);
+        let closing = session.idle_close_witness().unwrap();
+        let old = session.idle_close_witness().unwrap();
+        session.close().unwrap();
+        assert_eq!(session.close_if_idle(closing), IdleCloseOutcome::Stale);
+        closed(&events);
+        session.open().unwrap();
+        opened(&events);
+        assert_eq!(session.close_if_idle(old), IdleCloseOutcome::Stale);
+        assert_eq!(session.state(), State::Open);
+        assert_eq!(
+            session.close_if_idle(session.idle_close_witness().unwrap()),
+            IdleCloseOutcome::Requested
+        );
+        closed(&events);
+        other.close().unwrap();
+        closed(&other_events);
+    }
+
+    #[test]
+    fn idle_close_does_not_mark_closing_when_worker_queue_is_unavailable() {
+        let (notify, dropped) = flume::bounded(1);
+        let (release, gate) = flume::bounded(1);
+        let mut session = Session::new(stream_caps(), move |commands, out| {
+            out.opened();
+            drop(commands);
+            notify.send(()).unwrap();
+            gate.recv_timeout(WAIT).unwrap();
+            Ok(())
+        });
+        let events = session.take_events().unwrap();
+        session.open().unwrap();
+        dropped.recv_timeout(WAIT).unwrap();
+        assert_eq!(
+            session.close_if_idle(session.idle_close_witness().unwrap()),
+            IdleCloseOutcome::Unavailable
+        );
+        assert_eq!(session.state(), State::Open);
+        release.send(()).unwrap();
+        assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opening);
+        assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opened);
+        assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Closing);
+        assert!(matches!(
+            events.recv_timeout(WAIT).unwrap(),
+            Event::Closed { .. }
+        ));
+    }
 
     #[test]
     fn raw_packets_do_not_report_mqtt_qos() {
