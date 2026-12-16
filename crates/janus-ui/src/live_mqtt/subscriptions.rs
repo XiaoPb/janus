@@ -4,6 +4,7 @@ use gpui_kit::{
     Anchor,
     component::{color_picker::ColorPicker, color_picker::ColorPickerState, popover::Popover},
 };
+use janus_services::mqtt::{Mqtt5RetainHandling, Mqtt5SubscribeOptions};
 use std::cell::RefCell;
 use subscription_colors::{Choice, SWATCHES};
 
@@ -22,12 +23,84 @@ struct Draft {
     picker: Entity<ColorPickerState>,
     choice: Option<Choice>,
     qos: u8,
+    v5: Option<V5Draft>,
 }
+const MAX_USER_PROPERTIES: usize = 64;
+
+#[derive(Debug)]
+struct V5Draft {
+    open: bool,
+    identifier: Entity<InputState>,
+    no_local: bool,
+    retain_as_published: bool,
+    retain_handling: Mqtt5RetainHandling,
+    properties: Vec<(Entity<InputState>, Entity<InputState>)>,
+}
+impl V5Draft {
+    fn new(w: &mut Window, cx: &mut Cx<'_>) -> Self {
+        Self {
+            open: false,
+            identifier: draft_input(w, cx, ""),
+            no_local: false,
+            retain_as_published: false,
+            retain_handling: Mqtt5RetainHandling::Always,
+            properties: Vec::new(),
+        }
+    }
+
+    fn options(&self, qos: u8, cx: &Cx<'_>) -> Option<Mqtt5SubscribeOptions> {
+        let identifier = subscription_id(&value(&self.identifier, cx))?;
+        let mut properties = Vec::with_capacity(self.properties.len());
+        let mut bytes = 5usize;
+        for (name, property) in &self.properties {
+            let (name, property) = (name.read(cx).value(), property.read(cx).value());
+            bytes = bytes.saturating_add(5 + name.len() + property.len());
+            if bytes > 64 * 1024 {
+                return None;
+            }
+            properties.push((name.to_string(), property.to_string()));
+        }
+        Mqtt5SubscribeOptions::new(
+            qos_level(qos),
+            identifier,
+            self.no_local,
+            self.retain_as_published,
+            self.retain_handling,
+            properties,
+        )
+        .ok()
+    }
+}
+
+fn draft_input(w: &mut Window, cx: &mut Cx<'_>, value: &str) -> Entity<InputState> {
+    let input = field(w, cx, value);
+    cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
+        if matches!(event, InputEvent::Change) {
+            cx.notify();
+        }
+    })
+    .detach();
+    input
+}
+
+fn subscription_id(input: &str) -> Option<Option<u32>> {
+    if input.is_empty() {
+        return Some(None);
+    }
+    let id = input
+        .bytes()
+        .all(|c| c.is_ascii_digit())
+        .then(|| input.parse::<u32>().ok())
+        .flatten()?;
+    (1..=268_435_455).contains(&id).then_some(Some(id))
+}
+
 pub(super) struct Submission {
     pub(super) filter: String,
     pub(super) alias: String,
     pub(super) choice: Option<Choice>,
     pub(super) qos: u8,
+    pub(super) v5: Option<Mqtt5SubscribeOptions>,
 }
 impl Ui {
     pub(super) fn sync(&self, view: &View) {
@@ -130,6 +203,8 @@ fn popup(
     pop = pop.on_open_change(JanusApp::window_listener(
         cx,
         move |app, show: &bool, w, cx| {
+            let live_v5 = app.service.mqtt_version(key) == Some(MqttVersion::V5)
+                && app.service.mqtt_connack(key).is_some();
             let Some(view) = view_mut(app, key, w) else {
                 return;
             };
@@ -162,7 +237,7 @@ fn popup(
                 view.subscription_ui.draft = Some(Draft {
                     owner: w.window_handle(),
                     edit: target.clone(),
-                    filter: field(w, cx, filter),
+                    filter: draft_input(w, cx, filter),
                     alias: field(
                         w,
                         cx,
@@ -171,10 +246,11 @@ fn popup(
                             .map(String::as_str)
                             .unwrap_or_default(),
                     ),
-                    rgb: field(w, cx, ""),
+                    rgb: draft_input(w, cx, ""),
                     picker: picker.clone(),
                     choice,
                     qos: 0,
+                    v5: (target.is_none() && live_v5).then(|| V5Draft::new(w, cx)),
                 });
                 let target = target.clone();
                 cx.subscribe_in(
@@ -265,6 +341,9 @@ fn popup(
         }
     }
     content = content.child(input(&draft.alias, l("本地别名", "Local alias"), false, t));
+    if let Some(v5) = &draft.v5 {
+        content = content.child(v5_controls(v5, key, draft_id, en, t, off, cx));
+    }
     const SWATCH_COLUMNS: usize = 5;
     let mut palettes = [row().justify_between(), row().justify_between()];
     let has_custom = !value(&draft.rgb, cx).trim().is_empty();
@@ -310,6 +389,10 @@ fn popup(
     let raw_rgb = value(&draft.rgb, cx);
     let custom = hex(&raw_rgb).map(Choice::Custom);
     let invalid = !raw_rgb.trim().is_empty() && custom.is_none()
+        || draft
+            .v5
+            .as_ref()
+            .is_some_and(|config| config.options(draft.qos, cx).is_none())
         || edit.is_none()
             && (!janus_services::mqtt::valid_filter(&filter)
                 || v.snapshot.subscriptions.contains(&filter)
@@ -330,24 +413,231 @@ fn popup(
                         .with_size(px(control::FORM))
                         .accessibility_label(l("选择自定义颜色", "Pick custom color")),
                 ),
+        );
+    let actions = row().justify_end().child(
+        crate::ui::regular_button(Button::new("mqtt-sub-save"))
+            .with_variant(ButtonVariant::Primary)
+            .label(if edit.is_some() {
+                l("保存", "Save")
+            } else {
+                l("订阅", "Subscribe")
+            })
+            .disabled(invalid || (edit.is_none() && off))
+            .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
+                save(app, key, edit.as_deref(), draft_id, w, cx);
+            })),
+    );
+    pop.child(
+        stack()
+            .gap(px(space::SM))
+            .child(
+                div()
+                    .id("mqtt-sub-form-scroll")
+                    .w(px(POPUP_WIDTH))
+                    .max_h(px(control::FORM * 11.0))
+                    .overflow_y_scroll()
+                    .child(content),
+            )
+            .child(actions),
+    )
+    .into_any_element()
+}
+fn with_v5(
+    app: &mut JanusApp,
+    key: SessionKey,
+    draft_id: gpui_kit::EntityId,
+    w: &mut Window,
+    cx: &mut Cx<'_>,
+    modify: impl FnOnce(&mut V5Draft, &mut Window, &mut Cx<'_>),
+) {
+    if app.service.mqtt_version(key) != Some(MqttVersion::V5)
+        || app.service.mqtt_connack(key).is_none()
+    {
+        return;
+    }
+    if let Some(v5) = view_mut(app, key, w)
+        .and_then(|v| v.subscription_ui.draft.as_mut())
+        .filter(|d| {
+            d.edit.is_none() && d.owner == w.window_handle() && d.filter.entity_id() == draft_id
+        })
+        .and_then(|d| d.v5.as_mut())
+    {
+        modify(v5, w, cx);
+        cx.notify();
+    }
+}
+
+fn v5_controls(
+    v5: &V5Draft,
+    key: SessionKey,
+    draft_id: gpui_kit::EntityId,
+    en: bool,
+    t: &Tokens,
+    off: bool,
+    cx: &mut Cx<'_>,
+) -> Div {
+    let l = |zh, eng| tr2(en, zh, eng);
+    let toggle = crate::ui::regular_button(Button::new("mqtt5-options"))
+        .ghost()
+        .label(l("订阅选项", "Subscription options"))
+        .toggled(v5.open)
+        .disabled(off)
+        .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
+            with_v5(app, key, draft_id, w, cx, |d, _, _| d.open = !d.open);
+        }));
+    let mut section = stack().gap(px(space::XS)).child(toggle);
+    if !v5.open {
+        return section;
+    }
+    let toggles = row()
+        .flex_wrap()
+        .gap(px(space::XS))
+        .child(
+            Checkbox::new("mqtt5-no-local")
+                .checked(v5.no_local)
+                .disabled(off)
+                .label(l("不接收本地发布", "No Local"))
+                .on_change(JanusApp::window_listener(cx, move |app, checked, w, cx| {
+                    with_v5(app, key, draft_id, w, cx, |d, _, _| d.no_local = *checked);
+                })),
         )
         .child(
-            row().justify_end().child(
-                crate::ui::regular_button(Button::new("mqtt-sub-save"))
-                    .with_variant(ButtonVariant::Primary)
-                    .label(if edit.is_some() {
-                        l("保存", "Save")
-                    } else {
-                        l("订阅", "Subscribe")
-                    })
-                    .disabled(invalid || (edit.is_none() && off))
-                    .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
-                        save(app, key, edit.as_deref(), draft_id, w, cx);
-                    })),
-            ),
+            Checkbox::new("mqtt5-retain-as-published")
+                .checked(v5.retain_as_published)
+                .disabled(off)
+                .label(l("保留发布标记", "Retain as Published"))
+                .on_change(JanusApp::window_listener(cx, move |app, checked, w, cx| {
+                    with_v5(app, key, draft_id, w, cx, |d, _, _| {
+                        d.retain_as_published = *checked
+                    });
+                })),
         );
-    pop.child(content).into_any_element()
+    let retain = crate::pages::choice::select(
+        "mqtt5-retain-handling",
+        l("保留消息处理", "Retain Handling"),
+        "",
+        Some(v5.retain_handling),
+        vec![
+            (
+                Mqtt5RetainHandling::Always,
+                l("每次订阅", "Every subscription").into(),
+            ),
+            (
+                Mqtt5RetainHandling::NewOnly,
+                l("仅新订阅", "New subscriptions only").into(),
+            ),
+            (Mqtt5RetainHandling::Never, l("不发送", "Never send").into()),
+        ],
+        move |app, mode, w, cx| {
+            app.with_session_window(w, cx, |app, w, cx| {
+                with_v5(app, key, draft_id, w, cx, |d, _, _| {
+                    d.retain_handling = mode
+                });
+            });
+        },
+        cx,
+    );
+    let name_label = l("名称", "Name");
+    let value_label = l("值", "Value");
+    let mut props = stack()
+        .id("mqtt5-property-rows")
+        .max_h(px(control::FORM * 3.0))
+        .overflow_y_scroll();
+    if !v5.properties.is_empty() {
+        props = props.child(
+            row()
+                .child(div().flex_1().child(text(name_label, t.ink_muted)))
+                .child(div().flex_1().child(text(value_label, t.ink_muted)))
+                .child(div().w(px(control::FORM))),
+        );
+    }
+    for (name, value) in &v5.properties {
+        let row_id = name.entity_id();
+        props = props.child(
+            row()
+                .min_w_0()
+                .child(
+                    div().flex_1().min_w_0().child(
+                        profile_form::parameter_input(name)
+                            .aria_label(name_label)
+                            .disabled(off),
+                    ),
+                )
+                .child(
+                    div().flex_1().min_w_0().child(
+                        profile_form::parameter_input(value)
+                            .aria_label(value_label)
+                            .disabled(off),
+                    ),
+                )
+                .child(
+                    Button::new(("mqtt5-remove-property", row_id))
+                        .ghost()
+                        .size(px(control::FORM))
+                        .disabled(off)
+                        .accessibility_label(l("移除属性", "Remove property"))
+                        .tooltip(l("移除属性", "Remove property"))
+                        .child(Icon::new(IconId::Close).size(px(control::INLINE_ICON)))
+                        .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
+                            with_v5(app, key, draft_id, w, cx, |d, _, _| {
+                                d.properties.retain(|(name, _)| name.entity_id() != row_id);
+                            });
+                        })),
+                ),
+        );
+    }
+    section = section
+        .child(input(
+            &v5.identifier,
+            l("订阅标识符", "Subscription Identifier"),
+            off,
+            t,
+        ))
+        .child(toggles)
+        .child(text(l("保留消息处理", "Retain Handling"), t.ink_muted))
+        .child(retain)
+        .child(
+            row()
+                .justify_between()
+                .child(text(l("用户属性", "User Properties"), t.ink_muted))
+                .child(
+                    crate::ui::regular_button(Button::new("mqtt5-add-property"))
+                        .ghost()
+                        .label(l("添加属性", "Add property"))
+                        .disabled(off || v5.properties.len() >= MAX_USER_PROPERTIES)
+                        .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
+                            with_v5(app, key, draft_id, w, cx, |d, w, cx| {
+                                if d.properties.len() < MAX_USER_PROPERTIES {
+                                    d.properties
+                                        .push((draft_input(w, cx, ""), draft_input(w, cx, "")));
+                                }
+                            });
+                        })),
+                ),
+        )
+        .child(props);
+    section
 }
+
+#[test]
+fn mqtt5_subscription_identifiers_are_bounded_decimal_integers() {
+    assert_eq!(subscription_id(""), Some(None));
+    assert_eq!(subscription_id("1"), Some(Some(1)));
+    assert_eq!(subscription_id("268435455"), Some(Some(268_435_455)));
+    for bad in [
+        "0",
+        "268435456",
+        "+1",
+        "1.0",
+        "1x",
+        " 1",
+        "２",
+        "4294967296",
+    ] {
+        assert_eq!(subscription_id(bad), None, "{bad}");
+    }
+}
+
 fn rgb_color(color: u32) -> gpui_kit::Rgba {
     rgb(color)
 }
@@ -397,7 +687,17 @@ fn save(
         view.subscription_ui.draft = None;
         cx.notify();
     } else {
+        let v5 = match draft
+            .v5
+            .as_ref()
+            .map(|draft5| draft5.options(draft.qos, cx))
+        {
+            Some(Some(options)) => Some(options),
+            Some(None) => return,
+            None => None,
+        };
         let add = Submission {
+            v5,
             filter: value(&draft.filter, cx),
             alias,
             choice,

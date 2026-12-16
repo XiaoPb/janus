@@ -315,12 +315,17 @@ pub struct MqttProfile {
     /// Missing in v1 profiles written before cleartext transport selection; always default to TLS.
     #[serde(default)]
     pub plain_tcp: bool,
+    #[serde(default, skip_serializing_if = "is_mqtt311")]
+    pub protocol: MqttVersion,
     #[serde(default = "default_clean_session")]
     pub clean_session: bool,
     #[serde(default)]
     pub keep_alive: u16,
     pub port: u16,
     pub collapsed: bool,
+}
+fn is_mqtt311(version: &MqttVersion) -> bool {
+    *version == MqttVersion::V311
 }
 fn default_clean_session() -> bool {
     true
@@ -336,6 +341,7 @@ impl Default for MqttProfile {
             client_id: String::new(),
             ca_path: String::new(),
             plain_tcp: false,
+            protocol: MqttVersion::default(),
             clean_session: default_clean_session(),
             keep_alive: 0,
             port: 0,
@@ -439,6 +445,18 @@ mod tests {
             request_id: None,
         }
     }
+    #[test]
+    fn mqtt_profile_protocol_is_backward_compatible_and_v5_roundtrips() {
+        let mut json = serde_json::to_value(MqttProfile::default()).unwrap();
+        assert!(json.get("protocol").is_none());
+        let legacy: MqttProfile = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(legacy.protocol, MqttVersion::V311);
+        json["protocol"] = serde_json::json!("5");
+        let v5: MqttProfile = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(v5.protocol, MqttVersion::V5);
+        assert_eq!(serde_json::to_value(v5).unwrap(), json);
+    }
+
     #[test]
     fn session_and_global_budgets_evict_oldest() {
         let mut views = Views::default();

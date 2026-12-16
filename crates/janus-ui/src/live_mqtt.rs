@@ -18,7 +18,7 @@ use gpui_kit::{
 use janus_core::time::DisplayClock;
 use janus_services::{
     MqttMessage, MqttProfile, MqttSnapshot,
-    mqtt::{CleartextCredentials, Mqtt311Options, MqttQos, MqttWill, MqttWillQos},
+    mqtt::{CleartextCredentials, Mqtt311Options, MqttQos, MqttVersion, MqttWill, MqttWillQos},
 };
 use std::{path::PathBuf, sync::Arc};
 use subscription_colors::SubscriptionColors;
@@ -117,21 +117,6 @@ fn marked_input(
 fn required(i: &Entity<InputState>, label: &'static str, busy: bool, t: &Tokens) -> Div {
     marked_input(i, label, busy, true, t)
 }
-fn fixed(label: &'static str, s: &'static str, t: &Tokens) -> Div {
-    stack()
-        .flex_1()
-        .gap(px(space::XS))
-        .child(text(label, t.ink_muted))
-        .child(
-            row()
-                .h(px(control::FORM))
-                .px(px(space::SM))
-                .rounded(crate::ui::design::corner::MD)
-                .border_1()
-                .border_color(rgb(t.line))
-                .child(text(s, t.ink).truncate()),
-        )
-}
 #[derive(PartialEq, Eq)]
 struct RecoveryTarget {
     host: String,
@@ -188,6 +173,51 @@ fn permit_credentials(tls: bool, explicit: bool, username: &str, password: &str)
     tls || explicit
 }
 
+fn switch_mqtt_version(
+    current: &mut MqttVersion,
+    next: MqttVersion,
+    cleartext: &mut bool,
+    recovery: &mut Option<RecoveryTarget>,
+) -> bool {
+    if *current == next {
+        return false;
+    }
+    *current = next;
+    *cleartext = false;
+    *recovery = None;
+    true
+}
+
+#[test]
+fn mqtt_version_change_only_invalidates_protocol_specific_permissions() {
+    let mut version = MqttVersion::V311;
+    let mut cleartext = true;
+    let mut recovery = Some(RecoveryTarget {
+        host: "fixture".into(),
+        port: "1883".into(),
+        client: "fixture".into(),
+        tls: false,
+        ca: "".into(),
+    });
+    assert!(!switch_mqtt_version(
+        &mut version,
+        MqttVersion::V311,
+        &mut cleartext,
+        &mut recovery
+    ));
+    assert_eq!(version, MqttVersion::V311);
+    assert!(cleartext && recovery.is_some());
+
+    assert!(switch_mqtt_version(
+        &mut version,
+        MqttVersion::V5,
+        &mut cleartext,
+        &mut recovery
+    ));
+    assert_eq!(version, MqttVersion::V5);
+    assert!(!cleartext && recovery.is_none());
+}
+
 #[test]
 fn mqtt_credentials_require_explicit_plain_consent_and_username() {
     assert!(permit_credentials(true, false, "broker-user", "secret"));
@@ -209,6 +239,7 @@ pub(super) struct Book {
     deleting: bool,
     drafts: HashMap<String, SavedDraft>,
     clean_session: bool,
+    protocol: MqttVersion,
     keep_alive: Entity<InputState>,
     one_shot: OneShot,
 }
@@ -235,6 +266,7 @@ impl Book {
             deleting: false,
             drafts: HashMap::new(),
             clean_session: true,
+            protocol: MqttVersion::V311,
             keep_alive: field(w, cx, "0"),
             one_shot: OneShot::new(w, cx),
         }
@@ -262,7 +294,7 @@ impl Book {
         }
     }
 }
-type SavedDraft = ([String; 7], bool, bool);
+type SavedDraft = ([String; 7], bool, bool, MqttVersion);
 fn take_open_draft(
     drafts: &mut HashMap<String, SavedDraft>,
     key: Option<&str>,
@@ -272,7 +304,12 @@ fn take_open_draft(
 #[test]
 fn mqtt_new_never_resumes_the_anonymous_draft() {
     let mut saved = HashMap::new();
-    let prior = (std::array::from_fn(|i| format!("field{i}")), false, false);
+    let prior = (
+        std::array::from_fn(|i| format!("field{i}")),
+        false,
+        false,
+        MqttVersion::V5,
+    );
     saved.insert("".into(), prior.clone());
     saved.insert("saved".into(), prior.clone());
     assert_eq!(take_open_draft(&mut saved, None), None);
@@ -290,6 +327,7 @@ enum Edit {
     Refresh,
     Transport(bool),
     Clean(bool),
+    Version(MqttVersion),
     Recovery(bool),
     Consent(bool),
     Will(bool),
@@ -323,19 +361,33 @@ impl JanusApp {
         let Some(e) = ui.editors.get_mut(&("mqtt", 0)) else {
             return;
         };
+        if let Edit::Version(version) = act
+            && !switch_mqtt_version(
+                &mut book.protocol,
+                version,
+                &mut book.one_shot.cleartext,
+                &mut book.one_shot.recovery,
+            )
+        {
+            return;
+        }
         net.errors.remove(&Route::Mqtt);
         book.status = None;
         let en = self.language == Language::English;
         let was_delete = std::mem::take(&mut book.deleting);
         cx.notify();
         match act {
+            Edit::Version(_) => {}
             Edit::Clean(v) => {
-                book.clean_session = v;
+                if book.protocol == MqttVersion::V311 {
+                    book.clean_session = v;
+                }
                 book.one_shot.recovery = None;
             }
             Edit::Recovery(v) => {
                 book.one_shot.recovery =
-                    (v && !book.clean_session).then(|| RecoveryTarget::from_editor(e, cx));
+                    (v && book.protocol == MqttVersion::V311 && !book.clean_session)
+                        .then(|| RecoveryTarget::from_editor(e, cx));
             }
             Edit::Consent(v) => book.one_shot.cleartext = v && !e.opts.tls,
             Edit::Will(v) => book.one_shot.will_enabled = v,
@@ -365,15 +417,20 @@ impl JanusApp {
                 }
                 book.one_shot = OneShot::new(w, cx);
                 if let Some(key) = key {
-                    book.drafts
-                        .insert(key, (prior.clone(), e.opts.tls, book.clean_session));
+                    book.drafts.insert(
+                        key,
+                        (prior.clone(), e.opts.tls, book.clean_session, book.protocol),
+                    );
                 }
                 let (id, v) = match act {
                     Edit::Copy => {
                         let mut v = prior;
                         v[0].push_str(" (2)");
                         v[4] = defaults("mqtt").client;
-                        (None, Some((v, e.opts.tls, book.clean_session)))
+                        (
+                            None,
+                            Some((v, e.opts.tls, book.clean_session, book.protocol)),
+                        )
                     }
                     Edit::Open(_) | Edit::New => {
                         let id = if let Edit::Open(id) = act {
@@ -398,6 +455,7 @@ impl JanusApp {
                                         ],
                                         !p.plain_tcp,
                                         p.clean_session,
+                                        p.protocol,
                                     )
                                 })
                         });
@@ -406,7 +464,8 @@ impl JanusApp {
                     _ => unreachable!(),
                 };
                 book.selected = id;
-                if let Some((v, tls, clean)) = v {
+                if let Some((v, tls, clean, protocol)) = v {
+                    book.protocol = protocol;
                     book.clean_session = clean;
                     e.opts.tls = tls;
                     book.assign(e, v, w, cx)
@@ -416,6 +475,7 @@ impl JanusApp {
                     set(&book.group, "", w, cx);
                     set(&book.keep_alive, "0", w, cx);
                     book.clean_session = true;
+                    book.protocol = MqttVersion::V311;
                 }
                 if !wide {
                     book.open = None
@@ -481,6 +541,7 @@ impl JanusApp {
                         ca_path: ca.trim().to_owned(),
                         plain_tcp: !p.tls,
                         collapsed: false,
+                        protocol: book.protocol,
                         clean_session: book.clean_session,
                         keep_alive,
                     };
@@ -712,7 +773,6 @@ pub(in super::super) fn landing(
         );
     let mut name = row()
         .child(input(&b.name, l("名称", "Name"), busy, t))
-        .child(fixed(l("协议", "Protocol"), "MQTT 3.1.1", t))
         .child(
             stack()
                 .flex_1()
@@ -742,6 +802,29 @@ pub(in super::super) fn landing(
     let mut basic = pane(t)
         .gap(px(space::MD))
         .flex_shrink_0()
+        .child(
+            row()
+                .child(text(l("协议版本", "Protocol version"), t.ink_muted))
+                .child(if busy {
+                    text(mqtt_version_label(b.protocol), t.ink).into_any_element()
+                } else {
+                    div()
+                        .w(px(ENCODING_WIDTH))
+                        .child(crate::pages::choice::select(
+                            "mqtt-version",
+                            l("协议版本", "Protocol version"),
+                            "3.1.1",
+                            Some(b.protocol),
+                            [MqttVersion::V311, MqttVersion::V5]
+                                .into_iter()
+                                .map(|version| (version, mqtt_version_label(version).to_owned()))
+                                .collect(),
+                            |app, version, w, cx| app.broker_edit(Edit::Version(version), w, cx),
+                            cx,
+                        ))
+                        .into_any_element()
+                }),
+        )
         .child(
             row()
                 .child(required(&e.values[0].1, l("主机", "Host"), busy, t))
@@ -820,13 +903,23 @@ pub(in super::super) fn landing(
                         busy,
                         t,
                     ))
-                    .child(toggle(
-                        "mqtt-clean",
-                        l("清除会话", "Clean Session"),
-                        b.clean_session,
-                        Edit::Clean,
-                        cx,
-                    )),
+                    .child(if b.protocol == MqttVersion::V5 {
+                        Checkbox::new("mqtt-clean-start")
+                            .checked(true)
+                            .disabled(true)
+                            .h(px(control::FORM))
+                            .label(l("清除启动", "Clean Start"))
+                            .into_any_element()
+                    } else {
+                        toggle(
+                            "mqtt-clean",
+                            l("清除会话", "Clean Session"),
+                            b.clean_session,
+                            Edit::Clean,
+                            cx,
+                        )
+                        .into_any_element()
+                    }),
             )
             .child(
                 row()
@@ -839,7 +932,7 @@ pub(in super::super) fn landing(
                     ))
                     .child(input(&eopts.password, l("密码", "Password"), busy, t)),
             );
-        if !b.clean_session {
+        if b.protocol == MqttVersion::V311 && !b.clean_session {
             advanced = advanced.child(
                 toggle(
                     "mqtt-recovery",
@@ -2205,7 +2298,10 @@ impl JanusApp {
         };
         let p = editor.snapshot(cx);
         let ephemeral = std::mem::replace(&mut book.one_shot, OneShot::new(w, cx));
-        let recovery = !book.clean_session
+        let version = book.protocol;
+        let clean = version == MqttVersion::V5 || book.clean_session;
+        let recovery = version == MqttVersion::V311
+            && !clean
             && ephemeral
                 .recovery
                 .as_ref()
@@ -2219,7 +2315,7 @@ impl JanusApp {
             let seconds = value(&book.keep_alive, cx).trim().parse::<u16>().ok()?;
             let mut options = Mqtt311Options::new(p.client.trim().to_owned())
                 .ok()?
-                .with_clean_session(book.clean_session)
+                .with_clean_session(clean)
                 .with_keep_alive(Duration::from_secs(seconds.into()))
                 .ok()?;
             if recovery {
@@ -2265,14 +2361,25 @@ impl JanusApp {
             cx.notify();
             return;
         };
-        let clean = book.clean_session;
         self.connect_network_source(
             Route::Mqtt,
             false,
             None,
-            Some((options, clean, recovery)),
+            Some(MqttConnect {
+                options,
+                clean,
+                recovery,
+                version,
+            }),
             cx,
         );
+    }
+}
+
+pub(super) const fn mqtt_version_label(version: MqttVersion) -> &'static str {
+    match version {
+        MqttVersion::V311 => "3.1.1",
+        MqttVersion::V5 => "5",
     }
 }
 
@@ -2457,6 +2564,17 @@ impl JanusApp {
             };
             cx.notify();
             return false;
+        };
+        let request = if remove.is_some() {
+            request
+        } else {
+            let actual_v5 = self.service.mqtt_version(link.key) == Some(MqttVersion::V5)
+                && self.service.mqtt_connack(link.key).is_some();
+            match (actual_v5, add.as_ref().and_then(|draft| draft.v5.as_ref())) {
+                (true, Some(options)) => Control::Mqtt5Subscribe(filter.clone(), options.clone()),
+                (false, None) if link.mqtt_version == MqttVersion::V311 => request,
+                _ => return false,
+            }
         };
         link.view.aliases.retain(|name, _| {
             snapshot.subscriptions.contains(name) || snapshot.pending.contains(name)

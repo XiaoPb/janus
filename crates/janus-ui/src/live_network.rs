@@ -30,6 +30,53 @@ fn scan_rows(devices: &[ScanDevice]) -> Vec<(String, String, String)> {
         .collect()
 }
 
+use janus_services::mqtt::{Mqtt311Options, MqttVersion};
+
+struct MqttConnect {
+    options: Mqtt311Options,
+    clean: bool,
+    recovery: bool,
+    version: MqttVersion,
+}
+impl MqttConnect {
+    fn target(self, base: NetworkTarget) -> Result<NetworkTarget, String> {
+        let options = self.options;
+        Ok(match (self.version, base) {
+            (MqttVersion::V311, NetworkTarget::MqttTcp { host, port, .. }) => {
+                NetworkTarget::MqttTcpConfigured {
+                    host,
+                    port,
+                    options,
+                }
+            }
+            (MqttVersion::V311, NetworkTarget::MqttTls { host, port, ca, .. }) => {
+                NetworkTarget::MqttTlsConfigured {
+                    host,
+                    port,
+                    ca,
+                    options,
+                }
+            }
+            (MqttVersion::V5, NetworkTarget::MqttTcp { host, port, .. }) => {
+                NetworkTarget::Mqtt5TcpConfigured {
+                    host,
+                    port,
+                    options,
+                }
+            }
+            (MqttVersion::V5, NetworkTarget::MqttTls { host, port, ca, .. }) => {
+                NetworkTarget::Mqtt5TlsConfigured {
+                    host,
+                    port,
+                    ca,
+                    options,
+                }
+            }
+            _ => return Err("unexpected MQTT connection target".into()),
+        })
+    }
+}
+
 const BLE_RESULT_HEIGHT: f32 = 52.;
 #[derive(Debug)]
 pub(crate) struct Link {
@@ -38,6 +85,7 @@ pub(crate) struct Link {
     pub(super) inline_selection: Option<(u64, u64)>,
     pub(super) tcp_tab_endpoint: Option<std::net::SocketAddr>,
     mqtt_clean_session: bool,
+    mqtt_version: MqttVersion,
     mqtt_recovery_enabled: bool,
     mqtt_recovering: bool,
     pub(crate) label: String,
@@ -344,6 +392,7 @@ impl Link {
             inline_selection: None,
             tcp_tab_endpoint: None,
             mqtt_clean_session: true,
+            mqtt_version: MqttVersion::V311,
             mqtt_recovery_enabled: false,
             mqtt_recovering: false,
             label,
@@ -1083,7 +1132,7 @@ impl JanusApp {
         route: Route,
         echo: bool,
         source: Option<(u64, u64)>,
-        mqtt_options: Option<(janus_services::mqtt::Mqtt311Options, bool, bool)>,
+        mqtt_options: Option<MqttConnect>,
         cx: &mut Cx<'_>,
     ) {
         let k = route.key();
@@ -1276,28 +1325,15 @@ impl JanusApp {
         } else {
             target(k, &p, &ca, echo)
         };
-        let mqtt_clean_session = mqtt_options.as_ref().is_none_or(|(_, clean, _)| *clean);
+        let mqtt_clean_session = mqtt_options.as_ref().is_none_or(|connect| connect.clean);
         let mqtt_recovery_enabled = mqtt_options
             .as_ref()
-            .is_some_and(|(_, _, recovery)| *recovery);
-        let target = match chosen.map(|selection| match (selection, mqtt_options) {
-            (NetworkTarget::MqttTcp { host, port, .. }, Some((options, _, _))) => {
-                NetworkTarget::MqttTcpConfigured {
-                    host,
-                    port,
-                    options,
-                }
-            }
-            (NetworkTarget::MqttTls { host, port, ca, .. }, Some((options, _, _))) => {
-                NetworkTarget::MqttTlsConfigured {
-                    host,
-                    port,
-                    ca,
-                    options,
-                }
-            }
-            (selection, _) => selection,
-        }) {
+            .is_some_and(|connect| connect.recovery);
+        let chosen = match mqtt_options {
+            Some(connect) => chosen.and_then(|base| connect.target(base)),
+            None => chosen,
+        };
+        let target = match chosen {
             Ok(v) => v,
             Err(e) => {
                 if rfc {
@@ -1380,6 +1416,11 @@ impl JanusApp {
                         link.profile_id = profile_id;
                         link.rfc2217 = rfc;
                         link.mqtt_clean_session = mqtt_clean_session;
+                        if app.service.mqtt_connack(key).is_some()
+                            && let Some(version) = app.service.mqtt_version(key)
+                        {
+                            link.mqtt_version = version;
+                        }
                         link.mqtt_recovery_enabled = mqtt_recovery_enabled;
                         if !echo || !crate::workspace_probe_enabled() {
                             link.tcp_tab_endpoint = peer_endpoint;
@@ -2194,6 +2235,47 @@ mod tests {
             assert_eq!(session.network.as_ref().unwrap().error.as_deref(), expected);
             assert_eq!(session.lines[0].data, b"closed");
         }
+    }
+
+    #[test]
+    fn selected_mqtt_version_preserves_tcp_and_tls_without_downgrading() {
+        let build = |version| MqttConnect {
+            options: Mqtt311Options::new("fixture").unwrap(),
+            clean: true,
+            recovery: false,
+            version,
+        };
+        let tcp = || NetworkTarget::MqttTcp {
+            host: "localhost".into(),
+            port: 1883,
+            client_id: "fixture".into(),
+        };
+        let tls = || NetworkTarget::MqttTls {
+            host: "localhost".into(),
+            port: 8883,
+            client_id: "fixture".into(),
+            ca: "ca.pem".into(),
+        };
+        assert!(matches!(
+            build(MqttVersion::V311).target(tcp()),
+            Ok(NetworkTarget::MqttTcpConfigured { port: 1883, .. })
+        ));
+        assert!(matches!(
+            build(MqttVersion::V311).target(tls()),
+            Ok(NetworkTarget::MqttTlsConfigured { port: 8883, .. })
+        ));
+        assert!(matches!(
+            build(MqttVersion::V5).target(tcp()),
+            Ok(NetworkTarget::Mqtt5TcpConfigured { port: 1883, .. })
+        ));
+        assert!(
+            matches!(build(MqttVersion::V5).target(tls()), Ok(NetworkTarget::Mqtt5TlsConfigured { port: 8883, ca, .. }) if ca == std::path::Path::new("ca.pem"))
+        );
+        assert!(
+            build(MqttVersion::V5)
+                .target(NetworkTarget::LocalEcho)
+                .is_err()
+        );
     }
 
     #[test]

@@ -5,10 +5,12 @@
 pub use crate::app_service::mqtt_service::Event;
 use janus_transports::mqtt::Mqtt311Client;
 /// Negotiated protocol version of a live MQTT session.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum MqttVersion {
     #[default]
+    #[serde(rename = "3.1.1")]
     V311,
+    #[serde(rename = "5")]
     V5,
 }
 
