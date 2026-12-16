@@ -2,9 +2,12 @@
 
 <h1 align="center">Janus</h1>
 
-<p align="center">连接设备，收发数据，查看实时波形。</p>
+<p align="center"><strong>连接设备，收发数据，查看实时波形。</strong></p>
 
 <p align="center">
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/build-v0.1.0--dev-blue" alt="开发版本 v0.1.0-dev，尚未发布"></a>
+  <a href="https://github.com/XiaoPb/janus/stargazers"><img src="https://img.shields.io/github/stars/XiaoPb/janus" alt="GitHub 星标数"></a>
+  <a href="docs/upgrade/34-cross-platform-desktop.md"><img src="https://img.shields.io/badge/targets-Windows%20%7C%20macOS%20%7C%20Linux-6e7781" alt="目标平台：Windows、macOS、Linux"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache 2.0 许可证"></a>
   <a href="https://github.com/XiaoPb/janus/actions/workflows/desktop.yml"><img src="https://github.com/XiaoPb/janus/actions/workflows/desktop.yml/badge.svg" alt="桌面 CI 状态"></a>
 </p>

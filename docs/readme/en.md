@@ -2,9 +2,12 @@
 
 <h1 align="center">Janus</h1>
 
-<p align="center">Connect devices, exchange data, and view live waveforms.</p>
+<p align="center"><strong>Connect devices, exchange data, and view live waveforms.</strong></p>
 
 <p align="center">
+  <a href="../../Cargo.toml"><img src="https://img.shields.io/badge/build-v0.1.0--dev-blue" alt="Development build v0.1.0-dev, not released"></a>
+  <a href="https://github.com/XiaoPb/janus/stargazers"><img src="https://img.shields.io/github/stars/XiaoPb/janus" alt="GitHub stars"></a>
+  <a href="../upgrade/34-cross-platform-desktop.md"><img src="https://img.shields.io/badge/targets-Windows%20%7C%20macOS%20%7C%20Linux-6e7781" alt="Target platforms: Windows, macOS, Linux"></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache 2.0 license"></a>
   <a href="https://github.com/XiaoPb/janus/actions/workflows/desktop.yml"><img src="https://github.com/XiaoPb/janus/actions/workflows/desktop.yml/badge.svg" alt="Desktop CI status"></a>
 </p>
