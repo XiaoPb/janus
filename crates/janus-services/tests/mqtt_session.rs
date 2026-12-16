@@ -155,9 +155,17 @@ fn facade_keeps_topics_separate_and_retires_epochs() {
             }
             s.write_all(&[32, 2, 0, 0]).unwrap();
             if i == 0 {
+                let mut previous_id = None;
                 for topic in b"ab" {
-                    expect(&mut s, &[0x82, 6, 0, 1, 0, 1, *topic, 0]);
-                    s.write_all(&[0x90, 3, 0, 1, 0]).unwrap();
+                    expect(&mut s, &[0x82, 6]);
+                    let mut id_bytes = [0; 2];
+                    s.read_exact(&mut id_bytes).unwrap();
+                    let id = u16::from_be_bytes(id_bytes);
+                    assert_ne!(id, 0);
+                    assert_ne!(previous_id.replace(id), Some(id));
+                    expect(&mut s, &[0, 1, *topic, 0]);
+                    s.write_all(&[0x90, 3, id_bytes[0], id_bytes[1], 0])
+                        .unwrap();
                 }
                 s.write_all(b"\x31\x05\0\x01ax=\x30\x05\0\x01b2\n\x30\x05\0\x01a1\n")
                     .unwrap();

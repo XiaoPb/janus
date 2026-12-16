@@ -1,9 +1,14 @@
 //! Both TCP and TLS use the same MQTT state machine. The session worker
 //! is the only writer. A partially read packet survives intervening commands.
-use super::{INPUT, INVALID, LIMIT, decode, field, packet};
+use super::{INPUT, INVALID, LIMIT, valid_topic};
 use crate::{
     TransportError,
     session::{Boundary, Capabilities, Command, Output, RequestId, Route, Session},
+};
+use bytes::{Bytes, BytesMut};
+use rumqttc::mqttbytes::{
+    QoS,
+    v4::{Connect, ConnectReturnCode, Packet, Publish, Subscribe, SubscribeReasonCode},
 };
 use std::{
     collections::HashMap,
@@ -148,24 +153,37 @@ async fn bounded<T>(limit: Duration, future: impl Future<Output = io::Result<T>>
         .map_err(|_| io::Error::from(ErrorKind::TimedOut))?
 }
 
-async fn frame(
-    reader: &mut (impl AsyncRead + Unpin),
-    limit: Duration,
-) -> io::Result<(u8, Vec<u8>)> {
+async fn frame(reader: &mut (impl AsyncRead + Unpin), limit: Duration) -> io::Result<Packet> {
     // Idle connections wait for a first byte without an artificial timeout.
     let header = reader.read_u8().await?;
     bounded(limit, async {
+        let mut header_wire = [0; 4];
+        header_wire[0] = header;
         let mut size = 0usize;
         for shift in [0, 7, 14] {
             let byte = reader.read_u8().await?;
+            header_wire[1 + shift / 7] = byte;
             size |= usize::from(byte & 127) << shift;
             if size > LIMIT || (shift != 0 && byte == 0) {
                 return Err(INVALID.into());
             }
             if byte < 128 {
-                let mut body = vec![0; size];
-                reader.read_exact(&mut body).await?;
-                return Ok((header, body));
+                if !matches!(header, 0x20 | 0x30 | 0x31 | 0x90)
+                    || (header == 0x20 && size != 2)
+                    || (header == 0x90 && size != 3)
+                {
+                    return Err(INVALID.into());
+                }
+                let prefix = 2 + shift / 7;
+                let mut wire = BytesMut::with_capacity(size + prefix);
+                wire.extend_from_slice(&header_wire[..prefix]);
+                wire.resize(size + prefix, 0);
+                reader.read_exact(&mut wire[prefix..]).await?;
+                // CONNACK reserved flags must stay zero with a clean session.
+                if header == 0x20 && wire[prefix] != 0 {
+                    return Err(INVALID.into());
+                }
+                return Packet::read(&mut wire, LIMIT).map_err(|e| io::Error::new(INVALID, e));
             }
         }
         Err(INVALID.into())
@@ -175,12 +193,15 @@ async fn frame(
 
 async fn write(
     writer: &mut (impl AsyncWrite + Unpin),
-    header: u8,
-    body: &[u8],
+    packet: Packet,
     limit: Duration,
 ) -> io::Result<()> {
+    let mut wire = BytesMut::new();
+    packet
+        .write(&mut wire, LIMIT + 4)
+        .map_err(|e| io::Error::new(INPUT, e))?;
     bounded(limit, async {
-        writer.write_all(&packet(header, body)).await?;
+        writer.write_all(&wire).await?;
         writer.flush().await
     })
     .await
@@ -188,26 +209,24 @@ async fn write(
 
 type Pending = HashMap<u16, (RequestId, Instant)>;
 
-fn incoming(header: u8, body: Vec<u8>, pending: &mut Pending, out: &Output) -> io::Result<()> {
-    if header == 0x90 {
-        let [hi, lo, code] = body.as_slice() else {
-            return Err(INVALID.into());
-        };
-        let (id, _) = pending
-            .remove(&u16::from_be_bytes([*hi, *lo]))
-            .ok_or(INVALID)?;
-        let result = match code {
-            0 => Ok(()),
-            128 => Err(TransportError::Io(
-                ErrorKind::PermissionDenied,
-                "subscription denied".into(),
-            )),
-            _ => return Err(INVALID.into()),
-        };
-        out.completed(id, result);
-    } else {
-        let p = decode(header, body)?;
-        out.rx(Route::Topic(p.topic), p.payload, p.retain);
+fn incoming(packet: Packet, pending: &mut Pending, out: &Output) -> io::Result<()> {
+    match packet {
+        Packet::SubAck(ack) => {
+            let (id, _) = pending.remove(&ack.pkid).ok_or(INVALID)?;
+            let result = match ack.return_codes.as_slice() {
+                [SubscribeReasonCode::Success(QoS::AtMostOnce)] => Ok(()),
+                [SubscribeReasonCode::Failure] => Err(TransportError::Io(
+                    ErrorKind::PermissionDenied,
+                    "subscription denied".into(),
+                )),
+                _ => return Err(INVALID.into()),
+            };
+            out.completed(id, result);
+        }
+        Packet::Publish(p) if valid_topic(&p.topic) => {
+            out.rx(Route::Topic(p.topic), p.payload.to_vec(), p.retain);
+        }
+        _ => return Err(INVALID.into()),
     }
     Ok(())
 }
@@ -220,12 +239,12 @@ async fn exchange(
     out: Output,
 ) -> io::Result<()> {
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let mut hello = b"\0\x04MQTT\x04\x02\0\0".to_vec();
-    hello.extend_from_slice(&super::client_field(id)?);
-    write(&mut writer, 0x10, &hello, limit).await?;
+    let mut hello = Connect::new(id);
+    hello.keep_alive = 0;
+    write(&mut writer, Packet::Connect(hello), limit).await?;
     match bounded(limit, frame(&mut reader, limit)).await? {
-        (0x20, b) if b == [0, 0] => {}
-        (0x20, b) if matches!(b.as_slice(), [0, 1..=5]) => {
+        Packet::ConnAck(ack) if ack.code == ConnectReturnCode::Success => {}
+        Packet::ConnAck(_) => {
             return Err(io::Error::new(
                 ErrorKind::ConnectionRefused,
                 "broker refused CONNECT",
@@ -235,6 +254,7 @@ async fn exchange(
     }
     out.opened();
     let mut pending = Pending::new();
+    let mut next_id = 0u16;
     loop {
         let next = frame(&mut reader, limit);
         tokio::pin!(next);
@@ -245,23 +265,27 @@ async fn exchange(
             }
             let command = tokio::select! {
                 data=&mut next => {
-                    let (header,body)=data?;
-                    incoming(header,body,&mut pending,&out)?;
+                    incoming(data?,&mut pending,&out)?;
                     break;
                 }
                 command=commands.recv_async()=>command,
                 _=tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() =>return Err(ErrorKind::TimedOut.into()),
             };
             match command {
-                Ok(Command::Close) | Err(_) => return write(&mut writer, 0xe0, &[], limit).await,
+                Ok(Command::Close) | Err(_) => {
+                    return write(&mut writer, Packet::Disconnect, limit).await;
+                }
                 Ok(Command::Send(id, request)) => {
                     let Route::Topic(topic) = &request.route else {
                         return Err(INPUT.into());
                     };
-                    let mut body = field(topic)?;
-                    body.extend_from_slice(&request.payload);
-                    let result =
-                        write(&mut writer, 0x30 | u8::from(request.retain), &body, limit).await;
+                    let mut publication = Publish::from_bytes(
+                        topic.clone(),
+                        QoS::AtMostOnce,
+                        Bytes::copy_from_slice(&request.payload),
+                    );
+                    publication.retain = request.retain;
+                    let result = write(&mut writer, Packet::Publish(publication), limit).await;
                     out.sent(
                         id,
                         request,
@@ -276,13 +300,15 @@ async fn exchange(
                     out.completed(id, Err(TransportError::Unsupported))
                 }
                 Ok(Command::Subscribe(id, topic)) => {
-                    let n = (1..=u16::MAX)
-                        .find(|n| !pending.contains_key(n))
+                    let n = (0..u16::MAX)
+                        .find_map(|_| {
+                            next_id = if next_id == u16::MAX { 1 } else { next_id + 1 };
+                            (!pending.contains_key(&next_id)).then_some(next_id)
+                        })
                         .ok_or_else(|| io::Error::other("no MQTT identifier available"))?;
-                    let mut body = n.to_be_bytes().to_vec();
-                    body.extend_from_slice(&field(&topic)?);
-                    body.push(0);
-                    write(&mut writer, 0x82, &body, limit).await?;
+                    let mut sub = Subscribe::new(topic, QoS::AtMostOnce);
+                    sub.pkid = n;
+                    write(&mut writer, Packet::Subscribe(sub), limit).await?;
                     pending.insert(n, (id, Instant::now() + limit));
                 }
             }

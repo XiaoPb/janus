@@ -80,8 +80,8 @@ fn mqtt_session_delivers_publish_before_suback_and_reports_denial() {
         stream
             .write_all(&[0x30, 4, 0, 1, b'a', 1, 0x90, 3, 0, 1, 0])
             .unwrap();
-        read_exact(stream, &[0x82, 6, 0, 1, 0, 1, b'b', 0]);
-        stream.write_all(&[0x90, 3, 0, 1, 0x80]).unwrap();
+        read_exact(stream, &[0x82, 6, 0, 2, 0, 1, b'b', 0]);
+        stream.write_all(&[0x90, 3, 0, 2, 0x80]).unwrap();
         read_exact(stream, &[0xe0, 0]);
     });
     let mut session = mqtt::session(addr, "j1", WAIT);
@@ -219,5 +219,135 @@ fn explicit_tcp_sends_retained_publish_and_clear() {
         );
     }
     session.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+#[ignore = "requires Python cryptography; uses only an isolated TLS loopback broker"]
+fn mqtt_live_tls_accepts_correct_ca_and_rejects_wrong_ca() {
+    struct Fixture(std::process::Child);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let folder = std::env::temp_dir().join(format!("janus-mqtt-tls-{}", std::process::id()));
+    std::fs::create_dir(&folder).unwrap();
+    struct Files(std::path::PathBuf);
+    impl Drop for Files {
+        fn drop(&mut self) {
+            for item in ["ca.pem", "untrusted/ca.pem"] {
+                let _ = std::fs::remove_file(self.0.join(item));
+            }
+            let _ = std::fs::remove_dir(self.0.join("untrusted"));
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+    let files = Files(folder);
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/tests/mqtt_tls_loopback.py");
+    let python = r#"
+import asyncio, runpy, sys
+from pathlib import Path
+f = runpy.run_path(sys.argv[1])
+async def main():
+    folder = Path(sys.argv[2])
+    other = folder / "untrusted"
+    other.mkdir()
+    f["server_context"](other)
+    context = f["server_context"](folder)
+    broker = f["Broker"]()
+    async with await asyncio.start_server(broker.handle, "127.0.0.1", 0, ssl=context, ssl_handshake_timeout=3) as server:
+        print(server.sockets[0].getsockname()[1], flush=True)
+        await asyncio.sleep(12)
+asyncio.run(main())
+"#;
+    let mut fixture = Fixture(
+        std::process::Command::new("python")
+            .arg("-c")
+            .arg(python)
+            .arg(fixture)
+            .arg(&files.0)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdout = std::io::BufReader::new(fixture.0.stdout.take().unwrap());
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut stdout, &mut line).unwrap();
+    let port: u16 = line.trim().parse().unwrap();
+
+    let mut rejected = mqtt::tls_session(
+        "127.0.0.1",
+        port,
+        "probe",
+        &files.0.join("untrusted/ca.pem"),
+        WAIT,
+    );
+    let events = rejected.take_events().unwrap();
+    rejected.open().unwrap();
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opening);
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Closing);
+    assert!(matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        Event::Error(_)
+    ));
+    assert!(matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        Event::Closed { .. }
+    ));
+
+    let mut live = mqtt::tls_session("127.0.0.1", port, "verified", &files.0.join("ca.pem"), WAIT);
+    let events = live.take_events().unwrap();
+    live.open().unwrap();
+    opened(&events);
+    let sub = live
+        .execute(Control::Subscribe("janus/parity".into()))
+        .unwrap();
+    assert_eq!(
+        events.recv_timeout(WAIT).unwrap(),
+        Event::CommandCompleted {
+            request_id: sub,
+            result: Ok(())
+        }
+    );
+    let tx = live
+        .send(SendRequest::topic("janus/parity", [0, 255, 7]))
+        .unwrap();
+    for request in [Some(tx), None] {
+        assert!(
+            matches!(events.recv_timeout(WAIT).unwrap(),Event::Data {packet,request_id}
+            if request_id==request && packet.payload.as_ref()==[0,255,7] && packet.route==Route::Topic("janus/parity".into()))
+        );
+    }
+    live.close().unwrap();
+}
+
+#[test]
+fn malformed_single_topic_suback_length_is_rejected_before_body_read() {
+    let (addr, server) = broker(|stream| {
+        read_exact(stream, &[0x82, 6, 0, 1, 0, 1, b'a', 0]);
+        // No body follows. The length is already invalid and must not cause
+        // allocation or wait for the remainder of the packet.
+        stream.write_all(&[0x90, 0xff, 0xff, 0x3f]).unwrap();
+        assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
+    });
+    let mut session = mqtt::session(addr, "j1", WAIT);
+    let events = session.take_events().unwrap();
+    session.open().unwrap();
+    opened(&events);
+    session.execute(Control::Subscribe("a".into())).unwrap();
+    let mut malformed = false;
+    loop {
+        match events.recv_timeout(WAIT).unwrap() {
+            Event::Error(TransportError::Io(std::io::ErrorKind::InvalidData, _)) => {
+                malformed = true
+            }
+            Event::Closed { .. } => break,
+            _ => {}
+        }
+    }
+    assert!(malformed);
     server.join().unwrap();
 }
