@@ -13,11 +13,13 @@ pub mod windows;
 const MAGIC: [u8; 2] = *b"JM";
 const VERSION: u8 = 1;
 const HEADER: usize = 9;
-const MAX_BODY: usize = 10;
+const MAX_BODY: usize = 28;
+pub const CHART_STATISTICS_MAX_SAMPLES: u32 = 65_536;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestBody {
     ChartSummary,
+    ChartStatistics,
     ChartPause { expected_revision: u64 },
 }
 
@@ -41,6 +43,63 @@ pub struct ChartState {
     pub revision: u64,
 }
 
+/// One immutable aggregate of a locally selected waveform viewport.
+/// Store validated IEEE bits so typed replies retain exact wire equality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChartStatistics {
+    count: u32,
+    min: u64,
+    max: u64,
+    mean: u64,
+}
+
+impl ChartStatistics {
+    pub fn from_aggregates(count: u32, min: f64, max: f64, mean: f64) -> Option<Self> {
+        if !(5..=CHART_STATISTICS_MAX_SAMPLES).contains(&count)
+            || !min.is_finite()
+            || !max.is_finite()
+            || !mean.is_finite()
+            || !(min..=max).contains(&mean)
+            || !(max - min).is_finite()
+        {
+            return None;
+        }
+        Some(Self {
+            count,
+            min: min.to_bits(),
+            max: max.to_bits(),
+            mean: mean.to_bits(),
+        })
+    }
+    pub fn count(self) -> u32 {
+        self.count
+    }
+    pub fn min(self) -> f64 {
+        f64::from_bits(self.min)
+    }
+    pub fn max(self) -> f64 {
+        f64::from_bits(self.max)
+    }
+    pub fn mean(self) -> f64 {
+        f64::from_bits(self.mean)
+    }
+    pub fn diff(self) -> f64 {
+        self.max() - self.min()
+    }
+}
+
+/// Deliberately limited roster for the chart preview. It never grants a
+/// target; the native desktop chooses the scope before publishing this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChartRoster(bool);
+impl ChartRoster {
+    pub const fn with_statistics(allowed: bool) -> Self {
+        Self(allowed)
+    }
+    pub const fn has_statistics(self) -> bool {
+        self.0
+    }
+}
 /// Stable coarse failures, never peer names, policy details or local paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
@@ -53,6 +112,7 @@ pub enum Refusal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplyBody {
     ChartSummary(ChartState),
+    ChartStatistics(ChartStatistics),
     ChartPaused(ChartState),
     Refused(Refusal),
 }
@@ -69,10 +129,11 @@ fn invalid() -> io::Error {
 
 fn body_len(kind: u8) -> Option<usize> {
     match kind {
-        1 => Some(0),
+        1 | 3 => Some(0),
         2 => Some(8),
         0x81 | 0x82 => Some(10),
         0x83 => Some(1),
+        0x84 => Some(28),
         _ => None,
     }
 }
@@ -129,12 +190,12 @@ fn read_frame(input: &mut impl Read, reply: bool) -> io::Result<Option<Frame>> {
 pub fn read_request(input: &mut impl Read) -> io::Result<Option<Request>> {
     Ok(read_frame(input, false)?.map(|frame| Request {
         id: frame.id,
-        body: if frame.kind == 1 {
-            RequestBody::ChartSummary
-        } else {
-            RequestBody::ChartPause {
+        body: match frame.kind {
+            1 => RequestBody::ChartSummary,
+            3 => RequestBody::ChartStatistics,
+            _ => RequestBody::ChartPause {
                 expected_revision: u64::from_le_bytes(frame.body[..8].try_into().unwrap()),
-            }
+            },
         },
     }))
 }
@@ -142,6 +203,7 @@ pub fn read_request(input: &mut impl Read) -> io::Result<Option<Request>> {
 pub fn write_request(out: &mut impl Write, request: Request) -> io::Result<()> {
     match request.body {
         RequestBody::ChartSummary => write_frame(out, 1, request.id, &[]),
+        RequestBody::ChartStatistics => write_frame(out, 3, request.id, &[]),
         RequestBody::ChartPause { expected_revision } => {
             write_frame(out, 2, request.id, &expected_revision.to_le_bytes())
         }
@@ -165,7 +227,7 @@ pub fn read_reply(input: &mut impl Read) -> io::Result<Option<Reply>> {
                 1 => true,
                 _ => return Err(invalid()),
             };
-            let revision = u64::from_le_bytes(frame.body[2..].try_into().unwrap());
+            let revision = u64::from_le_bytes(frame.body[2..10].try_into().unwrap());
             let state = ChartState {
                 transport,
                 paused,
@@ -179,6 +241,15 @@ pub fn read_reply(input: &mut impl Read) -> io::Result<Option<Reply>> {
                 return Err(invalid());
             }
         }
+        0x84 => ReplyBody::ChartStatistics(
+            ChartStatistics::from_aggregates(
+                u32::from_le_bytes(frame.body[..4].try_into().unwrap()),
+                f64::from_le_bytes(frame.body[4..12].try_into().unwrap()),
+                f64::from_le_bytes(frame.body[12..20].try_into().unwrap()),
+                f64::from_le_bytes(frame.body[20..28].try_into().unwrap()),
+            )
+            .ok_or_else(invalid)?,
+        ),
         0x83 => ReplyBody::Refused(match frame.body[0] {
             1 => Refusal::Unauthorized,
             2 => Refusal::Stale,
@@ -198,7 +269,7 @@ pub fn write_reply(out: &mut impl Write, reply: Reply) -> io::Result<()> {
             if is_pause && !state.paused {
                 return Err(invalid());
             }
-            let mut body = [0; MAX_BODY];
+            let mut body = [0; 10];
             body[0] = match state.transport {
                 ChartTransport::Uart => 1,
                 ChartTransport::Ble => 2,
@@ -207,6 +278,14 @@ pub fn write_reply(out: &mut impl Write, reply: Reply) -> io::Result<()> {
             body[1] = u8::from(state.paused);
             body[2..].copy_from_slice(&state.revision.to_le_bytes());
             write_frame(out, if is_pause { 0x82 } else { 0x81 }, reply.id, &body)
+        }
+        ReplyBody::ChartStatistics(stats) => {
+            let mut body = [0; MAX_BODY];
+            body[..4].copy_from_slice(&stats.count.to_le_bytes());
+            body[4..12].copy_from_slice(&stats.min.to_le_bytes());
+            body[12..20].copy_from_slice(&stats.max.to_le_bytes());
+            body[20..].copy_from_slice(&stats.mean.to_le_bytes());
+            write_frame(out, 0x84, reply.id, &body)
         }
         ReplyBody::Refused(reason) => write_frame(
             out,
@@ -291,6 +370,33 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn chart_statistics_are_bounded_finite_and_round_trip() -> io::Result<()> {
+        for (count, min, max, mean) in [
+            (4, 0.0, 2.0, 1.0),
+            (65_537, 0.0, 2.0, 1.0),
+            (5, 0.0, 2.0, f64::NAN),
+            (5, 0.0, 2.0, 3.0),
+            (5, -f64::MAX, f64::MAX, 0.0),
+        ] {
+            assert!(ChartStatistics::from_aggregates(count, min, max, mean).is_none());
+        }
+        let stats = ChartStatistics::from_aggregates(5, 1.0, 4.0, 2.0).unwrap();
+        let mut frame = Vec::new();
+        let reply = Reply {
+            id: 1,
+            body: ReplyBody::ChartStatistics(stats),
+        };
+        write_reply(&mut frame, reply)?;
+        assert_eq!(read_reply(&mut &frame[..])?, Some(reply));
+        assert_eq!(stats.diff(), 3.0);
+        frame[HEADER..HEADER + 4].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(
+            read_reply(&mut &frame[..]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        Ok(())
+    }
     #[test]
     fn reply_round_trip_validates_transport_bool_and_pause_postcondition() -> io::Result<()> {
         let status = ChartState {

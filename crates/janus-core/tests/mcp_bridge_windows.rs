@@ -461,6 +461,30 @@ fn sealed_candidate_child() -> io::Result<()> {
             }
             return Ok(());
         }
+        if mode == "stats" || mode == "stats-off" {
+            let roster = channel.receive_roster(deadline).await?;
+            assert_eq!(roster.has_statistics(), mode == "stats");
+            let response = channel
+                .round_trip(
+                    Request {
+                        id: 81,
+                        body: RequestBody::ChartStatistics,
+                    },
+                    deadline,
+                )
+                .await;
+            if mode == "stats-off" {
+                assert!(response.is_err());
+            } else {
+                assert_eq!(
+                    response?,
+                    ReplyBody::ChartStatistics(
+                        ChartStatistics::from_aggregates(5, 1.0, 5.0, 3.0).unwrap()
+                    )
+                );
+            }
+            return Ok(());
+        }
         let reply = channel
             .round_trip(
                 Request {
@@ -469,8 +493,12 @@ fn sealed_candidate_child() -> io::Result<()> {
                 },
                 deadline,
             )
-            .await?;
-        assert_eq!(reply, ReplyBody::Refused(Refusal::Unauthorized));
+            .await;
+        if mode == "legacy" {
+            assert!(reply.is_err());
+        } else {
+            assert_eq!(reply?, ReplyBody::Refused(Refusal::Unauthorized));
+        }
         Ok(())
     })
 }
@@ -480,7 +508,7 @@ fn sealed_candidate_requires_both_local_confirmations() -> io::Result<()> {
     use janus_core::mcp_bridge::{pairing::Host, windows::PrivateServer};
     use std::{io::Write as _, time::Instant};
     test_runtime()?.block_on(async {
-        for mode in ["deny", "allow"] {
+        for mode in ["deny", "allow", "stats", "stats-off", "legacy"] {
             let now = Instant::now();
             let deadline = now + Duration::from_secs(3);
             let mut host = Host::new(now).unwrap();
@@ -513,16 +541,54 @@ fn sealed_candidate_requires_both_local_confirmations() -> io::Result<()> {
                 drop(pending);
             } else {
                 let mut channel = pending.confirm_locally(deadline).await?;
-                assert_eq!(
-                    channel.receive_request(deadline).await?,
-                    Request {
-                        id: 81,
-                        body: RequestBody::ChartSummary
+                match mode {
+                    "legacy" => {
+                        assert!(
+                            channel
+                                .publish_roster(ChartRoster::with_statistics(true), deadline)
+                                .await
+                                .is_err()
+                        );
                     }
-                );
-                channel
-                    .reply(ReplyBody::Refused(Refusal::Unauthorized), deadline)
-                    .await?;
+                    "stats-off" => {
+                        channel
+                            .publish_roster(ChartRoster::with_statistics(false), deadline)
+                            .await?;
+                        assert!(channel.receive_request(deadline).await.is_err());
+                    }
+                    "stats" => {
+                        channel
+                            .publish_roster(ChartRoster::with_statistics(true), deadline)
+                            .await?;
+                        assert_eq!(
+                            channel.receive_request(deadline).await?,
+                            Request {
+                                id: 81,
+                                body: RequestBody::ChartStatistics
+                            }
+                        );
+                        channel
+                            .reply(
+                                ReplyBody::ChartStatistics(
+                                    ChartStatistics::from_aggregates(5, 1.0, 5.0, 3.0).unwrap(),
+                                ),
+                                deadline,
+                            )
+                            .await?;
+                    }
+                    _ => {
+                        assert_eq!(
+                            channel.receive_request(deadline).await?,
+                            Request {
+                                id: 81,
+                                body: RequestBody::ChartSummary
+                            }
+                        );
+                        channel
+                            .reply(ReplyBody::Refused(Refusal::Unauthorized), deadline)
+                            .await?;
+                    }
+                }
                 // Keep this process/channel live while the child receives the actual reply.
                 loop {
                     if let Some(status) = child.0.try_wait()? {

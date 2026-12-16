@@ -355,6 +355,11 @@ fn explicit_live_mode_has_only_static_tools_and_unpaired_denial() {
             "tools/call",
             json!({"name":"chart_pause","arguments":{"expectedRevision":1,"target":"COM9"}}),
         ),
+        modern(
+            6,
+            "tools/call",
+            json!({"name":"chart_statistics","arguments":{}}),
+        ),
     ] {
         writeln!(input, "{request}").unwrap();
     }
@@ -377,7 +382,7 @@ fn explicit_live_mode_has_only_static_tools_and_unpaired_denial() {
         );
         assert!(replies[id]["result"]["structuredContent"]["revision"].is_null());
     }
-    for id in [3, 4] {
+    for id in [3, 4, 5] {
         assert_eq!(replies[id]["error"]["code"], -32602);
     }
 }

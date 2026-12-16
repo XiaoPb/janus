@@ -2,8 +2,9 @@
 //! Its UI, proof and confirmation run off the MCP stdio request loop.
 use super::{Era, ok, tool_error, windows_prompt};
 use janus_core::mcp_bridge::{
-    ChartState, ChartTransport, Refusal, ReplyBody, Request, RequestBody, pairing::Client,
-    windows::connect_candidate,
+    ChartState, ChartStatistics, ChartTransport, Refusal, ReplyBody, Request, RequestBody,
+    pairing::Client,
+    windows::{PipeLiveness, connect_candidate},
 };
 use serde_json::{Map, Value, json};
 use std::{
@@ -42,6 +43,7 @@ const CALL_TIME: Duration = Duration::from_secs(12);
 enum Name {
     Summary,
     Pause,
+    Statistics,
 }
 
 impl Name {
@@ -49,28 +51,39 @@ impl Name {
         match value {
             "chart_summary" => Some(Self::Summary),
             "chart_pause" => Some(Self::Pause),
+            "chart_statistics" => Some(Self::Statistics),
             _ => None,
         }
     }
 
-    pub fn tools() -> Value {
-        json!([
-            {
+    pub fn tools(statistics: bool) -> Value {
+        let mut tools = vec![
+            json!({
                 "name":"chart_summary", "description":"Read the locally paired Janus chart summary.",
                 "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
                 "annotations":{"readOnlyHint":true,"openWorldHint":false}
-            },
-            {
+            }),
+            json!({
                 "name":"chart_pause", "description":"Request local approval to pause the paired Janus chart display.",
                 "inputSchema":{"type":"object","properties":{"expectedRevision":{"type":"integer","minimum":0,"maximum":u64::MAX}},"required":["expectedRevision"],"additionalProperties":false},
                 "annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}
-            }
-        ])
+            }),
+        ];
+        if statistics {
+            tools.push(json!({
+                "name":"chart_statistics",
+                "description":"Read one locally approved frozen aggregate; no raw samples or identifiers.",
+                "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
+                "annotations":{"readOnlyHint":true,"openWorldHint":false}
+            }));
+        }
+        Value::Array(tools)
     }
 
     fn input(self, args: &Map<String, Value>) -> Option<RequestBody> {
         match self {
             Self::Summary if args.is_empty() => Some(RequestBody::ChartSummary),
+            Self::Statistics if args.is_empty() => Some(RequestBody::ChartStatistics),
             Self::Pause if args.len() == 1 => Some(RequestBody::ChartPause {
                 expected_revision: args.get("expectedRevision")?.as_u64()?,
             }),
@@ -79,12 +92,13 @@ impl Name {
     }
 }
 
-pub fn tools() -> Value {
-    Name::tools()
+pub fn tools(statistics: bool) -> Value {
+    Name::tools(statistics)
 }
 
-pub fn request(name: &str, args: &Map<String, Value>) -> Option<RequestBody> {
-    Name::parse(name)?.input(args)
+pub fn request(name: &str, args: &Map<String, Value>, statistics: bool) -> Option<RequestBody> {
+    let request = Name::parse(name)?.input(args)?;
+    (request != RequestBody::ChartStatistics || statistics).then_some(request)
 }
 
 #[derive(Clone, Copy)]
@@ -114,9 +128,18 @@ fn chart(state: ChartState) -> Value {
     json!({"isError":false,"structuredContent":data,"content":[{"type":"text","text":data.to_string()}]})
 }
 
+fn frozen_statistics(stats: ChartStatistics) -> Value {
+    let data = json!({
+        "count":stats.count(),"min":stats.min(),"max":stats.max(),
+        "mean":stats.mean(),"diff":stats.diff()
+    });
+    json!({"isError":false,"structuredContent":data,"content":[{"type":"text","text":data.to_string()}]})
+}
+
 fn output(body: ReplyBody) -> Value {
     match body {
         ReplyBody::ChartSummary(state) | ReplyBody::ChartPaused(state) => chart(state),
+        ReplyBody::ChartStatistics(stats) => frozen_statistics(stats),
         ReplyBody::Refused(reason) => {
             match reason {
                 Refusal::Unauthorized => {
@@ -184,6 +207,7 @@ impl Prompt {
 pub struct Live {
     sender: SyncSender<Job>,
     ready: Arc<AtomicBool>,
+    statistics: Arc<Mutex<Option<PipeLiveness>>>,
     active: Arc<Mutex<Option<Active>>>,
     closed: Arc<AtomicBool>,
 }
@@ -195,10 +219,12 @@ impl Live {
     ) -> Self {
         let (sender, receiver) = mpsc::sync_channel::<Job>(1);
         let ready = Arc::new(AtomicBool::new(false));
+        let statistics = Arc::new(Mutex::new(None));
         let active = Arc::new(Mutex::new(None::<Active>));
         let closed = Arc::new(AtomicBool::new(false));
         let worker_closed = Arc::clone(&closed);
         let worker_ready = Arc::clone(&ready);
+        let worker_statistics = Arc::clone(&statistics);
         let worker_active = Arc::clone(&active);
         // No output from setup or native dialogs. A failure is simply unpaired.
         let _ = thread::Builder::new()
@@ -232,6 +258,14 @@ impl Live {
                     let mut channel = runtime.block_on(pending.confirm_locally(confirm)).ok()?;
                     if worker_closed.load(Ordering::Acquire) {
                         return None;
+                    }
+                    // A mismatched older preview never supplies a v2 roster.
+                    // Fail closed rather than enabling an implicit capability.
+                    let roster = runtime
+                        .block_on(channel.receive_roster(Instant::now() + Duration::from_secs(5)))
+                        .ok()?;
+                    if roster.has_statistics() {
+                        *worker_statistics.lock().ok()? = Some(channel.liveness_guard().ok()?);
                     }
                     worker_ready.store(true, Ordering::Release);
                     let mut sequence = 0u32;
@@ -293,14 +327,28 @@ impl Live {
         Self {
             sender,
             ready,
+            statistics,
             active,
             closed,
         }
     }
 
+    pub fn statistics_visible(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+            && !self.closed.load(Ordering::Acquire)
+            && self
+                .statistics
+                .lock()
+                .ok()
+                .is_some_and(|guard| guard.as_ref().is_some_and(|pipe| pipe.check().is_ok()))
+    }
+
     pub fn enqueue(&self, request: RequestBody, id: Value, era: Era) -> Result<(), Unavailable> {
         let mut active = self.active.lock().map_err(|_| Unavailable::NotPaired)?;
         if self.closed.load(Ordering::Acquire) || !self.ready.load(Ordering::Acquire) {
+            return Err(Unavailable::NotPaired);
+        }
+        if request == RequestBody::ChartStatistics && !self.statistics_visible() {
             return Err(Unavailable::NotPaired);
         }
         if active.is_some() {
@@ -451,6 +499,7 @@ mod tests {
             Live {
                 sender,
                 ready: Arc::new(AtomicBool::new(true)),
+                statistics: Arc::new(Mutex::new(None)),
                 active: Arc::new(Mutex::new(None)),
                 closed: Arc::new(AtomicBool::new(false)),
             },
@@ -534,6 +583,34 @@ mod tests {
             receiver.try_recv(),
             Err(mpsc::TryRecvError::Disconnected)
         ));
+    }
+    #[test]
+    fn frozen_stats_need_negotiated_schema_and_no_client_selector() {
+        let ids = |enabled| {
+            tools(enabled)
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(false), ["chart_summary", "chart_pause"]);
+        assert_eq!(
+            ids(true),
+            ["chart_summary", "chart_pause", "chart_statistics"]
+        );
+        assert!(request("chart_statistics", &Map::new(), false).is_none());
+        assert_eq!(
+            request("chart_statistics", &Map::new(), true),
+            Some(RequestBody::ChartStatistics)
+        );
+        let arbitrary = json!({"trace":0,"range":[0, 1]});
+        assert!(request("chart_statistics", arbitrary.as_object().unwrap(), true).is_none());
+        let stats = ChartStatistics::from_aggregates(5, 1.0, 5.0, 3.0).unwrap();
+        assert_eq!(
+            frozen_statistics(stats)["structuredContent"],
+            json!({"count":5,"min":1.0,"max":5.0,"mean":3.0,"diff":4.0})
+        );
     }
     #[test]
     fn exact_sibling_comparison_checks_file_identity() -> io::Result<()> {

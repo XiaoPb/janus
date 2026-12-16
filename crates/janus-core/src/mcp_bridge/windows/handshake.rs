@@ -5,7 +5,7 @@ use super::{
     open_client,
 };
 use crate::mcp_bridge::{
-    HEADER, MAX_BODY, Reply, ReplyBody, Request, RequestBody,
+    ChartRoster, HEADER, MAX_BODY, Reply, ReplyBody, Request, RequestBody,
     pairing::{AwaitingApproval, Challenge, Client, Host},
     read_reply, read_request, write_reply, write_request,
 };
@@ -20,6 +20,8 @@ const CHALLENGE: [u8; 4] = *b"JP\x01\x02";
 const PROOF: [u8; 4] = *b"JP\x01\x03";
 const HOST_APPROVAL: [u8; 4] = *b"JP\x01\x04";
 const CLIENT_APPROVAL: [u8; 4] = *b"JP\x01\x05";
+const ROSTER: [u8; 4] = *b"JR\x02\x01";
+const ROSTER_ACK: [u8; 4] = *b"JR\x02\x02";
 
 struct Candidate {
     pipe: PrivatePipe,
@@ -212,6 +214,8 @@ impl<const IS_HOST: bool> Pending<IS_HOST> {
         Ok(AuthenticatedPipe {
             pipe: Some(candidate.pipe),
             pending_request: None,
+            roster: None,
+            started: false,
         })
     }
 }
@@ -221,6 +225,8 @@ impl<const IS_HOST: bool> Pending<IS_HOST> {
 pub struct AuthenticatedPipe<const IS_HOST: bool> {
     pipe: Option<PrivatePipe>,
     pending_request: Option<Request>,
+    roster: Option<ChartRoster>,
+    started: bool,
 }
 
 async fn read_frame(
@@ -246,13 +252,36 @@ fn valid_reply(request: Request, body: ReplyBody) -> bool {
         (_, ReplyBody::Refused(_))
             | (RequestBody::ChartSummary, ReplyBody::ChartSummary(_))
             | (RequestBody::ChartPause { .. }, ReplyBody::ChartPaused(_))
+            | (RequestBody::ChartStatistics, ReplyBody::ChartStatistics(_))
     )
 }
 
-impl AuthenticatedPipe<true> {
-    /// Read-only, non-owning guard for UI effects after a typed request arrives.
+impl<const IS_HOST: bool> AuthenticatedPipe<IS_HOST> {
+    /// Read-only, non-owning guard; never retains a closed endpoint or a grant.
     pub fn liveness_guard(&self) -> io::Result<PipeLiveness> {
         self.pipe.as_ref().ok_or_else(denied)?.liveness_guard()
+    }
+}
+
+impl AuthenticatedPipe<true> {
+    /// Publish the locally granted scope once before any v2 requests.
+    pub async fn publish_roster(
+        &mut self,
+        roster: ChartRoster,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        let mut pipe = self.pipe.take().ok_or_else(denied)?;
+        if self.roster.is_some() || self.started {
+            return Err(denied());
+        }
+        let claimed = [u8::from(roster.has_statistics())];
+        send(&mut pipe, ROSTER, &claimed, deadline).await?;
+        if receive::<1>(&mut pipe, ROSTER_ACK, deadline).await? != claimed {
+            return Err(denied());
+        }
+        self.roster = Some(roster);
+        self.pipe = Some(pipe);
+        Ok(())
     }
 
     pub async fn receive_request(&mut self, deadline: Instant) -> io::Result<Request> {
@@ -262,6 +291,12 @@ impl AuthenticatedPipe<true> {
         }
         let (frame, len) = read_frame(&mut pipe, deadline).await?;
         let request = read_request(&mut &frame[..len])?.ok_or_else(denied)?;
+        if request.body == RequestBody::ChartStatistics
+            && !self.roster.is_some_and(ChartRoster::has_statistics)
+        {
+            return Err(denied());
+        }
+        self.started = true;
         self.pending_request = Some(request);
         self.pipe = Some(pipe);
         Ok(request)
@@ -288,12 +323,36 @@ impl AuthenticatedPipe<true> {
 }
 
 impl AuthenticatedPipe<false> {
+    /// Strict versioned handshake; never infer capabilities from tool names or
+    /// fall back after an unexpected or missing roster.
+    pub async fn receive_roster(&mut self, deadline: Instant) -> io::Result<ChartRoster> {
+        let mut pipe = self.pipe.take().ok_or_else(denied)?;
+        if self.roster.is_some() || self.started {
+            return Err(denied());
+        }
+        let claimed = receive::<1>(&mut pipe, ROSTER, deadline).await?;
+        let roster = match claimed {
+            [0] => ChartRoster::with_statistics(false),
+            [1] => ChartRoster::with_statistics(true),
+            _ => return Err(denied()),
+        };
+        send(&mut pipe, ROSTER_ACK, &claimed, deadline).await?;
+        self.roster = Some(roster);
+        self.pipe = Some(pipe);
+        Ok(roster)
+    }
     pub async fn round_trip(
         &mut self,
         request: Request,
         deadline: Instant,
     ) -> io::Result<ReplyBody> {
         let mut pipe = self.pipe.take().ok_or_else(denied)?;
+        if request.body == RequestBody::ChartStatistics
+            && !self.roster.is_some_and(ChartRoster::has_statistics)
+        {
+            return Err(denied());
+        }
+        self.started = true;
         let mut frame = Vec::new();
         write_request(&mut frame, request)?;
         pipe.write_all(&frame, deadline).await?;

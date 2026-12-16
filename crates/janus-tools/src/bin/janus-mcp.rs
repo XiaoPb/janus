@@ -504,10 +504,9 @@ impl State {
                     )
                 };
                 #[cfg(windows)]
-                let tools = self
-                    .live
-                    .as_ref()
-                    .map_or_else(synthetic, |_| windows_live::tools());
+                let tools = self.live.as_ref().map_or_else(synthetic, |live| {
+                    windows_live::tools(live.statistics_visible())
+                });
                 #[cfg(not(windows))]
                 let tools = synthetic();
                 let mut result = json!({"tools":tools});
@@ -526,7 +525,8 @@ impl State {
                     return reply(error(id, -32602, "Invalid params"));
                 }
                 #[cfg(windows)]
-                if self.live.is_some() {
+                if let Some(live) = self.live.as_ref() {
+                    let statistics = live.statistics_visible();
                     let empty = Map::new();
                     let arguments = match params.get("arguments") {
                         Some(Value::Object(args)) => args,
@@ -536,7 +536,7 @@ impl State {
                     let Some(request) = params
                         .get("name")
                         .and_then(Value::as_str)
-                        .and_then(|name| windows_live::request(name, arguments))
+                        .and_then(|name| windows_live::request(name, arguments, statistics))
                     else {
                         return reply(error(id, -32602, "Unknown tool or invalid arguments"));
                     };
