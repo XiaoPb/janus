@@ -4,7 +4,9 @@
 //! Only call blocking connect/stop/drop outside the UI event loop.
 pub use crate::app_service::mqtt_service::Event;
 use janus_transports::mqtt::Mqtt311Client;
-pub use janus_transports::mqtt::Publication;
+pub use janus_transports::mqtt::{
+    CleartextCredentials, Mqtt311Options, MqttConnAck, MqttWill, MqttWillQos, Publication,
+};
 use std::{
     io::{self, ErrorKind},
     net::SocketAddr,

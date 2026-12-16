@@ -36,6 +36,7 @@ pub(crate) struct Views {
 }
 #[derive(Default)]
 struct View {
+    connack: Option<janus_transports::mqtt::MqttConnAck>,
     subscriptions: BTreeSet<String>,
     pending: BTreeMap<u64, String>,
     messages: VecDeque<(u64, Arc<MqttMessage>)>,
@@ -116,6 +117,10 @@ impl Views {
         }
         Ok(())
     }
+    pub(crate) fn connected(&mut self, key: SessionKey, ack: janus_transports::mqtt::MqttConnAck) {
+        self.sessions.entry(key).or_default().connack = Some(ack);
+    }
+
     pub(crate) fn pending(&mut self, key: SessionKey, id: u64, topic: String) {
         self.sessions
             .entry(key)
@@ -191,6 +196,16 @@ impl Views {
     }
 }
 impl AppService {
+    /// The broker's actual current connection acknowledgement, not a local
+    /// inference from Clean Session nor an entry reusable across epochs.
+    pub fn mqtt_connack(&self, key: SessionKey) -> Option<janus_transports::mqtt::MqttConnAck> {
+        let live = self.live_session(key)?;
+        if live.state != crate::TransportState::Open || !live.capabilities.topics {
+            return None;
+        }
+        self.mqtt_views.sessions.get(&key)?.connack
+    }
+
     pub fn mqtt_snapshot(&self, key: SessionKey) -> Option<MqttSnapshot> {
         self.mqtt_snapshot_since(key, 0)
     }
@@ -208,7 +223,7 @@ impl AppService {
         )
     }
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct MqttProfile {
     pub id: String,
@@ -220,9 +235,35 @@ pub struct MqttProfile {
     /// Missing in v1 profiles written before cleartext transport selection; always default to TLS.
     #[serde(default)]
     pub plain_tcp: bool,
+    #[serde(default = "default_clean_session")]
+    pub clean_session: bool,
+    #[serde(default)]
+    pub keep_alive: u16,
     pub port: u16,
     pub collapsed: bool,
 }
+fn default_clean_session() -> bool {
+    true
+}
+
+impl Default for MqttProfile {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            group: String::new(),
+            host: String::new(),
+            client_id: String::new(),
+            ca_path: String::new(),
+            plain_tcp: false,
+            clean_session: default_clean_session(),
+            keep_alive: 0,
+            port: 0,
+            collapsed: false,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Profiles {
@@ -425,12 +466,26 @@ mod tests {
         save_mqtt_profiles(&path, std::slice::from_ref(&p)).unwrap();
         let mut saved: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        saved["profiles"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("plain_tcp");
+        let record = saved["profiles"][0].as_object_mut().unwrap();
+        for name in [
+            "username",
+            "password",
+            "will",
+            "cleartext_credentials",
+            "session_present",
+        ] {
+            assert!(!record.contains_key(name), "transient input leaked: {name}");
+        }
+        for key in ["plain_tcp", "clean_session", "keep_alive"] {
+            record.remove(key);
+        }
         fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
-        assert!(!load_mqtt_profiles(&path).unwrap()[0].plain_tcp);
+        let old = load_mqtt_profiles(&path).unwrap().remove(0);
+        assert!(!old.plain_tcp);
+        assert!(old.clean_session);
+        assert_eq!(old.keep_alive, 0);
+        p.clean_session = false;
+        p.keep_alive = 20;
         p.plain_tcp = true;
         p.name = "copy".into();
         save_mqtt_profiles(&path, std::slice::from_ref(&p)).unwrap();

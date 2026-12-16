@@ -366,3 +366,61 @@ fn tcp_listener_rejects_excess_connections_without_reassigning_peers() {
     }
     app.stop_tcp_listener(listener.id).unwrap();
 }
+
+#[test]
+fn mqtt_configured_connect_reports_actual_connack_for_the_exact_session() {
+    use janus_transports::mqtt::{CleartextCredentials, Mqtt311Options, MqttWill, MqttWillQos};
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let client = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut fixed = [0u8; 2];
+        socket.read_exact(&mut fixed).unwrap();
+        assert_eq!(fixed[0], 0x10);
+        assert_eq!(fixed[1] & 0x80, 0);
+        let mut body = vec![0; fixed[1] as usize];
+        socket.read_exact(&mut body).unwrap();
+        assert_eq!(&body[..7], &[0, 4, b'M', b'Q', b'T', b'T', 4]);
+        // Username, password, Will flag, Will QoS 1, and retain; clean=false.
+        assert_eq!(body[7], 0xec);
+        assert_eq!(&body[8..10], &[0, 20]);
+        assert_eq!(&body[10..], b"\0\x04test\0\x04will\0\x01*\0\x01u\0\x01p");
+        socket.write_all(&[0x20, 2, 1, 0]).unwrap();
+        socket.read_exact(&mut fixed).unwrap();
+        assert_eq!(fixed, [0xe0, 0]);
+    });
+    let options = Mqtt311Options::new("test")
+        .unwrap()
+        .with_clean_session(false)
+        .with_keep_alive(Duration::from_secs(20))
+        .unwrap()
+        .with_credentials("u", Some("p".into()), CleartextCredentials::Allow)
+        .unwrap()
+        .with_will(MqttWill::new("will", vec![b'*'], MqttWillQos::AtLeastOnce, true).unwrap());
+    let target = NetworkTarget::MqttTcpConfigured {
+        host: "127.0.0.1".into(),
+        port,
+        options,
+    };
+    let mut app = AppService::new();
+    let key = app.attach_network(target.open().unwrap()).unwrap();
+    assert!(app.mqtt_connack(key).unwrap().session_present);
+    assert!(
+        app.mqtt_connack(janus_services::SessionKey {
+            epoch: key.epoch + 1,
+            ..key
+        })
+        .is_none()
+    );
+    app.disconnect(key.session_id).unwrap();
+    app.pump();
+    assert!(app.mqtt_connack(key).is_none());
+    client.join().unwrap();
+}

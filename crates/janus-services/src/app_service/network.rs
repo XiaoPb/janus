@@ -2,7 +2,11 @@
 //! made until the caller explicitly opens a target.
 use super::*;
 use crate::{SessionKey, device_manager::DeviceHandle};
-use janus_transports::{TcpTransport, session::Session as TransportSession};
+use janus_transports::{
+    TcpTransport,
+    mqtt::{Mqtt311Options, MqttConnAck},
+    session::Session as TransportSession,
+};
 use std::{
     io,
     net::{SocketAddr, TcpListener},
@@ -32,6 +36,17 @@ pub enum NetworkTarget {
         client_id: String,
         ca: PathBuf,
     },
+    MqttTcpConfigured {
+        host: String,
+        port: u16,
+        options: Mqtt311Options,
+    },
+    MqttTlsConfigured {
+        host: String,
+        port: u16,
+        ca: PathBuf,
+        options: Mqtt311Options,
+    },
 }
 
 pub struct PreparedNetwork {
@@ -41,6 +56,7 @@ pub struct PreparedNetwork {
     pub endpoint: String,
     pub peer_endpoint: Option<SocketAddr>,
     identity: Option<crate::automation_plans::DeviceIdentity>,
+    mqtt_ack: Option<MqttConnAck>,
 }
 
 impl NetworkTarget {
@@ -64,9 +80,25 @@ impl NetworkTarget {
                 client_id: client_id.clone(),
                 tls: matches!(&self, Self::MqttTls { .. }),
             }),
+            Self::MqttTcpConfigured {
+                host,
+                port,
+                options,
+            }
+            | Self::MqttTlsConfigured {
+                host,
+                port,
+                options,
+                ..
+            } => Some(DeviceIdentity::Mqtt {
+                endpoint: format!("{host}:{port}"),
+                client_id: options.client_id().to_owned(),
+                tls: matches!(&self, Self::MqttTlsConfigured { .. }),
+            }),
             _ => None,
         };
         let mut echo = None;
+        let mut mqtt_ready = None;
         let mut rfc_probe = None;
         let mut peer_probe = None;
         let rfc = matches!(&self, Self::Rfc2217 { .. });
@@ -98,6 +130,36 @@ impl NetworkTarget {
                     &ca,
                     Duration::from_secs(10),
                 );
+                (session, TransportType::Mqtt, format!("{host}:{port}"))
+            }
+            Self::MqttTcpConfigured {
+                host,
+                port,
+                options,
+            } => {
+                let (session, ready) = janus_transports::mqtt::tcp_session_with_options(
+                    &host,
+                    port,
+                    options,
+                    Duration::from_secs(10),
+                )?;
+                mqtt_ready = Some(ready);
+                (session, TransportType::Mqtt, format!("{host}:{port}"))
+            }
+            Self::MqttTlsConfigured {
+                host,
+                port,
+                ca,
+                options,
+            } => {
+                let (session, ready) = janus_transports::mqtt::tls_session_with_options(
+                    &host,
+                    port,
+                    &ca,
+                    options,
+                    Duration::from_secs(10),
+                )?;
+                mqtt_ready = Some(ready);
                 (session, TransportType::Mqtt, format!("{host}:{port}"))
             }
             Self::Rfc2217 { host, port, serial } => {
@@ -137,6 +199,7 @@ impl NetworkTarget {
             }
         };
         let handle = DeviceHandle::open(session)?;
+        let mqtt_ack = mqtt_ready.and_then(|ready| ready.snapshot());
         let peer_endpoint = rfc_probe
             .and_then(|probe| probe.get().copied())
             .or_else(|| peer_probe.and_then(|probe| probe.get().copied()));
@@ -173,6 +236,7 @@ impl NetworkTarget {
             endpoint,
             peer_endpoint,
             identity,
+            mqtt_ack,
         })
     }
 }
@@ -198,6 +262,9 @@ impl AppService {
         );
         if let Some(identity) = ready.identity {
             self.automation_devices.insert(key.session_id, identity);
+        }
+        if let Some(ack) = ready.mqtt_ack {
+            self.mqtt_views.connected(key, ack);
         }
         self.publish_connected(key.session_id, ready.kind);
         Ok(key)
@@ -346,6 +413,7 @@ impl AppService {
                 peer_endpoint: Some(endpoint),
                 // Ephemeral remote ports cannot identify a durable automation target.
                 identity: None,
+                mqtt_ack: None,
             })?;
             let peer = TcpAcceptedPeer { session, endpoint };
             listener.status.peers.push(peer);
