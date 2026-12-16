@@ -22,7 +22,7 @@ pub(super) enum State {
 }
 impl DeviceWorkspace {
     pub(crate) fn with_export_status(&self, kind: &str, normal: String, en: bool) -> String {
-        let Some(id) = self.active_tab(kind) else {
+        let Some(id) = self.active_terminal_id(kind) else {
             return normal;
         };
         let normal = if let Some(s) = self.mock.sessions.get(&id) {
@@ -97,26 +97,41 @@ fn snapshot_text(snapshot: Snapshot) -> Option<String> {
     Some(out)
 }
 
-pub(super) fn terminal(app: &mut JanusApp, id: u64, epoch: u64, cx: &mut Cx<'_>) {
+type InlineOrigin = ((u64, u64), gpui_kit::AnyWindowHandle);
+
+pub(super) fn terminal(
+    app: &mut JanusApp,
+    id: u64,
+    epoch: u64,
+    origin: Option<InlineOrigin>,
+    cx: &mut Cx<'_>,
+) {
     let Some(fields) = app.devices_ui.fields.get(&id) else {
         return;
     };
     // Use the actual read-only projection, including a held selection and viewport truncation.
     let text = fields.log.editor.read(cx).value().to_string();
     if !text.is_empty() {
-        save(app, id, epoch, Snapshot::Text(text), cx);
+        save(app, id, epoch, Snapshot::Text(text), origin, cx);
     }
 }
 pub(super) fn mqtt(app: &mut JanusApp, id: u64, epoch: u64, rows: Rows, cx: &mut Cx<'_>) {
     if !rows.is_empty() {
-        save(app, id, epoch, Snapshot::Mqtt(rows), cx);
+        save(app, id, epoch, Snapshot::Mqtt(rows), None, cx);
     }
 }
-fn save(app: &mut JanusApp, id: u64, epoch: u64, snapshot: Snapshot, cx: &mut Cx<'_>) {
+fn save(
+    app: &mut JanusApp,
+    id: u64,
+    epoch: u64,
+    snapshot: Snapshot,
+    origin: Option<InlineOrigin>,
+    cx: &mut Cx<'_>,
+) {
     let kind = app.route.key();
     if app.searching
         || app.is_mock()
-        || app.devices_ui.active_tab(kind) != Some(id)
+        || app.devices_ui.active_terminal_id(kind) != Some(id)
         || !app
             .devices_ui
             .mock
@@ -144,6 +159,17 @@ fn save(app: &mut JanusApp, id: u64, epoch: u64, snapshot: Snapshot, cx: &mut Cx
     cx.notify();
     cx.spawn(async move |this, cx| {
         let outcome = match picker.await {
+            Ok(Ok(Some(_)))
+                if origin.is_some_and(|(stamp, handle)| {
+                    !this
+                        .update(cx, |app, _| {
+                            app.inline_tcp_terminal_origin_current(id, stamp, handle)
+                        })
+                        .unwrap_or(false)
+                }) =>
+            {
+                State::Idle
+            }
             Ok(Ok(Some(mut path))) => {
                 cx.background_spawn(async move {
                     if path.extension().is_none() {

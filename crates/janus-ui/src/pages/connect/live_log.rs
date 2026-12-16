@@ -374,7 +374,7 @@ impl DeviceWorkspace {
         window: &mut Window,
         cx: &mut Cx<'_>,
     ) {
-        let Some(id) = self.active_tab(kind) else {
+        let Some(id) = self.active_terminal_id(kind) else {
             self.sync_landing_editor(kind, prefs, window, cx);
             return;
         };

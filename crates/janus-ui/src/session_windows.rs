@@ -56,6 +56,31 @@ pub(super) fn outside_tab_strip(
             || finish.y >= viewport.height)
 }
 
+fn owns_tab_window<T: Eq>(
+    detached: Option<Option<T>>,
+    primary: T,
+    origin: T,
+    active_primary: bool,
+) -> bool {
+    match detached {
+        Some(Some(child)) => child == origin,
+        Some(None) => false,
+        None => primary == origin && active_primary,
+    }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn inline_tcp_owner_never_falls_back_to_active_primary() {
+    assert!(owns_tab_window(None, 1, 1, true));
+    assert!(!owns_tab_window(None, 1, 1, false));
+    assert!(!owns_tab_window(Some(None), 1, 1, true));
+    assert!(!owns_tab_window(Some(Some(2)), 1, 1, true));
+    assert!(owns_tab_window(Some(Some(2)), 1, 2, false));
+    assert!(!owns_tab_window(None, 1, 2, true));
+    assert!(!owns_tab_window(Some(Some(3)), 1, 2, false));
+}
+
 impl JanusApp {
     pub(crate) fn window_listener<E: ?Sized>(
         cx: &Cx<'_>,
@@ -75,6 +100,44 @@ impl JanusApp {
             .copied()
             .flatten()
             .unwrap_or(self.session_windows.primary)
+    }
+
+    pub(crate) fn owns_active_tcp_listener_window(&self, id: u64, handle: AnyWindowHandle) -> bool {
+        let tab = Tab(Route::Tcp, id);
+        let owned = owns_tab_window(
+            self.session_windows.windows.get(&tab).copied(),
+            self.session_windows.primary,
+            handle,
+            self.session_windows.scope.is_none()
+                && self.route == Route::Tcp
+                && self.devices_ui.active_tab("tcp") == Some(id),
+        );
+        owned && self.has_tcp_listener_tab(id)
+    }
+
+    pub(crate) fn inline_tcp_terminal_origin_current(
+        &self,
+        id: u64,
+        stamp: (u64, u64),
+        handle: AnyWindowHandle,
+    ) -> bool {
+        self.owns_active_tcp_listener_window(stamp.0, handle)
+            && self.devices_ui.tcp_peer_window_owner(id) == Some(stamp)
+    }
+
+    pub(crate) fn terminal_input_window(
+        &self,
+        route: Route,
+        id: u64,
+    ) -> Option<(AnyWindowHandle, Option<(u64, u64)>)> {
+        if route == Route::Tcp && self.devices_ui.accepted_tcp_peer(id) {
+            let (tab, revision) = self.devices_ui.tcp_peer_window_owner(id)?;
+            return Some((
+                self.session_action_window(route, tab),
+                Some((tab, revision)),
+            ));
+        }
+        Some((self.session_action_window(route, id), None))
     }
 
     pub(crate) fn focus_existing_tcp_client(
@@ -285,6 +348,9 @@ impl JanusApp {
                         return false;
                     };
                     app.session_windows.windows.remove(&Tab(route, id));
+                    if route == Route::Tcp {
+                        app.invalidate_tcp_listener_window(id);
+                    }
                     if app.session_tab_exists(Tab(route, id)) {
                         app.goto(route);
                         app.select_tab(Some(id));
@@ -380,6 +446,9 @@ impl JanusApp {
             return;
         };
         self.session_windows.windows.insert(tab, None);
+        if route == Route::Tcp {
+            self.invalidate_tcp_listener_window(id);
+        }
         let owner = cx.weak_entity();
         let visible = self.layout_probe.is_none();
         let drop = point(

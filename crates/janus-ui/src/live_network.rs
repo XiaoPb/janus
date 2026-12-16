@@ -35,6 +35,7 @@ const BLE_RESULT_HEIGHT: f32 = 52.;
 pub(crate) struct Link {
     key: SessionKey,
     pub(super) rfc2217: bool,
+    pub(super) inline_selection: Option<(u64, u64)>,
     pub(super) tcp_tab_endpoint: Option<std::net::SocketAddr>,
     mqtt_clean_session: bool,
     pub(crate) label: String,
@@ -327,6 +328,10 @@ fn ble_footer(s: &Session, en: bool) -> String {
 }
 
 impl Link {
+    pub(super) fn session_key(&self) -> SessionKey {
+        self.key
+    }
+
     pub(crate) fn advertised_ble_identity(&self) -> (Option<&str>, Option<&str>) {
         self.ble_peer
             .as_ref()
@@ -337,6 +342,7 @@ impl Link {
         Self {
             key,
             rfc2217: false,
+            inline_selection: None,
             tcp_tab_endpoint: None,
             mqtt_clean_session: true,
             label,
@@ -579,6 +585,19 @@ impl JanusApp {
         if k == "tcp"
             && let Some(status) = self.tcp_listener_footer(en)
         {
+            if let Some(peer) = self
+                .devices_ui
+                .active_terminal_id("tcp")
+                .and_then(|id| self.devices_ui.mock.sessions.get(&id))
+                .filter(|peer| peer.hidden_tcp_peer)
+            {
+                return format!(
+                    "{status} · {}    {}    TX {} B",
+                    peer.name(),
+                    status_config::rx_summary(peer, peer.rx, en),
+                    peer.tx,
+                );
+            }
             return status;
         }
         let Some(s) = self
@@ -778,15 +797,7 @@ impl JanusApp {
                 link.view.snapshot = snapshot;
             }
         }
-        if let Some(id) = ui.active_tab(k) {
-            if ui
-                .mock
-                .sessions
-                .get(&id)
-                .is_some_and(|session| session.listener_name.is_some())
-            {
-                return;
-            }
+        if let Some(id) = ui.active_terminal_id(k) {
             if !ui.fields.contains_key(&id)
                 && let Some(s) = ui.mock.sessions.remove(&id)
             {
@@ -1367,7 +1378,7 @@ impl JanusApp {
     ) {
         let k = self.route.key();
         let ui = &mut self.devices_ui;
-        if self.searching || ui.active_tab(k) != Some(id) {
+        if self.searching || ui.active_terminal_id(k) != Some(id) {
             return;
         }
         let (Some(s), Some(f)) = (ui.mock.sessions.get_mut(&id), ui.fields.get_mut(&id)) else {

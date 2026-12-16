@@ -107,7 +107,7 @@ fn active_panel<'a>(
     let ui = &mut app.devices_ui;
     if app.route.key() != kind
         || app.searching
-        || ui.active_tab(kind) != Some(id)
+        || ui.active_terminal_id(kind) != Some(id)
         || !ui
             .mock
             .sessions

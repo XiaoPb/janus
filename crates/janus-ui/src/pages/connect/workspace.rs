@@ -342,14 +342,14 @@ impl DeviceWorkspace {
         }
     }
     pub fn is_modal(&self, kind: &str) -> bool {
-        self.active_tab(kind)
+        self.active_terminal_id(kind)
             .and_then(|id| self.mock.sessions.get(&id))
             .is_some_and(|s| s.panel.is_some())
     }
     // A delayed backdrop click must never close another panel or confirm a discard.
     fn can_dismiss_backdrop(&self, id: u64, epoch: u64, panel: Panel) -> bool {
         self.mock.sessions.get(&id).is_some_and(|s| {
-            self.active_tab(s.kind) == Some(id)
+            self.active_terminal_id(s.kind) == Some(id)
                 && s.epoch == epoch
                 && s.panel == Some(panel)
                 && !(panel == Panel::Config && s.discard)
@@ -361,7 +361,7 @@ impl DeviceWorkspace {
         window: &mut Window,
         cx: &mut Context<JanusApp>,
     ) -> bool {
-        let Some(id) = self.active_tab(kind) else {
+        let Some(id) = self.active_terminal_id(kind) else {
             return false;
         };
         let Some(s) = self.mock.sessions.get(&id).filter(|s| s.panel.is_some()) else {
@@ -474,6 +474,52 @@ impl DeviceWorkspace {
     pub fn active_tab(&self, kind: &str) -> Option<u64> {
         self.mock.land.get(kind)?.active
     }
+    /// The shell keeps the synthetic listener tab selected. The terminal may
+    /// instead address one explicitly selected, hidden accepted session.
+    pub(crate) fn active_terminal_id(&self, kind: &str) -> Option<u64> {
+        let tab = self.active_tab(kind)?;
+        if kind == "tcp"
+            && let Some((peer, _)) = self
+                .network
+                .as_ref()
+                .and_then(|net| net.tcp_listener_selection(tab))
+        {
+            let key = peer?;
+            return self
+                .mock
+                .sessions
+                .get(&key.session_id)
+                .filter(|peer| {
+                    peer.hidden_tcp_peer
+                        && peer.epoch == key.epoch
+                        && peer
+                            .network
+                            .as_ref()
+                            .is_some_and(|link| link.session_key() == key)
+                })
+                .map(|peer| peer.id);
+        }
+        Some(tab)
+    }
+
+    pub(crate) fn accepted_tcp_peer(&self, id: u64) -> bool {
+        self.mock
+            .sessions
+            .get(&id)
+            .is_some_and(|s| s.kind == "tcp" && s.hidden_tcp_peer)
+    }
+
+    pub(crate) fn tcp_peer_window_owner(&self, id: u64) -> Option<(u64, u64)> {
+        let session = self
+            .mock
+            .sessions
+            .get(&id)
+            .filter(|s| s.kind == "tcp" && s.hidden_tcp_peer)?;
+        self.network
+            .as_ref()?
+            .tcp_peer_selection_owner(session.network.as_ref()?.session_key())
+    }
+
     pub fn select_tab(&mut self, kind: &str, id: Option<u64>) {
         if id.is_none_or(|id| self.mock.sessions.get(&id).is_some_and(|s| s.kind == kind)) {
             self.mock.land.entry(kind.into()).or_default().active = id
@@ -608,7 +654,7 @@ impl DeviceWorkspace {
             .count()
     }
     pub(crate) fn terminal_rx_status(&self, kind: &str, id: u64, total: u64, en: bool) -> String {
-        if self.active_tab(kind) != Some(id) {
+        if self.active_terminal_id(kind) != Some(id) {
             return String::new();
         }
         self.mock
@@ -747,10 +793,11 @@ impl DeviceWorkspace {
                 fixture.recording.folder.clone()
             })
         });
+        let inline_peer = fixture.hidden_tcp_peer;
         cx.subscribe(&draft, move |app, input, event: &InputEvent, cx| {
             let change = matches!(event, InputEvent::Change);
             let submit = match event {
-                InputEvent::PressEnter { shift, .. } => Some(*shift),
+                InputEvent::PressEnter { shift, .. } if !inline_peer => Some(*shift),
                 _ => None,
             };
             if !change && submit.is_none() {
@@ -759,15 +806,22 @@ impl DeviceWorkspace {
             let Some(route) = crate::Route::ALL.into_iter().find(|route| route.key() == k) else {
                 return;
             };
-            let handle = app.session_action_window(route, id);
+            let Some((handle, stamp)) = app.terminal_input_window(route, id) else {
+                return;
+            };
             let owner = cx.weak_entity();
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |_, window, cx| {
                     let _ = owner.update(cx, |app, cx| {
+                        // A deferred Enter belongs to the same displayed peer,
+                        // selection revision, and owner window that emitted it.
+                        if app.terminal_input_window(route, id) != Some((handle, stamp)) {
+                            return;
+                        }
                         app.with_session_window(window, cx, |app, window, cx| {
                             let ui = &mut app.devices_ui;
                             if app.route != route
-                                || ui.active_tab(k) != Some(id)
+                                || ui.active_terminal_id(k) != Some(id)
                                 || !ui.fields.get(&id).is_some_and(|f| f.draft == input)
                             {
                                 return;
@@ -820,7 +874,7 @@ impl DeviceWorkspace {
         self.fields.insert(
             id,
             Fields {
-                tcp_next: (fixture.hardware && k == "tcp")
+                tcp_next: (fixture.hardware && k == "tcp" && !fixture.hidden_tcp_peer)
                     .then(|| Editor::new(k, idx, fixture.profile.clone(), w, cx)),
                 sidebar: Default::default(),
                 capture: None,
@@ -2358,6 +2412,8 @@ fn attach_terminal_action(
     cx: &mut Cx<'_>,
 ) -> Button {
     let (id, epoch) = (s.id, s.epoch);
+    let inline_peer = s.hidden_tcp_peer;
+    let stamp = s.network.as_ref().and_then(|link| link.inline_selection);
     let disabled = disabled
         || (s.hardware
             && matches!(a, Action::Config)
@@ -2368,8 +2424,16 @@ fn attach_terminal_action(
         .on_click(crate::JanusApp::window_listener(
             cx,
             move |app, _, w, cx| {
+                let origin = stamp.map(|stamp| (stamp, w.window_handle()));
+                if inline_peer
+                    && !origin.is_some_and(|(stamp, handle)| {
+                        app.inline_tcp_terminal_origin_current(id, stamp, handle)
+                    })
+                {
+                    return;
+                }
                 if matches!(a, Action::Preview) && !app.is_mock() {
-                    export::terminal(app, id, epoch, cx);
+                    export::terminal(app, id, epoch, origin, cx);
                     return;
                 }
                 app.console_action(id, epoch, a, w, cx);
@@ -3706,9 +3770,38 @@ fn terminal(
     let id = s.id;
 
     let epoch = s.epoch;
+    let inline_peer = s.hidden_tcp_peer;
+    let stamp = s.network.as_ref().and_then(|link| link.inline_selection);
     let keyboard =
         crate::JanusApp::window_listener(cx, move |app, e: &KeyDownEvent, window, cx| {
             let key = e.keystroke.key.as_str();
+            if inline_peer {
+                if !stamp.is_some_and(|stamp| {
+                    app.inline_tcp_terminal_origin_current(id, stamp, window.window_handle())
+                }) {
+                    return;
+                }
+                if key == "enter" && e.keystroke.modifiers == Default::default() && !e.is_held {
+                    let Some(fields) = app.devices_ui.fields.get(&id) else {
+                        return;
+                    };
+                    let draft = fields.draft.read(cx);
+                    if draft.is_composing()
+                        || !draft.has_selection_focus(window, cx)
+                        || !app.devices_ui.mock.sessions.get(&id).is_some_and(|s| {
+                            s.panel.is_none()
+                                && (!s.send_hex || s.hex_error(draft.value().as_ref()).is_none())
+                        })
+                    {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    app.console_action(id, epoch, Action::Send, window, cx);
+                    cx.notify();
+                    return;
+                }
+            }
             if e.is_held && key == "enter" {
                 cx.stop_propagation();
                 window.prevent_default();
@@ -4097,8 +4190,17 @@ fn session_with_panel(
             .bg(t.modal_scrim())
             .child(viewport);
         let (id, epoch, kind) = (s.id, s.epoch, s.kind);
+        let inline_peer = s.hidden_tcp_peer;
+        let stamp = s.network.as_ref().and_then(|link| link.inline_selection);
         root = root.child(scrim.id(("device-backdrop", id)).on_click(
             crate::JanusApp::window_listener(cx, move |app, _, window, cx| {
+                if inline_peer
+                    && !stamp.is_some_and(|stamp| {
+                        app.inline_tcp_terminal_origin_current(id, stamp, window.window_handle())
+                    })
+                {
+                    return;
+                }
                 cx.stop_propagation();
                 if !app.searching
                     && app.route.key() == kind
@@ -4149,6 +4251,29 @@ pub fn render_workspace_with_tokens(
 }
 
 impl JanusApp {
+    pub(crate) fn render_inline_tcp_terminal(
+        &self,
+        t: Tokens,
+        cx: &mut Cx<'_>,
+    ) -> Option<AnyElement> {
+        let ui = &self.devices_ui;
+        let id = ui.active_terminal_id("tcp")?;
+        let peer = ui.mock.sessions.get(&id).filter(|s| s.hidden_tcp_peer)?;
+        let fields = ui.fields.get(&id)?;
+        Some(terminal(
+            TerminalType::applied(&self.preferences, cx),
+            peer,
+            fields,
+            &t,
+            self.language == Language::English,
+            SessionHost {
+                ui,
+                app: Some(self),
+            },
+            cx,
+        ))
+    }
+
     pub(crate) fn render_device_workspace(&self, t: Tokens, cx: &mut Context<Self>) -> AnyElement {
         if self.route == crate::Route::Tcp {
             if let Some(listener) = self.render_tcp_listener_tab(t, cx) {

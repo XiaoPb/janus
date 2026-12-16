@@ -146,6 +146,9 @@ struct Draft {
 struct ListenerRow {
     endpoint: SocketAddr,
     peers: Vec<(SessionKey, SocketAddr)>,
+    selected: Option<SessionKey>,
+    selection_revision: u64,
+    owner_revision: u64,
     stopped: bool,
     failed: bool,
     stop_failed: bool,
@@ -190,6 +193,9 @@ impl ServerUi {
             ListenerRow {
                 endpoint: status.endpoint,
                 peers: vec![],
+                selected: None,
+                selection_revision: 0,
+                owner_revision: 0,
                 stopped: false,
                 failed: false,
                 stop_failed: false,
@@ -215,33 +221,45 @@ impl ServerUi {
         changed
     }
 
-    fn reveal_peer(
-        &self,
+    fn pick_peer(
+        &mut self,
         id: u64,
         key: SessionKey,
         service: &janus_services::AppService,
         ui: &mut DeviceWorkspace,
     ) -> bool {
-        if !self
-            .rows
-            .get(&id)
-            .is_some_and(|row| !row.stopped && row.peers.iter().any(|(peer, _)| *peer == key))
+        let Some(row) = self.rows.get_mut(&id).filter(|row| !row.stopped) else {
+            return false;
+        };
+        if !row.peers.iter().any(|(peer, _)| *peer == key)
             || !service
                 .live_session(key)
                 .is_some_and(|s| s.state == janus_services::TransportState::Open)
+            || !ui.mock.sessions.get(&key.session_id).is_some_and(|peer| {
+                peer.hidden_tcp_peer
+                    && peer.epoch == key.epoch
+                    && peer.network.as_ref().is_some_and(|link| link.key == key)
+            })
         {
             return false;
         }
-        if let Some(peer) = ui
-            .mock
-            .sessions
-            .get_mut(&key.session_id)
-            .filter(|peer| peer.network.as_ref().is_some_and(|link| link.key == key))
+        if let Some(old) = row.selected.filter(|old| *old != key)
+            && let Some(fields) = ui.fields.get_mut(&old.session_id)
         {
-            peer.hidden_tcp_peer = false;
-            return true;
+            fields.repeat = None;
         }
-        false
+        if let Some(old) = row.selected.filter(|old| *old != key)
+            && let Some(link) = ui
+                .mock
+                .sessions
+                .get_mut(&old.session_id)
+                .and_then(|s| s.network.as_mut())
+        {
+            link.inline_selection = None;
+        }
+        row.set_selection(Some(key));
+        row.stamp_peer(id, ui);
+        true
     }
 
     pub(super) fn rfc_client_selected(&self) -> bool {
@@ -296,7 +314,41 @@ fn retire_unopened_peer(ui: &mut DeviceWorkspace, key: SessionKey) {
     }
 }
 
+impl Network {
+    pub(in crate::pages::connect::workspace) fn tcp_listener_selection(
+        &self,
+        tab: u64,
+    ) -> Option<(Option<SessionKey>, u64)> {
+        let id = tab.checked_sub(LISTENER_TAB_BASE)?;
+        let row = self.tcp_server.rows.get(&id)?;
+        Some((row.selected, row.selection_revision))
+    }
+
+    pub(in crate::pages::connect::workspace) fn tcp_peer_selection_owner(
+        &self,
+        key: SessionKey,
+    ) -> Option<(u64, u64)> {
+        self.tcp_server.rows.iter().find_map(|(&id, row)| {
+            (row.selected == Some(key)).then_some((listener_tab_id(id)?, row.selection_revision))
+        })
+    }
+}
+
 impl ListenerRow {
+    fn stamp_peer(&self, id: u64, ui: &mut DeviceWorkspace) {
+        if let Some(key) = self.selected
+            && let Some(link) = ui
+                .mock
+                .sessions
+                .get_mut(&key.session_id)
+                .and_then(|s| s.network.as_mut())
+            && link.session_key() == key
+            && let Some(tab) = listener_tab_id(id)
+        {
+            link.inline_selection = Some((tab, self.selection_revision));
+        }
+    }
+
     fn state_label(&self, en: bool) -> &'static str {
         match (self.failed, self.stopped, en) {
             (true, _, true) => "Listen failed",
@@ -308,7 +360,15 @@ impl ListenerRow {
         }
     }
 
+    fn set_selection(&mut self, key: Option<SessionKey>) {
+        if self.selected != key {
+            self.selected = key;
+            self.selection_revision = self.selection_revision.wrapping_add(1);
+        }
+    }
+
     fn retire_unopened(&mut self, ui: &mut DeviceWorkspace) {
+        self.set_selection(None);
         for (key, _) in self.peers.drain(..) {
             retire_unopened_peer(ui, key);
         }
@@ -371,6 +431,12 @@ impl ListenerRow {
             session.max_bytes = (prefs.mib.max(1) as usize).saturating_mul(1024 * 1024);
             slot.insert(session);
         }
+        if self
+            .selected
+            .is_some_and(|key| !peers.iter().any(|(peer, _)| *peer == key))
+        {
+            self.set_selection(None);
+        }
         self.peers = peers;
         changed
     }
@@ -421,6 +487,7 @@ impl JanusApp {
             row.stopped = self.service.tcp_listener_status(id).is_none();
         }
         if row.stopped {
+            row.set_selection(None);
             let peers = std::mem::take(&mut row.peers);
             if close {
                 net.tcp_server.rows.remove(&id);
@@ -534,43 +601,96 @@ impl JanusApp {
                 .is_some_and(|s| s.kind == "tcp" && s.listener_name.is_some())
     }
 
+    pub(crate) fn invalidate_tcp_listener_window(&mut self, tab: u64) {
+        let Some(id) = tab.checked_sub(LISTENER_TAB_BASE) else {
+            return;
+        };
+        let ui = &mut self.devices_ui;
+        let Some(net) = ui.network.as_mut() else {
+            return;
+        };
+        let mut tcp = std::mem::take(&mut net.tcp_server);
+        if let Some(row) = tcp.rows.get_mut(&id) {
+            row.owner_revision = row.owner_revision.wrapping_add(1);
+            row.selection_revision = row.selection_revision.wrapping_add(1);
+            row.stamp_peer(id, ui);
+        }
+        ui.network.as_mut().expect("TCP registry owner").tcp_server = tcp;
+    }
+
+    fn tcp_listener_callback_current(
+        &self,
+        tab: u64,
+        owner_revision: u64,
+        selection_revision: Option<u64>,
+        window: &Window,
+    ) -> bool {
+        self.owns_active_tcp_listener_window(tab, window.window_handle())
+            && tab
+                .checked_sub(LISTENER_TAB_BASE)
+                .and_then(|id| self.devices_ui.network.as_ref()?.tcp_server.rows.get(&id))
+                .is_some_and(|row| {
+                    !row.stopped
+                        && row.owner_revision == owner_revision
+                        && selection_revision.is_none_or(|rev| row.selection_revision == rev)
+                })
+    }
+
     pub(crate) fn render_tcp_listener_tab(&self, t: Tokens, cx: &mut Cx<'_>) -> Option<AnyElement> {
         let tab = self.devices_ui.active_tab("tcp")?;
         let id = tab.checked_sub(LISTENER_TAB_BASE)?;
         let row = self.devices_ui.network.as_ref()?.tcp_server.rows.get(&id)?;
         let en = self.language == Language::English;
+        let owner_revision = row.owner_revision;
+        let selection_revision = row.selection_revision;
         let stop = crate::ui::regular_button(Button::new(("tcp-tab-stop", id)))
             .danger()
             .disabled(row.stopped)
             .label(if en { "Stop listening" } else { "停止监听" })
-            .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
+            .on_click(JanusApp::window_listener(cx, move |app, _, window, cx| {
+                if !app.tcp_listener_callback_current(tab, owner_revision, None, window) {
+                    return;
+                }
                 app.close_tcp_listener_tab(tab, false);
                 cx.notify();
             }));
-        let mut peers = col()
-            .id("tcp-listener-peers")
-            .min_h_0()
-            .flex_1()
-            .overflow_y_scroll()
-            .gap(px(space::SM));
-        for &(key, address) in &row.peers {
-            peers = peers.child(
-                crate::ui::regular_button(Button::new(("tcp-listener-peer", key.session_id)))
-                    .label(address.to_string())
-                    .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
-                        let ui = &mut app.devices_ui;
-                        let Some(net) = ui.network.as_mut() else {
-                            return;
-                        };
-                        let tcp = std::mem::take(&mut net.tcp_server);
-                        let revealed = tcp.reveal_peer(id, key, &app.service, ui);
-                        ui.network.as_mut().expect("TCP registry owner").tcp_server = tcp;
-                        if revealed {
-                            app.focus_existing_tcp_client(key, cx);
-                        }
-                    })),
-            );
-        }
+        let title = if en { "Clients" } else { "客户端" };
+        let picker = if row.peers.is_empty() {
+            text(title, t.ink).into_any_element()
+        } else {
+            crate::pages::choice::select(
+                format!("tcp-listener-peer-{id}-{owner_revision}-{selection_revision}"),
+                title,
+                title,
+                row.selected,
+                row.peers
+                    .iter()
+                    .map(|(key, addr)| (*key, addr.to_string()))
+                    .collect(),
+                move |app, key, window, cx| {
+                    if !app.tcp_listener_callback_current(
+                        tab,
+                        owner_revision,
+                        Some(selection_revision),
+                        window,
+                    ) {
+                        return;
+                    }
+                    let ui = &mut app.devices_ui;
+                    let Some(net) = ui.network.as_mut() else {
+                        return;
+                    };
+                    let mut tcp = std::mem::take(&mut net.tcp_server);
+                    let changed = tcp.pick_peer(id, key, &app.service, ui);
+                    ui.network.as_mut().expect("TCP registry owner").tcp_server = tcp;
+                    if changed {
+                        cx.notify();
+                    }
+                },
+                cx,
+            )
+            .into_any_element()
+        };
         Some(
             col()
                 .size_full()
@@ -578,16 +698,21 @@ impl JanusApp {
                 .p(px(space::MD))
                 .gap(px(space::MD))
                 .child(
-                    entry_card(t).child(
+                    entry_card(t).flex_shrink_0().child(
                         div()
                             .flex()
+                            .flex_wrap()
+                            .gap(px(space::SM))
                             .items_center()
                             .justify_between()
-                            .child(text(if en { "Clients" } else { "客户端" }, t.ink))
+                            .child(picker)
                             .child(stop),
                     ),
                 )
-                .child(peers)
+                .children(
+                    self.render_inline_tcp_terminal(t, cx)
+                        .map(|terminal| div().flex_1().min_w_0().min_h_0().child(terminal)),
+                )
                 .into_any_element(),
         )
     }
@@ -1354,7 +1479,7 @@ fn listener_address_uses_exact_configured_interface() {
 }
 
 #[test]
-fn raw_tcp_uses_one_server_tab_and_lazily_reveals_the_exact_peer() {
+fn raw_tcp_uses_one_server_tab_and_selects_the_exact_peer_inline() {
     use janus_services::{AppService, ServiceMode};
     use std::{
         net::{TcpListener, TcpStream},
@@ -1409,8 +1534,8 @@ fn raw_tcp_uses_one_server_tab_and_lazily_reveals_the_exact_peer() {
         assert_eq!(ui.tabs("tcp", Language::English).len(), 2);
         assert_eq!(ui.active_tab("tcp"), Some(tab));
     }
-    assert!(!servers.reveal_peer(id + 1, peer, &service, &mut ui));
-    assert!(!servers.reveal_peer(
+    assert!(!servers.pick_peer(id + 1, peer, &service, &mut ui));
+    assert!(!servers.pick_peer(
         id,
         SessionKey {
             epoch: peer.epoch + 1,
@@ -1420,9 +1545,9 @@ fn raw_tcp_uses_one_server_tab_and_lazily_reveals_the_exact_peer() {
         &mut ui
     ));
     assert_eq!(ui.tabs("tcp", Language::English).len(), 2);
-    assert!(servers.reveal_peer(id, peer, &service, &mut ui));
-    assert!(servers.reveal_peer(id, peer, &service, &mut ui));
-    assert_eq!(ui.tabs("tcp", Language::English).len(), 3);
+    assert!(servers.pick_peer(id, peer, &service, &mut ui));
+    assert!(servers.pick_peer(id, peer, &service, &mut ui));
+    assert_eq!(ui.tabs("tcp", Language::English).len(), 2);
     assert_eq!(ui.active_tab("tcp"), Some(tab));
 
     let second = service
@@ -1444,7 +1569,7 @@ fn raw_tcp_uses_one_server_tab_and_lazily_reveals_the_exact_peer() {
             .live_session(key)
             .is_some_and(|state| state.state == janus_services::TransportState::Open)
     );
-    assert_eq!(ui.tabs("tcp", Language::English).len(), 4);
+    assert_eq!(ui.tabs("tcp", Language::English).len(), 3);
     service.stop_tcp_listener(second_id).unwrap();
     drop(second_peer);
 }
@@ -1565,4 +1690,166 @@ fn stopped_server_does_not_mislabel_connected_client() {
     ]);
     assert_eq!(active[0].display_detail(), "Listening");
     assert_eq!(active[0].client_jump, Some(client));
+}
+
+#[test]
+fn inline_tcp_selection_routes_real_loopback_both_ways_and_rejects_stale_targets() {
+    use janus_services::{AppEvent, AppEventKind, AppService, EventFilter};
+    use std::{
+        io::{Read, Write},
+        net::{Shutdown, TcpStream},
+        time::Duration,
+    };
+
+    let mut service = AppService::new();
+    let events = service.subscribe(EventFilter::all().event_kind(AppEventKind::Transport));
+    let prefs = crate::pages::settings::Preferences::default();
+    let mut ui = DeviceWorkspace::default();
+    let mut server = ServerUi::default();
+    let listener = service
+        .start_tcp_listener("127.0.0.1:0".parse().unwrap())
+        .unwrap();
+    let id = listener.id;
+    let address = listener.endpoint;
+    let tab = server.add_listener(listener, &mut ui).unwrap();
+    let mut a = TcpStream::connect(address).unwrap();
+    let mut b = TcpStream::connect(address).unwrap();
+    assert!(server.poll_listeners(&mut service, &mut ui, &prefs));
+    let key_for = |stream: &TcpStream| {
+        server.rows[&id]
+            .peers
+            .iter()
+            .find(|(_, address)| *address == stream.local_addr().unwrap())
+            .unwrap()
+            .0
+    };
+    let a_key = key_for(&a);
+    let b_key = key_for(&b);
+    assert_ne!(a_key, b_key);
+    ui.network = Some(Network {
+        tcp_server: server,
+        ..Network::default()
+    });
+    let select = |ui: &mut DeviceWorkspace, service: &AppService, key| {
+        let mut tcp = std::mem::take(&mut ui.network.as_mut().unwrap().tcp_server);
+        let applied = tcp.pick_peer(id, key, service, ui);
+        ui.network.as_mut().unwrap().tcp_server = tcp;
+        applied
+    };
+    let selected = |ui: &DeviceWorkspace| {
+        ui.active_terminal_id("tcp")
+            .and_then(|id| ui.mock.sessions.get(&id))
+            .and_then(|peer| peer.network.as_ref().map(Link::session_key))
+    };
+    // A new connection isn't consent to send even when there is a live peer.
+    assert_eq!(selected(&ui), None);
+    assert_eq!(ui.tabs("tcp", Language::English).len(), 1);
+    assert!(select(&mut ui, &service, a_key));
+    assert_eq!(selected(&ui), Some(a_key));
+    assert_eq!(ui.active_tab("tcp"), Some(tab));
+    let selection_a = ui.tcp_peer_window_owner(a_key.session_id).unwrap();
+    let render_stamp = |ui: &DeviceWorkspace| {
+        ui.mock.sessions[&a_key.session_id]
+            .network
+            .as_ref()
+            .unwrap()
+            .inline_selection
+    };
+    assert_eq!(render_stamp(&ui), Some(selection_a));
+    assert_eq!(selection_a.0, tab);
+
+    a.write_all(b"RX from A").unwrap();
+    b.write_all(b"RX from B").unwrap();
+    service
+        .send_request(selected(&ui).unwrap(), SendRequest::bytes(b"A".to_vec()))
+        .unwrap();
+    let mut byte = [0_u8];
+    a.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    a.read_exact(&mut byte).unwrap();
+    assert_eq!(&byte, b"A");
+    b.set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    assert!(matches!(
+        b.read(&mut byte).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    ));
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while [a_key, b_key]
+        .iter()
+        .any(|key| ui.mock.sessions[&key.session_id].rx < 9)
+    {
+        assert!(Instant::now() < deadline, "loopback receive timed out");
+        service.pump();
+        for event in events.try_iter() {
+            if let AppEvent::Transport { session, event, .. } = event {
+                ui.observe_network(session, event);
+            }
+        }
+        std::thread::yield_now();
+    }
+    let rx_bytes = |key: SessionKey| {
+        ui.mock.sessions[&key.session_id]
+            .lines
+            .iter()
+            .filter(|line| !line.tx)
+            .flat_map(|line| line.data.iter().copied())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rx_bytes(a_key), b"RX from A");
+    assert_eq!(rx_bytes(b_key), b"RX from B");
+
+    assert!(select(&mut ui, &service, b_key));
+    assert_eq!(selected(&ui), Some(b_key));
+    assert_eq!(ui.tcp_peer_window_owner(a_key.session_id), None);
+    assert_eq!(render_stamp(&ui), None);
+    assert!(!select(
+        &mut ui,
+        &service,
+        SessionKey {
+            epoch: a_key.epoch + 1,
+            ..a_key
+        }
+    ));
+    assert_eq!(selected(&ui), Some(b_key));
+    service
+        .send_request(selected(&ui).unwrap(), SendRequest::bytes(b"B".to_vec()))
+        .unwrap();
+    b.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    b.read_exact(&mut byte).unwrap();
+    assert_eq!(&byte, b"B");
+    assert!(select(&mut ui, &service, a_key));
+    assert_ne!(
+        ui.tcp_peer_window_owner(a_key.session_id).unwrap(),
+        selection_a,
+        "a queued callback from previous selection is stale"
+    );
+    assert_eq!(
+        render_stamp(&ui),
+        ui.tcp_peer_window_owner(a_key.session_id)
+    );
+    assert_ne!(render_stamp(&ui), Some(selection_a));
+
+    a.shutdown(Shutdown::Both).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while selected(&ui).is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "closed peer selection not cleared"
+        );
+        service.pump();
+        let mut tcp = std::mem::take(&mut ui.network.as_mut().unwrap().tcp_server);
+        tcp.poll_listeners(&mut service, &mut ui, &prefs);
+        ui.network.as_mut().unwrap().tcp_server = tcp;
+        std::thread::yield_now();
+    }
+    assert_eq!(ui.active_tab("tcp"), Some(tab));
+    assert_eq!(ui.tabs("tcp", Language::English).len(), 1);
+    assert!(
+        service
+            .live_session(b_key)
+            .is_some_and(|s| s.state == janus_services::TransportState::Open)
+    );
+    assert!(!select(&mut ui, &service, a_key));
+    service.stop_tcp_listener(id).unwrap();
 }

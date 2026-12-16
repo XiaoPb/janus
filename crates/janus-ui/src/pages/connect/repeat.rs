@@ -307,7 +307,7 @@ impl JanusApp {
         let kind = self.route.key();
         let ui = &mut self.devices_ui;
         if self.searching
-            || ui.active_tab(kind) != Some(id)
+            || ui.active_terminal_id(kind) != Some(id)
             || (kind == "uart" && self.live_tab != Some(id))
         {
             return;

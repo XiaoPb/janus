@@ -340,6 +340,8 @@ impl Capture {
         .into_iter()
         .enumerate()
         {
+            let inline_peer = s.hidden_tcp_peer;
+            let stamp = s.network.as_ref().and_then(|link| link.inline_selection);
             content = content.child(
                 Checkbox::new(format!("capture-{id}-{i}"))
                     .h(px(control::FORM))
@@ -349,6 +351,17 @@ impl Capture {
                     .on_change(crate::JanusApp::window_listener(
                         cx,
                         move |app, _, w, cx| {
+                            if inline_peer
+                                && !stamp.is_some_and(|stamp| {
+                                    app.inline_tcp_terminal_origin_current(
+                                        id,
+                                        stamp,
+                                        w.window_handle(),
+                                    )
+                                })
+                            {
+                                return;
+                            }
                             app.console_action(id, epoch, Action::Choose(i), w, cx);
                             cx.notify();
                         },
@@ -401,7 +414,7 @@ impl JanusApp {
     }
 
     pub(crate) fn capture_footer(&self, kind: &str, en: bool) -> Option<(String, String)> {
-        if let Some(id) = self.devices_ui.active_tab(kind) {
+        if let Some(id) = self.devices_ui.active_terminal_id(kind) {
             let recording = self.devices_ui.fields.get(&id)?.capture.as_ref()?;
             return recording
                 .has_attempt()
