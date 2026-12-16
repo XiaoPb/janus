@@ -30,14 +30,23 @@ impl Axis {
             Self::Time { .. } => "ms",
         }
     }
+    pub fn display_at(&self, x: i64, zone: &jiff::tz::TimeZone) -> String {
+        if matches!(self, Self::Time { unix: true, .. })
+            && let Some(at) = janus_core::time::zoned_unix_ns(x, zone)
+        {
+            return at.strftime("%F %T%.f %:z").to_string();
+        }
+        self.display(x)
+    }
+
+    /// Relative quantities never acquire a calendar date or zone.
     pub fn display(&self, x: i64) -> String {
         match self {
             Self::Index => x.to_string(),
             Self::Frames { fps, .. } => format!("{x} · ≈{:.3} s", (x as f64 - 1.) / fps),
             Self::Regular { hz } => format!("{:.4} s", x as f64 / hz),
-            Self::Time { unix, .. } => format!(
-                "{}{}{}.{:09} s",
-                if *unix { "UTC " } else { "" },
+            Self::Time { .. } => format!(
+                "{}{}.{:09} s",
                 if x < 0 { "-" } else { "" },
                 x.unsigned_abs() / NS as u64,
                 x.unsigned_abs() % NS as u64
@@ -1810,6 +1819,41 @@ mod tests {
             "-0.500000000 s"
         );
     }
+    #[test]
+    fn unix_axis_calendar_preserves_signed_epoch_and_raw_csv() {
+        let axis = Axis::Time {
+            unix: true,
+            quantum: 1,
+        };
+        let east = jiff::tz::offset(8).to_time_zone();
+        let west = jiff::tz::offset(-5).to_time_zone();
+        assert_eq!(
+            axis.display_at(-1, &east),
+            "1970-01-01 07:59:59.999999999 +08:00"
+        );
+        assert_eq!(
+            axis.display_at(125_000_000, &west),
+            "1969-12-31 19:00:00.125 -05:00"
+        );
+        assert_eq!(
+            axis.display_at(125_000_000, &jiff::tz::TimeZone::UTC),
+            "1970-01-01 00:00:00.125 +00:00"
+        );
+        assert_eq!(axis.display(125_000_000), "0.125000000 s");
+        let data = Dataset {
+            axis,
+            x: vec![-1, 125_000_000],
+            names: vec!["example".into()],
+            values: vec![vec![Some(3.), Some(4.)]],
+            blank_cells: 0,
+            na_cells: 0,
+        };
+        assert_eq!(
+            data.slice_csv(0, (-2, 200_000_000), 0),
+            "Timestamp,\"example\"\n-0.000000001,3\n0.125000000,4\n"
+        );
+    }
+
     #[test]
     fn live_revision_race() {
         let mut d = Document::live();

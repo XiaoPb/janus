@@ -93,7 +93,7 @@ impl Draft {
     }
     fn record(&mut self, text: String, error: bool) {
         self.history.push_front((
-            jiff::Zoned::now().strftime("%F %T").to_string(),
+            janus_core::time::local_now().strftime("%F %T").to_string(),
             text,
             error,
         ));

@@ -94,7 +94,7 @@ fn start_check(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
             let state = &mut app.preferences.updates;
             state.in_flight = false;
             if state.generation == generation {
-                state.checked_at = Some(jiff::Zoned::now());
+                state.checked_at = Some(janus_core::time::local_now());
                 state.result = Some(outcome);
             }
             cx.notify();

@@ -63,7 +63,7 @@ fn save(app: &mut JanusApp, text: String, en: bool, cx: &mut Context<'_, JanusAp
         .unwrap_or_else(|| ".".into());
     let name = format!(
         "Janus-feedback-{}.txt",
-        jiff::Zoned::now().strftime("%Y%m%d-%H%M%S")
+        janus_core::time::local_now().strftime("%Y%m%d-%H%M%S")
     );
     let picker = cx.prompt_for_new_path(&dir, Some(&name));
     app.preferences.feedback.saving = true;

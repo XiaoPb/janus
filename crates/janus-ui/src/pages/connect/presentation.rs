@@ -38,41 +38,10 @@ pub(super) fn stamp(elapsed: u64, utc: bool, slash: bool, twelve: bool, millis: 
 }
 /// Convert the monotonic driver capture instant rather than timestamping the UI drain.
 pub(crate) fn wire_time(capture: std::time::Instant) -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .saturating_sub(capture.elapsed())
-        .as_millis() as u64
+    janus_core::time::unix_ms_at_capture(capture).unwrap_or_default()
 }
 pub(crate) fn hardware_clock(ms: u64, utc: bool, twelve: bool, millis: bool) -> String {
-    let zone = if utc {
-        jiff::tz::TimeZone::UTC
-    } else {
-        jiff::tz::TimeZone::system()
-    };
-    let offset = jiff::Timestamp::from_millisecond(ms as i64)
-        .map(|ts| zone.to_offset(ts).seconds())
-        .unwrap_or(0);
-    wall_clock(ms, offset, twelve, millis)
-}
-fn wall_clock(ms: u64, offset: i32, twelve: bool, millis: bool) -> String {
-    let ms = (ms as i64 + i64::from(offset) * 1000).rem_euclid(86_400_000);
-    let h = ms / 3_600_000;
-    let hour = if twelve { (h + 11) % 12 + 1 } else { h };
-    let mut s = format!("{hour:02}:{:02}:{:02}", ms / 60_000 % 60, ms / 1000 % 60);
-    if millis {
-        s.push_str(&format!(".{:03}", ms % 1000));
-    }
-    if twelve {
-        s.push_str(if h < 12 { " AM" } else { " PM" });
-    }
-    s
-}
-#[test]
-fn hardware_utc_uses_unix_epoch_and_local_time_wraps_midnight() {
-    assert_eq!(hardware_clock(0, true, false, true), "00:00:00.000");
-    assert_eq!(wall_clock(79_200_123, 28800, true, true), "06:00:00.123 AM");
-    assert_eq!(wall_clock(1_000, -3600, false, false), "23:00:01");
+    janus_core::time::DisplayClock::new(utc, twelve, millis).format(ms)
 }
 pub(super) fn tr(english: bool, v: &str) -> &str {
     if !english {

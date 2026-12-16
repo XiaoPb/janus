@@ -34,6 +34,14 @@ pub fn wall_epoch_ms_at(at: SystemTime) -> Option<u64> {
         .ok()
 }
 
+/// Anchor a monotonic capture instant to the wall clock without replacing
+/// the original monotonic timestamp or changing any elapsed-time calculation.
+pub fn unix_ms_at_capture(capture: std::time::Instant) -> Option<u64> {
+    SystemTime::now()
+        .checked_sub(capture.elapsed())
+        .and_then(wall_epoch_ms_at)
+}
+
 /// Time zone selected by the operating system (UTC is Jiff's fallback).
 pub fn system_zone() -> TimeZone {
     TimeZone::system()

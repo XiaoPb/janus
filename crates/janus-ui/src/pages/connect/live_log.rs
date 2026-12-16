@@ -21,6 +21,7 @@ struct Format {
     ansi_dark: Option<bool>,
     encoding: Option<TerminalEncoding>,
     clock: Option<(bool, bool, bool, bool)>,
+    hardware_clock: Option<janus_core::time::DisplayClock>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -406,6 +407,8 @@ impl DeviceWorkspace {
                 encoding: (!s.display_hex).then(|| s.effective_encoding()),
                 ansi_dark: (s.ansi && !s.display_hex).then(|| cx.theme().is_dark()),
                 clock: s.stamp.then_some((p.utc, p.slash, p.twelve, p.millis)),
+                hardware_clock: (s.stamp && s.hardware)
+                    .then(|| janus_core::time::DisplayClock::new(p.utc, p.twelve, p.millis)),
             },
             first: current_row(s, 0).map(|r| r.seq),
             last: current_row(s, n.saturating_sub(1)).map(|r| r.seq),
@@ -447,9 +450,11 @@ impl DeviceWorkspace {
             key.format.ansi_dark.unwrap_or(false),
             |time| {
                 if s.hardware {
-                    return super::super::presentation::hardware_clock(
-                        time, p.utc, p.twelve, p.millis,
-                    );
+                    return key
+                        .format
+                        .hardware_clock
+                        .as_ref()
+                        .map_or_else(String::new, |clock| clock.format(time));
                 }
                 let full = stamp(time, p.utc, p.slash, p.twelve, p.millis);
                 full.split_once(' ')

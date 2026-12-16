@@ -738,7 +738,7 @@ impl Workspace {
             });
         }
         let mut lib = self.library.clone();
-        let id = || format!("auto-{}", jiff::Timestamp::now().as_nanosecond());
+        let id = || format!("auto-{}", janus_core::time::wall_now().as_nanosecond());
         let payload = || c.compile().map_err(|_| ());
         let mode = MATCH[self.choice[4]].to_owned();
         let pattern = self.val(PATTERN, cx);

@@ -4330,11 +4330,15 @@ fn render_workspace_inner(
         && let (Some(s), Some(fields)) = (ui.mock.sessions.get(&id), ui.fields.get(&id))
     {
         if k == "mqtt" && s.network.is_some() {
+            let p = preferences.applied();
             let terminal = network::mqtt::session(
                 s,
                 fields,
                 &t,
-                language == Language::English,
+                network::mqtt::Presentation {
+                    english: language == Language::English,
+                    clock: janus_core::time::DisplayClock::new(p.utc, p.twelve, p.millis),
+                },
                 panel_grid(ui.workspace_width, "mqtt"),
                 host.app
                     .map(|app| app.session_action_window(crate::Route::Mqtt, id)),

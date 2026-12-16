@@ -1760,7 +1760,8 @@ fn preview_axis(axis: &Axis, en: bool) -> &'static str {
         (Axis::Index, false) => "行号",
         (Axis::Regular { .. }, true) => "Seconds (sample rate)",
         (Axis::Regular { .. }, false) => "秒（采样率）",
-        (Axis::Time { unix: true, .. }, _) => "UTC",
+        (Axis::Time { unix: true, .. }, true) => "Timestamp",
+        (Axis::Time { unix: true, .. }, false) => "时间戳",
         (Axis::Time { .. }, true) => "Seconds (time column)",
         (Axis::Time { .. }, false) => "秒（时间列）",
     }
@@ -2378,15 +2379,22 @@ fn chart_art(
     .size_full()
 }
 
+#[derive(Clone, Copy)]
+struct ChartStyle<'a> {
+    tokens: Tokens,
+    zone: &'a jiff::tz::TimeZone,
+}
+
 fn chart_canvas(
     doc: &Document,
     c: &Chart,
     id: usize,
-    t: Tokens,
+    style: ChartStyle<'_>,
     overview: bool,
     handle: &gpui_kit::FocusHandle,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
+    let t = style.tokens;
     let data = &doc.data;
     let (a, b) = if overview { data.extent() } else { c.range };
     let cursor = c.cursor.filter(|&x| !overview && (a..b).contains(&x));
@@ -2564,14 +2572,14 @@ fn chart_canvas(
             .border_color(rgb(t.line))
             .flex()
             .flex_col()
-            .child(data.axis.display(x));
+            .child(data.axis.display_at(x, style.zone));
         tip = if x - a < (b - a) / 2 {
             tip.right_1()
         } else {
             tip.left_1()
         };
         for l in doc.ordered_lines(c).into_iter().filter(|l| l.visible) {
-            let sample = hover_sample(data, l, x);
+            let sample = hover_sample(data, l, x, style.zone);
             let name = trace_label(doc, l.col, 16);
             tip = tip.child(
                 div()
@@ -2585,7 +2593,7 @@ fn chart_canvas(
 }
 // Unlike axis labels, a hovered value must round-trip to the original sample.
 // Debug uses shortest decimal notation and switches to exponents for extreme values.
-fn hover_sample(data: &Dataset, line: &Line, x: i64) -> String {
+fn hover_sample(data: &Dataset, line: &Line, x: i64, zone: &jiff::tz::TimeZone) -> String {
     let Some(i) = data.nearest(x, line.delta) else {
         return "\u{2014}".into();
     };
@@ -2593,7 +2601,10 @@ fn hover_sample(data: &Dataset, line: &Line, x: i64) -> String {
         .filter(|v| v.is_finite())
         .map(|v| format!("{v:?}"))
         .unwrap_or_else(|| "\u{2014}".into());
-    format!("{value}   \u{00b7}   {}", data.axis.display(data.x[i]))
+    format!(
+        "{value}   \u{00b7}   {}",
+        data.axis.display_at(data.x[i], zone)
+    )
 }
 // Cursors sample the two guides like hover, including the right guide.
 // The separate statistics row intentionally keeps its half-open [left, right) window.
@@ -2607,12 +2618,8 @@ fn cursor_delta(data: &Dataset, line: &Line, (left, right): (i64, i64)) -> Optio
 }
 
 fn selection_caption(axis: &Axis, range: (i64, i64), en: bool) -> String {
-    let dx = axis.display(range.1 - range.0);
-    format!(
-        "{} · ΔX {}",
-        if en { "Selection" } else { "选区" },
-        dx.trim_start_matches("UTC ")
-    )
+    let dx = axis.display(range.1.saturating_sub(range.0));
+    format!("{} · ΔX {}", if en { "Selection" } else { "选区" }, dx)
 }
 
 fn legend_stats(d: &Document, c: &Chart, line: &Line) -> Option<Stats> {
@@ -2779,9 +2786,17 @@ fn tick_slot(ticks: &[(i64, f32)], k: usize) -> (f32, f32) {
     (start, (x + half).min(1.) - start)
 }
 
+fn zoned_tick_label(axis: &Axis, x: i64, zone: &jiff::tz::TimeZone) -> String {
+    if matches!(axis, Axis::Time { unix: true, .. })
+        && let Some(at) = janus_core::time::zoned_unix_ns(x, zone)
+    {
+        return at.strftime("%T%.f").to_string();
+    }
+    tick_label(axis, x)
+}
+
 fn tick_label(axis: &Axis, x: i64) -> String {
     match axis {
-        Axis::Time { unix: true, .. } => axis.display(x).trim_start_matches("UTC ").to_owned(),
         Axis::Time { .. } => format!("{}s", concise(x as f64 / 1e9)),
         Axis::Index | Axis::Frames { .. } => x.to_string(),
         Axis::Regular { hz } => format!("{}s", concise(x as f64 / hz)),
@@ -2909,10 +2924,11 @@ fn plot_frame(
     d: &Document,
     id: usize,
     w: &PlotWorkspace,
-    t: Tokens,
+    style: ChartStyle<'_>,
     en: bool,
     cx: &mut Cx<'_>,
 ) -> gpui_kit::Div {
+    let t = style.tokens;
     let c = &d.charts[id];
     let data = &d.data;
     let (lo, hi) = c.range;
@@ -2963,7 +2979,7 @@ fn plot_frame(
             .left(gpui_kit::relative(left))
             .w(gpui_kit::relative(width))
             .truncate()
-            .child(tick_label(&data.axis, x));
+            .child(zoned_tick_label(&data.axis, x, style.zone));
         ticks = ticks.child(if k == 0 {
             label
         } else if k + 1 == positions.len() {
@@ -2977,7 +2993,15 @@ fn plot_frame(
         .min_w_0()
         .flex()
         .flex_col()
-        .child(chart_canvas(d, c, id, t, false, &w.pane.handles[id], cx))
+        .child(chart_canvas(
+            d,
+            c,
+            id,
+            style,
+            false,
+            &w.pane.handles[id],
+            cx,
+        ))
         .child(ticks);
     let overview = div()
         .flex()
@@ -2994,7 +3018,7 @@ fn plot_frame(
             d,
             c,
             id,
-            t,
+            style,
             true,
             &w.pane.handles[id],
             cx,
@@ -3003,7 +3027,7 @@ fn plot_frame(
             div()
                 .w(px((43 * (n / 2).max(1)) as f32))
                 .text_right()
-                .child(tick_label(&data.axis, data.extent().1)),
+                .child(zoned_tick_label(&data.axis, data.extent().1, style.zone)),
         );
     div()
         .flex()
@@ -3068,10 +3092,11 @@ fn render_chart(
     id: usize,
     d: &Document,
     w: &PlotWorkspace,
-    t: Tokens,
+    style: ChartStyle<'_>,
     en: bool,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
+    let t = style.tokens;
     let c = &d.charts[id];
     let prefix = format!("chart-{id}");
     let axis = &d.data.axis;
@@ -3852,7 +3877,7 @@ fn render_chart(
         }
     }
     body.child(legend)
-        .child(plot_frame(d, id, w, t, en, cx))
+        .child(plot_frame(d, id, w, style, en, cx))
         .into_any_element()
 }
 pub fn render(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>) -> AnyElement {
@@ -3902,6 +3927,16 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
     if d.data.x.is_empty() {
         return root.into_any_element();
     }
+    let utc = context.preferences.applied().utc;
+    let zone = if utc || !matches!(d.data.axis, Axis::Time { unix: true, .. }) {
+        jiff::tz::TimeZone::UTC
+    } else {
+        janus_core::time::system_zone()
+    };
+    let chart_style = ChartStyle {
+        tokens: t,
+        zone: &zone,
+    };
     let function = w.functions.get(&w.pane.active);
     let source_actions = action_group().child(csv_file_button(en, false, cx));
     let source_actions = if function.is_some() {
@@ -4005,7 +4040,11 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
     if let Some((skip, header_enabled)) = d.import {
         let axis_caption = match d.data.axis {
             Axis::Regular { hz } => format!("{} Hz", concise(hz)),
-            Axis::Time { unix: true, .. } => "Timestamp · UTC".into(),
+            Axis::Time { unix: true, .. } => match (utc, en) {
+                (true, _) => "Timestamp · UTC".into(),
+                (false, true) => "Timestamp · Local".into(),
+                (false, false) => "时间戳 · 本地".into(),
+            },
             Axis::Time { .. } => "Time · s".into(),
             Axis::Frames { .. } => preview_axis(&d.data.axis, en).into(),
             Axis::Index => {
@@ -4294,7 +4333,7 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
         d.chart_scroll.scroll_to_item(prior + index);
     }
     for id in 0..d.charts.len() {
-        root = root.child(render_chart(id, d, w, t, en, cx));
+        root = root.child(render_chart(id, d, w, chart_style, en, cx));
     }
     root.into_any_element()
 }
@@ -4688,6 +4727,25 @@ mod csv_tab_tests {
     }
 
     #[test]
+    fn plot_ticks_are_calendar_values_but_selections_are_durations() {
+        let axis = Axis::Time {
+            unix: true,
+            quantum: 1,
+        };
+        let east = jiff::tz::offset(8).to_time_zone();
+        assert_eq!(zoned_tick_label(&axis, -1, &east), "07:59:59.999999999");
+        assert_eq!(
+            selection_caption(&axis, (-1, 999_999_999), true),
+            "Selection · ΔX 1 s"
+        );
+        assert_eq!(zoned_tick_label(&Axis::Index, 5, &east), "5");
+        assert_eq!(
+            zoned_tick_label(&Axis::Regular { hz: 100. }, 5, &east),
+            "0.05s"
+        );
+    }
+
+    #[test]
     fn cursor_measurement_is_signed_offset_aware_and_not_peak_to_peak() {
         let mut doc = Document::build(Import::sample().parse().unwrap());
         doc.is_example = true;
@@ -4719,7 +4777,7 @@ mod csv_tab_tests {
         let stamp = doc.data.axis.display(doc.data.x[92]);
         for v in [12345.6789012345, -1.234567890123e-25, f64::MAX] {
             doc.data.values[line.col][92] = Some(v);
-            let text = hover_sample(&doc.data, line, 100);
+            let text = hover_sample(&doc.data, line, 100, &jiff::tz::TimeZone::UTC);
             assert_eq!(
                 text.split_whitespace().next().unwrap().parse::<f64>(),
                 Ok(v)
@@ -4728,10 +4786,13 @@ mod csv_tab_tests {
         }
         doc.data.values[line.col][92] = None;
         assert_eq!(
-            hover_sample(&doc.data, line, 100),
+            hover_sample(&doc.data, line, 100, &jiff::tz::TimeZone::UTC),
             format!("\u{2014}   \u{00b7}   {stamp}")
         );
-        assert_eq!(hover_sample(&doc.data, line, 0), "\u{2014}");
+        assert_eq!(
+            hover_sample(&doc.data, line, 0, &jiff::tz::TimeZone::UTC),
+            "\u{2014}"
+        );
     }
     #[test]
     fn aligned_fixture_uses_shifted_sample_for_hover_and_visible_stats() {
@@ -4855,7 +4916,7 @@ mod csv_tab_tests {
                 },
                 true
             ),
-            "UTC"
+            "Timestamp"
         );
         file.skip = "0".into();
         file.header = false;

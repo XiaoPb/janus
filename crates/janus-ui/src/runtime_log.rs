@@ -9,7 +9,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         mpsc::{self, SyncSender, TrySendError},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 const QUEUE_SIZE: usize = 256;
@@ -397,7 +397,7 @@ fn push(log: &Runtime, config: &Config, level: Level, code: &'static str, detail
     }
     let entry = Entry {
         generation: config.generation,
-        time: jiff::Timestamp::now(),
+        time: janus_core::time::wall_now(),
         level,
         code,
         detail,
@@ -443,7 +443,7 @@ fn worker(log: &Runtime, rx: &mpsc::Receiver<Option<Entry>>) {
             && let Some(file) = &mut sink
         {
             let dropped = log.dropped.swap(0, Relaxed);
-            let local_time = local_timestamp(entry.time, jiff::tz::TimeZone::system());
+            let local_time = local_timestamp(entry.time, janus_core::time::system_zone());
             let result = (|| {
                 if dropped > 0 && config.level.allows(Level::Warn) {
                     file.write(&format!(
@@ -504,11 +504,10 @@ struct Segmented {
 impl Segmented {
     fn open(root: &Path) -> io::Result<Self> {
         fs::create_dir_all(root)?;
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let local = jiff::Zoned::now()
+        let now = janus_core::time::wall_now();
+        let nonce = now.as_nanosecond().max(0);
+        let local = now
+            .to_zoned(janus_core::time::system_zone())
             .strftime("%Y%m%d-%H%M%S-%3f%z")
             .to_string();
         let prefix = format!("janus-{local}-{}-{nonce}", std::process::id());
@@ -610,7 +609,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "janus-log-worker-{}-{}",
             std::process::id(),
-            jiff::Timestamp::now().as_nanosecond()
+            janus_core::time::wall_now().as_nanosecond()
         ));
         fs::create_dir(&root).unwrap();
         let obstruction = root.join("blocked");
@@ -701,7 +700,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "janus-runlog-{}-{}",
             std::process::id(),
-            jiff::Timestamp::now().as_nanosecond()
+            janus_core::time::wall_now().as_nanosecond()
         ));
         {
             let mut output = Segmented::open(&root).unwrap();

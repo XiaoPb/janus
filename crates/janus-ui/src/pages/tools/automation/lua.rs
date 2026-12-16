@@ -461,7 +461,7 @@ fn save(app: &mut JanusApp, cx: &mut Context<JanusApp>) {
         .selected
         .as_ref()
         .map(|s| s.0.clone())
-        .unwrap_or_else(|| format!("lua-{}", jiff::Timestamp::now().as_nanosecond()));
+        .unwrap_or_else(|| format!("lua-{}", janus_core::time::wall_now().as_nanosecond()));
     let Some(revision) = lib
         .scripts
         .iter()

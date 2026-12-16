@@ -328,34 +328,21 @@ impl JanusApp {
             .flatten();
         let device_clock = (self.route.is_device() && pages::workspace_width(self, window) >= 650.)
             .then(|| {
-                if !self.is_mock() {
-                    let p = self.preferences.applied();
-                    let clock = pages::connect::hardware_clock(
-                        pages::connect::wire_time(std::time::Instant::now()),
-                        p.utc,
-                        p.twelve,
-                        false,
-                    );
-                    let zone = if p.utc {
-                        "UTC"
-                    } else if self.language == Language::English {
-                        "Local"
-                    } else {
-                        "本地"
-                    };
-                    return format!("{clock} {zone}");
-                }
-                let second = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs()
-                    % 86400;
-                format!(
-                    "{:02}:{:02}:{:02} UTC",
-                    second / 3600,
-                    second / 60 % 60,
-                    second % 60
-                )
+                let p = self.preferences.applied();
+                let clock = pages::connect::hardware_clock(
+                    janus_core::time::unix_now_ms(),
+                    p.utc,
+                    p.twelve,
+                    false,
+                );
+                let zone = if p.utc {
+                    "UTC"
+                } else if self.language == Language::English {
+                    "Local"
+                } else {
+                    "本地"
+                };
+                format!("{clock} {zone}")
             });
         let mut parts = status.split("    ");
         let message = parts.next().unwrap_or_default().to_owned();

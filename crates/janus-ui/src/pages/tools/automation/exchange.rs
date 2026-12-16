@@ -14,7 +14,7 @@ fn merge(base: &Library, mut incoming: Library, replace: bool) -> Result<(Librar
     }
     let mut lib = base.clone();
     let mut conflicts = 0;
-    let prefix = jiff::Timestamp::now().as_nanosecond();
+    let prefix = janus_core::time::wall_now().as_nanosecond();
     for r in &mut incoming.rules {
         r.enabled = false;
     }

@@ -197,10 +197,7 @@ fn defaults_with_route(k: &str, route: impl FnOnce() -> Option<std::net::IpAddr>
     };
     p.client = format!(
         "j{:016x}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos() as u64
+        janus_core::time::wall_now().as_nanosecond().max(0) as u64
     );
     p.seconds = if k == "mqtt" { "10" } else { "2" }.into();
     p

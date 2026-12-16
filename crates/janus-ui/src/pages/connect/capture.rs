@@ -209,7 +209,7 @@ impl Capture {
                     let label = if label.is_empty() { self.kind } else { &label };
                     // The stem before the first dot must not be a reserved
                     // Windows device name (e.g. a BLE name like AUX.sensor).
-                    let name = format!("{label}-{}", terminal_stamp(jiff::Zoned::now()));
+                    let name = format!("{label}-{}", terminal_stamp(janus_core::time::local_now()));
                     let mut path = dir.join(&name);
                     if !janus_services::recording::valid_terminal_prefix(&path) {
                         path = dir.join(format!("_{name}"));

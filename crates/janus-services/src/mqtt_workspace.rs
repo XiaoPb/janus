@@ -1,13 +1,14 @@
 use crate::mqtt::MqttQos;
 use crate::{AppService, Direction, Error, Route, SessionKey, TransportEvent};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use std::time::SystemTime;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs::{self, File},
     io::{self, Read, Write},
     path::Path,
     sync::Arc,
-    time::SystemTime,
 };
 
 #[derive(Debug, Clone)]
@@ -199,10 +200,8 @@ impl Views {
                 let Route::Topic(topic) = &packet.route else {
                     return;
                 };
-                let timestamp_ms = SystemTime::now()
-                    .checked_sub(packet.timestamp.elapsed())
-                    .and_then(janus_core::time::wall_epoch_ms_at)
-                    .unwrap_or_default();
+                let timestamp_ms =
+                    janus_core::time::unix_ms_at_capture(packet.timestamp).unwrap_or_default();
                 let m = Arc::new(MqttMessage {
                     sequence,
                     timestamp_ms,

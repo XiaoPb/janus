@@ -15,6 +15,7 @@ use gpui_kit::{
         popover::Popover,
     },
 };
+use janus_core::time::DisplayClock;
 use janus_services::{
     MqttMessage, MqttProfile, MqttSnapshot,
     mqtt::{CleartextCredentials, Mqtt311Options, MqttQos, MqttWill, MqttWillQos},
@@ -1124,15 +1125,27 @@ fn short(b: &[u8], encoding: TerminalEncoding) -> String {
         .collect::<String>()
         .replace(['\r', '\n'], " ")
 }
-fn time(ms: u64) -> String {
-    let s = ms / 1000;
-    format!(
-        "{:02}:{:02}:{:02}.{:03}",
-        s / 3600 % 24,
-        s / 60 % 60,
-        s % 60,
-        ms % 1000
-    )
+pub(in super::super) struct Presentation {
+    pub english: bool,
+    pub clock: DisplayClock,
+}
+
+fn message_metadata(clock: &DisplayClock, m: &MqttMessage) -> String {
+    let mut meta = clock.format(m.timestamp_ms);
+    if !meta.is_empty() {
+        meta.push_str(" · ");
+    }
+    meta.push_str(if m.direction == Direction::Tx {
+        "TX"
+    } else {
+        "RX"
+    });
+    use std::fmt::Write as _;
+    if let Some(q) = m.mqtt_qos {
+        let _ = write!(meta, " · QoS {}", qos_number(q));
+    }
+    let _ = write!(meta, " · {} B", m.payload.len());
+    meta
 }
 fn mutate(app: &mut JanusApp, id: u64, change: impl FnOnce(&mut View), cx: &mut Cx<'_>) {
     if app.route == Route::Mqtt
@@ -1369,7 +1382,7 @@ fn stream(
     s: &Session,
     v: &View,
     t: &Tokens,
-    en: bool,
+    Presentation { english: en, clock }: Presentation,
     f: &Fields,
     rows: Arc<Vec<Arc<MqttMessage>>>,
     cx: &mut Cx<'_>,
@@ -1463,7 +1476,11 @@ fn stream(
             .small()
             .h(px(control::TERMINAL))
             .ghost()
-            .label(if v.reverse { "UTC ↓" } else { "UTC ↑" })
+            .label(if v.reverse {
+                l("时间 ↓", "Time ↓")
+            } else {
+                l("时间 ↑", "Time ↑")
+            })
             .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
                 if let Some(view) = subscriptions::view_mut(app, key, w) {
                     view.reverse = !view.reverse;
@@ -1547,15 +1564,7 @@ fn stream(
             let seq = m.sequence;
             let tx = m.direction == Direction::Tx;
             let weak = weak.clone();
-            let meta = format!(
-                "{} · {}{} · {} B",
-                time(m.timestamp_ms),
-                if tx { "TX" } else { "RX" },
-                m.mqtt_qos
-                    .map(|q| format!(" · QoS {}", qos_number(q)))
-                    .unwrap_or_default(),
-                m.payload.len()
-            );
+            let meta = message_metadata(&clock, m);
             let header = MessageHeader::new().child(text(meta, tokens.ink_muted).text_xs());
             let (fill, metadata) = (tokens.surface, tokens.ink_muted);
             let bubble = Bubble::new()
@@ -1687,11 +1696,12 @@ pub(in super::super) fn session(
     s: &Session,
     f: &Fields,
     t: &Tokens,
-    en: bool,
+    presentation: Presentation,
     grid: Grid,
     owner: Option<gpui_kit::AnyWindowHandle>,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
+    let en = presentation.english;
     let l = move |zh, eng| tr2(en, zh, eng);
     let id = s.id;
     let epoch = s.epoch;
@@ -1762,7 +1772,7 @@ pub(in super::super) fn session(
         );
         body = body.child(rail);
     }
-    body = body.child(stream(s, v, t, en, f, rows, cx));
+    body = body.child(stream(s, v, t, presentation, f, rows, cx));
     let mode = if v.json { 2 } else { u8::from(s.send_hex) };
     let format = crate::pages::choice::select(
         format!("mqtt-encoding-{id}"),
@@ -2041,6 +2051,34 @@ impl JanusApp {
 mod tests {
     use super::*;
     #[test]
+    fn mqtt_timestamp_uses_event_zone_and_wraps_midnight() {
+        let east = DisplayClock::in_zone(jiff::tz::offset(8).to_time_zone(), false, true);
+        let west = DisplayClock::in_zone(jiff::tz::offset(-5).to_time_zone(), true, false);
+        let msg = |timestamp_ms| MqttMessage {
+            timestamp_ms,
+            sequence: 1,
+            direction: Direction::Rx,
+            topic: "sample".into(),
+            retain: false,
+            mqtt_qos: Some(MqttQos::AtLeastOnce),
+            payload: Arc::from(&b"x"[..]),
+        };
+        assert_eq!(
+            message_metadata(&east, &msg(79_200_123)),
+            "06:00:00.123 · RX · QoS 1 · 1 B"
+        );
+        assert_eq!(
+            message_metadata(&west, &msg(1_000)),
+            "07:00:01 PM · RX · QoS 1 · 1 B"
+        );
+        let utc = DisplayClock::new(true, false, true);
+        assert_eq!(
+            message_metadata(&utc, &msg(79_200_123)),
+            "22:00:00.123 · RX · QoS 1 · 1 B"
+        );
+    }
+
+    #[test]
     fn export_snapshot_uses_frozen_visible_order_without_mutating_stream() {
         let message = |sequence, direction, topic: &str| {
             Arc::new(MqttMessage {
@@ -2106,9 +2144,8 @@ mod tests {
         assert!(!matches(&m, &v, "", TerminalEncoding::Utf8));
     }
     #[test]
-    fn mqttx_preview_preserves_binary_and_utc() {
+    fn mqttx_preview_preserves_binary() {
         assert_eq!(payload(&[255, 128], TerminalEncoding::Utf8), "FF 80 ");
-        assert_eq!(time(86400045), "00:00:00.045");
     }
 }
 
