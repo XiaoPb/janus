@@ -22,7 +22,7 @@ struct Draft {
 }
 struct ListenerRow {
     endpoint: SocketAddr,
-    clients: usize,
+    peers: Vec<(SessionKey, SocketAddr)>,
     stopped: bool,
     failed: bool,
     stop_failed: bool,
@@ -48,27 +48,77 @@ impl ServerUi {
         self.error = None;
     }
 
-    fn add_listener(&mut self, status: janus_services::TcpListenerStatus) {
+    fn add_listener(
+        &mut self,
+        status: janus_services::TcpListenerStatus,
+        ui: &mut DeviceWorkspace,
+    ) -> Option<u64> {
+        let id = listener_tab_id(status.id)?;
+        let std::collections::btree_map::Entry::Vacant(slot) = ui.mock.sessions.entry(id) else {
+            return None;
+        };
+        // Navigation-only tab. Accepted peers each own their real network session.
+        let mut session = Session::new(id, "tcp", 0);
+        session.online = false;
+        session.listener_name = Some(status.endpoint.to_string());
+        slot.insert(session);
         self.rows.insert(
             status.id,
             ListenerRow {
                 endpoint: status.endpoint,
-                clients: 0,
+                peers: vec![],
                 stopped: false,
                 failed: false,
                 stop_failed: false,
             },
         );
         self.error = None;
+        ui.select_tab("tcp", Some(id));
+        Some(id)
     }
 
-    fn poll_listeners(&mut self, service: &mut janus_services::AppService) -> bool {
+    fn poll_listeners(
+        &mut self,
+        service: &mut janus_services::AppService,
+        ui: &mut DeviceWorkspace,
+        prefs: &crate::pages::settings::Preferences,
+    ) -> bool {
         let mut changed = false;
         for (&id, row) in &mut self.rows {
-            changed |= row.poll(service, id);
+            changed |= row.poll(service, ui, prefs, id);
         }
-        prune_stopped(&mut self.rows, |row| row.stopped);
+        // Raw listener tabs are user-owned after Start. Only explicit
+        // Close/Dismiss may remove them; grouping is a presentation concern.
         changed
+    }
+
+    fn reveal_peer(
+        &self,
+        id: u64,
+        key: SessionKey,
+        service: &janus_services::AppService,
+        ui: &mut DeviceWorkspace,
+    ) -> bool {
+        if !self
+            .rows
+            .get(&id)
+            .is_some_and(|row| !row.stopped && row.peers.iter().any(|(peer, _)| *peer == key))
+            || !service
+                .live_session(key)
+                .is_some_and(|s| s.state == janus_services::TransportState::Open)
+        {
+            return false;
+        }
+        if let Some(peer) = ui
+            .mock
+            .sessions
+            .get_mut(&key.session_id)
+            .filter(|peer| peer.network.as_ref().is_some_and(|link| link.key == key))
+        {
+            peer.hidden_tcp_peer = false;
+            return true;
+        }
+        false
     }
 
     pub(super) fn rfc_client_selected(&self) -> bool {
@@ -85,6 +135,8 @@ impl ServerUi {
                         app,
                         rows: vec![],
                         tokens: None,
+                        row_width: 0.,
+                        font_size: 14,
                     },
                     w,
                     cx,
@@ -104,8 +156,48 @@ impl ServerUi {
         }
     }
 }
+const LISTENER_TAB_BASE: u64 = 1 << 63;
+
+fn listener_tab_id(listener_id: u64) -> Option<u64> {
+    LISTENER_TAB_BASE.checked_add(listener_id)
+}
+
+fn retire_unopened_peer(ui: &mut DeviceWorkspace, key: SessionKey) {
+    if ui
+        .mock
+        .sessions
+        .get(&key.session_id)
+        .is_some_and(|s| s.epoch == key.epoch && s.hidden_tcp_peer)
+    {
+        ui.close_tab("tcp", key.session_id);
+    }
+}
+
 impl ListenerRow {
-    fn poll(&mut self, service: &mut janus_services::AppService, id: u64) -> bool {
+    fn state_label(&self, en: bool) -> &'static str {
+        match (self.failed, self.stopped, en) {
+            (true, _, true) => "Listen failed",
+            (true, _, false) => "监听失败",
+            (false, true, true) => "Stopped",
+            (false, true, false) => "已停止",
+            (false, false, true) => "Listening",
+            (false, false, false) => "监听中",
+        }
+    }
+
+    fn retire_unopened(&mut self, ui: &mut DeviceWorkspace) {
+        for (key, _) in self.peers.drain(..) {
+            retire_unopened_peer(ui, key);
+        }
+    }
+
+    fn poll(
+        &mut self,
+        service: &mut janus_services::AppService,
+        ui: &mut DeviceWorkspace,
+        prefs: &crate::pages::settings::Preferences,
+        id: u64,
+    ) -> bool {
         if self.stopped {
             return false;
         }
@@ -115,43 +207,107 @@ impl ListenerRow {
         }
         let Some(status) = service.tcp_listener_status(id) else {
             self.stopped = true;
-            self.clients = 0;
+            self.retire_unopened(ui);
             return true;
         };
-        let clients = status.peers.len();
-        let changed = clients != self.clients;
-        self.clients = clients;
+        let peers: Vec<_> = status
+            .peers
+            .into_iter()
+            .map(|p| (p.session, p.endpoint))
+            .collect();
+        let changed = peers != self.peers;
+        for &(key, _) in &self.peers {
+            if !peers.iter().any(|(current, _)| *current == key) {
+                retire_unopened_peer(ui, key);
+            }
+        }
+        for &(key, endpoint) in &peers {
+            let std::collections::btree_map::Entry::Vacant(slot) =
+                ui.mock.sessions.entry(key.session_id)
+            else {
+                continue;
+            };
+            let mut session = Session::new(key.session_id, "tcp", 0);
+            session.epoch = key.epoch;
+            session.hardware = true;
+            session.hidden_tcp_peer = true;
+            let mut link = Link::new(key, endpoint.to_string());
+            link.tcp_tab_endpoint = Some(endpoint);
+            session.network = Some(link);
+            let mut profile = Profile::sample("tcp", 0);
+            profile.host = endpoint.ip().to_string();
+            profile.port = endpoint.port().to_string();
+            session.configure(profile);
+            let prefs = prefs.applied();
+            session.scroll = prefs.scroll;
+            session.wrap = prefs.wrap;
+            session.stamp = prefs.timestamp;
+            session.rx_only = prefs.rx_only;
+            session.display_hex = prefs.hex;
+            session.max_lines = prefs.lines.max(1) as usize;
+            session.max_bytes = (prefs.mib.max(1) as usize).saturating_mul(1024 * 1024);
+            slot.insert(session);
+        }
+        self.peers = peers;
         changed
     }
 }
 
 impl JanusApp {
     pub(crate) fn poll_tcp_listener_tabs(&mut self) -> bool {
-        let Some(net) = self.devices_ui.network.as_mut() else {
+        let ui = &mut self.devices_ui;
+        // Move just the listener registry temporarily so polling can register hidden peers.
+        let Some(net) = ui.network.as_mut() else {
             return false;
         };
-        net.rfc_server.poll(&self.service) | net.tcp_server.poll_listeners(&mut self.service)
+        let mut tcp = std::mem::take(&mut net.tcp_server);
+        let changed = net.rfc_server.poll(&self.service)
+            | tcp.poll_listeners(&mut self.service, ui, &self.preferences);
+        ui.network.as_mut().expect("TCP registry owner").tcp_server = tcp;
+        changed
     }
 
     fn manage_tcp_listener_row(&mut self, id: u64, stopped: bool) {
-        let Some(net) = self.devices_ui.network.as_mut() else {
+        let Some(tab) = listener_tab_id(id) else {
             return;
         };
-        if let Some(row) = net
-            .tcp_server
-            .rows
-            .get_mut(&id)
-            .filter(|row| row.stopped == stopped)
+        if self
+            .devices_ui
+            .network
+            .as_ref()
+            .and_then(|net| net.tcp_server.rows.get(&id))
+            .is_some_and(|row| row.stopped == stopped)
         {
-            if row.stopped {
+            self.close_tcp_listener_tab(tab, stopped);
+        }
+    }
+
+    pub(super) fn close_tcp_listener_tab(&mut self, tab: u64, close: bool) -> bool {
+        let Some(id) = tab.checked_sub(LISTENER_TAB_BASE) else {
+            return false;
+        };
+        let ui = &mut self.devices_ui;
+        let Some(net) = ui.network.as_mut() else {
+            return false;
+        };
+        let Some(row) = net.tcp_server.rows.get_mut(&id) else {
+            return false;
+        };
+        if !row.stopped {
+            row.stop_failed = self.service.stop_tcp_listener(id).is_err();
+            row.stopped = self.service.tcp_listener_status(id).is_none();
+        }
+        if row.stopped {
+            let peers = std::mem::take(&mut row.peers);
+            if close {
                 net.tcp_server.rows.remove(&id);
-            } else {
-                row.stop_failed = self.service.stop_tcp_listener(id).is_err();
-                let status = self.service.tcp_listener_status(id);
-                row.stopped = status.is_none();
-                row.clients = status.map_or(0, |info| info.peers.len());
+                ui.close_tab("tcp", tab);
+            }
+            for (key, _) in peers {
+                retire_unopened_peer(ui, key);
             }
         }
+        true
     }
 
     fn start_tcp_listener_row(&mut self, cx: &mut Cx<'_>) {
@@ -182,7 +338,13 @@ impl JanusApp {
             "bind"
         });
         if let Some(info) = endpoint.and_then(|a| self.service.start_tcp_listener(a).ok()) {
-            net.tcp_server.add_listener(info);
+            let id = info.id;
+            let mut tcp = std::mem::take(&mut net.tcp_server);
+            let ui = &mut self.devices_ui;
+            if tcp.add_listener(info, ui).is_none() {
+                let _ = self.service.stop_tcp_listener(id);
+            }
+            ui.network.as_mut().expect("TCP registry owner").tcp_server = tcp;
         }
         cx.notify();
     }
@@ -217,8 +379,90 @@ impl JanusApp {
                     .into()
                 });
         }
-        None
+        let id = self
+            .devices_ui
+            .active_tab("tcp")?
+            .checked_sub(LISTENER_TAB_BASE)?;
+        let row = net.tcp_server.rows.get(&id)?;
+        Some(format!(
+            "{} · {} · {} {}{}",
+            row.endpoint,
+            row.state_label(en),
+            row.peers.len(),
+            if en { "clients" } else { "个客户端" },
+            stop_error(row.stop_failed, en)
+        ))
     }
+    pub(crate) fn has_tcp_listener_tab(&self, tab: u64) -> bool {
+        tab.checked_sub(LISTENER_TAB_BASE)
+            .and_then(|id| self.devices_ui.network.as_ref()?.tcp_server.rows.get(&id))
+            .is_some()
+            && self
+                .devices_ui
+                .mock
+                .sessions
+                .get(&tab)
+                .is_some_and(|s| s.kind == "tcp" && s.listener_name.is_some())
+    }
+
+    pub(crate) fn render_tcp_listener_tab(&self, t: Tokens, cx: &mut Cx<'_>) -> Option<AnyElement> {
+        let tab = self.devices_ui.active_tab("tcp")?;
+        let id = tab.checked_sub(LISTENER_TAB_BASE)?;
+        let row = self.devices_ui.network.as_ref()?.tcp_server.rows.get(&id)?;
+        let en = self.language == Language::English;
+        let stop = crate::ui::regular_button(Button::new(("tcp-tab-stop", id)))
+            .danger()
+            .disabled(row.stopped)
+            .label(if en { "Stop listening" } else { "停止监听" })
+            .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
+                app.close_tcp_listener_tab(tab, false);
+                cx.notify();
+            }));
+        let mut peers = col()
+            .id("tcp-listener-peers")
+            .min_h_0()
+            .flex_1()
+            .overflow_y_scroll()
+            .gap(px(space::SM));
+        for &(key, address) in &row.peers {
+            peers = peers.child(
+                crate::ui::regular_button(Button::new(("tcp-listener-peer", key.session_id)))
+                    .label(address.to_string())
+                    .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
+                        let ui = &mut app.devices_ui;
+                        let Some(net) = ui.network.as_mut() else {
+                            return;
+                        };
+                        let tcp = std::mem::take(&mut net.tcp_server);
+                        let revealed = tcp.reveal_peer(id, key, &app.service, ui);
+                        ui.network.as_mut().expect("TCP registry owner").tcp_server = tcp;
+                        if revealed {
+                            app.focus_existing_tcp_client(key, cx);
+                        }
+                    })),
+            );
+        }
+        Some(
+            col()
+                .size_full()
+                .min_h_0()
+                .p(px(space::MD))
+                .gap(px(space::MD))
+                .child(
+                    entry_card(t).child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(text(if en { "Clients" } else { "客户端" }, t.ink))
+                            .child(stop),
+                    ),
+                )
+                .child(peers)
+                .into_any_element(),
+        )
+    }
+
     fn select_tcp_entry_mode(&mut self, mode: usize, w: &mut Window, cx: &mut Cx<'_>) {
         if self.route != Route::Tcp || self.devices_ui.active_tab("tcp").is_some() || self.searching
         {
@@ -456,20 +700,15 @@ impl JanusApp {
         let net = self.devices_ui.network.as_ref().expect("TCP network entry");
         let mut rows = Vec::new();
         for (&id, row) in &net.tcp_server.rows {
-            let state = match (row.failed, row.stopped, en) {
-                (true, _, true) => "Listen failed",
-                (true, _, false) => "监听失败",
-                (false, true, true) => "Stopped",
-                (false, true, false) => "已停止",
-                (false, false, true) => "Listening",
-                (false, false, false) => "监听中",
-            };
+            let state = row.state_label(en);
             rows.push(ServerItem {
                 id: ServerId::Tcp(id),
+                endpoint: Some(EndpointKey::new(TcpProtocol::Raw, row.endpoint)),
+                client_jump: None,
                 name: format!("TCP · {}", row.endpoint),
                 detail: format!(
                     "{state} · {} {}{}",
-                    row.clients,
+                    row.peers.len(),
                     if en { "clients" } else { "个客户端" },
                     stop_error(row.stop_failed, en),
                 ),
@@ -489,28 +728,41 @@ impl JanusApp {
                 continue;
             };
             let key = link.key;
-            if !self.is_open_tcp_client(key) {
+            if !self.is_open_tcp_client(key)
+                || net
+                    .tcp_server
+                    .rows
+                    .values()
+                    .any(|row| row.peers.iter().any(|(peer, _)| *peer == key))
+            {
                 continue;
             }
             let kind = if link.rfc2217 { "RFC 2217" } else { "TCP" };
             rows.push(ServerItem {
                 id: ServerId::Client(key),
+                endpoint: link.tcp_tab_endpoint.map(|endpoint| {
+                    EndpointKey::new(
+                        if link.rfc2217 {
+                            TcpProtocol::Rfc2217
+                        } else {
+                            TcpProtocol::Raw
+                        },
+                        endpoint,
+                    )
+                }),
+                client_jump: None,
                 name: format!(
                     "{kind} · {}",
                     link.tcp_tab_endpoint
                         .map(|a| a.to_string())
                         .unwrap_or_else(|| link.label.clone())
                 ),
-                detail: if en {
-                    "Client · Connected"
-                } else {
-                    "客户端 · 已连接"
-                }
-                .into(),
+                detail: client_status(en).into(),
                 stopped: false,
                 en,
             });
         }
+        let rows = grouped_items(rows);
         let count = rows.len();
         let card = col()
             .flex_shrink_0()
@@ -533,10 +785,21 @@ impl JanusApp {
         let Some(list) = net.tcp_server.list.as_ref() else {
             return card;
         };
-        if list.read(cx).delegate().rows != rows || list.read(cx).delegate().tokens != Some(t) {
+        let font_size = self.visual_font_size();
+        // Card padding is smaller than form padding. Its measured grid is therefore
+        // a conservative budget for text actions in the List.
+        let row_width = entry_grid(self.devices_ui.workspace_width, font_size).width();
+        let previous = list.read(cx).delegate();
+        if previous.rows != rows
+            || previous.tokens != Some(t)
+            || previous.row_width != row_width
+            || previous.font_size != font_size
+        {
             list.update(cx, move |state, cx| {
                 state.delegate_mut().rows = rows;
                 state.delegate_mut().tokens = Some(t);
+                state.delegate_mut().row_width = row_width;
+                state.delegate_mut().font_size = font_size;
                 cx.notify();
             });
         }
@@ -617,19 +880,144 @@ pub(super) enum ServerId {
     Client(SessionKey),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum TcpProtocol {
+    Raw,
+    Rfc2217,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct EndpointKey(TcpProtocol, SocketAddr);
+
+impl EndpointKey {
+    pub(super) fn new(protocol: TcpProtocol, address: SocketAddr) -> Self {
+        let address = match address {
+            SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+                Some(v4) => SocketAddr::new(v4.into(), v6.port()),
+                None => std::net::SocketAddrV6::new(*v6.ip(), v6.port(), 0, v6.scope_id()).into(),
+            },
+            other => other,
+        };
+        Self(protocol, address)
+    }
+}
+
 #[derive(PartialEq, Eq)]
 pub(super) struct ServerItem {
     pub id: ServerId,
+    pub endpoint: Option<EndpointKey>,
+    pub client_jump: Option<SessionKey>,
     pub name: String,
     pub detail: String,
     pub stopped: bool,
     pub en: bool,
 }
 
+impl ServerItem {
+    fn listener_shortcut(&self) -> Option<u64> {
+        match self.id {
+            ServerId::Tcp(id) if !self.stopped => listener_tab_id(id),
+            _ => None,
+        }
+    }
+
+    fn display_detail(&self) -> &str {
+        // A stopped server can still offer Dismiss, but its status must not
+        // make a separately connected client at the same address look stopped.
+        if self.stopped && self.client_jump.is_some() {
+            client_status(self.en)
+        } else {
+            &self.detail
+        }
+    }
+
+    fn client_key(&self) -> Option<SessionKey> {
+        match self.id {
+            ServerId::Client(key) => Some(key),
+            _ => self.client_jump,
+        }
+    }
+    fn precedence(&self) -> (u8, u64, u64) {
+        match self.id {
+            ServerId::Tcp(id) | ServerId::Rfc(id) => (if self.stopped { 1 } else { 2 }, id, 0),
+            ServerId::Client(key) => (0, key.session_id, key.epoch),
+        }
+    }
+}
+
+fn grouped_items(items: Vec<ServerItem>) -> Vec<ServerItem> {
+    let mut grouped: Vec<ServerItem> = Vec::new();
+    let mut endpoints = BTreeMap::<EndpointKey, usize>::new();
+    for row in items {
+        if let Some(endpoint) = row.endpoint {
+            match endpoints.entry(endpoint) {
+                std::collections::btree_map::Entry::Occupied(existing) => {
+                    let current = &mut grouped[*existing.get()];
+                    let client = current
+                        .client_key()
+                        .into_iter()
+                        .chain(row.client_key())
+                        .max_by_key(|key| (key.session_id, key.epoch));
+                    if row.precedence() > current.precedence() {
+                        *current = row;
+                    }
+                    if !matches!(current.id, ServerId::Client(_)) {
+                        current.client_jump = client;
+                    }
+                    continue;
+                }
+                std::collections::btree_map::Entry::Vacant(new) => {
+                    new.insert(grouped.len());
+                }
+            }
+        }
+        grouped.push(row);
+    }
+    grouped
+}
+
+fn client_status(en: bool) -> &'static str {
+    if en {
+        "Client · Connected"
+    } else {
+        "客户端 · 已连接"
+    }
+}
+
+fn compact_list_actions(row_width: f32, font_size: u8, action_count: usize) -> bool {
+    let endpoint_reserve = 170.;
+    let row_chrome = 4. * space::SM + control::INLINE_ICON + 2.;
+    let text_action_budget = f32::from(font_size) * 6. + 2. * space::SM;
+    let actions = action_count as f32 * text_action_budget
+        + action_count.saturating_sub(1) as f32 * space::XS;
+    row_width < endpoint_reserve + row_chrome + actions
+}
+
+fn list_action(
+    id: (&'static str, u64),
+    label: &'static str,
+    icon: IconId,
+    compact: bool,
+) -> Button {
+    let button = crate::ui::regular_button(Button::new(id)).ghost();
+    if compact {
+        button
+            .w(px(control::ICON_COMPACT))
+            .p_0()
+            .child(Icon::new(icon).size(px(control::INLINE_ICON)))
+            .tooltip(label)
+            .accessibility_label(label)
+    } else {
+        button.label(label)
+    }
+}
+
 struct ServerList {
     app: gpui_kit::WeakEntity<JanusApp>,
     rows: Vec<ServerItem>,
     tokens: Option<Tokens>,
+    row_width: f32,
+    font_size: u8,
 }
 
 impl ListDelegate for ServerList {
@@ -668,17 +1056,27 @@ impl ListDelegate for ServerList {
             ServerId::Rfc(id) => ("rfc-server-stop", id),
             ServerId::Client(key) => ("tcp-open-client", key.session_id),
         };
-        let button = crate::ui::regular_button(Button::new(button_id))
-            .ghost()
-            .label(match (id, row.stopped, row.en) {
-                (ServerId::Client(_), _, true) => "Open",
-                (ServerId::Client(_), _, false) => "打开",
-                (_, true, true) => "Dismiss",
-                (_, true, false) => "移除",
-                (_, false, true) => "Stop",
-                (_, false, false) => "停止",
-            })
-            .on_click(move |_, _, cx| {
+        let compact = compact_list_actions(
+            self.row_width,
+            self.font_size,
+            1 + usize::from(row.listener_shortcut().is_some())
+                + usize::from(row.client_jump.is_some()),
+        );
+        let action_label = match (id, row.stopped, row.en) {
+            (ServerId::Client(_), _, true) => "Open",
+            (ServerId::Client(_), _, false) => "打开",
+            (_, true, true) => "Dismiss",
+            (_, true, false) => "移除",
+            (_, false, true) => "Stop",
+            (_, false, false) => "停止",
+        };
+        let action_icon = match (id, row.stopped) {
+            (ServerId::Client(_), _) => IconId::Connection,
+            (_, true) => IconId::Close,
+            (_, false) => IconId::RecordStop,
+        };
+        let button =
+            list_action(button_id, action_label, action_icon, compact).on_click(move |_, _, cx| {
                 let _ = app.update(cx, |app, cx| {
                     match id {
                         ServerId::Tcp(id) => app.manage_tcp_listener_row(id, was_stopped),
@@ -688,6 +1086,39 @@ impl ListDelegate for ServerList {
                     cx.notify();
                 });
             });
+        let open_server = row.listener_shortcut();
+        let open_app = self.app.clone();
+        let open_server = open_server.map(|tab| {
+            let label = match (row.client_jump.is_some(), row.en) {
+                (true, true) => "Open server",
+                (true, false) => "打开服务端",
+                (false, true) => "Open",
+                (false, false) => "打开",
+            };
+            list_action(("tcp-open-listener", tab), label, IconId::Tcp, compact).on_click(
+                move |_, _, cx| {
+                    let _ = open_app.update(cx, |app, cx| app.focus_existing_tcp_listener(tab, cx));
+                },
+            )
+        });
+        let open_client_app = self.app.clone();
+        let open_client = row.client_jump.map(|key| {
+            let label = if row.en {
+                "Open client"
+            } else {
+                "打开客户端"
+            };
+            list_action(
+                ("tcp-group-open-client", key.session_id),
+                label,
+                IconId::Connection,
+                compact,
+            )
+            .on_click(move |_, _, cx| {
+                let _ =
+                    open_client_app.update(cx, |app, cx| app.focus_existing_tcp_client(key, cx));
+            })
+        });
         let stable_id = match id {
             ServerId::Tcp(id) => ("tcp", id),
             ServerId::Rfc(id) => ("rfc", id),
@@ -698,7 +1129,7 @@ impl ListDelegate for ServerList {
                 .h(px(SERVER_ROW_HEIGHT))
                 .px_0()
                 .py(px(space::XXS))
-                .accessibility_label(format!("{} {}", row.name, row.detail))
+                .accessibility_label(format!("{} {}", row.name, row.display_detail()))
                 .child(
                     div()
                         .flex()
@@ -723,9 +1154,31 @@ impl ListDelegate for ServerList {
                                 .min_w_0()
                                 .gap_0()
                                 .child(div().text_sm().truncate().child(row.name.clone()))
-                                .child(div().text_xs().truncate().child(row.detail.clone())),
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .truncate()
+                                        .child(row.display_detail().to_owned()),
+                                )
+                                .id(("tcp-row-endpoint", ix.row))
+                                .tooltip({
+                                    let details =
+                                        format!("{} · {}", row.name, row.display_detail());
+                                    move |w, cx| {
+                                        gpui_kit::component::tooltip::Tooltip::new(details.clone())
+                                            .build(w, cx)
+                                    }
+                                }),
                         )
-                        .child(div().flex_shrink_0().child(button)),
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(space::XS))
+                                .flex_shrink_0()
+                                .children(open_server)
+                                .children(open_client)
+                                .child(button),
+                        ),
                 ),
         )
     }
@@ -754,7 +1207,7 @@ fn listener_address_uses_exact_configured_interface() {
 }
 
 #[test]
-fn tcp_loopback_listener_stays_inline_across_modes_without_touching_outbound_tab() {
+fn raw_tcp_uses_one_server_tab_and_lazily_reveals_the_exact_peer() {
     use janus_services::{AppService, ServiceMode};
     use std::{
         net::{TcpListener, TcpStream},
@@ -764,6 +1217,7 @@ fn tcp_loopback_listener_stays_inline_across_modes_without_touching_outbound_tab
     let mut service = AppService::with_mode(ServiceMode::Hardware);
     let mut ui = DeviceWorkspace::default();
     let mut servers = ServerUi::default();
+    let prefs = crate::pages::settings::Preferences::default();
     let external = TcpListener::bind("127.0.0.1:0").unwrap();
     let outbound_id = service.connect_tcp(external.local_addr().unwrap()).unwrap();
     let (outbound_peer, _) = external.accept().unwrap();
@@ -783,47 +1237,69 @@ fn tcp_loopback_listener_stays_inline_across_modes_without_touching_outbound_tab
         .start_tcp_listener("127.0.0.1:0".parse().unwrap())
         .unwrap();
     let (id, addr) = (listener.id, listener.endpoint);
-    servers.add_listener(listener);
+    let tab = servers.add_listener(listener.clone(), &mut ui).unwrap();
+    assert_eq!(ui.active_tab("tcp"), Some(tab));
+    assert_eq!(ui.tabs("tcp", Language::English).len(), 2);
+    assert_eq!(listener_tab_id(id), Some(tab));
+    assert_eq!(servers.add_listener(listener, &mut ui), None);
+    assert!(
+        ui.tabs("tcp", Language::English)
+            .contains(&(tab, format!("Server {addr}")))
+    );
+    ui.select_tab("tcp", Some(outbound_id));
+    ui.select_tab("tcp", listener_tab_id(id));
+    assert_eq!(ui.active_tab("tcp"), Some(tab));
+    assert_eq!(ui.tabs("tcp", Language::English).len(), 2);
+
     let inbound = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
-    assert!(servers.poll_listeners(&mut service));
-    assert_eq!(servers.rows[&id].clients, 1);
+    assert!(servers.poll_listeners(&mut service, &mut ui, &prefs));
+    let (peer, endpoint) = servers.rows[&id].peers[0];
+    assert_eq!(endpoint, inbound.local_addr().unwrap());
     for mode in [0, 2, 3, 1] {
         servers.select_mode(mode);
         assert_eq!(servers.rows[&id].endpoint, addr);
-        assert_eq!(servers.rows[&id].clients, 1);
-        assert_eq!(ui.tabs("tcp", Language::English).len(), 1);
-        assert_eq!(ui.active_tab("tcp"), Some(outbound_id));
+        assert_eq!(servers.rows[&id].peers.len(), 1);
+        assert_eq!(ui.tabs("tcp", Language::English).len(), 2);
+        assert_eq!(ui.active_tab("tcp"), Some(tab));
     }
-    inbound.shutdown(std::net::Shutdown::Both).unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while servers.rows[&id].clients != 0 && std::time::Instant::now() < deadline {
-        servers.poll_listeners(&mut service);
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(servers.rows[&id].clients, 0);
-    assert!(!servers.rows[&id].stopped);
+    assert!(!servers.reveal_peer(id + 1, peer, &service, &mut ui));
+    assert!(!servers.reveal_peer(
+        id,
+        SessionKey {
+            epoch: peer.epoch + 1,
+            ..peer
+        },
+        &service,
+        &mut ui
+    ));
+    assert_eq!(ui.tabs("tcp", Language::English).len(), 2);
+    assert!(servers.reveal_peer(id, peer, &service, &mut ui));
+    assert!(servers.reveal_peer(id, peer, &service, &mut ui));
+    assert_eq!(ui.tabs("tcp", Language::English).len(), 3);
+    assert_eq!(ui.active_tab("tcp"), Some(tab));
+
     let second = service
         .start_tcp_listener("127.0.0.1:0".parse().unwrap())
         .unwrap();
     let (second_id, second_addr) = (second.id, second.endpoint);
-    servers.add_listener(second);
+    servers.add_listener(second, &mut ui).unwrap();
     service.stop_tcp_listener(id).unwrap();
-    assert!(servers.poll_listeners(&mut service));
+    assert!(servers.poll_listeners(&mut service, &mut ui, &prefs));
     assert!(servers.rows[&id].stopped);
+    assert!(servers.rows[&id].peers.is_empty());
     assert!(service.tcp_listener_status(id).is_none());
     let second_peer = TcpStream::connect_timeout(&second_addr, Duration::from_secs(2)).unwrap();
-    assert!(servers.poll_listeners(&mut service));
-    assert_eq!(servers.rows[&second_id].clients, 1);
+    assert!(servers.poll_listeners(&mut service, &mut ui, &prefs));
+    assert_eq!(servers.rows[&second_id].peers.len(), 1);
     assert!(!servers.rows[&second_id].stopped);
-    service.stop_tcp_listener(second_id).unwrap();
-    drop(second_peer);
     assert!(
         service
             .live_session(key)
             .is_some_and(|state| state.state == janus_services::TransportState::Open)
     );
-    assert_eq!(ui.tabs("tcp", Language::English).len(), 1);
-    drop(inbound);
+    assert_eq!(ui.tabs("tcp", Language::English).len(), 4);
+    service.stop_tcp_listener(second_id).unwrap();
+    drop(second_peer);
 }
 
 #[test]
@@ -843,4 +1319,103 @@ fn tcp_entry_endpoint_grid_uses_right_pane_not_workspace_width() {
     assert_eq!(wide.width(), 582.);
     assert_eq!(endpoint_width(wide), Some(wide.span(3)));
     assert_eq!(endpoint_width(entry_grid(500., 24)), None);
+}
+
+#[test]
+fn endpoint_group_keeps_exact_protocol_roles_and_newest_client_shortcut() {
+    let key = |session_id| SessionKey {
+        session_id,
+        epoch: 1,
+    };
+    let row = |id, proto, addr: &str, stopped| ServerItem {
+        id,
+        endpoint: Some(EndpointKey::new(proto, addr.parse().unwrap())),
+        client_jump: None,
+        name: addr.into(),
+        detail: String::new(),
+        stopped,
+        en: true,
+    };
+    use TcpProtocol::{Raw, Rfc2217};
+    let rows = grouped_items(vec![
+        row(ServerId::Tcp(1), Raw, "127.0.0.1:6826", true),
+        row(ServerId::Tcp(2), Raw, "127.0.0.1:6826", false),
+        row(ServerId::Tcp(3), Raw, "127.0.0.1:6826", true),
+        row(
+            ServerId::Client(key(7)),
+            Raw,
+            "[::ffff:127.0.0.1]:6826",
+            false,
+        ),
+        row(ServerId::Client(key(8)), Raw, "127.0.0.1:6826", false),
+        row(ServerId::Client(key(9)), Raw, "127.0.0.2:6826", false),
+        row(ServerId::Rfc(1), Rfc2217, "127.0.0.1:6826", false),
+        row(ServerId::Client(key(10)), Rfc2217, "127.0.0.1:6826", false),
+    ]);
+    assert_eq!(rows.len(), 3);
+    assert!(rows[0].id == ServerId::Tcp(2));
+    assert_eq!(rows[0].listener_shortcut(), listener_tab_id(2));
+    assert_eq!(rows[0].client_jump, Some(key(8)));
+    assert!(rows[1].id == ServerId::Client(key(9)));
+    assert_eq!(rows[1].listener_shortcut(), None);
+    assert!(rows[2].id == ServerId::Rfc(1));
+    assert_eq!(
+        rows[2].listener_shortcut(),
+        None,
+        "RFC server never gets a tab"
+    );
+    assert_eq!(rows[2].client_jump, Some(key(10)));
+    let clients = grouped_items(vec![
+        row(ServerId::Client(key(12)), Raw, "[fe80::1%2]:6826", false),
+        row(ServerId::Client(key(11)), Raw, "[fe80::1%2]:6826", false),
+        row(ServerId::Client(key(13)), Raw, "[fe80::1%3]:6826", false),
+    ]);
+    assert_eq!(clients.len(), 2, "IPv6 interfaces remain separate");
+    assert!(clients[0].id == ServerId::Client(key(12)));
+}
+
+#[test]
+fn grouped_list_preserves_endpoint_space_at_narrow_width() {
+    assert!(compact_list_actions(300., 14, 3));
+    assert!(compact_list_actions(500., 24, 3));
+    assert!(!compact_list_actions(560., 14, 3));
+    assert!(!compact_list_actions(340., 14, 1));
+}
+
+#[test]
+fn stopped_server_does_not_mislabel_connected_client() {
+    let endpoint = Some(EndpointKey::new(
+        TcpProtocol::Raw,
+        "127.0.0.1:6826".parse().unwrap(),
+    ));
+    let client = SessionKey {
+        session_id: 42,
+        epoch: 1,
+    };
+    let row = |id, stopped, detail: &str| ServerItem {
+        id,
+        endpoint,
+        client_jump: None,
+        name: "TCP · 127.0.0.1:6826".into(),
+        detail: detail.into(),
+        stopped,
+        en: true,
+    };
+    let historical = grouped_items(vec![
+        row(ServerId::Client(client), false, "Client · Connected"),
+        row(ServerId::Tcp(2), true, "Stopped"),
+    ]);
+    assert_eq!(historical.len(), 1);
+    assert!(
+        historical[0].id == ServerId::Tcp(2),
+        "Dismiss still targets the historical server"
+    );
+    assert_eq!(historical[0].display_detail(), "Client · Connected");
+    assert_eq!(historical[0].client_jump, Some(client));
+    let active = grouped_items(vec![
+        row(ServerId::Client(client), false, "Client · Connected"),
+        row(ServerId::Tcp(3), false, "Listening"),
+    ]);
+    assert_eq!(active[0].display_detail(), "Listening");
+    assert_eq!(active[0].client_jump, Some(client));
 }

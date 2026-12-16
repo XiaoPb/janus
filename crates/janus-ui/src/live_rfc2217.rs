@@ -445,7 +445,7 @@ impl JanusApp {
     }
 
     pub(super) fn rfc_server_items(&self, en: bool) -> Vec<super::tcp_server::ServerItem> {
-        use super::tcp_server::{ServerId, ServerItem};
+        use super::tcp_server::{EndpointKey, ServerId, ServerItem, TcpProtocol};
         let Some(net) = self.devices_ui.network.as_ref() else {
             return vec![];
         };
@@ -483,6 +483,8 @@ impl JanusApp {
             summary.push_str(super::tcp_server::stop_error(row.stop_failed, en));
             rows.push(ServerItem {
                 id: ServerId::Rfc(id),
+                endpoint: Some(EndpointKey::new(TcpProtocol::Rfc2217, row.endpoint)),
+                client_jump: None,
                 name: format!("RFC 2217 · {} · {}", row.endpoint, row.serial),
                 detail: summary,
                 stopped: status.is_none(),

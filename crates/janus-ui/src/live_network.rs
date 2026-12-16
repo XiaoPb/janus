@@ -819,6 +819,9 @@ impl JanusApp {
         }
     }
     pub(crate) fn close_network(&mut self, id: u64, close_tab: bool) {
+        if self.close_tcp_listener_tab(id, close_tab) {
+            return;
+        }
         let k = self.route.key();
         let Some(s) = self
             .devices_ui

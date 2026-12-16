@@ -4151,6 +4151,9 @@ pub fn render_workspace_with_tokens(
 impl JanusApp {
     pub(crate) fn render_device_workspace(&self, t: Tokens, cx: &mut Context<Self>) -> AnyElement {
         if self.route == crate::Route::Tcp {
+            if let Some(listener) = self.render_tcp_listener_tab(t, cx) {
+                return listener;
+            }
             if self.devices_ui.active_tab("tcp").is_none() && !self.is_mock() {
                 let client = |cx: &mut Cx<'_>| {
                     landing(

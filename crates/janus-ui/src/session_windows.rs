@@ -82,15 +82,28 @@ impl JanusApp {
         key: janus_services::SessionKey,
         cx: &mut Cx<'_>,
     ) {
+        self.focus_existing_tcp_tab(key.session_id, move |app| app.is_open_tcp_client(key), cx);
+    }
+
+    pub(crate) fn focus_existing_tcp_listener(&mut self, id: u64, cx: &mut Cx<'_>) {
+        self.focus_existing_tcp_tab(id, move |app| app.has_tcp_listener_tab(id), cx);
+    }
+
+    fn focus_existing_tcp_tab(
+        &mut self,
+        id: u64,
+        valid: impl Fn(&Self) -> bool + 'static,
+        cx: &mut Cx<'_>,
+    ) {
         let weak = cx.weak_entity();
         cx.defer(move |cx| {
             let route = Route::Tcp;
             let Some((target, in_primary)) = weak
                 .update(cx, |app, _| {
-                    if !app.is_open_tcp_client(key) || app.shell_locked() {
+                    if !valid(app) || app.shell_locked() {
                         return None;
                     }
-                    let target = app.session_action_window(route, key.session_id);
+                    let target = app.session_action_window(route, id);
                     Some((target, target == app.session_windows.primary))
                 })
                 .ok()
@@ -100,15 +113,15 @@ impl JanusApp {
             };
             let _ = target.update(cx, |_, window, cx| {
                 let _ = weak.update(cx, |app, cx| {
-                    if !app.is_open_tcp_client(key)
+                    if !valid(app)
                         || app.shell_locked()
-                        || app.session_action_window(route, key.session_id) != target
+                        || app.session_action_window(route, id) != target
                     {
                         return;
                     }
                     if in_primary {
                         app.goto(route);
-                        app.focus_tab(Some(key.session_id), window, cx);
+                        app.focus_tab(Some(id), window, cx);
                     }
                     if app.layout_probe.is_none() {
                         window.activate_window();
