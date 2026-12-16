@@ -79,3 +79,230 @@ fn uart_service_pair() {
     assert_eq!(points[0], [("temp".to_owned(), ga, 23.5)]);
     assert_eq!(points[1], [("humidity".to_owned(), gb, 41.)]);
 }
+
+/// Real Windows virtual loopback. Never run alongside another owner of COM9/10.
+#[cfg(windows)]
+#[test]
+#[ignore = "requires JANUS_TEST_PAIR=COM9:COM10 and exclusive access"]
+fn uart_timer_virtual_benchmark() {
+    use janus_services::ServiceMode::Hardware;
+    assert_eq!(
+        std::env::var("JANUS_TEST_PAIR").as_deref(),
+        Ok("COM9:COM10")
+    );
+    let mut app = AppService::with_mode(Hardware);
+    let params = |port: &str| ConnectParams {
+        port_name: port.into(),
+        baud_rate: 115_200,
+        ..Default::default()
+    };
+    // Ordinary serial opens are exclusive. If either fails, do not retry or
+    // try a different endpoint. Dropping AppService releases our own first port.
+    let a = app.connect(params("COM9")).expect("exclusive COM9");
+    let b = app.connect(params("COM10")).expect("exclusive COM10");
+    let tx_key = app.session_key(a).unwrap();
+    let rx_key = app.session_key(b).unwrap();
+    let events = app.subscribe(EventFilter::all());
+    let hardware = app.wakeups();
+    let timers = app.take_automation_timer_wake().unwrap();
+    for (ms, samples, record) in [(100, 120, *b"j100\n"), (10, 500, *b"j010\n")] {
+        measure_uart_timer(
+            &mut app, tx_key, rx_key, &events, &hardware, &timers, ms, samples, record,
+        );
+    }
+    app.disconnect(a).unwrap();
+    app.disconnect(b).unwrap();
+    let until = Instant::now() + Duration::from_secs(3);
+    while app.session_key(a).is_some() || app.session_key(b).is_some() {
+        assert!(Instant::now() < until, "fixture COM9/10 did not release");
+        app.dispatch_ready();
+        let _ = hardware.recv_timeout(Duration::from_millis(20));
+    }
+    println!("COM9 and COM10 closed; both session keys retired");
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn measure_uart_timer(
+    app: &mut AppService,
+    tx_key: janus_services::SessionKey,
+    rx_key: janus_services::SessionKey,
+    events: &std::sync::mpsc::Receiver<AppEvent>,
+    hardware: &flume::Receiver<()>,
+    timers: &flume::Receiver<()>,
+    ms: u64,
+    samples: usize,
+    record: [u8; 5],
+) {
+    use janus_services::{SendRequest, TransportEvent, automation::AutomationState};
+    const WARMUP: usize = 10;
+    let count = WARMUP + samples;
+    let period = Duration::from_millis(ms);
+    let start = Instant::now();
+    let stop_at = start + period * (count as u32 * 3) + Duration::from_secs(55);
+    let id = app
+        .automation_start(
+            tx_key,
+            SendRequest::bytes(record),
+            period,
+            Some(count as u64),
+            false,
+            start,
+        )
+        .unwrap();
+    let mut admitted = Vec::with_capacity(count);
+    let mut tx = Vec::with_capacity(count);
+    let mut rx = Vec::with_capacity(count);
+    let mut partial = Vec::with_capacity(record.len());
+    let mut previous_id = None;
+    let mut last_rx: Option<Instant> = None;
+    loop {
+        app.dispatch_ready();
+        for event in events.try_iter() {
+            match event {
+                AppEvent::Transport {
+                    session,
+                    event: TransportEvent::Data { packet, request_id },
+                    ..
+                } if session == tx_key && packet.direction == Direction::Tx => {
+                    let request = request_id.expect("TX without request identity");
+                    assert!(previous_id.is_none_or(|previous| request > previous));
+                    previous_id = Some(request);
+                    assert_eq!(&*packet.payload, &record);
+                    tx.push(packet.timestamp);
+                }
+                AppEvent::Transport {
+                    session,
+                    event: TransportEvent::Data { packet, .. },
+                    ..
+                } if session == rx_key && packet.direction == Direction::Rx => {
+                    for &byte in packet.payload.iter() {
+                        partial.push(byte);
+                        assert!(partial.len() <= record.len(), "unexpected record length");
+                        if byte == b'\n' {
+                            assert_eq!(partial, record);
+                            rx.push(packet.timestamp);
+                            last_rx = Some(Instant::now());
+                            partial.clear();
+                        }
+                    }
+                }
+                AppEvent::Error { error, .. } => panic!("timer fixture error: {error:?}"),
+                _ => {}
+            }
+        }
+        assert!(
+            tx.len() <= count && rx.len() <= count,
+            "unexpected duplicate records"
+        );
+        let now = Instant::now();
+        assert!(
+            now < stop_at,
+            "period {ms}ms: stalled (submitted/tx/rx={}/{}/{})",
+            admitted.len(),
+            tx.len(),
+            rx.len()
+        );
+        app.automation_tick_timers(now);
+        let state = app.automation_snapshot(tx_key).unwrap();
+        assert_eq!(state.id, id);
+        assert!(state.submitted - state.written <= 1);
+        if state.submitted as usize > admitted.len() {
+            assert_eq!(
+                state.submitted as usize,
+                admitted.len() + 1,
+                "catch-up burst"
+            );
+            admitted.push(now);
+        }
+        assert!(
+            matches!(
+                state.state,
+                AutomationState::Running | AutomationState::Completed
+            ),
+            "{state:?}"
+        );
+        let finish = last_rx
+            .filter(|_| rx.len() == count)
+            .map(|t| t + period * 2);
+        if state.state == AutomationState::Completed
+            && tx.len() == count
+            && finish.is_some_and(|t| now >= t)
+        {
+            break;
+        }
+        let deadline = app
+            .automation_timer_next_wake()
+            .into_iter()
+            .chain(finish.filter(|t| *t > now))
+            .fold(stop_at, Instant::min);
+        let _ = flume::Selector::new()
+            .recv(hardware, |_| ())
+            .recv(timers, |_| ())
+            .wait_timeout(deadline.saturating_duration_since(Instant::now()));
+    }
+    assert_eq!((admitted.len(), tx.len(), rx.len()), (count, count, count));
+    assert!(partial.is_empty());
+    // Constant payload means content/length/count are exact; TX is additionally
+    // correlated by monotonic request IDs; repeated peer records are not uniquely
+    // numbered. Records in a coalesced read share that chunk's timestamp.
+    // Skips are inferred from the original grid, not a transport counter.
+    let inferred_slots =
+        admitted.last().unwrap().duration_since(start).as_nanos() / period.as_nanos();
+    let inferred_skipped = inferred_slots.saturating_sub(count as u128);
+    println!(
+        "{ms}ms target; warmup={WARMUP}, sample={samples}, submitted={count}, completed_tx={count}, peer_rx={count}, inferred_skipped_grid_slots={inferred_skipped}"
+    );
+    for (label, items) in [
+        ("admission", &admitted),
+        ("tx_complete", &tx),
+        ("peer_receive", &rx),
+    ] {
+        let intervals: Vec<_> = items[WARMUP..]
+            .windows(2)
+            .map(|pair| pair[1].duration_since(pair[0]).as_secs_f64() * 1000.0)
+            .collect();
+        let jitter: Vec<_> = intervals.iter().map(|v| (v - ms as f64).abs()).collect();
+        print_timing(label, intervals);
+        print_timing("  absolute_deviation", jitter);
+    }
+    let delta_ms = |left: Instant, right: Instant| {
+        if right >= left {
+            right.duration_since(left).as_secs_f64() * 1000.0
+        } else {
+            -left.duration_since(right).as_secs_f64() * 1000.0
+        }
+    };
+    print_timing(
+        "admission_to_tx_complete",
+        admitted[WARMUP..]
+            .iter()
+            .zip(&tx[WARMUP..])
+            .map(|(&a, &t)| delta_ms(a, t))
+            .collect(),
+    );
+    // Peer may read data before write-side FlushFileBuffers completes.
+    print_timing(
+        "tx_complete_to_peer_receive_signed",
+        tx[WARMUP..]
+            .iter()
+            .zip(&rx[WARMUP..])
+            .map(|(&t, &r)| delta_ms(t, r))
+            .collect(),
+    );
+}
+
+#[cfg(windows)]
+fn print_timing(label: &str, mut values: Vec<f64>) {
+    values.sort_by(f64::total_cmp);
+    let pct = |p: usize| values[(values.len() * p).div_ceil(100) - 1];
+    let mean = values.iter().sum::<f64>() / values.len() as f64;
+    println!(
+        "  {label}: mean={mean:.3} min={:.3} p50={:.3} p95={:.3} p99={:.3} max={:.3} ms",
+        values[0],
+        pct(50),
+        pct(95),
+        pct(99),
+        values.last().unwrap()
+    );
+}
