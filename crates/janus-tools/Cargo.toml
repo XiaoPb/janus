@@ -29,4 +29,9 @@ ciborium = "0.2.2"
 [target.'cfg(windows)'.dependencies]
 janus-core.workspace = true
 tokio = { version = "1", features = ["net", "io-util"] }
-windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
+
+[[test]]
+name = "mcp_windows_owned"
+path = "tests/mcp_windows_owned.rs"
+harness = false

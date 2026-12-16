@@ -730,7 +730,7 @@ fn run(
 }
 
 #[cfg(windows)]
-fn live_stdio() -> io::Result<()> {
+fn live_stdio(prompt: windows_live::Prompt) -> io::Result<()> {
     use std::sync::{Arc, Mutex};
     // Serialize complete JSON lines; never hold the lock while awaiting consent.
     struct Output(Arc<Mutex<io::Stdout>>);
@@ -754,7 +754,7 @@ fn live_stdio() -> io::Result<()> {
 
     let output = Arc::new(Mutex::new(io::stdout()));
     let mut worker = Output(output.clone());
-    let live = windows_live::Live::start(move |response| {
+    let live = windows_live::Live::start(prompt, move |response| {
         let mut bytes = serde_json::to_vec(&response)?;
         if bytes.len() >= Policy::default().max_response_bytes {
             return Err(io::Error::other("MCP response too large"));
@@ -773,6 +773,36 @@ fn live_stdio() -> io::Result<()> {
     )
 }
 
+#[cfg(all(windows, test))]
+#[allow(dead_code)] // Called only by the separate harness=false fixture entry.
+pub(crate) fn owned_fixture_stdio() -> ExitCode {
+    use std::os::windows::io::FromRawHandle;
+    use windows::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        System::Console::{GetStdHandle, STD_ERROR_HANDLE, SetStdHandle},
+    };
+
+    // The renamed test fixture receives an owned read-only anonymous pipe in
+    // its otherwise unused stderr slot. It must never write to that slot.
+    // SAFETY: GetStdHandle reads the live process startup handle table.
+    let Ok(input) = (unsafe { GetStdHandle(STD_ERROR_HANDLE) }) else {
+        return ExitCode::FAILURE;
+    };
+    if input.is_invalid() || input == INVALID_HANDLE_VALUE {
+        return ExitCode::FAILURE;
+    }
+    // SAFETY: this is the dedicated fixture process. Clear its standard
+    // handle table entry before letting File close the unique read endpoint,
+    // so a later unrelated diagnostic cannot target a recycled handle value.
+    if unsafe { SetStdHandle(STD_ERROR_HANDLE, INVALID_HANDLE_VALUE) }.is_err() {
+        return ExitCode::FAILURE;
+    }
+    let input = unsafe { File::from_raw_handle(input.0) };
+    match live_stdio(windows_live::Prompt::Owned(Some(input))) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
+}
 fn status(result: io::Result<()>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -790,7 +820,9 @@ fn main() -> ExitCode {
         (None, None, None) => Ok(Policy::default()),
         (Some(flag), Some(path), None) if flag == "--policy" => Policy::load(Path::new(&path)),
         #[cfg(windows)]
-        (Some(flag), None, None) if flag == "--live-windows" => return status(live_stdio()),
+        (Some(flag), None, None) if flag == "--live-windows" => {
+            return status(live_stdio(windows_live::Prompt::Native));
+        }
         _ => Err(()),
     };
     let Ok(policy) = policy else {

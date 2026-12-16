@@ -153,6 +153,34 @@ async fn cancellable<T>(signal: &Notify, future: impl Future<Output = T>) -> Opt
     }
 }
 
+pub(super) enum Prompt {
+    Native,
+    #[cfg(test)]
+    Owned(Option<File>),
+}
+impl Prompt {
+    fn invitation(&mut self, deadline: Instant) -> Option<[u8; 32]> {
+        match self {
+            Self::Native => windows_prompt::invitation(deadline),
+            #[cfg(test)]
+            Self::Owned(pipe) => {
+                use std::io::Read as _;
+                let mut pipe = pipe.take()?;
+                let mut invitation = [0; 32];
+                pipe.read_exact(&mut invitation).ok()?;
+                (Instant::now() < deadline).then_some(invitation)
+            }
+        }
+    }
+    fn confirm(&self, deadline: Instant) -> bool {
+        match self {
+            Self::Native => windows_prompt::confirm(deadline),
+            #[cfg(test)]
+            Self::Owned(_) => Instant::now() < deadline,
+        }
+    }
+}
+
 pub struct Live {
     sender: SyncSender<Job>,
     ready: Arc<AtomicBool>,
@@ -161,7 +189,10 @@ pub struct Live {
 }
 
 impl Live {
-    pub fn start(mut emit: impl FnMut(Value) -> io::Result<()> + Send + 'static) -> Self {
+    pub(super) fn start(
+        mut prompt: Prompt,
+        mut emit: impl FnMut(Value) -> io::Result<()> + Send + 'static,
+    ) -> Self {
         let (sender, receiver) = mpsc::sync_channel::<Job>(1);
         let ready = Arc::new(AtomicBool::new(false));
         let active = Arc::new(Mutex::new(None::<Active>));
@@ -176,7 +207,7 @@ impl Live {
                 let mut run = || -> Option<()> {
                     let desktop = expected_desktop().ok()?;
                     let deadline = Instant::now() + INVITATION_TIME;
-                    let invite = windows_prompt::invitation(deadline)?;
+                    let invite = prompt.invitation(deadline)?;
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
@@ -194,7 +225,7 @@ impl Live {
                     let observed = pending.peer_image_path().ok()?;
                     desktop.check(&observed).ok()?;
                     let confirm = deadline.min(Instant::now() + APPROVAL_TIME);
-                    if !windows_prompt::confirm(confirm) {
+                    if !prompt.confirm(confirm) {
                         return None;
                     }
                     desktop.check(&pending.peer_image_path().ok()?).ok()?;
