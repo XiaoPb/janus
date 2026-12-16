@@ -1,4 +1,4 @@
-//! Session-owned repeat tool, driven by the app's 100 ms event pump.
+//! Session-owned repeat tool. Native dispatch is driven by timer deadlines.
 use super::*;
 use crate::Route;
 use gpui_kit::component::input::NumberInput;
@@ -6,7 +6,9 @@ use gpui_kit::component::input::NumberInput;
 const INTERVAL_WIDTH: f32 = 104.;
 fn interval(value: &str) -> Option<Duration> {
     let ms = value.parse::<u64>().ok()?;
-    ((100..=60000).contains(&ms) && ms.is_multiple_of(100)).then(|| Duration::from_millis(ms))
+    (10..=60_000)
+        .contains(&ms)
+        .then(|| Duration::from_millis(ms))
 }
 
 pub(super) struct Run {
@@ -339,6 +341,16 @@ impl JanusApp {
             return;
         };
         if !matches!(a, Action::StartRepeat) {
+            if matches!(a, Action::Repeat | Action::StopRepeat)
+                && let Some(live) = ui
+                    .fields
+                    .get(&id)
+                    .and_then(|f| f.repeat.as_ref())
+                    .and_then(|run| run.live.as_ref())
+            {
+                self.service
+                    .automation_stop(live.key, live.run_id, Instant::now());
+            }
             ui.action(id, epoch, a, w, cx);
             return;
         }
@@ -363,9 +375,8 @@ impl JanusApp {
         f.repeat_open = f.repeat.is_none();
     }
 
-    pub(crate) fn poll_live_repeats(&mut self, cx: &Cx<'_>) -> bool {
+    pub(crate) fn validate_live_repeats(&mut self, cx: &Cx<'_>) -> bool {
         let ui = &mut self.devices_ui;
-        let now = Instant::now();
         let mut changed = false;
         for (&id, f) in &mut ui.fields {
             let Some(run) = &mut f.repeat else { continue };
@@ -381,11 +392,17 @@ impl JanusApp {
                     )
                 });
             if !valid {
+                // Remove authority for exactly this service run, not merely
+                // the UI owner. This wakes a Timer even if its next slot is far away.
+                if let Some(live) = run.live.as_ref() {
+                    self.service
+                        .automation_stop(live.key, live.run_id, Instant::now());
+                }
                 f.repeat = None;
                 changed = true;
             }
         }
-        changed | self.service.automation_tick(now)
+        changed
     }
 }
 
@@ -464,11 +481,7 @@ pub(super) fn controls(
             ),
         )
         .child(text(
-            if en {
-                "100–60000 · step 100"
-            } else {
-                "100–60000 · 步长 100"
-            },
+            "10–60000 ms",
             if valid { t.ink_muted } else { t.danger },
         ))
         .child(
@@ -659,8 +672,14 @@ mod tests {
     #[test]
     fn no_empty_invalid_or_retargeted_repeat() {
         let now = Instant::now();
-        for bad in ["", "0", "-1", "15", "125", "60100", "1e3"] {
+        for bad in ["", "0", "-1", "9", "60001", "1e3", "10.5"] {
             assert!(interval(bad).is_none());
+        }
+        for good in [10, 15, 125, 60_000] {
+            assert_eq!(
+                interval(&good.to_string()),
+                Some(Duration::from_millis(good))
+            );
         }
         let mut a = Session::new(1, "uart", 0);
         assert!(Run::start(&a, "", "1000", now).is_none());

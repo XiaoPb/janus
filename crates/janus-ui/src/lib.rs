@@ -261,6 +261,48 @@ impl JanusApp {
             })
             .detach();
         }
+        if !offline && let Some(timer_wake) = service.take_automation_timer_wake() {
+            cx.spawn(async move |this, cx| {
+                use std::{
+                    future::{Future, poll_fn},
+                    pin::pin,
+                    task::Poll,
+                };
+                loop {
+                    let Ok(next) = this.update(cx, |view, cx| {
+                        view.service.dispatch_ready();
+                        let changed = view.drain_events() | view.validate_live_repeats(cx);
+                        let timer_changed = view.service.automation_tick_timers(Instant::now());
+                        if changed || timer_changed {
+                            cx.notify();
+                        }
+                        view.service.automation_timer_next_wake()
+                    }) else {
+                        break;
+                    };
+                    if let Some(deadline) = next {
+                        let wait = cx
+                            .background_executor()
+                            .timer(deadline.saturating_duration_since(Instant::now()));
+                        let mut elapsed = pin!(wait);
+                        let mut signalled = pin!(timer_wake.recv_async());
+                        if !poll_fn(|cx| {
+                            if let Poll::Ready(signal) = signalled.as_mut().poll(cx) {
+                                return Poll::Ready(signal.is_ok());
+                            }
+                            elapsed.as_mut().poll(cx).map(|()| true)
+                        })
+                        .await
+                        {
+                            break;
+                        }
+                    } else if timer_wake.recv_async().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         cx.spawn(async move |this, cx| {
             loop {
                 match this.update(cx, |view, cx| {
@@ -282,7 +324,9 @@ impl JanusApp {
                     }
                     view.status_second = second;
                     if view.drain_events()
-                        | (!view.is_mock() && view.poll_live_repeats(cx))
+                        | (!view.is_mock()
+                            && (view.validate_live_repeats(cx)
+                                | view.service.automation_tick_non_timers(Instant::now())))
                         | (view.is_mock() && view.devices_ui.tick(cx))
                         | show_clock
                     {
