@@ -33,6 +33,8 @@ pub enum RequestBody {
     UartRehearsalStart,
     UartRehearsalStatus,
     UartRehearsalStop,
+    UartRequestOpen,
+    UartOpenStatus,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +123,7 @@ pub enum GrantRoster {
     GhRpcLinkStatus,
     UartIdleClose,
     UartWaitOnlyRehearsal,
+    UartDraftOpen,
 }
 impl From<ChartRoster> for GrantRoster {
     fn from(value: ChartRoster) -> Self {
@@ -146,6 +149,9 @@ impl GrantRoster {
     pub const fn is_uart_wait_only_rehearsal(self) -> bool {
         matches!(self, Self::UartWaitOnlyRehearsal)
     }
+    pub const fn is_uart_draft_open(self) -> bool {
+        matches!(self, Self::UartDraftOpen)
+    }
     pub const fn allows(self, body: RequestBody) -> bool {
         match (self, body) {
             (Self::Chart(_), RequestBody::ChartSummary | RequestBody::ChartPause { .. }) => true,
@@ -170,7 +176,10 @@ impl GrantRoster {
                 RequestBody::UartRehearsalStart
                 | RequestBody::UartRehearsalStatus
                 | RequestBody::UartRehearsalStop,
-            ) => true,
+            )
+            | (Self::UartDraftOpen, RequestBody::UartRequestOpen | RequestBody::UartOpenStatus) => {
+                true
+            }
             _ => false,
         }
     }
@@ -184,6 +193,7 @@ impl GrantRoster {
             Self::GhRpcLinkStatus => 5,
             Self::UartIdleClose => 6,
             Self::UartWaitOnlyRehearsal => 7,
+            Self::UartDraftOpen => 8,
         }
     }
 
@@ -196,6 +206,7 @@ impl GrantRoster {
             5 => Some(Self::GhRpcLinkStatus),
             6 => Some(Self::UartIdleClose),
             7 => Some(Self::UartWaitOnlyRehearsal),
+            8 => Some(Self::UartDraftOpen),
             _ => None,
         }
     }
@@ -365,6 +376,32 @@ impl UartRehearsalStatus {
     }
 }
 
+/// The status of the exact locally selected UART draft's one open attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum UartOpenStatus {
+    Idle,
+    Opening,
+    Opened,
+    Failed,
+    Cancelled,
+    TimedOut,
+}
+
+impl UartOpenStatus {
+    fn from_wire(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Idle),
+            1 => Some(Self::Opening),
+            2 => Some(Self::Opened),
+            3 => Some(Self::Failed),
+            4 => Some(Self::Cancelled),
+            5 => Some(Self::TimedOut),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplyBody {
     ChartSummary(ChartState),
@@ -376,6 +413,8 @@ pub enum ReplyBody {
     /// The exact transport accepted a close request, not shut down yet.
     CloseRequested,
     UartRehearsal(UartRehearsalStatus),
+    OpenRequested,
+    UartOpen(UartOpenStatus),
     Refused(Refusal),
 }
 
@@ -391,13 +430,13 @@ fn invalid() -> io::Error {
 
 fn body_len(kind: u8) -> Option<usize> {
     match kind {
-        1 | 3..=15 | 0x87 | 0x88 => Some(0),
+        1 | 3..=17 | 0x87 | 0x88 | 0x8a => Some(0),
         2 => Some(8),
         0x81 | 0x82 => Some(10),
         0x83 => Some(1),
         0x84 => Some(28),
         0x85 => Some(6),
-        0x86 | 0x89 => Some(1),
+        0x86 | 0x89 | 0x8b => Some(1),
         _ => None,
     }
 }
@@ -469,6 +508,8 @@ pub fn read_request(input: &mut impl Read) -> io::Result<Option<Request>> {
             13 => RequestBody::UartRehearsalStart,
             14 => RequestBody::UartRehearsalStatus,
             15 => RequestBody::UartRehearsalStop,
+            16 => RequestBody::UartRequestOpen,
+            17 => RequestBody::UartOpenStatus,
             _ => RequestBody::ChartPause {
                 expected_revision: u64::from_le_bytes(frame.body[..8].try_into().unwrap()),
             },
@@ -492,6 +533,8 @@ pub fn write_request(out: &mut impl Write, request: Request) -> io::Result<()> {
         RequestBody::UartRehearsalStart => write_frame(out, 13, request.id, &[]),
         RequestBody::UartRehearsalStatus => write_frame(out, 14, request.id, &[]),
         RequestBody::UartRehearsalStop => write_frame(out, 15, request.id, &[]),
+        RequestBody::UartRequestOpen => write_frame(out, 16, request.id, &[]),
+        RequestBody::UartOpenStatus => write_frame(out, 17, request.id, &[]),
         RequestBody::ChartPause { expected_revision } => {
             write_frame(out, 2, request.id, &expected_revision.to_le_bytes())
         }
@@ -555,6 +598,8 @@ pub fn read_reply(input: &mut impl Read) -> io::Result<Option<Reply>> {
         ),
         0x87 => ReplyBody::GhRpcLinkStatusQueued,
         0x88 => ReplyBody::CloseRequested,
+        0x8a => ReplyBody::OpenRequested,
+        0x8b => ReplyBody::UartOpen(UartOpenStatus::from_wire(frame.body[0]).ok_or_else(invalid)?),
         0x89 => ReplyBody::UartRehearsal(
             UartRehearsalStatus::from_wire(frame.body[0]).ok_or_else(invalid)?,
         ),
@@ -615,6 +660,8 @@ pub fn write_reply(out: &mut impl Write, reply: Reply) -> io::Result<()> {
         ReplyBody::GhRpcLinkStatusQueued => write_frame(out, 0x87, reply.id, &[]),
         ReplyBody::CloseRequested => write_frame(out, 0x88, reply.id, &[]),
         ReplyBody::UartRehearsal(state) => write_frame(out, 0x89, reply.id, &[state as u8]),
+        ReplyBody::OpenRequested => write_frame(out, 0x8a, reply.id, &[]),
+        ReplyBody::UartOpen(state) => write_frame(out, 0x8b, reply.id, &[state as u8]),
         ReplyBody::Refused(reason) => write_frame(
             out,
             0x83,
@@ -695,6 +742,47 @@ mod tests {
             // Caller must close on error, not scan for another frame.
             assert_eq!(input, &good);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn uart_draft_open_is_empty_exclusive_and_pollable() -> io::Result<()> {
+        let scope = GrantRoster::UartDraftOpen;
+        let mut frame = Vec::new();
+        for (tag, body) in [
+            (16, RequestBody::UartRequestOpen),
+            (17, RequestBody::UartOpenStatus),
+        ] {
+            let request = Request { id: 5, body };
+            assert!(scope.allows(body));
+            assert!(!GrantRoster::UartIdleClose.allows(body));
+            frame.clear();
+            write_request(&mut frame, request)?;
+            assert_eq!(&frame[3..5], &[tag, 0]);
+            assert_eq!(read_request(&mut frame.as_slice())?, Some(request));
+            frame[4] = 1;
+            frame.push(0);
+            assert!(read_request(&mut frame.as_slice()).is_err());
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(scope.wire(), 8);
+            assert_eq!(GrantRoster::from_wire(8), Some(scope));
+            assert_eq!(GrantRoster::from_wire(3), None);
+        }
+        assert!(!scope.allows(RequestBody::UartRequestClose));
+        for (tag, size, body) in [
+            (0x8a, 0, ReplyBody::OpenRequested),
+            (0x8b, 1, ReplyBody::UartOpen(UartOpenStatus::Opening)),
+        ] {
+            frame.clear();
+            let reply = Reply { id: 5, body };
+            write_reply(&mut frame, reply)?;
+            assert_eq!(&frame[3..5], &[tag, size]);
+            assert_eq!(read_reply(&mut frame.as_slice())?, Some(reply));
+        }
+        *frame.last_mut().unwrap() = 6;
+        assert!(read_reply(&mut frame.as_slice()).is_err());
         Ok(())
     }
 

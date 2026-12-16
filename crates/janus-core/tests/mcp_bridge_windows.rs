@@ -508,6 +508,70 @@ fn sealed_candidate_child() -> io::Result<()> {
             }
             return Ok(());
         }
+        if matches!(
+            mode.to_str(),
+            Some("draft-open" | "draft-open-denied" | "draft-open-wrong-ack" | "draft-open-cross")
+        ) {
+            use janus_core::mcp_bridge::UartOpenStatus as State;
+            assert!(channel.receive_roster(deadline).await?.is_uart_draft_open());
+            let call = |id, body| Request { id, body };
+            if mode == "draft-open-cross" {
+                assert!(
+                    channel
+                        .round_trip(call(1, RequestBody::UartRequestClose), deadline)
+                        .await
+                        .is_err()
+                );
+                return Ok(());
+            }
+            assert_eq!(
+                channel
+                    .round_trip(call(1, RequestBody::UartOpenStatus), deadline)
+                    .await?,
+                ReplyBody::UartOpen(State::Idle)
+            );
+            let answer = channel
+                .round_trip(call(2, RequestBody::UartRequestOpen), deadline)
+                .await;
+            if mode == "draft-open-wrong-ack" {
+                assert!(answer.is_err());
+                return Ok(());
+            }
+            let admitted = mode == "draft-open";
+            assert_eq!(
+                answer?,
+                if admitted {
+                    ReplyBody::OpenRequested
+                } else {
+                    ReplyBody::Refused(Refusal::Cancelled)
+                }
+            );
+            if admitted {
+                assert_eq!(
+                    channel
+                        .round_trip(call(3, RequestBody::UartOpenStatus), deadline)
+                        .await?,
+                    ReplyBody::UartOpen(State::Opening)
+                );
+            }
+            assert_eq!(
+                channel
+                    .round_trip(call(4, RequestBody::UartOpenStatus), deadline)
+                    .await?,
+                ReplyBody::UartOpen(if admitted {
+                    State::Opened
+                } else {
+                    State::Cancelled
+                })
+            );
+            assert!(
+                channel
+                    .round_trip(call(5, RequestBody::UartRequestOpen), deadline)
+                    .await
+                    .is_err()
+            );
+            return Ok(());
+        }
         if mode == "close" || mode == "close-deny" || mode == "close-wrong-ack" {
             assert_eq!(
                 channel.receive_roster(deadline).await?,
@@ -716,6 +780,10 @@ fn sealed_candidate_requires_both_local_confirmations() -> io::Result<()> {
             "rehearsal-bad-start",
             "rehearsal-bad-stop",
             "rehearsal-cross",
+            "draft-open",
+            "draft-open-denied",
+            "draft-open-wrong-ack",
+            "draft-open-cross",
         ] {
             let now = Instant::now();
             let deadline = now + Duration::from_secs(3);
@@ -750,6 +818,82 @@ fn sealed_candidate_requires_both_local_confirmations() -> io::Result<()> {
             } else {
                 let mut channel = pending.confirm_locally(deadline).await?;
                 match mode {
+                    "draft-open"
+                    | "draft-open-denied"
+                    | "draft-open-wrong-ack"
+                    | "draft-open-cross" => {
+                        use janus_core::mcp_bridge::UartOpenStatus as State;
+                        channel
+                            .publish_roster(GrantRoster::UartDraftOpen, deadline)
+                            .await?;
+                        if mode != "draft-open-cross" {
+                            assert_eq!(
+                                channel.receive_request(deadline).await?,
+                                Request {
+                                    id: 1,
+                                    body: RequestBody::UartOpenStatus
+                                }
+                            );
+                            channel
+                                .reply(ReplyBody::UartOpen(State::Idle), deadline)
+                                .await?;
+                            assert_eq!(
+                                channel.receive_request(deadline).await?,
+                                Request {
+                                    id: 2,
+                                    body: RequestBody::UartRequestOpen
+                                }
+                            );
+                            match mode {
+                                "draft-open-wrong-ack" => assert!(
+                                    channel
+                                        .reply(ReplyBody::UartOpen(State::Opened), deadline)
+                                        .await
+                                        .is_err()
+                                ),
+                                "draft-open" => {
+                                    channel.reply(ReplyBody::OpenRequested, deadline).await?;
+                                    assert_eq!(
+                                        channel.receive_request(deadline).await?,
+                                        Request {
+                                            id: 3,
+                                            body: RequestBody::UartOpenStatus
+                                        }
+                                    );
+                                    channel
+                                        .reply(ReplyBody::UartOpen(State::Opening), deadline)
+                                        .await?;
+                                    assert_eq!(
+                                        channel.receive_request(deadline).await?,
+                                        Request {
+                                            id: 4,
+                                            body: RequestBody::UartOpenStatus
+                                        }
+                                    );
+                                    channel
+                                        .reply(ReplyBody::UartOpen(State::Opened), deadline)
+                                        .await?;
+                                }
+                                _ => {
+                                    channel
+                                        .reply(ReplyBody::Refused(Refusal::Cancelled), deadline)
+                                        .await?;
+                                    assert_eq!(
+                                        channel.receive_request(deadline).await?,
+                                        Request {
+                                            id: 4,
+                                            body: RequestBody::UartOpenStatus
+                                        }
+                                    );
+                                    channel
+                                        .reply(ReplyBody::UartOpen(State::Cancelled), deadline)
+                                        .await?;
+                                }
+                            }
+                        }
+                        assert!(channel.receive_request(deadline).await.is_err());
+                    }
+
                     "rehearsal"
                     | "rehearsal-bad-start"
                     | "rehearsal-bad-stop"

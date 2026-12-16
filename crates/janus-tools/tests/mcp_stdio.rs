@@ -385,6 +385,11 @@ fn explicit_live_mode_has_only_static_tools_and_unpaired_denial() {
             "tools/call",
             json!({"name":"uart_rehearsal_start","arguments":{}}),
         ),
+        modern(
+            12,
+            "tools/call",
+            json!({"name":"uart_request_open","arguments":{}}),
+        ),
     ] {
         writeln!(input, "{request}").unwrap();
     }
@@ -407,7 +412,7 @@ fn explicit_live_mode_has_only_static_tools_and_unpaired_denial() {
         );
         assert!(replies[id]["result"]["structuredContent"]["revision"].is_null());
     }
-    for id in [3, 4, 5, 6, 7, 8, 9, 10] {
+    for id in [3, 4, 5, 6, 7, 8, 9, 10, 11] {
         assert_eq!(replies[id]["error"]["code"], -32602);
     }
 }

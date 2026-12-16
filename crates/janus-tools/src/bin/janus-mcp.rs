@@ -1,4 +1,4 @@
-//! MCP stdio: default-off synthetic fixture, or an explicit Windows paired adapter for one locally granted scope; no arbitrary device commands or automation plans.
+//! MCP stdio: default-off synthetic fixture, or an explicit Windows paired adapter for one locally granted scope; no arbitrary device commands, endpoints, or automation plans.
 
 use serde::{Deserialize, Deserializer, de};
 use serde_json::{Map, Value, json};

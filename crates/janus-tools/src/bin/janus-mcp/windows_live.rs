@@ -3,7 +3,8 @@
 use super::{Era, ok, tool_error, windows_prompt};
 use janus_core::mcp_bridge::{
     ChartRoster, ChartState, ChartStatistics, ChartTransport, FactoryOfflineStatus, FactoryPhase,
-    GrantRoster, Refusal, ReplyBody, Request, RequestBody, UartCaptureStatus, UartRehearsalStatus,
+    GrantRoster, Refusal, ReplyBody, Request, RequestBody, UartCaptureStatus, UartOpenStatus,
+    UartRehearsalStatus,
     pairing::Client,
     windows::{PipeLiveness, connect_candidate},
 };
@@ -57,6 +58,8 @@ enum Name {
     RehearsalStart,
     RehearsalStatus,
     RehearsalStop,
+    UartRequestOpen,
+    UartOpenStatus,
 }
 
 impl Name {
@@ -77,6 +80,8 @@ impl Name {
             "uart_rehearsal_start" => Some(Self::RehearsalStart),
             "uart_rehearsal_status" => Some(Self::RehearsalStatus),
             "uart_rehearsal_stop" => Some(Self::RehearsalStop),
+            "uart_request_open" => Some(Self::UartRequestOpen),
+            "uart_open_status" => Some(Self::UartOpenStatus),
             _ => None,
         }
     }
@@ -84,6 +89,16 @@ impl Name {
     fn tools(scope: Scope) -> Value {
         if scope == Scope::Closed {
             return Value::Array(Vec::new());
+        }
+        if scope == Scope::Active(GrantRoster::UartDraftOpen) {
+            return Value::Array([
+                ("uart_request_open", "Request local approval for a single attempt to open the locally selected UART draft. Success only acknowledges scheduling.", false),
+                ("uart_open_status", "Read the current phase of the granted UART open attempt.", true),
+            ].into_iter().map(|(name, description, read_only)| json!({
+                "name":name,"description":description,
+                "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
+                "annotations":{"readOnlyHint":read_only,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}
+            })).collect());
         }
         if scope == Scope::Active(GrantRoster::UartWaitOnlyRehearsal) {
             return Value::Array([
@@ -173,6 +188,8 @@ impl Name {
             Self::RehearsalStart if args.is_empty() => Some(RequestBody::UartRehearsalStart),
             Self::RehearsalStatus if args.is_empty() => Some(RequestBody::UartRehearsalStatus),
             Self::RehearsalStop if args.is_empty() => Some(RequestBody::UartRehearsalStop),
+            Self::UartRequestOpen if args.is_empty() => Some(RequestBody::UartRequestOpen),
+            Self::UartOpenStatus if args.is_empty() => Some(RequestBody::UartOpenStatus),
             Self::GhRpcRequestLinkStatus if args.is_empty() => {
                 Some(RequestBody::GhRpcRequestLinkStatus)
             }
@@ -215,6 +232,7 @@ pub(super) fn request(name: &str, args: &Map<String, Value>, scope: Scope) -> Op
 pub enum Unavailable {
     NotPaired,
     Busy,
+    AttemptUsed,
 }
 
 impl Unavailable {
@@ -224,6 +242,13 @@ impl Unavailable {
                 tool_error("notPaired", "Use the local Janus pairing windows.").response
             }
             Self::Busy => tool_error("busy", "Another local Janus request is pending.").response,
+            Self::AttemptUsed => {
+                tool_error(
+                    "attemptUsed",
+                    "Use a fresh local Janus grant for another attempt.",
+                )
+                .response
+            }
         }
     }
 }
@@ -291,6 +316,11 @@ fn rehearsal(state: UartRehearsalStatus) -> Value {
     json!({"isError":false,"structuredContent":data,"content":[{"type":"text","text":data.to_string()}]})
 }
 
+fn open_status(status: &str) -> Value {
+    let data = json!({"status": status});
+    json!({"isError":false,"structuredContent":data,"content":[{"type":"text","text":data.to_string()}]})
+}
+
 fn output(body: ReplyBody) -> Value {
     match body {
         ReplyBody::ChartSummary(state) | ReplyBody::ChartPaused(state) => chart(state),
@@ -298,6 +328,15 @@ fn output(body: ReplyBody) -> Value {
         ReplyBody::FactoryOffline(stats) => factory(stats),
         ReplyBody::UartCapture(state) => capture(state),
         ReplyBody::UartRehearsal(state) => rehearsal(state),
+        ReplyBody::OpenRequested => open_status("openRequested"),
+        ReplyBody::UartOpen(state) => open_status(match state {
+            UartOpenStatus::Idle => "idle",
+            UartOpenStatus::Opening => "opening",
+            UartOpenStatus::Opened => "opened",
+            UartOpenStatus::Failed => "failed",
+            UartOpenStatus::Cancelled => "cancelled",
+            UartOpenStatus::TimedOut => "timedOut",
+        }),
         ReplyBody::CloseRequested => {
             let data = json!({"status": "closeRequested"});
             json!({"isError":false,"structuredContent":data,"content":[{"type":"text","text":data.to_string()}]})
@@ -376,6 +415,7 @@ pub struct Live {
     scope: Arc<Mutex<Option<(GrantRoster, PipeLiveness)>>>,
     active: Arc<Mutex<Option<Active>>>,
     closed: Arc<AtomicBool>,
+    open_admitted: AtomicBool,
 }
 
 impl Live {
@@ -503,6 +543,7 @@ impl Live {
             scope,
             active,
             closed,
+            open_admitted: AtomicBool::new(false),
         }
     }
 
@@ -523,6 +564,15 @@ impl Live {
         }
     }
 
+    fn consume_open_admission(&self, request: RequestBody) -> Result<(), Unavailable> {
+        if request == RequestBody::UartRequestOpen
+            && self.open_admitted.swap(true, Ordering::AcqRel)
+        {
+            return Err(Unavailable::AttemptUsed);
+        }
+        Ok(())
+    }
+
     pub fn enqueue(&self, request: RequestBody, id: Value, era: Era) -> Result<(), Unavailable> {
         let mut active = self.active.lock().map_err(|_| Unavailable::NotPaired)?;
         if self.closed.load(Ordering::Acquire) || !self.ready.load(Ordering::Acquire) {
@@ -534,6 +584,7 @@ impl Live {
         if active.is_some() {
             return Err(Unavailable::Busy);
         }
+        self.consume_open_admission(request)?;
         let cancel = Arc::new(Notify::new());
         *active = Some(Active {
             id: id.clone(),
@@ -682,6 +733,7 @@ mod tests {
                 scope: Arc::new(Mutex::new(None)),
                 active: Arc::new(Mutex::new(None)),
                 closed: Arc::new(AtomicBool::new(false)),
+                open_admitted: AtomicBool::new(false),
             },
             receiver,
         )
@@ -888,6 +940,61 @@ mod tests {
         assert_eq!(
             output(ReplyBody::CloseRequested)["structuredContent"],
             json!({"status":"closeRequested"})
+        );
+    }
+
+    #[test]
+    fn open_is_one_admitted_empty_call_but_status_remains_available() {
+        let scope = Scope::Active(GrantRoster::UartDraftOpen);
+        let open = "uart_request_open";
+        let status = "uart_open_status";
+        assert_eq!(tools(scope).as_array().unwrap().len(), 2);
+        assert_eq!(tools(scope)[0]["name"], open);
+        assert_eq!(tools(scope)[1]["name"], status);
+        for name in [open, status] {
+            assert!(request(name, &Map::new(), Scope::Preview).is_none());
+            assert!(
+                request(name, &Map::new(), Scope::Active(GrantRoster::UartIdleClose)).is_none()
+            );
+            assert!(
+                request(
+                    name,
+                    json!({"endpoint":"draft"}).as_object().unwrap(),
+                    scope
+                )
+                .is_none()
+            );
+        }
+        assert!(request("uart_request_close", &Map::new(), scope).is_none());
+        let (live, jobs) = waiting();
+        assert!(matches!(
+            live.enqueue(RequestBody::UartRequestOpen, json!(1), Era::Modern),
+            Err(Unavailable::NotPaired)
+        ));
+        assert!(jobs.try_recv().is_err());
+        assert!(
+            live.consume_open_admission(RequestBody::UartOpenStatus)
+                .is_ok()
+        );
+        assert!(
+            live.consume_open_admission(RequestBody::UartRequestOpen)
+                .is_ok()
+        );
+        assert!(matches!(
+            live.consume_open_admission(RequestBody::UartRequestOpen),
+            Err(Unavailable::AttemptUsed)
+        ));
+        assert!(
+            live.consume_open_admission(RequestBody::UartOpenStatus)
+                .is_ok()
+        );
+        assert_eq!(
+            output(ReplyBody::OpenRequested)["structuredContent"],
+            json!({"status":"openRequested"})
+        );
+        assert_eq!(
+            output(ReplyBody::UartOpen(UartOpenStatus::Opened))["structuredContent"],
+            json!({"status":"opened"})
         );
     }
 

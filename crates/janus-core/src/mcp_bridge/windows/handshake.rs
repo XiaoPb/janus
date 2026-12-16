@@ -217,6 +217,7 @@ impl<const IS_HOST: bool> Pending<IS_HOST> {
             pending_request: None,
             roster: None,
             started: false,
+            open_admitted: false,
         })
     }
 }
@@ -228,6 +229,7 @@ pub struct AuthenticatedPipe<const IS_HOST: bool> {
     pending_request: Option<Request>,
     roster: Option<GrantRoster>,
     started: bool,
+    open_admitted: bool,
 }
 
 async fn read_frame(
@@ -263,6 +265,8 @@ fn valid_reply(request: Request, body: ReplyBody) -> bool {
             )
             | (RequestBody::UartCaptureStatus, ReplyBody::UartCapture(_))
             | (RequestBody::UartRequestClose, ReplyBody::CloseRequested)
+            | (RequestBody::UartRequestOpen, ReplyBody::OpenRequested)
+            | (RequestBody::UartOpenStatus, ReplyBody::UartOpen(_))
             | (
                 RequestBody::UartRehearsalStatus,
                 ReplyBody::UartRehearsal(_)
@@ -341,9 +345,14 @@ impl AuthenticatedPipe<true> {
             .unwrap_or_else(|| ChartRoster::with_statistics(false).into());
         // An idle-close scope gets one final reply. Wait for EOF or the next
         // frame before retiring here, so the first reply stays readable.
-        if !roster.allows(request.body) || (roster.is_uart_idle_close() && self.started) {
+        let opening = request.body == RequestBody::UartRequestOpen;
+        if !roster.allows(request.body)
+            || (roster.is_uart_idle_close() && self.started)
+            || (opening && self.open_admitted)
+        {
             return Err(denied());
         }
+        self.open_admitted |= opening;
         self.started = true;
         self.pending_request = Some(request);
         self.pipe = Some(pipe);
@@ -394,9 +403,14 @@ impl AuthenticatedPipe<false> {
         let roster = self
             .roster
             .unwrap_or_else(|| ChartRoster::with_statistics(false).into());
-        if !roster.allows(request.body) || (roster.is_uart_idle_close() && self.started) {
+        let opening = request.body == RequestBody::UartRequestOpen;
+        if !roster.allows(request.body)
+            || (roster.is_uart_idle_close() && self.started)
+            || (opening && self.open_admitted)
+        {
             return Err(denied());
         }
+        self.open_admitted |= opening;
         self.started = true;
         let mut frame = Vec::new();
         write_request(&mut frame, request)?;
