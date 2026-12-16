@@ -1109,3 +1109,458 @@ mod tests {
         assert_eq!(invitation_char(&secret, INVITATION_CHARS), None);
     }
 }
+
+// Opt-in acceptance only. Normal test runs never spawn the assembled preview;
+// neither shipping CLI accepts a fixture mode or an invitation argument.
+#[cfg(test)]
+mod assembled_fixture {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        os::windows::process::CommandExt,
+        process::{Child, ChildStdin, Command, Stdio},
+    };
+
+    const ARTIFACT: &str = "JANUS_MCP_OWNED_ADAPTER_ARTIFACT";
+    const ENTRY: &str = "mcp_desktop::assembled_fixture::desktop_fixture_entry";
+    const WINDOWLESS: u32 = 0x0800_0000;
+    const PROTOCOL: &str = "2026-07-28";
+    const MAX_MCP_LINE: usize = 65_536;
+    const PASS: &[u8] = b"JANUS_OWNED_MCP_OK";
+    const WAIT: Duration = Duration::from_secs(8);
+
+    struct OwnedChild(Child);
+    impl OwnedChild {
+        fn finish(&mut self) -> io::Result<()> {
+            let end = Instant::now() + WAIT;
+            loop {
+                if let Some(status) = self.0.try_wait()? {
+                    return if status.success() {
+                        Ok(())
+                    } else {
+                        Err(denied())
+                    };
+                }
+                if Instant::now() >= end {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                std::thread::sleep(WORKER_POLL);
+            }
+        }
+    }
+
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            if self.0.try_wait().ok().flatten().is_none() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    fn child(path: &Path) -> io::Result<Command> {
+        let mut cmd = Command::new(path);
+        cmd.current_dir(path.parent().ok_or_else(denied)?)
+            .env_clear()
+            .creation_flags(WINDOWLESS);
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            cmd.env("SystemRoot", root);
+        }
+        Ok(cmd)
+    }
+
+    #[test]
+    #[ignore = "requires the explicitly assembled harness-free Windows MCP adapter"]
+    fn assembled_live_mcp_owned_stdio() -> io::Result<()> {
+        let raw_target = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .ok_or_else(denied)?
+            .join("target");
+        let workspace_target = raw_target.canonicalize()?;
+        let source =
+            PathBuf::from(std::env::var_os(ARTIFACT).ok_or_else(denied)?).canonicalize()?;
+        if !source.starts_with(&workspace_target)
+            || !source
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.starts_with("mcp_windows_owned-") && name.ends_with(".exe")
+                })
+        {
+            return Err(denied());
+        }
+
+        let temp = tempfile::Builder::new()
+            .prefix("janus-mcp-owned-")
+            .tempdir_in(&raw_target)?;
+        let desktop = temp.path().join("janus-ui.exe");
+        std::fs::copy(std::env::current_exe()?, &desktop)?;
+        std::fs::copy(source, temp.path().join("janus-mcp.exe"))?;
+        let mut process = OwnedChild(
+            child(&desktop)?
+                .args(["--exact", ENTRY, "--nocapture"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::piped())
+                .spawn()?,
+        );
+        process.finish()?;
+        let mut receipt = Vec::new();
+        process
+            .0
+            .stderr
+            .take()
+            .ok_or_else(denied)?
+            .take((PASS.len() + 1) as u64)
+            .read_to_end(&mut receipt)?;
+        require(
+            receipt == PASS,
+            "desktop integration fixture did not emit its completion receipt",
+        )
+    }
+
+    struct Client {
+        input: Option<ChildStdin>,
+        responses: Receiver<io::Result<Option<Value>>>,
+        adapter: OwnedChild,
+    }
+
+    impl Client {
+        fn open(executable: &Path, host: &Invitation) -> io::Result<Self> {
+            // Stdin/stdout are unmodified MCP. Stderr is an inherited *read*
+            // handle to a separate anonymous one-use fixture bootstrap pipe.
+            let (bootstrap, mut invitation) = io::pipe()?;
+            let mut adapter = OwnedChild(
+                child(executable)?
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::from(bootstrap))
+                    .spawn()?,
+            );
+            {
+                let mut host = host.lock().map_err(|_| denied())?;
+                let host = host.as_mut().ok_or_else(denied)?;
+                invitation.write_all(
+                    host.direct_invitation(Instant::now())
+                        .map_err(|_| denied())?,
+                )?;
+            }
+            drop(invitation);
+            let input = adapter.0.stdin.take();
+            let out = adapter.0.stdout.take().ok_or_else(denied)?;
+            let (tx, responses) = mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(out);
+                loop {
+                    let next = read(&mut reader);
+                    let end = !matches!(next, Ok(Some(_)));
+                    if tx.send(next).is_err() || end {
+                        return;
+                    }
+                }
+            });
+            Ok(Self {
+                input,
+                responses,
+                adapter,
+            })
+        }
+
+        fn send(&mut self, id: u64, method: &str, mut params: Value) -> io::Result<()> {
+            params["_meta"] = json!({
+                "io.modelcontextprotocol/protocolVersion":PROTOCOL,
+                "io.modelcontextprotocol/clientCapabilities":{}
+            });
+            let value = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+            let input = self.input.as_mut().ok_or_else(denied)?;
+            serde_json::to_writer(&mut *input, &value).map_err(|_| denied())?;
+            input.write_all(b"\n")?;
+            input.flush()
+        }
+
+        fn call(&mut self, id: u64, name: &str, args: Value) -> io::Result<()> {
+            self.send(id, "tools/call", json!({"name":name,"arguments":args}))
+        }
+
+        fn finish(&mut self) -> io::Result<()> {
+            self.input.take();
+            self.adapter.finish()
+        }
+    }
+
+    fn read(input: &mut impl BufRead) -> io::Result<Option<Value>> {
+        let mut bytes = Vec::new();
+        if input
+            .take(MAX_MCP_LINE as u64 + 1)
+            .read_until(b'\n', &mut bytes)?
+            == 0
+        {
+            return Ok(None);
+        }
+        if bytes.len() > MAX_MCP_LINE || bytes.pop() != Some(b'\n') {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| io::ErrorKind::InvalidData.into())
+    }
+
+    fn tick(attempt: impl FnMut() -> io::Result<bool>) -> io::Result<()> {
+        let mut attempt = attempt;
+        let expires = Instant::now() + WAIT;
+        loop {
+            if attempt()? {
+                return Ok(());
+            }
+            if Instant::now() >= expires {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            std::thread::sleep(WORKER_POLL);
+        }
+    }
+
+    fn staged<T>(result: io::Result<T>, step: &'static str) -> io::Result<T> {
+        result.map_err(|error| {
+            println!("owned fixture failed at {step} ({:?})", error.kind());
+            io::Error::new(error.kind(), step)
+        })
+    }
+
+    fn require(test: bool, expectation: &'static str) -> io::Result<()> {
+        if test {
+            Ok(())
+        } else {
+            println!("owned fixture assertion: {expectation}");
+            Err(io::Error::other(expectation))
+        }
+    }
+
+    struct FixtureWorld<V> {
+        target: Target,
+        view: V,
+        desktop: Desktop,
+    }
+
+    impl<V: View> FixtureWorld<V> {
+        fn poll(&mut self) {
+            self.desktop.poll(
+                vec![(self.target, "isolated waveform".into())],
+                true,
+                Instant::now(),
+                &mut self.view,
+            );
+        }
+
+        fn phase(&mut self, phase: Phase) -> io::Result<()> {
+            tick(|| {
+                self.poll();
+                require(
+                    self.desktop.phase() != Phase::Failed,
+                    "fixture desktop actor stopped",
+                )?;
+                Ok(self.desktop.phase() == phase)
+            })
+        }
+
+        fn response(&mut self, client: &Client, id: u64) -> io::Result<Value> {
+            let mut output = None;
+            tick(|| {
+                self.poll();
+                match client.responses.try_recv() {
+                    Ok(value) => {
+                        output = value?;
+                        Ok(true)
+                    }
+                    Err(mpsc::TryRecvError::Empty) => Ok(false),
+                    Err(_) => Err(io::ErrorKind::UnexpectedEof.into()),
+                }
+            })?;
+            let output = output.ok_or(io::ErrorKind::UnexpectedEof)?;
+            require(
+                output["id"] == id && output["jsonrpc"] == "2.0",
+                "uncorrelated response",
+            )?;
+            Ok(output)
+        }
+
+        fn wait_pause(&mut self) -> io::Result<Ticket> {
+            tick(|| {
+                self.poll();
+                require(
+                    self.desktop.phase() == Phase::Connected,
+                    "lost pairing before pause prompt",
+                )?;
+                Ok(self.desktop.waiting().is_some())
+            })?;
+            self.desktop.waiting().ok_or_else(denied)
+        }
+
+        fn locally_respond(&mut self, ticket: Ticket, allow: bool) {
+            self.desktop.respond(
+                self.desktop.generation(),
+                ticket,
+                allow,
+                Instant::now(),
+                &mut self.view,
+            );
+        }
+
+        fn check_chart(&self, paused: bool, revision: u64) -> io::Result<()> {
+            require(
+                self.view
+                    .observe(self.target)
+                    .is_some_and(|s| s.paused == paused && s.revision == revision),
+                "unexpected local chart state",
+            )
+        }
+    }
+
+    fn chart(result: &Value, paused: bool, revision: u64) -> io::Result<()> {
+        require(
+            result["result"]["isError"] == false
+                && result["result"]["structuredContent"]
+                    == json!({
+                        "transport":"tcp", "paused":paused, "revision":revision
+                    }),
+            "chart result differs or exposes unapproved metadata",
+        )
+    }
+
+    fn refusal(result: &Value, reason: Option<&str>) -> io::Result<()> {
+        let payload = &result["result"];
+        require(
+            payload["isError"] == true
+                && payload["structuredContent"]["revision"].is_null()
+                && reason.is_none_or(|code| payload["structuredContent"]["code"] == code),
+            "refusal missing or leaks chart state",
+        )
+    }
+
+    #[test]
+    fn desktop_fixture_entry() -> io::Result<()> {
+        // Only the launcher creates this exact own-test executable in scratch.
+        // No production binary, runtime flag or secret in argv is involved.
+        if std::env::args()
+            .skip(1)
+            .ne(["--exact", ENTRY, "--nocapture"])
+        {
+            return Ok(());
+        }
+        let path = staged(std::env::current_exe(), "name owned desktop")?;
+        if path.file_name() != Some(std::ffi::OsStr::new("janus-ui.exe")) {
+            println!("owned fixture desktop had an unexpected name");
+            return Err(denied());
+        }
+        let target = crate::mcp_live::tests::target(7, 11, 13);
+        let mut world = FixtureWorld {
+            target,
+            view: crate::pages::plot::PlotWorkspace::private_mcp_fixture_view(target),
+            desktop: Desktop::default(),
+        };
+        world.desktop.enable(true);
+        world.poll();
+        world.desktop.select(target);
+        world.desktop.start(target, Instant::now(), &world.view);
+        staged(
+            world.phase(Phase::Invite),
+            "waiting for actual desktop listener",
+        )?;
+        let task = world.desktop.task.as_ref().ok_or_else(denied)?;
+        let mut client = staged(
+            Client::open(&path.with_file_name("janus-mcp.exe"), &task.host),
+            "starting test adapter through inherited handles",
+        )?;
+        staged(
+            world.phase(Phase::Confirm),
+            "waiting for exact installed peer proof",
+        )?;
+
+        client.send(1, "server/discover", json!({}))?;
+        let discover = world.response(&client, 1)?;
+        require(
+            discover["result"]["supportedVersions"] == json!([PROTOCOL, "2025-11-25"])
+                && discover["result"]["cacheScope"] == "private",
+            "wrong MCP version",
+        )?;
+        client.send(2, "tools/list", json!({}))?;
+        let tools = world.response(&client, 2)?;
+        require(
+            tools["result"]["tools"].as_array().is_some_and(|tools| {
+                tools.len() == 2
+                    && tools[0]["name"] == "chart_summary"
+                    && tools[1]["name"] == "chart_pause"
+            }),
+            "wrong live MCP tool list",
+        )?;
+        client.call(3, "chart_summary", json!({}))?;
+        refusal(&world.response(&client, 3)?, Some("notPaired"))?;
+
+        client.call(
+            4,
+            "chart_pause",
+            json!({"expectedRevision":0,"target":"other-view"}),
+        )?;
+        require(
+            world.response(&client, 4)?["error"]["code"] == -32602,
+            "MCP client must not pick another target",
+        )?;
+
+        world.desktop.confirm(world.desktop.generation());
+        staged(
+            world.phase(Phase::Connected),
+            "finishing reciprocal approval",
+        )?;
+        let mut id = 5u64;
+        tick(|| {
+            client.call(id, "chart_summary", json!({}))?;
+            let answer = world.response(&client, id)?;
+            id += 1;
+            if answer["result"]["isError"] == true {
+                refusal(&answer, Some("notPaired"))?;
+                return Ok(false);
+            }
+            chart(&answer, false, 0)?;
+            Ok(true)
+        })?;
+
+        client.call(id, "chart_pause", json!({"expectedRevision":0}))?;
+        let ticket = world.wait_pause()?;
+        world.check_chart(false, 0)?;
+        require(
+            client.responses.try_recv().is_err(),
+            "premature wire reply before operator selection",
+        )?;
+        world.locally_respond(ticket, false);
+        refusal(&world.response(&client, id)?, Some("cancelled"))?;
+        world.check_chart(false, 0)?;
+        id += 1;
+
+        client.call(id, "chart_pause", json!({"expectedRevision":0}))?;
+        let ticket = world.wait_pause()?;
+        world.check_chart(false, 0)?;
+        world.locally_respond(ticket, true);
+        chart(&world.response(&client, id)?, true, 1)?;
+        world.check_chart(true, 1)?;
+        id += 1;
+
+        client.call(id, "chart_pause", json!({"expectedRevision":0}))?;
+        refusal(&world.response(&client, id)?, Some("stale"))?;
+        id += 1;
+        world.desktop.stop(world.desktop.generation());
+        client.call(id, "chart_summary", json!({}))?;
+        let revoked = world.response(&client, id)?;
+        refusal(&revoked, None)?;
+        require(
+            matches!(
+                revoked["result"]["structuredContent"]["code"].as_str(),
+                Some("notPaired" | "connectionLost" | "unauthorized")
+            ),
+            "revocation did not deny the active channel",
+        )?;
+        world.check_chart(true, 1)?;
+        staged(client.finish(), "waiting for adapter stdio EOF")?;
+        io::stderr().write_all(PASS)
+    }
+}
