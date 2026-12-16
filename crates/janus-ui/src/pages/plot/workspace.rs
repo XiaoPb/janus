@@ -44,6 +44,166 @@ mod parity;
 mod protocol_source;
 mod source_devices;
 type Cx<'a> = Context<'a, JanusApp>;
+
+#[cfg(test)]
+mod mcp_view {
+    use super::*;
+    use crate::mcp_live::{Rejected, Summary, Target, View, ViewTransport};
+    use janus_services::{AppService, ServiceMode, TransportState, TransportType};
+
+    pub(crate) struct PlotView<'a> {
+        pub(super) waves: &'a BTreeMap<usize, hardware::DeviceWave>,
+        pub(super) documents: &'a mut BTreeMap<usize, (String, Document)>,
+        pub(super) service: &'a AppService,
+    }
+
+    impl PlotView<'_> {
+        pub(crate) fn target(&self, tab: usize) -> Option<Target> {
+            let binding = self.waves.get(&tab)?.binding;
+            let key = self.service.session_key(binding.device_id)?;
+            let target = Target { tab, binding, key };
+            self.observe(target)?;
+            Some(target)
+        }
+    }
+
+    fn current_binding(service: &AppService, target: Target) -> bool {
+        service.mode() == ServiceMode::Hardware
+            && service.session_key(target.binding.device_id) == Some(target.key)
+            && service
+                .live_session(target.key)
+                .is_some_and(|session| session.state == TransportState::Open)
+            && service.stream_binding(target.binding.device_id).ok() == Some(target.binding)
+    }
+
+    fn summary(doc: &Document, target: Target) -> Option<Summary> {
+        // Before the first sample, the generic DeviceWave slot can be rebuilt
+        // under the same tab id (or promoted to a GH function tab). It is not
+        // stable enough to authorize until it has received data.
+        if !doc.uart
+            || doc.stale
+            || doc.is_example
+            || doc.data.x.is_empty()
+            || doc.mcp_view_revision == u64::MAX
+        {
+            return None;
+        }
+        let transport = match target.binding.transport {
+            TransportType::Serial => ViewTransport::Uart,
+            TransportType::BleNative => ViewTransport::Ble,
+            TransportType::Tcp => ViewTransport::Tcp,
+            _ => return None,
+        };
+        Some(Summary {
+            transport,
+            paused: doc.paused,
+            revision: doc.mcp_view_revision,
+        })
+    }
+
+    fn pause_exact(doc: &mut Document, target: Target, revision: u64) -> Result<Summary, Rejected> {
+        let before = summary(doc, target).ok_or(Rejected::StaleTarget)?;
+        if before.revision != revision {
+            return Err(Rejected::StaleRevision);
+        }
+        if !before.paused {
+            if revision == u64::MAX - 1 {
+                return Err(Rejected::Exhausted);
+            }
+            doc.toggle_live_pause();
+        }
+        summary(doc, target).ok_or(Rejected::StaleTarget)
+    }
+
+    impl View for PlotView<'_> {
+        fn observe(&self, target: Target) -> Option<Summary> {
+            let wave = self.waves.get(&target.tab)?;
+            if wave.binding != target.binding || !current_binding(self.service, target) {
+                return None;
+            }
+            let (_, doc) = self.documents.get(&target.tab)?;
+            summary(doc, target)
+        }
+
+        fn pause(&mut self, target: Target, revision: u64) -> Result<Summary, Rejected> {
+            self.observe(target).ok_or(Rejected::StaleTarget)?;
+            let (_, doc) = self
+                .documents
+                .get_mut(&target.tab)
+                .ok_or(Rejected::StaleTarget)?;
+            pause_exact(doc, target, revision)
+        }
+    }
+
+    #[test]
+    fn mcp_live_document_compare_and_set_detects_pause_resume_aba_without_changing_data() {
+        let target = crate::mcp_live::tests::target(1, 2, 3);
+        let mut doc = Document::build(Dataset {
+            axis: Axis::Regular { hz: 25. },
+            x: vec![0],
+            names: vec!["channel".into()],
+            values: vec![vec![Some(42.)]],
+            blank_cells: 0,
+            na_cells: 0,
+        });
+        assert_eq!(
+            summary(&doc, target),
+            None,
+            "offline CSV is not a grant target"
+        );
+        doc.uart = true;
+        let sample_x = std::mem::take(&mut doc.data.x);
+        assert_eq!(
+            summary(&doc, target),
+            None,
+            "first-frame placeholder cannot be granted"
+        );
+        doc.data.x = sample_x;
+        let observed = summary(&doc, target).unwrap();
+        assert!(!observed.paused);
+        assert_eq!(observed.revision, 0);
+        doc.toggle_live_pause();
+        doc.latest();
+        assert_eq!(
+            pause_exact(&mut doc, target, observed.revision),
+            Err(Rejected::StaleRevision)
+        );
+        assert!(!doc.paused);
+        let paused = pause_exact(&mut doc, target, 2).unwrap();
+        assert!(paused.paused);
+        assert_eq!(paused.revision, 3);
+        assert_eq!(pause_exact(&mut doc, target, 3), Ok(paused));
+        assert_eq!(doc.data.values[0], [Some(42.)]);
+        doc.latest();
+        doc.mcp_view_revision = u64::MAX - 1;
+        assert_eq!(
+            pause_exact(&mut doc, target, u64::MAX - 1),
+            Err(Rejected::Exhausted)
+        );
+        assert!(!doc.paused);
+        doc.stale = true;
+        assert_eq!(pause_exact(&mut doc, target, 3), Err(Rejected::StaleTarget));
+    }
+
+    #[test]
+    fn mcp_live_device_binding_refuses_mock_and_disconnected_services() {
+        let target = crate::mcp_live::tests::target(1, 2, 3);
+        let mock = AppService::with_mode(ServiceMode::Mock);
+        assert!(!current_binding(&mock, target));
+        assert!(!current_binding(
+            &AppService::with_mode(ServiceMode::Hardware),
+            target
+        ));
+        let adapter = PlotView {
+            waves: &BTreeMap::new(),
+            documents: &mut BTreeMap::new(),
+            service: &mock,
+        };
+        assert_eq!(adapter.target(LIVE_TAB), None);
+        assert_eq!(adapter.observe(target), None);
+    }
+}
+
 use std::path::PathBuf;
 enum Export {
     Csv(String),

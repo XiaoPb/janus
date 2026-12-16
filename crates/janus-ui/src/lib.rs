@@ -8,6 +8,8 @@
 pub mod components;
 
 mod live_uart;
+#[cfg(test)]
+mod mcp_live;
 pub mod pages;
 mod platform_paths;
 mod plot_smoke;

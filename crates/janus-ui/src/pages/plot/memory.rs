@@ -869,6 +869,8 @@ pub(super) struct Document {
     pub source: Option<Source>,
     pub paused: bool,
     pub generation: u64,
+    #[cfg(test)]
+    pub(super) mcp_view_revision: u64,
     pub stale: bool,
     pub show_stats: bool,
     pub is_example: bool,
@@ -911,6 +913,8 @@ impl Document {
             source: None,
             paused: false,
             generation: 0,
+            #[cfg(test)]
+            mcp_view_revision: 0,
             stale: false,
             show_stats: true,
             is_example: false,
@@ -1214,11 +1218,19 @@ impl Document {
             self.latest();
         } else {
             self.paused = true;
+            #[cfg(test)]
+            {
+                self.mcp_view_revision = self.mcp_view_revision.saturating_add(1);
+            }
         }
     }
     pub fn latest(&mut self) {
         if self.stale {
             return;
+        }
+        #[cfg(test)]
+        if self.paused {
+            self.mcp_view_revision = self.mcp_view_revision.saturating_add(1);
         }
         self.paused = false;
         if let Some(data) = self.queued.take() {
