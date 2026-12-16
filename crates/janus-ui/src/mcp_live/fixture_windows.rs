@@ -29,7 +29,11 @@ fn action(request: wire::Request) -> Call {
         | wire::RequestBody::UartCaptureStart
         | wire::RequestBody::UartCaptureStatus
         | wire::RequestBody::UartCaptureStop
-        | wire::RequestBody::GhRpcRequestLinkStatus => {
+        | wire::RequestBody::GhRpcRequestLinkStatus
+        | wire::RequestBody::UartRequestClose
+        | wire::RequestBody::UartRehearsalStart
+        | wire::RequestBody::UartRehearsalStatus
+        | wire::RequestBody::UartRehearsalStop => {
             panic!("non-chart request on chart-only fixture")
         }
     }

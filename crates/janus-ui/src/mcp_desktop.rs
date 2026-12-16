@@ -1,5 +1,4 @@
-//! Explicit Windows development preview. OS channel and chart authority are
-//! independent. This module never asks AppService to write to a device.
+//! Windows preview. Private pairing and per-scope local approval are independent.
 use crate::{
     JanusApp, Route,
     mcp_factory::{Factory, RunTicket},
@@ -14,7 +13,8 @@ use janus_core::mcp_bridge::{
 };
 use janus_services::{
     AppService, McpCaptureAction, McpCaptureConsent, McpCaptureStatus, McpGhRpcLinkStatusConsent,
-    McpGhRpcQueryRefusal, McpUartCaptureGrant, TransportType,
+    McpGhRpcQueryRefusal, McpUartCaptureGrant, McpUartCloseConsent, McpUartCloseRefusal,
+    SessionKey, StreamBinding, TransportType,
 };
 use std::{
     ffi::OsString,
@@ -91,6 +91,7 @@ pub(crate) enum NativeScope {
     Factory,
     UartCapture,
     GhRpcLinkStatus,
+    UartIdleClose,
 }
 
 #[derive(Clone, Copy)]
@@ -110,6 +111,40 @@ struct GhLinkPrompt {
     serial: u64,
     until: Instant,
     consent: McpGhRpcLinkStatusConsent,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct UartCloseTarget {
+    binding: StreamBinding,
+    key: SessionKey,
+}
+
+#[derive(Default)]
+struct UartClose {
+    candidates: Vec<(UartCloseTarget, String)>,
+    selected: Option<UartCloseTarget>,
+    target: Option<UartCloseTarget>,
+    until: Option<Instant>,
+    action: bool,
+    prompt: Option<(McpUartCloseConsent, Instant)>,
+    reply_by: Option<Instant>,
+}
+
+impl UartClose {
+    fn target_present(&self) -> bool {
+        self.target
+            .is_some_and(|target| self.candidates.iter().any(|(id, _)| *id == target))
+    }
+}
+
+fn uart_close_refusal(reason: McpUartCloseRefusal) -> wire::ReplyBody {
+    use McpUartCloseRefusal::*;
+    wire::ReplyBody::Refused(match reason {
+        Stale => wire::Refusal::Stale,
+        Expired => wire::Refusal::Cancelled,
+        Busy => wire::Refusal::Busy,
+        Unavailable => wire::Refusal::Unauthorized,
+    })
 }
 
 fn gh_link_target(target: Target) -> bool {
@@ -170,6 +205,9 @@ enum Event {
     FactoryAction(FactoryCall),
     CaptureAction(CaptureCall),
     GhLinkAction,
+    UartCloseAction,
+    Unsupported,
+    TerminalDone,
     Closed,
 }
 
@@ -177,6 +215,7 @@ enum Directive {
     Pair,
     Grant(wire::GrantRoster),
     Answer(wire::ReplyBody),
+    FinalAnswer(wire::ReplyBody),
 }
 
 struct Task {
@@ -355,6 +394,10 @@ fn request_event(body: wire::RequestBody) -> Event {
         wire::RequestBody::UartCaptureStatus => Event::CaptureAction(CaptureCall::Status),
         wire::RequestBody::UartCaptureStop => Event::CaptureAction(CaptureCall::Stop),
         wire::RequestBody::GhRpcRequestLinkStatus => Event::GhLinkAction,
+        wire::RequestBody::UartRequestClose => Event::UartCloseAction,
+        wire::RequestBody::UartRehearsalStart
+        | wire::RequestBody::UartRehearsalStatus
+        | wire::RequestBody::UartRehearsalStop => Event::Unsupported,
         wire::RequestBody::ChartSummary => Event::Action(Call::Summary),
         wire::RequestBody::ChartStatistics => Event::Action(Call::Statistics),
         wire::RequestBody::ChartPause { expected_revision } => {
@@ -438,16 +481,28 @@ async fn worker(
         let request = cancellable(pipe.receive_request(grant_end), stop).await?;
         emit(events, request_event(request.body))?;
         let reply_by = grant_end.min(Instant::now() + PAUSE_DECISION + REPLY_TTL);
-        let Directive::Answer(body) =
-            cancellable(next(commands, reply_by, Some(&connection)), stop).await?
-        else {
-            return Err(denied());
+        let terminal = roster.is_uart_idle_close();
+        let response = cancellable(next(commands, reply_by, Some(&connection)), stop).await?;
+        let body = match (response, terminal) {
+            (Directive::Answer(body), false) | (Directive::FinalAnswer(body), true) => body,
+            _ => return Err(denied()),
         };
         cancellable(
             pipe.reply(body, grant_end.min(Instant::now() + REPLY_TTL)),
             stop,
         )
         .await?;
+        if terminal {
+            // Keep the native pipe open until the adapter consumes the final
+            // receipt and closes its end. The roster rejects every next frame.
+            let _ = cancellable(
+                pipe.receive_request(grant_end.min(Instant::now() + REPLY_TTL)),
+                stop,
+            )
+            .await;
+            emit(events, Event::TerminalDone)?;
+            return Ok(());
+        }
         tokio::time::sleep(REQUEST_INTERVAL).await;
     }
 }
@@ -501,6 +556,8 @@ pub(crate) struct Desktop {
     factory_scope: bool,
     capture_scope: bool,
     gh_link_scope: bool,
+    uart_close_scope: bool,
+    uart_close: UartClose,
     gh_link_until: Option<Instant>,
     gh_link_action: bool,
     gh_link_prompt: Option<GhLinkPrompt>,
@@ -568,6 +625,8 @@ impl Desktop {
             NativeScope::Factory
         } else if self.capture_scope {
             NativeScope::UartCapture
+        } else if self.uart_close_scope {
+            NativeScope::UartIdleClose
         } else if self.gh_link_scope {
             NativeScope::GhRpcLinkStatus
         } else {
@@ -584,11 +643,17 @@ impl Desktop {
             let entering_sensitive = self.scope() != scope
                 && matches!(
                     scope,
-                    NativeScope::UartCapture | NativeScope::GhRpcLinkStatus
+                    NativeScope::UartCapture
+                        | NativeScope::GhRpcLinkStatus
+                        | NativeScope::UartIdleClose
                 );
             self.factory_scope = scope == NativeScope::Factory;
             self.capture_scope = scope == NativeScope::UartCapture;
             self.gh_link_scope = scope == NativeScope::GhRpcLinkStatus;
+            self.uart_close_scope = scope == NativeScope::UartIdleClose;
+            if entering_sensitive || !self.uart_close_scope {
+                self.uart_close = UartClose::default();
+            }
             if entering_sensitive {
                 // A dedicated scope needs a fresh, explicit waveform choice.
                 self.selected = None;
@@ -597,6 +662,52 @@ impl Desktop {
             }
             self.phase = Phase::Idle;
         }
+    }
+
+    pub(crate) fn uart_close_candidates(&self) -> &[(UartCloseTarget, String)] {
+        &self.uart_close.candidates
+    }
+
+    pub(crate) fn uart_close_selected(&self) -> Option<UartCloseTarget> {
+        self.uart_close.selected
+    }
+
+    pub(crate) fn uart_close_waiting(&self) -> bool {
+        self.uart_close.prompt.is_some()
+    }
+
+    pub(crate) fn uart_close_replying(&self) -> bool {
+        self.uart_close.reply_by.is_some()
+    }
+
+    pub(crate) fn select_uart_close(&mut self, choice: UartCloseTarget) {
+        if self.enabled
+            && self.uart_close_scope
+            && self.task.is_none()
+            && self
+                .uart_close
+                .candidates
+                .iter()
+                .any(|(target, _)| *target == choice)
+        {
+            self.uart_close.selected = Some(choice);
+            self.phase = Phase::Idle;
+        }
+    }
+
+    fn refresh_uart_close(&mut self, list: Vec<(UartCloseTarget, String)>) -> bool {
+        if list == self.uart_close.candidates {
+            return false;
+        }
+        if self
+            .uart_close
+            .selected
+            .is_some_and(|choice| !list.iter().any(|(target, _)| *target == choice))
+        {
+            self.uart_close.selected = None;
+        }
+        self.uart_close.candidates = list;
+        true
     }
 
     pub(crate) fn gh_link_scope(&self) -> bool {
@@ -692,6 +803,16 @@ impl Desktop {
 
     pub(crate) fn stop(&mut self, generation: u64) {
         if self.generation == generation {
+            if self.uart_close_replying() {
+                return;
+            }
+            if self.uart_close.prompt.is_some() || self.uart_close.action {
+                self.finish_uart_close(
+                    wire::ReplyBody::Refused(wire::Refusal::Cancelled),
+                    Instant::now(),
+                );
+                return;
+            }
             self.close(Phase::Idle);
         }
     }
@@ -733,6 +854,7 @@ impl Desktop {
         self.gh_link_action = false;
         self.gh_link_prompt = None;
         self.gh_link_spent = false;
+        self.uart_close = UartClose::default();
         self.factory.retire(Instant::now());
         self.factory_until = None;
         self.task = None;
@@ -764,6 +886,7 @@ impl Desktop {
     pub(crate) fn start(&mut self, expected: Target, now: Instant, view: &impl View) {
         if !self.enabled
             || self.factory_scope
+            || self.uart_close_scope
             || self.task.is_some()
             || self.selected != Some(expected)
             || (self.capture_scope && expected.binding.transport != TransportType::Serial)
@@ -789,6 +912,20 @@ impl Desktop {
     pub(crate) fn start_factory(&mut self, now: Instant) {
         if self.enabled && self.factory_scope && self.task.is_none() {
             self.start_task(None, None, now);
+        }
+    }
+
+    fn start_uart_close(&mut self, target: UartCloseTarget, service: &AppService, now: Instant) {
+        if self.enabled
+            && self.uart_close_scope
+            && self.task.is_none()
+            && self.uart_close.selected == Some(target)
+            && service.mcp_uart_close_is_current(target.binding, target.key)
+        {
+            self.start_task(None, None, now);
+            if self.phase == Phase::Starting {
+                self.uart_close.target = Some(target);
+            }
         }
     }
 
@@ -964,6 +1101,16 @@ impl Desktop {
                 }
                 self.factory.tick(now);
             }
+        } else if self.task.is_some() && self.uart_close_scope {
+            if self.phase != Phase::Connected
+                && (!settings_visible
+                    || !self.uart_close.target_present()
+                    || self.invite_by.is_none_or(|until| now >= until))
+            {
+                self.close(Phase::Idle);
+            }
+            // In Connected, sync makes any pending action a terminal refusal.
+            // A requested close can invalidate its own target before ACK.
         } else if self.task.is_some() && self.gh_link_scope {
             if !settings_visible
                 || self.published_target.is_none_or(|target| {
@@ -1034,6 +1181,12 @@ impl Desktop {
                         self.send(Directive::Grant(wire::GrantRoster::FactoryOffline));
                         continue;
                     }
+                    if self.uart_close_scope {
+                        self.uart_close.until = Some(now + GRANT_TTL);
+                        self.connection = Some(connection);
+                        self.send(Directive::Grant(wire::GrantRoster::UartIdleClose));
+                        continue;
+                    }
                     if self.gh_link_scope {
                         // Candidate list and exact view were revalidated above.
                         self.gh_link_until = Some(now + GRANT_TTL);
@@ -1069,7 +1222,8 @@ impl Desktop {
                         && (self.epoch.is_some()
                             || self.factory_until.is_some()
                             || self.capture_grant.is_some()
-                            || self.gh_link_until.is_some())
+                            || self.gh_link_until.is_some()
+                            || self.uart_close.until.is_some())
                         && self.connection.as_ref().is_some_and(Connection::alive) =>
                 {
                     self.phase = Phase::Connected;
@@ -1078,6 +1232,19 @@ impl Desktop {
                     if self.phase == Phase::Connected && self.factory_scope && settings_visible =>
                 {
                     self.factory_action(call, now);
+                }
+                Ok(Event::UartCloseAction)
+                    if self.phase == Phase::Connected
+                        && self.uart_close_scope
+                        && !self.uart_close.action
+                        && !self.uart_close_waiting()
+                        && !self.uart_close_replying() =>
+                {
+                    self.uart_close.action = true;
+                }
+                Ok(Event::TerminalDone) if self.uart_close_replying() => {
+                    self.close(Phase::Idle);
+                    break;
                 }
                 Ok(Event::GhLinkAction)
                     if self.gh_link_live(settings_visible, now)
@@ -1122,9 +1289,108 @@ impl Desktop {
                 _ => self.close(Phase::Failed),
             }
         }
+        // Process any already delivered terminal receipt before applying the
+        // deadline, while still bounding a worker that never settles.
+        if self.uart_close.reply_by.is_some_and(|until| now >= until) {
+            self.close(Phase::Failed);
+        }
         candidates_changed
             || old != (self.phase, self.selected, self.waiting(), self.reveal_until)
             || old_factory != (self.factory_status(), self.factory_pending())
+    }
+
+    fn finish_uart_close(&mut self, body: wire::ReplyBody, now: Instant) {
+        if self.uart_close_replying() {
+            return;
+        }
+        self.uart_close.prompt = None;
+        self.uart_close.action = false;
+        self.uart_close.reply_by = Some(now + REPLY_TTL * 2);
+        self.send(Directive::FinalAnswer(body));
+    }
+
+    fn sync_uart_close(&mut self, service: &AppService, visible: bool, now: Instant) -> bool {
+        if self.phase != Phase::Connected || !self.uart_close_scope || self.uart_close_replying() {
+            return false;
+        }
+        if !self.connection.as_ref().is_some_and(Connection::alive) {
+            self.close(Phase::Idle);
+            return true;
+        }
+        let requested = self.uart_close.action || self.uart_close_waiting();
+        let target = self
+            .uart_close
+            .target
+            .filter(|target| service.mcp_uart_close_is_current(target.binding, target.key));
+        let expired = self.uart_close.until.is_none_or(|until| now >= until)
+            || self
+                .uart_close
+                .prompt
+                .as_ref()
+                .is_some_and(|(_, until)| now >= *until);
+        if !visible || target.is_none() || expired {
+            if requested {
+                let reason = if !visible || expired {
+                    wire::Refusal::Cancelled
+                } else {
+                    wire::Refusal::Stale
+                };
+                self.finish_uart_close(wire::ReplyBody::Refused(reason), now);
+            } else {
+                self.close(Phase::Idle);
+            }
+            return true;
+        }
+        if std::mem::take(&mut self.uart_close.action)
+            && let Some(target) = target
+        {
+            match service.request_mcp_uart_close(target.binding, target.key) {
+                Ok(consent) => self.uart_close.prompt = Some((consent, now + PAUSE_DECISION)),
+                Err(reason) => self.finish_uart_close(uart_close_refusal(reason), now),
+            }
+            return true;
+        }
+        false
+    }
+
+    fn respond_uart_close(
+        &mut self,
+        service: &mut AppService,
+        generation: u64,
+        allow: bool,
+        visible: bool,
+    ) {
+        if self.generation != generation || !self.uart_close_scope || self.phase != Phase::Connected
+        {
+            return;
+        }
+        let Some((consent, until)) = self.uart_close.prompt.take() else {
+            return;
+        };
+        let now = Instant::now();
+        if !self.connection.as_ref().is_some_and(Connection::alive) {
+            self.close(Phase::Idle);
+            return;
+        }
+        let result = if !allow
+            || !visible
+            || now >= until
+            || self.uart_close.until.is_none_or(|end| now >= end)
+        {
+            wire::ReplyBody::Refused(wire::Refusal::Cancelled)
+        } else if self
+            .uart_close
+            .target
+            .is_none_or(|target| !service.mcp_uart_close_is_current(target.binding, target.key))
+        {
+            wire::ReplyBody::Refused(wire::Refusal::Stale)
+        } else {
+            match service.approve_mcp_uart_close(consent) {
+                Ok(()) => wire::ReplyBody::CloseRequested,
+                Err(reason) => uart_close_refusal(reason),
+            }
+        };
+        self.finish_uart_close(result, now);
     }
 
     fn gh_link_live(&self, visible: bool, now: Instant) -> bool {
@@ -1459,6 +1725,22 @@ impl JanusApp {
             .then(|| self.preferences.applied().storage_root())
             .flatten();
         let now = Instant::now();
+        let close_choices = if self.preferences.mcp_local.uart_close_scope {
+            self.devices
+                .iter()
+                .filter(|device| device.connected)
+                .filter_map(|device| {
+                    let binding = self.service.stream_binding(device.device_id).ok()?;
+                    let key = self.service.session_key(device.device_id)?;
+                    self.service
+                        .mcp_uart_close_is_current(binding, key)
+                        .then(|| (UartCloseTarget { binding, key }, device.port_name.clone()))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let close_choices_changed = self.preferences.mcp_local.refresh_uart_close(close_choices);
         let mut fresh = self.plot_workspace.mcp_candidates(&self.service);
         if self.preferences.mcp_local.gh_link_scope() {
             filter_gh_link_candidates(&self.service, &mut fresh);
@@ -1477,12 +1759,36 @@ impl JanusApp {
             .preferences
             .mcp_local
             .sync_gh_link(&self.service, visible, now);
+        let close_changed = self
+            .preferences
+            .mcp_local
+            .sync_uart_close(&self.service, visible, now);
         self.preferences
             .mcp_local
             .sync_capture(&mut self.service, visible, root.as_deref(), now)
+            || close_changed
+            || close_choices_changed
             || link_changed
             || changed
             || traces_changed
+    }
+
+    pub(crate) fn start_local_mcp_uart_close(&mut self, target: UartCloseTarget) {
+        if self.route == Route::Settings && self.preferences.mcp_storage_visible() {
+            self.preferences
+                .mcp_local
+                .start_uart_close(target, &self.service, Instant::now());
+        }
+    }
+
+    pub(crate) fn respond_local_mcp_uart_close(&mut self, generation: u64, allow: bool) {
+        let visible = self.route == Route::Settings && self.preferences.mcp_storage_visible();
+        self.preferences.mcp_local.respond_uart_close(
+            &mut self.service,
+            generation,
+            allow,
+            visible,
+        );
     }
 
     pub(crate) fn stop_local_mcp(&mut self, generation: u64) {
@@ -1892,6 +2198,39 @@ mod tests {
     }
 
     #[test]
+    fn uart_close_already_queued_terminal_receipt_survives_local_target_loss() {
+        let now = Instant::now();
+        let (task, events, decisions, stopped) = channel(now);
+        let mut desktop = Desktop {
+            enabled: true,
+            uart_close_scope: true,
+            task: Some(task),
+            phase: Phase::Connected,
+            generation: 6,
+            connection: Some(Connection::Fixture(Arc::new(AtomicBool::new(true)))),
+            ..Desktop::default()
+        };
+        let target = crate::mcp_live::tests::target(1, 2, 3);
+        let mut view = crate::pages::plot::PlotWorkspace::private_mcp_fixture_view(target);
+        let service = AppService::new();
+        // Isolated state-machine fixture, not a successful UART close test:
+        // stand in for the terminal receipt *after* successful L2 submission.
+        desktop.finish_uart_close(wire::ReplyBody::CloseRequested, now);
+        assert!(matches!(
+            decisions.try_recv(),
+            Ok(Directive::FinalAnswer(wire::ReplyBody::CloseRequested))
+        ));
+        desktop.poll(Vec::new(), false, now, &mut view);
+        desktop.sync_uart_close(&service, false, now);
+        assert!(!stopped.load(Ordering::Acquire));
+        assert!(desktop.uart_close_replying());
+        events.send(Event::TerminalDone).unwrap();
+        desktop.poll(Vec::new(), false, now + REPLY_TTL * 2, &mut view);
+        assert_eq!(desktop.phase(), Phase::Idle);
+        assert!(stopped.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn factory_run_approval_cannot_override_revoked_or_closed_scope() {
         let now = Instant::now();
         let (task, events, decisions, stopped) = channel(now);
@@ -2186,6 +2525,8 @@ mod assembled_fixture {
 
     const ARTIFACT: &str = "JANUS_MCP_OWNED_ADAPTER_ARTIFACT";
     const ENTRY: &str = "mcp_desktop::assembled_fixture::desktop_fixture_entry";
+    const UART_CLOSE_ENTRY: &str =
+        "mcp_desktop::assembled_fixture::desktop_uart_close_fixture_entry";
     const FACTORY_ENTRY: &str = "mcp_desktop::assembled_fixture::desktop_factory_fixture_entry";
     const FACTORY_CANCEL_ENTRY: &str =
         "mcp_desktop::assembled_fixture::desktop_factory_cancel_entry";
@@ -2251,6 +2592,12 @@ mod assembled_fixture {
     #[ignore = "requires the explicitly assembled harness-free Windows MCP adapter"]
     fn assembled_offline_factory_cancel_owned_stdio() -> io::Result<()> {
         assemble(FACTORY_CANCEL_ENTRY)
+    }
+
+    #[test]
+    #[ignore = "requires the explicitly assembled harness-free Windows MCP adapter"]
+    fn assembled_uart_close_refusal_owned_stdio() -> io::Result<()> {
+        assemble(UART_CLOSE_ENTRY)
     }
 
     fn assemble(entry: &str) -> io::Result<()> {
@@ -2517,6 +2864,101 @@ mod assembled_fixture {
                 && reason.is_none_or(|code| payload["structuredContent"]["code"] == code),
             "refusal missing or leaks chart state",
         )
+    }
+
+    #[test]
+    fn desktop_uart_close_fixture_entry() -> io::Result<()> {
+        if std::env::args()
+            .skip(1)
+            .ne(["--exact", UART_CLOSE_ENTRY, "--nocapture"])
+        {
+            return Ok(());
+        }
+        let path = std::env::current_exe()?;
+        require(
+            path.file_name() == Some(std::ffi::OsStr::new("janus-ui.exe")),
+            "unexpected isolated desktop name",
+        )?;
+        let chart = crate::mcp_live::tests::target(7, 11, 13);
+        let target = UartCloseTarget {
+            binding: StreamBinding {
+                transport: TransportType::Serial,
+                ..chart.binding
+            },
+            key: chart.key,
+        };
+        let mut world = FixtureWorld {
+            target: chart,
+            view: crate::pages::plot::PlotWorkspace::private_mcp_fixture_view(chart),
+            desktop: Desktop::default(),
+        };
+        let service = AppService::new();
+        world.desktop.enable(true);
+        world.desktop.select_scope(NativeScope::UartIdleClose);
+        world
+            .desktop
+            .refresh_uart_close(vec![(target, "owned synthetic row".into())]);
+        world.desktop.select_uart_close(target);
+        require(
+            !service.mcp_uart_close_is_current(target.binding, target.key),
+            "fabricated source became eligible",
+        )?;
+        world
+            .desktop
+            .start_uart_close(target, &service, Instant::now());
+        require(
+            world.desktop.phase() == Phase::Idle,
+            "fabricated source started real pairing",
+        )?;
+        // The fixture installs the test-only authorized wire lane, with *no*
+        // L2 target. A valid remote call still must reach a real terminal
+        // refusal, never an affirmative receipt or a device operation.
+        world.desktop.start_task(None, None, Instant::now());
+        world.desktop.uart_close.target = Some(target);
+        world.phase(Phase::Invite)?;
+        let invitation = &world.desktop.task.as_ref().ok_or_else(denied)?.host;
+        let mut client = Client::open(&path.with_file_name("janus-mcp.exe"), invitation)?;
+        world.phase(Phase::Confirm)?;
+        let generation = world.desktop.generation();
+        world.desktop.confirm(generation);
+        world.phase(Phase::Connected)?;
+        let mut id = 1;
+        tick(|| {
+            client.send(id, "tools/list", json!({}))?;
+            let tools = world.response(&client, id)?;
+            id += 1;
+            Ok(tools["result"]["tools"]
+                .as_array()
+                .is_some_and(|list| list.len() == 1 && list[0]["name"] == "uart_request_close"))
+        })?;
+        client.call(id, "uart_request_close", json!({"port":"not-allowed"}))?;
+        require(
+            world.response(&client, id)?["error"]["code"] == -32602,
+            "close scope accepted caller port",
+        )?;
+        id += 1;
+        client.call(id, "uart_request_close", json!({}))?;
+        tick(|| {
+            world.poll();
+            if world.desktop.uart_close.action {
+                world
+                    .desktop
+                    .sync_uart_close(&service, true, Instant::now());
+            }
+            Ok(world.desktop.uart_close_replying())
+        })?;
+        let answer = world.response(&client, id)?;
+        refusal(&answer, Some("stale"))?;
+        world.phase(Phase::Idle)?;
+        id += 1;
+        client.send(id, "tools/list", json!({}))?;
+        require(
+            world.response(&client, id)?["result"]["tools"] == json!([]),
+            "terminal close retained tool authority",
+        )?;
+        world.check_chart(false, 0)?;
+        staged(client.finish(), "waiting for close adapter stdio EOF")?;
+        io::stderr().write_all(PASS)
     }
 
     #[test]

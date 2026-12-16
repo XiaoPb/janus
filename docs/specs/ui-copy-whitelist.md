@@ -49,6 +49,7 @@
 ## 本地 MCP 开发预览（Windows，默认关闭）
 
 - 本地 MCP（开发预览） / Local MCP (Development Preview)；波形 / Waveform；开始配对 / Start Pairing；配对中 / Pairing；不共享统计 / No Statistics；冻结视口统计 / Frozen Viewport Statistics。
+- 本地 MCP 串口关闭：断开串口 / UART Disconnect；已连接串口 / Connected UART；断开所选串口设备？ / Disconnect the selected UART device?。
 - 本地 MCP 离线产测：共享范围 / Sharing Scope；离线产测演练 / Offline Factory Rehearsal；离线产测演练 · 允许取消本次演练 / Offline Factory Rehearsal · Allow Cancelling This Rehearsal；允许运行合成演练 / Approve Synthetic Rehearsal；确认环境切换 / Confirm Environment Change；未打开 / Not Open；就绪 / Ready；运行中 / Running；等待环境确认 / Awaiting Environment Confirmation；通过 / Pass；不通过 / Fail；错误 / Error；已取消 / Cancelled；已完成/总数。
 - 本地 MCP 不可用 / Local MCP unavailable；显示邀请码 / Show Invitation；隐藏邀请码 / Hide Invitation；Janus MCP 配对请求 / Janus MCP pairing request；确认配对 / Confirm Pairing；取消配对 / Cancel Pairing。
 - 已连接 / Connected；拒绝 / Deny；允许暂停波形 / Approve Waveform Pause；撤销授权 / Revoke Access。

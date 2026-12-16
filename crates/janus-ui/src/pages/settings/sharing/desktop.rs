@@ -245,11 +245,13 @@ pub(in crate::pages::settings) fn panel(
     let capture_scope = state.capture_scope();
     let gh_link_scope = state.gh_link_scope();
     let scope = state.scope();
+    let uart_close_scope = scope == NativeScope::UartIdleClose;
     let mut body = div().flex().flex_col().gap(px(space::SM));
     match phase {
         Phase::Idle | Phase::Failed => {
             let selected = state.selected();
             let selected_trace = state.selected_trace();
+            let close_selected = state.uart_close_selected();
             body = body.child(crate::pages::choice::choice(
                 "mcp-local-scope",
                 l("共享范围", "Sharing Scope"),
@@ -268,11 +270,24 @@ pub(in crate::pages::settings) fn panel(
                         NativeScope::GhRpcLinkStatus,
                         l("GH-RPC LinkStatus 查询", "GH-RPC LinkStatus Query").into(),
                     ),
+                    (
+                        NativeScope::UartIdleClose,
+                        l("断开串口", "UART Disconnect").into(),
+                    ),
                 ],
                 |app, scope| app.preferences.mcp_local.select_scope(scope),
                 cx,
             ));
-            if !factory_scope {
+            if uart_close_scope {
+                body = body.child(crate::pages::choice::choice(
+                    "mcp-close-target",
+                    l("已连接串口", "Connected UART"),
+                    close_selected,
+                    state.uart_close_candidates().to_vec(),
+                    |app, target| app.preferences.mcp_local.select_uart_close(target),
+                    cx,
+                ));
+            } else if !factory_scope {
                 body = body.child(crate::pages::choice::choice(
                     "mcp-local-view",
                     if gh_link_scope {
@@ -328,7 +343,11 @@ pub(in crate::pages::settings) fn panel(
             body = body.child(row(regular_button(Button::new("mcp-local-start"))
                 .label(l("开始配对", "Start Pairing"))
                 .primary()
-                .disabled(!factory_scope && selected.is_none())
+                .disabled(if uart_close_scope {
+                    close_selected.is_none()
+                } else {
+                    !factory_scope && selected.is_none()
+                })
                 .on_click(cx.listener(move |app, _, window, cx| {
                     if window.is_window_active()
                         && app.route == Route::Settings
@@ -337,10 +356,15 @@ pub(in crate::pages::settings) fn panel(
                         && (factory_scope
                             || capture_scope
                             || gh_link_scope
+                            || uart_close_scope
                             || app.preferences.mcp_local.selected_trace() == selected_trace)
                     {
                         if factory_scope {
                             app.preferences.mcp_local.start_factory(Instant::now());
+                        } else if uart_close_scope {
+                            if let Some(target) = close_selected {
+                                app.start_local_mcp_uart_close(target);
+                            }
                         } else if let Some(target) = selected {
                             app.start_local_mcp(target);
                         }
@@ -377,6 +401,15 @@ pub(in crate::pages::settings) fn panel(
                     "离线产测演练 · 允许取消本次演练",
                     "Offline Factory Rehearsal · Allow Cancelling This Rehearsal",
                 ));
+            } else if uart_close_scope {
+                body = body.child(l("断开串口", "UART Disconnect"));
+                if let Some((_, name)) = state
+                    .uart_close_candidates()
+                    .iter()
+                    .find(|(target, _)| Some(*target) == state.uart_close_selected())
+                {
+                    body = body.child(div().truncate().child(name.clone()));
+                }
             } else if let Some((_, name)) = state
                 .candidates()
                 .iter()
@@ -405,6 +438,7 @@ pub(in crate::pages::settings) fn panel(
             if !factory_scope
                 && !capture_scope
                 && !gh_link_scope
+                && !uart_close_scope
                 && let Some((_, name)) = state
                     .traces()
                     .iter()
@@ -430,8 +464,51 @@ pub(in crate::pages::settings) fn panel(
                 }))));
         }
         Phase::Connected => {
-            body = body.child(l("已连接", "Connected"));
-            if factory_scope {
+            if !state.uart_close_replying() {
+                body = body.child(l("已连接", "Connected"));
+            }
+            if uart_close_scope {
+                if let Some((_, name)) = state
+                    .uart_close_candidates()
+                    .iter()
+                    .find(|(target, _)| Some(*target) == state.uart_close_selected())
+                {
+                    body = body.child(div().truncate().child(name.clone()));
+                }
+                if state.uart_close_waiting() {
+                    body = body.child(l(
+                        "断开所选串口设备？",
+                        "Disconnect the selected UART device?",
+                    ));
+                    let buttons = div()
+                        .flex()
+                        .gap(px(space::SM))
+                        .flex_wrap()
+                        .child(
+                            regular_button(Button::new("mcp-close-deny"))
+                                .label(l("拒绝", "Deny"))
+                                .outline()
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    if window.is_window_active() {
+                                        app.respond_local_mcp_uart_close(generation, false);
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            regular_button(Button::new("mcp-close-approve"))
+                                .label(l("断开", "Disconnect"))
+                                .danger()
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    if window.is_window_active() {
+                                        app.respond_local_mcp_uart_close(generation, true);
+                                        cx.notify();
+                                    }
+                                })),
+                        );
+                    body = body.child(row(buttons));
+                }
+            } else if factory_scope {
                 body = body.child(factory_controls(state, en, cx));
             } else if let Some((_, name)) = state
                 .candidates()
@@ -477,7 +554,7 @@ pub(in crate::pages::settings) fn panel(
         }
     }
 
-    if !matches!(phase, Phase::Idle | Phase::Failed) {
+    if !state.uart_close_replying() && !matches!(phase, Phase::Idle | Phase::Failed) {
         body = body.child(row(regular_button(Button::new("mcp-local-stop"))
             .label(if phase == Phase::Connected {
                 l("撤销授权", "Revoke Access")
