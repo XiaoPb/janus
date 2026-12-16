@@ -533,7 +533,13 @@ impl JanusApp {
                     this.shell_key(e, window, cx)
                 }
             }))
-            .child(components::title_bar::render(self, shell, window, cx))
+            .child(components::title_bar::render(
+                self,
+                shell,
+                prefs.accent_rgb(),
+                window,
+                cx,
+            ))
             .child(
                 observe_pair(self.layout_probe.as_ref(), Part::Rail, Part::Frame)
                     .flex_1()
