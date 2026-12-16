@@ -38,6 +38,13 @@ fn roundtrip(target: NetworkTarget, topic: Option<String>) {
             .unwrap();
         assert_eq!(
             next(),
+            TransportEvent::MqttSubscriptionGranted {
+                request_id: id,
+                qos: janus_services::mqtt::MqttQos::AtMostOnce,
+            }
+        );
+        assert_eq!(
+            next(),
             TransportEvent::CommandCompleted {
                 request_id: id,
                 result: Ok(())
