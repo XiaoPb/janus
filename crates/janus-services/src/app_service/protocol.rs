@@ -1,6 +1,8 @@
 use super::*;
 mod capture;
 mod transactions;
+#[cfg(all(windows, feature = "mcp-local-dev"))]
+pub use transactions::{McpGhRpcLinkStatusConsent, McpGhRpcQueryRefusal};
 pub use transactions::{TypedPhase, TypedPreview, TypedStatus};
 mod gh;
 pub use gh::{GH_DEFAULT_FPS, GH_FRAME_ID, GhBatch, GhFrame, GhGroup, gh_field_label};

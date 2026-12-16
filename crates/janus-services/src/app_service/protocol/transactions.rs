@@ -6,6 +6,60 @@ use janus_protocols::{
     session::{BinaryMessage, StructuredEvent},
 };
 
+#[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
+const MCP_GH_RPC_QUERY_DECISION: Duration = Duration::from_secs(10);
+
+#[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
+struct McpGhRpcQueryIdentity {
+    binding: StreamBinding,
+    key: SessionKey,
+    owner: Arc<AtomicU64>,
+    profile_revision: u64,
+    route: String,
+}
+
+/// Local UI receipt only: never serialize, clone, or give its internals to MCP.
+#[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
+pub struct McpGhRpcLinkStatusConsent {
+    identity: McpGhRpcQueryIdentity,
+    issued: Instant,
+    expires: Instant,
+}
+
+#[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum McpGhRpcQueryRefusal {
+    Stale,
+    Expired,
+    Busy,
+    Unavailable,
+}
+
+#[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
+impl McpGhRpcLinkStatusConsent {
+    fn consume(
+        self,
+        now: Instant,
+        observe: impl FnOnce(StreamBinding, SessionKey) -> Option<McpGhRpcQueryIdentity>,
+    ) -> Result<StreamBinding, McpGhRpcQueryRefusal> {
+        use McpGhRpcQueryRefusal::{Expired, Stale};
+        if now < self.issued || now >= self.expires {
+            return Err(Expired);
+        }
+        let expected = self.identity;
+        let current = observe(expected.binding, expected.key).ok_or(Stale)?;
+        if current.binding != expected.binding
+            || current.key != expected.key
+            || !Arc::ptr_eq(&current.owner, &expected.owner)
+            || current.profile_revision != expected.profile_revision
+            || current.route != expected.route
+        {
+            return Err(Stale);
+        }
+        Ok(expected.binding)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TypedPhase {
     Queued,
@@ -678,6 +732,100 @@ impl AppService {
             }
         }
     }
+    #[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
+    pub fn mcp_gh_rpc_link_status_is_current(
+        &self,
+        binding: StreamBinding,
+        key: SessionKey,
+    ) -> bool {
+        binding.transport == TransportType::Serial
+            && binding.device_id == key.session_id
+            && self.session_key(binding.device_id) == Some(key)
+            && self.can_prepare_gh_rpc(binding)
+    }
+
+    #[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
+    fn mcp_gh_rpc_link_status_identity(
+        &self,
+        binding: StreamBinding,
+        key: SessionKey,
+    ) -> Option<McpGhRpcQueryIdentity> {
+        if !self.mcp_gh_rpc_link_status_is_current(binding, key) {
+            return None;
+        }
+        Some(McpGhRpcQueryIdentity {
+            binding,
+            key,
+            owner: self.connections.get(&binding.device_id)?.generation(),
+            profile_revision: self.bound_profile(binding).ok()?.revision,
+            route: self.protocol_route(binding).ok()?,
+        })
+    }
+
+    /// Mint a one-use receipt for a local prompt, without preparing or sending a
+    /// protocol command. The UI owns pairing, prompt state and pipe liveness.
+    #[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
+    pub fn request_mcp_gh_rpc_link_status(
+        &self,
+        binding: StreamBinding,
+        key: SessionKey,
+    ) -> Result<McpGhRpcLinkStatusConsent, McpGhRpcQueryRefusal> {
+        use McpGhRpcQueryRefusal::{Expired, Stale};
+        let identity = self
+            .mcp_gh_rpc_link_status_identity(binding, key)
+            .ok_or(Stale)?;
+        let issued = Instant::now();
+        Ok(McpGhRpcLinkStatusConsent {
+            identity,
+            issued,
+            expires: issued
+                .checked_add(MCP_GH_RPC_QUERY_DECISION)
+                .ok_or(Expired)?,
+        })
+    }
+
+    /// Only the trusted native UI calls this immediately after the operator
+    /// approves an exact still-live prompt. Success is local queue admission,
+    /// never proof of transmission or any device response. Denial drops the
+    /// receipt; it cannot be retried after any result.
+    #[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
+    pub fn approve_mcp_gh_rpc_link_status(
+        &mut self,
+        consent: McpGhRpcLinkStatusConsent,
+    ) -> Result<(), McpGhRpcQueryRefusal> {
+        let binding = consent.consume(Instant::now(), |binding, key| {
+            self.mcp_gh_rpc_link_status_identity(binding, key)
+        })?;
+        self.queue_fixed_mcp_gh_rpc_link_status(binding)
+    }
+
+    #[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
+    fn queue_fixed_mcp_gh_rpc_link_status(
+        &mut self,
+        binding: StreamBinding,
+    ) -> Result<(), McpGhRpcQueryRefusal> {
+        use McpGhRpcQueryRefusal::{Busy, Stale, Unavailable};
+        let key = self.session_key(binding.device_id).ok_or(Stale)?;
+        let history = self.protocol_history(binding).map_err(|_| Stale)?;
+        let tx = &history.transactions;
+        if tx.busy()
+            || tx.rpc_config_count.is_some()
+            || tx.factory_active
+            || self.automation.active(key)
+            || history
+                .last_command
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(100))
+        {
+            return Err(Busy);
+        }
+        let prepared = self
+            .prepare_gh_rpc(binding, &GhRpcCommand::LinkStatus { kind: 0 })
+            .map_err(|_| Unavailable)?;
+        self.submit_typed(prepared)
+            .map(|_| ())
+            .map_err(|_| Unavailable)
+    }
+
     pub fn typed_status(&self, binding: StreamBinding) -> Option<TypedStatus> {
         if let Ok(history) = self.protocol_history(binding) {
             return history.transactions.pending.as_ref().map(Pending::status);
@@ -740,6 +888,157 @@ mod protocol_transaction {
     fn wire(kind: u8) -> Vec<u8> {
         janus_protocols::gh3220::encode_command(0x19, &[kind, 1, 42]).unwrap()
     }
+    #[test]
+    fn mcp_fixed_link_status_does_not_admit_actual_tcp_or_forged_uart_identity() {
+        let (app, binding, peer) = connect("gh-rpc");
+        let exact = app.session_key(binding.device_id).unwrap();
+        assert!(matches!(
+            app.request_mcp_gh_rpc_link_status(binding, exact),
+            Err(McpGhRpcQueryRefusal::Stale)
+        ));
+        let uart_claim = StreamBinding {
+            transport: TransportType::Serial,
+            ..binding
+        };
+        assert!(matches!(
+            app.request_mcp_gh_rpc_link_status(uart_claim, exact),
+            Err(McpGhRpcQueryRefusal::Stale)
+        ));
+        let stale = SessionKey {
+            epoch: exact.epoch + 1,
+            ..exact
+        };
+        assert!(matches!(
+            app.request_mcp_gh_rpc_link_status(uart_claim, stale),
+            Err(McpGhRpcQueryRefusal::Stale)
+        ));
+        assert!(app.typed_status(binding).is_none());
+        assert_eq!(app.devices_stats(binding.device_id).unwrap().1, 0);
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!(
+            (&peer).read(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn mcp_fixed_link_status_receipt_expires_and_matches_every_identity_part() {
+        let (mut app, current, peer) = connect("gh-rpc");
+        let key = app.session_key(current.device_id).unwrap();
+        let owner = app.connections[&current.device_id].generation();
+        let route = app.protocol_route(current).unwrap();
+        let profile_revision = app.bound_profile(current).unwrap().revision;
+        let issue = Instant::now();
+        let expires = issue + MCP_GH_RPC_QUERY_DECISION;
+        // Synthetic identity to isolate the reducer checks; never insert or
+        // relabel an actual connection as UART or invoke the dispatcher here.
+        let binding = StreamBinding {
+            transport: TransportType::Serial,
+            ..current
+        };
+        let identity = || McpGhRpcQueryIdentity {
+            binding,
+            key,
+            owner: owner.clone(),
+            profile_revision,
+            route: route.clone(),
+        };
+        let receipt = || McpGhRpcLinkStatusConsent {
+            identity: identity(),
+            issued: issue,
+            expires,
+        };
+        assert_eq!(
+            receipt().consume(issue, |seen_binding, seen_key| {
+                assert_eq!((seen_binding, seen_key), (binding, key));
+                Some(identity())
+            }),
+            Ok(binding)
+        );
+        for now in [issue - Duration::from_millis(1), expires] {
+            assert_eq!(
+                receipt().consume(now, |_, _| panic!("expired receipt must not observe")),
+                Err(McpGhRpcQueryRefusal::Expired)
+            );
+        }
+        let stale = [
+            McpGhRpcQueryIdentity {
+                key: SessionKey {
+                    epoch: key.epoch + 1,
+                    ..key
+                },
+                ..identity()
+            },
+            McpGhRpcQueryIdentity {
+                binding: StreamBinding {
+                    generation: binding.generation + 1,
+                    ..binding
+                },
+                ..identity()
+            },
+            McpGhRpcQueryIdentity {
+                owner: Arc::new(AtomicU64::new(0)),
+                ..identity()
+            },
+            McpGhRpcQueryIdentity {
+                profile_revision: profile_revision + 1,
+                ..identity()
+            },
+            McpGhRpcQueryIdentity {
+                route: "replacement".into(),
+                ..identity()
+            },
+        ];
+        for seen in stale {
+            assert_eq!(
+                receipt().consume(issue, |_, _| Some(seen)),
+                Err(McpGhRpcQueryRefusal::Stale)
+            );
+        }
+        assert_eq!(
+            app.approve_mcp_gh_rpc_link_status(receipt()),
+            Err(McpGhRpcQueryRefusal::Stale)
+        );
+        assert!(app.typed_status(current).is_none());
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!(
+            (&peer).read(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn mcp_fixed_link_status_dispatch_emits_exactly_one_known_read_only_call() {
+        // Test only the private fixed-command dispatcher over an owned loopback
+        // worker. TCP never passes the production UART admission above.
+        let (mut app, binding, mut peer) = connect("gh-rpc");
+        assert!(app.typed_status(binding).is_none());
+        let mut expected = vec![0xaa, 0x11, 0, 0x9e, 20];
+        expected.extend_from_slice(b"get_chip_link_status");
+        expected.extend_from_slice(&[0x59, 0]);
+        expected[2] = (expected.len() - 3) as u8;
+        expected.push(expected[3..].iter().copied().fold(0, u8::wrapping_add));
+        assert_eq!(app.queue_fixed_mcp_gh_rpc_link_status(binding), Ok(()));
+        let mut frame = vec![0; expected.len()];
+        peer.read_exact(&mut frame).unwrap();
+        assert_eq!(frame, expected);
+        let key = app.session_key(binding.device_id).unwrap();
+        assert_eq!(app.typed_status(binding).unwrap().id, "gh3036.link_status");
+        // The helper returns queued, not status, and never retries an in-flight query.
+        assert_eq!(
+            app.queue_fixed_mcp_gh_rpc_link_status(binding),
+            Err(McpGhRpcQueryRefusal::Busy)
+        );
+        wait(&mut app, |app| {
+            app.live_session(key).unwrap().tx_bytes == expected.len() as u64
+        });
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!(
+            peer.read(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
     #[test]
     fn automation_and_protocol_transactions_exclude_each_other_before_submission() {
         let (mut app, b, mut peer) = connect("gh-uprotocol");

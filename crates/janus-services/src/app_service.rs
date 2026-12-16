@@ -42,6 +42,8 @@ pub use mcp_recording::{
     McpCaptureAction, McpCaptureConsent, McpCaptureStatus, McpUartCaptureGrant,
 };
 mod protocol;
+#[cfg(all(windows, feature = "mcp-local-dev"))]
+pub use protocol::{McpGhRpcLinkStatusConsent, McpGhRpcQueryRefusal};
 pub use protocol::{
     GH_DEFAULT_FPS, GH_FRAME_ID, GhBatch, GhFrame, GhGroup, ProtocolConfig, ProtocolRecord,
     ProtocolSnapshot, ProtocolSummary, TypedPhase, TypedPreview, TypedStatus, gh_field_label,

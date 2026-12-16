@@ -26,6 +26,8 @@ pub use app_service::{
 };
 #[cfg(all(windows, feature = "mcp-local-dev"))]
 pub use app_service::{McpCaptureAction, McpCaptureConsent, McpCaptureStatus, McpUartCaptureGrant};
+#[cfg(all(windows, feature = "mcp-local-dev"))]
+pub use app_service::{McpGhRpcLinkStatusConsent, McpGhRpcQueryRefusal};
 pub use device_manager::{DeviceEvent, DeviceManager, LiveSession, SessionManager};
 pub use event_bus::{
     AppEvent, AppEventKind, BoundedRecvError, BoundedSubscription, EventBus, EventFilter,
