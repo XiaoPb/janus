@@ -25,6 +25,9 @@ pub enum RequestBody {
     FactoryOfflineRun,
     FactoryOfflineReport,
     FactoryOfflineCancel,
+    UartCaptureStart,
+    UartCaptureStatus,
+    UartCaptureStop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +112,7 @@ impl ChartRoster {
 pub enum GrantRoster {
     Chart(ChartRoster),
     FactoryOffline,
+    UartCapture,
 }
 impl From<ChartRoster> for GrantRoster {
     fn from(value: ChartRoster) -> Self {
@@ -122,6 +126,9 @@ impl GrantRoster {
     pub const fn is_factory(self) -> bool {
         matches!(self, Self::FactoryOffline)
     }
+    pub const fn is_uart_capture(self) -> bool {
+        matches!(self, Self::UartCapture)
+    }
     pub const fn allows(self, body: RequestBody) -> bool {
         match (self, body) {
             (Self::Chart(_), RequestBody::ChartSummary | RequestBody::ChartPause { .. }) => true,
@@ -133,6 +140,12 @@ impl GrantRoster {
                 | RequestBody::FactoryOfflineReport
                 | RequestBody::FactoryOfflineCancel,
             ) => true,
+            (
+                Self::UartCapture,
+                RequestBody::UartCaptureStart
+                | RequestBody::UartCaptureStatus
+                | RequestBody::UartCaptureStop,
+            ) => true,
             _ => false,
         }
     }
@@ -142,6 +155,7 @@ impl GrantRoster {
         match self {
             Self::Chart(chart) => u8::from(chart.has_statistics()),
             Self::FactoryOffline => 2,
+            Self::UartCapture => 4,
         }
     }
 
@@ -150,6 +164,7 @@ impl GrantRoster {
         match value {
             0 | 1 => Some(Self::Chart(ChartRoster::with_statistics(value == 1))),
             2 => Some(Self::FactoryOffline),
+            4 => Some(Self::UartCapture),
             _ => None,
         }
     }
@@ -257,6 +272,31 @@ impl FactoryOfflineStatus {
         self.cleanup_complete
     }
 }
+/// Existing service capture lifecycle only. No file, packet or source metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum UartCaptureStatus {
+    Idle = 0,
+    Starting = 1,
+    Active = 2,
+    Draining = 3,
+    Finished = 4,
+    Failed = 5,
+}
+impl UartCaptureStatus {
+    fn from_wire(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Idle),
+            1 => Some(Self::Starting),
+            2 => Some(Self::Active),
+            3 => Some(Self::Draining),
+            4 => Some(Self::Finished),
+            5 => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
 /// Stable coarse failures, never peer names, policy details or local paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
@@ -272,6 +312,7 @@ pub enum ReplyBody {
     ChartStatistics(ChartStatistics),
     ChartPaused(ChartState),
     FactoryOffline(FactoryOfflineStatus),
+    UartCapture(UartCaptureStatus),
     Refused(Refusal),
 }
 
@@ -287,12 +328,13 @@ fn invalid() -> io::Error {
 
 fn body_len(kind: u8) -> Option<usize> {
     match kind {
-        1 | 3..=7 => Some(0),
+        1 | 3..=10 => Some(0),
         2 => Some(8),
         0x81 | 0x82 => Some(10),
         0x83 => Some(1),
         0x84 => Some(28),
         0x85 => Some(6),
+        0x86 => Some(1),
         _ => None,
     }
 }
@@ -356,6 +398,9 @@ pub fn read_request(input: &mut impl Read) -> io::Result<Option<Request>> {
             5 => RequestBody::FactoryOfflineRun,
             6 => RequestBody::FactoryOfflineReport,
             7 => RequestBody::FactoryOfflineCancel,
+            8 => RequestBody::UartCaptureStart,
+            9 => RequestBody::UartCaptureStatus,
+            10 => RequestBody::UartCaptureStop,
             _ => RequestBody::ChartPause {
                 expected_revision: u64::from_le_bytes(frame.body[..8].try_into().unwrap()),
             },
@@ -371,6 +416,9 @@ pub fn write_request(out: &mut impl Write, request: Request) -> io::Result<()> {
         RequestBody::FactoryOfflineRun => write_frame(out, 5, request.id, &[]),
         RequestBody::FactoryOfflineReport => write_frame(out, 6, request.id, &[]),
         RequestBody::FactoryOfflineCancel => write_frame(out, 7, request.id, &[]),
+        RequestBody::UartCaptureStart => write_frame(out, 8, request.id, &[]),
+        RequestBody::UartCaptureStatus => write_frame(out, 9, request.id, &[]),
+        RequestBody::UartCaptureStop => write_frame(out, 10, request.id, &[]),
         RequestBody::ChartPause { expected_revision } => {
             write_frame(out, 2, request.id, &expected_revision.to_le_bytes())
         }
@@ -432,6 +480,9 @@ pub fn read_reply(input: &mut impl Read) -> io::Result<Option<Reply>> {
             )
             .ok_or_else(invalid)?,
         ),
+        0x86 => {
+            ReplyBody::UartCapture(UartCaptureStatus::from_wire(frame.body[0]).ok_or_else(invalid)?)
+        }
         0x83 => ReplyBody::Refused(match frame.body[0] {
             1 => Refusal::Unauthorized,
             2 => Refusal::Stale,
@@ -482,6 +533,7 @@ pub fn write_reply(out: &mut impl Write, reply: Reply) -> io::Result<()> {
                 u8::from(status.cleanup_complete),
             ],
         ),
+        ReplyBody::UartCapture(state) => write_frame(out, 0x86, reply.id, &[state as u8]),
         ReplyBody::Refused(reason) => write_frame(
             out,
             0x83,
@@ -565,6 +617,55 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn uart_capture_wire_limits_to_three_empty_calls_and_one_status_byte() -> io::Result<()> {
+        let mut bytes = Vec::new();
+        for body in [
+            RequestBody::UartCaptureStart,
+            RequestBody::UartCaptureStatus,
+            RequestBody::UartCaptureStop,
+        ] {
+            let req = Request { id: 1, body };
+            write_request(&mut bytes, req)?;
+            assert_eq!(bytes.len(), HEADER);
+            assert_eq!(read_request(&mut bytes.as_slice())?, Some(req));
+            bytes[4] = 1;
+            assert_eq!(
+                read_request(&mut bytes.as_slice()).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            bytes.clear();
+            assert!(GrantRoster::UartCapture.allows(body));
+            assert!(!GrantRoster::Chart(ChartRoster::with_statistics(true)).allows(body));
+            assert!(!GrantRoster::FactoryOffline.allows(body));
+        }
+        assert!(!GrantRoster::UartCapture.allows(RequestBody::FactoryOfflineOpen));
+        assert!(!GrantRoster::UartCapture.allows(RequestBody::ChartSummary));
+        assert!(!GrantRoster::UartCapture.allows(RequestBody::ChartStatistics));
+        #[cfg(windows)]
+        {
+            assert_eq!(GrantRoster::from_wire(3), None);
+            assert_eq!(GrantRoster::from_wire(4), Some(GrantRoster::UartCapture));
+            assert_eq!(GrantRoster::FactoryOffline.wire(), 2);
+            assert_eq!(
+                GrantRoster::Chart(ChartRoster::with_statistics(true)).wire(),
+                1
+            );
+        }
+        let reply = Reply {
+            id: 2,
+            body: ReplyBody::UartCapture(UartCaptureStatus::Draining),
+        };
+        write_reply(&mut bytes, reply)?;
+        assert_eq!(bytes.len(), HEADER + 1);
+        assert_eq!(read_reply(&mut bytes.as_slice())?, Some(reply));
+        bytes[HEADER] = 99;
+        assert_eq!(
+            read_reply(&mut bytes.as_slice()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        Ok(())
+    }
     #[test]
     fn factory_wire_rejects_inconsistent_status_and_scope() -> io::Result<()> {
         use FactoryPhase::*;

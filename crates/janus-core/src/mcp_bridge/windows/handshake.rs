@@ -6,6 +6,7 @@ use super::{
 };
 use crate::mcp_bridge::{
     ChartRoster, GrantRoster, HEADER, MAX_BODY, Reply, ReplyBody, Request, RequestBody,
+    UartCaptureStatus,
     pairing::{AwaitingApproval, Challenge, Client, Host},
     read_reply, read_request, write_reply, write_request,
 };
@@ -259,6 +260,23 @@ fn valid_reply(request: Request, body: ReplyBody) -> bool {
                     | RequestBody::FactoryOfflineReport
                     | RequestBody::FactoryOfflineCancel,
                 ReplyBody::FactoryOffline(_)
+            )
+            | (RequestBody::UartCaptureStatus, ReplyBody::UartCapture(_))
+            | (
+                RequestBody::UartCaptureStart,
+                ReplyBody::UartCapture(
+                    UartCaptureStatus::Starting
+                        | UartCaptureStatus::Active
+                        | UartCaptureStatus::Failed,
+                )
+            )
+            | (
+                RequestBody::UartCaptureStop,
+                ReplyBody::UartCapture(
+                    UartCaptureStatus::Draining
+                        | UartCaptureStatus::Finished
+                        | UartCaptureStatus::Failed,
+                )
             )
     )
 }

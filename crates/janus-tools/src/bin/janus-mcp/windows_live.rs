@@ -3,7 +3,7 @@
 use super::{Era, ok, tool_error, windows_prompt};
 use janus_core::mcp_bridge::{
     ChartRoster, ChartState, ChartStatistics, ChartTransport, FactoryOfflineStatus, FactoryPhase,
-    GrantRoster, Refusal, ReplyBody, Request, RequestBody,
+    GrantRoster, Refusal, ReplyBody, Request, RequestBody, UartCaptureStatus,
     pairing::Client,
     windows::{PipeLiveness, connect_candidate},
 };
@@ -49,6 +49,9 @@ enum Name {
     FactoryRun,
     FactoryReport,
     FactoryCancel,
+    CaptureStart,
+    CaptureStatus,
+    CaptureStop,
 }
 
 impl Name {
@@ -61,6 +64,9 @@ impl Name {
             "factory_offline_run" => Some(Self::FactoryRun),
             "factory_offline_report" => Some(Self::FactoryReport),
             "factory_offline_cancel" => Some(Self::FactoryCancel),
+            "uart_capture_start" => Some(Self::CaptureStart),
+            "uart_capture_status" => Some(Self::CaptureStatus),
+            "uart_capture_stop" => Some(Self::CaptureStop),
             _ => None,
         }
     }
@@ -68,6 +74,17 @@ impl Name {
     fn tools(scope: Scope) -> Value {
         if scope == Scope::Closed {
             return Value::Array(Vec::new());
+        }
+        if scope == Scope::Active(GrantRoster::UartCapture) {
+            return Value::Array([
+                ("uart_capture_start", "Request local approval to begin the granted UART capture.", false),
+                ("uart_capture_status", "Read only the granted UART capture's current status.", true),
+                ("uart_capture_stop", "Request local approval to stop the granted UART capture.", false),
+            ].into_iter().map(|(name, description, read_only)| json!({
+                "name":name,"description":description,
+                "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
+                "annotations":{"readOnlyHint":read_only,"destructiveHint":false,"openWorldHint":false}
+            })).collect());
         }
         if scope == Scope::Active(GrantRoster::FactoryOffline) {
             return Value::Array([
@@ -112,6 +129,9 @@ impl Name {
             Self::FactoryRun if args.is_empty() => Some(RequestBody::FactoryOfflineRun),
             Self::FactoryReport if args.is_empty() => Some(RequestBody::FactoryOfflineReport),
             Self::FactoryCancel if args.is_empty() => Some(RequestBody::FactoryOfflineCancel),
+            Self::CaptureStart if args.is_empty() => Some(RequestBody::UartCaptureStart),
+            Self::CaptureStatus if args.is_empty() => Some(RequestBody::UartCaptureStatus),
+            Self::CaptureStop if args.is_empty() => Some(RequestBody::UartCaptureStop),
             Self::Pause if args.len() == 1 => Some(RequestBody::ChartPause {
                 expected_revision: args.get("expectedRevision")?.as_u64()?,
             }),
@@ -200,11 +220,25 @@ fn factory(status: FactoryOfflineStatus) -> Value {
     json!({"isError":false,"structuredContent":data,"content":[{"type":"text","text":data.to_string()}]})
 }
 
+fn capture(state: UartCaptureStatus) -> Value {
+    let status = match state {
+        UartCaptureStatus::Idle => "idle",
+        UartCaptureStatus::Starting => "starting",
+        UartCaptureStatus::Active => "active",
+        UartCaptureStatus::Draining => "draining",
+        UartCaptureStatus::Finished => "finished",
+        UartCaptureStatus::Failed => "failed",
+    };
+    let data = json!({"status": status});
+    json!({"isError":false,"structuredContent":data,"content":[{"type":"text","text":data.to_string()}]})
+}
+
 fn output(body: ReplyBody) -> Value {
     match body {
         ReplyBody::ChartSummary(state) | ReplyBody::ChartPaused(state) => chart(state),
         ReplyBody::ChartStatistics(stats) => frozen_statistics(stats),
         ReplyBody::FactoryOffline(stats) => factory(stats),
+        ReplyBody::UartCapture(state) => capture(state),
         ReplyBody::Refused(reason) => {
             match reason {
                 Refusal::Unauthorized => {
@@ -741,6 +775,51 @@ mod tests {
                 "synthetic":true,"phase":"cancelled","total":6,"completed":5,
                 "passed":5,"failed":0,"errors":0,"cleanupComplete":true
             })
+        );
+    }
+    #[test]
+    fn uart_capture_status_has_one_field_and_exclusive_parameterless_schema() {
+        let scope = Scope::Active(GrantRoster::UartCapture);
+        let schemas = tools(scope);
+        let names = schemas
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "uart_capture_start",
+                "uart_capture_status",
+                "uart_capture_stop"
+            ]
+        );
+        assert!(request("uart_capture_start", &Map::new(), Scope::Preview).is_none());
+        assert!(
+            request(
+                "uart_capture_status",
+                &Map::new(),
+                Scope::Active(GrantRoster::FactoryOffline)
+            )
+            .is_none()
+        );
+        assert!(request("chart_summary", &Map::new(), scope).is_none());
+        assert!(
+            request(
+                "uart_capture_start",
+                json!({"path":"chosen-by-client"}).as_object().unwrap(),
+                scope
+            )
+            .is_none()
+        );
+        assert_eq!(
+            request("uart_capture_stop", &Map::new(), scope),
+            Some(RequestBody::UartCaptureStop)
+        );
+        assert_eq!(
+            output(ReplyBody::UartCapture(UartCaptureStatus::Draining))["structuredContent"],
+            json!({"status":"draining"})
         );
     }
     #[test]

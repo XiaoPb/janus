@@ -461,6 +461,52 @@ fn sealed_candidate_child() -> io::Result<()> {
             }
             return Ok(());
         }
+        if mode == "capture"
+            || mode == "capture-cross"
+            || mode == "chart-capture-cross"
+            || mode == "capture-bad-ack"
+        {
+            let roster = channel.receive_roster(deadline).await?;
+            assert_eq!(roster.is_uart_capture(), mode != "chart-capture-cross");
+            if mode != "capture" {
+                let body = match mode.to_str() {
+                    Some("capture-cross") => RequestBody::FactoryOfflineReport,
+                    Some("chart-capture-cross") => RequestBody::UartCaptureStart,
+                    _ => RequestBody::UartCaptureStop,
+                };
+                assert!(
+                    channel
+                        .round_trip(Request { id: 101, body }, deadline)
+                        .await
+                        .is_err()
+                );
+                return Ok(());
+            }
+            for (index, (body, status)) in [
+                (RequestBody::UartCaptureStatus, UartCaptureStatus::Idle),
+                (RequestBody::UartCaptureStart, UartCaptureStatus::Starting),
+                (RequestBody::UartCaptureStatus, UartCaptureStatus::Active),
+                (RequestBody::UartCaptureStop, UartCaptureStatus::Draining),
+                (RequestBody::UartCaptureStatus, UartCaptureStatus::Finished),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_eq!(
+                    channel
+                        .round_trip(
+                            Request {
+                                id: 101 + index as u32,
+                                body
+                            },
+                            deadline
+                        )
+                        .await?,
+                    ReplyBody::UartCapture(status)
+                );
+            }
+            return Ok(());
+        }
         if mode == "factory" || mode == "factory-cross" || mode == "chart-factory-cross" {
             let roster = channel.receive_roster(deadline).await?;
             assert_eq!(roster.is_factory(), mode != "chart-factory-cross");
@@ -564,6 +610,10 @@ fn sealed_candidate_requires_both_local_confirmations() -> io::Result<()> {
             "factory",
             "factory-cross",
             "chart-factory-cross",
+            "capture",
+            "capture-cross",
+            "chart-capture-cross",
+            "capture-bad-ack",
         ] {
             let now = Instant::now();
             let deadline = now + Duration::from_secs(3);
@@ -598,6 +648,59 @@ fn sealed_candidate_requires_both_local_confirmations() -> io::Result<()> {
             } else {
                 let mut channel = pending.confirm_locally(deadline).await?;
                 match mode {
+                    "capture" => {
+                        channel
+                            .publish_roster(GrantRoster::UartCapture, deadline)
+                            .await?;
+                        for (index, (body, status)) in [
+                            (RequestBody::UartCaptureStatus, UartCaptureStatus::Idle),
+                            (RequestBody::UartCaptureStart, UartCaptureStatus::Starting),
+                            (RequestBody::UartCaptureStatus, UartCaptureStatus::Active),
+                            (RequestBody::UartCaptureStop, UartCaptureStatus::Draining),
+                            (RequestBody::UartCaptureStatus, UartCaptureStatus::Finished),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            assert_eq!(
+                                channel.receive_request(deadline).await?,
+                                Request {
+                                    id: 101 + index as u32,
+                                    body
+                                }
+                            );
+                            channel
+                                .reply(ReplyBody::UartCapture(status), deadline)
+                                .await?;
+                        }
+                    }
+                    "capture-bad-ack" => {
+                        channel
+                            .publish_roster(GrantRoster::UartCapture, deadline)
+                            .await?;
+                        assert_eq!(
+                            channel.receive_request(deadline).await?.body,
+                            RequestBody::UartCaptureStop
+                        );
+                        assert!(
+                            channel
+                                .reply(ReplyBody::UartCapture(UartCaptureStatus::Active), deadline)
+                                .await
+                                .is_err()
+                        );
+                    }
+                    "capture-cross" => {
+                        channel
+                            .publish_roster(GrantRoster::UartCapture, deadline)
+                            .await?;
+                        assert!(channel.receive_request(deadline).await.is_err());
+                    }
+                    "chart-capture-cross" => {
+                        channel
+                            .publish_roster(ChartRoster::with_statistics(true), deadline)
+                            .await?;
+                        assert!(channel.receive_request(deadline).await.is_err());
+                    }
                     "factory" => {
                         channel
                             .publish_roster(GrantRoster::FactoryOffline, deadline)
