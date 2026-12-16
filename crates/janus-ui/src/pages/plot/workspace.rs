@@ -135,6 +135,37 @@ mod mcp_view {
         }
     }
 
+    #[cfg(windows)]
+    pub(super) fn private_fixture_view(target: Target) -> impl View {
+        struct ViewFixture {
+            target: Target,
+            doc: Document,
+        }
+        impl View for ViewFixture {
+            fn observe(&self, target: Target) -> Option<Summary> {
+                (target == self.target)
+                    .then(|| summary(&self.doc, target))
+                    .flatten()
+            }
+            fn pause(&mut self, target: Target, revision: u64) -> Result<Summary, Rejected> {
+                if target != self.target {
+                    return Err(Rejected::StaleTarget);
+                }
+                pause_exact(&mut self.doc, target, revision)
+            }
+        }
+        let mut doc = Document::build(Dataset {
+            axis: Axis::Regular { hz: 25. },
+            x: vec![0],
+            names: vec!["channel".into()],
+            values: vec![vec![Some(42.)]],
+            blank_cells: 0,
+            na_cells: 0,
+        });
+        doc.uart = true;
+        ViewFixture { target, doc }
+    }
+
     #[test]
     fn mcp_live_document_compare_and_set_detects_pause_resume_aba_without_changing_data() {
         let target = crate::mcp_live::tests::target(1, 2, 3);
@@ -810,6 +841,13 @@ impl PlotWorkspace {
             self.select_tab(next.or(self.live.as_ref().map(|_| LIVE_TAB)).unwrap_or(0));
         }
     }
+    #[cfg(all(test, windows))]
+    pub(crate) fn private_mcp_fixture_view(
+        target: crate::mcp_live::Target,
+    ) -> impl crate::mcp_live::View {
+        mcp_view::private_fixture_view(target)
+    }
+
     pub(crate) fn smoke_plot_state(&self, tab: usize) -> (bool, bool, bool) {
         let doc = self.document(tab).expect("smoke document");
         (doc.draft.is_some(), doc.linked, doc.paused)
