@@ -1611,6 +1611,7 @@ fn landing(
     k: &'static str,
     t: &Tokens,
     en: bool,
+    tcp_entry_grid: Option<Grid>,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
     let pick = |k: &'static str, n: usize, label: &str, disabled: bool, cx: &mut Cx<'_>| {
@@ -1692,6 +1693,21 @@ fn landing(
                   reset: Button,
                   action: Button,
                   notice: Option<Div>| {
+        if tcp_entry_grid.is_some() {
+            return details
+                .w_full()
+                .flex_none()
+                .children(notice)
+                .child(footer)
+                .child(
+                    line()
+                        .flex_shrink_0()
+                        .child(reset)
+                        .child(div().flex_1())
+                        .child(action),
+                )
+                .into_any_element();
+        }
         // The action row never scrolls with a tall editor or the discovery list.
         let root = root();
         let mut page = page;
@@ -1777,14 +1793,14 @@ fn landing(
         let details = card()
             .w(px(right.unwrap_or_else(|| grid.width())))
             .flex_shrink_0()
-            .child(
+            .children(tcp_entry_grid.is_none().then(|| {
                 heading(summary[en as usize], IconId::Settings)
                     .pb(px(space::SM))
                     .border_b_1()
-                    .border_color(rgb(t.line)),
-            );
+                    .border_color(rgb(t.line))
+            }));
         let (page, details, rows, footer, reset, action, notice) =
-            net.landing(ui, k, page, details, t, en, cx);
+            net.landing(ui, k, page, details, t, en, tcp_entry_grid, cx);
         return layout(page, details, rows, footer, reset, action, notice);
     }
     let mut bar = heading(list[en as usize], icon)
@@ -4142,6 +4158,10 @@ impl JanusApp {
                         "tcp",
                         &t,
                         self.language == Language::English,
+                        Some(network::tcp_entry_grid(
+                            self.devices_ui.workspace_width,
+                            self.visual_font_size(),
+                        )),
                         cx,
                     )
                 };
@@ -4205,7 +4225,7 @@ fn render_workspace_inner(
     if k == "mqtt" && ui.network.is_some() {
         return network::mqtt::landing(ui, &t, language == Language::English, cx);
     }
-    landing(ui, k, &t, language == Language::English, cx)
+    landing(ui, k, &t, language == Language::English, None, cx)
 }
 
 fn history_boundary(key: &str, line: usize, rows: usize) -> bool {

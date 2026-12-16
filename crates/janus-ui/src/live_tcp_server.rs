@@ -1,3 +1,4 @@
+use gpui_kit::{Modifiers, Role};
 use std::net::SocketAddr;
 
 pub(super) fn listener_address(host: &str, port: &str) -> Option<SocketAddr> {
@@ -36,6 +37,7 @@ pub(super) struct ServerUi {
     error: Option<&'static str>,
     rows: BTreeMap<u64, ListenerRow>,
     list: Option<Entity<ListState<ServerList>>>,
+    mode_focus: Option<[FocusHandle; 4]>,
 }
 
 impl ServerUi {
@@ -73,12 +75,22 @@ impl ServerUi {
         self.rfc_client
     }
     pub(super) fn ensure(&mut self, w: &mut Window, cx: &mut Cx<'_>) {
+        self.mode_focus
+            .get_or_insert_with(|| std::array::from_fn(|_| cx.focus_handle()));
         if self.list.is_none() {
             let app = cx.weak_entity();
             self.list = Some(cx.new(|cx| {
-                ListState::new(ServerList { app, rows: vec![] }, w, cx)
-                    .searchable(false)
-                    .selectable(false)
+                ListState::new(
+                    ServerList {
+                        app,
+                        rows: vec![],
+                        tokens: None,
+                    },
+                    w,
+                    cx,
+                )
+                .searchable(false)
+                .selectable(false)
             }));
         }
         if self.draft.is_none() {
@@ -207,6 +219,30 @@ impl JanusApp {
         }
         None
     }
+    fn select_tcp_entry_mode(&mut self, mode: usize, w: &mut Window, cx: &mut Cx<'_>) {
+        if self.route != Route::Tcp || self.devices_ui.active_tab("tcp").is_some() || self.searching
+        {
+            return;
+        }
+        let Some(net) = self
+            .devices_ui
+            .network
+            .as_mut()
+            .filter(|net| !net.busy.contains(&Route::Tcp))
+        else {
+            return;
+        };
+        let already_rfc_server = net.tcp_server.rfc_server;
+        net.tcp_server.select_mode(mode);
+        if mode == 3 && !already_rfc_server {
+            net.rfc_server.refresh(&self.service);
+        }
+        if let Some(handles) = &net.tcp_server.mode_focus {
+            handles[mode].focus(w, cx);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn render_tcp_entry(
         &self,
         t: Tokens,
@@ -217,61 +253,110 @@ impl JanusApp {
         let Some(net) = &self.devices_ui.network else {
             return client(cx);
         };
-        let mut modes = col()
-            .w(px(
-                (f32::from(self.visual_font_size()) * 9.5).clamp(148., 224.)
-            ))
+        let Some(handles) = net.tcp_server.mode_focus.as_ref() else {
+            return client(cx);
+        };
+        let busy = net.busy.contains(&Route::Tcp);
+        let selected = if net.tcp_server.rfc_server {
+            3
+        } else if net.tcp_server.rfc_client {
+            2
+        } else if net.tcp_server.server {
+            1
+        } else {
+            0
+        };
+        let mut modes = div()
+            .id("tcp-mode-navigation")
+            .flex()
+            .flex_col()
+            .w(px(mode_rail_width(self.visual_font_size())))
             .flex_shrink_0()
-            .gap(px(space::XS))
+            .gap(px(space::XXS))
             .pr(px(space::SM))
             .border_r_1()
-            .border_color(rgb(t.line));
-        for (mode, label) in [
-            (0, if en { "TCP client" } else { "客户端" }),
-            (1, if en { "TCP server" } else { "服务端" }),
-            (
-                2,
-                if en {
-                    "RFC 2217 Client"
-                } else {
-                    "RFC 2217 客户端"
-                },
-            ),
-            (
-                3,
-                if en {
-                    "RFC 2217 Server"
-                } else {
-                    "RFC 2217 服务端"
-                },
-            ),
-        ] {
-            modes = modes.child(
-                crate::ui::regular_button(Button::new(("tcp-mode", mode as usize)))
-                    .w_full()
-                    .label(label)
-                    .toggled(match mode {
-                        1 => net.tcp_server.server,
-                        2 => net.tcp_server.rfc_client,
-                        3 => net.tcp_server.rfc_server,
-                        _ => {
-                            !net.tcp_server.server
-                                && !net.tcp_server.rfc_client
-                                && !net.tcp_server.rfc_server
+            .border_color(rgb(t.line))
+            .role(Role::TabList);
+        for (mode, (zh, eng, icon)) in [
+            ("客户端", "TCP client", IconId::Connection),
+            ("服务端", "TCP server", IconId::Tcp),
+            ("RFC 2217 客户端", "RFC 2217 client", IconId::Terminal),
+            ("RFC 2217 服务端", "RFC 2217 server", IconId::Uart),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let label = if en { eng } else { zh };
+            let current = selected == mode;
+            let mut item = div()
+                .id(("tcp-mode", mode))
+                .role(Role::Tab)
+                .aria_selected(current)
+                .aria_label(label)
+                .track_focus(&handles[mode])
+                .tab_index(0)
+                .tab_stop(current)
+                .relative()
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .min_h(px(control::FORM))
+                .px(px(space::SM))
+                .gap(px(space::SM))
+                .rounded(crate::ui::design::corner::MD)
+                .focus_visible(move |s| s.bg(rgb(t.surface_hover)))
+                .on_key_down(JanusApp::window_listener(
+                    cx,
+                    move |app, ev: &KeyDownEvent, w, cx| {
+                        if ev.is_held || ev.keystroke.modifiers != Modifiers::default() {
+                            return;
                         }
-                    })
-                    .disabled(net.busy.contains(&Route::Tcp))
-                    .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
-                        if let Some(net) = &mut app.devices_ui.network {
-                            net.tcp_server.select_mode(mode);
-                            if mode == 3 {
-                                net.rfc_server.refresh(&app.service);
-                            }
-                            net.tcp_server.error = None;
-                            cx.notify();
-                        }
-                    })),
-            );
+                        let to = match ev.keystroke.key.as_str() {
+                            "up" => mode.saturating_sub(1),
+                            "down" => (mode + 1).min(3),
+                            "home" => 0,
+                            "end" => 3,
+                            "enter" | "space" => mode,
+                            _ => return,
+                        };
+                        app.select_tcp_entry_mode(to, w, cx);
+                        cx.stop_propagation();
+                    },
+                ))
+                .child(
+                    Icon::new(icon)
+                        .size(px(control::INLINE_ICON))
+                        .text_color(rgb(if current { t.accent } else { t.ink_muted }))
+                        .flex_shrink_0(),
+                )
+                .child(div().min_w_0().text_sm().child(label))
+                .tooltip(move |w, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(label).build(w, cx)
+                });
+            if !busy {
+                item = item
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(rgb(t.surface_hover)))
+                    .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
+                        app.select_tcp_entry_mode(mode, w, cx);
+                    }));
+            }
+            if current {
+                item = item
+                    .bg(rgb(t.surface_hover))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(space::XXS))
+                            .top(px(space::SM))
+                            .bottom(px(space::SM))
+                            .w(px(space::XXS))
+                            .rounded(crate::ui::design::corner::FULL)
+                            .bg(rgb(t.accent)),
+                    );
+            }
+            modes = modes.child(item);
         }
         let mut body = col().min_h_0().min_w_0().flex_1();
         if net.tcp_server.rfc_server || net.tcp_server.rfc_client {
@@ -289,22 +374,18 @@ impl JanusApp {
             let field = |label: &'static str, state: &Entity<InputState>| {
                 col()
                     .flex_1()
-                    .min_w(px(140.))
-                    .max_w_full()
-                    .child(text(label, t.ink))
+                    .min_w_0()
+                    .gap(px(space::INSET))
+                    .child(text(label, t.ink_muted))
                     .child(crate::ui::regular_input(state).aria_label(label))
             };
             body = body.child(
-                col()
-                    .gap(px(space::MD))
-                    .p(px(space::MD))
-                    .rounded(crate::ui::design::corner::LG)
-                    .bg(rgb(t.surface))
-                    .child(
-                        server_fields()
-                            .child(field(w("监听地址", "Bind address"), &d.host))
-                            .child(field(w("端口", "Port"), &d.port)),
-                    )
+                entry_card(t)
+                    .child(endpoint_fields(
+                        entry_grid(self.devices_ui.workspace_width, self.visual_font_size()),
+                        field(w("监听地址", "Bind address"), &d.host),
+                        field(w("端口", "Port"), &d.port),
+                    ))
                     .children(
                         listener_address(&d.host.read(cx).value(), "0")
                             .filter(|addr| !addr.ip().is_loopback())
@@ -447,21 +528,15 @@ impl JanusApp {
                 t.ink,
             ));
         if count == 0 {
-            return card.child(text(
-                if en {
-                    "No connections or servers"
-                } else {
-                    "没有连接或服务端"
-                },
-                t.ink_muted,
-            ));
+            return card;
         }
         let Some(list) = net.tcp_server.list.as_ref() else {
             return card;
         };
-        if list.read(cx).delegate().rows != rows {
+        if list.read(cx).delegate().rows != rows || list.read(cx).delegate().tokens != Some(t) {
             list.update(cx, move |state, cx| {
                 state.delegate_mut().rows = rows;
+                state.delegate_mut().tokens = Some(t);
                 cx.notify();
             });
         }
@@ -478,6 +553,35 @@ pub(super) fn stop_error(failed: bool, en: bool) -> &'static str {
         (true, true) => " · Stop failed",
         (true, false) => " · 停止失败",
         _ => "",
+    }
+}
+
+pub(super) fn mode_rail_width(font: u8) -> f32 {
+    (f32::from(font) * 9.5).clamp(148., 224.)
+}
+
+pub(crate) fn entry_grid(width: f32, font: u8) -> Grid {
+    form_grid(width - mode_rail_width(font) - 3. * space::MD)
+}
+
+pub(super) fn entry_card(t: Tokens) -> Div {
+    col()
+        .min_w_0()
+        .border_1()
+        .border_color(rgb(t.line))
+        .bg(rgb(t.surface))
+        .rounded(crate::ui::design::corner::LG)
+        .gap(px(space::FORM_GAP))
+        .p(px(space::LG))
+}
+
+pub(super) fn endpoint_fields(grid: Grid, host: Div, port: Div) -> Div {
+    let row = div().flex().gap(px(grid.gutter())).w_full().flex_shrink_0();
+    if let Some(width) = endpoint_width(grid) {
+        row.child(host.flex_1())
+            .child(port.flex_none().w(px(width)))
+    } else {
+        row.flex_col().child(host.w_full()).child(port.w_full())
     }
 }
 
@@ -525,6 +629,7 @@ pub(super) struct ServerItem {
 struct ServerList {
     app: gpui_kit::WeakEntity<JanusApp>,
     rows: Vec<ServerItem>,
+    tokens: Option<Tokens>,
 }
 
 impl ListDelegate for ServerList {
@@ -549,6 +654,12 @@ impl ListDelegate for ServerList {
         _: &mut Context<ListState<Self>>,
     ) -> Option<ListItem> {
         let row = self.rows.get(ix.row)?;
+        let t = self.tokens?;
+        let icon = match row.id {
+            ServerId::Tcp(_) => IconId::Tcp,
+            ServerId::Rfc(_) => IconId::Uart,
+            ServerId::Client(_) => IconId::Connection,
+        };
         let app = self.app.clone();
         let id = row.id;
         let was_stopped = row.stopped;
@@ -585,6 +696,8 @@ impl ListDelegate for ServerList {
         Some(
             ListItem::new(stable_id)
                 .h(px(SERVER_ROW_HEIGHT))
+                .px_0()
+                .py(px(space::XXS))
                 .accessibility_label(format!("{} {}", row.name, row.detail))
                 .child(
                     div()
@@ -592,6 +705,18 @@ impl ListDelegate for ServerList {
                         .items_center()
                         .w_full()
                         .gap(px(space::SM))
+                        .px(px(space::SM))
+                        .py(px(space::XS))
+                        .border_1()
+                        .border_color(rgb(t.line))
+                        .rounded(crate::ui::design::corner::LG)
+                        .bg(rgb(t.background))
+                        .child(
+                            Icon::new(icon)
+                                .size(px(control::INLINE_ICON))
+                                .text_color(rgb(t.ink_muted))
+                                .flex_shrink_0(),
+                        )
                         .child(
                             col()
                                 .flex_1()
@@ -710,4 +835,12 @@ fn stopped_rows_are_bounded_without_pruning_active_servers() {
     assert_eq!(rows.values().filter(|&&stopped| stopped).count(), 4);
     assert_eq!(rows.values().filter(|&&stopped| !stopped).count(), 15);
     assert!(!rows.contains_key(&0));
+}
+
+#[test]
+fn tcp_entry_endpoint_grid_uses_right_pane_not_workspace_width() {
+    let wide = entry_grid(800., 14);
+    assert_eq!(wide.width(), 582.);
+    assert_eq!(endpoint_width(wide), Some(wide.span(3)));
+    assert_eq!(endpoint_width(entry_grid(500., 24)), None);
 }

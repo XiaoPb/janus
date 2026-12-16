@@ -70,9 +70,9 @@ pub(super) fn form(app: &JanusApp, t: Tokens, server: bool, cx: &mut Cx<'_>) -> 
     let field = |name: &'static str, input: &Entity<InputState>| {
         col()
             .flex_1()
-            .min_w(px(140.))
-            .max_w_full()
-            .child(text(name, t.ink))
+            .min_w_0()
+            .gap(px(space::INSET))
+            .child(text(name, t.ink_muted))
             .child(crate::ui::regular_input(input).aria_label(name))
     };
     let pick =
@@ -110,23 +110,19 @@ pub(super) fn form(app: &JanusApp, t: Tokens, server: bool, cx: &mut Cx<'_>) -> 
         };
     let digits =
         |values: std::ops::RangeInclusive<usize>| values.map(|v| (v, v.to_string())).collect();
-    col()
-        .p(px(space::MD))
-        .gap(px(space::MD))
-        .rounded(crate::ui::design::corner::LG)
-        .bg(rgb(t.surface))
-        .child(
-            super::tcp_server::server_fields()
-                .child(field(
-                    if server {
-                        l("监听地址", "Bind address")
-                    } else {
-                        l("主机", "Host")
-                    },
-                    &d.host,
-                ))
-                .child(field(l("端口", "Port"), &d.port)),
-        )
+    super::tcp_server::entry_card(t)
+        .child(super::tcp_server::endpoint_fields(
+            super::tcp_server::entry_grid(app.devices_ui.workspace_width, app.visual_font_size()),
+            field(
+                if server {
+                    l("监听地址", "Bind address")
+                } else {
+                    l("主机", "Host")
+                },
+                &d.host,
+            ),
+            field(l("端口", "Port"), &d.port),
+        ))
         .child(
             super::tcp_server::server_fields()
                 .child(field(l("波特率", "Baud rate"), &d.baud))

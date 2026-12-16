@@ -12,6 +12,7 @@ use super::*;
 use crate::{Direction, Route};
 use janus_services::{Control, NetworkTarget, ScanDevice, SendRequest, SessionKey, TransportEvent};
 use std::collections::{HashMap, HashSet};
+pub(super) use tcp_server::entry_grid as tcp_entry_grid;
 
 const BLE_SCAN_INPUT_WIDTH: f32 = 92.;
 static BLE_SCAN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1712,6 +1713,7 @@ impl Network {
         mut details: Div,
         t: &Tokens,
         en: bool,
+        tcp_entry_grid: Option<Grid>,
         cx: &mut Cx<'_>,
     ) -> (Div, Div, Div, Div, Button, Button, Option<Div>) {
         let w = |cn: &'static str, eng: &'static str| if en { eng } else { cn };
@@ -1859,7 +1861,8 @@ impl Network {
                 let rows: &[usize] = if k == "mqtt" { &[2, 1, 1] } else { &[2] };
                 details = e.parameter_rows(
                     details,
-                    form_grid(panel_grid(ui.workspace_width, k).width()),
+                    tcp_entry_grid
+                        .unwrap_or_else(|| form_grid(panel_grid(ui.workspace_width, k).width())),
                     rows,
                     busy,
                     en,
