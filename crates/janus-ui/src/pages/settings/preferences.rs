@@ -664,8 +664,13 @@ mod tests {
             (v.header, v.skip, v.stats, v.linked, v.window),
             (true, 0, true, true, 10)
         );
+        let path = if cfg!(windows) {
+            "D:/logs"
+        } else {
+            "/tmp/logs"
+        };
         p.draft.size = 20;
-        p.draft.path = "D:/logs".into();
+        p.draft.path = path.into();
         p.apply(&mut MemoryOnly).unwrap();
         assert_eq!(p.applied.path, janus_services::SettingsStore::DATA_ALIAS);
         p.reset();
@@ -673,11 +678,12 @@ mod tests {
         assert_eq!(p.applied.size, 20);
         p.discard();
         assert_eq!(p.draft.size, 20);
-        assert_eq!(p.draft.path, "D:/logs");
+        assert_eq!(p.draft.path, path);
         p.section = Storage;
         let active = p.applied.clone();
         p.apply(&mut MemoryOnly).unwrap();
-        assert_ne!(active.path, p.applied.path);
+        assert_eq!(active.path, janus_services::SettingsStore::DATA_ALIAS);
+        assert_eq!(p.applied.path, path);
         assert!(!p.dirty(Storage));
     }
     #[test]
