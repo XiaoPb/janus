@@ -1628,7 +1628,25 @@ fn confirmed_filter(v: &View) -> Option<&str> {
         .as_deref()
         .filter(|filter| v.snapshot.subscriptions.iter().any(|topic| topic == filter))
 }
+// Keep the subscribed identity intact for the list, selection and UNSUBSCRIBE.
+fn shared_topic_pattern(filter: &str) -> Option<&str> {
+    let (group, pattern) = filter.strip_prefix("$share/")?.split_once('/')?;
+    (!group.is_empty()
+        && !group.contains(['+', '#'])
+        && !pattern.is_empty()
+        && janus_services::mqtt::valid_filter(filter))
+    .then_some(pattern)
+}
+
 fn filter_matches_topic(filter: &str, topic: &str) -> bool {
+    let filter = if filter.starts_with("$share/") {
+        let Some(pattern) = shared_topic_pattern(filter) else {
+            return false;
+        };
+        pattern
+    } else {
+        filter
+    };
     if topic.starts_with('$') && (filter.starts_with('+') || filter.starts_with('#')) {
         return false;
     }
@@ -1654,6 +1672,33 @@ fn mqtt_wildcard_rows_match_actual_topics_without_matching_system_root() {
     assert!(!filter_matches_topic("#", "$SYS/status"));
     assert!(!filter_matches_topic("sensors/+", "sensors"));
     assert!(!filter_matches_topic("sensors/+", "sensors/a/x"));
+}
+
+#[test]
+fn mqtt_shared_filters_match_actual_topic_levels_and_keep_system_rules() {
+    assert!(filter_matches_topic(
+        "$share/group/plant/+/temp",
+        "plant/1/temp"
+    ));
+    assert!(filter_matches_topic(
+        "$share/group/plant/1/temp",
+        "plant/1/temp"
+    ));
+    assert!(!filter_matches_topic(
+        "$share/group/plant/+/temp",
+        "plant/1/humidity"
+    ));
+    assert!(filter_matches_topic("$share/group/$SYS/#", "$SYS/status"));
+    assert!(!filter_matches_topic("$share/group/#", "$SYS/status"));
+    assert!(!filter_matches_topic(
+        "$share/group/+/status",
+        "$SYS/status"
+    ));
+    assert!(!filter_matches_topic("$share//plant/#", "plant/1"));
+    assert!(!filter_matches_topic("$share/group/", "plant/1"));
+    assert!(!filter_matches_topic("$share/g/plant/#/invalid", "plant/1"));
+    assert!(!filter_matches_topic("$share/g/plant/#/bad\0", "plant/1"));
+    assert!(!filter_matches_topic("$share/g\0/plant/#", "plant/1"));
 }
 
 fn matches(m: &MqttMessage, v: &View, q: &str, encoding: TerminalEncoding) -> bool {

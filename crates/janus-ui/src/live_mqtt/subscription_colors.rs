@@ -42,7 +42,7 @@ impl Choice {
 pub(super) struct SubscriptionColors {
     choices: HashMap<String, Choice>,
     // Sorted only when active filters change, not for each incoming message.
-    wildcards: Vec<String>,
+    patterns: Vec<String>,
     hasher: RandomState,
     ordinal: u64,
 }
@@ -63,14 +63,20 @@ impl SubscriptionColors {
             changed = true;
         }
         if changed {
-            self.wildcards = self
+            self.patterns = self
                 .choices
                 .keys()
-                .filter(|name| name.contains(['+', '#']))
+                .filter(|name| {
+                    name.contains(['+', '#']) || super::shared_topic_pattern(name).is_some()
+                })
                 .cloned()
                 .collect();
-            self.wildcards
-                .sort_by(|a, b| specificity(b).cmp(&specificity(a)).then_with(|| a.cmp(b)));
+            self.patterns.sort_by(|a, b| {
+                specificity(b)
+                    .cmp(&specificity(a))
+                    .then_with(|| a.starts_with("$share/").cmp(&b.starts_with("$share/")))
+                    .then_with(|| a.cmp(b))
+            });
         }
     }
 
@@ -116,19 +122,24 @@ impl SubscriptionColors {
         if direction != Direction::Rx {
             return None;
         }
-        self.color(topic, dark).or_else(|| {
-            let filter = self
-                .wildcards
-                .iter()
-                .find(|name| super::filter_matches_topic(name, topic))?;
-            self.color(filter, dark)
-        })
+        if !topic.starts_with("$share/")
+            && let Some(color) = self.color(topic, dark)
+        {
+            return Some(color);
+        }
+        let filter = self
+            .patterns
+            .iter()
+            .find(|name| super::filter_matches_topic(name, topic))?;
+        self.color(filter, dark)
     }
 }
 
 // More literal levels, then a bounded filter, then more constrained depth.
-// Incomparable matches with equal score use the exact filter text as a tie key.
+// Do not count the shared prefix or group as additional literal levels.
+// Equal scores prefer ordinary filters, then use the full key as a stable tie-break.
 fn specificity(filter: &str) -> (usize, bool, usize, Reverse<usize>) {
+    let filter = super::shared_topic_pattern(filter).unwrap_or(filter);
     let mut literals = 0;
     let mut singles = 0;
     let mut bounded = true;
@@ -145,6 +156,49 @@ fn specificity(filter: &str) -> (usize, bool, usize, Reverse<usize>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_colors_keep_distinct_groups_and_use_inner_specificity() {
+        let exact_a = "$share/alpha/plant/1/temp";
+        let exact_z = "$share/zulu/plant/1/temp";
+        let wildcard = "$share/group-with-a-long-name/plant/+/temp";
+        let ordinary = "plant/1/temp";
+        let system = "$share/alpha/$SYS/#";
+        let match_all = "$share/alpha/#";
+        let names = |filters: &[&str]| filters.iter().map(|key| (*key).into()).collect::<Vec<_>>();
+        let mut colors = SubscriptionColors::default();
+        colors.sync(&names(&[
+            wildcard, exact_z, exact_a, ordinary, system, match_all,
+        ]));
+        for (filter, color) in [
+            (ordinary, 1),
+            (exact_a, 2),
+            (exact_z, 3),
+            (wildcard, 4),
+            (system, 5),
+        ] {
+            assert!(colors.set(filter, Choice::Custom(color)));
+        }
+        assert_eq!(colors.topic_color(ordinary, Direction::Rx, false), Some(1));
+        colors.sync(&names(&[wildcard, exact_z, exact_a, system, match_all]));
+        assert_eq!(colors.topic_color(ordinary, Direction::Rx, false), Some(2));
+        colors.sync(&names(&[wildcard, exact_z, system, match_all]));
+        assert!(colors.choice(exact_a).is_none());
+        assert_eq!(colors.topic_color(ordinary, Direction::Rx, false), Some(3));
+        assert_eq!(
+            colors.topic_color("plant/9/temp", Direction::Rx, false),
+            Some(4)
+        );
+        assert_eq!(
+            colors.topic_color("$SYS/status", Direction::Rx, false),
+            Some(5)
+        );
+        assert_eq!(
+            colors.topic_color("$OTHER/status", Direction::Rx, false),
+            None
+        );
+        assert_eq!(colors.topic_color(ordinary, Direction::Tx, false), None);
+    }
 
     #[test]
     fn random_first_cycle_unique_stable_and_reuses_after_exhaustion() {
