@@ -531,7 +531,7 @@ pub(super) fn directory(
 const DEVICE_GATEWAY: usize = CATALOG.len();
 fn directory_order(device: bool, hardware: bool) -> &'static [usize] {
     if hardware {
-        &[0, 1, 2, 3, 4, 7, 10, 12]
+        &[7, 12, 10, 0, 1, 2, 3, 4]
     } else if device {
         &[7, 10, 8, 9, 5, 11, 6]
     } else {
@@ -542,12 +542,42 @@ fn directory_order(device: bool, hardware: bool) -> &'static [usize] {
 mod layout_tests {
     use super::{catalog_columns, directory_order, job_columns};
     #[test]
+    fn hardware_toolbox_default_matches_reference_row_major() {
+        use super::{CATALOG, CatalogLevel, ordered_indices, stable_id};
+        let keys = |saved: &[String]| {
+            ordered_indices(CatalogLevel::Hardware, saved)
+                .into_iter()
+                .map(|i| stable_id(CATALOG[i].0))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            keys(&[]),
+            [
+                "smp-ota",
+                "automation",
+                "goodix-ota",
+                "hex",
+                "crc",
+                "rate",
+                "timer",
+                "codec"
+            ]
+        );
+        assert_eq!(
+            &keys(&["timer".into(), "crc".into(), "hex".into()])[..3],
+            &["timer", "crc", "hex"]
+        );
+    }
+
+    #[test]
     fn tool_order_uses_stable_ids_and_keeps_catalog_boundaries() {
         use super::{CatalogLevel, ordered_indices, reordered_ids};
         let original = vec![
             "timer".into(),
             "retired".into(),
             "timer".into(),
+            "hex".into(),
+            "crc".into(),
             "queue".into(),
         ];
         let main = CatalogLevel::Hardware;
@@ -586,7 +616,7 @@ mod layout_tests {
     }
     #[test]
     fn device_demos_are_only_available_in_mock_mode() {
-        assert_eq!(directory_order(false, true), &[0, 1, 2, 3, 4, 7, 10, 12]);
+        assert_eq!(directory_order(false, true), &[7, 12, 10, 0, 1, 2, 3, 4]);
         assert_eq!(directory_order(true, true), directory_order(false, true));
         assert!(directory_order(false, false).contains(&super::CATALOG.len()));
         assert!(directory_order(true, false).contains(&7));
