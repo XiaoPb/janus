@@ -1920,6 +1920,8 @@ impl Network {
             page = page.child(
                 line()
                     .flex_shrink_0()
+                    .w_full()
+                    .justify_end()
                     .child(if self.scan.busy {
                         div()
                             .w(px(BLE_SCAN_INPUT_WIDTH))
