@@ -8,6 +8,8 @@ use std::time::Duration;
 
 const API: &str = "https://api.github.com/repos/XiaoPb/janus/releases?per_page=100";
 const TAG_ROOT: &str = "https://github.com/XiaoPb/janus/releases/tag/";
+const ASSET_ROOT: &str = "https://github.com/XiaoPb/janus/releases/download/";
+const MAX_ASSET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -92,11 +94,127 @@ fn validate_status(status: u16) -> Result<(), FeedError> {
 }
 
 #[derive(Deserialize)]
-struct Release {
+struct Release<A> {
     tag_name: String,
     html_url: String,
     draft: bool,
     prerelease: bool,
+    assets: Option<A>,
+}
+
+/// Explicit supported targets; Linux is the packaged Ubuntu 24.04 target,
+/// not a compatibility inference made from the current kernel or CPU.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PackageTarget {
+    WindowsX64,
+    MacAppleSilicon,
+    Ubuntu2404X64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PackageForm {
+    Portable,
+    Installer,
+}
+
+type PackageMatrixRow = (
+    PackageTarget,
+    &'static str,
+    [(PackageForm, &'static str); 2],
+);
+const PACKAGE_MATRIX: [PackageMatrixRow; 3] = [
+    (
+        PackageTarget::WindowsX64,
+        "windows-x86_64",
+        [
+            (PackageForm::Portable, "-portable.zip"),
+            (PackageForm::Installer, "-setup.exe"),
+        ],
+    ),
+    (
+        PackageTarget::MacAppleSilicon,
+        "macos-aarch64",
+        [
+            (PackageForm::Portable, "-portable.zip"),
+            (PackageForm::Installer, ".pkg"),
+        ],
+    ),
+    (
+        PackageTarget::Ubuntu2404X64,
+        "linux-x86_64",
+        [
+            (PackageForm::Portable, "-portable.tar.gz"),
+            (PackageForm::Installer, ".deb"),
+        ],
+    ),
+];
+
+/// GitHub metadata only, not a publisher signature or verified package.
+#[derive(Debug, Eq, PartialEq)]
+struct AdvertisedPackage {
+    id: u64,
+    name: String,
+    url: String,
+    bytes: u64,
+    sha256: String,
+}
+
+fn advertised_package(
+    release: &Release<serde_json::Value>,
+    version: &Version,
+    target: PackageTarget,
+    form: PackageForm,
+) -> Option<AdvertisedPackage> {
+    let (_, platform, forms) = PACKAGE_MATRIX.iter().find(|row| row.0 == target)?;
+    let (_, suffix) = forms.iter().find(|row| row.0 == form)?;
+    // Follow the packaging version grammar and exact canonical tag.
+    if !version.build.is_empty() || release.tag_name != format!("v{version}") {
+        return None;
+    }
+    let name = format!("janus-{version}-{platform}{suffix}");
+    let url = format!("{ASSET_ROOT}{}/{name}", release.tag_name);
+    let assets = release
+        .assets
+        .as_ref()?
+        .as_array()
+        .filter(|assets| assets.len() <= 32)?;
+    let mut own = assets
+        .iter()
+        .filter(|row| row["name"].as_str() == Some(&name));
+    let row = own.next()?;
+    let id = row["id"].as_u64().filter(|id| *id > 0)?;
+    if own.next().is_some()
+        || row["state"].as_str() != Some("uploaded")
+        || row["browser_download_url"].as_str() != Some(&url)
+        || assets
+            .iter()
+            .filter(|candidate| {
+                candidate["id"].as_u64() == Some(id)
+                    || candidate["browser_download_url"].as_str() == Some(&url)
+            })
+            .count()
+            != 1
+    {
+        return None;
+    }
+    let bytes = row["size"]
+        .as_u64()
+        .filter(|n| (1..=MAX_ASSET_BYTES).contains(n))?;
+    let digest = row["digest"].as_str()?.strip_prefix("sha256:")?;
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    Some(AdvertisedPackage {
+        id,
+        name,
+        url,
+        bytes,
+        sha256: digest.to_owned(),
+    })
 }
 
 fn marker(pre: &str, name: &str) -> bool {
@@ -118,12 +236,55 @@ fn accepts(channel: Channel, version: &Version, prerelease: bool) -> bool {
 }
 
 fn select(body: &[u8], channel: Channel, installed: &str) -> Result<Check, FeedError> {
+    // Existing update discovery intentionally remains metadata-only.
+    select_with_package(body, channel, installed, None).map(|(check, _)| check)
+}
+
+fn select_with_package(
+    body: &[u8],
+    channel: Channel,
+    installed: &str,
+    package: Option<(PackageTarget, PackageForm)>,
+) -> Result<(Check, Option<AdvertisedPackage>), FeedError> {
+    match package {
+        Some((target, form)) => select_entries(
+            body,
+            channel,
+            installed,
+            Some(|release: &Release<serde_json::Value>, version: &Version| {
+                advertised_package(release, version, target, form)
+            }),
+        ),
+        None => select_entries::<serde::de::IgnoredAny>(
+            body,
+            channel,
+            installed,
+            None::<fn(&Release<serde::de::IgnoredAny>, &Version) -> Option<AdvertisedPackage>>,
+        ),
+    }
+}
+
+fn select_entries<A: serde::de::DeserializeOwned>(
+    body: &[u8],
+    channel: Channel,
+    installed: &str,
+    package: Option<impl FnOnce(&Release<A>, &Version) -> Option<AdvertisedPackage>>,
+) -> Result<(Check, Option<AdvertisedPackage>), FeedError> {
     let current = Version::parse(installed).map_err(|_| FeedError::Invalid)?;
-    let entries: Vec<Release> = serde_json::from_slice(body).map_err(|_| FeedError::Invalid)?;
+    let entries: Vec<Release<A>> = serde_json::from_slice(body).map_err(|_| FeedError::Invalid)?;
     if entries.len() > 100 {
         return Err(FeedError::TooLarge);
     }
-    let mut best: Option<(Version, Release)> = None;
+    let mut best: Option<(Version, Release<A>)> = None;
+    let mut seen_tags = std::collections::HashSet::new();
+    let mut ambiguous_tags = std::collections::HashSet::new();
+    if package.is_some() {
+        for release in &entries {
+            if !seen_tags.insert(release.tag_name.clone()) {
+                ambiguous_tags.insert(release.tag_name.clone());
+            }
+        }
+    }
     for release in entries {
         if release.draft {
             continue;
@@ -150,18 +311,26 @@ fn select(body: &[u8], channel: Channel, installed: &str) -> Result<Check, FeedE
         }
     }
     match best {
-        None => Ok(Check::Empty),
-        Some((v, r)) if v.cmp_precedence(&current).is_gt() => Ok(Check::Available {
-            tag: r.tag_name,
-            url: r.html_url,
-        }),
-        _ => Ok(Check::Current),
+        None => Ok((Check::Empty, None)),
+        Some((v, r)) if v.cmp_precedence(&current).is_gt() => {
+            let asset = package
+                .filter(|_| !ambiguous_tags.contains(&r.tag_name))
+                .and_then(|lookup| lookup(&r, &v));
+            Ok((
+                Check::Available {
+                    tag: r.tag_name,
+                    url: r.html_url,
+                },
+                asset,
+            ))
+        }
+        _ => Ok((Check::Current, None)),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Channel, Check, FeedError, TAG_ROOT, check, select, validate_status};
+    use super::*;
     use serde_json::{Value, json};
 
     fn item(tag: &str) -> Value {
@@ -245,6 +414,174 @@ mod tests {
             run(vec![item("v1.0.0"); 101], Channel::Stable),
             Err(FeedError::TooLarge)
         );
+    }
+
+    fn asset(tag: &str, name: &str, id: u64) -> Value {
+        json!({
+            "name":name, "state":"uploaded", "size":8192, "id":id,
+            "digest":format!("sha256:{}", "ab".repeat(32)),
+            "browser_download_url":format!("{ASSET_ROOT}{tag}/{name}"),
+        })
+    }
+
+    fn package(
+        items: Vec<Value>,
+        ch: Channel,
+        t: PackageTarget,
+        f: PackageForm,
+    ) -> (Check, Option<AdvertisedPackage>) {
+        select_with_package(
+            &serde_json::to_vec(&items).unwrap(),
+            ch,
+            "1.0.0",
+            Some((t, f)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn discovers_only_exact_platform_and_install_form() {
+        use PackageForm::{Installer, Portable};
+        use PackageTarget::*;
+        for (t, f, suffix) in [
+            (WindowsX64, Portable, "windows-x86_64-portable.zip"),
+            (WindowsX64, Installer, "windows-x86_64-setup.exe"),
+            (MacAppleSilicon, Portable, "macos-aarch64-portable.zip"),
+            (MacAppleSilicon, Installer, "macos-aarch64.pkg"),
+            (Ubuntu2404X64, Portable, "linux-x86_64-portable.tar.gz"),
+            (Ubuntu2404X64, Installer, "linux-x86_64.deb"),
+        ] {
+            let mut release = item("v1.1.0");
+            let name = format!("janus-1.1.0-{suffix}");
+            release["assets"] = json!([asset("v1.1.0", &name, 7), asset("v1.1.0", "unrelated", 8)]);
+            let (update, discovered) = package(vec![release], Channel::Stable, t, f);
+            assert!(matches!(update, Check::Available { .. }));
+            assert_eq!(
+                discovered,
+                Some(AdvertisedPackage {
+                    id: 7,
+                    url: format!("{ASSET_ROOT}v1.1.0/{name}"),
+                    name,
+                    bytes: 8192,
+                    sha256: "ab".repeat(32),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn asset_failures_leave_metadata_link_and_do_not_fallback() {
+        let good = asset("v1.2.0", "janus-1.2.0-windows-x86_64-setup.exe", 7);
+        let mut changes = Vec::new();
+        for (key, value) in [
+            ("state", json!("open")),
+            ("size", json!(0)),
+            ("size", json!(MAX_ASSET_BYTES + 1)),
+            ("digest", json!(null)),
+            ("digest", json!("sha256:abc")),
+            (
+                "digest",
+                json!(format!("sha256:{}", "ab".repeat(31) + "zz")),
+            ),
+            (
+                "browser_download_url",
+                json!("https://example.invalid/v1.2.0"),
+            ),
+            (
+                "browser_download_url",
+                json!(format!(
+                    "{ASSET_ROOT}v1.1.0/janus-1.2.0-windows-x86_64-setup.exe"
+                )),
+            ),
+            ("name", json!("janus-1.2.0-windows-aarch64-setup.exe")),
+        ] {
+            let mut invalid = good.clone();
+            invalid[key] = value;
+            changes.push(json!([invalid]));
+        }
+        let mut duplicate_url = good.clone();
+        duplicate_url["name"] = json!("other");
+        duplicate_url["id"] = json!(8);
+        changes.extend([
+            json!(null),
+            json!({}),
+            json!([]),
+            json!([good.clone(), good.clone()]),
+            json!([good, duplicate_url]),
+        ]);
+        let mut previous = item("v1.1.0");
+        previous["assets"] = json!([asset("v1.1.0", "janus-1.1.0-windows-x86_64-setup.exe", 3)]);
+        for assets in changes {
+            let mut release = item("v1.2.0");
+            release["assets"] = assets;
+            let (check, p) = package(
+                vec![release, previous.clone()],
+                Channel::Stable,
+                PackageTarget::WindowsX64,
+                PackageForm::Installer,
+            );
+            assert_eq!(
+                check,
+                Check::Available {
+                    tag: "v1.2.0".into(),
+                    url: format!("{TAG_ROOT}v1.2.0")
+                }
+            );
+            assert_eq!(p, None);
+        }
+    }
+
+    #[test]
+    fn package_cannot_cross_channel_version_or_tag() {
+        let mut stable = item("v1.1.0");
+        stable["assets"] = json!([asset(
+            "v1.1.0",
+            "janus-1.1.0-windows-x86_64-portable.zip",
+            3
+        )]);
+        let mut nightly = item("v1.2.0-nightly.1");
+        nightly["assets"] = json!([asset(
+            "v1.2.0-nightly.1",
+            "janus-1.2.0-nightly.1-windows-x86_64-portable.zip",
+            5
+        )]);
+        let get = |entries, ch| {
+            package(
+                entries,
+                ch,
+                PackageTarget::WindowsX64,
+                PackageForm::Portable,
+            )
+        };
+        assert_eq!(
+            get(vec![stable.clone(), nightly.clone()], Channel::Stable)
+                .1
+                .unwrap()
+                .name,
+            "janus-1.1.0-windows-x86_64-portable.zip"
+        );
+        assert_eq!(
+            get(vec![stable, nightly], Channel::Nightly).1.unwrap().name,
+            "janus-1.2.0-nightly.1-windows-x86_64-portable.zip"
+        );
+        let mut identical = item("v1.2.0");
+        identical["assets"] = json!([asset(
+            "v1.2.0",
+            "janus-1.2.0-windows-x86_64-portable.zip",
+            3
+        )]);
+        assert!(
+            get(vec![identical.clone(), identical], Channel::Stable)
+                .1
+                .is_none()
+        );
+        let mut wrong = item("V1.2.0");
+        wrong["assets"] = json!([asset(
+            "V1.2.0",
+            "janus-1.2.0-windows-x86_64-portable.zip",
+            3
+        )]);
+        assert!(get(vec![wrong], Channel::Stable).1.is_none());
     }
 
     #[test]
