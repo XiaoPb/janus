@@ -29,6 +29,7 @@ pub enum RequestBody {
     UartCaptureStatus,
     UartCaptureStop,
     GhRpcRequestLinkStatus,
+    UartRequestClose,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +116,7 @@ pub enum GrantRoster {
     FactoryOffline,
     UartCapture,
     GhRpcLinkStatus,
+    UartIdleClose,
 }
 impl From<ChartRoster> for GrantRoster {
     fn from(value: ChartRoster) -> Self {
@@ -134,6 +136,9 @@ impl GrantRoster {
     pub const fn is_gh_rpc_link_status(self) -> bool {
         matches!(self, Self::GhRpcLinkStatus)
     }
+    pub const fn is_uart_idle_close(self) -> bool {
+        matches!(self, Self::UartIdleClose)
+    }
     pub const fn allows(self, body: RequestBody) -> bool {
         match (self, body) {
             (Self::Chart(_), RequestBody::ChartSummary | RequestBody::ChartPause { .. }) => true,
@@ -151,7 +156,8 @@ impl GrantRoster {
                 | RequestBody::UartCaptureStatus
                 | RequestBody::UartCaptureStop,
             ) => true,
-            (Self::GhRpcLinkStatus, RequestBody::GhRpcRequestLinkStatus) => true,
+            (Self::GhRpcLinkStatus, RequestBody::GhRpcRequestLinkStatus)
+            | (Self::UartIdleClose, RequestBody::UartRequestClose) => true,
             _ => false,
         }
     }
@@ -163,6 +169,7 @@ impl GrantRoster {
             Self::FactoryOffline => 2,
             Self::UartCapture => 4,
             Self::GhRpcLinkStatus => 5,
+            Self::UartIdleClose => 6,
         }
     }
 
@@ -173,6 +180,7 @@ impl GrantRoster {
             2 => Some(Self::FactoryOffline),
             4 => Some(Self::UartCapture),
             5 => Some(Self::GhRpcLinkStatus),
+            6 => Some(Self::UartIdleClose),
             _ => None,
         }
     }
@@ -322,6 +330,8 @@ pub enum ReplyBody {
     FactoryOffline(FactoryOfflineStatus),
     UartCapture(UartCaptureStatus),
     GhRpcLinkStatusQueued,
+    /// The exact transport accepted a close request, not shut down yet.
+    CloseRequested,
     Refused(Refusal),
 }
 
@@ -337,7 +347,7 @@ fn invalid() -> io::Error {
 
 fn body_len(kind: u8) -> Option<usize> {
     match kind {
-        1 | 3..=11 | 0x87 => Some(0),
+        1 | 3..=12 | 0x87 | 0x88 => Some(0),
         2 => Some(8),
         0x81 | 0x82 => Some(10),
         0x83 => Some(1),
@@ -411,6 +421,7 @@ pub fn read_request(input: &mut impl Read) -> io::Result<Option<Request>> {
             9 => RequestBody::UartCaptureStatus,
             10 => RequestBody::UartCaptureStop,
             11 => RequestBody::GhRpcRequestLinkStatus,
+            12 => RequestBody::UartRequestClose,
             _ => RequestBody::ChartPause {
                 expected_revision: u64::from_le_bytes(frame.body[..8].try_into().unwrap()),
             },
@@ -430,6 +441,7 @@ pub fn write_request(out: &mut impl Write, request: Request) -> io::Result<()> {
         RequestBody::UartCaptureStatus => write_frame(out, 9, request.id, &[]),
         RequestBody::UartCaptureStop => write_frame(out, 10, request.id, &[]),
         RequestBody::GhRpcRequestLinkStatus => write_frame(out, 11, request.id, &[]),
+        RequestBody::UartRequestClose => write_frame(out, 12, request.id, &[]),
         RequestBody::ChartPause { expected_revision } => {
             write_frame(out, 2, request.id, &expected_revision.to_le_bytes())
         }
@@ -492,6 +504,7 @@ pub fn read_reply(input: &mut impl Read) -> io::Result<Option<Reply>> {
             .ok_or_else(invalid)?,
         ),
         0x87 => ReplyBody::GhRpcLinkStatusQueued,
+        0x88 => ReplyBody::CloseRequested,
         0x86 => {
             ReplyBody::UartCapture(UartCaptureStatus::from_wire(frame.body[0]).ok_or_else(invalid)?)
         }
@@ -547,6 +560,7 @@ pub fn write_reply(out: &mut impl Write, reply: Reply) -> io::Result<()> {
         ),
         ReplyBody::UartCapture(state) => write_frame(out, 0x86, reply.id, &[state as u8]),
         ReplyBody::GhRpcLinkStatusQueued => write_frame(out, 0x87, reply.id, &[]),
+        ReplyBody::CloseRequested => write_frame(out, 0x88, reply.id, &[]),
         ReplyBody::Refused(reason) => write_frame(
             out,
             0x83,
@@ -626,6 +640,42 @@ mod tests {
             );
             // Caller must close on error, not scan for another frame.
             assert_eq!(input, &good);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn uart_close_wire_is_empty_exclusive_and_advisory() -> io::Result<()> {
+        let request = Request {
+            id: 7,
+            body: RequestBody::UartRequestClose,
+        };
+        let reply = Reply {
+            id: 7,
+            body: ReplyBody::CloseRequested,
+        };
+        let mut frame = Vec::new();
+        write_request(&mut frame, request)?;
+        assert_eq!(&frame[3..5], &[12, 0]);
+        assert_eq!(read_request(&mut frame.as_slice())?, Some(request));
+        frame[4] = 1;
+        frame.push(0);
+        assert!(read_request(&mut frame.as_slice()).is_err());
+        frame.clear();
+        write_reply(&mut frame, reply)?;
+        assert_eq!(&frame[3..5], &[0x88, 0]);
+        assert_eq!(read_reply(&mut frame.as_slice())?, Some(reply));
+        let close = GrantRoster::UartIdleClose;
+        assert!(close.allows(request.body));
+        assert!(!close.allows(RequestBody::ChartSummary));
+        assert!(!close.allows(RequestBody::UartCaptureStatus));
+        assert!(!close.allows(RequestBody::GhRpcRequestLinkStatus));
+        assert!(!GrantRoster::GhRpcLinkStatus.allows(request.body));
+        #[cfg(windows)]
+        {
+            assert_eq!(close.wire(), 6);
+            assert_eq!(GrantRoster::from_wire(6), Some(close));
+            assert_eq!(GrantRoster::from_wire(3), None);
         }
         Ok(())
     }

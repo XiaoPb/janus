@@ -461,6 +461,32 @@ fn sealed_candidate_child() -> io::Result<()> {
             }
             return Ok(());
         }
+        if mode == "close" || mode == "close-deny" || mode == "close-wrong-ack" {
+            assert_eq!(
+                channel.receive_roster(deadline).await?,
+                GrantRoster::UartIdleClose
+            );
+            let request = Request {
+                id: 4,
+                body: RequestBody::UartRequestClose,
+            };
+            let outcome = channel.round_trip(request, deadline).await;
+            if mode == "close-wrong-ack" {
+                assert!(outcome.is_err());
+                return Ok(());
+            }
+            assert_eq!(
+                outcome?,
+                if mode == "close" {
+                    ReplyBody::CloseRequested
+                } else {
+                    ReplyBody::Refused(Refusal::Cancelled)
+                }
+            );
+            let repeat = Request { id: 5, ..request };
+            assert!(channel.round_trip(repeat, deadline).await.is_err());
+            return Ok(());
+        }
         if mode == "gh-rpc" {
             assert!(
                 channel
@@ -636,6 +662,9 @@ fn sealed_candidate_requires_both_local_confirmations() -> io::Result<()> {
             "chart-capture-cross",
             "capture-bad-ack",
             "gh-rpc",
+            "close",
+            "close-deny",
+            "close-wrong-ack",
         ] {
             let now = Instant::now();
             let deadline = now + Duration::from_secs(3);
@@ -670,6 +699,32 @@ fn sealed_candidate_requires_both_local_confirmations() -> io::Result<()> {
             } else {
                 let mut channel = pending.confirm_locally(deadline).await?;
                 match mode {
+                    "close" | "close-deny" | "close-wrong-ack" => {
+                        channel
+                            .publish_roster(GrantRoster::UartIdleClose, deadline)
+                            .await?;
+                        assert_eq!(
+                            channel.receive_request(deadline).await?,
+                            Request {
+                                id: 4,
+                                body: RequestBody::UartRequestClose,
+                            }
+                        );
+                        let reply = match mode {
+                            "close" => ReplyBody::CloseRequested,
+                            "close-deny" => ReplyBody::Refused(Refusal::Cancelled),
+                            _ => ReplyBody::GhRpcLinkStatusQueued,
+                        };
+                        let result = channel.reply(reply, deadline).await;
+                        if mode == "close-wrong-ack" {
+                            assert!(result.is_err());
+                        } else {
+                            result?;
+                            // A peer must be able to read the first (and final)
+                            // receipt while the host still holds the endpoint.
+                            assert!(channel.receive_request(deadline).await.is_err());
+                        }
+                    }
                     "gh-rpc" => {
                         channel
                             .publish_roster(GrantRoster::GhRpcLinkStatus, deadline)

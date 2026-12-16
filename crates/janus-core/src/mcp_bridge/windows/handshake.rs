@@ -262,6 +262,7 @@ fn valid_reply(request: Request, body: ReplyBody) -> bool {
                 ReplyBody::FactoryOffline(_)
             )
             | (RequestBody::UartCaptureStatus, ReplyBody::UartCapture(_))
+            | (RequestBody::UartRequestClose, ReplyBody::CloseRequested)
             | (
                 RequestBody::GhRpcRequestLinkStatus,
                 ReplyBody::GhRpcLinkStatusQueued
@@ -321,11 +322,12 @@ impl AuthenticatedPipe<true> {
         }
         let (frame, len) = read_frame(&mut pipe, deadline).await?;
         let request = read_request(&mut &frame[..len])?.ok_or_else(denied)?;
-        if !self
+        let roster = self
             .roster
-            .unwrap_or_else(|| ChartRoster::with_statistics(false).into())
-            .allows(request.body)
-        {
+            .unwrap_or_else(|| ChartRoster::with_statistics(false).into());
+        // An idle-close scope gets one final reply. Wait for EOF or the next
+        // frame before retiring here, so the first reply stays readable.
+        if !roster.allows(request.body) || (roster.is_uart_idle_close() && self.started) {
             return Err(denied());
         }
         self.started = true;
@@ -375,11 +377,10 @@ impl AuthenticatedPipe<false> {
         deadline: Instant,
     ) -> io::Result<ReplyBody> {
         let mut pipe = self.pipe.take().ok_or_else(denied)?;
-        if !self
+        let roster = self
             .roster
-            .unwrap_or_else(|| ChartRoster::with_statistics(false).into())
-            .allows(request.body)
-        {
+            .unwrap_or_else(|| ChartRoster::with_statistics(false).into());
+        if !roster.allows(request.body) || (roster.is_uart_idle_close() && self.started) {
             return Err(denied());
         }
         self.started = true;

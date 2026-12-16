@@ -53,6 +53,7 @@ enum Name {
     CaptureStatus,
     CaptureStop,
     GhRpcRequestLinkStatus,
+    UartRequestClose,
 }
 
 impl Name {
@@ -69,6 +70,7 @@ impl Name {
             "uart_capture_status" => Some(Self::CaptureStatus),
             "uart_capture_stop" => Some(Self::CaptureStop),
             "gh_rpc_request_link_status" => Some(Self::GhRpcRequestLinkStatus),
+            "uart_request_close" => Some(Self::UartRequestClose),
             _ => None,
         }
     }
@@ -76,6 +78,14 @@ impl Name {
     fn tools(scope: Scope) -> Value {
         if scope == Scope::Closed {
             return Value::Array(Vec::new());
+        }
+        if scope == Scope::Active(GrantRoster::UartIdleClose) {
+            return json!([{
+                "name":"uart_request_close",
+                "description":"Request local approval to queue closing the granted idle UART. A queued request does not mean the connection has closed.",
+                "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
+                "annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false}
+            }]);
         }
         if scope == Scope::Active(GrantRoster::GhRpcLinkStatus) {
             return json!([{
@@ -142,6 +152,7 @@ impl Name {
             Self::CaptureStart if args.is_empty() => Some(RequestBody::UartCaptureStart),
             Self::CaptureStatus if args.is_empty() => Some(RequestBody::UartCaptureStatus),
             Self::CaptureStop if args.is_empty() => Some(RequestBody::UartCaptureStop),
+            Self::UartRequestClose if args.is_empty() => Some(RequestBody::UartRequestClose),
             Self::GhRpcRequestLinkStatus if args.is_empty() => {
                 Some(RequestBody::GhRpcRequestLinkStatus)
             }
@@ -252,6 +263,10 @@ fn output(body: ReplyBody) -> Value {
         ReplyBody::ChartStatistics(stats) => frozen_statistics(stats),
         ReplyBody::FactoryOffline(stats) => factory(stats),
         ReplyBody::UartCapture(state) => capture(state),
+        ReplyBody::CloseRequested => {
+            let data = json!({"status": "closeRequested"});
+            json!({"isError":false,"structuredContent":data,"content":[{"type":"text","text":data.to_string()}]})
+        }
         ReplyBody::GhRpcLinkStatusQueued => {
             let data = json!({"status": "queued"});
             json!({"isError":false,"structuredContent":data,"content":[{"type":"text","text":data.to_string()}]})
@@ -414,7 +429,16 @@ impl Live {
                             break;
                         }
                         let (result, terminal) = match response.unwrap() {
-                            Ok(body) => (output(body), false),
+                            Ok(body) => {
+                                let terminal = roster.is_uart_idle_close();
+                                if terminal {
+                                    // Correlation and type are already validated. Retire
+                                    // publication under the active-job lock, but keep
+                                    // this channel until the final stdout reply is sent.
+                                    worker_ready.store(false, Ordering::Release);
+                                }
+                                (output(body), terminal)
+                            }
                             Err(_) => {
                                 worker_ready.store(false, Ordering::Release);
                                 (
@@ -794,6 +818,44 @@ mod tests {
             })
         );
     }
+    #[test]
+    fn idle_close_only_lists_one_parameterless_scope_and_advisory_reply() {
+        let scope = Scope::Active(GrantRoster::UartIdleClose);
+        let name = "uart_request_close";
+        assert_eq!(tools(scope).as_array().unwrap().len(), 1);
+        assert_eq!(tools(scope)[0]["name"], name);
+        assert_eq!(
+            tools(scope)[0]["inputSchema"]["additionalProperties"],
+            false
+        );
+        assert_eq!(tools(Scope::Closed), json!([]));
+        assert!(request(name, &Map::new(), Scope::Preview).is_none());
+        // Closed deliberately recognizes known schemas so stdio returns
+        // typed notPaired, but never allows or dispatches any request.
+        assert_eq!(
+            request(name, &Map::new(), Scope::Closed),
+            Some(RequestBody::UartRequestClose)
+        );
+        assert!(!Scope::Closed.allows(RequestBody::UartRequestClose));
+        let (live, jobs) = waiting();
+        live.ready.store(false, Ordering::Release);
+        assert!(matches!(
+            live.enqueue(RequestBody::UartRequestClose, json!(1), Era::Modern),
+            Err(Unavailable::NotPaired)
+        ));
+        assert!(jobs.try_recv().is_err());
+        assert!(request("uart_capture_stop", &Map::new(), scope).is_none());
+        assert!(request(name, json!({"port":"COM9"}).as_object().unwrap(), scope).is_none());
+        assert_eq!(
+            request(name, &Map::new(), scope),
+            Some(RequestBody::UartRequestClose)
+        );
+        assert_eq!(
+            output(ReplyBody::CloseRequested)["structuredContent"],
+            json!({"status":"closeRequested"})
+        );
+    }
+
     #[test]
     fn gh_rpc_link_status_only_lists_one_parameterless_scoped_query() {
         let scope = Scope::Active(GrantRoster::GhRpcLinkStatus);
