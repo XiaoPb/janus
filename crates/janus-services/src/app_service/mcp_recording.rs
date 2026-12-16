@@ -13,6 +13,9 @@ use crate::SessionKey;
 use janus_core::TransportType;
 use std::time::Duration;
 
+#[cfg(windows)]
+mod writer;
+
 const CONSENT_TTL: Duration = Duration::from_secs(10);
 const LIMITS: Limits = Limits {
     max_bytes: 32 * 1024 * 1024,
