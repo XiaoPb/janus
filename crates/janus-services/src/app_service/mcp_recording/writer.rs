@@ -6,6 +6,11 @@
 //! durable. Closed is sent after handles/ownership are released; normal
 //! completion attempts sync, and errors can leave an incomplete local file.
 //! Logical cancellation does not interrupt a synchronous OS storage call.
+//! The directory helper checks for reparse points and holds components against
+//! rename/delete, but shares metadata writes. Pathname-based open is not proof
+//! against concurrent same-user reparse mutation. Deploy only with a trusted,
+//! non-adversarial app root, or replace this boundary with handle-relative,
+//! no-reparse creation and verify final file identity before writing.
 //! When reusing the actual Recorder, meter encoded outputs (headers, raw index,
 //! escaped logs and every transport sidecar), not transport bytes or queue length.
 use super::{CaptureId, Current, LIMITS, Limits, Scope};
