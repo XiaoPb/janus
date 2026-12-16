@@ -170,6 +170,8 @@ pub struct SerialTransport {
 impl SerialTransport {
     /// Bind one locally chosen COM name to its present Windows interface.
     /// Read-only opt-in identity preparation; this never opens a port.
+    /// The separate unconfigured-open feature can later consume this witness
+    /// after an explicit local approval, without using the ordinary COM open.
     #[cfg(all(windows, feature = "mcp-serial-identity"))]
     pub fn observe_known_windows_port(
         selected: &str,

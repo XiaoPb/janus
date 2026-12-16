@@ -155,6 +155,15 @@ pub(super) mod mcp_serial_identity {
         core::{GUID, HRESULT},
     };
 
+    #[cfg(feature = "mcp-serial-unconfigured-open")]
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    #[cfg(feature = "mcp-serial-unconfigured-open")]
+    use windows::Win32::{
+        Devices::Communication::{DCB, GetCommState},
+        Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE},
+        Storage::FileSystem::{CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_MODE, OPEN_EXISTING},
+    };
+
     // Microsoft: GUID_DEVINTERFACE_COMPORT is the device-interface class,
     // not the Ports setup class. SetupDiGetDeviceInterfaceDetailW returns the
     // opaque path attached to the same SP_DEVINFO_DATA (never a DOS alias).
@@ -177,10 +186,15 @@ pub(super) mod mcp_serial_identity {
         Ambiguous,
         #[error("serial interface metadata unavailable")]
         Unavailable,
+        #[cfg(feature = "mcp-serial-unconfigured-open")]
+        #[error("exclusive communications handle unavailable")]
+        HandleUnavailable,
         #[error("serial interface observation is stale")]
         Stale,
     }
 
+    #[cfg(feature = "mcp-serial-unconfigured-open")]
+    use WindowsSerialIdentityError::HandleUnavailable;
     use WindowsSerialIdentityError::{Ambiguous, InvalidSelection, Missing, Stale, Unavailable};
     type Result<T> = std::result::Result<T, WindowsSerialIdentityError>;
 
@@ -297,6 +311,119 @@ pub(super) mod mcp_serial_identity {
 
         pub fn is_current(&self) -> bool {
             self.snapshot.current(&NativeProvider)
+        }
+    }
+
+    /// Private acquisition result. Holds the exclusively opened handle and
+    /// the exact observation; offers no raw handle, configuration or I/O.
+    /// Driver behavior on Open itself is not under the caller's control.
+    #[cfg(feature = "mcp-serial-unconfigured-open")]
+    pub struct WindowsUnconfiguredSerial {
+        // Drop the handle before releasing its watcher.
+        _handle: OwnedHandle,
+        identity: WindowsSerialIdentity,
+    }
+
+    #[cfg(feature = "mcp-serial-unconfigured-open")]
+    impl WindowsUnconfiguredSerial {
+        /// Check only the OS association, not the live health or physical
+        /// identity of the device behind the owned handle.
+        pub fn identity_is_current(&self) -> bool {
+            self.identity.is_current()
+        }
+    }
+
+    #[cfg(feature = "mcp-serial-unconfigured-open")]
+    impl WindowsSerialIdentity {
+        /// Consume the original witness to acquire an unconfigured port.
+        /// Only the already approved local owner may call this. No name,
+        /// caller path, retry, fallback, DCB write, or serial traffic.
+        pub fn acquire_unconfigured(self) -> Result<WindowsUnconfiguredSerial> {
+            let handle = acquire(&self.snapshot, &NativeProvider, &NativeOpen)?;
+            Ok(WindowsUnconfiguredSerial {
+                _handle: handle,
+                identity: self,
+            })
+        }
+    }
+
+    #[cfg(feature = "mcp-serial-unconfigured-open")]
+    trait UnconfiguredBackend {
+        type Handle;
+        fn open(&self, path: &[u16]) -> Result<Self::Handle>;
+        fn check_communications(&self, handle: &Self::Handle) -> Result<()>;
+    }
+
+    #[cfg(feature = "mcp-serial-unconfigured-open")]
+    fn acquire<B: UnconfiguredBackend>(
+        snapshot: &Snapshot,
+        provider: &impl Provider,
+        backend: &B,
+    ) -> Result<B::Handle> {
+        if !snapshot.current(provider) {
+            return Err(Stale);
+        }
+        // SetupAPI path retained exactly, with only one C terminator added.
+        let path = snapshot
+            .identity
+            .path
+            .iter()
+            .copied()
+            .chain([0])
+            .collect::<Vec<_>>();
+        if checked_text(&path)?.len() + 1 != path.len() {
+            return Err(Unavailable);
+        }
+        let handle = backend.open(&path)?;
+        if !snapshot.current(provider) {
+            return Err(Stale);
+        }
+        backend.check_communications(&handle)?;
+        if !snapshot.current(provider) {
+            return Err(Stale);
+        }
+        Ok(handle)
+    }
+
+    #[cfg(feature = "mcp-serial-unconfigured-open")]
+    struct NativeOpen;
+
+    #[cfg(feature = "mcp-serial-unconfigured-open")]
+    impl UnconfiguredBackend for NativeOpen {
+        type Handle = OwnedHandle;
+
+        fn open(&self, path: &[u16]) -> Result<OwnedHandle> {
+            // The open operation can initialize driver defaults. No Janus
+            // driver settings or data are sent even if later checks fail.
+            // https://learn.microsoft.com/windows/win32/devio/communications-resource-handles
+            // SAFETY: path is the checked terminated SetupAPI interface;
+            // exclusive, open-existing, synchronous, null (noninherit) attrs.
+            let handle = unsafe {
+                CreateFileW(
+                    PCWSTR(path.as_ptr()),
+                    (GENERIC_READ | GENERIC_WRITE).0,
+                    FILE_SHARE_MODE(0),
+                    None,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    None,
+                )
+            }
+            .map_err(|_| HandleUnavailable)?;
+            // SAFETY: CreateFileW succeeded, transferring sole handle ownership.
+            Ok(unsafe { OwnedHandle::from_raw_handle(handle.0) })
+        }
+
+        fn check_communications(&self, handle: &OwnedHandle) -> Result<()> {
+            // Read-only proof of communications capability, not physical
+            // identity. Identity is rechecked separately against SetupAPI.
+            let mut dcb = DCB {
+                DCBlength: size_of::<DCB>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: live owned handle and writable sized DCB. Read only.
+            unsafe { GetCommState(HANDLE(handle.as_raw_handle()), &mut dcb) }
+                .map_err(|_| HandleUnavailable)
         }
     }
 
@@ -564,6 +691,168 @@ pub(super) mod mcp_serial_identity {
             return Err(Unavailable);
         }
         Ok(prefix)
+    }
+
+    #[cfg(all(test, feature = "mcp-serial-unconfigured-open"))]
+    mod acquire_tests {
+        use super::*;
+        use std::{
+            cell::{Cell, RefCell},
+            rc::Rc,
+        };
+
+        struct FakePortMap {
+            epoch: Rc<Cell<u64>>,
+            rows: Vec<Interface>,
+        }
+
+        impl Provider for FakePortMap {
+            fn epoch(&self) -> u64 {
+                self.epoch.get()
+            }
+            fn scan(&self) -> Result<Vec<Interface>> {
+                Ok(self.rows.clone())
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum Change {
+            None,
+            Open,
+            OpenFails,
+            Verify,
+            VerifyFails,
+        }
+
+        struct FakeHandle {
+            trace: Rc<RefCell<Vec<&'static str>>>,
+        }
+
+        impl Drop for FakeHandle {
+            fn drop(&mut self) {
+                self.trace.borrow_mut().push("close");
+            }
+        }
+
+        struct FakeOpen {
+            epoch: Rc<Cell<u64>>,
+            trace: Rc<RefCell<Vec<&'static str>>>,
+            path: RefCell<Vec<u16>>,
+            change: Change,
+        }
+
+        impl UnconfiguredBackend for FakeOpen {
+            type Handle = FakeHandle;
+
+            fn open(&self, path: &[u16]) -> Result<Self::Handle> {
+                self.trace.borrow_mut().push("open");
+                self.path.replace(path.to_vec());
+                if matches!(self.change, Change::OpenFails) {
+                    return Err(HandleUnavailable);
+                }
+                if matches!(self.change, Change::Open) {
+                    self.epoch.set(2);
+                }
+                Ok(FakeHandle {
+                    trace: self.trace.clone(),
+                })
+            }
+
+            fn check_communications(&self, handle: &Self::Handle) -> Result<()> {
+                assert!(Rc::ptr_eq(&self.trace, &handle.trace));
+                self.trace.borrow_mut().push("check");
+                if matches!(self.change, Change::Verify) {
+                    self.epoch.set(2);
+                }
+                if matches!(self.change, Change::VerifyFails) {
+                    return Err(HandleUnavailable);
+                }
+                Ok(())
+            }
+        }
+
+        fn fake(change: Change) -> (FakePortMap, FakeOpen) {
+            let epoch = Rc::new(Cell::new(1));
+            let source = FakePortMap {
+                epoch: epoch.clone(),
+                rows: vec![Interface {
+                    registry_port: Some("COM9".into()),
+                    interface_port: Some("COM9".into()),
+                    path: "device-interface-not-the-DOS-alias"
+                        .encode_utf16()
+                        .collect(),
+                    instance: "test-only".encode_utf16().collect(),
+                }],
+            };
+            let open = FakeOpen {
+                epoch,
+                change,
+                trace: Rc::new(RefCell::new(Vec::new())),
+                path: RefCell::new(Vec::new()),
+            };
+            (source, open)
+        }
+
+        #[test]
+        fn mcp_serial_acquire_fake_stale_before_open_has_no_effect() {
+            let (source, backend) = fake(Change::None);
+            let old = observe(&source, "COM9").unwrap();
+            source.epoch.set(2);
+            assert!(matches!(acquire(&old, &source, &backend), Err(Stale)));
+            assert!(backend.trace.borrow().is_empty());
+        }
+
+        #[test]
+        fn mcp_serial_acquire_fake_uses_only_exact_path_and_owns_one_handle() {
+            let (source, backend) = fake(Change::None);
+            let old = observe(&source, "COM9").unwrap();
+            let handle = acquire(&old, &source, &backend).unwrap();
+            let expected = "device-interface-not-the-DOS-alias"
+                .encode_utf16()
+                .chain([0])
+                .collect::<Vec<_>>();
+            assert_eq!(*backend.path.borrow(), expected);
+            assert_eq!(*backend.trace.borrow(), ["open", "check"]);
+            drop(handle);
+            assert_eq!(*backend.trace.borrow(), ["open", "check", "close"]);
+        }
+
+        #[test]
+        fn mcp_serial_acquire_fake_does_not_retry_or_open_malformed_path() {
+            let (mut source, backend) = fake(Change::OpenFails);
+            let old = observe(&source, "COM9").unwrap();
+            assert!(matches!(
+                acquire(&old, &source, &backend),
+                Err(HandleUnavailable)
+            ));
+            assert_eq!(*backend.trace.borrow(), ["open"]);
+            source.rows[0].path.extend([0, 65]);
+            let malformed = observe(&source, "COM9").unwrap();
+            backend.trace.borrow_mut().clear();
+            assert!(matches!(
+                acquire(&malformed, &source, &backend),
+                Err(Unavailable)
+            ));
+            assert!(backend.trace.borrow().is_empty());
+        }
+
+        #[test]
+        fn mcp_serial_acquire_fake_closes_once_on_postcheck_failure() {
+            for (change, fail, stages) in [
+                (Change::Open, Stale, &["open", "close"][..]),
+                (Change::Verify, Stale, &["open", "check", "close"][..]),
+                (
+                    Change::VerifyFails,
+                    HandleUnavailable,
+                    &["open", "check", "close"][..],
+                ),
+            ] {
+                let (source, backend) = fake(change);
+                let old = observe(&source, "COM9").unwrap();
+                assert!(matches!(acquire(&old, &source, &backend), Err(error) if error == fail));
+                assert_eq!(*backend.trace.borrow(), stages);
+            }
+        }
     }
 
     #[cfg(test)]
