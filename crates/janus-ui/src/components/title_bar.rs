@@ -25,14 +25,6 @@ use janus_services::{Language, ThemeMode};
 
 const WORDMARK: &[u8] = include_bytes!("../../../../assets/icons/janus-wordmark.svg");
 
-fn wordmark_ink(t: Tokens, effective: ThemeMode) -> u32 {
-    if effective == ThemeMode::Dark {
-        t.ink
-    } else {
-        t.accent_soft
-    }
-}
-
 fn wordmark(ink: u32) -> Stateful<Div> {
     div()
         .id("janus-wordmark")
@@ -183,7 +175,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                         });
                     img(LOGO.clone()).size(px(BRAND_LOGO)).flex_shrink_0()
                 })
-                .child(wordmark(wordmark_ink(t, app.theme))),
+                .child(wordmark(t.brand_wordmark)),
         )
         .when(!compact, |brand| {
             observed(app.layout_probe.as_ref(), brand, 1, Part::Toggle).child(toggle())
@@ -535,18 +527,6 @@ mod quick_switch_tests {
         );
     }
 
-    #[test]
-    fn wordmark_uses_light_accent_soft_and_dark_foreground() {
-        use super::{Tokens, wordmark_ink};
-        for accent in [0x1265d7, 0xad3977] {
-            let light = Tokens::LIGHT.with_appearance(accent, false);
-            let dark = Tokens::DARK.with_appearance(accent, false);
-            assert_eq!(wordmark_ink(light, ThemeMode::Light), light.accent_soft);
-            assert_ne!(wordmark_ink(light, ThemeMode::Light), light.accent);
-            assert_eq!(wordmark_ink(dark, ThemeMode::Dark), dark.ink);
-            assert_ne!(wordmark_ink(dark, ThemeMode::Dark), dark.accent_soft);
-        }
-    }
     #[test]
     fn wordmark_renders_a_wide_nonempty_svg_mask() {
         use super::{WORDMARK, shell};

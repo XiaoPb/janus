@@ -484,7 +484,12 @@ impl JanusApp {
             .current(prefs.material, prefs.contrast);
         let material = material.with_tint(prefs.tinted_material(), prefs.opacity);
         let coat = prefs.tinted_shell(t);
-        let shell = material.shell_tokens(coat);
+        let shell = material.shell_tokens(coat).with_brand_wordmark(
+            self.theme,
+            prefs.accent_rgb(),
+            material.wordmark_backgrounds(&coat, prefs.opacity),
+            prefs.contrast,
+        );
         div()
             .relative()
             .id("janus-shell")

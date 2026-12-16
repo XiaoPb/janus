@@ -320,6 +320,26 @@ impl Resolution {
         t
     }
 
+    /// Evaluate the wordmark on the painted chrome, not the workspace. The
+    /// normal native tint uses the nominal chrome color: the actual desktop
+    /// composite cannot be inferred, and worst-case black wallpaper would
+    /// make a light brand tint darker even on the ordinary light backdrop.
+    pub(crate) fn wordmark_backgrounds(self, t: &crate::ui::Tokens, opacity: u8) -> [u32; 2] {
+        match self.provider {
+            Provider::Opaque => t.shell_stops(),
+            #[cfg(windows)]
+            Provider::SystemRequested(alpha) | Provider::DirectAlpha(alpha) => {
+                if alpha >= native::NOMINAL_WORDMARK_MIN_ALPHA {
+                    [t.background; 2]
+                } else {
+                    // Extra transparency: prefer a robust contrast range.
+                    native::extremes(t.background, alpha)
+                }
+            }
+            Provider::AppGlass => glass_stops(t, opacity),
+        }
+    }
+
     pub(crate) fn backdrop(self, t: &crate::ui::Tokens, opacity: u8) -> gpui_kit::Background {
         use gpui_kit::{linear_color_stop, linear_gradient, rgb};
         if self.provider == Provider::Opaque {
@@ -495,6 +515,77 @@ mod tests {
                     Material::Solid
                 }
             );
+        }
+    }
+
+    #[test]
+    fn brand_wordmark_uses_the_resolved_caption_backdrop_not_the_workspace() {
+        use crate::ui::{Tokens, contrast};
+        use janus_services::ThemeMode;
+
+        // Untinted Mica Alt uses the uniform light shell background; its
+        // conservative opaque fallback can support a visible lift.
+        let mica = resolve(3, false);
+        let mut default_coat = Tokens::LIGHT;
+        default_coat.set_window_background(default_coat.background);
+        let default_wordmark = mica
+            .shell_tokens(default_coat)
+            .with_brand_wordmark(
+                ThemeMode::Light,
+                0x1265d7,
+                mica.wordmark_backgrounds(&default_coat, 100),
+                false,
+            )
+            .brand_wordmark;
+        assert_eq!(default_wordmark, 0x1b6bd9);
+
+        let mut coat = Tokens::LIGHT;
+        coat.set_window_background(0xece8da);
+        for (i, bg) in [
+            (0, coat.shell_stops()),
+            (3, coat.shell_stops()), // when native Mica Alt isn't proven
+            (4, glass_stops(&coat, 72)),
+        ] {
+            let material = resolve(i, false);
+            let stops = material.wordmark_backgrounds(&coat, 72);
+            assert_eq!(stops, bg);
+            let wordmark = material
+                .shell_tokens(coat)
+                .with_brand_wordmark(ThemeMode::Light, 0xf2a85c, stops, false)
+                .brand_wordmark;
+            assert!(stops.into_iter().all(|bg| contrast(wordmark, bg) >= 4.5));
+        }
+
+        #[cfg(windows)]
+        {
+            let material = Resolution {
+                requested: Material::MicaAlt,
+                effective: Material::MicaAlt,
+                provider: Provider::SystemRequested(native::NOMINAL_WORDMARK_MIN_ALPHA),
+                fallback: None,
+            };
+            let stops = material.wordmark_backgrounds(&default_coat, 100);
+            assert_eq!(stops, [default_coat.background; 2]);
+            assert_eq!(
+                material
+                    .shell_tokens(default_coat)
+                    .with_brand_wordmark(ThemeMode::Light, 0x1265d7, stops, false)
+                    .brand_wordmark,
+                default_wordmark
+            );
+
+            let translucent = Resolution {
+                provider: Provider::SystemRequested(170),
+                ..material
+            };
+            let stops = translucent.wordmark_backgrounds(&coat, 72);
+            assert_eq!(stops, native::extremes(coat.background, 170));
+            assert_ne!(stops, coat.shell_stops());
+            let mark = translucent
+                .shell_tokens(coat)
+                .with_brand_wordmark(ThemeMode::Light, 0x1265d7, stops, false)
+                .brand_wordmark;
+            assert!(stops.into_iter().all(|bg| contrast(mark, bg) >= 4.5));
         }
     }
 

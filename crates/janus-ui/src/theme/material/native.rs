@@ -99,8 +99,11 @@ fn target(material: Material) -> Option<i32> {
 // coat used to erase almost all of its remaining spatial colour variation.
 // Preserve the main ink, including the translucent tab hover, and adapt
 // only the secondary shell colours rather than sacrificing the whole layer.
+const DEFAULT_EXPOSURE: u32 = 30;
+pub(super) const NOMINAL_WORDMARK_MIN_ALPHA: u8 = 255 - (255 * DEFAULT_EXPOSURE / 100) as u8;
+
 fn alpha(t: &Tokens, opacity: u8) -> Option<u8> {
-    let budget = 30 + (100 - u32::from(opacity.min(100))) / 10;
+    let budget = DEFAULT_EXPOSURE + (100 - u32::from(opacity.min(100))) / 10;
     for amount in (1..=budget).rev() {
         let a = 255 - (255 * amount / 100) as u8;
         let [low, high] = extremes(t.background, a);
@@ -115,7 +118,7 @@ fn alpha(t: &Tokens, opacity: u8) -> Option<u8> {
 
 // Premultiplied 8-bit background over any system colour. Round each bound
 // outwards, including the upper bound of the quantized alpha itself.
-fn extremes(bg: u32, a: u8) -> [u32; 2] {
+pub(super) fn extremes(bg: u32, a: u8) -> [u32; 2] {
     let a = u32::from(a);
     let bound = |shift: u32| {
         let c = (bg >> shift) & 255;

@@ -70,6 +70,7 @@ pub struct Tokens {
     pub accent: u32,
     pub accent_ink: u32,
     pub accent_soft: u32,
+    pub(crate) brand_wordmark: u32,
     pub danger: u32,
     pub warn: u32,
     pub ok: u32,
@@ -100,6 +101,7 @@ impl Tokens {
         accent: 0x1356b0,
         accent_ink: 0xffffff,
         accent_soft: 0xe0ecff,
+        brand_wordmark: 0x1265d7,
         danger: 0xb32643,
         warn: 0x8b4a05,
         ok: 0x006946,
@@ -125,6 +127,7 @@ impl Tokens {
         accent: 0x8abfff,
         accent_ink: 0x0b1a2c,
         accent_soft: 0x223e5e,
+        brand_wordmark: 0xe6edf7,
         danger: 0xff99ac,
         warn: 0xf6c36b,
         ok: 0x72d7ad,
@@ -165,7 +168,6 @@ impl Tokens {
         self.shell_stops = self.shell_stops.map(|bg| mix_rgb(bg, self.surface, weight));
     }
 
-    #[cfg(test)]
     pub(crate) fn shell_stops(&self) -> [u32; 2] {
         self.shell_stops
     }
@@ -228,6 +230,22 @@ impl Tokens {
     pub fn focus_ring(&self) -> u32 {
         self.accent
     }
+    /// The wordmark is neither a control accent nor a selection fill. Resolve
+    /// it once against the actual title-bar backdrop, not the workspace.
+    pub(crate) fn with_brand_wordmark(
+        mut self,
+        effective: ThemeMode,
+        selected_accent: u32,
+        backdrop: [u32; 2],
+        high_contrast: bool,
+    ) -> Self {
+        self.brand_wordmark = if effective == ThemeMode::Dark {
+            self.ink
+        } else {
+            brand_wordmark_light(selected_accent, backdrop, high_contrast)
+        };
+        self
+    }
     pub fn on_danger(&self) -> u32 {
         contrasting_ink(self.danger)
     }
@@ -285,6 +303,42 @@ impl Tokens {
         self.channels
     }
 }
+// A small wordmark uses the same contrast goal as small labels where possible.
+// Prefer a gentle tint of the chosen swatch, then the nearest darkening that
+// meets the goal. A native backdrop may span both sides of any hue; when even
+// black misses the goal, pick the endpoint with the best worst-case contrast.
+fn brand_wordmark_light(selected: u32, backdrop: [u32; 2], high_contrast: bool) -> u32 {
+    const MAX_WHITE_TINT: u32 = 6;
+    // Bound channels separately so a tinted gradient with crossing channels
+    // cannot have an interior luminance outside the range we test.
+    let [a, b] = backdrop.map(u32::to_be_bytes);
+    let low = luminance(u32::from_be_bytes(std::array::from_fn(|i| a[i].min(b[i]))));
+    let high = luminance(u32::from_be_bytes(std::array::from_fn(|i| a[i].max(b[i]))));
+    let minimum = if high_contrast { 7. } else { 4.5 };
+    let worst_contrast = |color| {
+        let value = luminance(color);
+        if value < low {
+            (low + 0.05) / (value + 0.05)
+        } else if value > high {
+            (value + 0.05) / (high + 0.05)
+        } else {
+            1.
+        }
+    };
+    (0..=MAX_WHITE_TINT)
+        .rev()
+        .map(|weight| mix_rgb(selected, 0xffffff, weight))
+        .chain((1..=100).map(|weight| mix_rgb(selected, 0, weight)))
+        .find(|&color| worst_contrast(color) >= minimum)
+        .unwrap_or_else(|| {
+            if worst_contrast(0) >= worst_contrast(0xffffff) {
+                0
+            } else {
+                0xffffff
+            }
+        })
+}
+
 // WCAG relative luminance for opaque sRGB token pairs. This does not claim
 // that every composited native control or antialiased glyph passes an audit.
 fn luminance(rgb: u32) -> f64 {
@@ -369,6 +423,44 @@ pub fn tint_block(letter: &str, color: u32) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn light_wordmark_tints_no_more_than_six_percent_and_only_for_readable_chrome() {
+        let selected = 0x1265d7;
+        let stops = Tokens::LIGHT.shell_stops();
+        let refined = brand_wordmark_light(selected, stops, false);
+        // At the darkest default chrome stop, even 1% lighter misses 4.5.
+        assert_eq!(refined, selected);
+        assert!(contrast(refined, stops[0]) >= 4.5);
+        assert!(contrast(mix_rgb(selected, 0xffffff, 1), stops[0]) < 4.5);
+        let lighter = brand_wordmark_light(selected, [0xffffff; 2], false);
+        assert_eq!(lighter, mix_rgb(selected, 0xffffff, 6));
+        assert_ne!(lighter, Tokens::LIGHT.accent_soft);
+    }
+
+    #[test]
+    fn bright_selected_wordmark_darkens_only_as_needed_and_dark_mode_keeps_ink() {
+        let selected = 0xf2a85c;
+        let stops = [0xffffff, 0xf4e8d8];
+        for (high_contrast, minimum) in [(false, 4.5), (true, 7.)] {
+            let result = brand_wordmark_light(selected, stops, high_contrast);
+            let step = (1..100)
+                .find(|&weight| mix_rgb(selected, 0, weight) == result)
+                .expect("a readable shade of the chosen hue");
+            assert!(stops.into_iter().all(|bg| contrast(result, bg) >= minimum));
+            assert!(
+                stops
+                    .into_iter()
+                    .any(|bg| { contrast(mix_rgb(selected, 0, step - 1), bg) < minimum })
+            );
+        }
+        let mut shell = Tokens::DARK_GRAY;
+        shell.ink = 0xf7ecdb;
+        let actual = shell.with_brand_wordmark(ThemeMode::Dark, selected, stops, true);
+        assert_eq!(actual.brand_wordmark, shell.ink);
+        assert_eq!(actual.accent, shell.accent);
+        assert_eq!(actual.accent_soft, shell.accent_soft);
+    }
 
     #[test]
     fn semantic_colors_match_the_gpui_component_schema() {
