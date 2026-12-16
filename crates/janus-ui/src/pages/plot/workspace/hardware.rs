@@ -152,6 +152,12 @@ pub(super) struct Binding {
     seen: u64,
 }
 
+impl Binding {
+    pub(super) fn search_identity(&self) -> (u64, u64, u64, u64, String) {
+        (self.device, self.generation, 0, 0, self.name.clone())
+    }
+}
+
 fn snapshot(name: &str, series: &ChannelSeries) -> Dataset {
     let mut x = Vec::<i64>::with_capacity(series.len());
     let mut values = Vec::with_capacity(series.len());
@@ -753,6 +759,31 @@ pub(super) fn selector(b: &Binding, en: bool, cx: &mut Cx<'_>) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn search_live_binding_identity_rejects_a_reused_slot_even_with_equal_title() {
+        let binding = |device, generation| Binding {
+            feed: None,
+            device,
+            generation,
+            port: "COM9".into(),
+            name: "value".into(),
+            names: vec!["value".into()],
+            closed: false,
+            seen: 0,
+        };
+        let original = binding(9, 2);
+        let different_device = binding(10, 2);
+        let reconnected = binding(9, 3);
+        assert_eq!(original.port, different_device.port);
+        assert_eq!(original.name, different_device.name);
+        assert_eq!(original.search_identity(), binding(9, 2).search_identity());
+        assert_ne!(
+            original.search_identity(),
+            different_device.search_identity()
+        );
+        assert_ne!(original.search_identity(), reconnected.search_identity());
+    }
+
     #[test]
     fn feed_does_not_merge_same_named_fields_across_routes_or_generations() {
         use janus_services::{ProtocolConfig, preview_protocol};

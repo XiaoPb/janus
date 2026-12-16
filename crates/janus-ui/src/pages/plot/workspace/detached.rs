@@ -122,6 +122,9 @@ impl JanusApp {
             .copied()
             .flatten()?;
         assert!(self.plot_workspace.document(tab).is_some());
+        assert!(self.smoke_plot_search_hit(tab as u64));
+        assert_eq!(self.plot_search_window(tab as u64), Some(target));
+        eprintln!("JANUS_SEARCH_DETACHED_PLOT_OK tab={tab}");
         assert!(!self.tabs().items.iter().any(|(id, _)| *id == tab as u64));
         Some(target)
     }
@@ -168,6 +171,10 @@ impl JanusApp {
             }
         })
         .detach();
+    }
+
+    pub(crate) fn plot_search_window(&self, tab: u64) -> Option<AnyWindowHandle> {
+        self.plot_workspace.dock.handle(tab as usize)
     }
 
     pub(crate) fn is_plot_tab_detached(&self, tab: usize) -> bool {

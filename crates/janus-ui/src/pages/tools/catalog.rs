@@ -109,12 +109,12 @@ impl CatalogLevel {
             Self::DemoTools
         }
     }
-    fn available(self) -> &'static [usize] {
+    pub(super) fn available(self) -> &'static [usize] {
         directory_order(self == Self::DemoJobs, self == Self::Hardware)
     }
 }
 
-fn stable_id(tool: Tool) -> &'static str {
+pub(super) fn stable_id(tool: Tool) -> &'static str {
     match tool {
         Hex => "hex",
         Crc => "crc",
@@ -541,6 +541,34 @@ fn directory_order(device: bool, hardware: bool) -> &'static [usize] {
 #[cfg(test)]
 mod layout_tests {
     use super::{catalog_columns, directory_order, job_columns};
+    #[test]
+    fn search_catalog_respects_real_toolbox_availability() {
+        use super::Toolbox;
+        let real: Vec<_> = Toolbox::search_catalog(true)
+            .into_iter()
+            .map(|e| e.alias)
+            .collect();
+        assert_eq!(
+            real,
+            [
+                "smp-ota",
+                "automation",
+                "goodix-ota",
+                "hex",
+                "crc",
+                "rate",
+                "timer",
+                "codec"
+            ]
+        );
+        let demo: Vec<_> = Toolbox::search_catalog(false)
+            .into_iter()
+            .map(|e| e.alias)
+            .collect();
+        assert!(demo.contains(&"queue"));
+        assert!(demo.contains(&"factory"));
+    }
+
     #[test]
     fn hardware_toolbox_default_matches_reference_row_major() {
         use super::{CATALOG, CatalogLevel, ordered_indices, stable_id};

@@ -2,7 +2,7 @@
 use super::*;
 use state::navigation::Tabs;
 
-fn session_tabs(devices: &[DeviceTab], selected: Option<DeviceId>) -> Tabs {
+pub(crate) fn session_tabs(devices: &[DeviceTab], selected: Option<DeviceId>) -> Tabs {
     Tabs::from_items(
         devices
             .iter()
@@ -79,19 +79,14 @@ impl JanusApp {
         self.terminal_input_error = None;
     }
 
-    pub(super) fn live_tabs(&self) -> Tabs {
-        if self.route == Route::Protocols {
-            return self.protocol_panel.protocol_tabs();
-        }
-        if self.route == Route::Plot {
-            return self.uart_plot_tabs();
-        }
-        if self.route == Route::Uart {
-            session_tabs(&self.devices, self.live_tab)
-        } else {
-            Tabs::default()
+    pub(super) fn live_tabs(&self, route: Route) -> Tabs {
+        match route {
+            Route::Protocols => self.protocol_panel.protocol_tabs(),
+            Route::Uart => session_tabs(&self.devices, self.live_tab),
+            _ => Tabs::default(),
         }
     }
+
     pub(super) fn select_live(&mut self, id: Option<DeviceId>) {
         if self.route == Route::Protocols {
             self.protocol_panel.select_protocol(id);

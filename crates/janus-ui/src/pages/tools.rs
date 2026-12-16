@@ -106,10 +106,58 @@ pub struct Toolbox {
     segment: Option<Segment>,
     frame: Option<usize>,
 }
+pub(crate) struct SearchTool {
+    pub id: u64,
+    pub names: [String; 2],
+    pub alias: &'static str,
+    pub icon: crate::components::app_icon::IconId,
+}
+
 /// Window-scoped selection; tool drafts stay in Toolbox across docking.
 pub(crate) struct ToolCursor(Tool, usize);
 
 impl Toolbox {
+    fn searchable_catalog(hardware: bool) -> impl Iterator<Item = Tool> {
+        let levels = [
+            catalog::CatalogLevel::of(false, hardware),
+            catalog::CatalogLevel::DemoJobs,
+        ];
+        levels
+            .into_iter()
+            .take(if hardware { 1 } else { 2 })
+            .flat_map(|level| level.available().iter().copied())
+            .filter_map(|i| CATALOG.get(i).map(|entry| entry.0))
+    }
+
+    pub(crate) fn search_catalog(hardware: bool) -> Vec<SearchTool> {
+        Self::searchable_catalog(hardware)
+            .filter_map(|tool| {
+                let (_, title, _) = CATALOG.iter().find(|entry| entry.0 == tool)?;
+                Some(SearchTool {
+                    id: tool as u64,
+                    names: [
+                        labels::label(false, title).to_owned(),
+                        labels::label(true, title).to_owned(),
+                    ],
+                    alias: catalog::stable_id(tool),
+                    icon: catalog::glyph_id(tool),
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn open_search_tool(
+        &mut self,
+        id: u64,
+        hardware: bool,
+        window: &mut Window,
+        cx: &mut Context<JanusApp>,
+    ) {
+        if let Some(tool) = Self::searchable_catalog(hardware).find(|tool| *tool as u64 == id) {
+            self.open(tool, 0, window, cx);
+        }
+    }
+
     pub(crate) fn tabs(&self, en: bool) -> crate::state::navigation::Tabs {
         let items = self
             .open_tabs

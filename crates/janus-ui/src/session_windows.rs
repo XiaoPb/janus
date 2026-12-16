@@ -140,6 +140,63 @@ impl JanusApp {
         Some((self.session_action_window(route, id), None))
     }
 
+    pub(super) fn focus_search_tab(
+        &mut self,
+        route: Route,
+        id: u64,
+        stamp: Option<(u64, u64, u64, u64, String)>,
+        cx: &mut Cx<'_>,
+    ) {
+        let exists = move |app: &Self| {
+            app.tabs_for_route(route, app.language)
+                .items
+                .iter()
+                .any(|(tab, _)| *tab == id)
+                && (route != Route::Plot || app.plot_workspace.search_live_stamp(id) == stamp)
+        };
+        if !exists(self) {
+            return;
+        }
+        self.dismiss_search_for_navigation();
+        let target_window = move |app: &Self| {
+            if route == Route::Plot {
+                app.plot_search_window(id)
+                    .unwrap_or(app.session_windows.primary)
+            } else {
+                app.session_action_window(route, id)
+            }
+        };
+        let weak = cx.weak_entity();
+        cx.defer(move |cx| {
+            let Some(target) = weak
+                .update(cx, |app, _| {
+                    (!app.shell_locked() && exists(app)).then(|| target_window(app))
+                })
+                .ok()
+                .flatten()
+            else {
+                return;
+            };
+            let _ = target.update(cx, |_, window, cx| {
+                let _ = weak.update(cx, |app, cx| {
+                    if app.shell_locked() || !exists(app) || target_window(app) != target {
+                        return;
+                    }
+                    if target == app.session_windows.primary {
+                        app.goto(route);
+                        // A normal Plot navigation can replace the implicit live slot.
+                        // Never select that replacement on behalf of the old hit.
+                        app.focus_tab(exists(app).then_some(id), window, cx);
+                    }
+                    if app.layout_probe.is_none() {
+                        window.activate_window();
+                    }
+                    cx.notify();
+                });
+            });
+        });
+    }
+
     pub(crate) fn focus_existing_tcp_client(
         &mut self,
         key: janus_services::SessionKey,
@@ -564,6 +621,27 @@ pub(super) async fn smoke(
     });
     for &(Tab(route, id), child) in &tabs {
         cx.update(|cx| {
+            primary
+                .update(cx, |_, window, cx| {
+                    app.update(cx, |model, cx| {
+                        model.smoke_search_for_tab(route, id, window, cx)
+                    });
+                })
+                .expect("search for detached tab from the primary workspace");
+        });
+        cx.update(|cx| {
+            let model = app.read(cx);
+            assert_eq!(
+                model.route,
+                Route::Home,
+                "detached search must not navigate the main window"
+            );
+            assert_eq!(
+                model.session_windows.windows.get(&Tab(route, id)),
+                Some(&Some(child))
+            );
+        });
+        cx.update(|cx| {
             child
                 .update(cx, |_, window, cx| {
                     window.refresh();
@@ -587,7 +665,30 @@ pub(super) async fn smoke(
     }
     for (tab, child) in tabs {
         smoke_redock(app, cx, tab, child).await;
+        cx.update(|cx| {
+            primary
+                .update(cx, |_, window, cx| {
+                    app.update(cx, |model, cx| {
+                        model.goto(Route::Home);
+                        model.smoke_search_for_tab(tab.0, tab.1, window, cx);
+                    });
+                })
+                .expect("search for redocked tab from another route");
+        });
+        cx.update(|cx| {
+            let model = app.read(cx);
+            assert_eq!(model.route, tab.0);
+            assert_eq!(model.tabs().selected, Some(tab.1));
+        });
     }
+    cx.update(|cx| {
+        primary
+            .update(cx, |_, window, cx| {
+                app.update(cx, |model, cx| model.smoke_search_tool(window, cx));
+            })
+            .expect("global search opens an unopened toolbox tab");
+    });
+    eprintln!("JANUS_SEARCH_TABS_AND_TOOLS_OK");
     eprintln!("JANUS_SESSION_TEAR_OFF_OK UART BLE TCP MQTT");
 }
 

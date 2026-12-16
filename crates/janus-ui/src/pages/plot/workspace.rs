@@ -482,6 +482,33 @@ impl PlotWorkspace {
         self.pane.active
     }
     pub fn tabs(&self, en: bool) -> Vec<(u64, String)> {
+        let mut items = self.all_tabs(en);
+        items.retain(|(id, _)| !self.dock.away(*id as usize));
+        items
+    }
+    // Only the implicit live slot can be recycled without allocating a new tab ID.
+    pub(crate) fn search_live_stamp(&self, tab: u64) -> Option<(u64, u64, u64, u64, String)> {
+        if tab != LIVE_TAB as u64 {
+            return None;
+        }
+        let doc = self.live.as_ref()?;
+        if let Some(source) = &doc.source {
+            return Some((
+                source.session,
+                source.epoch,
+                source.revision,
+                source.binding,
+                source.channel.clone(),
+            ));
+        }
+        let uart = self.uart.as_ref()?;
+        Some(uart.search_identity())
+    }
+
+    pub(crate) fn search_path(&self, tab: u64) -> Option<&std::path::Path> {
+        self.origins.get(&(tab as usize)).map(PathBuf::as_path)
+    }
+    pub(crate) fn all_tabs(&self, en: bool) -> Vec<(u64, String)> {
         let mut items: Vec<_> = self
             .csv
             .documents
@@ -500,7 +527,6 @@ impl PlotWorkspace {
                 .iter()
                 .map(|(&id, f)| (id as u64, f.title(en))),
         );
-        items.retain(|(id, _)| !self.dock.away(*id as usize));
         items
     }
     fn tab_title(&self, tab: usize, en: bool) -> String {

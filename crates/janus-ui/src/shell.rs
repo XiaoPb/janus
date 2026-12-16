@@ -166,17 +166,6 @@ impl JanusApp {
         self.goto(Route::Tools);
         self.toolbox.open_record_picker(cx);
     }
-    pub(crate) fn matches(&self, q: &str) -> Vec<Route> {
-        let q = q.trim().to_lowercase();
-        Route::ALL
-            .into_iter()
-            .filter(|r| {
-                r.key().contains(&q)
-                    || r.title(self.language).to_lowercase().contains(&q)
-                    || r.pinned(self.language).to_lowercase().contains(&q)
-            })
-            .collect()
-    }
     pub(crate) fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.shell_locked() {
             return;
@@ -208,27 +197,30 @@ impl JanusApp {
         Tabs::from_items(items, selected)
     }
     pub(super) fn unfiltered_tabs(&self) -> Tabs {
-        if self.route == Route::Tools {
-            return self.toolbox.tabs(self.language == Language::English);
-        }
-        if !self.is_mock() && !self.network_route() {
-            return self.live_tabs();
-        }
-        let kind = self.route.key();
-        if self.route.is_device() {
-            return Tabs::from_items(
-                self.devices_ui.tabs(kind, self.language),
-                self.devices_ui.active_tab(kind),
-            );
-        }
         if self.route == Route::Plot {
-            let w = &self.plot_workspace;
-            return Tabs::from_items(
-                w.tabs(self.language == janus_services::Language::English),
-                Some(w.active_tab() as u64),
-            );
+            return self.uart_plot_tabs();
         }
-        Tabs::default()
+        self.tabs_for_route(self.route, self.language)
+    }
+
+    pub(super) fn tabs_for_route(&self, route: Route, language: Language) -> Tabs {
+        let en = language == Language::English;
+        match route {
+            Route::Tools => self.toolbox.tabs(en),
+            Route::Plot => Tabs::from_items(
+                self.plot_workspace.all_tabs(en),
+                Some(self.plot_workspace.active_tab() as u64),
+            ),
+            Route::Uart | Route::Protocols if !self.is_mock() => self.live_tabs(route),
+            route if route.is_device() => {
+                let key = route.key();
+                Tabs::from_items(
+                    self.devices_ui.tabs(key, language),
+                    self.devices_ui.active_tab(key),
+                )
+            }
+            _ => Tabs::default(),
+        }
     }
     pub(crate) fn select_tab(&mut self, id: Option<u64>) {
         self.dismiss_search_for_navigation();

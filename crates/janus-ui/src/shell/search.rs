@@ -55,21 +55,178 @@ impl JanusApp {
         self.input.previous_focus = None;
     }
 
-    pub(crate) fn activate_search_result(
+    fn activate_search_result(
         &mut self,
-        route: Route,
+        target: SearchTarget,
+        stamp: Option<(u64, u64, u64, u64, String)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.goto(route);
-        self.input.tab.focus(window, cx);
+        if !self.searching || self.shell_locked() {
+            return;
+        }
+        match target {
+            SearchTarget::Page(route) => {
+                self.goto(route);
+                self.focus_tab(None, window, cx);
+            }
+            SearchTarget::Tab(route, id) => self.focus_search_tab(route, id, stamp, cx),
+            SearchTarget::Tool(id) => {
+                if self
+                    .tabs_for_route(Route::Tools, self.language)
+                    .items
+                    .iter()
+                    .any(|(tab, _)| *tab == id)
+                {
+                    self.focus_search_tab(Route::Tools, id, None, cx);
+                    return;
+                }
+                let hardware = !self.is_mock();
+                self.goto(Route::Tools);
+                self.toolbox.open_search_tool(id, hardware, window, cx);
+                self.input.tab.focus(window, cx);
+            }
+        }
         cx.notify();
     }
 
+    fn search_hits(&self, query: &str) -> Vec<SearchHit> {
+        let language = self.language;
+        let en = language == Language::English;
+        let other = if en {
+            Language::SimplifiedChinese
+        } else {
+            Language::English
+        };
+        let mut entries = Vec::new();
+        let mut tool_tabs = std::collections::HashSet::new();
+        let tools = pages::tools::Toolbox::search_catalog(!self.is_mock());
+        for route in Route::ALL {
+            entries.push(SearchHit {
+                target: SearchTarget::Page(route),
+                name: route.pinned(language),
+                icon: route.icon(),
+                stamp: None,
+                aliases: vec![
+                    route.key().into(),
+                    route.title(language),
+                    route.title(other),
+                    route.pinned(other),
+                ],
+            });
+            let primary = self.tabs_for_route(route, language);
+            let alternate: std::collections::HashMap<_, _> = self
+                .tabs_for_route(route, other)
+                .items
+                .into_iter()
+                .collect();
+            for (id, name) in primary.items {
+                let mut hit = tab_search_hit(route, id, name, alternate.get(&id).cloned());
+                if route == Route::Tools {
+                    tool_tabs.insert(id);
+                    hit.icon = self.toolbox.tab_icon(id);
+                    if let Some(tool) = tools.iter().find(|tool| tool.id == id) {
+                        hit.aliases.push(tool.alias.into());
+                    }
+                } else if route == Route::Plot {
+                    if let Some(path) = self.plot_workspace.search_path(id) {
+                        hit.aliases.push(path.to_string_lossy().into_owned());
+                    }
+                    hit.stamp = self.plot_workspace.search_live_stamp(id);
+                }
+                entries.push(hit);
+            }
+        }
+        entries.extend(
+            tools
+                .into_iter()
+                .filter(|tool| !tool_tabs.contains(&tool.id))
+                .map(|tool| SearchHit {
+                    target: SearchTarget::Tool(tool.id),
+                    name: tool.names[usize::from(en)].clone(),
+                    icon: tool.icon,
+                    stamp: None,
+                    aliases: vec![tool.alias.into(), tool.names[usize::from(!en)].clone()],
+                }),
+        );
+        lookup(query, entries)
+    }
+
+    pub(crate) fn smoke_plot_search_hit(&self, tab: u64) -> bool {
+        let Some((_, title)) = self
+            .tabs_for_route(Route::Plot, self.language)
+            .items
+            .into_iter()
+            .find(|(candidate, _)| *candidate == tab)
+        else {
+            return false;
+        };
+        self.search_hits(&title).into_iter().any(|hit| {
+            hit.target == SearchTarget::Tab(Route::Plot, tab)
+                && hit.stamp == self.plot_workspace.search_live_stamp(tab)
+        })
+    }
+
+    pub(crate) fn smoke_search_for_tab(
+        &mut self,
+        route: Route,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (_, query) = self
+            .tabs_for_route(route, self.language)
+            .items
+            .into_iter()
+            .find(|(tab, _)| *tab == id)
+            .expect("fixture tab exists");
+        self.toggle_search(window, cx);
+        self.search
+            .update(cx, |input, cx| input.set_value(query.clone(), window, cx));
+        self.input.search_cursor = self
+            .search_hits(&query)
+            .iter()
+            .position(|hit| hit.target == SearchTarget::Tab(route, id))
+            .expect("open tab is indexed");
+        self.confirm_search(window, cx);
+        assert!(!self.searching);
+    }
+
+    pub(crate) fn smoke_search_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let previous_route = self.route;
+        let tool = pages::tools::Toolbox::search_catalog(!self.is_mock())
+            .into_iter()
+            .find(|tool| tool.alias == "hex")
+            .unwrap();
+        self.goto(Route::Tools);
+        self.close_tab(tool.id);
+        let before = self.tabs().items.len();
+        self.goto(Route::Home);
+        self.toggle_search(window, cx);
+        self.search
+            .update(cx, |input, cx| input.set_value("hex", window, cx));
+        self.confirm_search(window, cx);
+        assert_eq!(self.route, Route::Tools);
+        assert_eq!(self.tabs().selected, Some(tool.id));
+        assert_eq!(self.tabs().items.len(), before + 1);
+        let hits = self.search_hits("hex");
+        assert!(
+            hits.iter()
+                .any(|hit| hit.target == SearchTarget::Tab(Route::Tools, tool.id))
+        );
+        assert!(
+            !hits
+                .iter()
+                .any(|hit| hit.target == SearchTarget::Tool(tool.id))
+        );
+        self.close_tab(tool.id);
+        self.goto(previous_route);
+    }
+
     pub(crate) fn confirm_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let results = self.matches(self.search.read(cx).value().as_ref());
-        if let Some(route) = results.get(self.input.search_cursor) {
-            self.activate_search_result(*route, window, cx);
+        let results = self.search_hits(self.search.read(cx).value().as_ref());
+        if let Some(hit) = results.get(self.input.search_cursor) {
+            self.activate_search_result(hit.target, hit.stamp.clone(), window, cx);
         }
     }
 
@@ -100,7 +257,9 @@ impl JanusApp {
             "up" | "down" if !k.modifiers.shift => key == "up",
             _ => return false,
         };
-        let count = self.matches(self.search.read(cx).value().as_ref()).len();
+        let count = self
+            .search_hits(self.search.read(cx).value().as_ref())
+            .len();
         if count > 0 {
             let delta = if backwards { count - 1 } else { 1 };
             self.input.search_cursor = (self.input.search_cursor + delta) % count;
@@ -192,7 +351,7 @@ impl JanusApp {
 
     pub(super) fn search_overlay(&self, t: ui::Tokens, window: &Window, cx: &Context<Self>) -> Div {
         use crate::state::layout::{Part, observed};
-        let routes = self.matches(self.search.read(cx).value().as_ref());
+        let hits = self.search_hits(self.search.read(cx).value().as_ref());
         let geometry = self.search_geometry(window);
         observed(self.layout_probe.as_ref(), div(), 0, Part::SearchDialog)
             .absolute()
@@ -226,15 +385,20 @@ impl JanusApp {
                             .overflow_y_scroll()
                             .max_h(px(shell::SEARCH_VISIBLE_ROWS * shell::SEARCH_ROW_HEIGHT))
                             .children(
-                                routes
-                                    .is_empty()
+                                hits.is_empty()
                                     .then(|| div().h(px(shell::SEARCH_ROW_HEIGHT))),
                             )
-                            .children(routes.into_iter().enumerate().map(|(i, route)| {
+                            .children(hits.into_iter().enumerate().map(|(i, hit)| {
                                 let current = self.input.search_cursor == i;
-                                let name = route.title(self.language);
+                                let SearchHit {
+                                    target,
+                                    name,
+                                    icon,
+                                    stamp,
+                                    ..
+                                } = hit;
                                 div()
-                                    .id(format!("find-{}", route.key()))
+                                    .id(target.element_id())
                                     .role(Role::Button)
                                     .aria_label(name.clone())
                                     .cursor_pointer()
@@ -249,16 +413,149 @@ impl JanusApp {
                                     .bg(rgb(if current { t.accent_soft } else { t.overlay() }))
                                     .text_color(rgb(if current { t.accent } else { t.ink }))
                                     .hover(move |s| s.bg(rgb(t.surface_hover)))
-                                    .child(Icon::new(route.icon()).size(px(shell::CAPTION_ICON)))
+                                    .child(Icon::new(icon).size(px(shell::CAPTION_ICON)))
                                     .child(div().flex_1().truncate().child(name))
                                     .children(current.then(|| {
                                         Icon::new(IconId::Right).size(px(control::INLINE_ICON))
                                     }))
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.activate_search_result(route, window, cx);
+                                        this.activate_search_result(
+                                            target,
+                                            stamp.clone(),
+                                            window,
+                                            cx,
+                                        );
                                     }))
                             })),
                     ),
             )
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchTarget {
+    Page(Route),
+    Tab(Route, u64),
+    Tool(u64),
+}
+
+impl SearchTarget {
+    fn element_id(self) -> String {
+        match self {
+            Self::Page(route) => format!("find-page-{}", route.key()),
+            Self::Tab(route, id) => format!("find-tab-{}-{id}", route.key()),
+            Self::Tool(id) => format!("find-tool-{id}"),
+        }
+    }
+}
+
+struct SearchHit {
+    target: SearchTarget,
+    name: String,
+    icon: IconId,
+    stamp: Option<(u64, u64, u64, u64, String)>,
+    aliases: Vec<String>,
+}
+
+fn lookup(query: &str, mut entries: Vec<SearchHit>) -> Vec<SearchHit> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return entries;
+    }
+    let score = |entry: &SearchHit| {
+        std::iter::once(&entry.name)
+            .chain(&entry.aliases)
+            .map(|name| {
+                let name = name.to_lowercase();
+                if name == query {
+                    0
+                } else if name.starts_with(&query) {
+                    1
+                } else if name.contains(&query) {
+                    2
+                } else {
+                    3
+                }
+            })
+            .min()
+            .unwrap_or(3)
+    };
+    entries.retain(|entry| score(entry) < 3);
+    entries.sort_by_cached_key(score);
+    entries
+}
+
+fn tab_search_hit(route: Route, id: u64, name: String, translated: Option<String>) -> SearchHit {
+    SearchHit {
+        target: SearchTarget::Tab(route, id),
+        name,
+        icon: route.icon(),
+        stamp: None,
+        aliases: translated.into_iter().collect(),
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+    use crate::DeviceTab;
+
+    #[::core::prelude::v1::test]
+    fn search_finds_open_com9_not_just_uart_entry() {
+        let ports = [
+            DeviceTab {
+                device_id: 9,
+                port_name: "COM9".into(),
+                connected: true,
+            },
+            DeviceTab {
+                device_id: 19,
+                port_name: "COM90".into(),
+                connected: true,
+            },
+            DeviceTab {
+                device_id: 10,
+                port_name: "COM10".into(),
+                connected: false,
+            },
+        ];
+        let tabs = crate::live_uart::session_tabs(&ports, Some(9));
+        let entries: Vec<_> = tabs
+            .items
+            .into_iter()
+            .map(|(id, name)| tab_search_hit(Route::Uart, id, name, None))
+            .collect();
+        let matches = lookup(" cOm9 ", entries);
+        assert_eq!(
+            matches.iter().map(|e| e.target).collect::<Vec<_>>(),
+            [
+                SearchTarget::Tab(Route::Uart, 9),
+                SearchTarget::Tab(Route::Uart, 19)
+            ]
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn equal_titles_across_routes_have_distinct_action_ids() {
+        let entries = [
+            Route::Uart,
+            Route::Ble,
+            Route::Tcp,
+            Route::Mqtt,
+            Route::Protocols,
+            Route::Plot,
+            Route::Tools,
+        ]
+        .into_iter()
+        .map(|route| tab_search_hit(route, 9, "shared".into(), Some("设备".into())))
+        .collect();
+        let hits = lookup("设备", entries);
+        assert_eq!(hits.len(), 7);
+        assert_eq!(
+            hits.iter()
+                .map(|e| e.target.element_id())
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            7
+        );
     }
 }
