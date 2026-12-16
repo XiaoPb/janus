@@ -13,8 +13,8 @@ use janus_core::mcp_bridge::{
     windows::{HostPending, PipeLiveness, PrivateServer},
 };
 use janus_services::{
-    AppService, McpCaptureAction, McpCaptureConsent, McpCaptureStatus, McpUartCaptureGrant,
-    TransportType,
+    AppService, McpCaptureAction, McpCaptureConsent, McpCaptureStatus, McpGhRpcLinkStatusConsent,
+    McpGhRpcQueryRefusal, McpUartCaptureGrant, TransportType,
 };
 use std::{
     ffi::OsString,
@@ -90,6 +90,7 @@ pub(crate) enum NativeScope {
     Chart,
     Factory,
     UartCapture,
+    GhRpcLinkStatus,
 }
 
 #[derive(Clone, Copy)]
@@ -103,6 +104,33 @@ struct CapturePrompt {
     serial: u64,
     until: Instant,
     consent: McpCaptureConsent,
+}
+
+struct GhLinkPrompt {
+    serial: u64,
+    until: Instant,
+    consent: McpGhRpcLinkStatusConsent,
+}
+
+fn gh_link_target(target: Target) -> bool {
+    target.binding.transport == TransportType::Serial && target.binding.protocol.id == "gh-rpc"
+}
+
+fn filter_gh_link_candidates(service: &AppService, candidates: &mut Vec<(Target, String)>) {
+    candidates.retain(|(target, _)| {
+        gh_link_target(*target)
+            && service.mcp_gh_rpc_link_status_is_current(target.binding, target.key)
+    });
+}
+
+fn gh_link_refusal(reason: McpGhRpcQueryRefusal) -> wire::ReplyBody {
+    let reason = match reason {
+        McpGhRpcQueryRefusal::Stale => wire::Refusal::Stale,
+        McpGhRpcQueryRefusal::Expired => wire::Refusal::Cancelled,
+        McpGhRpcQueryRefusal::Busy => wire::Refusal::Busy,
+        McpGhRpcQueryRefusal::Unavailable => wire::Refusal::Unauthorized,
+    };
+    wire::ReplyBody::Refused(reason)
 }
 
 fn capture_status_reply(s: McpCaptureStatus) -> wire::ReplyBody {
@@ -141,6 +169,7 @@ enum Event {
     Action(Call),
     FactoryAction(FactoryCall),
     CaptureAction(CaptureCall),
+    GhLinkAction,
     Closed,
 }
 
@@ -325,6 +354,7 @@ fn request_event(body: wire::RequestBody) -> Event {
         wire::RequestBody::UartCaptureStart => Event::CaptureAction(CaptureCall::Start),
         wire::RequestBody::UartCaptureStatus => Event::CaptureAction(CaptureCall::Status),
         wire::RequestBody::UartCaptureStop => Event::CaptureAction(CaptureCall::Stop),
+        wire::RequestBody::GhRpcRequestLinkStatus => Event::GhLinkAction,
         wire::RequestBody::ChartSummary => Event::Action(Call::Summary),
         wire::RequestBody::ChartStatistics => Event::Action(Call::Statistics),
         wire::RequestBody::ChartPause { expected_revision } => {
@@ -470,6 +500,12 @@ pub(crate) struct Desktop {
     enabled: bool,
     factory_scope: bool,
     capture_scope: bool,
+    gh_link_scope: bool,
+    gh_link_until: Option<Instant>,
+    gh_link_action: bool,
+    gh_link_prompt: Option<GhLinkPrompt>,
+    gh_link_serial: u64,
+    gh_link_spent: bool,
     capture_pair: bool,
     capture_action: Option<CaptureCall>,
     capture_grant: Option<McpUartCaptureGrant>,
@@ -532,6 +568,8 @@ impl Desktop {
             NativeScope::Factory
         } else if self.capture_scope {
             NativeScope::UartCapture
+        } else if self.gh_link_scope {
+            NativeScope::GhRpcLinkStatus
         } else {
             NativeScope::Chart
         }
@@ -543,18 +581,30 @@ impl Desktop {
 
     pub(crate) fn select_scope(&mut self, scope: NativeScope) {
         if self.enabled && self.task.is_none() {
-            let entering_capture = !self.capture_scope && scope == NativeScope::UartCapture;
+            let entering_sensitive = self.scope() != scope
+                && matches!(
+                    scope,
+                    NativeScope::UartCapture | NativeScope::GhRpcLinkStatus
+                );
             self.factory_scope = scope == NativeScope::Factory;
             self.capture_scope = scope == NativeScope::UartCapture;
-            if entering_capture {
-                // Explicitly select a UART waveform for this scope; never carry
-                // over an earlier generic chart or factory selection.
+            self.gh_link_scope = scope == NativeScope::GhRpcLinkStatus;
+            if entering_sensitive {
+                // A dedicated scope needs a fresh, explicit waveform choice.
                 self.selected = None;
                 self.selected_trace = None;
                 self.traces.clear();
             }
             self.phase = Phase::Idle;
         }
+    }
+
+    pub(crate) fn gh_link_scope(&self) -> bool {
+        self.gh_link_scope
+    }
+
+    pub(crate) fn gh_link_prompt(&self) -> Option<u64> {
+        self.gh_link_prompt.as_ref().map(|prompt| prompt.serial)
     }
 
     #[cfg(test)]
@@ -629,6 +679,7 @@ impl Desktop {
             && self.task.is_none()
             && self.candidates.iter().any(|(t, _)| *t == target)
             && (!self.capture_scope || target.binding.transport == TransportType::Serial)
+            && (!self.gh_link_scope || gh_link_target(target))
         {
             if self.selected != Some(target) {
                 self.selected_trace = None;
@@ -678,6 +729,10 @@ impl Desktop {
         self.capture_status = None;
         self.capture_root = None;
         self.capture_spent = false;
+        self.gh_link_until = None;
+        self.gh_link_action = false;
+        self.gh_link_prompt = None;
+        self.gh_link_spent = false;
         self.factory.retire(Instant::now());
         self.factory_until = None;
         self.task = None;
@@ -712,11 +767,12 @@ impl Desktop {
             || self.task.is_some()
             || self.selected != Some(expected)
             || (self.capture_scope && expected.binding.transport != TransportType::Serial)
+            || (self.gh_link_scope && !gh_link_target(expected))
             || view.observe(expected).is_none()
         {
             return;
         }
-        let frozen = if !self.capture_scope
+        let frozen = if self.scope() == NativeScope::Chart
             && let Some(trace) = self.selected_trace
         {
             let Some(stats) = view.freeze_statistics(expected, trace) else {
@@ -908,6 +964,21 @@ impl Desktop {
                 }
                 self.factory.tick(now);
             }
+        } else if self.task.is_some() && self.gh_link_scope {
+            if !settings_visible
+                || self.published_target.is_none_or(|target| {
+                    !self
+                        .candidates
+                        .iter()
+                        .any(|(candidate, _)| *candidate == target)
+                        || view.observe(target).is_none()
+                })
+                || (self.phase != Phase::Connected
+                    && self.invite_by.is_none_or(|until| now >= until))
+                || (self.phase == Phase::Connected && !self.gh_link_live(settings_visible, now))
+            {
+                self.close(Phase::Idle);
+            }
         } else if self.task.is_some() && self.capture_scope {
             if !settings_visible
                 || self
@@ -963,6 +1034,13 @@ impl Desktop {
                         self.send(Directive::Grant(wire::GrantRoster::FactoryOffline));
                         continue;
                     }
+                    if self.gh_link_scope {
+                        // Candidate list and exact view were revalidated above.
+                        self.gh_link_until = Some(now + GRANT_TTL);
+                        self.connection = Some(connection);
+                        self.send(Directive::Grant(wire::GrantRoster::GhRpcLinkStatus));
+                        continue;
+                    }
                     if self.capture_scope {
                         self.connection = Some(connection);
                         self.capture_pair = true;
@@ -990,7 +1068,8 @@ impl Desktop {
                         && settings_visible
                         && (self.epoch.is_some()
                             || self.factory_until.is_some()
-                            || self.capture_grant.is_some())
+                            || self.capture_grant.is_some()
+                            || self.gh_link_until.is_some())
                         && self.connection.as_ref().is_some_and(Connection::alive) =>
                 {
                     self.phase = Phase::Connected;
@@ -999,6 +1078,13 @@ impl Desktop {
                     if self.phase == Phase::Connected && self.factory_scope && settings_visible =>
                 {
                     self.factory_action(call, now);
+                }
+                Ok(Event::GhLinkAction)
+                    if self.gh_link_live(settings_visible, now)
+                        && !self.gh_link_action
+                        && self.gh_link_prompt.is_none() =>
+                {
+                    self.gh_link_action = true;
                 }
                 Ok(Event::CaptureAction(call))
                     if self.phase == Phase::Connected
@@ -1039,6 +1125,101 @@ impl Desktop {
         candidates_changed
             || old != (self.phase, self.selected, self.waiting(), self.reveal_until)
             || old_factory != (self.factory_status(), self.factory_pending())
+    }
+
+    fn gh_link_live(&self, visible: bool, now: Instant) -> bool {
+        visible
+            && self.gh_link_scope
+            && self.phase == Phase::Connected
+            && self.gh_link_until.is_some_and(|until| now < until)
+            && self.connection.as_ref().is_some_and(Connection::alive)
+            && self.published_target.is_some_and(|target| {
+                gh_link_target(target)
+                    && self
+                        .candidates
+                        .iter()
+                        .any(|(candidate, _)| *candidate == target)
+            })
+    }
+
+    fn sync_gh_link(&mut self, service: &AppService, visible: bool, now: Instant) -> bool {
+        let was = (self.phase, self.gh_link_prompt());
+        if self
+            .gh_link_prompt
+            .as_ref()
+            .is_some_and(|prompt| now >= prompt.until)
+        {
+            // No side effect on timeout; simply drop the proprietary local receipt.
+            self.gh_link_prompt = None;
+            if self.gh_link_live(visible, now) {
+                self.send(Directive::Answer(wire::ReplyBody::Refused(
+                    wire::Refusal::Cancelled,
+                )));
+            } else {
+                self.close(Phase::Idle);
+            }
+        }
+        if std::mem::take(&mut self.gh_link_action) {
+            if !self.gh_link_live(visible, now) {
+                self.close(Phase::Idle);
+            } else if self.gh_link_spent {
+                self.send(Directive::Answer(wire::ReplyBody::Refused(
+                    wire::Refusal::Unauthorized,
+                )));
+            } else if let (Some(target), Some(serial)) =
+                (self.published_target, self.gh_link_serial.checked_add(1))
+            {
+                match service.request_mcp_gh_rpc_link_status(target.binding, target.key) {
+                    Ok(consent) => {
+                        self.gh_link_serial = serial;
+                        self.gh_link_prompt = Some(GhLinkPrompt {
+                            serial,
+                            until: now + PAUSE_DECISION,
+                            consent,
+                        });
+                    }
+                    Err(reason) => self.send(Directive::Answer(gh_link_refusal(reason))),
+                }
+            } else {
+                self.close(Phase::Failed);
+            }
+        }
+        was != (self.phase, self.gh_link_prompt())
+    }
+
+    fn respond_gh_link(
+        &mut self,
+        service: &mut AppService,
+        button: (u64, u64),
+        approve: bool,
+        visible_and_current: bool,
+    ) {
+        let (generation, serial) = button;
+        if self.generation != generation || self.gh_link_prompt() != Some(serial) {
+            return;
+        }
+        let Some(prompt) = self.gh_link_prompt.take() else {
+            return;
+        };
+        let now = Instant::now();
+        // Consumption precedes the final exact live pipe check, not an
+        // eventual controller tick. L2 rechecks route, profile and epoch.
+        if !self.gh_link_live(visible_and_current, now) {
+            self.close(Phase::Idle);
+            return;
+        }
+        let result = if !approve || now >= prompt.until {
+            wire::ReplyBody::Refused(wire::Refusal::Cancelled)
+        } else {
+            match service.approve_mcp_gh_rpc_link_status(prompt.consent) {
+                Ok(()) => {
+                    self.gh_link_spent = true;
+                    wire::ReplyBody::GhRpcLinkStatusQueued
+                }
+                Err(reason) => gh_link_refusal(reason),
+            }
+        };
+        self.send(Directive::Answer(result));
     }
 
     fn capture_live(&self, visible: bool, root: Option<&Path>) -> bool {
@@ -1278,7 +1459,10 @@ impl JanusApp {
             .then(|| self.preferences.applied().storage_root())
             .flatten();
         let now = Instant::now();
-        let fresh = self.plot_workspace.mcp_candidates(&self.service);
+        let mut fresh = self.plot_workspace.mcp_candidates(&self.service);
+        if self.preferences.mcp_local.gh_link_scope() {
+            filter_gh_link_candidates(&self.service, &mut fresh);
+        }
         let traces = self
             .plot_workspace
             .mcp_traces(self.preferences.mcp_local.selected());
@@ -1289,9 +1473,14 @@ impl JanusApp {
                 .mcp_local
                 .poll(fresh, visible, now, &mut view)
         };
+        let link_changed = self
+            .preferences
+            .mcp_local
+            .sync_gh_link(&self.service, visible, now);
         self.preferences
             .mcp_local
             .sync_capture(&mut self.service, visible, root.as_deref(), now)
+            || link_changed
             || changed
             || traces_changed
     }
@@ -1326,12 +1515,47 @@ impl JanusApp {
     }
 
     pub(crate) fn start_local_mcp(&mut self, target: Target) {
-        if self.route == Route::Settings && self.preferences.mcp_storage_visible() {
+        if self.route == Route::Settings
+            && self.preferences.mcp_storage_visible()
+            && (!self.preferences.mcp_local.gh_link_scope()
+                || self
+                    .service
+                    .mcp_gh_rpc_link_status_is_current(target.binding, target.key))
+        {
             let view = self.plot_workspace.mcp_view(&self.service);
             self.preferences
                 .mcp_local
                 .start(target, Instant::now(), &view);
         }
+    }
+
+    pub(crate) fn respond_local_mcp_gh_link(
+        &mut self,
+        generation: u64,
+        serial: u64,
+        approve: bool,
+    ) {
+        let visible_and_current = self.route == Route::Settings
+            && self.preferences.mcp_storage_visible()
+            && self
+                .preferences
+                .mcp_local
+                .published_target
+                .is_some_and(|target| {
+                    self.plot_workspace
+                        .mcp_view(&self.service)
+                        .observe(target)
+                        .is_some()
+                        && self
+                            .service
+                            .mcp_gh_rpc_link_status_is_current(target.binding, target.key)
+                });
+        self.preferences.mcp_local.respond_gh_link(
+            &mut self.service,
+            (generation, serial),
+            approve,
+            visible_and_current,
+        );
     }
 
     pub(crate) fn respond_local_mcp(&mut self, generation: u64, ticket: Ticket, allow: bool) {
@@ -1440,6 +1664,114 @@ mod tests {
             Instant::now(),
         );
         assert_eq!(desktop.phase, Phase::Failed);
+        assert!(stopped.load(Ordering::Acquire));
+        assert!(directives.try_recv().is_err());
+    }
+
+    #[test]
+    fn link_status_scope_excludes_tcp_and_non_gh_uart() {
+        let tcp = crate::mcp_live::tests::target(5, 3, 4);
+        let mut uart = tcp;
+        uart.binding.transport = TransportType::Serial;
+        let mut desktop = Desktop::default();
+        desktop.enable(true);
+        desktop.candidates = vec![(tcp, "tcp".into()), (uart, "uart".into())];
+        desktop.select(uart);
+        desktop.select_scope(NativeScope::GhRpcLinkStatus);
+        assert_eq!(desktop.selected(), None);
+        desktop.select(tcp);
+        desktop.select(uart);
+        assert_eq!(desktop.selected(), None);
+    }
+
+    #[test]
+    fn link_status_no_roster_or_request_on_owned_loopback_tcp_or_forged_uart() -> io::Result<()> {
+        use std::{io::Read as _, net::TcpListener};
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let mut service = AppService::new();
+        let id = service
+            .connect_tcp(listener.local_addr()?)
+            .map_err(io::Error::other)?;
+        let (mut peer, _) = listener.accept()?;
+        peer.set_nonblocking(true)?;
+        let current = service.stream_binding(id).map_err(io::Error::other)?;
+        let binding = service
+            .bind_protocol(current, "gh-rpc", 1, None)
+            .map_err(io::Error::other)?;
+        let key = service.session_key(id).ok_or_else(denied)?;
+        let tcp = Target {
+            tab: 9,
+            binding,
+            key,
+        };
+        let fake_uart = Target {
+            binding: janus_services::StreamBinding {
+                transport: TransportType::Serial,
+                ..binding
+            },
+            ..tcp
+        };
+        let now = Instant::now();
+        for target in [tcp, fake_uart] {
+            let (task, events, directives, stopped) = channel(now);
+            let mut desktop = Desktop {
+                enabled: true,
+                gh_link_scope: true,
+                phase: Phase::Pairing,
+                selected: Some(target),
+                published_target: Some(target),
+                task: Some(task),
+                ..Desktop::default()
+            };
+            desktop.time_invitation(now);
+            let mut views = vec![(target, "untrusted test Document".into())];
+            filter_gh_link_candidates(&service, &mut views);
+            assert!(views.is_empty());
+            let mut view = crate::pages::plot::PlotWorkspace::private_mcp_fixture_view(target);
+            events
+                .send(Event::Paired(Connection::Fixture(Arc::new(
+                    AtomicBool::new(true),
+                ))))
+                .unwrap();
+            desktop.poll(views, true, now, &mut view);
+            desktop.sync_gh_link(&service, true, now);
+            assert_eq!(desktop.phase(), Phase::Idle);
+            assert!(desktop.gh_link_prompt().is_none());
+            assert!(stopped.load(Ordering::Acquire));
+            assert!(directives.try_recv().is_err());
+        }
+        assert_eq!(
+            peer.read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(service.typed_status(binding).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn queued_link_prompt_event_is_discarded_when_the_pipe_dies() {
+        let now = Instant::now();
+        let mut target = crate::mcp_live::tests::target(9, 2, 3);
+        target.binding.transport = TransportType::Serial;
+        target.binding.protocol.id = "gh-rpc";
+        let (task, _, directives, stopped) = channel(now);
+        let mut desktop = Desktop {
+            enabled: true,
+            gh_link_scope: true,
+            phase: Phase::Connected,
+            gh_link_action: true,
+            gh_link_until: Some(now + GRANT_TTL),
+            selected: Some(target),
+            published_target: Some(target),
+            task: Some(task),
+            candidates: vec![(target, "fixture".into())],
+            connection: Some(Connection::Fixture(Arc::new(AtomicBool::new(false)))),
+            ..Desktop::default()
+        };
+        let service = AppService::new();
+        desktop.sync_gh_link(&service, true, now);
+        assert!(desktop.gh_link_prompt().is_none());
+        assert_eq!(desktop.phase(), Phase::Idle);
         assert!(stopped.load(Ordering::Acquire));
         assert!(directives.try_recv().is_err());
     }

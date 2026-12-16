@@ -62,3 +62,10 @@
 - 未录制 / Not Recording；正在开始录制 / Starting Recording；录制中 / Recording；正在结束录制 / Finishing Recording；录制已结束 / Recording Finished；录制失败 / Recording Failed
 - 原始收发数据保存在本地，最多 5 分钟或 32 MiB / Raw RX and TX are stored locally, up to 5 minutes or 32 MiB
 - 批准开始录制 / Approve Recording Start；批准停止录制 / Approve Recording Stop
+
+### 本地 MCP：GH-RPC 查询预览
+
+- GH-RPC LinkStatus 查询 / GH-RPC LinkStatus Query
+- 已打开的 GH-RPC 串口波形 / Open GH-RPC UART Waveform
+- 只读查询；仅报告是否已入队 / Read-only query; reports queue admission only
+- 批准发送 LinkStatus 查询 / Approve LinkStatus Query

@@ -28,7 +28,8 @@ fn action(request: wire::Request) -> Call {
         | wire::RequestBody::FactoryOfflineCancel
         | wire::RequestBody::UartCaptureStart
         | wire::RequestBody::UartCaptureStatus
-        | wire::RequestBody::UartCaptureStop => {
+        | wire::RequestBody::UartCaptureStop
+        | wire::RequestBody::GhRpcRequestLinkStatus => {
             panic!("non-chart request on chart-only fixture")
         }
     }

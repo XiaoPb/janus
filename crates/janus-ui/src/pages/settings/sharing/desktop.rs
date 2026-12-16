@@ -203,6 +203,35 @@ fn capture_controls(state: &Desktop, en: bool, cx: &mut Context<JanusApp>) -> Di
     body
 }
 
+fn gh_link_controls(state: &Desktop, en: bool, cx: &mut Context<JanusApp>) -> Option<Div> {
+    let serial = state.gh_link_prompt()?;
+    let generation = state.generation();
+    let l = |cn, english| super::word(en, cn, english);
+    Some(row(div()
+        .flex()
+        .gap(px(space::SM))
+        .child(
+            regular_button(Button::new("mcp-gh-link-deny"))
+                .label(l("拒绝", "Deny"))
+                .outline()
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.respond_local_mcp_gh_link(generation, serial, false);
+                    cx.notify();
+                })),
+        )
+        .child(
+            regular_button(Button::new("mcp-gh-link-allow"))
+                .label(l("批准发送 LinkStatus 查询", "Approve LinkStatus Query"))
+                .primary()
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    if window.is_window_active() {
+                        app.respond_local_mcp_gh_link(generation, serial, true);
+                        cx.notify();
+                    }
+                })),
+        )))
+}
+
 pub(in crate::pages::settings) fn panel(
     t: &Tokens,
     state: &Desktop,
@@ -214,6 +243,7 @@ pub(in crate::pages::settings) fn panel(
     let phase = state.phase();
     let factory_scope = state.factory_scope();
     let capture_scope = state.capture_scope();
+    let gh_link_scope = state.gh_link_scope();
     let scope = state.scope();
     let mut body = div().flex().flex_col().gap(px(space::SM));
     match phase {
@@ -234,6 +264,10 @@ pub(in crate::pages::settings) fn panel(
                         NativeScope::UartCapture,
                         l("串口本地录制", "Local UART Recording").into(),
                     ),
+                    (
+                        NativeScope::GhRpcLinkStatus,
+                        l("GH-RPC LinkStatus 查询", "GH-RPC LinkStatus Query").into(),
+                    ),
                 ],
                 |app, scope| app.preferences.mcp_local.select_scope(scope),
                 cx,
@@ -241,7 +275,9 @@ pub(in crate::pages::settings) fn panel(
             if !factory_scope {
                 body = body.child(crate::pages::choice::choice(
                     "mcp-local-view",
-                    if capture_scope {
+                    if gh_link_scope {
+                        l("已打开的 GH-RPC 串口波形", "Open GH-RPC UART Waveform")
+                    } else if capture_scope {
                         l("已打开的串口波形", "Open UART Waveform")
                     } else {
                         l("波形", "Waveform")
@@ -259,7 +295,10 @@ pub(in crate::pages::settings) fn panel(
                     |app, target| app.preferences.mcp_local.select(target),
                     cx,
                 ));
-                if !capture_scope && let Some(target) = selected {
+                if !capture_scope
+                    && !gh_link_scope
+                    && let Some(target) = selected
+                {
                     let choices =
                         std::iter::once((None, l("不共享统计", "No Statistics").to_string()))
                             .chain(
@@ -297,6 +336,7 @@ pub(in crate::pages::settings) fn panel(
                         && app.preferences.mcp_local.scope() == scope
                         && (factory_scope
                             || capture_scope
+                            || gh_link_scope
                             || app.preferences.mcp_local.selected_trace() == selected_trace)
                     {
                         if factory_scope {
@@ -356,8 +396,15 @@ pub(in crate::pages::settings) fn panel(
                         "Raw RX and TX are stored locally, up to 5 minutes or 32 MiB",
                     ));
             }
+            if gh_link_scope {
+                body = body.child(l(
+                    "只读查询；仅报告是否已入队",
+                    "Read-only query; reports queue admission only",
+                ));
+            }
             if !factory_scope
                 && !capture_scope
+                && !gh_link_scope
                 && let Some((_, name)) = state
                     .traces()
                     .iter()
@@ -395,6 +442,9 @@ pub(in crate::pages::settings) fn panel(
             }
             if capture_scope {
                 body = body.child(capture_controls(state, en, cx));
+            }
+            if gh_link_scope && let Some(controls) = gh_link_controls(state, en, cx) {
+                body = body.child(controls);
             }
             if let Some(ticket) = state.waiting() {
                 let buttons = div()
