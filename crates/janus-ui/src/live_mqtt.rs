@@ -3,7 +3,7 @@ use super::*;
 use gpui_kit::{
     ClipboardItem, PathPromptOptions,
     component::{
-        bubble::{Bubble, BubbleVariant},
+        bubble::{Bubble, BubbleContent, BubbleVariant},
         message::{Message, MessageAlignment, MessageContent, MessageHeader},
         message_scroller::{MessageScroller, MessageScrollerState},
     },
@@ -1092,6 +1092,28 @@ fn visible_messages(v: &View, q: &str, encoding: TerminalEncoding) -> Vec<Arc<Mq
     }
     rows
 }
+fn mqtt_bubble_fill(t: &Tokens, tx: bool) -> u32 {
+    if tx { t.accent_soft } else { t.surface_hover }
+}
+
+#[test]
+fn mqtt_bubble_palette_keeps_payload_and_metadata_readable() {
+    for base in [Tokens::LIGHT, Tokens::DARK] {
+        for high_contrast in [false, true] {
+            let t = base.with_appearance(0x00765f, high_contrast);
+            assert_ne!(mqtt_bubble_fill(&t, false), mqtt_bubble_fill(&t, true));
+            for tx in [false, true] {
+                for ink in [t.ink, t.ink_muted] {
+                    assert!(
+                        crate::ui::contrast(ink, mqtt_bubble_fill(&t, tx))
+                            >= if high_contrast { 7.0 } else { 4.5 }
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'_>) -> Div {
     let l = move |zh, eng| tr2(en, zh, eng);
     let id = s.id;
@@ -1244,21 +1266,41 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
                 } else {
                     BubbleVariant::Secondary
                 })
-                .child(
-                    stack()
-                        .gap(px(space::XS))
-                        .child(text(m.topic.clone(), tokens.ink_muted).truncate().text_xs())
-                        .children(
-                            m.retain
-                                .then(|| text(l("保留", "Retain"), tokens.ink_muted).text_xs()),
-                        )
-                        .child(text(short(&m.payload, encoding), tokens.ink)),
+                .content(
+                    BubbleContent::new()
+                        .bg(rgb(mqtt_bubble_fill(&tokens, tx)))
+                        .rounded(crate::ui::design::corner::LG)
+                        .border_color(rgb(tokens.line))
+                        .px(px(space::MD))
+                        .py(px(space::SM))
+                        .child(
+                            stack()
+                                .gap(px(space::XS))
+                                .child(
+                                    row()
+                                        .min_w_0()
+                                        .child(
+                                            text(m.topic.clone(), tokens.ink_muted)
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_xs(),
+                                        )
+                                        .children(m.retain.then(|| {
+                                            text(l("保留", "Retain"), tokens.ink_muted)
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                        })),
+                                )
+                                .child(text(short(&m.payload, encoding), tokens.ink)),
+                        ),
                 );
             Button::new(("mqtt-row", seq))
                 .ghost()
                 .w_full()
                 .h_auto()
-                .p_0()
+                .px(px(space::SM))
+                .py(px(space::XS))
                 .toggled(selected_id == Some(seq))
                 .accessibility_label(format!(
                     "{} · {}",
