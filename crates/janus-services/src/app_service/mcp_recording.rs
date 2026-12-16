@@ -1,5 +1,6 @@
-//! Test-gated policy only. Returns instructions for a future integration; no I/O,
-//! paths, device commands, recorder mutation or MCP exposure are implemented.
+//! Test-gated reducer and isolated Windows recorder proofs. The reducer has no
+//! I/O, and fixtures use synthetic provenance-bearing events and scratch storage.
+//! No MCP endpoint, real-device access, or production action is implemented.
 //! The trusted app supplies current authorized exact source/owner/root identity
 //! and one monotonic clock sampled on dispatch. An authenticated admission layer
 //! must never present a previously retired epoch as current. Before opening any
@@ -625,4 +626,540 @@ mod tests {
             Ok(Directive::Drain(id))
         );
     }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct FixtureAdmission<'a> {
+    // Synthetic open snapshot: real integration must derive it from the
+    // already-authorized actual live session, not wire data or a button event.
+    open: SessionKey,
+    root_revision: u64,
+    root: &'a std::path::Path,
+    origin: std::time::Instant,
+}
+
+#[cfg(windows)]
+impl super::AppService {
+    pub(super) fn fixture_uart_witness(
+        &self,
+        key: SessionKey,
+    ) -> Option<&std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        // Only a registered, explicitly owned test route is eligible. Do not
+        // attempt to fall back to DeviceId or to any actual L0 session.
+        let (registered, live) = self.fixture_uart_registry.get(&key.session_id)?;
+        (*registered == key && live.load(std::sync::atomic::Ordering::Acquire)).then_some(live)
+    }
+
+    fn fixture_retire_uart(&mut self, key: SessionKey) {
+        if let Some(live) = self.fixture_uart_witness(key) {
+            // Disable the independently held worker witness before removing
+            // its registry entry; a late packet may never recreate it.
+            live.store(false, std::sync::atomic::Ordering::Release);
+            self.fixture_uart_registry.remove(&key.session_id);
+        }
+    }
+
+    fn fixture_record_current(&self, scope: Scope, open: SessionKey, root_rev: u64) -> Current {
+        Current {
+            scope: Scope {
+                source: open,
+                root_revision: root_rev,
+                ..scope
+            },
+            eligible: self.fixture_uart_witness(open).is_some()
+                && open == scope.source
+                && self.mode() == super::ServiceMode::Hardware
+                && scope.binding.transport == TransportType::Serial
+                && self.stream_binding(open.session_id).ok() == Some(scope.binding),
+            writer_busy: self
+                .recordings
+                .get(&open.session_id)
+                .is_some_and(|writer| !writer.done() || writer.fixture_owner().is_some()),
+        }
+    }
+
+    fn fixture_accept_record_start(
+        &mut self,
+        policy: &mut Policy,
+        scope: Scope,
+        ticket: Ticket,
+        admission: FixtureAdmission<'_>,
+        limits: Limits,
+    ) -> std::io::Result<CaptureId> {
+        use std::io::ErrorKind;
+        let current = self.fixture_record_current(scope, admission.open, admission.root_revision);
+        let now = admission.origin.elapsed();
+        let Decision { intent: None, .. } = policy
+            .decision
+            .as_ref()
+            .ok_or(ErrorKind::PermissionDenied)?
+        else {
+            return Err(ErrorKind::PermissionDenied.into());
+        };
+        let Ok(Directive::Start(id, accepted)) = policy.decide(scope, ticket, true, current, now)
+        else {
+            return Err(ErrorKind::PermissionDenied.into());
+        };
+        // This AppService owner is exclusive between fresh shared-slot check,
+        // permit consumption above and insertion below; no event can interleave.
+        let result = (|| {
+            if limits.max_bytes > accepted.max_bytes
+                || limits.max_duration > accepted.max_duration
+                || limits.max_duration.is_zero()
+            {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            let deadline = std::time::Instant::now()
+                .checked_add(limits.max_duration)
+                .ok_or(ErrorKind::InvalidInput)?;
+            let next = self
+                .recording_epoch
+                .checked_add(1)
+                .ok_or(ErrorKind::InvalidData)?;
+            let writer_key = SessionKey {
+                session_id: scope.source.session_id,
+                epoch: next,
+            };
+            let witness = self
+                .fixture_uart_witness(scope.source)
+                .ok_or(ErrorKind::PermissionDenied)?
+                .clone();
+            let mut writer = crate::recorder::Recorder::start_bounded_raw(
+                admission.root,
+                writer_key,
+                id.0,
+                limits.max_bytes,
+                deadline,
+                witness,
+            )?;
+            writer.bind_fixture_source(scope.source, scope.binding);
+            self.recording_epoch = next;
+            self.recordings.insert(scope.source.session_id, writer);
+            Ok(id)
+        })();
+        if result.is_err() {
+            policy.writer_finished(id, Outcome::Failed, admission.origin.elapsed());
+        }
+        result
+    }
+
+    fn fixture_drain_owned(&mut self, policy: &Policy, directive: Directive) -> bool {
+        let Directive::Drain(id) = directive else {
+            return false;
+        };
+        let Some(record) = policy
+            .recording
+            .as_ref()
+            .filter(|r| r.id == id && r.status == Status::Draining)
+        else {
+            return false;
+        };
+        if let Some(writer) = self.recordings.get_mut(&record.scope.source.session_id)
+            && writer.fixture_owner() == Some(id.0)
+        {
+            writer.stop();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn fixture_accept_record_stop(
+        &mut self,
+        policy: &mut Policy,
+        scope: Scope,
+        ticket: Ticket,
+        admission: FixtureAdmission<'_>,
+    ) -> bool {
+        if !policy.decision.as_ref().is_some_and(|d| d.intent.is_some()) {
+            return false;
+        }
+        let current = self.fixture_record_current(scope, admission.open, admission.root_revision);
+        policy
+            .decide(scope, ticket, true, current, admission.origin.elapsed())
+            .is_ok_and(|directive| self.fixture_drain_owned(policy, directive))
+    }
+
+    fn fixture_record_tick(
+        &mut self,
+        policy: &mut Policy,
+        admission: Option<FixtureAdmission<'_>>,
+        now: Duration,
+    ) {
+        let Some(record) = policy.recording.as_ref().filter(|record| record.pending()) else {
+            return;
+        };
+        let scope = record.scope;
+        let id = record.id;
+        let current =
+            admission.map(|v| self.fixture_record_current(scope, v.open, v.root_revision));
+        if let Some(drain) = policy.refresh(current, now) {
+            self.fixture_drain_owned(policy, drain);
+        }
+        let Some(writer) = self
+            .recordings
+            .get(&scope.source.session_id)
+            .filter(|w| w.fixture_owner() == Some(id.0))
+        else {
+            policy.writer_finished(id, Outcome::Failed, now);
+            return;
+        };
+        let (opened, done, status) = (writer.fixture_opened(), writer.done(), writer.status());
+        if opened && let Some(drain) = policy.writer_opened(id, current, now) {
+            self.fixture_drain_owned(policy, drain);
+        }
+        if done {
+            // Publication does not release the shared slot before this
+            // exact terminal acknowledgement. No file/handle is still open.
+            let outcome = if status == crate::RecordingStatus::Finished
+                && (opened
+                    || policy
+                        .recording
+                        .as_ref()
+                        .is_some_and(|r| r.status == Status::Draining))
+            {
+                Outcome::Finished
+            } else {
+                Outcome::Failed
+            };
+            if policy.writer_finished(id, outcome, now) {
+                self.recordings.remove(&scope.source.session_id);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn real_recorder_respects_shared_slot_and_counts_both_raw_files() -> std::io::Result<()> {
+    use super::{AppService, Connection, DataPacket, DeviceEvent, Direction, PlainStream};
+    use std::{
+        io,
+        sync::{Arc, atomic::AtomicU64},
+        time::Instant,
+    };
+    fn typed(key: SessionKey, seq: u64, payload: &'static [u8]) -> DeviceEvent {
+        DeviceEvent::Transport(
+            key,
+            seq,
+            crate::TransportEvent::Data {
+                packet: crate::Packet {
+                    timestamp: Instant::now(),
+                    direction: Direction::Rx,
+                    route: crate::Route::Default,
+                    boundary: crate::Boundary::Stream,
+                    payload: Arc::from(payload),
+                    retain: false,
+                    mqtt_qos: None,
+                },
+                request_id: None,
+            },
+        )
+    }
+    let home = std::env::temp_dir().join(format!(
+        "janus-mcp-raw-proof-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&home)?;
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if self.0.parent() == Some(std::env::temp_dir().as_path()) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+    let home = Cleanup(home);
+    let mut app = AppService::new();
+    let key = SessionKey {
+        session_id: 9,
+        epoch: 1,
+    };
+    app.connections.insert(
+        9,
+        Connection::Hardware {
+            stream: PlainStream::new("serial", Instant::now()),
+            generation: Arc::new(AtomicU64::new(0)),
+        },
+    );
+    app.fixture_uart_registry
+        .insert(9, (key, Arc::new(std::sync::atomic::AtomicBool::new(true))));
+    let selected = Scope {
+        owner: OwnerEpoch(5),
+        source: key,
+        binding: app.stream_binding(9).unwrap(),
+        root_revision: 7,
+    };
+    let mut policy = Policy::default();
+    let now = Instant::now();
+    let cap = Limits {
+        max_bytes: 70,
+        max_duration: Duration::from_secs(2),
+    };
+
+    let manual = home.0.join("manual");
+    app.start_recording(9, &manual, true, false)?;
+    assert_eq!(
+        policy.request(
+            selected,
+            Action::Start,
+            app.fixture_record_current(selected, key, 7),
+            Duration::ZERO
+        ),
+        Err(Reject::Busy)
+    );
+    app.stop_recording(9)?;
+    while !app.recordings.get(&9).unwrap().done() {
+        assert!(now.elapsed() < Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let current = app.fixture_record_current(selected, key, 7);
+    let ticket = policy
+        .request(selected, Action::Start, current, Duration::ZERO)
+        .unwrap();
+    let admission = FixtureAdmission {
+        open: key,
+        root_revision: 7,
+        root: &home.0,
+        origin: now,
+    };
+    let _ = app.fixture_accept_record_start(&mut policy, selected, ticket, admission, cap)?;
+    assert_eq!(
+        app.fixture_accept_record_start(&mut policy, selected, ticket, admission, cap)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert!(
+        app.start_recording(9, &home.0.join("second"), true, false)
+            .is_err()
+    );
+    assert_eq!(
+        app.stop_recording(9).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    app.handle_device_event(
+        9,
+        DeviceEvent::Packet(DataPacket {
+            payload: b"untagged mirror".to_vec(),
+            direction: Direction::Rx,
+            timestamp: Instant::now(),
+        }),
+    );
+    app.handle_device_event(
+        9,
+        typed(SessionKey { epoch: 2, ..key }, 99, b"stale foreign epoch"),
+    );
+    app.handle_device_event(9, typed(key, 1, b"first packet"));
+    app.handle_device_event(9, typed(key, 1, b"duplicate replay"));
+    app.handle_device_event(9, typed(key, 2, b"second packet"));
+    app.handle_device_event(9, typed(key, 3, b"last packet"));
+    while !app.recordings.get(&9).unwrap().done() {
+        assert!(now.elapsed() < Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let family = home.0.join("log/uart/mcp");
+    let paths = std::fs::read_dir(&family)?
+        .map(|e| e.map(|e| e.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    assert_eq!(paths.len(), 2);
+    let used = paths
+        .iter()
+        .map(|p| std::fs::metadata(p).unwrap().len())
+        .sum::<u64>();
+    assert!(used <= cap.max_bytes);
+    let payload = paths
+        .iter()
+        .find(|path| path.extension().is_some_and(|ext| ext == "dat"))
+        .unwrap();
+    assert_eq!(std::fs::read(payload)?, b"first packetsecond packet");
+    assert_eq!(
+        app.recording_status(9),
+        Some(crate::RecordingStatus::Finished)
+    );
+    assert!(
+        app.start_recording(9, &home.0.join("still-held"), true, false)
+            .is_err()
+    );
+    app.fixture_record_tick(&mut policy, Some(admission), now.elapsed());
+    assert_eq!(policy.status(selected), Some(Status::Finished));
+    assert!(!app.recordings.contains_key(&9));
+    let stop_case = policy
+        .request(
+            selected,
+            Action::Start,
+            app.fixture_record_current(selected, key, 7),
+            now.elapsed(),
+        )
+        .unwrap();
+    app.fixture_accept_record_start(&mut policy, selected, stop_case, admission, LIMITS)?;
+    let stop = policy
+        .request(
+            selected,
+            Action::Stop,
+            app.fixture_record_current(selected, key, 7),
+            now.elapsed(),
+        )
+        .unwrap();
+    let foreign = Scope {
+        owner: OwnerEpoch(6),
+        ..selected
+    };
+    assert!(!app.fixture_accept_record_stop(&mut policy, foreign, stop, admission));
+    assert!(app.fixture_accept_record_stop(&mut policy, selected, stop, admission));
+    assert_eq!(policy.status(selected), Some(Status::Draining));
+    let drain_by = Instant::now() + Duration::from_secs(2);
+    while policy.status(selected) == Some(Status::Draining) {
+        assert!(Instant::now() < drain_by);
+        app.fixture_record_tick(&mut policy, Some(admission), now.elapsed());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(policy.status(selected), Some(Status::Finished));
+    assert!(!app.recordings.contains_key(&9));
+
+    let permit = policy
+        .request(
+            selected,
+            Action::Start,
+            app.fixture_record_current(selected, key, 7),
+            now.elapsed(),
+        )
+        .unwrap();
+    let id = app.fixture_accept_record_start(&mut policy, selected, permit, admission, LIMITS)?;
+    let until = Instant::now() + Duration::from_secs(2);
+    while !app.recordings.get(&9).unwrap().fixture_opened() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    app.bind_protocol(
+        selected.binding,
+        "json-lines",
+        1,
+        Some(crate::NumericMapping {
+            pointer: "/x",
+            channel: "x",
+        }),
+    )
+    .map_err(io::Error::other)?;
+    app.handle_device_event(9, typed(key, 4, b"replacement packet must stay out"));
+    while !app.recordings.get(&9).unwrap().done() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let exact_file = family.join(format!("capture-{:016x}.dat", id.0));
+    assert_eq!(std::fs::metadata(&exact_file)?.len(), 0);
+    app.fixture_record_tick(&mut policy, Some(admission), now.elapsed());
+    assert!(!app.recordings.contains_key(&9));
+    assert_eq!(policy.status(selected), None);
+
+    // A revoked/removed exact live registry entry must stop dispatch even
+    // while the old connection and the matching typed packet still exist.
+    let rebound = Scope {
+        binding: app.stream_binding(9).unwrap(),
+        ..selected
+    };
+    let ticket = policy
+        .request(
+            rebound,
+            Action::Start,
+            app.fixture_record_current(rebound, key, 7),
+            now.elapsed(),
+        )
+        .unwrap();
+    let id = app.fixture_accept_record_start(&mut policy, rebound, ticket, admission, LIMITS)?;
+    let until = Instant::now() + Duration::from_secs(2);
+    while !app.recordings.get(&9).unwrap().fixture_opened() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    app.fixture_retire_uart(key);
+    assert!(!app.fixture_record_current(rebound, key, 7).eligible);
+    app.handle_device_event(9, typed(key, 5, b"removed registry sentinel"));
+    while !app.recordings.get(&9).unwrap().done() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        std::fs::metadata(family.join(format!("capture-{:016x}.dat", id.0)))?.len(),
+        0
+    );
+    app.fixture_record_tick(&mut policy, Some(admission), now.elapsed());
+    assert!(!app.recordings.contains_key(&9));
+    assert_eq!(policy.status(rebound), None);
+
+    // If the registered witness is lost before worker dispatch, even its
+    // fixed namespace and header must not be created.
+    let unopened = home.0.join("withdrawn");
+    std::fs::create_dir(&unopened)?;
+    let worker = crate::recorder::Recorder::start_bounded_raw(
+        &unopened,
+        key,
+        117,
+        LIMITS.max_bytes,
+        Instant::now() + Duration::from_secs(2),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )?;
+    let until = Instant::now() + Duration::from_secs(2);
+    while !worker.done() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!worker.fixture_opened());
+    assert!(!unopened.join("log").exists());
+
+    // Reparse destination is another empty directory under this isolated
+    // test root, never a user directory or a remote target.
+    let sandbox = home.0.join("reparse-check");
+    let plain = sandbox.join("unrelated");
+    std::fs::create_dir_all(&plain)?;
+    let filter = sandbox.join("log");
+    match std::os::windows::fs::symlink_dir(&plain, &filter) {
+        Ok(()) => {
+            let mut writer = crate::recorder::Recorder::start_bounded_raw(
+                &sandbox,
+                key,
+                118,
+                LIMITS.max_bytes,
+                Instant::now() + Duration::from_secs(2),
+                Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            )?;
+            let until = Instant::now() + Duration::from_secs(2);
+            while !writer.done() {
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(!writer.fixture_opened());
+            assert!(matches!(writer.status(), crate::RecordingStatus::Failed(_)));
+            assert!(std::fs::read_dir(&plain)?.next().is_none());
+            writer.stop();
+            std::fs::remove_dir(&filter)?;
+        }
+        Err(error) if matches!(error.raw_os_error(), Some(1314 | 5)) => {
+            eprintln!("isolated Windows symbolic-link assertion unavailable: {error}");
+            std::fs::write(&filter, b"untouched")?;
+            let writer = crate::recorder::Recorder::start_bounded_raw(
+                &sandbox,
+                key,
+                118,
+                LIMITS.max_bytes,
+                Instant::now() + Duration::from_secs(2),
+                Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            )?;
+            let until = Instant::now() + Duration::from_secs(2);
+            while !writer.done() {
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(!writer.fixture_opened());
+            assert!(matches!(writer.status(), crate::RecordingStatus::Failed(_)));
+            assert_eq!(std::fs::read(filter)?, b"untouched");
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(())
 }

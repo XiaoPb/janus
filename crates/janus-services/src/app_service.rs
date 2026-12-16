@@ -373,6 +373,8 @@ pub struct AppService {
     pipeline: PlotPipeline,
     recordings: HashMap<DeviceId, crate::recorder::Recorder>,
     recording_epoch: u64,
+    #[cfg(all(test, windows))]
+    fixture_uart_registry: HashMap<DeviceId, (crate::SessionKey, Arc<AtomicBool>)>,
     retired_queries: std::collections::VecDeque<(StreamBinding, TypedStatus)>,
     csv_monitors: HashMap<DeviceId, crate::protocol_csv::Monitor>,
     pub(crate) mqtt_views: crate::mqtt_workspace::Views,
@@ -407,6 +409,8 @@ impl AppService {
             pipeline: PlotPipeline::default(),
             recordings: HashMap::new(),
             recording_epoch: 0,
+            #[cfg(all(test, windows))]
+            fixture_uart_registry: HashMap::new(),
             retired_queries: Default::default(),
             csv_monitors: HashMap::new(),
             mqtt_views: Default::default(),
@@ -866,6 +870,36 @@ impl AppService {
     }
 
     fn handle_device_event(&mut self, device_id: DeviceId, event: DeviceEvent) {
+        #[cfg(all(test, windows))]
+        if let Some((expected_key, binding)) = self
+            .recordings
+            .get(&device_id)
+            .and_then(crate::recorder::Recorder::fixture_source)
+        {
+            let same_current = self.stream_binding(device_id).ok() == Some(binding)
+                && self.fixture_uart_witness(expected_key).is_some();
+            if let Some(writer) = self.recordings.get_mut(&device_id) {
+                if !same_current {
+                    writer.stop();
+                } else if let DeviceEvent::Transport(
+                    key,
+                    sequence,
+                    crate::TransportEvent::Data { packet, .. },
+                ) = &event
+                    && *key == expected_key
+                    && packet.route == crate::Route::Default
+                    && packet.boundary == crate::Boundary::Stream
+                    && !packet.retain
+                    && packet.mqtt_qos.is_none()
+                {
+                    // Only provenance-bearing L0 data from the exact session
+                    // is eligible. The duplicate legacy DeviceId projection
+                    // must never enter an owned capture. A changed binding
+                    // cannot reuse the old capture even for that session.
+                    writer.offer_fixture_data(*sequence, packet);
+                }
+            }
+        }
         let Some(Connection::Hardware { stream, generation }) =
             self.connections.get_mut(&device_id)
         else {
@@ -888,7 +922,13 @@ impl AppService {
             #[cfg(feature = "ble-native")]
             DeviceEvent::GattPacket(packet, path) => {
                 if let Some(writer) = self.recordings.get_mut(&device_id) {
-                    writer.offer_gatt(&packet, path.service, path.characteristic);
+                    #[cfg(all(test, windows))]
+                    let legacy = writer.fixture_owner().is_none();
+                    #[cfg(not(all(test, windows)))]
+                    let legacy = true;
+                    if legacy {
+                        writer.offer_gatt(&packet, path.service, path.characteristic);
+                    }
                 }
                 // Track partial lines even on unselected paths to avoid decoding old tails on rebind.
                 if packet.direction == Direction::Rx && !packet.payload.is_empty() {
@@ -939,7 +979,13 @@ impl AppService {
             }
             DeviceEvent::Packet(packet) => {
                 if let Some(writer) = self.recordings.get_mut(&device_id) {
-                    writer.offer(&packet);
+                    #[cfg(all(test, windows))]
+                    let legacy = writer.fixture_owner().is_none();
+                    #[cfg(not(all(test, windows)))]
+                    let legacy = true;
+                    if legacy {
+                        writer.offer(&packet);
+                    }
                 }
                 stream.receive(
                     &packet,
@@ -1072,6 +1118,14 @@ impl AppService {
                 "previous recording still running",
             ));
         }
+        #[cfg(all(test, windows))]
+        if self
+            .recordings
+            .get(&id)
+            .is_some_and(|r| r.fixture_owner().is_some())
+        {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
         self.recording_epoch += 1;
         let key = crate::SessionKey {
             session_id: id,
@@ -1089,6 +1143,10 @@ impl AppService {
             .recordings
             .get_mut(&id)
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no recording"))?;
+        #[cfg(all(test, windows))]
+        if writer.fixture_owner().is_some() {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
         if writer.mark_terminal_stop(Instant::now()) {
             for event in self.devices.drain_ready_snapshot(id) {
                 self.handle_device_event(id, event);

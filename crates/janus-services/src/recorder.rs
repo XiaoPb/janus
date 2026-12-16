@@ -38,6 +38,8 @@ struct Progress {
     opened: AtomicBool,
     terminal_path: OnceLock<PathBuf>,
     error: OnceLock<String>,
+    #[cfg(all(test, windows))]
+    fixture_finished: AtomicBool,
 }
 
 struct Reservation(Arc<Progress>, usize);
@@ -153,6 +155,12 @@ pub(crate) struct Recorder {
     queue: Option<SyncSender<Capture>>,
     progress: Arc<Progress>,
     worker: Option<JoinHandle<()>>,
+    #[cfg(all(test, windows))]
+    fixture: Option<(u64, Arc<AtomicBool>)>,
+    #[cfg(all(test, windows))]
+    fixture_source: Option<(SessionKey, crate::StreamBinding)>,
+    #[cfg(all(test, windows))]
+    fixture_sequence: u64,
 }
 
 impl Recorder {
@@ -329,6 +337,136 @@ impl Recorder {
         Ok(recorder)
     }
 
+    /// Test-only path through the real recorder and raw sink. Host-owned root
+    /// is trusted; no address, route strings, text, sidecars or policy files.
+    #[cfg(all(test, windows))]
+    pub(crate) fn start_bounded_raw(
+        root: &Path,
+        key: SessionKey,
+        capture: u64,
+        max_bytes: u64,
+        deadline: Instant,
+        witness: Arc<AtomicBool>,
+    ) -> io::Result<Self> {
+        let mut left = RecordingSink::raw_budget(key, max_bytes)?;
+        let started = Instant::now();
+        let root = root.to_owned();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = shutdown.clone();
+        let mut recorder = Self::spawn(CAPACITY, move |rx, progress| {
+            let expired = || {
+                !witness.load(Ordering::Acquire)
+                    || stop.load(Ordering::Acquire)
+                    || Instant::now() >= deadline
+            };
+            if !expired() {
+                let _root = crate::protocol_csv::naming::checked_directory(&root)?;
+                let dir = root.join("log").join("uart").join("mcp");
+                let _held = crate::protocol_csv::naming::create_recording_directory(&dir)?;
+                if !expired() {
+                    let path = dir.join(format!("capture-{capture:016x}"));
+                    let (_, mut sink) = open_terminal(&path, key, true, false)?;
+                    if !expired() {
+                        progress.opened.store(true, Ordering::Release);
+                        let mut last = 0;
+                        while !expired() {
+                            let wait = std::time::Duration::from_millis(20)
+                                .min(deadline.saturating_duration_since(Instant::now()));
+                            match rx.recv_timeout(wait) {
+                                Ok(capture) => {
+                                    if expired() {
+                                        break;
+                                    }
+                                    if capture.gatt.is_some() || capture.message.is_some() {
+                                        return Err(io::ErrorKind::InvalidData.into());
+                                    }
+                                    let packet = capture.packet;
+                                    if packet.timestamp >= deadline {
+                                        break;
+                                    }
+                                    let ms = u64::try_from(
+                                        packet
+                                            .timestamp
+                                            .saturating_duration_since(started)
+                                            .as_millis(),
+                                    )
+                                    .map_err(|_| io::ErrorKind::InvalidData)?
+                                    .max(last);
+                                    if !sink.budgeted_raw_chunk(
+                                        key,
+                                        ms,
+                                        packet.direction,
+                                        &packet.payload,
+                                        &mut left,
+                                    )? {
+                                        break;
+                                    }
+                                    last = ms;
+                                }
+                                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                    }
+                    sink.finish()?;
+                }
+            }
+            // Ack state is visible only after sink/dir handles are gone and
+            // the outer worker thread has actually returned.
+            progress.fixture_finished.store(true, Ordering::Release);
+            Ok(())
+        })?;
+        recorder.since = Some(started);
+        recorder.fixture = Some((capture, shutdown));
+        Ok(recorder)
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn fixture_owner(&self) -> Option<u64> {
+        self.fixture.as_ref().map(|(owner, _)| *owner)
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn fixture_opened(&self) -> bool {
+        self.fixture.is_some() && self.progress.opened.load(Ordering::Acquire)
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn bind_fixture_source(&mut self, key: SessionKey, binding: crate::StreamBinding) {
+        self.fixture_source = Some((key, binding));
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn fixture_source(&self) -> Option<(SessionKey, crate::StreamBinding)> {
+        self.fixture_source
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn offer_fixture_data(&mut self, sequence: u64, packet: &crate::Packet) {
+        if sequence <= self.fixture_sequence
+            || self.queue.is_none()
+            || packet.payload.is_empty()
+            || self.outside_segment(packet.timestamp)
+        {
+            return;
+        }
+        self.fixture_sequence = sequence;
+        if packet.payload.len() > MAX_PACKET {
+            self.interrupt("oversized capture packet".into());
+            return;
+        }
+        self.enqueue(Capture {
+            reservation: None,
+            packet: DataPacket {
+                payload: packet.payload.to_vec(),
+                timestamp: packet.timestamp,
+                direction: packet.direction,
+            },
+            message: None,
+            gatt: None,
+        });
+    }
+
     fn spawn(
         capacity: usize,
         run: impl FnOnce(mpsc::Receiver<Capture>, &Progress) -> io::Result<()> + Send + 'static,
@@ -353,6 +491,12 @@ impl Recorder {
             until: None,
             worker: Some(worker),
             progress,
+            #[cfg(all(test, windows))]
+            fixture: None,
+            #[cfg(all(test, windows))]
+            fixture_source: None,
+            #[cfg(all(test, windows))]
+            fixture_sequence: 0,
         })
     }
 
@@ -369,6 +513,10 @@ impl Recorder {
             return RecordingStatus::Failed(e.clone());
         }
         if done {
+            #[cfg(all(test, windows))]
+            if self.fixture.is_some() && self.progress.fixture_finished.load(Ordering::Acquire) {
+                return RecordingStatus::Finished;
+            }
             if self.queue.is_some() {
                 return RecordingStatus::Failed("recording worker exited unexpectedly".into());
             }
@@ -393,10 +541,15 @@ impl Recorder {
         self.since.is_some_and(|start| at < start) || self.until.is_some_and(|end| at > end)
     }
     pub fn stop(&mut self) {
+        #[cfg(all(test, windows))]
+        if let Some((_, halt)) = &self.fixture {
+            halt.store(true, Ordering::Release);
+        }
         self.queue.take();
     }
     pub fn interrupt(&mut self, reason: String) {
-        if self.queue.take().is_some() {
+        if self.queue.is_some() {
+            self.stop();
             let _ = self.progress.error.set(reason);
         }
     }
@@ -464,6 +617,10 @@ impl Recorder {
         });
     }
     fn enqueue(&mut self, capture: Capture) {
+        #[cfg(all(test, windows))]
+        if self.fixture.is_some() && self.done() {
+            return;
+        }
         let Some(queue) = &self.queue else { return };
         if self.outside_segment(capture.packet.timestamp) {
             return;
@@ -475,7 +632,15 @@ impl Recorder {
         if let Err(e) = queue.try_send(capture) {
             let reason = match e {
                 TrySendError::Full(_) => "recording queue full; capture interrupted",
-                TrySendError::Disconnected(_) => "recording worker disconnected",
+                TrySendError::Disconnected(_) => {
+                    #[cfg(all(test, windows))]
+                    if self.fixture.is_some() {
+                        // Worker owns the outcome. It may be dropping its
+                        // receiver immediately before publishing terminal state.
+                        return;
+                    }
+                    "recording worker disconnected"
+                }
             };
             self.interrupt(reason.into());
         }

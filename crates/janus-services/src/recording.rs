@@ -118,6 +118,43 @@ struct Raw {
     last_ms: u64,
 }
 
+fn write_index_header(mut writer: impl Write, session: SessionKey) -> io::Result<()> {
+    writeln!(
+        writer,
+        "JANUS-IDX\t1\t{}\t{}",
+        session.session_id, session.epoch
+    )
+}
+
+fn write_index_row(
+    mut writer: impl Write,
+    ms: u64,
+    direction: Direction,
+    offset: u64,
+    len: usize,
+) -> io::Result<()> {
+    writeln!(writer, "{ms}\t{}\t{offset}\t{len}", tag(direction))
+}
+
+#[cfg(all(test, windows))]
+#[derive(Default)]
+struct CountIndex(u64);
+
+#[cfg(all(test, windows))]
+impl Write for CountIndex {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(bytes.len() as u64)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 pub struct RecordingSink {
     session: SessionKey,
     raw: Option<Raw>,
@@ -180,11 +217,7 @@ impl RecordingSink {
         let raw = if binary {
             let data = open("capture.bin", "dat")?;
             let mut index = open("capture.idx", "idx")?;
-            writeln!(
-                index,
-                "JANUS-IDX\t1\t{}\t{}",
-                session.session_id, session.epoch
-            )?;
+            write_index_header(&mut index, session)?;
             index.flush()?;
             Some(Raw {
                 data,
@@ -242,18 +275,52 @@ impl RecordingSink {
         self.failed = true;
         raw.data.write_all(bytes)?;
         raw.data.flush()?;
-        writeln!(
-            raw.index,
-            "{ms}\t{}\t{}\t{}",
-            tag(direction),
-            raw.offset,
-            bytes.len()
-        )?;
+        write_index_row(&mut raw.index, ms, direction, raw.offset, bytes.len())?;
         raw.index.flush()?;
         raw.offset = end;
         raw.last_ms = ms;
         self.failed = false;
         Ok(())
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn raw_budget(session: SessionKey, max: u64) -> io::Result<u64> {
+        let mut header = CountIndex::default();
+        write_index_header(&mut header, session)?;
+        max.checked_sub(header.0)
+            .ok_or_else(|| invalid("capture budget smaller than index header"))
+    }
+
+    /// A false result is a normal limit, with neither file modified.
+    #[cfg(all(test, windows))]
+    pub(crate) fn budgeted_raw_chunk(
+        &mut self,
+        session: SessionKey,
+        ms: u64,
+        direction: Direction,
+        bytes: &[u8],
+        remaining: &mut u64,
+    ) -> io::Result<bool> {
+        self.ready(session)?;
+        let raw = self
+            .raw
+            .as_ref()
+            .ok_or_else(|| invalid("raw capture missing"))?;
+        if self.text.is_some() {
+            return Err(invalid("raw capture cannot have a text sink"));
+        }
+        let mut row = CountIndex::default();
+        write_index_row(&mut row, ms, direction, raw.offset, bytes.len())?;
+        let cost = row
+            .0
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| invalid("capture budget overflow"))?;
+        let Some(left) = remaining.checked_sub(cost) else {
+            return Ok(false);
+        };
+        self.chunk(session, ms, direction, bytes)?;
+        *remaining = left;
+        Ok(true)
     }
 
     /// One complete decoded line without terminators. UTF-8 TSV with the
