@@ -4,7 +4,7 @@ use super::*;
 use crate::{SessionKey, device_manager::DeviceHandle};
 use janus_transports::{
     TcpTransport,
-    mqtt::{Mqtt311Options, MqttConnAck},
+    mqtt::{Mqtt311Options, MqttReady},
     session::Session as TransportSession,
 };
 use std::{
@@ -56,7 +56,7 @@ pub struct PreparedNetwork {
     pub endpoint: String,
     pub peer_endpoint: Option<SocketAddr>,
     identity: Option<crate::automation_plans::DeviceIdentity>,
-    mqtt_ack: Option<MqttConnAck>,
+    mqtt_ready: Option<MqttReady>,
 }
 
 impl NetworkTarget {
@@ -199,7 +199,6 @@ impl NetworkTarget {
             }
         };
         let handle = DeviceHandle::open(session)?;
-        let mqtt_ack = mqtt_ready.and_then(|ready| ready.snapshot());
         let peer_endpoint = rfc_probe
             .and_then(|probe| probe.get().copied())
             .or_else(|| peer_probe.and_then(|probe| probe.get().copied()));
@@ -236,7 +235,7 @@ impl NetworkTarget {
             endpoint,
             peer_endpoint,
             identity,
-            mqtt_ack,
+            mqtt_ready,
         })
     }
 }
@@ -263,8 +262,8 @@ impl AppService {
         if let Some(identity) = ready.identity {
             self.automation_devices.insert(key.session_id, identity);
         }
-        if let Some(ack) = ready.mqtt_ack {
-            self.mqtt_views.connected(key, ack);
+        if let Some(metadata) = ready.mqtt_ready {
+            self.mqtt_views.connected(key, metadata);
         }
         self.publish_connected(key.session_id, ready.kind);
         Ok(key)
@@ -486,7 +485,7 @@ impl AppService {
                 peer_endpoint: Some(endpoint),
                 // Ephemeral remote ports cannot identify a durable automation target.
                 identity: None,
-                mqtt_ack: None,
+                mqtt_ready: None,
             })?;
             let peer = TcpAcceptedPeer { session, endpoint };
             listener.status.peers.push(peer);

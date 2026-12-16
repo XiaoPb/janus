@@ -473,3 +473,99 @@ fn live_qos_records_real_broker_grant_and_only_acknowledged_tx() {
     app.disconnect_mqtt(key).unwrap();
     broker.join().unwrap();
 }
+
+#[test]
+fn live_recovery_refreshes_connack_without_replacing_the_app_session() {
+    use janus_services::{AppService, Control, Direction, NetworkTarget, SendRequest, SessionKey};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (drop_first, stop_first) = mpsc::sync_channel(1);
+    let (second_started, second_ready) = mpsc::sync_channel(1);
+    let (second_ack, allow_ack) = mpsc::sync_channel(1);
+    let broker = thread::spawn(move || {
+        let (mut first, _) = listener.accept().unwrap();
+        first.set_read_timeout(Some(WAIT)).unwrap();
+        expect(&mut first, b"\x10\x0e\0\x04MQTT\x04\0\0\0\0\x02j1");
+        first.write_all(b"\x20\x02\0\0").unwrap();
+        expect(&mut first, b"\x82\x06\0\x01\0\x01a\0");
+        first.write_all(b"\x90\x03\0\x01\0").unwrap();
+        expect(&mut first, b"\x32\x06\0\x01a\0\x02T");
+        stop_first.recv_timeout(WAIT).unwrap();
+        drop(first);
+        let (mut second, _) = listener.accept().unwrap();
+        second.set_read_timeout(Some(WAIT)).unwrap();
+        expect(&mut second, b"\x10\x0e\0\x04MQTT\x04\0\0\0\0\x02j1");
+        second_started.send(()).unwrap();
+        allow_ack.recv_timeout(WAIT).unwrap();
+        second.write_all(b"\x20\x02\x01\0").unwrap();
+        // Only the original QoS1 in-flight packet is retried, with DUP and the same ID.
+        expect(&mut second, b"\x3a\x06\0\x01a\0\x02T");
+        second.write_all(b"\x40\x02\0\x02").unwrap();
+        // No automatic SUBSCRIBE or fresh PUBLISH occurs.
+        expect(&mut second, b"\xe0\0");
+    });
+    let target = NetworkTarget::MqttTcpConfigured {
+        host: "127.0.0.1".into(),
+        port,
+        options: Mqtt311Options::new("j1")
+            .unwrap()
+            .with_clean_session(false)
+            .with_in_process_recovery()
+            .unwrap(),
+    };
+    let mut app = AppService::new();
+    let key = app.attach_network(target.open().unwrap()).unwrap();
+    assert!(!app.mqtt_connack(key).unwrap().session_present);
+    app.execute(key, Control::Subscribe("a".into())).unwrap();
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        app.pump();
+        if app.mqtt_snapshot(key).unwrap().subscriptions == ["a"] {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(2));
+    }
+    app.execute(
+        key,
+        Control::MqttPublish(SendRequest::topic("a", b"T".to_vec()), MqttQos::AtLeastOnce),
+    )
+    .unwrap();
+    drop_first.send(()).unwrap();
+    second_ready.recv_timeout(WAIT).unwrap();
+    assert!(app.mqtt_connack(key).is_none());
+    assert_eq!(app.mqtt_snapshot(key).unwrap().subscriptions, ["a"]);
+    assert!(app.execute(key, Control::Subscribe("b".into())).is_err());
+    assert!(app.mqtt_snapshot(key).unwrap().messages.is_empty());
+    second_ack.send(()).unwrap();
+    let deadline = std::time::Instant::now() + WAIT;
+    while !app.mqtt_connack(key).is_some_and(|ack| ack.session_present) {
+        app.pump();
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(app.session_key(key.session_id), Some(key));
+    assert_eq!(app.mqtt_snapshot(key).unwrap().subscriptions, ["a"]);
+    let deadline = std::time::Instant::now() + WAIT;
+    let messages = loop {
+        app.pump();
+        let messages = app.mqtt_snapshot(key).unwrap().messages;
+        if !messages.is_empty() {
+            break messages;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(2));
+    };
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].direction, Direction::Tx);
+    assert_eq!(messages[0].mqtt_qos, Some(MqttQos::AtLeastOnce));
+    assert_eq!(messages[0].payload.as_ref(), b"T");
+    let stale = SessionKey {
+        epoch: key.epoch + 1,
+        ..key
+    };
+    assert!(app.mqtt_connack(stale).is_none());
+    app.disconnect(key.session_id).unwrap();
+    assert!(app.mqtt_connack(key).is_none());
+    broker.join().unwrap();
+}

@@ -40,7 +40,7 @@ pub(crate) struct Views {
 }
 #[derive(Default)]
 struct View {
-    connack: Option<janus_transports::mqtt::MqttConnAck>,
+    ready: Option<janus_transports::mqtt::MqttReady>,
     subscriptions: BTreeMap<Arc<str>, Option<MqttQos>>,
     pending_grants: BTreeMap<u64, MqttQos>,
     pending_removals: BTreeMap<u64, Arc<str>>,
@@ -157,8 +157,8 @@ impl Views {
             .insert(id, filter);
     }
 
-    pub(crate) fn connected(&mut self, key: SessionKey, ack: janus_transports::mqtt::MqttConnAck) {
-        self.sessions.entry(key).or_default().connack = Some(ack);
+    pub(crate) fn connected(&mut self, key: SessionKey, ready: janus_transports::mqtt::MqttReady) {
+        self.sessions.entry(key).or_default().ready = Some(ready);
     }
 
     pub(crate) fn pending(&mut self, key: SessionKey, id: u64, topic: String) {
@@ -258,7 +258,12 @@ impl AppService {
         if live.state != crate::TransportState::Open || !live.capabilities.topics {
             return None;
         }
-        self.mqtt_views.sessions.get(&key)?.connack
+        self.mqtt_views
+            .sessions
+            .get(&key)?
+            .ready
+            .as_ref()?
+            .snapshot()
     }
 
     pub fn mqtt_snapshot(&self, key: SessionKey) -> Option<MqttSnapshot> {
