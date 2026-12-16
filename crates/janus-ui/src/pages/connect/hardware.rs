@@ -5,6 +5,36 @@ use gpui_kit::component::{
     select::{SearchableVec, Select, SelectEvent, SelectState},
 };
 use janus_services::ConnectParams;
+struct UartConnectionLayout {
+    form_width: f32,
+    gutter: f32,
+    columns: Option<(f32, f32)>,
+}
+
+fn uart_connection_layout(workspace_width: f32) -> UartConnectionLayout {
+    let grid = panel_grid(workspace_width, "uart");
+    let columns = grid
+        .fits(&[(7, control::FORM * 11.), (5, control::FORM * 6.)])
+        .then(|| (grid.span(7), grid.span(5)));
+    UartConnectionLayout {
+        form_width: columns.map_or(grid.width(), |(form, _)| form),
+        gutter: grid.gutter(),
+        columns,
+    }
+}
+
+fn connected_uart<'a>(
+    devices: &'a [crate::DeviceTab],
+    configs: &'a std::collections::HashMap<u64, ConnectParams>,
+) -> impl Iterator<Item = &'a crate::DeviceTab> {
+    devices.iter().filter(|device| {
+        device.connected
+            && configs
+                .get(&device.device_id)
+                .is_some_and(|params| params.port_name == device.port_name)
+    })
+}
+
 fn params(port: String, p: &Profile) -> Result<ConnectParams, &'static str> {
     p.verify("uart", 0)?;
     if p.stop > 1 {
@@ -408,13 +438,34 @@ impl JanusApp {
         }
         let port = ui.hardware_port.clone().unwrap_or_default();
         let connected = self.is_port_connected(&port);
-        let mut form = col()
-            .gap(px(space::LG + space::XXS))
-            .p(px(space::LG))
-            .rounded(crate::ui::design::corner::LG)
-            .border_1()
-            .border_color(rgb(t.line))
-            .bg(rgb(t.surface));
+        let layout = uart_connection_layout(ui.workspace_width);
+        let card = || {
+            col()
+                .min_w_0()
+                .gap(px(space::LG))
+                .p(px(space::LG))
+                .rounded(crate::ui::design::corner::LG)
+                .border_1()
+                .border_color(rgb(t.line))
+                .bg(rgb(t.surface))
+        };
+        let section_title = |label, icon| {
+            line()
+                .child(
+                    Icon::new(icon)
+                        .size(px(control::INLINE_ICON))
+                        .text_color(rgb(t.accent)),
+                )
+                .child(text(label, t.ink).font_weight(gpui_kit::FontWeight::SEMIBOLD))
+        };
+        let mut form = card().child(section_title(
+            if en {
+                "Connection configuration"
+            } else {
+                "连接配置"
+            },
+            IconId::Settings,
+        ));
         if let Some(picker) = &ui.port_picker {
             let label = if en { "Serial port" } else { "串口" };
             form = form.child(
@@ -449,7 +500,7 @@ impl JanusApp {
             form = form.child(profile_form::hardware_controls(
                 e,
                 en,
-                form_grid(panel_grid(ui.workspace_width, "uart").width()),
+                form_grid(layout.form_width),
                 cx,
             ));
         }
@@ -473,18 +524,137 @@ impl JanusApp {
                     cx.notify();
                 },
             ));
+        let list = connected_uart(&self.devices, &self.live_configs).map(|device| {
+            let id = device.device_id;
+            let port_name = device.port_name.clone();
+            crate::ui::regular_button(Button::new(("uart-connected-device", id)))
+                .ghost()
+                .w_full()
+                .tooltip(port_name.clone())
+                .accessibility_label(port_name.clone())
+                .child(
+                    div()
+                        .flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(space::SM))
+                        .child(
+                            Icon::new(IconId::Uart)
+                                .size(px(control::INLINE_ICON))
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(text(port_name.clone(), t.ink).truncate()),
+                        )
+                        .child(
+                            Icon::new(IconId::Right)
+                                .size(px(control::INLINE_ICON))
+                                .flex_shrink_0(),
+                        ),
+                )
+                .on_click(crate::JanusApp::window_listener(
+                    cx,
+                    move |app, _, w, cx| {
+                        if app.is_mock()
+                            || app.route != crate::Route::Uart
+                            || app.live_tab.is_some()
+                            || !connected_uart(&app.devices, &app.live_configs)
+                                .any(|entry| entry.device_id == id && entry.port_name == port_name)
+                        {
+                            return;
+                        }
+                        let target = app.session_action_window(crate::Route::Uart, id);
+                        if target == w.window_handle() {
+                            app.focus_tab(Some(id), w, cx);
+                            cx.notify();
+                        } else if app.layout_probe.is_none() {
+                            cx.defer(move |cx| {
+                                let _ = target.update(cx, |_, window, _| window.activate_window());
+                            });
+                        }
+                    },
+                ))
+        });
+        let mut connected = card()
+            .gap(px(space::SM))
+            .child(section_title(
+                if en {
+                    "Connected devices"
+                } else {
+                    "已连接设备"
+                },
+                IconId::Connection,
+            ))
+            .children(list);
+        let mut form = form.child(line().justify_end().child(open));
+        let mut panels = div().flex().items_start().gap(px(layout.gutter)).w_full();
+        if let Some((left, right)) = layout.columns {
+            form = form.w(px(left)).flex_shrink_0();
+            connected = connected.w(px(right)).flex_shrink_0();
+        } else {
+            // Stacked cards use the same full grid width as the form calculation.
+            panels = panels.flex_col().items_stretch();
+        }
         div()
             .id("hardware-form")
             .size_full()
             .overflow_y_scroll()
             .p(px(space::MD))
-            .child(form.child(line().justify_end().child(open)))
+            .child(panels.child(form).child(connected))
             .into_any_element()
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn uart_connection_entry_splits_only_when_both_cards_fit() {
+        let wide = uart_connection_layout(864.);
+        let (left, right) = wide.columns.expect("wide uses 7/5 columns");
+        assert!((left + wide.gutter + right - (864. - 2. * space::MD)).abs() < 0.01);
+        assert_eq!(wide.form_width, left);
+        let narrow = uart_connection_layout(528.);
+        assert!(narrow.columns.is_none());
+        assert_eq!(narrow.form_width, 528. - 2. * space::MD);
+    }
+
+    #[test]
+    fn uart_connected_entries_require_an_exact_connected_id_and_port() {
+        let device = |id, port: &str, connected| crate::DeviceTab {
+            device_id: id,
+            port_name: port.into(),
+            connected,
+        };
+        let devices = [
+            device(9, "COM9", true),
+            device(10, "COM10", false),
+            device(11, "COM11", true),
+            device(12, "COM12", true),
+        ];
+        let configs = std::collections::HashMap::from([
+            (
+                9,
+                params("COM9".into(), &Profile::sample("uart", 0)).unwrap(),
+            ),
+            (
+                10,
+                params("COM10".into(), &Profile::sample("uart", 0)).unwrap(),
+            ),
+            (
+                11,
+                params("COM1".into(), &Profile::sample("uart", 0)).unwrap(),
+            ),
+        ]);
+        let rows: Vec<_> = connected_uart(&devices, &configs)
+            .map(|device| device.device_id)
+            .collect();
+        assert_eq!(rows, [9]);
+    }
+
     #[test]
     fn hardware_frame_rejects_unrepresentable_stops() {
         let mut p = Profile::sample("uart", 0);

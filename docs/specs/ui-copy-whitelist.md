@@ -6,7 +6,7 @@
 | --- | --- |
 | 窗口外框 | Janus 产品名；主页、串口、BLE、TCP、MQTT、设备协议、绘图、工具箱、设置；已打开的设备、文件和功能的 Tab 名；搜索操作、当前语言和外观模式。图标可用非可见无障碍名称。 |
 | 主页 | 已要求的入口名称、设备与文件列表内容；不放介绍语、版本信息或空列表文案。 |
-| 设备连接 | 连接串口、扫描与连接、新建连接、连接、断开、扫描、刷新；端口、波特率、数据位、停止位、校验、流控、设备名、地址、主机、端口、TLS、CA、Client ID、用户名、密码、Notify、Write 及 UUID 等实际参数名和选项；已发现的真实设备名称及地址。 |
+| 设备连接 | 连接串口、连接配置 / Connection configuration、已连接设备 / Connected devices、扫描与连接、新建连接、连接、断开、扫描、刷新；端口、波特率、数据位、停止位、校验、流控、设备名、地址、主机、端口、TLS、CA、Client ID、用户名、密码、Notify、Write 及 UUID 等实际参数名和选项；已发现的真实设备名称及地址。 |
 | RFC 2217 服务端 | RFC 2217 服务端 / RFC 2217 Server、监听地址、端口、串口、波特率、数据位、校验位、停止位、刷新、开始/停止监听及对应英文；串口真实名称、厂商；复用 RFC 2217 信任网络提示。仅状态栏：实际监听地址和端口、选中串口、实际远端地址、监听中、协商中、已连接、已停止、桥接错误、扫描失败 / Scan failed、串口不可用 / Port unavailable、RFC 2217 参数无效、RFC 2217 服务端启动失败及对应英文。 |
 | RFC 2217 客户端 | RFC 2217 客户端 / RFC 2217 Client、主机、端口、波特率、数据位、校验位、停止位、连接及对应英文；无加密或认证，仅用于可信网络或 VPN / No encryption or authentication. Use a trusted network or VPN.；仅状态栏显示 RFC 2217、已确认的串口参数、RFC 2217 参数无效 / Invalid RFC 2217 parameters、RFC 2217 连接失败 / RFC 2217 connection failed。 |
 | TCP 服务端 | 客户端 / Client、服务端 / Server、监听地址 / Bind address、端口 / Port、开始监听 / Start listening、此地址允许未验证的客户端连接 / This address permits unauthenticated clients、停止监听 / Stop listening、客户端列表（真实对端地址）；仅底部状态栏显示实际监听地址和端口、连接数、已停止、监听失败、监听地址或端口无效及对应英文。 |
