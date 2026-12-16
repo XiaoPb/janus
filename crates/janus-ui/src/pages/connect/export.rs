@@ -76,7 +76,13 @@ fn snapshot_text(snapshot: Snapshot) -> Option<String> {
             .replace('\r', "\\r")
             .replace('\n', "\\n")
             .replace('\t', "\\t");
-        let flags = if m.retain { "0 R" } else { "0" };
+        let qos = match m.mqtt_qos {
+            Some(janus_services::mqtt::MqttQos::AtMostOnce) => "0",
+            Some(janus_services::mqtt::MqttQos::AtLeastOnce) => "1",
+            Some(janus_services::mqtt::MqttQos::ExactlyOnce) => "2",
+            None => "?",
+        };
+        let flags = format!("{qos}{}", if m.retain { " R" } else { "" });
         writeln!(
             &mut out,
             "{}\t{dir}\t{topic}\t{flags}\t{}\t{body}",
@@ -199,10 +205,10 @@ mod tests {
             direction: Direction::Tx,
             topic: "a/b".into(),
             retain: true,
-            mqtt_qos: None,
+            mqtt_qos: Some(janus_services::mqtt::MqttQos::AtLeastOnce),
             payload: long.as_bytes().into(),
         });
         let output = snapshot_text(Snapshot::Mqtt(Arc::new(vec![msg]))).unwrap();
-        assert_eq!(output, format!("8\tTX\ta/b\t0 R\t300\t{long}\n"));
+        assert_eq!(output, format!("8\tTX\ta/b\t1 R\t300\t{long}\n"));
     }
 }

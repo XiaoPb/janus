@@ -1,9 +1,16 @@
 //! MQTT-specific parts of the R6 connection and session workspace.
 use super::*;
-use gpui_kit::{ClipboardItem, PathPromptOptions, uniform_list};
+use gpui_kit::{
+    ClipboardItem, PathPromptOptions,
+    component::{
+        bubble::{Bubble, BubbleVariant},
+        message::{Message, MessageAlignment, MessageContent, MessageHeader},
+        message_scroller::{MessageScroller, MessageScrollerState},
+    },
+};
 use janus_services::{
     MqttMessage, MqttProfile, MqttSnapshot,
-    mqtt::{CleartextCredentials, Mqtt311Options, MqttWill, MqttWillQos},
+    mqtt::{CleartextCredentials, Mqtt311Options, MqttQos, MqttWill, MqttWillQos},
 };
 use std::{path::PathBuf, sync::Arc};
 
@@ -25,9 +32,6 @@ const ALIAS_WIDTH: f32 = 120.;
 const TOPIC_MIN_WIDTH: f32 = 112.;
 const ENCODING_WIDTH: f32 = 104.;
 // The header and the virtual list must agree on all fixed column widths.
-const TIME_COLUMN: f32 = 96.;
-const QOS_COLUMN: f32 = 36.;
-const PAYLOAD_SIZE_COLUMN: f32 = 60.;
 const MESSAGE_ROW_HEIGHT: f32 = 36.;
 const PAYLOAD_MIN_HEIGHT: f32 = 36.;
 const PAYLOAD_MAX_HEIGHT: f32 = 128.;
@@ -907,6 +911,7 @@ pub(super) struct View {
     collapsed: Option<bool>,
     reverse: bool,
     selected: Option<u64>,
+    transcript: std::cell::RefCell<Option<Transcript>>,
     pub(super) json: bool,
     pub(super) retain: bool,
     pub(super) confirm_empty: Option<String>,
@@ -920,7 +925,7 @@ fn payload(b: &[u8], encoding: TerminalEncoding) -> String {
         .unwrap_or_else(|| b.iter().map(|v| format!("{v:02X} ")).collect())
 }
 fn short(b: &[u8], encoding: TerminalEncoding) -> String {
-    payload(b, encoding)
+    payload(&b[..b.len().min(512)], encoding)
         .chars()
         .take(100)
         .collect::<String>()
@@ -994,8 +999,84 @@ fn matches(m: &MqttMessage, v: &View, q: &str, encoding: TerminalEncoding) -> bo
                 .decode_without_bom_handling_and_without_replacement(&m.payload)
                 .is_some_and(|s| s.contains(q)))
 }
-fn cell(s: impl Into<String>, width: f32, c: u32) -> Div {
-    text(s, c).w(px(width)).flex_shrink_0().truncate()
+#[derive(Debug)]
+struct Transcript {
+    state: Entity<MessageScrollerState>,
+    rows: Vec<u64>,
+}
+/// Keep the same row and pixel offset if possible. When it was removed,
+/// the closest next survivor is the natural continuation of the old view.
+fn transcript_anchor(old: &[u64], next: &[u64], index: usize) -> Option<(usize, bool)> {
+    let selected = *old.get(index)?;
+    if let Some(next_index) = next.iter().position(|&key| key == selected) {
+        return Some((next_index, true));
+    }
+    let positions: HashMap<_, _> = next.iter().enumerate().map(|(i, &key)| (key, i)).collect();
+    old[index + 1..]
+        .iter()
+        .chain(old[..index].iter().rev())
+        .find_map(|key| positions.get(key).map(|&i| (i, false)))
+}
+#[test]
+fn mqtt_transcript_preserves_reader_identity_through_ring_eviction() {
+    assert_eq!(
+        transcript_anchor(&[3, 4, 5, 6], &[4, 5, 6, 7], 2),
+        Some((1, true))
+    );
+    assert_eq!(
+        transcript_anchor(&[3, 4, 5, 6], &[7, 6, 5, 4], 2),
+        Some((2, true))
+    );
+    assert_eq!(
+        transcript_anchor(&[3, 4, 5, 6], &[7, 6, 5, 4], 0),
+        Some((3, false))
+    );
+    assert_eq!(
+        transcript_anchor(&[6, 5, 4, 3], &[7, 6, 3], 1),
+        Some((2, false))
+    );
+    assert_eq!(
+        transcript_anchor(&[3, 4, 5, 6], &[4, 9], 2),
+        Some((0, false))
+    );
+    assert_eq!(transcript_anchor(&[3, 4, 5, 6], &[7, 8], 2), None);
+    assert_eq!(transcript_anchor(&[3, 4], &[3, 4, 5], 2), None);
+}
+fn scroller(v: &View, rows: &[Arc<MqttMessage>], cx: &mut Cx<'_>) -> Entity<MessageScrollerState> {
+    let keys: Vec<_> = rows.iter().map(|m| m.sequence).collect();
+    let mut holder = v.transcript.borrow_mut();
+    let transcript = holder.get_or_insert_with(|| Transcript {
+        state: cx.new(|cx| MessageScrollerState::new(0, cx)),
+        rows: vec![],
+    });
+    if transcript.rows != keys {
+        let old = &transcript.rows;
+        transcript.state.update(cx, |state, cx| {
+            if keys.starts_with(old) && !v.reverse {
+                state.append(keys.len() - old.len(), cx);
+            } else {
+                let mut top = state.logical_scroll_top();
+                let anchor = transcript_anchor(old, &keys, top.item_ix);
+                let follow = state.is_following_tail();
+                state.reset(keys.len(), cx);
+                if v.reverse && top.item_ix == 0 {
+                    state.scroll_to_item(0, cx);
+                } else if !v.reverse && follow {
+                    state.scroll_to_end(cx);
+                } else if let Some((i, same_row)) = anchor {
+                    top.item_ix = i;
+                    if !same_row {
+                        top.offset_in_item = px(0.);
+                    }
+                    state.scroll_to_offset(top, cx);
+                } else if v.reverse {
+                    state.scroll_to_item(0, cx);
+                }
+            }
+        });
+        transcript.rows = keys;
+    }
+    transcript.state.clone()
 }
 fn visible_messages(v: &View, q: &str, encoding: TerminalEncoding) -> Vec<Arc<MqttMessage>> {
     let mut rows = v
@@ -1006,13 +1087,13 @@ fn visible_messages(v: &View, q: &str, encoding: TerminalEncoding) -> Vec<Arc<Mq
         .filter(|m| matches(m, v, q, encoding))
         .cloned()
         .collect::<Vec<_>>();
-    if !v.reverse {
+    if v.reverse {
         rows.reverse()
     }
     rows
 }
 fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'_>) -> Div {
-    let l = |zh, eng| tr2(en, zh, eng);
+    let l = move |zh, eng| tr2(en, zh, eng);
     let id = s.id;
     let q = value(&f.query, cx);
     let encoding = s.effective_encoding();
@@ -1121,100 +1202,98 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
         ));
     }
     wrap = wrap.child(header);
-    let muted = t.ink_muted;
     let ink = t.ink;
-    let ok = t.ok;
-    let accent = t.accent;
-    let line = t.line;
-    let headings = row()
-        .px(px(space::SM))
-        .border_b_1()
-        .border_color(rgb(line))
-        .child(
+    let tokens = *t;
+    wrap = wrap.child(
+        row().child(
             Button::new("mqtt-order")
                 .small()
                 .h(px(control::TERMINAL))
                 .ghost()
-                .w(px(TIME_COLUMN))
-                .label(if v.reverse { "UTC ↑" } else { "UTC ↓" })
-                .on_click(crate::JanusApp::window_listener(cx, move |a, _, _, cx| {
+                .label(if v.reverse { "UTC ↓" } else { "UTC ↑" })
+                .on_click(JanusApp::window_listener(cx, move |a, _, _, cx| {
                     mutate(a, id, |v| v.reverse = !v.reverse, cx)
                 })),
-        )
-        .child(text(l("主题", "Topic"), muted).flex_1().min_w_0())
-        .child(cell("QoS", QOS_COLUMN, muted))
-        .child(cell(l("大小", "Size"), PAYLOAD_SIZE_COLUMN, muted))
-        .child(text(l("负载", "Payload"), muted).flex_1().min_w_0());
-    wrap = wrap.child(headings);
-    if rows.is_empty() {
-        return wrap;
-    }
+        ),
+    );
     let selected = v
         .selected
         .and_then(|seq| rows.iter().find(|m| m.sequence == seq).cloned());
+    let state = scroller(v, &rows, cx);
+    let selected_id = v.selected;
     let weak = cx.weak_entity();
     wrap = wrap.child(
-        uniform_list(("mqtt-stream", id), rows.len(), move |range, _, _| {
-            range
-                .map(|i| {
-                    let m = &rows[i];
-                    let tx = m.direction == Direction::Tx;
-                    let seq = m.sequence;
-                    let weak = weak.clone();
-                    row()
-                        .w_full()
-                        .id(("mqtt-row", seq))
-                        .cursor_pointer()
-                        .h(px(MESSAGE_ROW_HEIGHT))
-                        .px(px(space::SM))
-                        .border_b_1()
-                        .border_color(rgb(line))
-                        .child(cell(time(m.timestamp_ms), TIME_COLUMN, muted).text_xs())
-                        .child(
-                            row()
-                                .flex_1()
-                                .child(
-                                    text(
-                                        if tx { "TX" } else { "RX" },
-                                        if tx { accent } else { ok },
-                                    )
-                                    .text_xs(),
-                                )
-                                .child(text(m.topic.clone(), ink).min_w_0().truncate()),
-                        )
-                        .child(cell(if m.retain { "0 R" } else { "0" }, QOS_COLUMN, muted))
-                        .child(cell(
-                            format!("{} B", m.payload.len()),
-                            PAYLOAD_SIZE_COLUMN,
-                            muted,
-                        ))
-                        .child(
-                            text(short(&m.payload, encoding), ink)
-                                .flex_1()
-                                .min_w_0()
-                                .truncate(),
-                        )
-                        .on_click(move |_, window, cx| {
-                            let _ = weak.update(cx, |app, cx| {
-                                app.with_session_window(window, cx, |app, _, cx| {
-                                    mutate(
-                                        app,
-                                        id,
-                                        |v| {
-                                            v.selected = if v.selected == Some(seq) {
-                                                None
-                                            } else {
-                                                Some(seq)
-                                            };
-                                        },
-                                        cx,
-                                    );
-                                });
-                            });
-                        })
+        MessageScroller::new(("mqtt-stream", id), state, move |index, _, _| {
+            let m = &rows[index];
+            let seq = m.sequence;
+            let tx = m.direction == Direction::Tx;
+            let weak = weak.clone();
+            let meta = format!(
+                "{} · {}{} · {} B",
+                time(m.timestamp_ms),
+                if tx { "TX" } else { "RX" },
+                m.mqtt_qos
+                    .map(|q| format!(" · QoS {}", qos_number(q)))
+                    .unwrap_or_default(),
+                m.payload.len()
+            );
+            let header = MessageHeader::new().child(text(meta, tokens.ink_muted).text_xs());
+            let bubble = Bubble::new()
+                .with_variant(if tx {
+                    BubbleVariant::Tinted
+                } else {
+                    BubbleVariant::Secondary
                 })
-                .collect()
+                .child(
+                    stack()
+                        .gap(px(space::XS))
+                        .child(text(m.topic.clone(), tokens.ink_muted).truncate().text_xs())
+                        .children(
+                            m.retain
+                                .then(|| text(l("保留", "Retain"), tokens.ink_muted).text_xs()),
+                        )
+                        .child(text(short(&m.payload, encoding), tokens.ink)),
+                );
+            Button::new(("mqtt-row", seq))
+                .ghost()
+                .w_full()
+                .h_auto()
+                .p_0()
+                .toggled(selected_id == Some(seq))
+                .accessibility_label(format!(
+                    "{} · {}",
+                    if tx {
+                        l("发送", "Sent")
+                    } else {
+                        l("接收", "Received")
+                    },
+                    m.topic
+                ))
+                .child(
+                    Message::new()
+                        .alignment(if tx {
+                            MessageAlignment::End
+                        } else {
+                            MessageAlignment::Start
+                        })
+                        .header(header)
+                        .content(MessageContent::new().bubble(bubble)),
+                )
+                .on_click(move |_, window, cx| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.with_session_window(window, cx, |app, _, cx| {
+                            mutate(
+                                app,
+                                id,
+                                |v| v.selected = (v.selected != Some(seq)).then_some(seq),
+                                cx,
+                            );
+                        })
+                    });
+                })
         })
+        .jump_button(!v.reverse)
+        .with_jump_button_label(l("跳到最新", "Jump to latest"))
         .w_full()
         .flex_1()
         .min_h(px(MESSAGE_ROW_HEIGHT)),
@@ -1257,7 +1336,7 @@ pub(in super::super) fn session(
     grid: Grid,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
-    let l = |zh, eng| tr2(en, zh, eng);
+    let l = move |zh, eng| tr2(en, zh, eng);
     let id = s.id;
     let epoch = s.epoch;
     let link = s.network.as_ref().unwrap();
@@ -1286,7 +1365,7 @@ pub(in super::super) fn session(
                     .aria_label(l("订阅筛选器", "Subscription filter")),
             ),
         )
-        .child(text("QoS 0", t.ink_muted))
+        .child(qos_select(s, true, off, cx))
         .child(div().w(px(ALIAS_WIDTH)).child(
             profile_form::parameter_input(&f.folder).aria_label(l("本地别名", "Local alias")),
         ))
@@ -1347,6 +1426,11 @@ pub(in super::super) fn session(
         for (i, topic) in v.snapshot.subscriptions.iter().enumerate() {
             let topic = topic.clone();
             let label = v.aliases.get(&topic).unwrap_or(&topic);
+            let label = if let Some(granted) = v.snapshot.granted_qos.get(&topic) {
+                format!("{label} · QoS {}", qos_number(*granted))
+            } else {
+                label.clone()
+            };
             let active = v.topic.as_ref() == Some(&topic);
             let pending = v.snapshot.pending_unsubscribes.contains(&topic);
             let removal_topic = topic.clone();
@@ -1441,7 +1525,12 @@ pub(in super::super) fn session(
         .child(div().flex_1().min_w(px(TOPIC_MIN_WIDTH)).child(
             profile_form::parameter_input(&f.config).aria_label(l("发布主题", "Publish topic")),
         ))
-        .child(text("QoS 0", t.ink_muted))
+        .child(qos_select(
+            s,
+            false,
+            off || f.repeat.is_some() || f.repeat_open,
+            cx,
+        ))
         .child(div().w(px(ENCODING_WIDTH)).child(format))
         .child(
             Checkbox::new("mqtt-retain")
@@ -1480,7 +1569,7 @@ pub(in super::super) fn session(
                 (false, true) => "停止循环发送",
                 (false, false) => "循环发送",
             },
-            off && f.repeat.is_none(),
+            (off || s.publish_qos != 0) && f.repeat.is_none(),
             cx,
         )))
         .child(
@@ -1708,16 +1797,16 @@ mod tests {
         v.snapshot.subscriptions.push("a".into());
         v.snapshot.messages.push(message(6, Direction::Rx, "a"));
         let snap = visible_messages(&v, "val", TerminalEncoding::Utf8);
-        assert_eq!(snap.iter().map(|m| m.sequence).collect::<Vec<_>>(), [5, 2]);
+        assert_eq!(snap.iter().map(|m| m.sequence).collect::<Vec<_>>(), [2, 5]);
         assert!(visible_messages(&v, "missing", TerminalEncoding::Utf8).is_empty());
         assert_eq!(v.paused.as_ref().unwrap()[0].sequence, 1);
         assert_eq!(v.snapshot.messages[0].sequence, 6);
         v.reverse = true;
         assert_eq!(
             visible_messages(&v, "", TerminalEncoding::Utf8)[0].sequence,
-            2
+            5
         );
-        assert_eq!(snap[0].sequence, 5);
+        assert_eq!(snap[0].sequence, 2);
     }
 
     #[test]
@@ -1859,11 +1948,96 @@ impl JanusApp {
             cx.notify();
             return;
         };
-        self.connect_network_source(Route::Mqtt, false, None, Some(options), cx);
+        let clean = book.clean_session;
+        self.connect_network_source(Route::Mqtt, false, None, Some((options, clean)), cx);
     }
 }
 
-fn filter_request(snapshot: &MqttSnapshot, filter: &str, remove: bool) -> Option<Control> {
+pub(super) fn qos_level(n: u8) -> MqttQos {
+    match n {
+        1 => MqttQos::AtLeastOnce,
+        2 => MqttQos::ExactlyOnce,
+        _ => MqttQos::AtMostOnce,
+    }
+}
+pub(super) fn qos_number(q: MqttQos) -> u8 {
+    match q {
+        MqttQos::AtMostOnce => 0,
+        MqttQos::AtLeastOnce => 1,
+        MqttQos::ExactlyOnce => 2,
+    }
+}
+fn qos_select(s: &Session, subscribe: bool, off: bool, cx: &mut Cx<'_>) -> Div {
+    let value = if subscribe {
+        s.request_qos
+    } else {
+        s.publish_qos
+    };
+    let Some(link) = s.network.as_ref().filter(|_| !off) else {
+        return div().child(format!("QoS {value}"));
+    };
+    if !link.mqtt_clean_session {
+        return div().child(format!("QoS {value}"));
+    }
+    let key = link.key;
+    div()
+        .w(px(ENCODING_WIDTH))
+        .flex_shrink_0()
+        .child(crate::pages::choice::select(
+            format!("mqtt-qos-{}-{subscribe}", s.id),
+            "QoS",
+            "QoS",
+            Some(value),
+            (0..3u8)
+                .map(|level| (level, format!("QoS {level}")))
+                .collect(),
+            move |app, level, _, cx| {
+                if app.route != Route::Mqtt
+                    || app.devices_ui.active_tab("mqtt") != Some(key.session_id)
+                {
+                    return;
+                }
+                if let Some(s) = app
+                    .devices_ui
+                    .mock
+                    .sessions
+                    .get_mut(&key.session_id)
+                    .filter(|s| {
+                        s.can_send()
+                            && s.network
+                                .as_ref()
+                                .is_some_and(|l| l.key == key && l.mqtt_clean_session)
+                    })
+                {
+                    if subscribe {
+                        s.request_qos = level;
+                    } else {
+                        if app
+                            .devices_ui
+                            .fields
+                            .get(&key.session_id)
+                            .is_some_and(|f| f.repeat.is_some() || f.repeat_open)
+                        {
+                            return;
+                        }
+                        s.publish_qos = level;
+                        if let Some(link) = s.network.as_mut() {
+                            link.view.confirm_empty = None;
+                        }
+                    }
+                    cx.notify();
+                }
+            },
+            cx,
+        ))
+}
+
+fn filter_request(
+    snapshot: &MqttSnapshot,
+    filter: &str,
+    remove: bool,
+    qos: MqttQos,
+) -> Option<Control> {
     if !janus_services::mqtt::valid_filter(filter) {
         return None;
     }
@@ -1879,7 +2053,7 @@ fn filter_request(snapshot: &MqttSnapshot, filter: &str, remove: bool) -> Option
     Some(if remove {
         Control::Unsubscribe(filter.into())
     } else {
-        Control::Subscribe(filter.into())
+        Control::MqttSubscribe(filter.into(), qos)
     })
 }
 
@@ -1887,18 +2061,18 @@ fn filter_request(snapshot: &MqttSnapshot, filter: &str, remove: bool) -> Option
 fn mqtt_pending_unsubscribe_remains_a_confirmed_row_until_ack() {
     let mut snapshot = MqttSnapshot::default();
     assert!(
-        matches!(filter_request(&snapshot,"sensor/#",false),Some(Control::Subscribe(s)) if s=="sensor/#")
+        matches!(filter_request(&snapshot,"sensor/#",false,MqttQos::ExactlyOnce),Some(Control::MqttSubscribe(s,MqttQos::ExactlyOnce)) if s=="sensor/#")
     );
-    assert!(filter_request(&snapshot, "sensor/#/bad", false).is_none());
-    assert!(filter_request(&snapshot, "sensor/#", true).is_none());
+    assert!(filter_request(&snapshot, "sensor/#/bad", false, MqttQos::AtMostOnce).is_none());
+    assert!(filter_request(&snapshot, "sensor/#", true, MqttQos::AtLeastOnce).is_none());
     snapshot.subscriptions.push("sensor/#".into());
     assert!(matches!(
-        filter_request(&snapshot, "sensor/#", true),
+        filter_request(&snapshot, "sensor/#", true, MqttQos::AtLeastOnce),
         Some(Control::Unsubscribe(_))
     ));
     snapshot.pending_unsubscribes.push("sensor/#".into());
-    assert!(filter_request(&snapshot, "sensor/#", true).is_none());
-    assert!(filter_request(&snapshot, "sensor/#", false).is_none());
+    assert!(filter_request(&snapshot, "sensor/#", true, MqttQos::AtLeastOnce).is_none());
+    assert!(filter_request(&snapshot, "sensor/#", false, MqttQos::ExactlyOnce).is_none());
     let mut view = View {
         snapshot,
         topic: Some("sensor/#".into()),
@@ -1938,7 +2112,16 @@ impl JanusApp {
         let filter = remove
             .map(str::to_owned)
             .unwrap_or_else(|| f.filter.read(cx).value().to_string());
-        let Some(request) = filter_request(&snapshot, &filter, remove.is_some()) else {
+        let Some(request) = filter_request(
+            &snapshot,
+            &filter,
+            remove.is_some(),
+            qos_level(if link.mqtt_clean_session {
+                s.request_qos
+            } else {
+                0
+            }),
+        ) else {
             s.error = if janus_services::mqtt::valid_filter(&filter) {
                 "Already subscribed or pending / 已订阅或等待确认"
             } else {

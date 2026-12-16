@@ -36,6 +36,7 @@ pub(crate) struct Link {
     key: SessionKey,
     pub(super) rfc2217: bool,
     pub(super) tcp_tab_endpoint: Option<std::net::SocketAddr>,
+    mqtt_clean_session: bool,
     pub(crate) label: String,
     // Only the original advertised name or explicit user alias. Never the display fallback.
     recording_alias: Option<String>,
@@ -337,6 +338,7 @@ impl Link {
             key,
             rfc2217: false,
             tcp_tab_endpoint: None,
+            mqtt_clean_session: true,
             label,
             recording_alias: None,
             error: None,
@@ -483,7 +485,11 @@ impl DeviceWorkspace {
                 let ms = crate::pages::connect::wire_time(packet.timestamp);
                 let route = match packet.route {
                     janus_services::Route::Topic(v) => format!(
-                        "{v} · QoS 0{}",
+                        "{v}{}{}",
+                        packet
+                            .mqtt_qos
+                            .map(|q| format!(" · QoS {}", mqtt::qos_number(q)))
+                            .unwrap_or_default(),
                         if packet.retain { " · retain" } else { "" }
                     ),
                     janus_services::Route::Gatt {
@@ -1004,7 +1010,7 @@ impl JanusApp {
         route: Route,
         echo: bool,
         source: Option<(u64, u64)>,
-        mqtt_options: Option<janus_services::mqtt::Mqtt311Options>,
+        mqtt_options: Option<(janus_services::mqtt::Mqtt311Options, bool)>,
         cx: &mut Cx<'_>,
     ) {
         let k = route.key();
@@ -1197,15 +1203,16 @@ impl JanusApp {
         } else {
             target(k, &p, &ca, echo)
         };
+        let mqtt_clean_session = mqtt_options.as_ref().is_none_or(|(_, clean)| *clean);
         let target = match chosen.map(|selection| match (selection, mqtt_options) {
-            (NetworkTarget::MqttTcp { host, port, .. }, Some(options)) => {
+            (NetworkTarget::MqttTcp { host, port, .. }, Some((options, _))) => {
                 NetworkTarget::MqttTcpConfigured {
                     host,
                     port,
                     options,
                 }
             }
-            (NetworkTarget::MqttTls { host, port, ca, .. }, Some(options)) => {
+            (NetworkTarget::MqttTls { host, port, ca, .. }, Some((options, _))) => {
                 NetworkTarget::MqttTlsConfigured {
                     host,
                     port,
@@ -1296,6 +1303,7 @@ impl JanusApp {
                         link.recording_alias = profile_name;
                         link.profile_id = profile_id;
                         link.rfc2217 = rfc;
+                        link.mqtt_clean_session = mqtt_clean_session;
                         if !echo || !crate::workspace_probe_enabled() {
                             link.tcp_tab_endpoint = peer_endpoint;
                         }
@@ -1481,9 +1489,23 @@ impl JanusApp {
                 {
                     req.route = path.into();
                 }
-                match self.service.send_request(key, req) {
-                    Ok(_) => {
-                        s.network.as_mut().unwrap().error = None;
+                let high_qos = k == "mqtt" && s.publish_qos > 0;
+                let publication = high_qos.then(|| req.route.clone());
+                let send = if high_qos {
+                    self.service.execute(
+                        key,
+                        Control::MqttPublish(req, mqtt::qos_level(s.publish_qos)),
+                    )
+                } else {
+                    self.service.send_request(key, req)
+                };
+                match send {
+                    Ok(request_id) => {
+                        let link = s.network.as_mut().unwrap();
+                        link.error = None;
+                        if let Some(janus_services::Route::Topic(topic)) = publication {
+                            link.pending.insert(request_id, topic);
+                        }
                         s.remember_sent(&value);
                         f.draft
                             .update(cx, |input, cx| input.set_value(String::new(), w, cx));
