@@ -17,10 +17,11 @@ pub(crate) enum Part {
     Search,
     SearchDialog,
     CaptionActions,
+    Brand,
 }
 
 #[derive(Clone)]
-pub(crate) struct LayoutProbe(Rc<RefCell<[Option<Bounds<Pixels>>; 11]>>, pub (f32, f32));
+pub(crate) struct LayoutProbe(Rc<RefCell<[Option<Bounds<Pixels>>; 12]>>, pub (f32, f32));
 
 impl LayoutProbe {
     pub fn new(width: f32, height: f32) -> Self {
@@ -38,10 +39,29 @@ impl LayoutProbe {
         let rail = get(Part::Rail);
         let toggle = get(if compact { Part::Slot } else { Part::Toggle });
         let search = get(Part::Search);
+        let brand = get(Part::Brand);
+        assert!(
+            brand.right() <= search.left(),
+            "search overlaps the wordmark"
+        );
+        if !compact {
+            assert!(
+                brand.right() <= toggle.left(),
+                "toggle overlaps the wordmark"
+            );
+        }
         let right = f32::from(toggle.right());
         let gutter = f32::from(rail.right() - toggle.center().x);
         let close = |a: f32, b: f32| (a - b).abs() * window.scale_factor() <= 1.01;
         assert!(close(f32::from(rail.size.width), expected));
+        assert!(close(
+            f32::from(brand.size.width),
+            crate::ui::design::shell::BRAND_WORDMARK_WIDTH
+        ));
+        assert!(close(
+            f32::from(brand.size.height),
+            crate::ui::design::shell::BRAND_WORDMARK_HEIGHT
+        ));
         assert!(close(f32::from(toggle.size.width), 32.));
         assert!(close(f32::from(toggle.size.height), 32.));
         assert!(close(

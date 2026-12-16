@@ -23,6 +23,19 @@ use gpui_kit::{
 };
 use janus_services::{Language, ThemeMode};
 
+const WORDMARK: &[u8] = include_bytes!("../../../../assets/icons/janus-wordmark.svg");
+
+fn wordmark(t: Tokens) -> Stateful<Div> {
+    div()
+        .id("janus-wordmark")
+        .role(Role::Image)
+        .aria_label("Janus")
+        .w(px(shell::BRAND_WORDMARK_WIDTH))
+        .h(px(shell::BRAND_WORDMARK_HEIGHT))
+        .flex_none()
+        .child(svg().data(WORDMARK).size_full().text_color(rgb(t.ink)))
+}
+
 pub fn action(
     id: impl Into<ElementId>,
     name: String,
@@ -137,41 +150,36 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
     let maximized = window.is_maximized();
     // Own the whole toggle in row one, including its half beyond the seam.
     // Row two still follows the actual rail width.
-    let mut brand = div()
+    let brand = div()
         .relative()
         .flex_shrink_0()
         .w(px(caption_width))
         .h_full()
         .flex()
         .items_center()
-        .justify_center()
-        .gap(px(BRAND_GAP))
-        .when(!compact, |column| {
-            column.pl(px(BRAND_LEFT)).pr(px(BRAND_RIGHT))
-        })
-        .child({
-            static LOGO: std::sync::LazyLock<std::sync::Arc<Image>> =
-                std::sync::LazyLock::new(|| {
-                    std::sync::Arc::new(Image::from_bytes(
-                        ImageFormat::Png,
-                        include_bytes!("../../../../assets/icons/app_icon_64.png").to_vec(),
-                    ))
-                });
-            img(LOGO.clone()).size(px(BRAND_LOGO)).flex_shrink_0()
+        .pl(px(BRAND_LEFT))
+        .when(!compact, |column| column.pr(px(BRAND_RIGHT)))
+        .child(
+            observed(app.layout_probe.as_ref(), div(), 1, Part::Brand)
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(BRAND_GAP))
+                .child({
+                    static LOGO: std::sync::LazyLock<std::sync::Arc<Image>> =
+                        std::sync::LazyLock::new(|| {
+                            std::sync::Arc::new(Image::from_bytes(
+                                ImageFormat::Png,
+                                include_bytes!("../../../../assets/icons/app_icon_64.png").to_vec(),
+                            ))
+                        });
+                    img(LOGO.clone()).size(px(BRAND_LOGO)).flex_shrink_0()
+                })
+                .child(wordmark(t)),
+        )
+        .when(!compact, |brand| {
+            observed(app.layout_probe.as_ref(), brand, 1, Part::Toggle).child(toggle())
         });
-    if !compact {
-        brand = observed(app.layout_probe.as_ref(), brand, 2, Part::Toggle)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(app.rail.brand_size()))
-                    .child("Janus"),
-            )
-            .child(toggle());
-    }
     let quick_button = |id: &'static str, label: &'static str, glyph| {
         Button::new(id)
             .ghost()
@@ -519,6 +527,35 @@ mod quick_switch_tests {
         );
     }
 
+    #[test]
+    fn wordmark_renders_a_wide_nonempty_svg_mask() {
+        use super::{WORDMARK, shell};
+        use gpui_kit::{DevicePixels, SvgRenderer, SvgSize, size};
+        let renderer = SvgRenderer::new(std::sync::Arc::new(()));
+        let tree = renderer.parse_svg(WORDMARK).unwrap();
+        let dimensions = size(
+            DevicePixels(shell::BRAND_WORDMARK_WIDTH.round() as i32),
+            DevicePixels(shell::BRAND_WORDMARK_HEIGHT.round() as i32),
+        );
+        let raster = renderer
+            .render_parsed(&tree, SvgSize::ExactSize(dimensions))
+            .unwrap();
+        assert_eq!(raster.size(0), dimensions);
+        let stride = dimensions.width.0 as usize;
+        let rgba = raster.as_bytes(0).unwrap();
+        // Ink spans the first, middle, and last thirds instead of collapsing
+        // the outline into a square icon or returning an empty mask.
+        for third in 0..3 {
+            let count = rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .enumerate()
+                .filter(|(i, pixel)| ((i % stride) * 3 / stride) == third && pixel[3] > 0)
+                .count();
+            assert!(count > stride, "wordmark missing ink in third {third}");
+        }
+    }
     #[test]
     fn icon_shows_effective_theme_and_click_selects_its_opposite() {
         for system in [ThemeMode::Light, ThemeMode::Dark] {

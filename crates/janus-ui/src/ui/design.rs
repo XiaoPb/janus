@@ -79,9 +79,10 @@ pub(crate) mod shell {
     pub const STATUS_ICON: f32 = 13.;
     pub const STATUS_CAPTURE_WIDTH: f32 = 192.;
     pub const RAIL_LABEL_FONT_FALLBACK: f32 = 14.;
-    pub const BRAND_FONT_DELTA: f32 = 2.;
+    pub const BRAND_WORDMARK_HEIGHT: f32 = control::INLINE_ICON;
+    // Preserve the aspect ratio of the bundled SVG viewBox (2962 × 800).
+    pub const BRAND_WORDMARK_WIDTH: f32 = BRAND_WORDMARK_HEIGHT * 2962. / 800.;
     pub const RAIL_LABEL_WIDTH_FALLBACK: f32 = 56.;
-    pub const BRAND_TEXT_WIDTH_FALLBACK: f32 = 42.;
     pub const RAIL_DRAG_THRESHOLD: f32 = space::XS;
     pub const RAIL_MAX_WIDTH_FACTOR: f32 = 2.;
     pub const GRID_WIDE_WIDTH: f32 = 1040.;

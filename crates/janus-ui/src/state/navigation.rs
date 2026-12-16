@@ -10,7 +10,11 @@ pub const RAIL_GUTTER: f32 = space::NAV_INSET;
 // Reserve the outer half of the expanded hit target in the caption only.
 // The glyph stays 2px inside the live rail seam; the navigation never widens.
 pub const fn caption_width(rail: f32, compact: bool) -> f32 {
-    rail + if compact { 0. } else { TAB_HEIGHT / 2. }
+    if compact {
+        BRAND_WIDTH + space::INSET
+    } else {
+        rail + TAB_HEIGHT / 2.
+    }
 }
 pub const RAIL_TOGGLE_GUTTER: f32 = shell::RAIL_EDGE_TOGGLE_INSET;
 pub const RAIL_PAD: f32 = space::NAV_INSET;
@@ -21,10 +25,12 @@ pub const BRAND_LOGO: f32 = control::ICON_COMPACT;
 pub const BRAND_GAP: f32 = space::INSET;
 pub const BRAND_RIGHT: f32 = RAIL_TOGGLE_GUTTER + TAB_HEIGHT + space::INSET;
 
-fn fitted_width(label: f32, brand: f32) -> f32 {
+const BRAND_WIDTH: f32 = BRAND_LEFT + BRAND_LOGO + BRAND_GAP + shell::BRAND_WORDMARK_WIDTH;
+
+fn fitted_width(label: f32) -> f32 {
     // Two horizontal insets and the icon gap, plus a 2px focus border per side.
     let row = 2. * RAIL_GUTTER + RAIL_HANDLE + 3. * RAIL_PAD + RAIL_ICON + label + space::XS;
-    let caption = BRAND_LEFT + BRAND_LOGO + BRAND_GAP + brand + BRAND_RIGHT;
+    let caption = BRAND_WIDTH + BRAND_RIGHT;
     (row.max(caption) + space::XXS).ceil()
 }
 pub const COMPACT_WIDTH: f32 = shell::RAIL_COMPACT_WIDTH;
@@ -51,10 +57,7 @@ impl Default for Rail {
         Self {
             compact: true,
             drag: None,
-            fitted: fitted_width(
-                shell::RAIL_LABEL_WIDTH_FALLBACK,
-                shell::BRAND_TEXT_WIDTH_FALLBACK,
-            ),
+            fitted: fitted_width(shell::RAIL_LABEL_WIDTH_FALLBACK),
             manual: None,
             measured: None,
         }
@@ -96,18 +99,12 @@ impl Rail {
                 ))
             })
             .fold(0., f32::max);
-        self.fitted = fitted_width(
-            widest,
-            measure("Janus", self.brand_size(), FontWeight::SEMIBOLD),
-        );
+        self.fitted = fitted_width(widest);
     }
     pub fn label_size(&self) -> f32 {
         self.measured
             .as_ref()
             .map_or(shell::RAIL_LABEL_FONT_FALLBACK, |key| key.2)
-    }
-    pub fn brand_size(&self) -> f32 {
-        self.label_size() + shell::BRAND_FONT_DELTA
     }
     pub fn intrinsic_width(&self) -> f32 {
         self.fitted
@@ -276,10 +273,14 @@ mod tests {
     }
     #[test]
     fn expanded_toggle_stays_near_edge_without_covering_brand() {
-        assert_eq!(caption_width(COMPACT_WIDTH, true), COMPACT_WIDTH);
-        for (label, brand) in [(56., 42.), (94., 41.), (96., 78.)] {
-            let fitted = fitted_width(label, brand);
-            let brand_end = BRAND_LEFT + BRAND_LOGO + BRAND_GAP + brand;
+        assert_eq!(
+            caption_width(COMPACT_WIDTH, true),
+            BRAND_WIDTH + space::INSET
+        );
+        assert!(BRAND_WIDTH > COMPACT_WIDTH);
+        for label in [56., 94., 96.] {
+            let fitted = fitted_width(label);
+            let brand_end = BRAND_WIDTH;
             for width in [fitted, fitted * 2.] {
                 let right = caption_width(width, false) - RAIL_TOGGLE_GUTTER;
                 assert_eq!(right - TAB_HEIGHT / 2., width - 2.);
@@ -290,8 +291,8 @@ mod tests {
     }
     #[test]
     fn rail_fits_caption_and_labels_across_font_changes() {
-        assert_eq!(fitted_width(56., 42.), 126.);
-        assert_eq!(fitted_width(104.5, 70.), 173.);
+        assert_eq!(fitted_width(56.), 144.);
+        assert_eq!(fitted_width(104.5), 173.);
         let mut rail = Rail::default();
         rail.toggle();
         rail.resize(155.);
