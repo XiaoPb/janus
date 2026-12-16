@@ -156,6 +156,7 @@ struct RecoveryTarget {
     tls: bool,
     ca: String,
     websocket_path: Option<String>,
+    mqtt5_expiry: Option<u32>,
 }
 
 impl RecoveryTarget {
@@ -168,6 +169,9 @@ impl RecoveryTarget {
             tls: profile.tls,
             ca: value(&e.values[3].1, cx),
             websocket_path: book.ws_path(cx),
+            mqtt5_expiry: (book.protocol == MqttVersion::V5)
+                .then(|| book.mqtt5_expiry(cx))
+                .flatten(),
         }
     }
 }
@@ -234,6 +238,7 @@ fn mqtt_version_change_only_invalidates_protocol_specific_permissions() {
         tls: false,
         ca: "".into(),
         websocket_path: None,
+        mqtt5_expiry: None,
     });
     assert!(!switch_mqtt_version(
         &mut version,
@@ -275,6 +280,8 @@ pub(super) struct Book {
     deleting: bool,
     drafts: HashMap<String, SavedDraft>,
     clean_session: bool,
+    mqtt5_clean_start: bool,
+    mqtt5_session_expiry: Entity<InputState>,
     protocol: MqttVersion,
     keep_alive: Entity<InputState>,
     websocket: bool,
@@ -286,6 +293,21 @@ impl Book {
     pub(super) fn new(w: &mut Window, cx: &mut Cx<'_>) -> Self {
         let loaded = path().and_then(|p| MqttProfile::load_book(&p).ok());
         let query = field(w, cx, "");
+        let mqtt5_session_expiry = field(w, cx, "0");
+        cx.subscribe(&mqtt5_session_expiry, |app, source, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change)
+                && let Some(book) = app
+                    .devices_ui
+                    .network
+                    .as_mut()
+                    .and_then(|n| n.book.as_mut())
+                && book.mqtt5_session_expiry == source
+            {
+                book.one_shot.recovery = None;
+                cx.notify();
+            }
+        })
+        .detach();
         let websocket_path = field(w, cx, "/mqtt");
         cx.subscribe(&websocket_path, |app, path, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -319,6 +341,8 @@ impl Book {
             deleting: false,
             drafts: HashMap::new(),
             clean_session: true,
+            mqtt5_clean_start: true,
+            mqtt5_session_expiry,
             protocol: MqttVersion::V311,
             keep_alive: field(w, cx, "0"),
             websocket: false,
@@ -341,6 +365,7 @@ impl Book {
                     self.values(editor, cx),
                     BrokerWire::new(editor.opts.tls, self.websocket),
                     self.clean_session,
+                    self.mqtt5_clean_start,
                     self.protocol,
                 ),
             );
@@ -349,7 +374,8 @@ impl Book {
         fresh.opts.tls = record.tls;
         self.protocol = record.protocol;
         self.websocket = record.websocket_path.is_some();
-        self.clean_session = record.clean;
+        self.clean_session = record.protocol != MqttVersion::V311 || record.clean;
+        self.mqtt5_clean_start = record.protocol != MqttVersion::V5 || record.clean;
         self.pending_ca_pick = None;
         self.one_shot = OneShot::new(w, cx);
         self.status = None;
@@ -368,6 +394,7 @@ impl Book {
                     .websocket_path
                     .clone()
                     .unwrap_or_else(|| "/mqtt".into()),
+                record.mqtt5_session_expiry.to_string(),
             ],
             w,
             cx,
@@ -393,7 +420,20 @@ impl Book {
         );
         assert_eq!(self.protocol, record.protocol);
         assert_eq!(self.ws_path(cx), record.websocket_path);
-        assert_eq!(self.clean_session, record.clean);
+        match record.protocol {
+            MqttVersion::V311 => assert_eq!(self.clean_session, record.clean),
+            MqttVersion::V5 => {
+                assert_eq!(self.mqtt5_clean_start, record.clean);
+                assert_eq!(
+                    value(&self.mqtt5_session_expiry, cx),
+                    record.mqtt5_session_expiry.to_string()
+                );
+                assert!(self.one_shot.recovery.is_none());
+                if !record.clean && record.mqtt5_session_expiry == 0 {
+                    assert_eq!(self.mqtt5_expiry(cx), None);
+                }
+            }
+        }
         assert_eq!(value(&self.keep_alive, cx), record.keep_alive.to_string());
         assert!(value(&self.one_shot.username, cx).is_empty());
         assert!(value(&self.one_shot.password, cx).is_empty());
@@ -406,7 +446,19 @@ impl Book {
     fn ws_path(&self, cx: &Cx<'_>) -> Option<String> {
         self.websocket.then(|| value(&self.websocket_path, cx))
     }
-    fn values(&self, e: &Editor, cx: &Cx<'_>) -> [String; 8] {
+    fn mqtt5_expiry(&self, cx: &Cx<'_>) -> Option<u32> {
+        mqtt5_expiry(
+            self.mqtt5_clean_start,
+            &value(&self.mqtt5_session_expiry, cx),
+        )
+    }
+    fn recovery_available(&self, cx: &Cx<'_>) -> bool {
+        match self.protocol {
+            MqttVersion::V311 => !self.clean_session,
+            MqttVersion::V5 => self.mqtt5_expiry(cx).is_some_and(|v| v != 0),
+        }
+    }
+    fn values(&self, e: &Editor, cx: &Cx<'_>) -> [String; 9] {
         [
             value(&self.name, cx),
             value(&self.group, cx),
@@ -416,13 +468,15 @@ impl Book {
             value(&e.values[3].1, cx),
             value(&self.keep_alive, cx),
             value(&self.websocket_path, cx),
+            value(&self.mqtt5_session_expiry, cx),
         ]
     }
-    fn assign(&self, e: &Editor, v: [String; 8], w: &mut Window, cx: &mut Cx<'_>) {
+    fn assign(&self, e: &Editor, v: [String; 9], w: &mut Window, cx: &mut Cx<'_>) {
         set(&self.name, &v[0], w, cx);
         set(&self.group, &v[1], w, cx);
         set(&self.keep_alive, &v[6], w, cx);
         set(&self.websocket_path, &v[7], w, cx);
+        set(&self.mqtt5_session_expiry, &v[8], w, cx);
         for ((_, i), s) in e.values.iter().zip(v.iter().skip(2)) {
             set(i, s, w, cx)
         }
@@ -452,7 +506,26 @@ fn delayed_ca_result_cannot_replace_a_new_route_picker() {
     assert!(!consume_ca_pick(&mut pending, &current));
 }
 
-type SavedDraft = ([String; 8], BrokerWire, bool, MqttVersion);
+fn mqtt5_expiry(clean_start: bool, input: &str) -> Option<u32> {
+    input
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|expiry| clean_start || *expiry != 0)
+}
+
+#[test]
+fn mqtt5_expiry_fails_closed_without_a_safe_value() {
+    assert_eq!(mqtt5_expiry(true, "0"), Some(0));
+    assert_eq!(mqtt5_expiry(false, "300"), Some(300));
+    assert_eq!(mqtt5_expiry(false, "0"), None);
+    assert_eq!(mqtt5_expiry(false, "4294967295"), Some(u32::MAX));
+    for invalid in ["", "1.5", "-1", "4294967296"] {
+        assert_eq!(mqtt5_expiry(true, invalid), None);
+    }
+}
+
+type SavedDraft = ([String; 9], BrokerWire, bool, bool, MqttVersion);
 
 fn emqx_test_draft(version: MqttVersion) -> SavedDraft {
     (
@@ -465,8 +538,10 @@ fn emqx_test_draft(version: MqttVersion) -> SavedDraft {
             String::new(), // No CA for intentional plaintext TCP.
             "0".into(),
             "/mqtt".into(),
+            "0".into(),
         ],
         BrokerWire::Tcp,
+        true,
         true,
         version,
     )
@@ -480,7 +555,7 @@ fn take_open_draft(
 #[test]
 fn mqtt_emqx_preset_is_an_independent_insecure_public_draft_with_fresh_client() {
     for version in [MqttVersion::V311, MqttVersion::V5] {
-        let (fields, tls, clean, selected_version) = emqx_test_draft(version);
+        let (fields, tls, clean, mqtt5_clean, selected_version) = emqx_test_draft(version);
         assert_eq!(
             [fields[0].as_str(), fields[1].as_str(), fields[5].as_str()],
             ["EmqxBroker", "", ""]
@@ -490,7 +565,8 @@ fn mqtt_emqx_preset_is_an_independent_insecure_public_draft_with_fresh_client() 
             ("broker.emqx.io", "1883", "0")
         );
         assert_eq!(tls, BrokerWire::Tcp);
-        assert!(clean);
+        assert!(clean && mqtt5_clean);
+        assert_eq!(fields[8], "0");
         assert_eq!(selected_version, version);
         assert!(!fields[4].is_empty());
         assert!(fields[4].bytes().all(|byte| byte.is_ascii_alphanumeric()));
@@ -503,6 +579,7 @@ fn mqtt_new_never_resumes_the_anonymous_draft() {
     let prior = (
         std::array::from_fn(|i| format!("field{i}")),
         BrokerWire::Wss,
+        false,
         false,
         MqttVersion::V5,
     );
@@ -588,13 +665,14 @@ impl JanusApp {
             Edit::Clean(v) => {
                 if book.protocol == MqttVersion::V311 {
                     book.clean_session = v;
+                } else {
+                    book.mqtt5_clean_start = v;
                 }
                 book.one_shot.recovery = None;
             }
             Edit::Recovery(v) => {
-                book.one_shot.recovery =
-                    (v && book.protocol == MqttVersion::V311 && !book.clean_session)
-                        .then(|| RecoveryTarget::from_editor(e, book, cx));
+                book.one_shot.recovery = (v && book.recovery_available(cx))
+                    .then(|| RecoveryTarget::from_editor(e, book, cx));
             }
             Edit::Consent(v) => {
                 book.one_shot.cleartext = v && !e.opts.tls;
@@ -647,6 +725,7 @@ impl JanusApp {
                             prior.clone(),
                             BrokerWire::new(e.opts.tls, book.websocket),
                             book.clean_session,
+                            book.mqtt5_clean_start,
                             book.protocol,
                         ),
                     );
@@ -664,6 +743,7 @@ impl JanusApp {
                                 v,
                                 BrokerWire::new(e.opts.tls, book.websocket),
                                 book.clean_session,
+                                book.mqtt5_clean_start,
                                 book.protocol,
                             )),
                         )
@@ -692,9 +772,11 @@ impl JanusApp {
                                                 .as_deref()
                                                 .unwrap_or("/mqtt")
                                                 .to_owned(),
+                                            p.mqtt5_session_expiry.to_string(),
                                         ],
                                         BrokerWire::new(!p.plain_tcp, p.websocket_path.is_some()),
                                         p.clean_session,
+                                        p.mqtt5_clean_start.unwrap_or(true),
                                         p.protocol,
                                     )
                                 })
@@ -704,9 +786,10 @@ impl JanusApp {
                     _ => unreachable!(),
                 };
                 book.selected = id;
-                if let Some((v, wire, clean, protocol)) = v {
+                if let Some((v, wire, clean, mqtt5_clean_start, protocol)) = v {
                     book.protocol = protocol;
                     book.clean_session = clean;
+                    book.mqtt5_clean_start = mqtt5_clean_start;
                     book.websocket = wire.websocket();
                     if preset {
                         // Fresh editor identities reject any old async CA picker result.
@@ -724,6 +807,8 @@ impl JanusApp {
                     set(&book.name, "", w, cx);
                     set(&book.group, "", w, cx);
                     set(&book.keep_alive, "0", w, cx);
+                    set(&book.mqtt5_session_expiry, "0", w, cx);
+                    book.mqtt5_clean_start = true;
                     set(&book.websocket_path, "/mqtt", w, cx);
                     book.websocket = false;
                     book.clean_session = true;
@@ -793,6 +878,22 @@ impl JanusApp {
                             Some(tr2(en, "连接参数无效", "Invalid connection parameters").into());
                         return;
                     };
+                    let mqtt5_session_expiry = if book.protocol == MqttVersion::V5 {
+                        let Some(expiry) = book.mqtt5_expiry(cx) else {
+                            book.status = Some(
+                                tr2(
+                                    en,
+                                    "\u{8fde}\u{63a5}\u{53c2}\u{6570}\u{65e0}\u{6548}",
+                                    "Invalid connection parameters",
+                                )
+                                .into(),
+                            );
+                            return;
+                        };
+                        expiry
+                    } else {
+                        0
+                    };
                     let id = selected
                         .get_or_insert_with(|| defaults("mqtt").client)
                         .clone();
@@ -809,6 +910,9 @@ impl JanusApp {
                         collapsed: false,
                         protocol: book.protocol,
                         clean_session: book.clean_session,
+                        mqtt5_clean_start: (book.protocol == MqttVersion::V5)
+                            .then_some(book.mqtt5_clean_start),
+                        mqtt5_session_expiry,
                         keep_alive,
                     };
                     profiles.retain(|p| p.id != id);
@@ -1259,17 +1363,25 @@ pub(in super::super) fn landing(
                         busy,
                         t,
                     ))
+                    .children((b.protocol == MqttVersion::V5).then(|| input(
+                        &b.mqtt5_session_expiry,
+                        l("\u{4f1a}\u{8bdd}\u{8fc7}\u{671f}\u{65f6}\u{95f4}\u{ff08}\u{79d2}\u{ff09}", "Session Expiry (s)"), busy, t,
+                    )))
                     .child(if b.protocol == MqttVersion::V5 {
-                        Checkbox::new("mqtt-clean-start")
-                            .checked(true)
-                            .disabled(true)
-                            .h(px(control::FORM))
-                            .label(l("清除启动", "Clean Start"))
-                            .into_any_element()
+                        toggle(
+                            "mqtt-clean-start",
+                            l("\u{6e05}\u{9664}\u{542f}\u{52a8}", "Clean Start"),
+                            b.mqtt5_clean_start,
+                            Edit::Clean,
+                            cx,
+                        ).tooltip(l(
+                            "\u{5173}\u{95ed}\u{65f6}\u{ff0c}\u{4f1a}\u{8bdd}\u{8fc7}\u{671f}\u{65f6}\u{95f4}\u{987b}\u{5927}\u{4e8e} 0\u{3002}",
+                            "When off, Session Expiry must be greater than zero.",
+                        )).into_any_element()
                     } else {
                         toggle(
                             "mqtt-clean",
-                            l("清除会话", "Clean Session"),
+                            l("\u{6e05}\u{9664}\u{4f1a}\u{8bdd}", "Clean Session"),
                             b.clean_session,
                             Edit::Clean,
                             cx,
@@ -1288,7 +1400,7 @@ pub(in super::super) fn landing(
                     ))
                     .child(input(&eopts.password, l("密码", "Password"), busy, t)),
             );
-        if b.protocol == MqttVersion::V311 && !b.clean_session {
+        if b.recovery_available(cx) {
             advanced = advanced.child(
                 toggle(
                     "mqtt-recovery",
@@ -2488,6 +2600,7 @@ impl JanusApp {
                     ca,
                     "0".into(),
                     "/mqtt".into(),
+                    "0".into(),
                 ],
                 w,
                 cx,
@@ -2716,9 +2829,13 @@ impl JanusApp {
         let target_identity = RecoveryTarget::from_editor(editor, book, cx);
         let ephemeral = std::mem::replace(&mut book.one_shot, OneShot::new(w, cx));
         let version = book.protocol;
-        let clean = version == MqttVersion::V5 || book.clean_session;
-        let recovery = version == MqttVersion::V311
-            && !clean
+        let clean = if version == MqttVersion::V5 {
+            book.mqtt5_clean_start
+        } else {
+            book.clean_session
+        };
+        let mqtt5_expiry = book.mqtt5_expiry(cx);
+        let recovery = book.recovery_available(cx)
             && ephemeral
                 .recovery
                 .as_ref()
@@ -2741,7 +2858,9 @@ impl JanusApp {
                 .with_clean_session(clean)
                 .with_keep_alive(Duration::from_secs(seconds.into()))
                 .ok()?;
-            if recovery {
+            if version == MqttVersion::V5 {
+                options = options.with_mqtt5_session(mqtt5_expiry?, recovery).ok()?;
+            } else if recovery {
                 options = options.with_in_process_recovery().ok()?;
             }
             if !username.is_empty() {
@@ -2793,6 +2912,11 @@ impl JanusApp {
                 clean,
                 recovery,
                 keep_alive: keep_alive.expect("validated keepalive"),
+                mqtt5_session_expiry: if version == MqttVersion::V5 {
+                    mqtt5_expiry.expect("validated MQTT 5 expiry")
+                } else {
+                    0
+                },
                 version,
                 websocket_path,
             }),

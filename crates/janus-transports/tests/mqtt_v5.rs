@@ -93,6 +93,336 @@ fn connected(
 }
 
 #[test]
+fn mqtt5_explicit_clean_start_off_accepts_fresh_ack_without_replaying() {
+    let l = listener();
+    let port = l.local_addr().unwrap().port();
+    let (mut session, ready) = mqtt::tcp_session_v5(
+        "127.0.0.1",
+        port,
+        Mqtt311Options::new("v5")
+            .unwrap()
+            .with_clean_session(false)
+            .with_mqtt5_session(30, false)
+            .unwrap(),
+        WAIT,
+    )
+    .expect("an explicit MQTT 5 Clean Start=false must be sent to the broker");
+    let events = session.take_events().unwrap();
+    let peer = thread::spawn(move || {
+        let mut socket = accept_session(&l, *b"v5", false, 30);
+        socket.write_all(ACK).unwrap();
+        exact(&mut socket, &[0xe0, 0]);
+    });
+    session.open().unwrap();
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opening);
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opened);
+    assert!(!ready.snapshot().unwrap().session_present);
+    session.close().unwrap();
+    peer.join().unwrap();
+}
+
+fn accept_session(l: &TcpListener, id: [u8; 2], clean: bool, expiry: u32) -> TcpStream {
+    let (mut s, _) = l.accept().unwrap();
+    s.set_read_timeout(Some(WAIT)).unwrap();
+    s.set_write_timeout(Some(WAIT)).unwrap();
+    let mut expected = HELLO.to_vec();
+    expected[9] = if clean { 2 } else { 0 };
+    let n = expected.len();
+    expected[n - 2..].copy_from_slice(&id);
+    if expiry != 0 {
+        expected[1] += 5;
+        expected[12] += 5;
+        expected.splice(13..13, [0x11].into_iter().chain(expiry.to_be_bytes()));
+    }
+    exact(&mut s, &expected);
+    s
+}
+
+fn persistent_session(
+    l: &TcpListener,
+    id: &str,
+    clean: bool,
+) -> (janus_transports::session::Session, mqtt::MqttReady) {
+    mqtt::tcp_session_v5(
+        "127.0.0.1",
+        l.local_addr().unwrap().port(),
+        Mqtt311Options::new(id)
+            .unwrap()
+            .with_clean_session(clean)
+            .with_mqtt5_session(30, true)
+            .unwrap(),
+        WAIT,
+    )
+    .unwrap()
+}
+
+#[test]
+fn mqtt5_resume_replays_only_inflight_qos1_qos2_and_correlates_receives() {
+    let l = listener();
+    let (mut session, ready) = persistent_session(&l, "r1", true);
+    let events = session.take_events().unwrap();
+    let fixture = thread::spawn(move || {
+        let mut first = accept_session(&l, *b"r1", true, 30);
+        // Server overrides the requested expiry to 15 seconds.
+        first
+            .write_all(&[0x20, 8, 0, 0, 5, 0x11, 0, 0, 0, 15])
+            .unwrap();
+        exact(&mut first, &[0x32, 7, 0, 1, b'a', 0, 1, 0, 7]);
+        exact(&mut first, &[0x34, 7, 0, 1, b'a', 0, 2, 0, 8]);
+        exact(&mut first, &[0x34, 7, 0, 1, b'a', 0, 3, 0, 9]);
+        first
+            .write_all(&[0x50, 2, 0, 2, 0x34, 7, 0, 1, b'r', 0, 8, 0, 11])
+            .unwrap();
+        exact(&mut first, &[0x62, 2, 0, 2, 0x50, 2, 0, 8]);
+        drop(first);
+        let mut resumed = accept_session(&l, *b"r1", false, 30);
+        resumed.write_all(&[0x20, 3, 1, 0, 0]).unwrap();
+        exact(
+            &mut resumed,
+            &[
+                0x3a, 7, 0, 1, b'a', 0, 1, 0, 7, 0x3c, 7, 0, 1, b'a', 0, 3, 0, 9, 0x62, 2, 0, 2,
+            ],
+        );
+        resumed
+            .write_all(&[0x40, 2, 0, 1, 0x70, 2, 0, 2, 0x50, 2, 0, 3, 0x62, 2, 0, 8])
+            .unwrap();
+        exact(&mut resumed, &[0x62, 2, 0, 3, 0x70, 2, 0, 8]);
+        resumed.write_all(&[0x70, 2, 0, 3]).unwrap();
+        exact(&mut resumed, &[0xe0, 0]);
+    });
+    session.open().unwrap();
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opening);
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opened);
+    assert_eq!(ready.mqtt5_session_expiry(), Some(15));
+    let sent: Vec<_> = [
+        MqttQos::AtLeastOnce,
+        MqttQos::ExactlyOnce,
+        MqttQos::ExactlyOnce,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, qos)| {
+        session
+            .execute(Control::MqttPublish(
+                SendRequest::topic("a", [index as u8 + 7]),
+                qos,
+            ))
+            .unwrap()
+    })
+    .collect();
+    let mut got = Vec::new();
+    let mut received = 0;
+    for _ in 0..4 {
+        match events.recv_timeout(WAIT).unwrap() {
+            Event::Data {
+                request_id: Some(id),
+                ..
+            } => got.push(id),
+            Event::Data {
+                request_id: None,
+                packet,
+            } if packet.payload.as_ref() == [11] => received += 1,
+            other => panic!("not a recovered completion: {other:?}"),
+        }
+    }
+    assert_eq!(got, sent);
+    assert_eq!(received, 1);
+    assert!(ready.snapshot().unwrap().session_present);
+    session.close().unwrap();
+    fixture.join().unwrap();
+}
+
+#[test]
+fn mqtt5_missing_or_unowned_session_never_sends_application_packets() {
+    for existing in [true, false] {
+        let l = listener();
+        let (mut session, ready) = persistent_session(&l, "r2", false);
+        let events = session.take_events().unwrap();
+        let fixture = thread::spawn(move || {
+            let mut first = accept_session(&l, *b"r2", false, 30);
+            if existing {
+                first.write_all(&[0x20, 3, 1, 0, 0]).unwrap();
+                exact(&mut first, &[0xe0, 0]); // No expiry override.
+                assert_eq!(first.read(&mut [0]).unwrap(), 0);
+            } else {
+                first.write_all(ACK).unwrap();
+                exact(&mut first, &[0x32, 7, 0, 1, b'a', 0, 1, 0, 7]);
+                drop(first);
+                let mut resumed = accept_session(&l, *b"r2", false, 30);
+                resumed.write_all(ACK).unwrap(); // Expired/absent session.
+                exact(&mut resumed, &[0xe0, 0]); // No publication/replay before departure.
+                assert_eq!(resumed.read(&mut [0]).unwrap(), 0);
+            }
+        });
+        session.open().unwrap();
+        assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opening);
+        if !existing {
+            assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opened);
+            session
+                .execute(Control::MqttPublish(
+                    SendRequest::topic("a", [7]),
+                    MqttQos::AtLeastOnce,
+                ))
+                .unwrap();
+        }
+        let event = loop {
+            let next = events.recv_timeout(WAIT).unwrap();
+            if !matches!(next, Event::Closing | Event::SendFailed { .. }) {
+                break next;
+            }
+        };
+        assert!(
+            matches!(event, Event::Error(ref error) if error.to_string().contains("state mismatch")),
+            "{event:?}"
+        );
+        assert_eq!(ready.snapshot(), None);
+        fixture.join().unwrap();
+    }
+}
+
+#[test]
+fn mqtt5_reconnect_preflights_all_packets_before_any_replay() {
+    let l = listener();
+    let (mut session, _) = persistent_session(&l, "r3", true);
+    let events = session.take_events().unwrap();
+    let peer = thread::spawn(move || {
+        let mut first = accept_session(&l, *b"r3", true, 30);
+        first.write_all(ACK).unwrap();
+        exact(&mut first, &[0x32, 7, 0, 1, b'a', 0, 1, 0, 7]);
+        exact(&mut first, &[0x32, 10, 0, 1, b'a', 0, 2, 0, 7, 8, 9, 10]);
+        drop(first);
+        let mut second = accept_session(&l, *b"r3", false, 30);
+        second
+            .write_all(&[0x20, 8, 1, 0, 5, 0x27, 0, 0, 0, 10])
+            .unwrap();
+        // First queued resend fits but second does not. Neither goes out.
+        exact(&mut second, &[0xe0, 0]);
+        assert_eq!(second.read(&mut [0]).unwrap(), 0);
+    });
+    session.open().unwrap();
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opening);
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opened);
+    session
+        .execute(Control::MqttPublish(
+            SendRequest::topic("a", [7]),
+            MqttQos::AtLeastOnce,
+        ))
+        .unwrap();
+    session
+        .execute(Control::MqttPublish(
+            SendRequest::topic("a", [7, 8, 9, 10]),
+            MqttQos::AtLeastOnce,
+        ))
+        .unwrap();
+    loop {
+        let event = events.recv_timeout(WAIT).unwrap();
+        if let Event::Error(err) = event {
+            assert!(err.to_string().contains("packet"), "{err:?}");
+            break;
+        }
+        assert!(
+            matches!(event, Event::Closing | Event::SendFailed { .. }),
+            "{event:?}"
+        );
+    }
+    peer.join().unwrap();
+}
+
+#[test]
+fn mqtt5_zero_effective_expiry_does_not_attempt_recovery() {
+    let l = listener();
+    let (mut session, ready) = persistent_session(&l, "r4", true);
+    let events = session.take_events().unwrap();
+    let (done, hold) = std::sync::mpsc::sync_channel(0);
+    let peer = thread::spawn(move || {
+        let mut first = accept_session(&l, *b"r4", true, 30);
+        first
+            .write_all(&[0x20, 8, 0, 0, 5, 0x11, 0, 0, 0, 0])
+            .unwrap();
+        hold.recv_timeout(WAIT).unwrap();
+        drop(first);
+        l
+    });
+    session.open().unwrap();
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opening);
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opened);
+    assert_eq!(ready.mqtt5_session_expiry(), Some(0));
+    done.send(()).unwrap();
+    loop {
+        let event = events.recv_timeout(WAIT).unwrap();
+        if let Event::Error(err) = event {
+            assert!(err.to_string().contains("expiry is zero"), "{err:?}");
+            break;
+        }
+        assert_eq!(event, Event::Closing);
+    }
+    let l = peer.join().unwrap();
+    l.set_nonblocking(true).unwrap();
+    assert!(matches!(l.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+}
+
+#[test]
+fn mqtt5_clean_start_off_with_zero_expiry_rejects_before_dial() {
+    let l = listener();
+    l.set_nonblocking(true).unwrap();
+    let result = mqtt::tcp_session_v5(
+        "127.0.0.1",
+        l.local_addr().unwrap().port(),
+        Mqtt311Options::new("v5").unwrap().with_clean_session(false),
+        WAIT,
+    );
+    assert!(matches!(result, Err(error) if error.kind() == std::io::ErrorKind::InvalidInput));
+    assert!(matches!(l.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+}
+
+#[test]
+fn mqtt5_unowned_session_with_will_exits_via_normal_disconnect() {
+    let l = listener();
+    let (mut session, _) = mqtt::tcp_session_v5(
+        "127.0.0.1",
+        l.local_addr().unwrap().port(),
+        Mqtt311Options::new("r5")
+            .unwrap()
+            .with_clean_session(false)
+            .with_mqtt5_session(30, false)
+            .unwrap()
+            .with_will(
+                mqtt::MqttWill::new("wit", b"x".to_vec(), mqtt::MqttWillQos::AtMostOnce, false)
+                    .unwrap(),
+            ),
+        WAIT,
+    )
+    .unwrap();
+    let events = session.take_events().unwrap();
+    let peer = thread::spawn(move || {
+        let (mut socket, _) = l.accept().unwrap();
+        socket.set_read_timeout(Some(WAIT)).unwrap();
+        let mut expected = HELLO.to_vec();
+        expected[1] += 14;
+        expected[9] = 4; // Will, QoS0, Clean Start off.
+        expected[12] += 5;
+        expected.splice(13..13, [0x11, 0, 0, 0, 30]);
+        let n = expected.len();
+        expected[n - 2..].copy_from_slice(b"r5");
+        expected.extend_from_slice(b"\0\0\x03wit\0\x01x");
+        exact(&mut socket, &expected);
+        socket.write_all(&[0x20, 3, 1, 0, 0]).unwrap();
+        exact(&mut socket, &[0xe0, 0]);
+        assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+    });
+    session.open().unwrap();
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opening);
+    let event = loop {
+        let next = events.recv_timeout(WAIT).unwrap();
+        if next != Event::Closing {
+            break next;
+        }
+    };
+    assert!(matches!(event, Event::Error(err) if err.to_string().contains("state mismatch")));
+    peer.join().unwrap();
+}
+
+#[test]
 fn mqtt5_real_subscribe_sends_all_options_and_waits_for_correlated_grant() {
     let l = listener();
     let (session, events) = connected(&l);

@@ -32,6 +32,9 @@ pub(super) struct Broker {
     pub websocket_path: Option<String>,
     pub clean: bool,
     pub keep_alive: u16,
+    /// Requested value, not the broker's per-connection override. Older history omitted it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub mqtt5_session_expiry: u32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -119,6 +122,10 @@ pub(super) fn startup_probe() -> bool {
         && std::env::args().any(|arg| arg == "--smoke-hardware")
 }
 
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
@@ -166,6 +173,7 @@ impl Client {
 impl Broker {
     fn valid(&self) -> bool {
         self.address.valid()
+            && (self.protocol == MqttVersion::V5 || self.mqtt5_session_expiry == 0)
             && !self.client_id.is_empty()
             && self.client_id.len() <= u16::MAX as usize
             && !self.client_id.contains('\0')
@@ -193,7 +201,7 @@ impl Broker {
         } else {
             "3.1.1"
         };
-        format!(
+        let mut label = format!(
             "{}{} · {} · {} · {}",
             self.address.caption(),
             self.websocket_path.as_deref().unwrap_or_default(),
@@ -204,7 +212,12 @@ impl Broker {
                 .collect::<String>(),
             wire,
             version
-        )
+        );
+        if self.mqtt5_session_expiry != 0 {
+            use std::fmt::Write as _;
+            let _ = write!(label, " \u{b7} {}s", self.mqtt5_session_expiry);
+        }
+        label
     }
 }
 
@@ -335,7 +348,59 @@ mod tests {
             protocol,
             clean: true,
             keep_alive: 60,
+            mqtt5_session_expiry: 0,
         }
+    }
+
+    #[test]
+    fn mqtt5_history_reopens_requested_expiries_and_preserves_legacy_records() {
+        let root = scratch();
+        fs::create_dir(&root).unwrap();
+        let mut legacy = broker(false, Some("/mqtt"), MqttVersion::V5);
+        legacy.clean = false;
+        let mut before = serde_json::to_value(FileData {
+            version: 1,
+            history: History {
+                brokers: vec![legacy.clone()],
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        before["history"]["brokers"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("mqtt5_session_expiry");
+        fs::write(root.join(FILE), serde_json::to_vec(&before).unwrap()).unwrap();
+        let mut history = History::load(&root).unwrap();
+        assert_eq!(history.brokers, [legacy.clone()]);
+        let with_expiry = |seconds: u32| {
+            let mut candidate = serde_json::to_value(&legacy).unwrap();
+            candidate["mqtt5_session_expiry"] = seconds.into();
+            serde_json::from_value::<Broker>(candidate).unwrap()
+        };
+        let first = with_expiry(30_u32);
+        let second = with_expiry(120_u32);
+        for broker in [&first, &second, &first] {
+            history
+                .remember(&root, Completed::Broker(broker.clone()))
+                .unwrap();
+        }
+        let reopened = History::load(&root).unwrap();
+        assert_eq!(reopened.brokers, [first.clone(), second.clone(), legacy]);
+        assert_ne!(first.caption(), second.caption());
+        let written = fs::read_to_string(root.join(FILE)).unwrap();
+        for forbidden in [
+            "username",
+            "password",
+            "recovery",
+            "will",
+            "session_present",
+        ] {
+            assert!(!written.contains(forbidden));
+        }
+        fs::remove_file(root.join(FILE)).unwrap();
+        fs::remove_file(root.join(LOCK)).unwrap();
+        fs::remove_dir(&root).unwrap();
     }
 
     #[test]

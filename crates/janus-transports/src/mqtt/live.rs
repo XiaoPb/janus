@@ -121,11 +121,17 @@ fn configured(
     limit: Duration,
 ) -> io::Result<(Session, MqttReady)> {
     validate_timeout(limit)?;
+    if options.mqtt5_session() != (0, false) {
+        return Err(io::Error::new(
+            INPUT,
+            "MQTT 5 session options require MQTT 5",
+        ));
+    }
     options.connect(endpoint.verified_tls())?;
     let ready = MqttReady::default();
     Ok((build(endpoint, options, limit, ready.clone(), false), ready))
 }
-/// Explicit MQTT 5 over TCP. This first slice supports Clean Start and no session persistence.
+/// Explicit MQTT 5 over TCP with optional broker expiry and in-process recovery.
 pub fn tcp_session_v5(
     host: &str,
     port: u16,
@@ -193,7 +199,7 @@ pub fn wss_session_with_options(
         limit,
     )
 }
-/// Explicit MQTT 5 over WS, with Clean Start and no persisted recovery.
+/// Explicit MQTT 5 over WS with the same session policy as MQTT 5 over TCP.
 pub fn ws_session_v5(
     host: &str,
     port: u16,
@@ -226,13 +232,19 @@ fn configured_v5(
 ) -> io::Result<(Session, MqttReady)> {
     validate_timeout(limit)?;
     let hello = options.connect(endpoint.verified_tls())?;
-    if !hello.clean_session || options.recover_in_process() {
+    if options.recover_in_process() {
         return Err(io::Error::new(
             INPUT,
-            "MQTT 5 currently requires Clean Start and no recovery",
+            "use MQTT 5 session recovery options for MQTT 5",
         ));
     }
-    v5::encode(Packet::Connect(hello), LIMIT as u32)?;
+    if !hello.clean_session && options.mqtt5_session().0 == 0 {
+        return Err(io::Error::new(
+            INPUT,
+            "MQTT 5 Clean Start off requires a nonzero Session Expiry Interval",
+        ));
+    }
+    v5::encode_connect(hello, options.mqtt5_session().0)?;
     let ready = MqttReady::default();
     Ok((build(endpoint, options, limit, ready.clone(), true), ready))
 }
@@ -262,7 +274,11 @@ fn build(
             let run = || -> io::Result<()> {
                 validate_timeout(limit)?;
                 let hello = options.connect(endpoint.verified_tls())?;
-                let recovery = options.recover_in_process();
+                let (requested_expiry, recovery) = if mqtt5 {
+                    options.mqtt5_session()
+                } else {
+                    (0, options.recover_in_process())
+                };
                 // Outlives the runtime/socket and every recovery attempt.
                 let _lease = ClientIdLease::acquire(options.client_id(), recovery)?;
                 let rt = tokio::runtime::Builder::new_current_thread()
@@ -279,6 +295,8 @@ fn build(
                         ready: &ready,
                         recover: recovery,
                         mqtt5,
+                        requested_expiry,
+                        effective_expiry: requested_expiry,
                         acknowledged: false,
                         flights: Inflight::default(),
                     },
@@ -401,6 +419,8 @@ struct Cycle<'a> {
     ready: &'a MqttReady,
     recover: bool,
     mqtt5: bool,
+    requested_expiry: u32,
+    effective_expiry: u32,
     acknowledged: bool,
     flights: Inflight,
 }
@@ -443,6 +463,11 @@ async fn run_session(target: &Target<'_>, hello: Connect, mut cycle: Cycle<'_>) 
     if !recover || !cycle.acknowledged || !retryable(&error) || out.is_closing() {
         return Err(error);
     }
+    if cycle.mqtt5 && cycle.effective_expiry == 0 {
+        return Err(io::Error::other(
+            "MQTT 5 broker session expiry is zero; recovery stopped",
+        ));
+    }
     out.suspend_mqtt_admission(true);
     if cycle.flights.has_ambiguous_filter() {
         return Err(io::Error::other(
@@ -469,7 +494,12 @@ async fn run_session(target: &Target<'_>, hello: Connect, mut cycle: Cycle<'_>) 
     // message deadlines; neither connection nor replay can create new work.
     // As with an ordinary Session, timer progress assumes consumers drain
     // the established bounded event stream (Output applies backpressure).
-    let ceiling = write_deadline(Instant::now(), limit, cycle.flights.deadline());
+    let recovery_limit = if cycle.mqtt5 {
+        limit.min(Duration::from_secs(u64::from(cycle.effective_expiry)))
+    } else {
+        limit
+    };
+    let ceiling = write_deadline(Instant::now(), recovery_limit, cycle.flights.deadline());
     let dial = async {
         tokio::time::sleep(Duration::from_millis(50)).await;
         target.connect(limit, Some(peer)).await
@@ -479,6 +509,10 @@ async fn run_session(target: &Target<'_>, hello: Connect, mut cycle: Cycle<'_>) 
         _=stop_requested(out)=>return Ok(()),
         result=timeout_at(ceiling,dial)=>result.map_err(|_|io::Error::from(ErrorKind::TimedOut))??,
     };
+    let mut hello = hello;
+    if cycle.mqtt5 {
+        hello.clean_session = false;
+    }
     exchange(stream, hello, &mut cycle, Some(ceiling), websocket).await
 }
 
@@ -753,6 +787,17 @@ fn complete_publish(progress: Progress, out: &Output) {
     };
     out.mqtt_sent(p.request, request, qos, Ok(()));
 }
+async fn quiet_v5_disconnect(
+    writer: &mut (impl AsyncWrite + Unpin),
+    max_v5: Option<u32>,
+    limit: Duration,
+    deadline: Option<Instant>,
+) {
+    // No expiry property override. The validated broker CONNACK may have
+    // armed a Will; avoid firing it because we rejected local session state.
+    let _ = write(writer, encode(Packet::Disconnect, max_v5), limit, deadline).await;
+}
+
 async fn exchange(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     hello: Connect,
@@ -767,21 +812,27 @@ async fn exchange(
         ready,
         recover,
         mqtt5,
+        requested_expiry,
+        effective_expiry,
         acknowledged,
         flights,
     } = cycle;
     let (limit, commands, out, ready, recover) = (*limit, *commands, *out, *ready, *recover);
     let (mut reader, mut writer) = tokio::io::split(stream);
     let clean = hello.clean_session;
-    let high_qos = clean || recover;
     let mqtt5 = *mqtt5;
+    let high_qos = clean || recover || mqtt5;
     let mut max_v5 = mqtt5.then_some(LIMIT as u32);
     let mut limits = None;
     let mut keepalive = Duration::from_secs(u64::from(hello.keep_alive));
     let establish = async {
         write(
             &mut writer,
-            encode(Packet::Connect(hello), max_v5),
+            if mqtt5 {
+                v5::encode_connect(hello, *requested_expiry)
+            } else {
+                encode(Packet::Connect(hello), None)
+            },
             limit,
             resume,
         )
@@ -794,13 +845,15 @@ async fn exchange(
                 ack.session_present
             }
             v5::Incoming::ConnAck(ack) => {
-                let negotiated = v5::Limits::from_ack(ack)?;
+                let session_present = ack.session_present;
+                let negotiated = v5::Limits::from_ack(ack, clean)?;
+                *effective_expiry = negotiated.expiry.unwrap_or(*requested_expiry);
                 max_v5 = Some(negotiated.packet_size);
                 if let Some(seconds) = negotiated.keep_alive {
                     keepalive = Duration::from_secs(u64::from(seconds));
                 }
                 limits = Some(negotiated);
-                false
+                session_present
             }
             v5::Incoming::Shared(Packet::ConnAck(ack))
                 if ack.code != ConnectReturnCode::Success && !ack.session_present =>
@@ -812,7 +865,19 @@ async fn exchange(
             }
             _ => return Err(INVALID.into()),
         };
-        if recover && session_present != resume.is_some() {
+        // Once a successful resumed CONNACK is validated, a concurrent user
+        // close can disarm the Will when we're still between complete packets.
+        if mqtt5
+            && let Some(deadline) = resume
+            && out.is_closing()
+        {
+            quiet_v5_disconnect(&mut writer, max_v5, limit, Some(deadline)).await;
+            return Ok(None);
+        }
+        if (mqtt5 || recover) && session_present != resume.is_some() {
+            if mqtt5 {
+                quiet_v5_disconnect(&mut writer, max_v5, limit, resume).await;
+            }
             // If either peer has no matching state, reject the session rather
             // than sending any replay, fresh PUBLISH or SUBSCRIBE.
             return Err(io::Error::other(
@@ -820,18 +885,61 @@ async fn exchange(
             ));
         }
         if let Some(deadline) = resume {
-            for packet in flights.replay()? {
+            let packets = flights.replay()?;
+            if let Some(limits) = &limits {
+                let publishes = packets
+                    .iter()
+                    .filter(|packet| matches!(packet, Packet::Publish(_)));
+                if publishes.clone().count() > limits.receive_max
+                    || publishes.into_iter().any(|packet| {
+                        let Packet::Publish(p) = packet else {
+                            unreachable!()
+                        };
+                        MqttQos::from(p.qos) > limits.qos || (p.retain && !limits.retain)
+                    })
+                {
+                    quiet_v5_disconnect(&mut writer, max_v5, limit, Some(deadline)).await;
+                    return Err(io::Error::other(
+                        "MQTT 5 resumed broker limits reject pending publications; delivery outcome unknown",
+                    ));
+                }
+            }
+            // Validate every pending packet under the latest constraints before
+            // writing any of them: a later rejection must not cause partial replay.
+            let encoded = packets
+                .into_iter()
+                .map(|packet| encode(packet, max_v5))
+                .collect::<io::Result<Vec<_>>>();
+            let packets = match encoded {
+                Ok(packets) => packets,
+                Err(err) => {
+                    if mqtt5 {
+                        quiet_v5_disconnect(&mut writer, max_v5, limit, Some(deadline)).await;
+                    }
+                    return Err(err);
+                }
+            };
+            for packet in packets {
                 if out.is_closing() {
+                    if mqtt5 {
+                        quiet_v5_disconnect(&mut writer, max_v5, limit, Some(deadline)).await;
+                    }
                     return Ok(None);
                 }
-                write(&mut writer, encode(packet, max_v5), limit, Some(deadline)).await?;
+                write(&mut writer, Ok(packet), limit, Some(deadline)).await?;
                 outbound = Instant::now();
             }
         }
         if resume.is_some() && out.is_closing() {
+            if mqtt5 {
+                quiet_v5_disconnect(&mut writer, max_v5, limit, resume).await;
+            }
             return Ok(None);
         }
-        ready.set(Some(MqttConnAck { session_present }));
+        ready.set(Some((
+            MqttConnAck { session_present },
+            mqtt5.then_some(*effective_expiry),
+        )));
         Ok(Some(outbound))
     };
     let Some(mut outbound) = (if let Some(ceiling) = resume {
@@ -854,6 +962,10 @@ async fn exchange(
     *acknowledged = true;
     if resume.is_some() {
         if out.is_closing() {
+            if mqtt5 {
+                quiet_v5_disconnect(&mut writer, max_v5, limit, resume).await;
+                ready.set(None);
+            }
             return Ok(());
         }
         out.suspend_mqtt_admission(false)
@@ -939,10 +1051,7 @@ async fn exchange(
                             outbound = Instant::now();
                         }
                         v5::Incoming::Disconnect => {
-                            return Err(io::Error::new(
-                                ErrorKind::ConnectionAborted,
-                                "broker sent MQTT 5 DISCONNECT",
-                            ));
+                            return Err(io::Error::other("broker sent MQTT 5 DISCONNECT"));
                         }
                         v5::Incoming::ConnAck(_) => return Err(INVALID.into()),
                         v5::Incoming::Shared(packet) => {
@@ -1256,6 +1365,121 @@ async fn exchange(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mqtt5_close_just_after_valid_resumed_connack_quietly_disconnects() {
+        use crate::session::Transport;
+        use std::{
+            pin::Pin,
+            task::{Context, Poll},
+        };
+        struct Wire {
+            ack: &'static [u8],
+            read: usize,
+            accepted: std::sync::mpsc::SyncSender<()>,
+            release: std::sync::mpsc::Receiver<()>,
+            bytes: Arc<std::sync::Mutex<Vec<u8>>>,
+        }
+        impl AsyncRead for Wire {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                let n = buf.remaining().min(self.ack.len() - self.read);
+                buf.put_slice(&self.ack[self.read..self.read + n]);
+                self.read += n;
+                if n != 0 && self.read == self.ack.len() {
+                    self.accepted.send(()).unwrap();
+                    self.release.recv_timeout(Duration::from_secs(2)).unwrap();
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for Wire {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                bytes: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.bytes.lock().unwrap().extend_from_slice(bytes);
+                Poll::Ready(Ok(bytes.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        let bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (accepted, ack_read) = std::sync::mpsc::sync_channel(0);
+        let (release, closed) = std::sync::mpsc::channel();
+        let mut wire = Some(Wire {
+            ack: &[0x20, 3, 1, 0, 0],
+            read: 0,
+            accepted,
+            release: closed,
+            bytes: Arc::clone(&bytes),
+        });
+        let mut session = Session::new(
+            Capabilities {
+                boundary: Boundary::Message,
+                rx: Route::Default,
+                tx: Route::Default,
+                topics: true,
+            },
+            move |commands, out| {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let ready = MqttReady::default();
+                rt.block_on(async {
+                    let timeout = Duration::from_secs(2);
+                    let mut hello = Connect::new("cancel-test");
+                    hello.clean_session = false;
+                    let mut cycle = Cycle {
+                        limit: timeout,
+                        commands: &commands,
+                        out: &out,
+                        ready: &ready,
+                        recover: true,
+                        mqtt5: true,
+                        requested_expiry: 30,
+                        effective_expiry: 30,
+                        acknowledged: true,
+                        flights: Inflight::default(),
+                    };
+                    exchange(
+                        wire.take().unwrap(),
+                        hello,
+                        &mut cycle,
+                        Some(Instant::now() + timeout),
+                        false,
+                    )
+                    .await
+                    .map_err(transport_error)
+                })
+            },
+        );
+        let events = session.take_events().unwrap();
+        session.open().unwrap();
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            crate::session::Event::Opening
+        );
+        ack_read.recv_timeout(Duration::from_secs(2)).unwrap();
+        session.close().unwrap();
+        release.send(()).unwrap();
+        while !matches!(
+            events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            crate::session::Event::Closed { .. }
+        ) {}
+        let bytes = bytes.lock().unwrap();
+        let connect_end = 2 + usize::from(bytes[1]);
+        assert_eq!(&bytes[connect_end..], &[0xe0, 0]);
+    }
+
     #[test]
     fn recovery_dials_pinned_peer_even_if_configured_resolution_changes() {
         tokio::runtime::Builder::new_current_thread()

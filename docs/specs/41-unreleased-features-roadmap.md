@@ -25,6 +25,7 @@
 - 先审计成熟 Rust MQTT 协议引擎：3.1.1/5 双协议、异步有界队列、TLS/WS、可观测握手/确认及会话恢复、维护与许可、与现有凭据和运行时集成。优先采用能通过兼容矩阵的成熟实现，而不是无限扩展现有手写 QoS 0；选型由审计和夹具结果决定。沿用 `janus-transports/src/mqtt`、`janus-services/src/mqtt_workspace.rs` 和每设备独立 MQTT UI 的分层；默认不连接公共 broker、不记录认证内容。
 - **3a：完整 MQTT 3.1.1。** 以 [OASIS MQTT 3.1.1](https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html) 为准。依次验收：鉴权成功/失败、稳定 Client ID、Clean Session / Session Present、断线重连与持久会话；保留消息的置位/清除及遗嘱触发/正常断开不触发；`+`/`#`、系统主题、多过滤器与退订；最后双向 QoS 0/1/2。覆盖 SUBACK 授予/拒绝、PUBACK 重发、PUBREC/PUBREL/PUBCOMP、重复/超时/包 ID 冲突与有界 inflight。服务端会话持久不等于本客户端应用重启后仍持久，需分别验收和标明支持范围。**出口：** 协议夹具及本地 broker 两客户端验证全链路，老配置与 QoS 0 无回归。
 - **3b：显式 MQTT 5。** 按 [OASIS MQTT 5](https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html) 增设协议版本选择，保留旧配置默认值和迁移测试，拒绝时明确显示理由，不静默降级。验证 Clean Start、Session Expiry、原因码和属性、接收上限与最大报文、最大 QoS 和 broker 能力标志；按方向管理主题别名与消息过期，支持 Response Topic/Correlation Data、订阅选项和共享订阅。增强认证按明确协商机制和 broker 矩阵验证，机制不可用需显式拒绝；不降级或泄露认证数据。**出口：** 本地 MQTT 5 broker 两端验证握手、功能协商、正反向交付和异常注入；矩阵逐项标记支持、broker 不支持或未验证。
+- **3b 已验证的子集：** MQTT 5 Clean Start/Session Expiry、进程内一次恢复，以及共享订阅的界面主题匹配与独立颜色，已用本机协议夹具验证；没有跨进程会话接续，也不把界面配色当作 Broker 分组来源。正式 Broker 互通、独立客户端语义和跨平台原生验收仍应分别记录。
 - **3c：连接方式验收。** 对协议引擎确认 WS/WSS 可用性后纳入同阶段；分别验证 TCP/TLS/WS/WSS（仅针对实际实现组合）、本地 broker 路径/子协议配置、可信 TLS 与拒绝失效证书、重连及同一配置的版本一致。**出口：** 在 loopback 能复现互操作及拒绝场景；不具备的组合不得显示为已支持、不得借公共 broker 兜底。当前 WS/WSS 已接入；传输层 Windows 本机夹具已验证两版 MQTT、`mqtt` 子协议、证书失败拒绝和 3.1.1 WS 进程内重连。真实 Broker/原生界面验收须单独记录，不以夹具结果代替。
 
 ## 4 · GH 专用产测

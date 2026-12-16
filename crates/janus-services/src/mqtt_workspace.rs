@@ -286,6 +286,16 @@ impl AppService {
             .snapshot()
     }
 
+    pub fn mqtt5_session_expiry(&self, key: SessionKey) -> Option<u32> {
+        self.mqtt_connack(key)?;
+        self.mqtt_views
+            .sessions
+            .get(&key)?
+            .ready
+            .as_ref()?
+            .mqtt5_session_expiry()
+    }
+
     pub fn mqtt_snapshot(&self, key: SessionKey) -> Option<MqttSnapshot> {
         self.mqtt_snapshot_since(key, 0)
     }
@@ -322,6 +332,12 @@ pub struct MqttProfile {
     pub protocol: MqttVersion,
     #[serde(default = "default_clean_session")]
     pub clean_session: bool,
+    /// Older profiles only saved a 3.1.1 flag, even if MQTT 5 was selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mqtt5_clean_start: Option<bool>,
+    /// A broker setting only, not a promise that Janus can replay after restart.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub mqtt5_session_expiry: u32,
     #[serde(default)]
     pub keep_alive: u16,
     pub port: u16,
@@ -329,6 +345,9 @@ pub struct MqttProfile {
 }
 fn is_mqtt311(version: &MqttVersion) -> bool {
     *version == MqttVersion::V311
+}
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 fn default_clean_session() -> bool {
     true
@@ -347,6 +366,8 @@ impl Default for MqttProfile {
             websocket_path: None,
             protocol: MqttVersion::default(),
             clean_session: default_clean_session(),
+            mqtt5_clean_start: None,
+            mqtt5_session_expiry: 0,
             keep_alive: 0,
             port: 0,
             collapsed: false,
@@ -419,6 +440,9 @@ fn validate(file: &Profiles) -> io::Result<()> {
                 || p.client_id.trim().is_empty()
                 || p.client_id.len() > u16::MAX as usize
                 || p.ca_path.contains("-----BEGIN")
+                || ((p.mqtt5_clean_start.is_some() || p.mqtt5_session_expiry != 0)
+                    && (file.version != 2 || p.protocol != MqttVersion::V5))
+                || (p.mqtt5_clean_start == Some(false) && p.mqtt5_session_expiry == 0)
                 || p.websocket_path.as_deref().is_some_and(|path| {
                     file.version != 2
                         || !MqttProfile::valid_websocket_endpoint(
@@ -833,4 +857,41 @@ fn websocket_canonical_endpoint_bounds() {
         &format!("{path}p"),
         false
     ));
+}
+
+#[test]
+fn mqtt5_session_policy_is_v2_only_without_saving_recovery_permission() {
+    let dir = std::env::temp_dir().join(format!("janus-mqtt-session-v2-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let v1 = dir.join("mqtt-profiles-v1.json");
+    let v2 = dir.join("mqtt-profiles-v2.json");
+    let mut p = MqttProfile {
+        id: "v5".into(),
+        name: "v5".into(),
+        host: "localhost".into(),
+        client_id: "fixture".into(),
+        port: 1883,
+        protocol: MqttVersion::V5,
+        clean_session: false,
+        ..Default::default()
+    };
+    save_mqtt_profiles(&v1, &[p.clone()]).unwrap();
+    let before = fs::read(&v1).unwrap();
+    let old = &MqttProfile::load_book(&dir).unwrap()[0];
+    assert!(old.mqtt5_clean_start.unwrap_or(true));
+    assert_eq!(old.mqtt5_session_expiry, 0);
+    p.mqtt5_clean_start = Some(false);
+    p.mqtt5_session_expiry = 300;
+    assert!(save_mqtt_profiles(&v1, &[p.clone()]).is_err());
+    MqttProfile::save_book(&dir, &[p.clone()]).unwrap();
+    assert_eq!(MqttProfile::load_book(&dir).unwrap(), vec![p.clone()]);
+    assert_eq!(fs::read(&v1).unwrap(), before);
+    let serialized = fs::read_to_string(&v2).unwrap();
+    assert!(!serialized.contains("recover"));
+    p.protocol = MqttVersion::V311;
+    assert!(MqttProfile::save_book(&dir, &[p]).is_err());
+    assert_eq!(fs::read_to_string(&v2).unwrap(), serialized);
+    fs::remove_file(v1).unwrap();
+    fs::remove_file(v2).unwrap();
+    fs::remove_dir(dir).unwrap();
 }

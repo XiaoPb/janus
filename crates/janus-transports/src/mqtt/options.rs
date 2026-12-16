@@ -58,6 +58,7 @@ pub struct Mqtt311Options {
     client_id: String,
     clean_session: bool,
     recover_in_process: bool,
+    mqtt5_session: (u32, bool),
     keep_alive: u16,
     credentials: Option<Credentials>,
     will: Option<MqttWill>,
@@ -84,6 +85,7 @@ impl Mqtt311Options {
             client_id,
             clean_session: true,
             recover_in_process: false,
+            mqtt5_session: (0, false),
             keep_alive: 0,
             credentials: None,
             will: None,
@@ -110,6 +112,22 @@ impl Mqtt311Options {
     }
     pub(super) fn recover_in_process(&self) -> bool {
         self.recover_in_process
+    }
+    /// MQTT 5 Session Expiry Interval in seconds (zero deletes broker state).
+    /// Recovery is single-attempt, in memory only, and needs a nonzero expiry.
+    /// Clean Start is independent; a retry always uses Clean Start=false.
+    pub fn with_mqtt5_session(mut self, expiry: u32, recover: bool) -> io::Result<Self> {
+        if (expiry == 0 && recover) || self.recover_in_process {
+            return Err(io::Error::new(
+                INPUT,
+                "invalid MQTT 5 session recovery policy",
+            ));
+        }
+        self.mqtt5_session = (expiry, recover);
+        Ok(self)
+    }
+    pub(super) fn mqtt5_session(&self) -> (u32, bool) {
+        self.mqtt5_session
     }
     pub fn with_keep_alive(mut self, keep_alive: Duration) -> io::Result<Self> {
         if keep_alive.subsec_nanos() != 0 {
@@ -203,17 +221,23 @@ impl Mqtt311Options {
 pub struct MqttConnAck {
     pub session_present: bool,
 }
+type MqttReadyState = Option<(MqttConnAck, Option<u32>)>;
+
 #[derive(Clone, Default)]
-pub struct MqttReady(Arc<Mutex<Option<MqttConnAck>>>);
+pub struct MqttReady(Arc<Mutex<MqttReadyState>>);
 impl MqttReady {
     /// Most recent accepted CONNACK, cleared when a new worker starts.
     ///
     /// Sample this after that cycle's Opened event. A raw Session emits Opening
     /// before the worker starts, so Opening alone does not reset this snapshot.
     pub fn snapshot(&self) -> Option<MqttConnAck> {
-        *self.0.lock().unwrap()
+        self.0.lock().unwrap().map(|(ack, _)| ack)
     }
-    pub(super) fn set(&self, value: Option<MqttConnAck>) {
+    /// Effective MQTT 5 Session Expiry Interval after broker negotiation.
+    pub fn mqtt5_session_expiry(&self) -> Option<u32> {
+        self.0.lock().unwrap().and_then(|(_, expiry)| expiry)
+    }
+    pub(super) fn set(&self, value: Option<(MqttConnAck, Option<u32>)>) {
         *self.0.lock().unwrap() = value;
     }
 }

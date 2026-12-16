@@ -39,6 +39,7 @@ struct MqttConnect {
     clean: bool,
     recovery: bool,
     keep_alive: u16,
+    mqtt5_session_expiry: u32,
     version: MqttVersion,
     websocket_path: Option<String>,
 }
@@ -517,7 +518,9 @@ impl Link {
         }
     }
     fn mqtt_high_qos(&self) -> bool {
-        self.mqtt_clean_session || self.mqtt_recovery_enabled
+        self.mqtt_version == MqttVersion::V5
+            || self.mqtt_clean_session
+            || self.mqtt_recovery_enabled
     }
 
     fn mqtt_actions_allowed(&self, ready: bool) -> bool {
@@ -830,6 +833,20 @@ impl JanusApp {
         } else {
             ""
         };
+        let mqtt_expiry = s
+            .network
+            .as_ref()
+            .filter(|link| k == "mqtt" && !link.mqtt_recovering)
+            .and_then(|link| self.service.mqtt5_session_expiry(link.key))
+            .map(|seconds| {
+                let label = if en {
+                    "Expiry"
+                } else {
+                    "\u{4f1a}\u{8bdd}\u{8fc7}\u{671f}"
+                };
+                format!(" \u{00b7} {label} {seconds}s")
+            })
+            .unwrap_or_default();
         let recovering = k == "mqtt" && s.network.as_ref().is_some_and(|link| link.mqtt_recovering);
         let state = match (s.online, s.disconnect_after_flush, recovering, en) {
             (false, _, _, true) => "Disconnected",
@@ -842,7 +859,7 @@ impl JanusApp {
             _ => "已连接",
         };
         format!(
-            "{} · {state}{mqtt_present}{}{}{}    {}    TX {} B",
+            "{} · {state}{mqtt_present}{mqtt_expiry}{}{}{}    {}    TX {} B",
             if !s.online || k == "ble" {
                 s.name()
             } else if k == "mqtt" {
@@ -1503,6 +1520,7 @@ impl JanusApp {
         } else {
             target(k, &p, &ca, echo)
         };
+        let mqtt_version = mqtt_options.as_ref().map(|connect| connect.version);
         let mqtt_clean_session = mqtt_options.as_ref().is_none_or(|connect| connect.clean);
         let mqtt_recovery_enabled = mqtt_options
             .as_ref()
@@ -1528,6 +1546,7 @@ impl JanusApp {
                     protocol: connect.version,
                     websocket_path: connect.websocket_path.clone(),
                     keep_alive: connect.keep_alive,
+                    mqtt5_session_expiry: connect.mqtt5_session_expiry,
                 }))
             } else if k == "mqtt" {
                 Some(history::Completed::Broker(history::Broker {
@@ -1543,6 +1562,7 @@ impl JanusApp {
                     protocol: MqttVersion::V311,
                     websocket_path: None,
                     keep_alive: 0,
+                    mqtt5_session_expiry: 0,
                 }))
             } else if k == "tcp" {
                 Some(history::Completed::Client(address))
@@ -1645,9 +1665,8 @@ impl JanusApp {
                         link.profile_id = profile_id;
                         link.rfc2217 = rfc;
                         link.mqtt_clean_session = mqtt_clean_session;
-                        if app.service.mqtt_connack(key).is_some()
-                            && let Some(version) = app.service.mqtt_version(key)
-                        {
+                        if let Some(version) = mqtt_version {
+                            // Captured before dialing; successful Opened is exact to this protocol.
                             link.mqtt_version = version;
                         }
                         link.mqtt_recovery_enabled = mqtt_recovery_enabled;
@@ -2473,6 +2492,7 @@ mod tests {
     fn selected_mqtt_version_preserves_tcp_and_tls_without_downgrading() {
         let build = |version| MqttConnect {
             keep_alive: 0,
+            mqtt5_session_expiry: 0,
             options: Mqtt311Options::new("fixture").unwrap(),
             clean: true,
             recovery: false,
@@ -2516,6 +2536,7 @@ mod tests {
     fn mqtt_websocket_path_and_tls_are_explicit_without_raw_fallback() {
         let config = |path: &str| MqttConnect {
             keep_alive: 0,
+            mqtt5_session_expiry: 0,
             options: Mqtt311Options::new("fixture").unwrap(),
             clean: true,
             recovery: false,

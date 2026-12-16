@@ -259,11 +259,29 @@ async def main():
     wrong=root/"wrong-host"; wrong.mkdir()
     make_tls.__globals__["HOST"]="127.0.0.2"
     wrong_name=make_tls(wrong)
-    done=asyncio.Event(); versions=[]
+    done=asyncio.Event(); versions=[]; resumed=[]
     async def handle(ws):
-        assert ws.request.path=="/custom/mqtt?sample=1" and ws.subprotocol=="mqtt"
+        assert ws.subprotocol=="mqtt"
         connect=await asyncio.wait_for(ws.recv(), 3)
         version=connect[8]
+        if ws.request.path=="/resume":
+            assert version==5 and connect[13:18]==bytes.fromhex("110000001e")
+            assert connect[9]==(0 if resumed else 2)
+            await ws.send(bytes.fromhex("2003010000" if resumed else "2003000000"))
+            data=await asyncio.wait_for(ws.recv(),3)
+            if not resumed:
+                assert data==bytes.fromhex("320700017800010042")
+                resumed.append(data)
+                ws.transport.abort()
+                return
+            assert data==bytes([resumed[0][0]|8])+resumed[0][1:]
+            await ws.send(bytes.fromhex("40020001"))
+            assert await asyncio.wait_for(ws.recv(),3)==bytes.fromhex("e000")
+            await asyncio.wait_for(ws.wait_closed(),3)
+            print("WSS 3.1.1 + 5 and resume verified",flush=True)
+            done.set()
+            return
+        assert ws.request.path=="/custom/mqtt?sample=1"
         assert version in (4,5) and version not in versions
         assert connect[2:8]==bytes.fromhex("00044d515454")
         await ws.send(bytes.fromhex("20020000" if version==4 else "2003000000"))
@@ -274,8 +292,7 @@ async def main():
         await asyncio.wait_for(ws.wait_closed(),3)
         assert ws.close_code in (1000,1005)
         versions.append(version)
-        if versions==[4,5]:
-            print("WSS 3.1.1 + 5 verified",flush=True);done.set()
+        assert versions in ([4],[4,5])
     async def no_mqtt(ws):
         print("wrong hostname reached MQTT",flush=True)
         done.set()
@@ -345,14 +362,47 @@ asyncio.run(main())
             ));
         }
     }
+    let options = Mqtt311Options::new("wss-recover")
+        .unwrap()
+        .with_mqtt5_session(30, true)
+        .unwrap();
+    let (mut session, ready) = mqtt::wss_session_v5(
+        "127.0.0.1",
+        ports[0],
+        "/resume",
+        &fixture.1.join("ca.pem"),
+        options,
+        WAIT,
+    )
+    .unwrap();
+    let events = session.take_events().unwrap();
+    session.open().unwrap();
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opening);
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opened);
+    let id = session
+        .execute(Control::MqttPublish(
+            SendRequest::topic("x", *b"B"),
+            mqtt::MqttQos::AtLeastOnce,
+        ))
+        .unwrap();
+    let event = events.recv_timeout(WAIT).unwrap();
+    assert!(matches!(event, Event::Data{request_id:Some(r),..} if r == id));
+    assert!(ready.snapshot().unwrap().session_present);
+    assert_eq!(ready.mqtt5_session_expiry(), Some(30));
+    session.close().unwrap();
     line.clear();
     stdout.read_line(&mut line).unwrap();
-    assert_eq!(line.trim(), "WSS 3.1.1 + 5 verified");
+    assert_eq!(line.trim(), "WSS 3.1.1 + 5 and resume verified");
     assert!(fixture.0.wait().unwrap().success());
 }
 
 #[test]
-fn abrupt_websocket_loss_recovers_mqtt311_without_replaying_extra_packets() {
+fn abrupt_websocket_loss_recovers_both_mqtt_versions_without_replaying_extra_packets() {
+    websocket_recovery(4);
+    websocket_recovery(5);
+}
+
+fn websocket_recovery(version: u8) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     listener.set_nonblocking(true).unwrap();
@@ -375,27 +425,64 @@ fn abrupt_websocket_loss_recovers_mqtt311_without_replaying_extra_packets() {
                         .unwrap()
                     };
                     let mut first = accept().await;
-                    let hello = first.next().await.unwrap().unwrap();
+                    let Message::Binary(hello) = first.next().await.unwrap().unwrap() else {
+                        panic!("expected CONNECT");
+                    };
+                    assert_eq!(hello[8], version);
+                    if version == 5 {
+                        assert_eq!(hello[9], 2);
+                        assert_eq!(&hello[13..18], &[0x11, 0, 0, 0, 30]);
+                    }
                     first
-                        .send(Message::Binary(b"\x20\x02\0\0".to_vec().into()))
+                        .send(Message::Binary(
+                            if version == 5 {
+                                b"\x20\x03\0\0\0".as_slice()
+                            } else {
+                                b"\x20\x02\0\0".as_slice()
+                            }
+                            .to_vec()
+                            .into(),
+                        ))
                         .await
                         .unwrap();
                     let Message::Binary(original) = first.next().await.unwrap().unwrap() else {
                         panic!("expected binary publish")
                     };
-                    assert_eq!(original.as_ref(), b"\x32\x06\0\x01x\0\x01B");
+                    let original_packet = if version == 5 {
+                        b"\x32\x07\0\x01x\0\x01\0B".as_slice()
+                    } else {
+                        b"\x32\x06\0\x01x\0\x01B".as_slice()
+                    };
+                    assert_eq!(original.as_ref(), original_packet);
                     // No MQTT or WebSocket close frame, as after TCP transport loss.
                     drop(first);
                     let mut second = accept().await;
-                    assert_eq!(second.next().await.unwrap().unwrap(), hello);
+                    let mut next_hello = hello.to_vec();
+                    if version == 5 {
+                        next_hello[9] = 0;
+                    }
+                    assert_eq!(
+                        second.next().await.unwrap().unwrap(),
+                        Message::Binary(next_hello.into())
+                    );
                     second
-                        .send(Message::Binary(b"\x20\x02\x01\0".to_vec().into()))
+                        .send(Message::Binary(
+                            if version == 5 {
+                                b"\x20\x03\x01\0\0".as_slice()
+                            } else {
+                                b"\x20\x02\x01\0".as_slice()
+                            }
+                            .to_vec()
+                            .into(),
+                        ))
                         .await
                         .unwrap();
                     let Message::Binary(replay) = second.next().await.unwrap().unwrap() else {
                         panic!("expected binary replay")
                     };
-                    assert_eq!(replay.as_ref(), b"\x3a\x06\0\x01x\0\x01B");
+                    let mut replay_packet = original_packet.to_vec();
+                    replay_packet[0] |= 8;
+                    assert_eq!(replay.as_ref(), replay_packet);
                     second
                         .send(Message::Binary(b"\x40\x02\0\x01".to_vec().into()))
                         .await
@@ -410,13 +497,28 @@ fn abrupt_websocket_loss_recovers_mqtt311_without_replaying_extra_packets() {
                 .unwrap();
             });
     });
-    let options = Mqtt311Options::new("ws-recover")
-        .unwrap()
-        .with_clean_session(false)
-        .with_in_process_recovery()
-        .unwrap();
-    let (mut session, ready) =
-        mqtt::ws_session_with_options("127.0.0.1", port, "/mqtt", options, WAIT).unwrap();
+    let options = Mqtt311Options::new("ws-recover").unwrap();
+    let (mut session, ready) = if version == 5 {
+        mqtt::ws_session_v5(
+            "127.0.0.1",
+            port,
+            "/mqtt",
+            options.with_mqtt5_session(30, true).unwrap(),
+            WAIT,
+        )
+    } else {
+        mqtt::ws_session_with_options(
+            "127.0.0.1",
+            port,
+            "/mqtt",
+            options
+                .with_clean_session(false)
+                .with_in_process_recovery()
+                .unwrap(),
+            WAIT,
+        )
+    }
+    .unwrap();
     let events = session.take_events().unwrap();
     session.open().unwrap();
     assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opening);

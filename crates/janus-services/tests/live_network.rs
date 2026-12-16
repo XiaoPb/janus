@@ -500,7 +500,9 @@ async def main():
         msg=await asyncio.wait_for(ws.recv(),2)
         version=msg[8]
         assert (version,ws.request.path) in [(4,"/mqtt/a"),(5,"/mqtt/b")]
-        await ws.send(bytes.fromhex("20020000" if version==4 else "2003000000"))
+        if version==5:
+            assert msg[9] & 2 and msg[13:18]==bytes.fromhex("110000001e")
+        await ws.send(bytes.fromhex("20020000" if version==4 else "2008000005110000000f"))
         assert await asyncio.wait_for(ws.recv(),2)==bytes.fromhex("e000")
         await asyncio.wait_for(ws.wait_closed(),2)
         assert ws.close_code in (1000,1005)
@@ -532,7 +534,14 @@ asyncio.run(main())
             port,
             path: path.into(),
             ca: None,
-            options: Mqtt311Options::new("fixture").unwrap(),
+            options: if version == MqttVersion::V5 {
+                Mqtt311Options::new("fixture")
+                    .unwrap()
+                    .with_mqtt5_session(30, false)
+                    .unwrap()
+            } else {
+                Mqtt311Options::new("fixture").unwrap()
+            },
             version,
         };
         let ready = target.open().unwrap();
@@ -556,6 +565,10 @@ asyncio.run(main())
             })
         );
         assert_eq!(app.mqtt_version(key), Some(version));
+        assert_eq!(
+            app.mqtt5_session_expiry(key),
+            (version == MqttVersion::V5).then_some(15)
+        );
         keys.push(key);
         assert!(app.request_disconnect(key).is_ok());
         let deadline = Instant::now() + Duration::from_secs(2);

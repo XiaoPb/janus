@@ -422,34 +422,38 @@ fn qos4(qos: rumqttc::v5::mqttbytes::QoS) -> rumqttc::mqttbytes::QoS {
     }
 }
 
+pub(super) fn encode_connect(p: v4::Connect, expiry: u32) -> io::Result<BytesMut> {
+    let props = wire::ConnectProperties {
+        session_expiry_interval: (expiry != 0).then_some(expiry),
+        max_packet_size: Some(LIMIT as u32),
+        receive_maximum: Some(32),
+        ..wire::ConnectProperties::new()
+    };
+    encode5(
+        wire::Packet::Connect(
+            wire::Connect {
+                client_id: p.client_id,
+                clean_start: p.clean_session,
+                keep_alive: p.keep_alive,
+                properties: Some(props),
+            },
+            p.last_will.map(|w| wire::LastWill {
+                topic: w.topic.into(),
+                message: w.message,
+                qos: qos5(w.qos.into()),
+                retain: w.retain,
+                properties: None,
+            }),
+            p.login.map(|p| wire::Login::new(p.username, p.password)),
+        ),
+        LIMIT as u32,
+    )
+}
+
 pub(super) fn encode(packet: v4::Packet, max: u32) -> io::Result<BytesMut> {
     use v4::Packet as V4;
     use wire::Packet as V5;
     let p = match packet {
-        V4::Connect(p) => {
-            let props = wire::ConnectProperties {
-                // Absent expiry and alias maximum mean zero.
-                max_packet_size: Some(LIMIT as u32),
-                receive_maximum: Some(32),
-                ..wire::ConnectProperties::new()
-            };
-            V5::Connect(
-                wire::Connect {
-                    client_id: p.client_id,
-                    clean_start: true,
-                    keep_alive: p.keep_alive,
-                    properties: Some(props),
-                },
-                p.last_will.map(|w| wire::LastWill {
-                    topic: w.topic.into(),
-                    message: w.message,
-                    qos: qos5(w.qos.into()),
-                    retain: w.retain,
-                    properties: None,
-                }),
-                p.login.map(|p| wire::Login::new(p.username, p.password)),
-            )
-        }
         V4::Unsubscribe(p) => V5::Unsubscribe(wire::Unsubscribe {
             pkid: p.pkid,
             filters: p.topics,
@@ -500,14 +504,15 @@ pub(super) struct Limits {
     pub(super) qos: MqttQos,
     pub(super) retain: bool,
     pub(super) keep_alive: Option<u16>,
+    pub(super) expiry: Option<u32>,
     identifiers: bool,
     wildcard: bool,
     shared: bool,
 }
 impl Limits {
-    pub(super) fn from_ack(ack: wire::ConnAck) -> io::Result<Self> {
+    pub(super) fn from_ack(ack: wire::ConnAck, clean: bool) -> io::Result<Self> {
         let bad = || io::Error::from(INVALID);
-        if ack.session_present {
+        if ack.session_present && (clean || ack.code != wire::ConnectReturnCode::Success) {
             return Err(bad());
         }
         if ack.code != wire::ConnectReturnCode::Success {
@@ -520,7 +525,6 @@ impl Limits {
         if p.as_ref().is_some_and(|p| {
             p.authentication_method.is_some()
                 || p.authentication_data.is_some()
-                || p.session_expiry_interval.is_some_and(|v| v != 0)
                 || p.max_packet_size == Some(0)
                 || p.receive_max == Some(0)
         }) {
@@ -545,6 +549,7 @@ impl Limits {
                 _ => return Err(bad()),
             },
             keep_alive: p.as_ref().and_then(|p| p.server_keep_alive),
+            expiry: p.as_ref().and_then(|p| p.session_expiry_interval),
             retain: flag(p.as_ref().and_then(|p| p.retain_available))?,
             identifiers: flag(
                 p.as_ref()
