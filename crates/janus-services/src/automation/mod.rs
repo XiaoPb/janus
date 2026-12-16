@@ -32,7 +32,7 @@ pub enum AutomationState {
     Failed,
 }
 use AutomationState::*;
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutomationSnapshot {
     pub id: RunId,
     pub state: AutomationState,
@@ -49,12 +49,26 @@ impl AutomationSnapshot {
         matches!(self.state, Running | Paused | Stopping)
     }
 }
-#[derive(Default)]
 pub(crate) struct Manager {
     #[cfg(all(windows, feature = "mcp-local-dev"))]
     rehearsal_owner: Option<Weak<()>>,
     next: u64,
     runs: HashMap<SessionKey, Run>,
+    timer_signal: flume::Sender<()>,
+    timer_wake: Option<flume::Receiver<()>>,
+}
+impl Default for Manager {
+    fn default() -> Self {
+        let (timer_signal, timer_wake) = flume::bounded(1);
+        Self {
+            #[cfg(all(windows, feature = "mcp-local-dev"))]
+            rehearsal_owner: None,
+            next: 0,
+            runs: HashMap::new(),
+            timer_signal,
+            timer_wake: Some(timer_wake),
+        }
+    }
 }
 enum Plan {
     Finished,
@@ -94,8 +108,45 @@ fn timer_slot(due: Instant, now: Instant, every: Duration) -> (Instant, Duration
 }
 
 impl Manager {
+    fn timer_changed(&self) {
+        // Recompute from authoritative state; notifications are coalesced.
+        let _ = self.timer_signal.try_send(());
+    }
+
     pub(crate) fn disconnected(&mut self, id: crate::DeviceId) {
+        let before = self.timer_next_wake();
         self.runs.retain(|key, _| key.session_id != id);
+        if self.timer_next_wake() != before {
+            self.timer_changed();
+        }
+    }
+
+    /// Quick-owner revocation can happen through Arc drop, without a service
+    /// action to wake the timer loop. Sweep on the existing slow pump only.
+    fn reap_orphaned_timers(&mut self) -> bool {
+        let mut changed = false;
+        for run in self
+            .runs
+            .values_mut()
+            .filter(|r| r.is_timer() && matches!(r.snap.state, Running | Paused) && r.owner_gone())
+        {
+            // No transport submission here. An already-admitted write still
+            // settles through the exact normal TX/failure/timeout path.
+            if run.snap.pending.is_some() {
+                run.snap.state = Stopping;
+            } else {
+                run.finish(Stopped);
+            }
+            changed = true;
+        }
+        if changed {
+            self.timer_changed();
+        }
+        changed
+    }
+
+    fn timer_next_wake(&self) -> Option<Instant> {
+        self.runs.values().filter_map(Run::timer_wake).min()
     }
     pub(crate) fn active(&self, key: SessionKey) -> bool {
         self.runs.get(&key).is_some_and(|r| r.snap.active())
@@ -106,6 +157,14 @@ impl Manager {
         })
     }
     pub(crate) fn observe(&mut self, key: SessionKey, seq: u64, event: &TransportEvent) {
+        let before = self.runs.get(&key).and_then(Run::timer_wake);
+        self.observe_event(key, seq, event);
+        if self.runs.get(&key).and_then(Run::timer_wake) != before {
+            self.timer_changed();
+        }
+    }
+
+    fn observe_event(&mut self, key: SessionKey, seq: u64, event: &TransportEvent) {
         if matches!(event, TransportEvent::Closed { .. }) {
             self.runs.remove(&key);
             return;
@@ -185,6 +244,26 @@ impl Manager {
     }
 }
 impl Run {
+    fn owner_gone(&self) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|owner| owner.upgrade().is_none())
+    }
+
+    fn is_timer(&self) -> bool {
+        matches!(self.plan, Plan::Timer { .. })
+    }
+
+    fn timer_wake(&self) -> Option<Instant> {
+        if !self.is_timer() || !self.snap.active() {
+            return None;
+        }
+        self.snap
+            .pending
+            .map(|(_, deadline)| deadline)
+            .or_else(|| (self.snap.state == Running).then_some(self.due))
+    }
+
     fn finish(&mut self, state: AutomationState) {
         self.snap.state = state;
         self.snap.pending = None;
@@ -239,7 +318,7 @@ impl Run {
         Ok(())
     }
     fn poll(&mut self, now: Instant) -> Result<bool, String> {
-        if self.owner.as_ref().is_some_and(|w| w.upgrade().is_none()) {
+        if self.owner_gone() {
             self.snap.state = Stopping
         }
         if let Some((_, deadline)) = self.snap.pending {
@@ -434,6 +513,7 @@ impl AppService {
         if !immediate {
             self.automation.runs.get_mut(&key).unwrap().due = now + every
         }
+        self.automation.timer_changed();
         Ok(id)
     }
     pub fn automation_quick_owner(&mut self, key: SessionKey, id: RunId) -> Option<Arc<()>> {
@@ -520,6 +600,9 @@ impl AppService {
             s.queue.clear();
             s.buf.clear();
         }
+        if r.is_timer() {
+            self.automation.timer_changed();
+        }
         true
     }
     pub fn automation_resume(&mut self, key: SessionKey, id: RunId, now: Instant) -> bool {
@@ -540,6 +623,9 @@ impl AppService {
         }
         r.snap.state = Running;
         r.watermark = now;
+        if r.is_timer() {
+            self.automation.timer_changed();
+        }
         true
     }
     pub fn automation_stop(&mut self, key: SessionKey, id: RunId, _now: Instant) -> bool {
@@ -551,6 +637,7 @@ impl AppService {
         else {
             return false;
         };
+        let timer = r.is_timer();
         if let Plan::External(b) = &r.plan {
             b.cancel.store(true, Ordering::Release)
         }
@@ -559,20 +646,49 @@ impl AppService {
         } else {
             r.finish(Stopped)
         }
+        if timer {
+            self.automation.timer_changed();
+        }
         true
     }
+
+    /// Install exactly one consumer and recompute the deadline after every wake.
+    pub fn take_automation_timer_wake(&mut self) -> Option<flume::Receiver<()>> {
+        self.automation.timer_wake.take()
+    }
+
+    /// Only periodic timers, including the timeout of an already-admitted write.
+    pub fn automation_timer_next_wake(&self) -> Option<Instant> {
+        self.automation.timer_next_wake()
+    }
+
+    pub fn automation_tick_timers(&mut self, now: Instant) -> bool {
+        self.automation_tick_kind(now, Some(true))
+    }
+
+    pub fn automation_tick_non_timers(&mut self, now: Instant) -> bool {
+        let orphan_changed = self.automation.reap_orphaned_timers();
+        self.automation_tick_kind(now, Some(false)) || orphan_changed
+    }
+
     pub fn automation_tick(&mut self, now: Instant) -> bool {
+        self.automation_tick_kind(now, None)
+    }
+
+    fn automation_tick_kind(&mut self, now: Instant, timer: Option<bool>) -> bool {
         let keys: Vec<_> = self
             .automation
             .runs
             .iter()
-            .filter(|(_, r)| r.snap.active())
+            .filter(|(_, r)| r.snap.active() && timer.is_none_or(|timer| timer == r.is_timer()))
             .map(|(k, _)| *k)
             .collect();
+        let mut changed = false;
         for key in &keys {
             // Exclusive mutable borrow: callbacks cannot run while we submit. This allows
             // automation to use the same transaction checks without rejecting its own write.
             let mut r = self.automation.runs.remove(key).unwrap();
+            let before = (timer == Some(true)).then(|| r.snap.clone());
             if !self
                 .live_session(*key)
                 .is_some_and(|s| s.state == crate::TransportState::Open)
@@ -611,9 +727,14 @@ impl AppService {
                     Err(e) => r.fail(&e),
                 }
             }
+            changed |= before.is_some_and(|before| before != r.snap);
             self.automation.runs.insert(*key, r);
         }
-        !keys.is_empty()
+        if timer == Some(true) {
+            changed
+        } else {
+            !keys.is_empty()
+        }
     }
 }
 
@@ -938,5 +1059,160 @@ mod periodic_tests {
             assert_eq!((r.snap.state, r.snap.written), (expected, written));
             assert!(!r.poll(at(start, 1100)).unwrap());
         }
+    }
+
+    #[test]
+    fn timer_wake_is_single_consumer_and_coalesces_paired_lifecycle_actions() {
+        let mut app = AppService::new();
+        let wake = app.take_automation_timer_wake().unwrap();
+        assert!(app.take_automation_timer_wake().is_none());
+        let start = Instant::now();
+        let key = SessionKey {
+            session_id: 4,
+            epoch: 1,
+        };
+        app.automation.runs.insert(key, run(start, 100));
+        assert_eq!(app.automation_timer_next_wake(), Some(at(start, 100)));
+        assert!(app.automation_pause(key, 1, at(start, 20)));
+        assert_eq!(app.automation_timer_next_wake(), None);
+        assert!(app.automation_resume(key, 1, at(start, 50)));
+        assert_eq!(app.automation_timer_next_wake(), Some(at(start, 130)));
+        assert_eq!(wake.try_recv(), Ok(()));
+        assert!(wake.try_recv().is_err());
+        assert!(app.automation_stop(key, 1, at(start, 51)));
+        assert_eq!(app.automation_timer_next_wake(), None);
+        assert_eq!(wake.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn timer_wake_tracks_only_current_write_and_keeps_paused_timeout() {
+        let mut app = AppService::new();
+        let wake = app.take_automation_timer_wake().unwrap();
+        let start = Instant::now();
+        let key = SessionKey {
+            session_id: 4,
+            epoch: 1,
+        };
+        let mut current = run(start, 100);
+        current.snap.pending = Some((7, at(start, 300)));
+        app.automation.runs.insert(key, current);
+        assert!(app.automation_pause(key, 1, at(start, 10)));
+        assert_eq!(wake.try_recv(), Ok(()));
+        assert_eq!(app.automation_timer_next_wake(), Some(at(start, 300)));
+        app.automation.observe(key, 1, &tx(at(start, 11), 6));
+        assert!(wake.try_recv().is_err());
+        app.automation.observe(key, 2, &tx(at(start, 12), 7));
+        assert_eq!(wake.try_recv(), Ok(()));
+        assert_eq!(app.automation_timer_next_wake(), None);
+        assert!(app.automation_resume(key, 1, at(start, 20)));
+        assert_eq!(wake.try_recv(), Ok(()));
+        app.automation.disconnected(key.session_id);
+        assert_eq!(wake.try_recv(), Ok(()));
+        assert_eq!(app.automation_timer_next_wake(), None);
+    }
+
+    #[test]
+    fn filtered_automation_ticks_do_not_advance_wrong_plan_or_self_notify() {
+        let mut app = AppService::new();
+        let wake = app.take_automation_timer_wake().unwrap();
+        let start = Instant::now();
+        let timer_key = SessionKey {
+            session_id: 4,
+            epoch: 1,
+        };
+        let once_key = SessionKey {
+            session_id: 5,
+            epoch: 1,
+        };
+        app.automation.runs.insert(timer_key, run(start, 100));
+        let mut once = run(start, 100);
+        once.plan = Plan::Once;
+        app.automation.runs.insert(once_key, once);
+        // These pure sessions have no backing hardware. The selected run
+        // fails within its own tick; the unselected run is left untouched.
+        assert!(app.automation_tick_non_timers(at(start, 101)));
+        assert_eq!(app.automation.runs[&once_key].snap.state, Failed);
+        assert_eq!(app.automation.runs[&timer_key].snap.state, Running);
+        assert!(app.automation_tick_timers(at(start, 101)));
+        assert_eq!(app.automation.runs[&timer_key].snap.state, Failed);
+        assert!(wake.try_recv().is_err());
+    }
+
+    #[test]
+    fn timer_tick_does_not_report_change_when_a_pending_write_is_untouched() {
+        let mut app = AppService::new();
+        let key = SessionKey {
+            session_id: 4,
+            epoch: 1,
+        };
+        let start = Instant::now();
+        assert!(!app.automation_tick_timers(start));
+        let mut r = run(start, 100);
+        r.snap.pending = Some((7, at(start, 300)));
+        // The core timer reducer's internal deadline is not a visible snapshot
+        // change. A fake run with no transport cannot tick dispatch safely.
+        let before = r.snap.clone();
+        assert!(!r.poll(at(start, 150)).unwrap());
+        assert_eq!(r.snap, before);
+        r.snap.pending = None;
+        let before = r.snap.clone();
+        assert!(!r.poll(at(start, 150)).unwrap());
+        assert_eq!(r.due, at(start, 200));
+        assert_eq!(r.snap, before);
+        app.automation.runs.insert(key, r);
+        // Losing the backing session is visible, and only reported once.
+        assert!(app.automation_tick_timers(at(start, 150)));
+        assert!(!app.automation_tick_timers(at(start, 151)));
+    }
+
+    #[test]
+    fn slow_tick_reaps_quick_orphans_but_never_dispatches_a_live_timer() {
+        let mut app = AppService::new();
+        let wake = app.take_automation_timer_wake().unwrap();
+        let start = Instant::now();
+        let lost = SessionKey {
+            session_id: 4,
+            epoch: 1,
+        };
+        let paused = SessionKey {
+            session_id: 5,
+            epoch: 1,
+        };
+        let pending = SessionKey {
+            session_id: 6,
+            epoch: 1,
+        };
+        let live = SessionKey {
+            session_id: 7,
+            epoch: 1,
+        };
+        let mut waiting = run(start, 100);
+        waiting.snap.pending = Some((9, at(start, 500)));
+        let mut pause = run(start, 100);
+        pause.snap.state = Paused;
+        app.automation.runs.insert(lost, run(start, 10));
+        app.automation.runs.insert(paused, pause);
+        app.automation.runs.insert(pending, waiting);
+        app.automation.runs.insert(live, run(start, 300));
+        for key in [lost, paused, pending] {
+            drop(app.automation_quick_owner(key, 1).unwrap());
+        }
+        let _live_owner = app.automation_quick_owner(live, 1).unwrap();
+        assert!(app.automation_tick_non_timers(at(start, 400)));
+        assert_eq!(app.automation.runs[&lost].snap.state, Stopped);
+        assert_eq!(app.automation.runs[&paused].snap.state, Stopped);
+        assert_eq!(app.automation.runs[&live].snap.state, Running);
+        assert_eq!(app.automation.runs[&live].snap.submitted, 0);
+        assert_eq!(app.automation.runs[&pending].snap.state, Stopping);
+        assert_eq!(
+            app.automation.runs[&pending].snap.pending,
+            Some((9, at(start, 500)))
+        );
+        assert_eq!(wake.try_recv(), Ok(()));
+        assert!(!app.automation_tick_non_timers(at(start, 401)));
+        assert!(wake.try_recv().is_err());
+        app.automation.observe(pending, 1, &tx(at(start, 450), 9));
+        assert_eq!(app.automation.runs[&pending].snap.state, Stopped);
+        assert_eq!(app.automation.runs[&pending].snap.written, 1);
     }
 }
