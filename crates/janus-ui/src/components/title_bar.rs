@@ -25,13 +25,11 @@ use janus_services::{Language, ThemeMode};
 
 const WORDMARK: &[u8] = include_bytes!("../../../../assets/icons/janus-wordmark.svg");
 
-fn wordmark_ink(t: Tokens, selected_accent: u32, effective: ThemeMode) -> u32 {
+fn wordmark_ink(t: Tokens, effective: ThemeMode) -> u32 {
     if effective == ThemeMode::Dark {
         t.ink
     } else {
-        // The wordmark follows the actual Appearance swatch, not the
-        // accent adjusted for text and controls on the window material.
-        selected_accent
+        t.accent_soft
     }
 }
 
@@ -98,13 +96,7 @@ fn control(
     e
 }
 
-pub fn render(
-    app: &JanusApp,
-    t: Tokens,
-    selected_accent: u32,
-    window: &Window,
-    cx: &Context<JanusApp>,
-) -> AnyElement {
+pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>) -> AnyElement {
     let compact = app.rail.compact;
     let rail_width = app.rail.width();
     let caption_width = caption_width(rail_width, compact);
@@ -191,7 +183,7 @@ pub fn render(
                         });
                     img(LOGO.clone()).size(px(BRAND_LOGO)).flex_shrink_0()
                 })
-                .child(wordmark(wordmark_ink(t, selected_accent, app.theme))),
+                .child(wordmark(wordmark_ink(t, app.theme))),
         )
         .when(!compact, |brand| {
             observed(app.layout_probe.as_ref(), brand, 1, Part::Toggle).child(toggle())
@@ -544,25 +536,16 @@ mod quick_switch_tests {
     }
 
     #[test]
-    fn wordmark_uses_selected_light_accent_and_dark_foreground() {
+    fn wordmark_uses_light_accent_soft_and_dark_foreground() {
         use super::{Tokens, wordmark_ink};
-        // The Settings swatch and the contrast-adjusted control token are
-        // intentionally different for Janus's default blue.
-        let selected_default = 0x1265d7;
-        let default_light = Tokens::LIGHT.with_appearance(selected_default, false);
-        assert_eq!(default_light.accent, 0x1356b0);
-        assert_eq!(
-            wordmark_ink(default_light, selected_default, ThemeMode::Light),
-            selected_default
-        );
-        // A custom swatch that the other UI roles darken for readability.
-        let custom = 0xf2a85c;
-        let light = Tokens::LIGHT.with_appearance(custom, false);
-        let dark = Tokens::DARK.with_appearance(custom, false);
-        assert_ne!(light.accent, custom);
-        assert_eq!(wordmark_ink(light, custom, ThemeMode::Light), custom);
-        assert_eq!(wordmark_ink(dark, custom, ThemeMode::Dark), dark.ink);
-        assert_ne!(wordmark_ink(dark, custom, ThemeMode::Dark), dark.accent);
+        for accent in [0x1265d7, 0xad3977] {
+            let light = Tokens::LIGHT.with_appearance(accent, false);
+            let dark = Tokens::DARK.with_appearance(accent, false);
+            assert_eq!(wordmark_ink(light, ThemeMode::Light), light.accent_soft);
+            assert_ne!(wordmark_ink(light, ThemeMode::Light), light.accent);
+            assert_eq!(wordmark_ink(dark, ThemeMode::Dark), dark.ink);
+            assert_ne!(wordmark_ink(dark, ThemeMode::Dark), dark.accent_soft);
+        }
     }
     #[test]
     fn wordmark_renders_a_wide_nonempty_svg_mask() {
