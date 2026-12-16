@@ -48,7 +48,7 @@ type Cx<'a> = Context<'a, JanusApp>;
 #[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
 pub(crate) mod mcp_view {
     use super::*;
-    use crate::mcp_live::{Rejected, Summary, Target, View, ViewTransport};
+    use crate::mcp_live::{Rejected, Summary, Target, Trace, View, ViewTransport};
     use janus_services::{AppService, ServiceMode, TransportState, TransportType};
 
     pub(crate) struct PlotView<'a> {
@@ -102,6 +102,52 @@ pub(crate) mod mcp_view {
         })
     }
 
+    #[cfg(windows)]
+    pub(super) fn trace_choices(doc: &Document) -> impl Iterator<Item = (Trace, String)> + '_ {
+        doc.charts.iter().flat_map(move |chart| {
+            chart.lines.iter().filter_map(move |line| {
+                let trace = trace_identity(doc, line)?;
+                let channel = doc.data.names.get(trace.column)?;
+                Some((trace, format!("{} · {}", chart.number, channel)))
+            })
+        })
+    }
+
+    fn trace_identity(doc: &Document, line: &Line) -> Option<Trace> {
+        (line.visible).then_some(Trace {
+            id: line.mcp_id?,
+            generation: doc.generation,
+            column: line.col,
+            offset: line.delta,
+        })
+    }
+
+    fn locate_trace(doc: &Document, trace: Trace) -> Option<&Chart> {
+        doc.charts.iter().find(|chart| {
+            chart.lines.iter().any(|line| {
+                trace_identity(doc, line) == Some(trace) && doc.data.names.get(line.col).is_some()
+            })
+        })
+    }
+
+    #[cfg(windows)]
+    fn snapshot(doc: &Document, trace: Trace) -> Option<janus_core::mcp_bridge::ChartStatistics> {
+        let chart = locate_trace(doc, trace)?;
+        let stats = doc
+            .data
+            .mcp_stats(trace.column, chart.range, trace.offset)?;
+        janus_core::mcp_bridge::ChartStatistics::from_aggregates(
+            u32::try_from(stats.n).ok()?,
+            stats.min,
+            stats.max,
+            if stats.mean.is_finite() {
+                stats.mean.clamp(stats.min, stats.max)
+            } else {
+                return None;
+            },
+        )
+    }
+
     fn pause_exact(doc: &mut Document, target: Target, revision: u64) -> Result<Summary, Rejected> {
         let before = summary(doc, target).ok_or(Rejected::StaleTarget)?;
         if before.revision != revision {
@@ -126,6 +172,24 @@ pub(crate) mod mcp_view {
             summary(doc, target)
         }
 
+        fn trace_current(&self, target: Target, trace: Trace) -> bool {
+            self.observe(target).is_some()
+                && self
+                    .documents
+                    .get(&target.tab)
+                    .is_some_and(|(_, doc)| locate_trace(doc, trace).is_some())
+        }
+
+        #[cfg(all(windows, feature = "mcp-local-dev"))]
+        fn freeze_statistics(
+            &self,
+            target: Target,
+            trace: Trace,
+        ) -> Option<janus_core::mcp_bridge::ChartStatistics> {
+            self.observe(target)?;
+            snapshot(&self.documents.get(&target.tab)?.1, trace)
+        }
+
         fn pause(&mut self, target: Target, revision: u64) -> Result<Summary, Rejected> {
             self.observe(target).ok_or(Rejected::StaleTarget)?;
             let (_, doc) = self
@@ -137,7 +201,7 @@ pub(crate) mod mcp_view {
     }
 
     #[cfg(all(test, windows))]
-    pub(super) fn private_fixture_view(target: Target) -> impl View {
+    pub(super) fn private_fixture_view(target: Target) -> (impl View, Trace) {
         struct ViewFixture {
             target: Target,
             doc: Document,
@@ -148,6 +212,18 @@ pub(crate) mod mcp_view {
                     .then(|| summary(&self.doc, target))
                     .flatten()
             }
+            fn trace_current(&self, target: Target, trace: Trace) -> bool {
+                self.observe(target).is_some() && locate_trace(&self.doc, trace).is_some()
+            }
+            #[cfg(feature = "mcp-local-dev")]
+            fn freeze_statistics(
+                &self,
+                target: Target,
+                trace: Trace,
+            ) -> Option<janus_core::mcp_bridge::ChartStatistics> {
+                self.observe(target)?;
+                snapshot(&self.doc, trace)
+            }
             fn pause(&mut self, target: Target, revision: u64) -> Result<Summary, Rejected> {
                 if target != self.target {
                     return Err(Rejected::StaleTarget);
@@ -157,14 +233,64 @@ pub(crate) mod mcp_view {
         }
         let mut doc = Document::build(Dataset {
             axis: Axis::Regular { hz: 25. },
-            x: vec![0],
+            x: (0..6).collect(),
             names: vec!["channel".into()],
-            values: vec![vec![Some(42.)]],
+            values: vec![(0..6).map(|x| Some(f64::from(x) * 2.)).collect()],
             blank_cells: 0,
             na_cells: 0,
         });
         doc.uart = true;
-        ViewFixture { target, doc }
+        let trace = trace_choices(&doc).next().expect("fixture trace").0;
+        (ViewFixture { target, doc }, trace)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mcp_trace_is_bound_to_its_visible_line_even_when_indices_are_reused() {
+        let mut doc = Document::build(Dataset {
+            axis: Axis::Regular { hz: 25. },
+            x: (0..10).collect(),
+            names: vec!["channel".into()],
+            values: vec![(0..10).map(|x| Some(f64::from(x))).collect()],
+            blank_cells: 0,
+            na_cells: 0,
+        });
+        let trace = trace_choices(&doc).next().unwrap().0;
+        doc.charts[0].range = (0, 4);
+        assert!(snapshot(&doc, trace).is_none());
+        doc.charts[0].range = (0, 5);
+        let frozen = snapshot(&doc, trace).unwrap();
+        assert_eq!((frozen.count(), frozen.min(), frozen.max()), (5, 0., 4.));
+        doc.charts[0].range = (5, 10);
+        assert!(locate_trace(&doc, trace).is_some());
+        assert_eq!(
+            (frozen.min(), snapshot(&doc, trace).unwrap().min()),
+            (0., 5.)
+        );
+        doc.charts[0].lines[0].set_visible(false);
+        doc.charts[0].lines[0].set_visible(true);
+        assert!(locate_trace(&doc, trace).is_none());
+        let trace = trace_choices(&doc).next().unwrap().0;
+        doc.charts[0].lines[0].set_delta(2);
+        doc.charts[0].lines[0].set_delta(0);
+        assert!(locate_trace(&doc, trace).is_none());
+        let trace = trace_choices(&doc).next().unwrap().0;
+        doc.charts[0].cycle_visibility();
+        doc.charts[0].cycle_visibility();
+        assert!(locate_trace(&doc, trace).is_none());
+        let trace = trace_choices(&doc).next().unwrap().0;
+        doc.charts[0].solo(1);
+        doc.charts[0].solo(0);
+        assert!(locate_trace(&doc, trace).is_none());
+        let trace = trace_choices(&doc).next().unwrap().0;
+        doc.charts[0].edit(&doc.data.axis, 0, "1").unwrap();
+        doc.charts[0].lines[0].set_delta(0);
+        assert!(locate_trace(&doc, trace).is_none());
+        let trace = trace_choices(&doc).next().unwrap().0;
+        doc.charts[0].assign(0);
+        doc.charts[0].assign(0);
+        assert!(locate_trace(&doc, trace).is_none());
+        assert!(trace_choices(&doc).next().is_some());
     }
 
     #[test]
@@ -869,6 +995,17 @@ impl PlotWorkspace {
     }
 
     #[cfg(all(windows, feature = "mcp-local-dev"))]
+    pub(crate) fn mcp_traces(
+        &self,
+        selected: Option<crate::mcp_live::Target>,
+    ) -> Vec<(crate::mcp_live::Trace, String)> {
+        selected
+            .and_then(|target| self.csv.documents.get(&target.tab))
+            .map(|(_, doc)| mcp_view::trace_choices(doc).collect())
+            .unwrap_or_default()
+    }
+
+    #[cfg(all(windows, feature = "mcp-local-dev"))]
     pub(crate) fn mcp_view<'a>(
         &'a mut self,
         service: &'a janus_services::AppService,
@@ -884,6 +1021,13 @@ impl PlotWorkspace {
     pub(crate) fn private_mcp_fixture_view(
         target: crate::mcp_live::Target,
     ) -> impl crate::mcp_live::View {
+        mcp_view::private_fixture_view(target).0
+    }
+
+    #[cfg(all(test, windows, feature = "mcp-local-dev"))]
+    pub(crate) fn private_mcp_fixture_with_trace(
+        target: crate::mcp_live::Target,
+    ) -> (impl crate::mcp_live::View, crate::mcp_live::Trace) {
         mcp_view::private_fixture_view(target)
     }
 
@@ -3820,7 +3964,7 @@ fn render_chart(
                         if let Some(doc) = w.current_mut()
                             && let Some(l) = doc.charts[id].lines.iter_mut().find(|l| l.col == col)
                         {
-                            l.visible = !l.visible;
+                            l.set_visible(!l.visible);
                         }
                         cx.notify();
                     }))
@@ -3892,7 +4036,7 @@ fn render_chart(
                 move |w, _, _| {
                     let chart = &mut w.current_mut().unwrap().charts[id];
                     if let Some(l) = chart.lines.iter_mut().find(|x| x.col == col) {
-                        l.visible = !l.visible;
+                        l.set_visible(!l.visible);
                     }
                 },
             ));
@@ -4020,7 +4164,7 @@ fn render_chart(
                                         if let Some(l) =
                                             doc.charts[id].lines.iter_mut().find(|l| l.col == col)
                                         {
-                                            l.delta = edit.original;
+                                            l.set_delta(edit.original);
                                         }
                                         w.pane.editor = None;
                                         w.pane.error = None;
@@ -4103,7 +4247,7 @@ fn render_chart(
                     w.pane.error = None;
                     if let Some(doc) = w.current_mut() {
                         for l in &mut doc.charts[id].lines {
-                            l.delta = 0;
+                            l.set_delta(0);
                         }
                         doc.output = None;
                     }

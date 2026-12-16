@@ -1,5 +1,5 @@
-//! Test-gated authorization contract for a future local-only MCP bridge.
-//! No server, serialized grants, UI, or transport mutation is wired to this module.
+//! Local MCP chart authorization. Internal targets and trace identities never leave Janus.
+use janus_core::mcp_bridge::ChartStatistics;
 use janus_services::{SessionKey, StreamBinding};
 use std::time::Duration;
 
@@ -37,14 +37,24 @@ pub(crate) struct Summary {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Call {
-    Summary,
-    Pause { expected_revision: u64 },
+pub(crate) struct Trace {
+    pub(crate) id: u64,
+    pub(crate) generation: u64,
+    pub(crate) column: usize,
+    pub(crate) offset: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Call {
+    Summary,
+    Statistics,
+    Pause { expected_revision: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Reply {
     Summary(Summary),
+    Statistics(ChartStatistics),
     AwaitingApproval(Ticket),
     Paused(Summary),
 }
@@ -61,6 +71,13 @@ pub(crate) enum Rejected {
 
 pub(crate) trait View {
     fn observe(&self, target: Target) -> Option<Summary>;
+    fn trace_current(&self, _target: Target, _trace: Trace) -> bool {
+        false
+    }
+    #[cfg(all(windows, feature = "mcp-local-dev"))]
+    fn freeze_statistics(&self, _target: Target, _trace: Trace) -> Option<ChartStatistics> {
+        None
+    }
     /// A compare-and-set of display state only; never resumes or alters a device.
     fn pause(&mut self, target: Target, expected_revision: u64) -> Result<Summary, Rejected>;
 }
@@ -70,6 +87,7 @@ struct Grant {
     host: HostEpoch,
     target: Target,
     expires: Duration,
+    statistics: Option<(Trace, ChartStatistics)>,
 }
 
 #[derive(Clone, Copy)]
@@ -113,21 +131,36 @@ impl Reducer {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn issue(
         &mut self,
         target: Target,
         now: Duration,
         view: &impl View,
     ) -> Result<HostEpoch, Rejected> {
+        self.issue_frozen(target, None, now, view)
+    }
+
+    pub(crate) fn issue_frozen(
+        &mut self,
+        target: Target,
+        statistics: Option<(Trace, ChartStatistics)>,
+        now: Duration,
+        view: &impl View,
+    ) -> Result<HostEpoch, Rejected> {
         self.revoke();
         self.clock(now)?;
-        let _ = view.observe(target).ok_or(Rejected::StaleTarget)?;
+        view.observe(target).ok_or(Rejected::StaleTarget)?;
+        if statistics.is_some_and(|(trace, _)| !view.trace_current(target, trace)) {
+            return Err(Rejected::StaleTarget);
+        }
         let expires = now.checked_add(GRANT_TTL).ok_or(Rejected::Exhausted)?;
         let host = HostEpoch(self.allocate()?);
         self.grant = Some(Grant {
             host,
             target,
             expires,
+            statistics,
         });
         Ok(host)
     }
@@ -139,6 +172,13 @@ impl Reducer {
             self.revoke();
             return Err(Rejected::StaleTarget);
         };
+        if grant
+            .statistics
+            .is_some_and(|(trace, _)| !view.trace_current(grant.target, trace))
+        {
+            self.revoke();
+            return Err(Rejected::StaleTarget);
+        }
         Ok((grant, summary))
     }
 
@@ -155,6 +195,10 @@ impl Reducer {
         let (grant, summary) = self.refresh(now, view)?;
         match call {
             Call::Summary => Ok(Reply::Summary(summary)),
+            Call::Statistics => grant
+                .statistics
+                .map(|(_, snapshot)| Reply::Statistics(snapshot))
+                .ok_or(Rejected::Unauthorized),
             Call::Pause { expected_revision } => {
                 if expected_revision != summary.revision {
                     return Err(Rejected::StaleRevision);
@@ -317,6 +361,61 @@ pub(crate) mod tests {
             Reply::AwaitingApproval(ticket) => ticket,
             other => panic!("expected approved view action ticket, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn statistics_are_snapshot_only_and_fail_closed_after_trace_change() {
+        struct FrozenView {
+            base: Mock,
+            current: Option<Trace>,
+        }
+        impl View for FrozenView {
+            fn observe(&self, target: Target) -> Option<Summary> {
+                self.base.observe(target)
+            }
+            fn trace_current(&self, target: Target, trace: Trace) -> bool {
+                self.base.observe(target).is_some() && self.current == Some(trace)
+            }
+            fn pause(&mut self, target: Target, revision: u64) -> Result<Summary, Rejected> {
+                self.base.pause(target, revision)
+            }
+        }
+        let base = Mock::new();
+        let target = base.identity;
+        let mut reducer = Reducer::default();
+        let trace = Trace {
+            id: 1,
+            generation: 0,
+            column: 0,
+            offset: 0,
+        };
+        let mut view = FrozenView {
+            base,
+            current: Some(trace),
+        };
+        let no_stats = reducer.issue(target, at(0), &view).unwrap();
+        assert_eq!(
+            reducer.call(no_stats, Call::Statistics, at(0), &view),
+            Err(Rejected::Unauthorized)
+        );
+        let snapshot = ChartStatistics::from_aggregates(5, 1., 5., 3.).unwrap();
+        let host = reducer
+            .issue_frozen(target, Some((trace, snapshot)), at(1), &view)
+            .unwrap();
+        assert_eq!(
+            reducer.call(host, Call::Statistics, at(2), &view),
+            Ok(Reply::Statistics(snapshot))
+        );
+        view.current = Some(Trace { offset: 1, ..trace });
+        assert_eq!(
+            reducer.call(host, Call::Statistics, at(3), &view),
+            Err(Rejected::StaleTarget)
+        );
+        view.current = Some(trace);
+        assert_eq!(
+            reducer.call(host, Call::Statistics, at(4), &view),
+            Err(Rejected::Unauthorized)
+        );
     }
 
     #[test]

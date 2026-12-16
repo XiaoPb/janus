@@ -48,7 +48,7 @@
 
 ## 本地 MCP 开发预览（Windows，默认关闭）
 
-- 本地 MCP（开发预览） / Local MCP (Development Preview)；波形 / Waveform；开始配对 / Start Pairing；配对中 / Pairing。
+- 本地 MCP（开发预览） / Local MCP (Development Preview)；波形 / Waveform；开始配对 / Start Pairing；配对中 / Pairing；不共享统计 / No Statistics；冻结视口统计 / Frozen Viewport Statistics。
 - 本地 MCP 不可用 / Local MCP unavailable；显示邀请码 / Show Invitation；隐藏邀请码 / Hide Invitation；Janus MCP 配对请求 / Janus MCP pairing request；确认配对 / Confirm Pairing；取消配对 / Cancel Pairing。
 - 已连接 / Connected；拒绝 / Deny；允许暂停波形 / Approve Waveform Pause；撤销授权 / Revoke Access。
 - 仅本机故意揭示时绘制邀请码，不做可选文本、可访问性值、通知或工具提示；动态明文为已选择波形名称，不发往配对进程。

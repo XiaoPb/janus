@@ -169,6 +169,59 @@ impl Dataset {
         }
         output
     }
+    #[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
+    pub(super) fn mcp_stats(
+        &self,
+        column: usize,
+        (start, end): (i64, i64),
+        delta: i64,
+    ) -> Option<Stats> {
+        if start >= end {
+            return None;
+        }
+        let values = self.values.get(column)?;
+        let shift = |x: i64| i128::from(x) + i128::from(delta);
+        let first = self.x.partition_point(|&x| shift(x) < i128::from(start));
+        let last = self.x.partition_point(|&x| shift(x) < i128::from(end));
+        if last.checked_sub(first)? > janus_core::mcp_bridge::CHART_STATISTICS_MAX_SAMPLES as usize
+        {
+            return None;
+        }
+        let mut stats = Stats::default();
+        for value in values
+            .get(first..last)?
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|v| v.is_finite())
+        {
+            stats.push(value);
+        }
+        Some(stats)
+    }
+
+    #[cfg(test)]
+    fn mcp_stats_test_vector() -> Stats {
+        let data = Dataset {
+            axis: Axis::Regular { hz: 25. },
+            x: (0..8).collect(),
+            names: vec!["trace".into()],
+            values: vec![vec![
+                Some(99.),
+                Some(2.),
+                None,
+                Some(4.),
+                Some(6.),
+                Some(8.),
+                Some(10.),
+                Some(100.),
+            ]],
+            blank_cells: 0,
+            na_cells: 0,
+        };
+        data.mcp_stats(0, (2, 8), 1).expect("eligible trace")
+    }
+
     // Return the original row, never an interpolated or display-decimated value.
     pub fn nearest(&self, x: i64, delta: i64) -> Option<usize> {
         let key = x as i128 - delta as i128;
@@ -638,6 +691,8 @@ impl Source {
 }
 #[derive(Debug, Clone)]
 pub(super) struct Line {
+    #[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
+    pub(super) mcp_id: Option<u64>,
     pub color: usize,
     pub col: usize,
     pub visible: bool,
@@ -646,10 +701,40 @@ pub(super) struct Line {
 impl Line {
     fn new(col: usize) -> Self {
         Self {
+            #[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
+            mcp_id: Self::next_mcp_id(),
             col,
             color: col,
             visible: true,
             delta: 0,
+        }
+    }
+
+    #[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
+    fn next_mcp_id() -> Option<u64> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .ok()
+    }
+
+    pub(super) fn set_visible(&mut self, visible: bool) {
+        if self.visible != visible {
+            self.visible = visible;
+            #[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
+            {
+                self.mcp_id = Self::next_mcp_id();
+            }
+        }
+    }
+
+    pub(super) fn set_delta(&mut self, delta: i64) {
+        if self.delta != delta {
+            self.delta = delta;
+            #[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
+            {
+                self.mcp_id = Self::next_mcp_id();
+            }
         }
     }
 }
@@ -733,13 +818,13 @@ impl Chart {
     }
     pub fn solo(&mut self, col: usize) {
         for l in &mut self.lines {
-            l.visible = l.col == col;
+            l.set_visible(l.col == col);
         }
     }
     pub fn cycle_visibility(&mut self) {
         let show = self.lines.iter().any(|l| !l.visible);
         for l in &mut self.lines {
-            l.visible = show;
+            l.set_visible(show);
         }
     }
     pub fn promote(&mut self, col: usize) {
@@ -841,7 +926,7 @@ impl Chart {
             .iter_mut()
             .find(|l| l.col == col)
             .ok_or("通道已移除")?;
-        l.delta = proposed;
+        l.set_delta(proposed);
         Ok(())
     }
     pub fn navigate(&mut self, new: (i64, i64)) {
@@ -1372,6 +1457,15 @@ mod tests {
             assert_eq!(file.parse().unwrap().axis, Axis::Regular { hz: 25. });
         }
     }
+    #[test]
+    fn mcp_shared_stats_uses_offset_visible_bounds_and_finite_rows() {
+        let stats = Dataset::mcp_stats_test_vector();
+        assert_eq!(
+            (stats.n, stats.min, stats.max, stats.mean),
+            (5, 2., 10., 6.)
+        );
+    }
+
     #[test]
     fn csv_preview_transaction() {
         let mut preview = Preview::default();

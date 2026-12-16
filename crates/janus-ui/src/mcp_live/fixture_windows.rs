@@ -20,6 +20,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 fn action(request: wire::Request) -> Call {
     match request.body {
         wire::RequestBody::ChartSummary => Call::Summary,
+        wire::RequestBody::ChartStatistics => Call::Statistics,
         wire::RequestBody::ChartPause { expected_revision } => Call::Pause { expected_revision },
     }
 }
@@ -41,6 +42,7 @@ fn wire_reply(reply: Result<Reply, Rejected>) -> wire::ReplyBody {
     use wire::{Refusal, ReplyBody};
     match reply {
         Ok(Reply::Summary(state)) => ReplyBody::ChartSummary(wire_state(state)),
+        Ok(Reply::Statistics(stats)) => ReplyBody::ChartStatistics(stats),
         Ok(Reply::Paused(state)) => ReplyBody::ChartPaused(wire_state(state)),
         Ok(Reply::AwaitingApproval(_)) => panic!("pending approval must remain inside Janus"),
         Err(Rejected::Unauthorized) => ReplyBody::Refused(Refusal::Unauthorized),

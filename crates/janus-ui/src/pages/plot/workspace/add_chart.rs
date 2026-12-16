@@ -167,7 +167,7 @@ pub(super) fn assignments(
                         if let Some(l) = target(&mut app.plot_workspace, id)
                             .and_then(|c| c.lines.iter_mut().find(|l| l.col == col))
                         {
-                            l.visible = *b;
+                            l.set_visible(*b);
                             cx.notify()
                         }
                     })),

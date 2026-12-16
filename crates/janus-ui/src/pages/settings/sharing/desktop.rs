@@ -80,6 +80,7 @@ pub(in crate::pages::settings) fn panel(
     match phase {
         Phase::Idle | Phase::Failed => {
             let selected = state.selected();
+            let selected_trace = state.selected_trace();
             body = body.child(crate::pages::choice::choice(
                 "mcp-local-view",
                 l("波形", "Waveform"),
@@ -88,6 +89,24 @@ pub(in crate::pages::settings) fn panel(
                 |app, target| app.preferences.mcp_local.select(target),
                 cx,
             ));
+            if let Some(target) = selected {
+                let choices = std::iter::once((None, l("不共享统计", "No Statistics").to_string()))
+                    .chain(
+                        state
+                            .traces()
+                            .iter()
+                            .map(|(trace, label)| (Some(*trace), label.clone())),
+                    )
+                    .collect();
+                body = body.child(crate::pages::choice::choice(
+                    "mcp-local-statistics-trace",
+                    l("冻结视口统计", "Frozen Viewport Statistics"),
+                    Some(state.selected_trace()),
+                    choices,
+                    move |app, trace| app.preferences.mcp_local.select_trace(target, trace),
+                    cx,
+                ));
+            }
             if phase == Phase::Failed {
                 body = body.child(
                     div()
@@ -101,6 +120,7 @@ pub(in crate::pages::settings) fn panel(
                 .disabled(selected.is_none())
                 .on_click(cx.listener(move |app, _, window, cx| {
                     if window.is_window_active()
+                        && app.preferences.mcp_local.selected_trace() == selected_trace
                         && let Some(target) = selected
                     {
                         app.start_local_mcp(target);
@@ -138,6 +158,17 @@ pub(in crate::pages::settings) fn panel(
                 .find(|(target, _)| Some(*target) == state.selected())
             {
                 body = body.child(div().truncate().child(name.clone()));
+            }
+            if let Some((_, name)) = state
+                .traces()
+                .iter()
+                .find(|(trace, _)| Some(*trace) == state.selected_trace())
+            {
+                body = body.child(div().truncate().child(format!(
+                    "{}: {}",
+                    l("冻结视口统计", "Frozen Viewport Statistics"),
+                    name
+                )));
             }
             body = body.child(row(regular_button(Button::new("mcp-local-pair"))
                 .label(l("确认配对", "Confirm Pairing"))

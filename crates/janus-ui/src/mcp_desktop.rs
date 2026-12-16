@@ -2,7 +2,9 @@
 //! independent. This module never asks AppService to write to a device.
 use crate::{
     JanusApp, Route,
-    mcp_live::{Call, HostEpoch, Reducer, Rejected, Reply, Target, Ticket, View, ViewTransport},
+    mcp_live::{
+        Call, HostEpoch, Reducer, Rejected, Reply, Target, Ticket, Trace, View, ViewTransport,
+    },
 };
 use janus_core::mcp_bridge::{
     self as wire,
@@ -99,13 +101,14 @@ enum Event {
     Listening,
     AwaitingPair,
     Paired(Connection),
+    Ready,
     Action(Call),
     Closed,
 }
 
 enum Directive {
     Pair,
-    Grant,
+    Grant(wire::ChartRoster),
     Answer(wire::ReplyBody),
 }
 
@@ -270,6 +273,7 @@ fn emit(events: &SyncSender<Event>, event: Event) -> io::Result<()> {
 fn local_call(body: wire::RequestBody) -> Call {
     match body {
         wire::RequestBody::ChartSummary => Call::Summary,
+        wire::RequestBody::ChartStatistics => Call::Statistics,
         wire::RequestBody::ChartPause { expected_revision } => Call::Pause { expected_revision },
     }
 }
@@ -287,6 +291,7 @@ fn reply(result: Result<Reply, Rejected>) -> Option<wire::ReplyBody> {
     };
     Some(match result {
         Ok(Reply::Summary(s)) => ReplyBody::ChartSummary(state(s)),
+        Ok(Reply::Statistics(stats)) => ReplyBody::ChartStatistics(stats),
         Ok(Reply::Paused(s)) => ReplyBody::ChartPaused(state(s)),
         Ok(Reply::AwaitingApproval(_)) => return None, // only final wire responses
         Err(Rejected::Unauthorized) => ReplyBody::Refused(Refusal::Unauthorized),
@@ -335,16 +340,14 @@ async fn worker(
     let mut pipe = cancellable(pending.confirm_locally(confirm_by), stop).await?;
     let connection = Connection::Pipe(pipe.liveness_guard()?);
     emit(events, Event::Paired(connection.clone()))?;
-    if !matches!(
-        cancellable(
-            next(commands, Instant::now() + REPLY_TTL, Some(&connection)),
-            stop
-        )
-        .await?,
-        Directive::Grant
-    ) {
+    let roster_by = Instant::now() + REPLY_TTL;
+    let Directive::Grant(roster) =
+        cancellable(next(commands, roster_by, Some(&connection)), stop).await?
+    else {
         return Err(denied());
-    }
+    };
+    cancellable(pipe.publish_roster(roster, roster_by), stop).await?;
+    emit(events, Event::Ready)?;
     let grant_end = Instant::now() + GRANT_TTL;
     loop {
         let request = cancellable(pipe.receive_request(grant_end), stop).await?;
@@ -412,6 +415,9 @@ pub(crate) struct Desktop {
     enabled: bool,
     candidates: Vec<(Target, String)>,
     selected: Option<Target>,
+    traces: Vec<(Trace, String)>,
+    selected_trace: Option<Trace>,
+    frozen: Option<(Trace, wire::ChartStatistics)>,
     task: Option<Task>,
     phase: Phase,
     generation: u64,
@@ -447,6 +453,34 @@ impl Desktop {
     pub(crate) fn selected(&self) -> Option<Target> {
         self.selected
     }
+    pub(crate) fn traces(&self) -> &[(Trace, String)] {
+        &self.traces
+    }
+    pub(crate) fn selected_trace(&self) -> Option<Trace> {
+        self.selected_trace
+    }
+    fn refresh_traces(&mut self, traces: Vec<(Trace, String)>) -> bool {
+        if self.traces == traces || self.task.is_some() {
+            return false;
+        }
+        self.traces = traces;
+        if self
+            .selected_trace
+            .is_some_and(|id| !self.traces.iter().any(|(trace, _)| *trace == id))
+        {
+            self.selected_trace = None;
+        }
+        true
+    }
+    pub(crate) fn select_trace(&mut self, target: Target, trace: Option<Trace>) {
+        if self.task.is_none()
+            && self.selected == Some(target)
+            && trace.is_none_or(|id| self.traces.iter().any(|(trace, _)| *trace == id))
+        {
+            self.selected_trace = trace;
+        }
+    }
+
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
@@ -457,6 +491,10 @@ impl Desktop {
     pub(crate) fn select(&mut self, target: Target) {
         if self.enabled && self.task.is_none() && self.candidates.iter().any(|(t, _)| *t == target)
         {
+            if self.selected != Some(target) {
+                self.selected_trace = None;
+                self.traces.clear();
+            }
             self.selected = Some(target);
             self.phase = Phase::Idle;
         }
@@ -492,6 +530,7 @@ impl Desktop {
         self.task = None;
         self.phase = next;
         self.published_target = None;
+        self.frozen = None;
         self.invite_by = None;
         self.epoch = None;
         self.connection = None;
@@ -522,6 +561,15 @@ impl Desktop {
         {
             return;
         }
+        let frozen = if let Some(trace) = self.selected_trace {
+            let Some(stats) = view.freeze_statistics(expected, trace) else {
+                self.close(Phase::Failed);
+                return;
+            };
+            Some((trace, stats))
+        } else {
+            None
+        };
         let Some(generation) = self.generation.checked_add(1) else {
             self.close(Phase::Failed);
             return;
@@ -531,6 +579,7 @@ impl Desktop {
             Ok(task) => {
                 self.task = Some(task);
                 self.published_target = Some(expected);
+                self.frozen = frozen;
                 self.time_invitation(now);
                 self.phase = Phase::Starting;
             }
@@ -599,6 +648,8 @@ impl Desktop {
                 .any(|(target, _)| *target == selected)
         {
             self.selected = None;
+            self.selected_trace = None;
+            self.traces.clear();
         }
         if !settings_visible || self.reveal_until.is_some_and(|until| now >= until) {
             self.hide();
@@ -608,6 +659,10 @@ impl Desktop {
             if self
                 .published_target
                 .is_none_or(|target| view.observe(target).is_none())
+                || self.frozen.is_some_and(|(trace, _)| {
+                    self.published_target
+                        .is_none_or(|target| !view.trace_current(target, trace))
+                })
                 || (self.phase != Phase::Connected
                     && (!settings_visible || self.invite_by.is_none_or(|until| now >= until)))
                 || (self.phase == Phase::Connected
@@ -637,18 +692,29 @@ impl Desktop {
                     if self.phase == Phase::Pairing && settings_visible && connection.alive() =>
                 {
                     let elapsed = self.elapsed(now);
-                    let permit = self
-                        .published_target
-                        .ok_or(Rejected::StaleTarget)
-                        .and_then(|target| self.permit.issue(target, elapsed, view));
+                    let permit =
+                        self.published_target
+                            .ok_or(Rejected::StaleTarget)
+                            .and_then(|target| {
+                                self.permit.issue_frozen(target, self.frozen, elapsed, view)
+                            });
                     if let Ok(epoch) = permit {
                         self.epoch = Some(epoch);
                         self.connection = Some(connection);
-                        self.phase = Phase::Connected;
-                        self.send(Directive::Grant);
+                        self.send(Directive::Grant(wire::ChartRoster::with_statistics(
+                            self.frozen.is_some(),
+                        )));
                     } else {
                         self.close(Phase::Idle);
                     }
+                }
+                Ok(Event::Ready)
+                    if self.phase == Phase::Pairing
+                        && settings_visible
+                        && self.epoch.is_some()
+                        && self.connection.as_ref().is_some_and(Connection::alive) =>
+                {
+                    self.phase = Phase::Connected;
                 }
                 Ok(Event::Action(call)) if self.phase == Phase::Connected => {
                     let elapsed = self.elapsed(now);
@@ -689,6 +755,10 @@ impl<T: View> View for CheckedView<'_, T> {
         self.view.observe(target)
     }
 
+    fn trace_current(&self, target: Target, trace: Trace) -> bool {
+        self.view.trace_current(target, trace)
+    }
+
     fn pause(
         &mut self,
         target: Target,
@@ -711,10 +781,15 @@ impl JanusApp {
         }
         let fresh = self.plot_workspace.mcp_candidates(&self.service);
         let visible = self.route == Route::Settings && self.preferences.mcp_storage_visible();
+        let traces = self
+            .plot_workspace
+            .mcp_traces(self.preferences.mcp_local.selected());
+        let traces_changed = self.preferences.mcp_local.refresh_traces(traces);
         let mut view = self.plot_workspace.mcp_view(&self.service);
         self.preferences
             .mcp_local
             .poll(fresh, visible, Instant::now(), &mut view)
+            || traces_changed
     }
 
     pub(crate) fn start_local_mcp(&mut self, target: Target) {
@@ -814,8 +889,13 @@ mod tests {
             ))))
             .unwrap();
         desktop.poll(choices.clone(), true, now, &mut view);
+        assert_eq!(desktop.phase(), Phase::Pairing);
+        assert!(
+            matches!(decisions.try_recv(), Ok(Directive::Grant(roster)) if !roster.has_statistics())
+        );
+        events.send(Event::Ready).unwrap();
+        desktop.poll(choices.clone(), true, now, &mut view);
         assert_eq!(desktop.phase(), Phase::Connected);
-        assert!(matches!(decisions.try_recv(), Ok(Directive::Grant)));
 
         events
             .send(Event::Action(Call::Pause {
@@ -959,6 +1039,9 @@ mod tests {
                         .await?
                         .confirm_locally(deadline)
                         .await?;
+                    if pipe.receive_roster(deadline).await?.has_statistics() {
+                        return Err(denied());
+                    }
                     let request = wire::Request {
                         id: 1,
                         body: wire::RequestBody::ChartPause {
@@ -1012,6 +1095,8 @@ mod tests {
                     let candidate = server.accept_candidate(deadline).await?;
                     let pending = candidate.prove(&mut host, deadline).await?;
                     let mut pipe = pending.confirm_locally(deadline).await?;
+                    pipe.publish_roster(wire::ChartRoster::with_statistics(false), deadline)
+                        .await?;
                     let channel_guard = Connection::Pipe(pipe.liveness_guard()?);
                     assert!(channel_guard.alive());
                     let incoming = pipe.receive_request(deadline).await?;
@@ -1454,14 +1539,20 @@ mod assembled_fixture {
             return Err(denied());
         }
         let target = crate::mcp_live::tests::target(7, 11, 13);
+        let (view, trace) =
+            crate::pages::plot::PlotWorkspace::private_mcp_fixture_with_trace(target);
         let mut world = FixtureWorld {
             target,
-            view: crate::pages::plot::PlotWorkspace::private_mcp_fixture_view(target),
+            view,
             desktop: Desktop::default(),
         };
         world.desktop.enable(true);
         world.poll();
         world.desktop.select(target);
+        world
+            .desktop
+            .refresh_traces(vec![(trace, "private-channel".into())]);
+        world.desktop.select_trace(target, Some(trace));
         world.desktop.start(target, Instant::now(), &world.view);
         staged(
             world.phase(Phase::Invite),
@@ -1512,7 +1603,7 @@ mod assembled_fixture {
             world.phase(Phase::Connected),
             "finishing reciprocal approval",
         )?;
-        let mut id = 5u64;
+        let mut id = 10u64;
         tick(|| {
             client.call(id, "chart_summary", json!({}))?;
             let answer = world.response(&client, id)?;
@@ -1524,6 +1615,36 @@ mod assembled_fixture {
             chart(&answer, false, 0)?;
             Ok(true)
         })?;
+
+        client.send(id, "tools/list", json!({}))?;
+        let tools = world.response(&client, id)?;
+        require(
+            tools["result"]["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.len() == 3 && tools[2]["name"] == "chart_statistics"),
+            "roster did not expose approved statistics",
+        )?;
+        id += 1;
+        client.call(id, "chart_statistics", json!({}))?;
+        let snapshot = world.response(&client, id)?;
+        require(
+            snapshot["result"]["structuredContent"]
+                == json!({
+                    "count":6, "min":0.0, "max":10.0, "mean":5.0, "diff":10.0
+                }),
+            "approved frozen stats changed shape or value",
+        )?;
+        id += 1;
+        client.call(
+            id,
+            "chart_statistics",
+            json!({"trace":"other","range":[0,1]}),
+        )?;
+        require(
+            world.response(&client, id)?["error"]["code"] == -32602,
+            "MCP statistics accepted caller supplied trace/range",
+        )?;
+        id += 1;
 
         client.call(id, "chart_pause", json!({"expectedRevision":0}))?;
         let ticket = world.wait_pause()?;
@@ -1543,6 +1664,13 @@ mod assembled_fixture {
         world.locally_respond(ticket, true);
         chart(&world.response(&client, id)?, true, 1)?;
         world.check_chart(true, 1)?;
+        id += 1;
+        client.call(id, "chart_statistics", json!({}))?;
+        require(
+            world.response(&client, id)?["result"]["structuredContent"]
+                == snapshot["result"]["structuredContent"],
+            "statistics snapshot changed within the grant",
+        )?;
         id += 1;
 
         client.call(id, "chart_pause", json!({"expectedRevision":0}))?;
