@@ -28,3 +28,4 @@ windows = { version = "=0.62.2", features = ["Win32_Devices_DeviceAndDriverInsta
 ble-native = ["dep:bluest"]
 mcp-serial-identity = ["windows/Win32_Devices_Properties", "windows/Win32_Devices_SerialCommunication"]
 mcp-serial-unconfigured-open = ["mcp-serial-identity", "windows/Win32_Storage_FileSystem", "windows/Win32_Security", "windows/Win32_Devices_Communication"]
+mcp-serial-configured-handoff = ["mcp-serial-unconfigured-open"]

@@ -164,6 +164,16 @@ pub(super) mod mcp_serial_identity {
         Storage::FileSystem::{CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_MODE, OPEN_EXISTING},
     };
 
+    #[cfg(feature = "mcp-serial-configured-handoff")]
+    use crate::serial::{READ_TIMEOUT, SerialConfig};
+    #[cfg(feature = "mcp-serial-configured-handoff")]
+    use std::time::Instant;
+    #[cfg(feature = "mcp-serial-configured-handoff")]
+    use windows::Win32::Devices::Communication::{
+        COMMTIMEOUTS, EVENPARITY, GetCommTimeouts, NOPARITY, ODDPARITY, ONESTOPBIT, SetCommState,
+        SetCommTimeouts, TWOSTOPBITS,
+    };
+
     // Microsoft: GUID_DEVINTERFACE_COMPORT is the device-interface class,
     // not the Ports setup class. SetupDiGetDeviceInterfaceDetailW returns the
     // opaque path attached to the same SP_DEVINFO_DATA (never a DOS alias).
@@ -189,6 +199,9 @@ pub(super) mod mcp_serial_identity {
         #[cfg(feature = "mcp-serial-unconfigured-open")]
         #[error("exclusive communications handle unavailable")]
         HandleUnavailable,
+        #[cfg(feature = "mcp-serial-configured-handoff")]
+        #[error("serial configuration failed or could not be verified")]
+        ConfigurationFailed,
         #[error("serial interface observation is stale")]
         Stale,
     }
@@ -424,6 +437,389 @@ pub(super) mod mcp_serial_identity {
             // SAFETY: live owned handle and writable sized DCB. Read only.
             unsafe { GetCommState(HANDLE(handle.as_raw_handle()), &mut dcb) }
                 .map_err(|_| HandleUnavailable)
+        }
+    }
+
+    #[cfg(feature = "mcp-serial-configured-handoff")]
+    use WindowsSerialIdentityError::ConfigurationFailed;
+
+    /// Sealed result: retains the same owner-bound watcher and serial handle.
+    /// This stage has no accessors for the handle, I/O, or runtime registration.
+    #[cfg(feature = "mcp-serial-configured-handoff")]
+    pub struct WindowsConfiguredSerial {
+        _handle: OwnedHandle,
+        identity: WindowsSerialIdentity,
+    }
+
+    #[cfg(feature = "mcp-serial-configured-handoff")]
+    impl WindowsConfiguredSerial {
+        pub fn identity_is_current(&self) -> bool {
+            self.identity.is_current()
+        }
+    }
+
+    #[cfg(feature = "mcp-serial-configured-handoff")]
+    impl WindowsUnconfiguredSerial {
+        /// Consume the owned handle and a frozen locally approved configuration.
+        /// The owner supplies its exact current approval predicate and deadline;
+        /// they are not obtained from a remote request. The predicate is checked
+        /// again after each synchronous check; driver calls cannot be forced
+        /// to return by the deadline. Failure drops the handle without rollback.
+        pub fn configure_approved(
+            self,
+            approved: SerialConfig,
+            deadline: Instant,
+            approval_current: impl Fn() -> bool,
+        ) -> Result<WindowsConfiguredSerial> {
+            if !config_matches_port(&approved, &self.identity.snapshot.identity.port) {
+                return Err(InvalidSelection);
+            }
+            let Self {
+                _handle: handle,
+                identity,
+            } = self;
+            let active = || approval_active(deadline, Instant::now, &approval_current);
+            let handle = configure(handle, &NativeOpen, &approved, || {
+                active() && identity.is_current() && active()
+            })?;
+            Ok(WindowsConfiguredSerial {
+                _handle: handle,
+                identity,
+            })
+        }
+    }
+
+    #[cfg(feature = "mcp-serial-configured-handoff")]
+    fn approval_active(
+        deadline: Instant,
+        now: impl Fn() -> Instant,
+        approval_current: impl Fn() -> bool,
+    ) -> bool {
+        now() < deadline && approval_current() && now() < deadline
+    }
+
+    #[cfg(feature = "mcp-serial-configured-handoff")]
+    fn config_matches_port(config: &SerialConfig, exact_port: &str) -> bool {
+        config.port_name == exact_port && config.validate().is_ok()
+            // Windows DCB rejects two stop bits in combination with 5 data bits.
+            && !(config.data_bits == 5 && config.stop_bits == 2)
+    }
+
+    #[cfg(feature = "mcp-serial-configured-handoff")]
+    trait ConfigureBackend {
+        type Handle;
+        fn read_dcb(&self, h: &Self::Handle) -> Result<DCB>;
+        fn write_dcb(&self, h: &Self::Handle, dcb: &DCB) -> Result<()>;
+        fn write_timeouts(&self, h: &Self::Handle, t: &COMMTIMEOUTS) -> Result<()>;
+        fn read_timeouts(&self, h: &Self::Handle) -> Result<COMMTIMEOUTS>;
+    }
+
+    #[cfg(feature = "mcp-serial-configured-handoff")]
+    fn configure<B: ConfigureBackend>(
+        handle: B::Handle,
+        backend: &B,
+        config: &SerialConfig,
+        current: impl Fn() -> bool,
+    ) -> Result<B::Handle> {
+        let guard = || if current() { Ok(()) } else { Err(Stale) };
+        guard()?;
+        let mut desired = backend.read_dcb(&handle)?;
+        desired.BaudRate = config.baud_rate;
+        desired.ByteSize = config.data_bits;
+        desired.Parity = match config.parity {
+            janus_core::Parity::None => NOPARITY,
+            janus_core::Parity::Even => EVENPARITY,
+            janus_core::Parity::Odd => ODDPARITY,
+        };
+        desired.StopBits = if config.stop_bits == 1 {
+            ONESTOPBIT
+        } else {
+            TWOSTOPBITS
+        };
+        // fBinary must be set; fParity tracks our explicit parity selection.
+        // Preserve inherited flow control, RTS/DTR modes and all other fields.
+        desired._bitfield = (desired._bitfield | 1) & !2;
+        if desired.Parity != NOPARITY {
+            desired._bitfield |= 2;
+        }
+        guard()?;
+        backend.write_dcb(&handle, &desired)?;
+        guard()?;
+        let got = backend.read_dcb(&handle)?;
+        if (
+            got.BaudRate,
+            got.ByteSize,
+            got.Parity,
+            got.StopBits,
+            got._bitfield & 0x7fff,
+        ) != (
+            desired.BaudRate,
+            desired.ByteSize,
+            desired.Parity,
+            desired.StopBits,
+            desired._bitfield & 0x7fff,
+        ) {
+            return Err(ConfigurationFailed);
+        }
+        let read_write_ms = READ_TIMEOUT.as_millis() as u32;
+        // Matches the existing synchronous serialport Windows timeout policy.
+        let timeouts = COMMTIMEOUTS {
+            ReadIntervalTimeout: u32::MAX,
+            ReadTotalTimeoutMultiplier: u32::MAX,
+            ReadTotalTimeoutConstant: read_write_ms,
+            WriteTotalTimeoutMultiplier: 0,
+            WriteTotalTimeoutConstant: read_write_ms,
+        };
+        guard()?;
+        backend.write_timeouts(&handle, &timeouts)?;
+        guard()?;
+        if backend.read_timeouts(&handle)? != timeouts {
+            return Err(ConfigurationFailed);
+        }
+        guard()?;
+        Ok(handle)
+    }
+
+    #[cfg(feature = "mcp-serial-configured-handoff")]
+    impl ConfigureBackend for NativeOpen {
+        type Handle = OwnedHandle;
+
+        fn read_dcb(&self, h: &OwnedHandle) -> Result<DCB> {
+            let mut dcb = DCB {
+                DCBlength: size_of::<DCB>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: same live owned handle and correctly sized writable DCB.
+            unsafe { GetCommState(HANDLE(h.as_raw_handle()), &mut dcb) }
+                .map_err(|_| ConfigurationFailed)?;
+            Ok(dcb)
+        }
+
+        fn write_dcb(&self, h: &OwnedHandle, dcb: &DCB) -> Result<()> {
+            // SAFETY: same live owned handle and initialized DCB from GetCommState.
+            // SetCommState may affect hardware/driver state even without data I/O.
+            // https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-setcommstate
+            unsafe { SetCommState(HANDLE(h.as_raw_handle()), dcb) }.map_err(|_| ConfigurationFailed)
+        }
+
+        fn write_timeouts(&self, h: &OwnedHandle, t: &COMMTIMEOUTS) -> Result<()> {
+            // SAFETY: same live owned handle and initialized timeout structure.
+            unsafe { SetCommTimeouts(HANDLE(h.as_raw_handle()), t) }
+                .map_err(|_| ConfigurationFailed)
+        }
+
+        fn read_timeouts(&self, h: &OwnedHandle) -> Result<COMMTIMEOUTS> {
+            let mut t = COMMTIMEOUTS::default();
+            // SAFETY: same live owned handle and writable timeout structure.
+            unsafe { GetCommTimeouts(HANDLE(h.as_raw_handle()), &mut t) }
+                .map_err(|_| ConfigurationFailed)?;
+            Ok(t)
+        }
+    }
+
+    #[cfg(all(test, feature = "mcp-serial-configured-handoff"))]
+    mod configure_tests {
+        use super::*;
+        use std::{
+            cell::{Cell, RefCell},
+            rc::Rc,
+        };
+
+        struct FakeHandle(Rc<Cell<u32>>);
+        impl Drop for FakeHandle {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        struct Fake {
+            calls: RefCell<Vec<&'static str>>,
+            expected: *const Cell<u32>,
+            dcb: Cell<DCB>,
+            timeouts: Cell<COMMTIMEOUTS>,
+            fail: Option<&'static str>,
+        }
+        impl Fake {
+            fn call(&self, name: &'static str, h: &FakeHandle) -> Result<()> {
+                assert_eq!(self.expected, Rc::as_ptr(&h.0));
+                self.calls.borrow_mut().push(name);
+                if self.fail == Some(name) {
+                    Err(ConfigurationFailed)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        impl ConfigureBackend for Fake {
+            type Handle = FakeHandle;
+            fn read_dcb(&self, h: &FakeHandle) -> Result<DCB> {
+                self.call("read", h)?;
+                let mut dcb = self.dcb.get();
+                if self.fail == Some("mismatch") && self.calls.borrow().len() > 1 {
+                    dcb.BaudRate = 1;
+                }
+                Ok(dcb)
+            }
+            fn write_dcb(&self, h: &FakeHandle, dcb: &DCB) -> Result<()> {
+                self.call("write", h)?;
+                self.dcb.set(*dcb);
+                Ok(())
+            }
+            fn write_timeouts(&self, h: &FakeHandle, t: &COMMTIMEOUTS) -> Result<()> {
+                self.call("timeout", h)?;
+                self.timeouts.set(*t);
+                Ok(())
+            }
+            fn read_timeouts(&self, h: &FakeHandle) -> Result<COMMTIMEOUTS> {
+                self.call("check timeout", h)?;
+                let mut data = self.timeouts.get();
+                if self.fail == Some("timeout mismatch") {
+                    data.ReadTotalTimeoutConstant += 1;
+                }
+                Ok(data)
+            }
+        }
+        #[::core::prelude::v1::test]
+        fn configured_serial_rejects_approval_crossing_deadline() {
+            let before = Instant::now();
+            let deadline = before + std::time::Duration::from_secs(1);
+            let clock = Cell::new(before);
+            assert!(!approval_active(
+                deadline,
+                || clock.get(),
+                || {
+                    clock.set(deadline);
+                    true
+                }
+            ));
+            assert!(!approval_active(
+                deadline,
+                || clock.get(),
+                || { panic!("already expired must not call approval") }
+            ));
+            clock.set(before);
+            assert!(approval_active(deadline, || clock.get(), || true));
+            assert!(!approval_active(deadline, || clock.get(), || false));
+        }
+
+        #[::core::prelude::v1::test]
+        fn configured_serial_rejects_wrong_port_and_invalid_framing() {
+            let mut cfg = SerialConfig::default();
+            assert!(config_matches_port(&cfg, "COM1"));
+            assert!(!config_matches_port(&cfg, "COM2"));
+            cfg.port_name = "com1".to_owned();
+            assert!(!config_matches_port(&cfg, "COM1"));
+            cfg.port_name = "COM1".to_owned();
+            cfg.baud_rate = 0;
+            assert!(!config_matches_port(&cfg, "COM1"));
+            cfg.baud_rate = 9600;
+            cfg.data_bits = 5;
+            cfg.stop_bits = 2;
+            assert!(!config_matches_port(&cfg, "COM1"));
+        }
+
+        #[::core::prelude::v1::test]
+        fn configured_serial_applies_nondefault_framing_without_adding_flow_or_line_toggles() {
+            let drops = Rc::new(Cell::new(0));
+            let backend = Fake {
+                calls: RefCell::new(vec![]),
+                expected: Rc::as_ptr(&drops),
+                dcb: Cell::new(DCB {
+                    _bitfield: 0x1234,
+                    ..Default::default()
+                }),
+                timeouts: Cell::new(COMMTIMEOUTS::default()),
+                fail: None,
+            };
+            let config = SerialConfig {
+                baud_rate: 9600,
+                data_bits: 7,
+                stop_bits: 2,
+                parity: janus_core::Parity::Odd,
+                ..SerialConfig::default()
+            };
+            assert!(config_matches_port(&config, "COM1"));
+            let h = configure(FakeHandle(drops.clone()), &backend, &config, || true).unwrap();
+            let dcb = backend.dcb.get();
+            assert_eq!(
+                (
+                    dcb.BaudRate,
+                    dcb.ByteSize,
+                    dcb.Parity,
+                    dcb.StopBits,
+                    dcb._bitfield
+                ),
+                (9600, 7, ODDPARITY, TWOSTOPBITS, 0x1237)
+            );
+            drop(h);
+            assert_eq!(drops.get(), 1);
+        }
+
+        #[::core::prelude::v1::test]
+        fn configured_serial_same_handle_calls_guards_and_cleanup() {
+            for (fail, stale_after, expected) in [
+                (
+                    None,
+                    usize::MAX,
+                    &["read", "write", "read", "timeout", "check timeout"][..],
+                ),
+                (None, 0, &[][..]),
+                (None, 1, &["read"][..]),
+                (None, 2, &["read", "write"][..]),
+                (None, 4, &["read", "write", "read", "timeout"][..]),
+                (
+                    None,
+                    5,
+                    &["read", "write", "read", "timeout", "check timeout"][..],
+                ),
+                (Some("write"), usize::MAX, &["read", "write"][..]),
+                (Some("mismatch"), usize::MAX, &["read", "write", "read"][..]),
+                (
+                    Some("timeout"),
+                    usize::MAX,
+                    &["read", "write", "read", "timeout"][..],
+                ),
+                (
+                    Some("timeout mismatch"),
+                    usize::MAX,
+                    &["read", "write", "read", "timeout", "check timeout"][..],
+                ),
+            ] {
+                let drops = Rc::new(Cell::new(0));
+                let backend = Fake {
+                    calls: RefCell::new(vec![]),
+                    expected: Rc::as_ptr(&drops),
+                    dcb: Cell::new(DCB {
+                        _bitfield: 0x1234,
+                        ..Default::default()
+                    }),
+                    timeouts: Cell::new(COMMTIMEOUTS::default()),
+                    fail,
+                };
+                let out = configure(
+                    FakeHandle(drops.clone()),
+                    &backend,
+                    &SerialConfig::default(),
+                    || backend.calls.borrow().len() < stale_after,
+                );
+                assert_eq!(*backend.calls.borrow(), expected);
+                if fail.is_none() && stale_after == usize::MAX {
+                    assert!(out.is_ok());
+                    assert_eq!(drops.get(), 0);
+                    assert_eq!(backend.dcb.get()._bitfield, 0x1235);
+                    assert_eq!(backend.timeouts.get().ReadTotalTimeoutConstant, 50);
+                } else {
+                    assert_eq!(
+                        out.as_ref().err().copied(),
+                        Some(if fail.is_some() {
+                            ConfigurationFailed
+                        } else {
+                            Stale
+                        })
+                    );
+                }
+                drop(out);
+                assert_eq!(drops.get(), 1);
+            }
         }
     }
 
