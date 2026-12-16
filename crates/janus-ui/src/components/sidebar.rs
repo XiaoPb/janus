@@ -1,4 +1,5 @@
 //! The rail, the expanded Home slot and the fixed entry share one route action.
+use crate::state::layout::{Part, observed};
 use crate::state::shell_input::module_target;
 use crate::ui::design::{shell, space};
 use crate::{JanusApp, Route, components::app_icon::Icon, state::navigation::*, ui::Tokens};
@@ -45,6 +46,18 @@ pub fn item(
         Route::Tcp | Route::Settings => t.ink_muted,
         Route::Mqtt | Route::Protocols | Route::Tools => t.rail_violet,
         _ => t.accent,
+    };
+    let glyph = Icon::new(route.icon())
+        .size(px(RAIL_ICON))
+        .text_color(rgb(if active { t.accent } else { tint }));
+    let glyph = if route == Route::Uart && app.layout_probe.is_some() {
+        observed(app.layout_probe.as_ref(), div(), 0, Part::RailGlyph)
+            .flex()
+            .flex_none()
+            .child(glyph)
+            .into_any_element()
+    } else {
+        glyph.into_any_element()
     };
     let mut el = navigation_tile(route.key(), active, t)
         .w_full()
@@ -103,11 +116,7 @@ pub fn item(
             }
             cx.notify();
         }))
-        .child(
-            Icon::new(route.icon())
-                .size(px(RAIL_ICON))
-                .text_color(rgb(if active { t.accent } else { tint })),
-        );
+        .child(glyph);
     if active {
         el = el.font_weight(FontWeight::SEMIBOLD).child(
             div()

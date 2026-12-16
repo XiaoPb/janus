@@ -18,10 +18,12 @@ pub(crate) enum Part {
     SearchDialog,
     CaptionActions,
     Brand,
+    BrandLogo,
+    RailGlyph,
 }
 
 #[derive(Clone)]
-pub(crate) struct LayoutProbe(Rc<RefCell<[Option<Bounds<Pixels>>; 12]>>, pub (f32, f32));
+pub(crate) struct LayoutProbe(Rc<RefCell<[Option<Bounds<Pixels>>; 14]>>, pub (f32, f32));
 
 impl LayoutProbe {
     pub fn new(width: f32, height: f32) -> Self {
@@ -54,6 +56,13 @@ impl LayoutProbe {
         let gutter = f32::from(rail.right() - toggle.center().x);
         let close = |a: f32, b: f32| (a - b).abs() * window.scale_factor() <= 1.01;
         assert!(close(f32::from(rail.size.width), expected));
+        assert!(
+            close(
+                f32::from(get(Part::BrandLogo).center().x),
+                f32::from(get(Part::RailGlyph).center().x)
+            ),
+            "caption logo and sidebar glyph must share a horizontal center"
+        );
         assert!(close(
             f32::from(brand.size.width),
             crate::ui::design::shell::BRAND_WORDMARK_WIDTH

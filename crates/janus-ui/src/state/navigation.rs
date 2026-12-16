@@ -11,7 +11,7 @@ pub const RAIL_GUTTER: f32 = space::NAV_INSET;
 // The glyph stays 2px inside the live rail seam; the navigation never widens.
 pub const fn caption_width(rail: f32, compact: bool) -> f32 {
     if compact {
-        BRAND_WIDTH + space::INSET
+        brand_left(true) + BRAND_CONTENT_WIDTH + space::INSET
     } else {
         rail + TAB_HEIGHT / 2.
     }
@@ -20,17 +20,28 @@ pub const RAIL_TOGGLE_GUTTER: f32 = shell::RAIL_EDGE_TOGGLE_INSET;
 pub const RAIL_PAD: f32 = space::NAV_INSET;
 pub const RAIL_ICON: f32 = control::NAV_ICON;
 pub const RAIL_HANDLE: f32 = shell::RAIL_HANDLE;
-pub const BRAND_LEFT: f32 = space::NAV_INSET;
 pub const BRAND_LOGO: f32 = control::ICON_COMPACT;
 pub const BRAND_GAP: f32 = space::INSET;
 pub const BRAND_RIGHT: f32 = RAIL_TOGGLE_GUTTER + TAB_HEIGHT + space::INSET;
 
-const BRAND_WIDTH: f32 = BRAND_LEFT + BRAND_LOGO + BRAND_GAP + shell::BRAND_WORDMARK_WIDTH;
+const BRAND_CONTENT_WIDTH: f32 = BRAND_LOGO + BRAND_GAP + shell::BRAND_WORDMARK_WIDTH;
+
+/// Center the logo on the same vertical axis as a glyph in the body rail.
+/// Compact rows center in the rail; expanded rows use two navigation insets.
+pub const fn brand_left(compact: bool) -> f32 {
+    let center = if compact {
+        COMPACT_WIDTH / 2.
+    } else {
+        RAIL_GUTTER + RAIL_PAD + RAIL_ICON / 2.
+    };
+    center - BRAND_LOGO / 2.
+}
 
 fn fitted_width(label: f32) -> f32 {
     // Two horizontal insets and the icon gap, plus a 2px focus border per side.
     let row = 2. * RAIL_GUTTER + RAIL_HANDLE + 3. * RAIL_PAD + RAIL_ICON + label + space::XS;
-    let caption = BRAND_WIDTH + BRAND_RIGHT;
+    // Preserve the rail’s width budget; only the caption repositions the logo.
+    let caption = space::NAV_INSET + BRAND_CONTENT_WIDTH + BRAND_RIGHT;
     (row.max(caption) + space::XXS).ceil()
 }
 pub const COMPACT_WIDTH: f32 = shell::RAIL_COMPACT_WIDTH;
@@ -275,12 +286,12 @@ mod tests {
     fn expanded_toggle_stays_near_edge_without_covering_brand() {
         assert_eq!(
             caption_width(COMPACT_WIDTH, true),
-            BRAND_WIDTH + space::INSET
+            brand_left(true) + BRAND_CONTENT_WIDTH + space::INSET
         );
-        assert!(BRAND_WIDTH > COMPACT_WIDTH);
+        assert!(brand_left(true) + BRAND_CONTENT_WIDTH > COMPACT_WIDTH);
         for label in [56., 94., 96.] {
             let fitted = fitted_width(label);
-            let brand_end = BRAND_WIDTH;
+            let brand_end = brand_left(false) + BRAND_CONTENT_WIDTH;
             for width in [fitted, fitted * 2.] {
                 let right = caption_width(width, false) - RAIL_TOGGLE_GUTTER;
                 assert_eq!(right - TAB_HEIGHT / 2., width - 2.);

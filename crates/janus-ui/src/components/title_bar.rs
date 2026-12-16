@@ -1,5 +1,5 @@
 //! The entire first row is a native caption except for its controls.
-use crate::state::layout::{Part, observe_header, observed};
+use crate::state::layout::{Part, observe_header, observe_pair, observed};
 use crate::{
     JanusApp, Route,
     components::{
@@ -25,7 +25,15 @@ use janus_services::{Language, ThemeMode};
 
 const WORDMARK: &[u8] = include_bytes!("../../../../assets/icons/janus-wordmark.svg");
 
-fn wordmark(t: Tokens) -> Stateful<Div> {
+fn wordmark_ink(t: Tokens, effective: ThemeMode) -> u32 {
+    if effective == ThemeMode::Dark {
+        t.ink
+    } else {
+        t.accent
+    }
+}
+
+fn wordmark(t: Tokens, effective: ThemeMode) -> Stateful<Div> {
     div()
         .id("janus-wordmark")
         .role(Role::Image)
@@ -33,7 +41,12 @@ fn wordmark(t: Tokens) -> Stateful<Div> {
         .w(px(shell::BRAND_WORDMARK_WIDTH))
         .h(px(shell::BRAND_WORDMARK_HEIGHT))
         .flex_none()
-        .child(svg().data(WORDMARK).size_full().text_color(rgb(t.ink)))
+        .child(
+            svg()
+                .data(WORDMARK)
+                .size_full()
+                .text_color(rgb(wordmark_ink(t, effective))),
+        )
 }
 
 pub fn action(
@@ -157,10 +170,10 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
         .h_full()
         .flex()
         .items_center()
-        .pl(px(BRAND_LEFT))
+        .pl(px(brand_left(compact)))
         .when(!compact, |column| column.pr(px(BRAND_RIGHT)))
         .child(
-            observed(app.layout_probe.as_ref(), div(), 1, Part::Brand)
+            observe_pair(app.layout_probe.as_ref(), Part::BrandLogo, Part::Brand)
                 .flex()
                 .flex_none()
                 .items_center()
@@ -175,7 +188,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                         });
                     img(LOGO.clone()).size(px(BRAND_LOGO)).flex_shrink_0()
                 })
-                .child(wordmark(t)),
+                .child(wordmark(t, app.theme)),
         )
         .when(!compact, |brand| {
             observed(app.layout_probe.as_ref(), brand, 1, Part::Toggle).child(toggle())
@@ -527,6 +540,16 @@ mod quick_switch_tests {
         );
     }
 
+    #[test]
+    fn wordmark_uses_selected_light_accent_and_dark_foreground() {
+        use super::{Tokens, wordmark_ink};
+        let light = Tokens::LIGHT.with_appearance(0x8051a9, false);
+        let dark = Tokens::DARK.with_appearance(0x8051a9, false);
+        assert_ne!(light.accent, Tokens::LIGHT.accent);
+        assert_eq!(wordmark_ink(light, ThemeMode::Light), light.accent);
+        assert_eq!(wordmark_ink(dark, ThemeMode::Dark), dark.ink);
+        assert_ne!(wordmark_ink(dark, ThemeMode::Dark), dark.accent);
+    }
     #[test]
     fn wordmark_renders_a_wide_nonempty_svg_mask() {
         use super::{WORDMARK, shell};
