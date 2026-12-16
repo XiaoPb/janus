@@ -796,14 +796,22 @@ impl AppService {
         key: crate::SessionKey,
         control: crate::Control,
     ) -> Result<crate::RequestId, Error> {
-        let crate::Control::Subscribe(ref topic) = control else {
-            return self.devices.execute(key, control);
-        };
-        self.mqtt_views.validate(key, topic)?;
-        let topic = topic.clone();
-        let id = self.devices.execute(key, control)?;
-        self.mqtt_views.pending(key, id, topic);
-        Ok(id)
+        match &control {
+            crate::Control::Subscribe(filter) => {
+                self.mqtt_views.validate(key, filter)?;
+                let filter = filter.clone();
+                let id = self.devices.execute(key, control)?;
+                self.mqtt_views.pending(key, id, filter);
+                Ok(id)
+            }
+            crate::Control::Unsubscribe(filter) => {
+                let filter = self.mqtt_views.validate_remove(key, filter)?;
+                let id = self.devices.execute(key, control)?;
+                self.mqtt_views.pending_remove(key, id, filter);
+                Ok(id)
+            }
+            _ => self.devices.execute(key, control),
+        }
     }
 
     /// Compatibility entry point for manually driven embedders.

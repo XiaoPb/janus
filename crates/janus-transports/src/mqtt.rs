@@ -1,6 +1,7 @@
 //! MQTT 3.1.1 over TCP or native TLS via [`tls_session`]. Use [`session`] for push I/O or [`Mqtt311Client`] on a blocking worker.
 //! Legacy constructors use clean sessions without keepalive or authentication; typed live options can opt in.
-//! Live subscriptions/publications use exact topics and QoS 0; Will QoS is independently configurable.
+//! Live subscriptions accept topic filters; publications use concrete topics and QoS 0.
+//! Will QoS is independently configurable.
 //! No automatic retries. Explicit reconnect drops pending messages and subscriptions.
 //! Maximum Remaining Length: 1 MiB; the blocking client buffers up to eight messages before SUBACK.
 //! Wire rules: <https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html>
@@ -184,6 +185,46 @@ fn client_identifiers_are_not_topic_names() {
     assert!(client_field("x\0y").is_err());
     assert!(client_field(&"a".repeat(65536)).is_err());
 }
+/// An MQTT 3.1.1 topic filter. No trimming or normalization; empty levels
+/// (e.g. a leading slash or double slash) have protocol meaning.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MqttTopicFilter(String);
+
+impl MqttTopicFilter {
+    pub fn parse(filter: impl Into<String>) -> io::Result<Self> {
+        let filter = filter.into();
+        if !valid_filter(&filter) {
+            return Err(Error::new(INPUT, "invalid MQTT topic filter"));
+        }
+        Ok(Self(filter))
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+    pub(crate) fn into_string(self) -> String {
+        self.0
+    }
+}
+
+/// Wildcards must occupy the entire level; a multi-level wildcard is final.
+/// The broker evaluates matches, including the dollar-prefixed root rule:
+/// wildcard-root filters do not match dollar-prefixed topics like $SYS.
+pub fn valid_filter(filter: &str) -> bool {
+    if filter.is_empty() || filter.len() > u16::MAX as usize || filter.contains('\0') {
+        return false;
+    }
+    let mut levels = filter.split('/').peekable();
+    while let Some(level) = levels.next() {
+        if level == "#" {
+            return levels.peek().is_none();
+        }
+        if level != "+" && level.contains(['#', '+']) {
+            return false;
+        }
+    }
+    true
+}
+
 pub(crate) fn valid_topic(s: &str) -> bool {
     !s.is_empty() && s.len() <= u16::MAX as usize && !s.contains(['\0', '#', '+'])
 }

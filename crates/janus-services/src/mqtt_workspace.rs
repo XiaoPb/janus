@@ -22,6 +22,7 @@ pub struct MqttMessage {
 pub struct MqttSnapshot {
     pub subscriptions: Vec<String>,
     pub pending: Vec<String>,
+    pub pending_unsubscribes: Vec<String>,
     pub messages: Vec<Arc<MqttMessage>>,
     pub evicted: u64,
     /// All incoming messages for this session, independent of cursor and eviction.
@@ -37,7 +38,8 @@ pub(crate) struct Views {
 #[derive(Default)]
 struct View {
     connack: Option<janus_transports::mqtt::MqttConnAck>,
-    subscriptions: BTreeSet<String>,
+    subscriptions: BTreeSet<Arc<str>>,
+    pending_removals: BTreeMap<u64, Arc<str>>,
     pending: BTreeMap<u64, String>,
     messages: VecDeque<(u64, Arc<MqttMessage>)>,
     bytes: usize,
@@ -69,7 +71,12 @@ impl View {
     fn snapshot(&self, after: u64) -> MqttSnapshot {
         let first = self.messages.partition_point(|(_, m)| m.sequence <= after);
         MqttSnapshot {
-            subscriptions: self.subscriptions.iter().cloned().collect(),
+            subscriptions: self.subscriptions.iter().map(|f| f.to_string()).collect(),
+            pending_unsubscribes: self
+                .pending_removals
+                .values()
+                .map(|f| f.to_string())
+                .collect(),
             pending: self.pending.values().cloned().collect(),
             messages: self
                 .messages
@@ -91,8 +98,9 @@ impl Views {
             let bytes = v
                 .pending
                 .values()
-                .chain(v.subscriptions.iter())
-                .map(String::len)
+                .map(String::as_str)
+                .chain(v.subscriptions.iter().map(AsRef::as_ref))
+                .map(str::len)
                 .sum::<usize>();
             total_bytes += bytes;
             total_count += count;
@@ -117,6 +125,29 @@ impl Views {
         }
         Ok(())
     }
+    pub(crate) fn validate_remove(&self, key: SessionKey, filter: &str) -> Result<Arc<str>, Error> {
+        let Some(view) = self.sessions.get(&key) else {
+            return Err(Error::Operation("MQTT filter is not confirmed".into()));
+        };
+        if view.pending_removals.values().any(|f| f.as_ref() == filter) {
+            return Err(Error::Operation("MQTT unsubscribe already pending".into()));
+        }
+        // Reuse the confirmed string allocation, so a removal can always be
+        // requested for a confirmed entry, including at a full topic quota.
+        view.subscriptions
+            .get(filter)
+            .cloned()
+            .ok_or_else(|| Error::Operation("MQTT filter is not confirmed".into()))
+    }
+
+    pub(crate) fn pending_remove(&mut self, key: SessionKey, id: u64, filter: Arc<str>) {
+        self.sessions
+            .entry(key)
+            .or_default()
+            .pending_removals
+            .insert(id, filter);
+    }
+
     pub(crate) fn connected(&mut self, key: SessionKey, ack: janus_transports::mqtt::MqttConnAck) {
         self.sessions.entry(key).or_default().connack = Some(ack);
     }
@@ -131,11 +162,17 @@ impl Views {
     pub(crate) fn observe(&mut self, key: SessionKey, sequence: u64, event: &TransportEvent) {
         match event {
             TransportEvent::CommandCompleted { request_id, result } => {
-                if let Some(v) = self.sessions.get_mut(&key)
-                    && let Some(t) = v.pending.remove(request_id)
-                    && result.is_ok()
-                {
-                    v.subscriptions.insert(t);
+                if let Some(v) = self.sessions.get_mut(&key) {
+                    if let Some(filter) = v.pending.remove(request_id)
+                        && result.is_ok()
+                    {
+                        v.subscriptions.insert(Arc::from(filter));
+                    }
+                    if let Some(filter) = v.pending_removals.remove(request_id)
+                        && result.is_ok()
+                    {
+                        v.subscriptions.remove(&filter);
+                    }
                 }
             }
             TransportEvent::Closed { .. } => {
@@ -420,6 +457,54 @@ mod tests {
         );
         views.validate(key(17), "a").unwrap();
     }
+    #[test]
+    fn unsubscribe_is_exact_epoch_ack_bound_and_does_not_need_more_topic_quota() {
+        let mut views = Views::default();
+        let k = key(1);
+        let wrong_epoch = SessionKey {
+            epoch: k.epoch + 1,
+            ..k
+        };
+        let filter = "a".repeat(TOPIC_BYTES);
+        views.validate(k, &filter).unwrap();
+        views.pending(k, 1, filter.clone());
+        let complete = |request_id, result| TransportEvent::CommandCompleted { request_id, result };
+        views.observe(k, 1, &complete(1, Ok(())));
+        assert!(views.validate(k, "extra").is_err());
+        let shared = views.validate_remove(k, &filter).unwrap();
+        assert!(Arc::ptr_eq(
+            &shared,
+            views.sessions[&k]
+                .subscriptions
+                .get(filter.as_str())
+                .unwrap()
+        ));
+        views.pending_remove(k, 2, shared);
+        views.observe(wrong_epoch, 2, &complete(2, Ok(())));
+        views.observe(k, 2, &complete(5, Ok(())));
+        assert!(views.sessions[&k].snapshot(0).pending_unsubscribes.len() == 1);
+        views.observe(
+            k,
+            3,
+            &complete(2, Err(janus_transports::TransportError::Unsupported)),
+        );
+        assert_eq!(
+            views.sessions[&k].snapshot(0).subscriptions,
+            [filter.clone()]
+        );
+        assert!(
+            views.sessions[&k]
+                .snapshot(0)
+                .pending_unsubscribes
+                .is_empty()
+        );
+        let shared = views.validate_remove(k, &filter).unwrap();
+        views.pending_remove(k, 3, shared);
+        views.observe(k, 4, &complete(3, Ok(())));
+        assert!(views.sessions[&k].snapshot(0).subscriptions.is_empty());
+        views.validate(k, "free").unwrap();
+    }
+
     #[test]
     fn completion_must_match_and_succeed() {
         let mut views = Views::default();

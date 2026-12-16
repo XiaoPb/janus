@@ -540,3 +540,146 @@ fn delayed_connack_does_not_restart_keepalive_clock() {
     live.close().unwrap();
     server.join().unwrap();
 }
+
+#[test]
+fn wildcard_subscription_and_unsubscribe_keep_wire_ids_and_concrete_rx() {
+    let (addr, server) = broker(|s| {
+        read_exact(
+            s,
+            &[
+                0x82, 12, 0, 1, 0, 7, b'a', b'/', b'+', b'/', b'b', b'/', b'#', 0,
+            ],
+        );
+        s.write_all(&[0x90, 3, 0, 1, 0]).unwrap();
+        read_exact(
+            s,
+            &[
+                0xa2, 11, 0, 2, 0, 7, b'a', b'/', b'+', b'/', b'b', b'/', b'#',
+            ],
+        );
+        s.write_all(&[
+            0x30, 9, 0, 6, b'a', b'/', b'x', b'/', b'b', b'/', 255, 0xb0, 2, 0, 2,
+        ])
+        .unwrap();
+        read_exact(s, &[0xe0, 0]);
+    });
+    let mut session = mqtt::session(addr, "j1", WAIT);
+    let events = session.take_events().unwrap();
+    session.open().unwrap();
+    opened(&events);
+    let add = session
+        .execute(Control::Subscribe("a/+/b/#".into()))
+        .unwrap();
+    assert_eq!(
+        events.recv_timeout(WAIT).unwrap(),
+        Event::CommandCompleted {
+            request_id: add,
+            result: Ok(())
+        }
+    );
+    let rm = session
+        .execute(Control::Unsubscribe("a/+/b/#".into()))
+        .unwrap();
+    assert!(
+        matches!(events.recv_timeout(WAIT).unwrap(),Event::Data{packet,request_id:None} if packet.route==Route::Topic("a/x/b/".into())&&packet.payload.as_ref()==[255])
+    );
+    assert_eq!(
+        events.recv_timeout(WAIT).unwrap(),
+        Event::CommandCompleted {
+            request_id: rm,
+            result: Ok(())
+        }
+    );
+    session.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn topic_filter_validation_distinguishes_empty_levels_and_concrete_publish_topics() {
+    for filter in ["#", "+", "/+/#", "$SYS/#", "a//b/", "/", "多/+/路/#"] {
+        assert!(mqtt::valid_filter(filter), "{filter}");
+        assert_eq!(
+            mqtt::MqttTopicFilter::parse(filter).unwrap().as_str(),
+            filter
+        );
+    }
+    for invalid in ["", "a/#/b", "a/##", "#/", "a+/b", "a/+x", "a\0/b", "a/#/"] {
+        assert!(!mqtt::valid_filter(invalid), "{invalid:?}");
+    }
+    assert!(mqtt::valid_filter(&"a".repeat(65535)));
+    assert!(!mqtt::valid_filter(&"a".repeat(65536)));
+    let (addr, server) = broker(|s| read_exact(s, &[0xe0, 0]));
+    let mut session = mqtt::session(addr, "j1", WAIT);
+    let events = session.take_events().unwrap();
+    session.open().unwrap();
+    opened(&events);
+    assert!(session.send(SendRequest::topic("a/+", [1])).is_err());
+    assert!(session.send(SendRequest::topic("a/#", [1])).is_err());
+    assert!(session.execute(Control::Unsubscribe("#/a".into())).is_err());
+    session.close().unwrap();
+    server.join().unwrap();
+}
+#[test]
+fn mixed_filter_changes_confirm_out_of_order_by_wire_id() {
+    let (addr, server) = broker(|s| {
+        read_exact(s, &[0x82, 8, 0, 1, 0, 3, b'a', b'/', b'#', 0]);
+        read_exact(s, &[0xa2, 7, 0, 2, 0, 3, b'a', b'/', b'+']);
+        s.write_all(&[0xb0, 2, 0, 2, 0x90, 3, 0, 1, 0]).unwrap();
+        read_exact(s, &[0xe0, 0]);
+    });
+    let mut session = mqtt::session(addr, "j1", WAIT);
+    let events = session.take_events().unwrap();
+    session.open().unwrap();
+    opened(&events);
+    let add = session.execute(Control::Subscribe("a/#".into())).unwrap();
+    let rm = session.execute(Control::Unsubscribe("a/+".into())).unwrap();
+    for req in [rm, add] {
+        assert_eq!(
+            events.recv_timeout(WAIT).unwrap(),
+            Event::CommandCompleted {
+                request_id: req,
+                result: Ok(())
+            }
+        );
+    }
+    session.close().unwrap();
+    server.join().unwrap();
+}
+#[test]
+fn wrong_kind_wrong_id_or_missing_unsuback_never_completes_successfully() {
+    for wrong_ack in [
+        Some(&[0x90, 3, 0, 1, 0][..]),
+        Some(&[0xb0, 2, 0, 2][..]),
+        None,
+    ] {
+        let (addr, server) = broker(move |s| {
+            read_exact(s, &[0xa2, 7, 0, 1, 0, 3, b'a', b'/', b'+']);
+            if let Some(ack) = wrong_ack {
+                s.write_all(ack).unwrap();
+            }
+            assert_eq!(s.read(&mut [0; 1]).unwrap(), 0);
+        });
+        let mut session = mqtt::session(addr, "j1", Duration::from_millis(250));
+        let events = session.take_events().unwrap();
+        session.open().unwrap();
+        opened(&events);
+        let req = session.execute(Control::Unsubscribe("a/+".into())).unwrap();
+        assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Closing);
+        assert!(
+            matches!(events.recv_timeout(WAIT).unwrap(), Event::CommandCompleted{request_id,result:Err(_)} if request_id==req)
+        );
+        let expected = if wrong_ack.is_some() {
+            std::io::ErrorKind::InvalidData
+        } else {
+            std::io::ErrorKind::TimedOut
+        };
+        assert!(
+            matches!(events.recv_timeout(WAIT).unwrap(), Event::Error(TransportError::Io(kind,_)) if kind==expected)
+        );
+        assert!(matches!(
+            events.recv_timeout(WAIT).unwrap(),
+            Event::Closed { .. }
+        ));
+        server.join().unwrap();
+    }
+}

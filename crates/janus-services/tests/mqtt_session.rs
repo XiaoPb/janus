@@ -326,3 +326,78 @@ fn live_mqtt_view_observes_ack_and_independent_publications() {
     assert!(app.mqtt_snapshot(key).is_none());
     broker.join().unwrap();
 }
+
+#[test]
+fn wildcard_filter_and_unsubscribe_commit_only_after_matching_ack() {
+    use janus_services::{AppService, Control, Direction, SendRequest};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (release, gate) = mpsc::sync_channel(1);
+    let broker = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        s.set_read_timeout(Some(WAIT + WAIT)).unwrap();
+        expect(&mut s, b"\x10\x0e\0\x04MQTT\x04\x02\0\0\0\x02j1");
+        s.write_all(b"\x20\x02\0\0").unwrap();
+        expect(&mut s, b"\x82\x08\0\x01\0\x03a/+\0");
+        s.write_all(b"\x90\x03\0\x01\0").unwrap();
+        expect(&mut s, b"\xa2\x07\0\x02\0\x03a/+");
+        s.write_all(b"\x30\x06\0\x03a/b\x5a").unwrap();
+        gate.recv_timeout(WAIT).unwrap();
+        s.write_all(b"\xb0\x02\0\x02").unwrap();
+        // A declined second subscription cannot pollute the local list.
+        expect(&mut s, b"\x82\x06\0\x03\0\x01#\0");
+        s.write_all(b"\x90\x03\0\x03\x80").unwrap();
+        expect(&mut s, b"\xe0\0");
+    });
+    let mut app = AppService::new();
+    let key = app.connect_mqtt(addr, "j1", WAIT).unwrap();
+    let pump_until = |app: &mut AppService,
+                      until: &dyn Fn(&janus_services::MqttSnapshot) -> bool| {
+        let deadline = std::time::Instant::now() + WAIT;
+        loop {
+            app.pump();
+            if until(&app.mqtt_snapshot(key).unwrap()) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+    };
+    assert!(
+        app.execute(key, Control::Subscribe("a/#/b".into()))
+            .is_err()
+    );
+    assert!(
+        app.send_request(key, SendRequest::topic("a/+", vec![0]))
+            .is_err()
+    );
+    app.execute(key, Control::Subscribe("a/+".into())).unwrap();
+    pump_until(&mut app, &|s| s.subscriptions == ["a/+"]);
+    app.execute(key, Control::Unsubscribe("a/+".into()))
+        .unwrap();
+    assert!(
+        app.execute(key, Control::Unsubscribe("a/+".into()))
+            .is_err()
+    );
+    assert!(app.execute(key, Control::Subscribe("a/+".into())).is_err());
+    let pending = app.mqtt_snapshot(key).unwrap();
+    assert_eq!(pending.subscriptions, ["a/+"]);
+    assert_eq!(pending.pending_unsubscribes, ["a/+"]);
+    assert!(pending.pending.is_empty());
+    pump_until(&mut app, &|s| {
+        s.messages
+            .iter()
+            .any(|m| m.direction == Direction::Rx && m.topic == "a/b" && m.payload.as_ref() == b"Z")
+    });
+    assert_eq!(app.mqtt_snapshot(key).unwrap().subscriptions, ["a/+"]);
+    release.send(()).unwrap();
+    pump_until(&mut app, &|s| {
+        s.subscriptions.is_empty() && s.pending_unsubscribes.is_empty()
+    });
+    app.execute(key, Control::Subscribe("#".into())).unwrap();
+    pump_until(&mut app, &|s| s.pending.is_empty());
+    assert!(app.mqtt_snapshot(key).unwrap().subscriptions.is_empty());
+    app.disconnect_mqtt(key).unwrap();
+    assert!(app.mqtt_snapshot(key).is_none());
+    broker.join().unwrap();
+}

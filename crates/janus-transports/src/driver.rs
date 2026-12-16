@@ -86,7 +86,7 @@ pub(crate) fn run_with<T: Transport + Send>(
                     break Err(e);
                 }
             }
-            Selected::Command(Ok(Command::Subscribe(id, _))) => {
+            Selected::Command(Ok(Command::Subscribe(id, _) | Command::Unsubscribe(id, _))) => {
                 out.completed(id, Err(TransportError::Unsupported));
             }
             Selected::Notice(Ok(notice)) => {

@@ -91,13 +91,15 @@ pub enum Event {
 #[derive(Clone, Debug)]
 pub enum Control {
     Subscribe(String),
+    Unsubscribe(String),
     ConfigureSerial(janus_core::ConnectParams),
 }
 
 #[derive(Debug)]
 pub(crate) enum Command {
     Send(RequestId, SendRequest),
-    Subscribe(RequestId, String),
+    Subscribe(RequestId, crate::mqtt::MqttTopicFilter),
+    Unsubscribe(RequestId, crate::mqtt::MqttTopicFilter),
     ConfigureSerial(RequestId, janus_core::ConnectParams),
     Close,
 }
@@ -427,12 +429,14 @@ impl Transport for Session {
                 })
             }
             Control::Subscribe(topic) if self.capabilities.topics => {
-                if !crate::mqtt::valid_topic(&topic) {
-                    return Err(TransportError::InvalidConfiguration(
-                        "invalid exact topic".into(),
-                    ));
-                }
-                self.submit(Operation::Control, |id| Command::Subscribe(id, topic))
+                let filter = crate::mqtt::MqttTopicFilter::parse(topic)
+                    .map_err(|e| TransportError::InvalidConfiguration(e.to_string()))?;
+                self.submit(Operation::Control, |id| Command::Subscribe(id, filter))
+            }
+            Control::Unsubscribe(topic) if self.capabilities.topics => {
+                let filter = crate::mqtt::MqttTopicFilter::parse(topic)
+                    .map_err(|e| TransportError::InvalidConfiguration(e.to_string()))?;
+                self.submit(Operation::Control, |id| Command::Unsubscribe(id, filter))
             }
             _ => Err(TransportError::Unsupported),
         }

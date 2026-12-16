@@ -8,7 +8,9 @@ use crate::{
 use bytes::{Bytes, BytesMut};
 use rumqttc::mqttbytes::{
     QoS,
-    v4::{Connect, ConnectReturnCode, Packet, Publish, Subscribe, SubscribeReasonCode},
+    v4::{
+        Connect, ConnectReturnCode, Packet, Publish, Subscribe, SubscribeReasonCode, Unsubscribe,
+    },
 };
 use std::{
     collections::HashMap,
@@ -221,9 +223,10 @@ async fn frame(reader: &mut (impl AsyncRead + Unpin), limit: Duration) -> io::Re
                 return Err(INVALID.into());
             }
             if byte < 128 {
-                if !matches!(header, 0x20 | 0x30 | 0x31 | 0x90 | 0xd0)
+                if !matches!(header, 0x20 | 0x30 | 0x31 | 0x90 | 0xb0 | 0xd0)
                     || (header == 0x20 && size != 2)
                     || (header == 0x90 && size != 3)
+                    || (header == 0xb0 && size != 2)
                     || (header == 0xd0 && size != 0)
                 {
                     return Err(INVALID.into());
@@ -271,12 +274,36 @@ fn write_deadline(now: Instant, limit: Duration, active: Option<Instant>) -> Ins
     active.map_or(limit, |active| active.min(limit))
 }
 
-type Pending = HashMap<u16, (RequestId, Instant)>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FilterOperation {
+    Subscribe,
+    Unsubscribe,
+}
+
+struct PendingFilter {
+    request: RequestId,
+    deadline: Instant,
+    kind: FilterOperation,
+}
+type Pending = HashMap<u16, PendingFilter>;
+
+fn acknowledged(pending: &mut Pending, pkid: u16, kind: FilterOperation) -> io::Result<RequestId> {
+    if !pending
+        .get(&pkid)
+        .is_some_and(|request| request.kind == kind)
+    {
+        return Err(io::Error::new(
+            INVALID,
+            "unexpected MQTT subscription acknowledgment",
+        ));
+    }
+    Ok(pending.remove(&pkid).expect("validated packet id").request)
+}
 
 fn incoming(packet: Packet, pending: &mut Pending, out: &Output) -> io::Result<()> {
     match packet {
         Packet::SubAck(ack) => {
-            let (id, _) = pending.remove(&ack.pkid).ok_or(INVALID)?;
+            let id = acknowledged(pending, ack.pkid, FilterOperation::Subscribe)?;
             let result = match ack.return_codes.as_slice() {
                 [SubscribeReasonCode::Success(QoS::AtMostOnce)] => Ok(()),
                 [SubscribeReasonCode::Failure] => Err(TransportError::Io(
@@ -287,6 +314,10 @@ fn incoming(packet: Packet, pending: &mut Pending, out: &Output) -> io::Result<(
             };
             out.completed(id, result);
         }
+        Packet::UnsubAck(ack) => out.completed(
+            acknowledged(pending, ack.pkid, FilterOperation::Unsubscribe)?,
+            Ok(()),
+        ),
         Packet::Publish(p) if valid_topic(&p.topic) => {
             out.rx(Route::Topic(p.topic), p.payload.to_vec(), p.retain);
         }
@@ -334,7 +365,11 @@ async fn exchange(
         tokio::pin!(next);
         loop {
             let now = Instant::now();
-            let deadline = pending.values().map(|(_, d)| *d).chain(pong_due).min();
+            let deadline = pending
+                .values()
+                .map(|request| request.deadline)
+                .chain(pong_due)
+                .min();
             if deadline.is_some_and(|d| d <= now) {
                 return Err(ErrorKind::TimedOut.into());
             }
@@ -388,18 +423,42 @@ async fn exchange(
                 Ok(Command::ConfigureSerial(id, _)) => {
                     out.completed(id, Err(TransportError::Unsupported))
                 }
-                Ok(Command::Subscribe(id, topic)) => {
+                Ok(command @ (Command::Subscribe(..) | Command::Unsubscribe(..))) => {
+                    let (request, filter, kind) = match command {
+                        Command::Subscribe(id, filter) => (id, filter, FilterOperation::Subscribe),
+                        Command::Unsubscribe(id, filter) => {
+                            (id, filter, FilterOperation::Unsubscribe)
+                        }
+                        _ => unreachable!(),
+                    };
                     let n = (0..u16::MAX)
                         .find_map(|_| {
                             next_id = if next_id == u16::MAX { 1 } else { next_id + 1 };
                             (!pending.contains_key(&next_id)).then_some(next_id)
                         })
                         .ok_or_else(|| io::Error::other("no MQTT identifier available"))?;
-                    let mut sub = Subscribe::new(topic, QoS::AtMostOnce);
-                    sub.pkid = n;
-                    write(&mut writer, Packet::Subscribe(sub), limit, deadline).await?;
+                    let wire = match kind {
+                        FilterOperation::Subscribe => {
+                            let mut sub = Subscribe::new(filter.into_string(), QoS::AtMostOnce);
+                            sub.pkid = n;
+                            Packet::Subscribe(sub)
+                        }
+                        FilterOperation::Unsubscribe => {
+                            let mut unsub = Unsubscribe::new(filter.into_string());
+                            unsub.pkid = n;
+                            Packet::Unsubscribe(unsub)
+                        }
+                    };
+                    write(&mut writer, wire, limit, deadline).await?;
                     outbound = Instant::now();
-                    pending.insert(n, (id, outbound + limit));
+                    pending.insert(
+                        n,
+                        PendingFilter {
+                            request,
+                            deadline: outbound + limit,
+                            kind,
+                        },
+                    );
                 }
             }
         }
