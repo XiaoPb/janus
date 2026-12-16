@@ -520,17 +520,29 @@ fn configured_keepalive_is_real_and_requires_ping_response() {
 fn delayed_connack_does_not_restart_keepalive_clock() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    let (ping_observed, ping_response_sent) = std::sync::mpsc::channel();
     let server = thread::spawn(move || {
         let (mut s, _) = listener.accept().unwrap();
         s.set_read_timeout(Some(WAIT)).unwrap();
         read_exact(&mut s, b"\x10\x0e\0\x04MQTT\x04\x02\0\x01\0\x02j1");
-        thread::sleep(Duration::from_millis(850));
-        s.write_all(CONNACK).unwrap();
-        s.set_read_timeout(Some(Duration::from_millis(550)))
+
+        // The CONNECT-based deadline has already passed by CONNACK. An
+        // implementation that starts over at CONNACK still owes a full second.
+        thread::sleep(Duration::from_millis(1_250));
+        s.set_read_timeout(Some(Duration::from_millis(800)))
             .unwrap();
-        read_exact(&mut s, &[0xc0, 0]);
+        s.write_all(CONNACK).unwrap();
+        let mut ping = [0; 2];
+        s.read_exact(&mut ping)
+            .expect("expected PINGREQ before a fresh post-CONNACK keepalive interval");
+        assert_eq!(ping, [0xc0, 0], "expected PINGREQ before client disconnect");
         s.write_all(&[0xd0, 0]).unwrap();
-        read_exact(&mut s, &[0xe0, 0]);
+
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        ping_observed.send(()).unwrap();
+        let mut disconnect = [0; 2];
+        s.read_exact(&mut disconnect).expect("expected DISCONNECT");
+        assert_eq!(disconnect, [0xe0, 0]);
     });
     let opts = mqtt::Mqtt311Options::new("j1")
         .unwrap()
@@ -540,7 +552,10 @@ fn delayed_connack_does_not_restart_keepalive_clock() {
     let events = live.take_events().unwrap();
     live.open().unwrap();
     opened(&events);
-    thread::sleep(Duration::from_millis(450));
+    if let Err(err) = ping_response_sent.recv_timeout(WAIT) {
+        server.join().expect("broker failed before PINGRESP");
+        panic!("broker did not report sending PINGRESP: {err}");
+    }
     live.close().unwrap();
     server.join().unwrap();
 }
