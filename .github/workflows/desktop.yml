@@ -35,6 +35,14 @@ jobs:
         run: rustup show
       - name: Check formatting
         run: cargo fmt --check -p janus-core -p janus-transports -p janus-protocols -p janus-services -p janus-tools -p janus-ui
+      - name: Prepare physical temporary directory for macOS tests
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          # The recording path checks intentionally reject symlink components such as /var.
+          test_tmp="$(mktemp -d "${RUNNER_TEMP}/janus-tests.XXXXXX")"
+          test_tmp="$(cd "$test_tmp" && pwd -P)"
+          printf 'TMPDIR=%s\n' "$test_tmp" >> "$GITHUB_ENV"
       - name: Compile and run noninteractive tests
         run: cargo test --workspace --all-features --locked
       - name: Verify release publisher offline
