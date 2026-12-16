@@ -885,10 +885,43 @@ fn mutate(app: &mut JanusApp, id: u64, change: impl FnOnce(&mut View), cx: &mut 
         cx.notify()
     }
 }
+fn confirmed_filter(v: &View) -> Option<&str> {
+    v.topic
+        .as_deref()
+        .filter(|filter| v.snapshot.subscriptions.iter().any(|topic| topic == filter))
+}
+fn filter_matches_topic(filter: &str, topic: &str) -> bool {
+    if topic.starts_with('$') && (filter.starts_with('+') || filter.starts_with('#')) {
+        return false;
+    }
+    let mut names = topic.split('/');
+    for level in filter.split('/') {
+        if level == "#" {
+            return true;
+        }
+        if !names
+            .next()
+            .is_some_and(|name| level == "+" || name == level)
+        {
+            return false;
+        }
+    }
+    names.next().is_none()
+}
+#[test]
+fn mqtt_wildcard_rows_match_actual_topics_without_matching_system_root() {
+    assert!(filter_matches_topic("sensors/+/temp", "sensors//temp"));
+    assert!(filter_matches_topic("sensors/#", "sensors"));
+    assert!(filter_matches_topic("$SYS/#", "$SYS/status"));
+    assert!(!filter_matches_topic("#", "$SYS/status"));
+    assert!(!filter_matches_topic("sensors/+", "sensors"));
+    assert!(!filter_matches_topic("sensors/+", "sensors/a/x"));
+}
+
 fn matches(m: &MqttMessage, v: &View, q: &str, encoding: TerminalEncoding) -> bool {
     m.sequence > v.clear
         && (v.dir == 0 || (v.dir == 1) == (m.direction == Direction::Rx))
-        && v.topic.as_ref().is_none_or(|t| *t == m.topic)
+        && confirmed_filter(v).is_none_or(|t| filter_matches_topic(t, &m.topic))
         && (q.is_empty()
             || m.topic.contains(q)
             || encoding
@@ -1016,7 +1049,7 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
                 .aria_label(l("过滤主题或内容", "Filter topic or payload")),
         ),
     );
-    if !q.is_empty() || v.topic.is_some() || v.dir != 0 {
+    if !q.is_empty() || confirmed_filter(v).is_some() || v.dir != 0 {
         header = header.child(text(
             format!("{} {}", l("匹配", "Matches"), rows.len()),
             t.ink_muted,
@@ -1182,22 +1215,24 @@ pub(in super::super) fn session(
                     move |app, _, _, cx| mutate(app, id, |v| v.collapsed = Some(!hidden), cx),
                 )),
         )
-        .child(div().flex_1().min_w(px(FILTER_MIN_WIDTH)).child(
-            profile_form::parameter_input(&f.filter).aria_label(l("订阅精确主题", "Exact topic")),
-        ))
+        .child(
+            div().flex_1().min_w(px(FILTER_MIN_WIDTH)).child(
+                profile_form::parameter_input(&f.filter)
+                    .aria_label(l("订阅筛选器", "Subscription filter")),
+            ),
+        )
         .child(text("QoS 0", t.ink_muted))
         .child(div().w(px(ALIAS_WIDTH)).child(
             profile_form::parameter_input(&f.folder).aria_label(l("本地别名", "Local alias")),
         ))
         .child(
-            crate::ui::regular_button(action(
-                s,
-                Action::Subscribe,
-                l("+ 订阅", "+ Subscribe"),
-                off,
-                cx,
-            ))
-            .with_variant(ButtonVariant::Primary),
+            crate::ui::regular_button(Button::new(("mqtt-subscribe", id)))
+                .label(l("+ 订阅", "+ Subscribe"))
+                .disabled(off)
+                .with_variant(ButtonVariant::Primary)
+                .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
+                    app.change_mqtt_filter(id, epoch, None, cx)
+                })),
         )
         .children(
             f.capture
@@ -1248,18 +1283,56 @@ pub(in super::super) fn session(
             let topic = topic.clone();
             let label = v.aliases.get(&topic).unwrap_or(&topic);
             let active = v.topic.as_ref() == Some(&topic);
+            let pending = v.snapshot.pending_unsubscribes.contains(&topic);
+            let removal_topic = topic.clone();
+            let unsubscribe = l("取消订阅", "Unsubscribe");
+            let waiting = l("等待确认", "Awaiting confirmation");
             items = items.child(
-                crate::ui::regular_button(Button::new(format!("mqtt-sub-{i}")))
-                    .ghost()
-                    .w_full()
-                    .tooltip(topic.clone())
+                row()
+                    .min_w_0()
+                    .gap(px(space::XS))
                     .child(
-                        text(format!("● {label}"), if active { t.accent } else { t.ink })
-                            .truncate(),
+                        crate::ui::regular_button(Button::new(format!("mqtt-sub-{i}")))
+                            .ghost()
+                            .flex_1()
+                            .min_w_0()
+                            .tooltip(topic.clone())
+                            .child(
+                                text(
+                                    format!("● {label}"),
+                                    if pending {
+                                        t.warn
+                                    } else if active {
+                                        t.accent
+                                    } else {
+                                        t.ink
+                                    },
+                                )
+                                .truncate(),
+                            )
+                            .on_click(crate::JanusApp::window_listener(cx, move |a, _, _, cx| {
+                                mutate(a, id, |v| v.topic = Some(topic.clone()), cx)
+                            })),
                     )
-                    .on_click(crate::JanusApp::window_listener(cx, move |a, _, _, cx| {
-                        mutate(a, id, |v| v.topic = Some(topic.clone()), cx)
-                    })),
+                    .child(
+                        crate::ui::regular_button(Button::new(format!("mqtt-unsub-{i}")))
+                            .ghost()
+                            .size(px(control::TERMINAL))
+                            .flex_shrink_0()
+                            .tooltip(if pending { waiting } else { unsubscribe })
+                            .accessibility_label(format!(
+                                "{} {removal_topic}",
+                                if pending { waiting } else { unsubscribe }
+                            ))
+                            .disabled(off || pending)
+                            .child(
+                                Icon::new(if pending { IconId::Time } else { IconId::Close })
+                                    .size(px(control::INLINE_ICON)),
+                            )
+                            .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
+                                app.change_mqtt_filter(id, epoch, Some(&removal_topic), cx)
+                            })),
+                    ),
             );
         }
         rail = rail.child(
@@ -1566,6 +1639,7 @@ mod tests {
             topic: Some("a".into()),
             ..Default::default()
         };
+        v.snapshot.subscriptions.push("a".into());
         v.snapshot.messages.push(message(6, Direction::Rx, "a"));
         let snap = visible_messages(&v, "val", TerminalEncoding::Utf8);
         assert_eq!(snap.iter().map(|m| m.sequence).collect::<Vec<_>>(), [5, 2]);
@@ -1596,6 +1670,7 @@ mod tests {
         v.dir = 2;
         assert!(!matches(&m, &v, "", TerminalEncoding::Utf8));
         v.dir = 1;
+        v.snapshot.subscriptions.push("a".into());
         v.topic = Some("a".into());
         assert!(!matches(&m, &v, "", TerminalEncoding::Utf8));
         v.topic = None;
@@ -1685,5 +1760,113 @@ impl JanusApp {
             return;
         };
         self.connect_network_source(Route::Mqtt, false, None, Some(options), cx);
+    }
+}
+
+fn filter_request(snapshot: &MqttSnapshot, filter: &str, remove: bool) -> Option<Control> {
+    if !janus_services::mqtt::valid_filter(filter) {
+        return None;
+    }
+    let live = snapshot.subscriptions.iter().any(|v| v == filter);
+    let waiting = snapshot
+        .pending
+        .iter()
+        .chain(&snapshot.pending_unsubscribes)
+        .any(|v| v == filter);
+    if waiting || live != remove {
+        return None;
+    }
+    Some(if remove {
+        Control::Unsubscribe(filter.into())
+    } else {
+        Control::Subscribe(filter.into())
+    })
+}
+
+#[test]
+fn mqtt_pending_unsubscribe_remains_a_confirmed_row_until_ack() {
+    let mut snapshot = MqttSnapshot::default();
+    assert!(
+        matches!(filter_request(&snapshot,"sensor/#",false),Some(Control::Subscribe(s)) if s=="sensor/#")
+    );
+    assert!(filter_request(&snapshot, "sensor/#/bad", false).is_none());
+    assert!(filter_request(&snapshot, "sensor/#", true).is_none());
+    snapshot.subscriptions.push("sensor/#".into());
+    assert!(matches!(
+        filter_request(&snapshot, "sensor/#", true),
+        Some(Control::Unsubscribe(_))
+    ));
+    snapshot.pending_unsubscribes.push("sensor/#".into());
+    assert!(filter_request(&snapshot, "sensor/#", true).is_none());
+    assert!(filter_request(&snapshot, "sensor/#", false).is_none());
+    let mut view = View {
+        snapshot,
+        topic: Some("sensor/#".into()),
+        ..Default::default()
+    };
+    assert_eq!(confirmed_filter(&view), Some("sensor/#"));
+    view.snapshot.pending_unsubscribes.clear();
+    view.snapshot.subscriptions.clear();
+    assert_eq!(confirmed_filter(&view), None);
+}
+impl JanusApp {
+    fn change_mqtt_filter(&mut self, id: u64, epoch: u64, remove: Option<&str>, cx: &mut Cx<'_>) {
+        if self.route != Route::Mqtt
+            || self.searching
+            || self.devices_ui.active_tab("mqtt") != Some(id)
+        {
+            return;
+        }
+        let Some((s, f)) = self
+            .devices_ui
+            .mock
+            .sessions
+            .get_mut(&id)
+            .zip(self.devices_ui.fields.get(&id))
+        else {
+            return;
+        };
+        if s.epoch != epoch || s.kind != "mqtt" || !s.hardware || !s.can_send() {
+            return;
+        }
+        let Some(link) = s.network.as_mut() else {
+            return;
+        };
+        let Some(snapshot) = self.service.mqtt_snapshot(link.key) else {
+            return;
+        };
+        let filter = remove
+            .map(str::to_owned)
+            .unwrap_or_else(|| f.filter.read(cx).value().to_string());
+        let Some(request) = filter_request(&snapshot, &filter, remove.is_some()) else {
+            s.error = if janus_services::mqtt::valid_filter(&filter) {
+                "Already subscribed or pending / 已订阅或等待确认"
+            } else {
+                "Invalid subscription filter / 订阅筛选器无效"
+            };
+            cx.notify();
+            return;
+        };
+        link.view.aliases.retain(|name, _| {
+            snapshot.subscriptions.contains(name) || snapshot.pending.contains(name)
+        });
+        match self.service.execute(link.key, request) {
+            Ok(request) => {
+                s.error = "";
+                link.error = None;
+                if remove.is_none() {
+                    let alias = f.folder.read(cx).value().trim().to_owned();
+                    if !alias.is_empty() {
+                        link.view.aliases.insert(filter.clone(), alias);
+                    }
+                }
+                link.pending.insert(request, filter);
+            }
+            Err(e) => link.error = Some(e.to_string()),
+        }
+        if let Some(snapshot) = self.service.mqtt_snapshot(link.key) {
+            link.view.snapshot = snapshot;
+        }
+        cx.notify();
     }
 }

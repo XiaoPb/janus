@@ -10,6 +10,7 @@
 | RFC 2217 服务端 | RFC 2217 服务端 / RFC 2217 Server、监听地址、端口、串口、波特率、数据位、校验位、停止位、刷新、开始/停止监听及对应英文；串口真实名称、厂商；复用 RFC 2217 信任网络提示。仅状态栏：实际监听地址和端口、选中串口、实际远端地址、监听中、协商中、已连接、已停止、桥接错误、扫描失败 / Scan failed、串口不可用 / Port unavailable、RFC 2217 参数无效、RFC 2217 服务端启动失败及对应英文。 |
 | RFC 2217 客户端 | RFC 2217 客户端 / RFC 2217 Client、主机、端口、波特率、数据位、校验位、停止位、连接及对应英文；无加密或认证，仅用于可信网络或 VPN / No encryption or authentication. Use a trusted network or VPN.；仅状态栏显示 RFC 2217、已确认的串口参数、RFC 2217 参数无效 / Invalid RFC 2217 parameters、RFC 2217 连接失败 / RFC 2217 connection failed。 |
 | TCP 服务端 | 客户端 / Client、服务端 / Server、监听地址 / Bind address、端口 / Port、开始监听 / Start listening、此地址允许未验证的客户端连接 / This address permits unauthenticated clients、停止监听 / Stop listening、客户端列表（真实对端地址）；仅底部状态栏显示实际监听地址和端口、连接数、已停止、监听失败、监听地址或端口无效及对应英文。 |
+| MQTT 订阅 | 订阅筛选器 / Subscription filter、取消订阅 / Unsubscribe、等待确认 / Awaiting confirmation、订阅筛选器无效 / Invalid subscription filter；保留实际消息主题，不用订阅筛选器替换。 |
 | MQTT 连接 | MQTT 3.1.1、保活（秒） / Keep Alive (s)、清除会话 / Clean Session、用户名 / Username、密码 / Password、允许明文发送凭据 / Allow sending credentials without encryption、遗嘱 / Will、遗嘱主题 / Will topic、遗嘱内容 / Will payload、QoS、保留 / Retain；已恢复会话 / Session present、新会话 / New session 仅底部状态栏。 |
 | 设备会话 | 波形 / Waveform、协议弹窗保存 / Save、收发记录、保存/记录、保存路径、ASCII/文本与 HEX/原始文件格式、暂停/继续、清屏、查找、导出、显示/收起选项、连接参数、接收设置、发送设置、本次参数及下次连接入口、发送、发送历史、循环发送、重发间隔、结束符、字符编码、时间戳、自动跟随及其已要求的显示选项；RX UUID、全部 UUID、发送到、实际选中或收到的特征；MQTT 的消息、主题、订阅、发布、QoS、保留，以及筛选时的匹配数。真实收发内容原样显示。 |
 | 协议 | 设备绑定、实际设备和协议名称、RX/TX 选择、配置/试解、采样、芯片、寄存器等已定义命令分组及声明中的实际入参与输出；实际命令响应、当前录制的功能和实际文件路径、录制与文件操作。内部绑定代号和解析统计不放正文。 |
