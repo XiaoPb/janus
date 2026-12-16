@@ -353,3 +353,61 @@ fn automatic_projection_bounds_entire_rows() {
         }]
     );
 }
+
+#[test]
+fn delimited_metadata_preserves_physical_order_without_changing_raw_events() {
+    let mut d = LineDecoder::new(literal(
+        ",",
+        vec![
+            field(Column(2), "last", LineKind::Number),
+            field(Column(0), "first", LineKind::Number),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(&d.numeric_source_order()[..3], ["first", "ch1", "last"]);
+    assert_eq!(
+        d.feed(b"1,2,3\n"),
+        [
+            Number {
+                channel: "last".into(),
+                value: 3.
+            },
+            Number {
+                channel: "first".into(),
+                value: 1.
+            },
+            Number {
+                channel: "ch1".into(),
+                value: 2.
+            },
+        ]
+    );
+}
+
+#[test]
+fn ordered_schema_keeps_late_and_aliased_columns() {
+    let d = LineDecoder::new(literal(
+        ",",
+        vec![
+            field(Column(3), "final", LineKind::Number),
+            field(Column(2), "also", LineKind::Number),
+            field(Column(2), "also_text", LineKind::Text),
+            field(Column(2), "dual", LineKind::Number),
+            field(Column(0), "earliest", LineKind::Number),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(
+        &d.numeric_source_order()[..5],
+        ["earliest", "ch1", "also", "dual", "final"]
+    );
+    let d = LineDecoder::new(regex(
+        r"(?<first>\d+)?x(\d+)",
+        vec![
+            field(Group(2), "later", LineKind::Number),
+            field(Name("first".into()), "earlier", LineKind::Number),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(d.numeric_source_order(), ["earlier", "later"]);
+}

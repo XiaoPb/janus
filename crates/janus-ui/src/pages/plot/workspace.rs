@@ -2570,7 +2570,7 @@ fn chart_canvas(
         } else {
             tip.left_1()
         };
-        for l in c.lines.iter().filter(|l| l.visible) {
+        for l in doc.ordered_lines(c).into_iter().filter(|l| l.visible) {
             let sample = hover_sample(data, l, x);
             let name = trace_label(doc, l.col, 16);
             tip = tip.child(
@@ -2809,9 +2809,9 @@ fn trace_label(d: &Document, col: usize, limit: usize) -> String {
 }
 
 fn title_for_chart(d: &Document, id: usize, en: bool) -> String {
-    let labels: Vec<_> = d.charts[id]
-        .lines
-        .iter()
+    let labels: Vec<_> = d
+        .ordered_lines(&d.charts[id])
+        .into_iter()
         .map(|l| d.data.names[l.col].as_str())
         .collect();
     if d.source.is_some()
@@ -3478,9 +3478,9 @@ fn render_chart(
                 .child(selection_caption(axis, range, en)),
         );
     }
-    let traces = c
-        .lines
-        .iter()
+    let traces = d
+        .ordered_lines(c)
+        .into_iter()
         .map(|line| {
             let stats = legend_stats(d, c, line);
             let tools = (c.tools && !c.configure && line.visible && d.show_stats).then(|| {
@@ -4639,6 +4639,33 @@ mod csv_tab_tests {
         assert_eq!(doc.charts[1].number, 3);
         assert_eq!(doc.reveal_chart.get(), Some(1));
     }
+    #[test]
+    fn display_order_does_not_reassign_trace_slots_or_styles() {
+        let mut doc = Document::build(Import::sample().parse().unwrap());
+        doc.data.names = vec!["z".into(), "a".into(), "late".into()];
+        let mut chart = Chart::new(&doc.data, [1, 0, 2].into_iter());
+        chart.lines[0].delta = 12;
+        assert_eq!(doc.ordered_cols(), [0, 1, 2]);
+        assert_eq!(
+            doc.ordered_lines(&chart)
+                .iter()
+                .map(|l| l.col)
+                .collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        doc.source_order = vec!["late".into(), "z".into(), "a".into()];
+        assert_eq!(doc.ordered_cols(), [2, 0, 1]);
+        assert_eq!(
+            doc.ordered_lines(&chart)
+                .iter()
+                .map(|l| l.col)
+                .collect::<Vec<_>>(),
+            [2, 0, 1]
+        );
+        assert_eq!(chart.lines[0].col, 1);
+        assert_eq!(chart.lines[0].delta, 12);
+    }
+
     #[test]
     fn legend_switches_scope_per_chart_and_respects_statistics_toggle() {
         let mut doc = Document::build(Import::sample().parse().unwrap());

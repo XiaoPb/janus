@@ -307,6 +307,7 @@ impl JanusApp {
         device: &str,
         reuse: Option<usize>,
     ) -> Option<usize> {
+        let order = self.service.gh_plot_source_order(&g).ok()?;
         let w = &mut self.plot_workspace;
         let id = if let Some(id) = w.function_id(&g) {
             id
@@ -323,7 +324,9 @@ impl JanusApp {
                 w.add_function(g, batch)?
             }
         };
-        w.functions.get_mut(&id)?.device_name = device.into();
+        let tab = w.functions.get_mut(&id)?;
+        tab.device_name = device.into();
+        tab.doc.source_order = order;
         Some(id)
     }
     #[cfg(any(test, debug_assertions))]
@@ -352,14 +355,7 @@ impl JanusApp {
             .unwrap_or_default();
         let mut focus = None;
         for g in groups {
-            let w = &mut self.plot_workspace;
-            let id = w.function_id(&g).or_else(|| {
-                let batch = self.service.gh_records(&g, 0).ok()?;
-                w.add_function(g, batch)
-            });
-            if let Some(tab) = id.and_then(|id| w.functions.get_mut(&id)) {
-                tab.device_name.clone_from(&device_name);
-            }
+            let id = self.attach_wave_function(g, &device_name, None);
             focus = focus.or(id);
         }
         if let Some(id) = focus {
@@ -397,7 +393,12 @@ impl JanusApp {
                 continue;
             }
             match self.service.gh_records(g, after) {
-                Ok(batch) => tab.update(g.clone(), batch, w.defaults),
+                Ok(batch) => {
+                    tab.update(g.clone(), batch, w.defaults);
+                    if let Ok(order) = self.service.gh_plot_source_order(g) {
+                        tab.doc.source_order = order;
+                    }
+                }
                 Err(_) => tab.freeze(),
             }
         }
@@ -433,7 +434,12 @@ impl JanusApp {
                     .outline()
                     .label(label)
                     .disabled(blocked)
-                    .tooltip(g.columns().join(" · "))
+                    .tooltip(
+                        self.service
+                            .gh_plot_columns(&g)
+                            .unwrap_or_else(|_| g.columns())
+                            .join(" · "),
+                    )
                     .on_click(pane::listen(cx, move |app, _, window, cx| {
                         app.open_device_wave_window(g.binding, Some(&g), window, cx);
                         cx.notify();
@@ -591,7 +597,8 @@ pub(super) fn rate_editor(
 pub(super) fn available(f: &FunctionTab, t: Tokens, en: bool, cx: &mut Cx<'_>) -> gpui_kit::Div {
     let mut rows = toolbar().gap(px(space::SM));
     let data = &f.doc.data;
-    for (col, key) in data.names.iter().enumerate() {
+    for col in f.doc.ordered_cols() {
+        let key = &data.names[col];
         let value = data.values[col]
             .last()
             .copied()

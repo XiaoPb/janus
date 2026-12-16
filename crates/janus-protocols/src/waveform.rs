@@ -37,6 +37,7 @@ pub struct Decoder {
     pending: Vec<u8>,
     overflow: bool,
     names: HashSet<String>,
+    numeric_order: Vec<String>,
 }
 impl Decoder {
     pub fn new(id: &str, pattern: &str, mapping: &str) -> Result<Self, CodecError> {
@@ -64,12 +65,26 @@ impl Decoder {
             "wave-binary" => Format::Binary(Layout::new(pattern, mapping).ok_or(bad)?),
             _ => return Err(bad),
         };
+        let numeric_order = match &format {
+            Format::Text(None) => vec![],
+            Format::Text(Some(re)) if re.captures_len() > 1 => re
+                .capture_names()
+                .skip(1)
+                .enumerate()
+                .map(|(i, name)| name.map_or_else(|| channel(i), str::to_owned))
+                .collect(),
+            _ => (0..LIMIT).map(channel).collect(),
+        };
         Ok(Self {
+            numeric_order,
             format,
             pending: vec![],
             overflow: false,
             names: HashSet::new(),
         })
+    }
+    pub fn numeric_source_order(&self) -> &[String] {
+        &self.numeric_order
     }
     pub fn partial(&self) -> bool {
         match self.format {

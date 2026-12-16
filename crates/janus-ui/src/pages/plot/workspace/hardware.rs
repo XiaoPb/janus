@@ -49,6 +49,21 @@ pub(super) fn wave_data(table: &janus_services::WaveTable) -> Dataset {
         na_cells: 0,
     }
 }
+fn wave_document(data: Dataset, order: Vec<String>) -> Document {
+    let mut doc = Document::build(data);
+    doc.source_order = order;
+    let cols = doc.ordered_cols();
+    if !cols.is_empty() {
+        doc.charts = cols
+            .chunks(4)
+            .take(2)
+            .map(|chunk| Chart::new(&doc.data, chunk.iter().copied()))
+            .enumerate()
+            .map(|(i, chart)| chart.numbered(i + 1))
+            .collect();
+    }
+    doc
+}
 impl Feed {
     fn cached(&self) -> usize {
         if janus_services::is_waveform(self.binding.protocol.id) {
@@ -366,7 +381,9 @@ impl JanusApp {
             wave: Default::default(),
             stale: false,
         };
+        let mut order = Vec::new();
         if let Ok(s) = self.service.protocol_snapshot(binding, 0) {
+            order = s.fields.clone();
             feed.consume_wave(s);
         }
         let data = wave_data(&feed.wave);
@@ -385,7 +402,9 @@ impl JanusApp {
             return false;
         };
         w.csv.next = next;
-        w.csv.documents.insert(id, (name, Document::build(data)));
+        w.csv
+            .documents
+            .insert(id, (name, wave_document(data, order)));
         if let Some((_, doc)) = w.csv.documents.get_mut(&id) {
             w.defaults.apply(doc);
             doc.uart = true;
@@ -444,13 +463,14 @@ impl JanusApp {
             if wave.feed.cursor == s.cursor {
                 continue;
             }
+            let order = s.fields.clone();
             wave.feed.consume_wave(s);
             let data = wave_data(&wave.feed.wave);
             if data.x.is_empty() {
                 continue;
             }
             if doc.data.x.is_empty() {
-                *doc = Document::build(data);
+                *doc = wave_document(data, order.clone());
                 w.defaults.apply(doc);
                 doc.uart = true;
                 doc.latest();
@@ -462,6 +482,7 @@ impl JanusApp {
                     doc.latest();
                 }
             }
+            doc.source_order = order;
         }
     }
     pub(crate) fn sync_uart_plot(&mut self) {
@@ -817,6 +838,24 @@ mod tests {
         let doc = Document::build(wave_data(&janus_services::WaveTable::default()));
         assert!(doc.data.x.is_empty());
         assert!(doc.charts.is_empty());
+    }
+    #[test]
+    fn wave_defaults_use_source_rank_without_shuffling_storage() {
+        let mut table = janus_services::WaveTable::default();
+        table.push(1, ["c", "d", "e", "f"].map(|n| (n.into(), 1.)).to_vec());
+        table.push(2, vec![("a".into(), 2.), ("b".into(), 3.)]);
+        let order = ["a", "b", "c", "d", "e", "f"].map(str::to_owned).to_vec();
+        let doc = wave_document(wave_data(&table), order);
+        assert_eq!(doc.data.names, ["c", "d", "e", "f", "a", "b"]);
+        assert_eq!(
+            doc.charts[0]
+                .lines
+                .iter()
+                .map(|l| l.col)
+                .collect::<Vec<_>>(),
+            [4, 5, 0, 1]
+        );
+        assert_eq!(doc.data.values[4], [None, Some(2.)]);
     }
     #[test]
     fn sparse_wave_rows_are_aligned_and_survive_new_channels() {

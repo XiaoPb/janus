@@ -99,7 +99,7 @@ pub(super) fn assignments(
     cx: &mut Cx<'_>,
 ) -> AnyElement {
     let total = doc.data.names.len();
-    let candidate = (0..total).find(|&col| !draft.lines.iter().any(|l| l.col == col));
+    let candidate = first_unused(doc, draft);
     let heading = row()
         .text_sm()
         .text_color(rgb(t.ink_muted))
@@ -130,7 +130,10 @@ pub(super) fn assignments(
         .overflow_y_scroll()
         .flex()
         .flex_col();
-    for (i, line) in draft.lines.iter().enumerate() {
+    let mut slots: Vec<_> = draft.lines.iter().enumerate().collect();
+    slots.sort_by_key(|(_, line)| doc.display_rank(line.col));
+    // Visual order does not change axis assignment or the stored first trace.
+    for (i, line) in slots {
         let col = line.col;
         let name = &doc.data.names[col];
         let axis = axis_label(draft, Some(i), draft.shared, en);
@@ -259,4 +262,18 @@ fn side(i: usize, en: bool) -> String {
         },
         i / 2 + 1
     )
+}
+
+fn first_unused(doc: &Document, chart: &Chart) -> Option<usize> {
+    doc.ordered_cols()
+        .into_iter()
+        .find(|&col| !chart.lines.iter().any(|l| l.col == col))
+}
+
+#[test]
+fn assignments_offer_the_next_channel_in_source_order() {
+    let mut doc = Document::build(Import::sample().parse().unwrap());
+    doc.source_order = [2, 1, 0].map(|i| doc.data.names[i].clone()).to_vec();
+    let chart = Chart::new(&doc.data, [1].into_iter());
+    assert_eq!(first_unused(&doc, &chart), Some(2));
 }

@@ -59,7 +59,7 @@ pub struct GhGroup {
     pub channel_mask: u32,
     /// Changes even for A -> B -> A mask transitions in the same binding.
     pub revision: u64,
-    /// First appearance order, not physical pin/slot order.
+    /// CSV source order when configured, then remaining signals in first-seen order.
     pub fields: Vec<String>,
     /// Optional packed register values; not sensor signals.
     pub agc_fields: Vec<String>,
@@ -109,10 +109,25 @@ impl History {
     /// Never carry prior format names back into the current descriptor.
     pub(super) fn gh_signals(&self) -> Vec<String> {
         self.groups
-            .values()
-            .flat_map(|g| g.fields.iter())
-            .cloned()
+            .iter()
+            .flat_map(|(&id, g)| self.ordered_gh_signals(id, g))
             .collect()
+    }
+    fn ordered_gh_signals(&self, id: u8, group: &GroupState) -> Vec<String> {
+        self.order_gh_columns(id, group.fields.clone())
+    }
+    fn gh_csv_order(&self, id: u8) -> Vec<String> {
+        self.profile
+            .as_deref()
+            .or_else(|| super::default_plot_profile("gh-uprotocol"))
+            .and_then(|profile| profile.functions.iter().find(|spec| spec.id == id))
+            .map(|spec| plot_keys(id, spec.csv.source_keys()))
+            .unwrap_or_default()
+    }
+    fn order_gh_columns(&self, id: u8, mut columns: Vec<String>) -> Vec<String> {
+        let order = self.gh_csv_order(id);
+        columns.sort_by_key(|key| super::rank(&order, key));
+        columns
     }
     pub(super) fn gh_sample(&mut self, route: &str, time_ms: u64, mut sample: Sample) {
         let function_id = sample.function_id;
@@ -179,6 +194,15 @@ impl History {
     }
 }
 
+fn plot_keys<'a>(id: u8, sources: impl Iterator<Item = &'a str>) -> Vec<String> {
+    sources
+        .map(|source| match source {
+            "frame_id" => GH_FRAME_ID.to_owned(),
+            _ => format!("f{id}.{source}"),
+        })
+        .collect()
+}
+
 fn stale() -> Error {
     Error::InvalidConfiguration("stale or mismatched function group".into())
 }
@@ -203,12 +227,31 @@ impl AppService {
                 name: janus_protocols::gh3220::function_name(function_id),
                 channel_mask: g.mask,
                 revision: g.revision,
-                fields: g.fields.clone(),
+                fields: history.ordered_gh_signals(function_id, g),
                 agc_fields: g.agc_fields.clone(),
                 cursor: g.cursor,
             })
             .collect())
     }
+    /// Canonical profile keys in CSV order, including unobserved fields; never
+    /// use this list to allocate sample columns.
+    pub fn gh_plot_source_order(&self, group: &GhGroup) -> Result<Vec<String>, Error> {
+        let history = self.protocol_history(group.binding)?;
+        let state = history.groups.get(&group.function_id).ok_or_else(stale)?;
+        if state.revision != group.revision {
+            return Err(stale());
+        }
+        Ok(history.gh_csv_order(group.function_id))
+    }
+
+    /// Existing columns in recording order without manufacturing missing values.
+    pub fn gh_plot_columns(&self, group: &GhGroup) -> Result<Vec<String>, Error> {
+        let order = self.gh_plot_source_order(group)?;
+        let mut columns = group.columns();
+        columns.sort_by_key(|key| super::rank(&order, key));
+        Ok(columns)
+    }
+
     /// Pull incremental references from a single shared ring. The current cursor
     /// remains valid after unrelated functions advance, not after a format change.
     pub fn gh_records(&self, group: &GhGroup, after: u64) -> Result<GhBatch, Error> {

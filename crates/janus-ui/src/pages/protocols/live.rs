@@ -883,15 +883,25 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
 }
 
 fn route_fields(s: &ProtocolSnapshot) -> Vec<(String, String)> {
-    let mut fields = std::collections::BTreeSet::new();
+    let mut fields = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for r in &s.records {
         for (name, v) in &r.fields {
             if v.is_finite() {
-                fields.insert((r.route.clone(), name.clone()));
+                let pair = (r.route.clone(), name.clone());
+                if seen.insert(pair.clone()) {
+                    fields.push(pair);
+                }
             }
         }
     }
-    fields.into_iter().collect()
+    fields.sort_by_key(|(_, name)| {
+        s.fields
+            .iter()
+            .position(|k| k == name)
+            .unwrap_or(usize::MAX)
+    });
+    fields
 }
 
 #[cfg(debug_assertions)]

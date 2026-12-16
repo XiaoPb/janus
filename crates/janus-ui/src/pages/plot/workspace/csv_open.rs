@@ -155,6 +155,7 @@ pub(super) fn charts(data: &Dataset) -> Vec<super::Chart> {
                 cols.push(index);
             }
         }
+        cols.sort_unstable();
         if !cols.is_empty() {
             charts.push(super::Chart::new(data, cols.into_iter()).numbered(slot + 1));
         }
@@ -246,7 +247,7 @@ mod defaults_tests {
             .iter()
             .map(|c| c.lines.iter().map(|l| l.col).collect())
             .collect();
-        assert_eq!(groups, [vec![3, 4], vec![6, 5, 7], vec![8]]);
+        assert_eq!(groups, [vec![3, 4], vec![5, 6, 7], vec![8]]);
     }
     #[test]
     fn invalid_metadata_is_not_skipped_and_headerless_keeps_first_row() {

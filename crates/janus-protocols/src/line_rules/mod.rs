@@ -104,6 +104,7 @@ pub struct LineDecoder {
     extractor: Extractor,
     mappings: Vec<Mapping>,
     automatic: Vec<Option<String>>,
+    numeric_order: Vec<String>,
 }
 impl LineDecoder {
     /// Compile and validate the complete rule before replacing a live binding.
@@ -195,7 +196,20 @@ impl LineDecoder {
                 automatic.push(Some(name));
             }
         }
+        let mut numbered = mappings
+            .iter()
+            .filter(|m| m.kind == LineKind::Number)
+            .map(|m| (m.index, m.alias.clone()))
+            .collect::<Vec<_>>();
+        numbered.extend(
+            automatic
+                .iter()
+                .enumerate()
+                .filter_map(|(i, name)| Some((i, name.clone()?))),
+        );
+        numbered.sort_by_key(|(i, _)| *i);
         Ok(Self {
+            numeric_order: numbered.into_iter().map(|(_, name)| name).collect(),
             automatic,
             framer: TextCodec::default(),
             extractor,
@@ -203,6 +217,10 @@ impl LineDecoder {
         })
     }
 
+    /// Possible numeric names in configured physical column / capture order.
+    pub fn numeric_source_order(&self) -> &[String] {
+        &self.numeric_order
+    }
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<LineEvent> {
         self.feed_rows(bytes).into_iter().flatten().collect()
     }

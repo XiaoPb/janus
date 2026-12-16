@@ -114,10 +114,11 @@ impl ChannelSeries {
     }
 }
 
-/// `device -> channel -> series`；迭代顺序按通道名排序，图例才稳定。
+/// `device -> channel -> series`；保持通道首次出现顺序。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlotChannels {
     channels: HashMap<String, ChannelSeries>,
+    order: Vec<String>,
 }
 
 impl PlotChannels {
@@ -134,6 +135,7 @@ impl PlotChannels {
         capacity: usize,
     ) -> &mut ChannelSeries {
         if !self.channels.contains_key(channel) {
+            self.order.push(channel.to_owned());
             let color = self.next_color(channel);
             self.channels
                 .insert(channel.to_owned(), ChannelSeries::new(color));
@@ -167,15 +169,12 @@ impl PlotChannels {
         self.channels.get_mut(name)
     }
 
-    /// 按通道名排序的 `(name, series)` 列表。
+    /// 按首次出现排序的 `(name, series)` 列表。
     pub fn channels(&self) -> Vec<(&str, &ChannelSeries)> {
-        let mut channels: Vec<(&str, &ChannelSeries)> = self
-            .channels
+        self.order
             .iter()
-            .map(|(name, series)| (name.as_str(), series))
-            .collect();
-        channels.sort_by(|left, right| left.0.cmp(right.0));
-        channels
+            .map(|name| (name.as_str(), &self.channels[name]))
+            .collect()
     }
 
     pub fn names(&self) -> Vec<&str> {
@@ -475,12 +474,12 @@ mod tests {
     }
 
     #[test]
-    fn channel_names_are_sorted_and_toggles_are_per_channel() {
+    fn channel_names_follow_first_seen_and_toggles_are_per_channel() {
         let mut channels = PlotChannels::new();
         channels.ingest("spo2", 0., 98., 16);
         channels.ingest("hr", 0., 72., 16);
 
-        assert_eq!(channels.names(), vec!["hr", "spo2"]);
+        assert_eq!(channels.names(), vec!["spo2", "hr"]);
         channels.toggle_channel("hr");
         assert!(!channels.channel("hr").expect("hr").visible());
         assert!(channels.channel("spo2").expect("spo2").visible());

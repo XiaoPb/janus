@@ -310,7 +310,9 @@ pub(super) fn replacement(
     cx: &mut Cx<'_>,
 ) -> AnyElement {
     let total = d.data.names.len();
-    let cols: Vec<_> = (0..total)
+    let cols: Vec<_> = d
+        .ordered_cols()
+        .into_iter()
         .filter(|&col| !c.lines.iter().any(|l| l.col == col))
         .collect();
     single(
@@ -376,9 +378,9 @@ pub(super) fn channels(
 ) -> AnyElement {
     let key = format!("chart-{id:?}-channels");
     let title = if en { "Channels" } else { "通道" };
-    let summary = c
-        .lines
-        .iter()
+    let summary = d
+        .ordered_lines(c)
+        .into_iter()
         .map(|l| functions::column_label(&d.data, l.col))
         .collect::<Vec<_>>()
         .join(", ");
@@ -410,14 +412,15 @@ pub(super) fn channels(
             .gap(px(space::SM))
             .max_h(px(CHANNEL_LIST_MAX_HEIGHT))
             .overflow_y_scroll();
-        for (col, name) in d.data.names.iter().enumerate() {
+        for (rank, col) in d.ordered_cols().into_iter().enumerate() {
+            let name = &d.data.names[col];
             let checked = cols.contains(&col);
             list = list.child(
                 div().flex_none().child(
                     Checkbox::new(format!("{key}-{col}"))
-                        .label(format!("{} · {}", col + 1, trace_label(d, col, 21)))
+                        .label(format!("{} · {}", rank + 1, trace_label(d, col, 21)))
                         .tooltip(functions::column_hint(&d.data, col, en))
-                        .accessibility_label(format!("{} · {name}", col + 1))
+                        .accessibility_label(format!("{} · {name}", rank + 1))
                         .checked(checked)
                         .disabled(full && !checked)
                         .on_change(pane::listen(cx, move |app, _, _, cx| {

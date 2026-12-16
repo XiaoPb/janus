@@ -109,6 +109,13 @@ pub enum StructuredDecoder {
 }
 
 impl StructuredDecoder {
+    pub fn numeric_source_order(&self) -> &[String] {
+        match self {
+            Self::Lines(d) => d.numeric_source_order(),
+            Self::Wave(d) => d.numeric_source_order(),
+            _ => &[],
+        }
+    }
     /// Callers with large chunks should consume feed_into directly.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<StructuredEvent> {
         let mut out = Vec::new();
@@ -235,6 +242,14 @@ pub enum Session {
     Rpc(RpcDecoder),
 }
 
+impl Session {
+    pub fn numeric_source_order(&self) -> &[String] {
+        match self {
+            Self::Structured(decoder) => decoder.numeric_source_order(),
+            _ => &[],
+        }
+    }
+}
 pub struct SessionRegistry;
 
 impl SessionRegistry {

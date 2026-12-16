@@ -18,6 +18,11 @@ pub struct ColumnPlan {
     pub(crate) chip: Chip,
 }
 impl ColumnPlan {
+    /// Canonical recording keys in exactly the order of the CSV headers.
+    pub fn source_keys(&self) -> impl Iterator<Item = &str> {
+        self.sources.iter().map(String::as_str)
+    }
+
     pub(crate) fn row(
         &self,
         mut values: BTreeMap<String, i128>,

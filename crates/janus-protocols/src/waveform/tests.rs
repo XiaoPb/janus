@@ -91,3 +91,30 @@ fn channel_budget_is_per_session_and_does_not_renumber() {
     assert_eq!(rows[32], [("a0".into(), 10.)]);
     assert_eq!(decode("wave-text", "", "", b"a32:1\n").len(), 1);
 }
+
+#[test]
+fn source_order_of_optional_wave_regex_and_numbered_formats() {
+    let d = Decoder::new("wave-regex", r"(?<zz>-?\d+)?x(?<aa>\d+)", "").unwrap();
+    assert_eq!(d.numeric_source_order(), ["zz", "aa"]);
+    assert_eq!(
+        decode("wave-regex", r"(?<zz>-?\d+)?x(?<aa>\d+)", "", b"x2\n1x3\n"),
+        [
+            vec![("aa".into(), 2.)],
+            vec![("zz".into(), 1.), ("aa".into(), 3.)]
+        ]
+    );
+    for (id, layout) in [
+        ("justfloat", ""),
+        ("wave-binary", "16B"),
+        ("wave-regex", "-?\\d+"),
+    ] {
+        let d = Decoder::new(id, layout, "").unwrap();
+        assert_eq!(d.numeric_source_order()[9], "CH10");
+    }
+    assert!(
+        Decoder::new("wave-text", "", "")
+            .unwrap()
+            .numeric_source_order()
+            .is_empty()
+    );
+}

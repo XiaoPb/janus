@@ -5,7 +5,7 @@ pub use transactions::{TypedPhase, TypedPreview, TypedStatus};
 mod gh;
 pub use gh::{GH_DEFAULT_FPS, GH_FRAME_ID, GhBatch, GhFrame, GhGroup, gh_field_label};
 use janus_protocols::session::{SessionRegistry, StructuredEvent};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 
 #[derive(Clone, Debug)]
 pub struct ProtocolConfig {
@@ -103,9 +103,55 @@ pub(super) struct History {
     pub(super) transactions: transactions::Transactions,
     pub(super) last_command: Option<Instant>,
     rows: VecDeque<Arc<ProtocolRecord>>,
+    // Bound binding-wide ordering state independently of the record ring.
+    numeric_order: Vec<String>,
+    seen_numeric: HashSet<String>,
+    rpc_orders: std::collections::BTreeMap<u8, Vec<String>>,
+    rpc_first_function: Option<u8>,
+    rpc_mixed: bool,
     groups: std::collections::BTreeMap<u8, gh::GroupState>,
     used: usize,
     stats: ProtocolSummary,
+}
+fn default_plot_profile(protocol: &str) -> Option<&'static janus_protocols::profile::Profile> {
+    type Cache = std::sync::OnceLock<Option<janus_protocols::profile::Profile>>;
+    static U: Cache = Cache::new();
+    static RPC: Cache = Cache::new();
+    let cache = match protocol {
+        "gh-uprotocol" => &U,
+        "gh-rpc" => &RPC,
+        _ => return None,
+    };
+    cache
+        .get_or_init(|| janus_protocols::profile::builtin(protocol).ok())
+        .as_ref()
+}
+
+fn rank(order: &[String], key: &str) -> usize {
+    order
+        .iter()
+        .position(|name| name == key)
+        .unwrap_or(usize::MAX)
+}
+
+/// GH RPC keeps its existing flat live names. Translate canonical CSV sources
+/// for this sample's function without borrowing another function's layout.
+fn gh_rpc_plot_key(source: &str) -> Option<String> {
+    if let Some(index) = source.strip_prefix("raw[") {
+        Some(format!("rawdata[{index}"))
+    } else if let Some(index) = source.strip_prefix("ipd[") {
+        Some(format!("ipd_pa[{index}"))
+    } else {
+        Some(
+            match source {
+                "gs[x]" => "acc[0]",
+                "gs[y]" => "acc[1]",
+                "gs[z]" => "acc[2]",
+                _ => return None,
+            }
+            .into(),
+        )
+    }
 }
 impl History {
     fn summary(&self) -> ProtocolSummary {
@@ -158,6 +204,18 @@ impl History {
             fields,
             text,
         };
+        if row.gh.is_none() {
+            for (name, value) in &row.fields {
+                if value.is_finite()
+                    && self.numeric_order.len() < 1024
+                    && name.len() <= 128
+                    && !self.seen_numeric.contains(name)
+                {
+                    self.seen_numeric.insert(name.clone());
+                    self.numeric_order.push(name.clone());
+                }
+            }
+        }
         let cost = row.cost();
         while !self.rows.is_empty() && (self.rows.len() >= 256 || self.used + cost > LIMIT) {
             self.used -= self.rows.pop_front().unwrap().cost();
@@ -184,7 +242,27 @@ impl History {
         match event {
             StructuredEvent::GhSample(sample) => self.gh_sample(route, time_ms, sample),
             StructuredEvent::RpcSample(sample) => {
-                self.record(route, time_ms, sample.fields(), vec![])
+                let mut fields = sample.fields();
+                if let Some(id) = sample.id {
+                    match self.rpc_first_function {
+                        Some(first) => self.rpc_mixed |= first != id,
+                        None => self.rpc_first_function = Some(id),
+                    }
+                    let order = self.rpc_orders.entry(id).or_insert_with(|| {
+                        self.profile
+                            .as_deref()
+                            .or_else(|| default_plot_profile("gh-rpc"))
+                            .and_then(|p| p.functions.iter().find(|f| f.id == id))
+                            .map(|spec| {
+                                spec.csv.source_keys().filter_map(gh_rpc_plot_key).collect()
+                            })
+                            .unwrap_or_default()
+                    });
+                    fields.sort_by_key(|(key, _)| rank(order, key));
+                } else {
+                    self.rpc_mixed = true;
+                }
+                self.record(route, time_ms, fields, vec![])
             }
             StructuredEvent::Record(fields) => self.record(route, time_ms, fields, vec![]),
             StructuredEvent::Line { fields, text } => self.record(route, time_ms, fields, text),
@@ -198,7 +276,12 @@ impl History {
             }
         }
     }
-    fn snapshot(&self, binding: StreamBinding, after: u64) -> Result<ProtocolSnapshot, Error> {
+    fn snapshot(
+        &self,
+        binding: StreamBinding,
+        after: u64,
+        source_order: &[String],
+    ) -> Result<ProtocolSnapshot, Error> {
         let cursor = self.stats.records;
         if after > cursor {
             return Err(Error::InvalidConfiguration(
@@ -214,13 +297,29 @@ impl History {
         let fields = if binding.protocol.id == "gh-uprotocol" {
             self.gh_signals()
         } else {
-            self.rows
+            let live = self
+                .rows
                 .iter()
-                .flat_map(|r| r.fields.iter().map(|(k, _)| k))
-                .collect::<BTreeSet<_>>()
-                .into_iter()
+                .flat_map(|r| r.fields.iter())
+                .filter(|(_, value)| value.is_finite())
+                .map(|(name, _)| name);
+            let mut seen = HashSet::new();
+            let mut fields: Vec<_> = self
+                .numeric_order
+                .iter()
+                .chain(live)
+                .filter(|name| seen.insert(*name))
                 .cloned()
-                .collect()
+                .collect();
+            let effective_order = if self.rpc_mixed {
+                source_order
+            } else {
+                self.rpc_first_function
+                    .and_then(|id| self.rpc_orders.get(&id))
+                    .map_or(source_order, Vec::as_slice)
+            };
+            fields.sort_by_key(|key| rank(effective_order, key));
+            fields
         };
         Ok(ProtocolSnapshot {
             binding,
@@ -276,7 +375,12 @@ impl AppService {
         expected: StreamBinding,
         after: u64,
     ) -> Result<ProtocolSnapshot, Error> {
-        self.protocol_history(expected)?.snapshot(expected, after)
+        let history = self.protocol_history(expected)?;
+        let source_order = match self.connections.get(&expected.device_id) {
+            Some(Connection::Hardware { stream, .. }) => stream.codec.numeric_source_order(),
+            _ => &[],
+        };
+        history.snapshot(expected, after, source_order)
     }
 }
 
@@ -339,6 +443,7 @@ fn preview_with_codec(
             protocol: *protocol,
         },
         0,
+        stream.codec.numeric_source_order(),
     )
 }
 
@@ -385,6 +490,210 @@ mod tests {
         h.clear();
         assert!(h.function_info.is_none());
     }
+    #[test]
+    fn live_snapshot_fields_follow_dynamic_arrival_not_spelling() {
+        let snap = preview_protocol(
+            ProtocolConfig {
+                id: "wave-text".into(),
+                version: 1,
+                line: None,
+            },
+            b"z=9 a=1\nb=2 a=3\n",
+        )
+        .unwrap();
+        assert_eq!(snap.fields, ["z", "a", "b"]);
+        assert_eq!(snap.records[0].fields[0].0, "z");
+    }
+
+    #[test]
+    fn sparse_delimited_fields_follow_binding_column_order() {
+        let rule = janus_protocols::line_rules::LineRule::comma(vec![
+            janus_protocols::line_rules::LineField {
+                source: janus_protocols::line_rules::LineSource::Column(1),
+                alias: "alias-z".into(),
+                kind: janus_protocols::line_rules::LineKind::Number,
+            },
+        ]);
+        let snapshot = preview_protocol(
+            ProtocolConfig {
+                id: "line-delimited".into(),
+                version: 1,
+                line: Some(rule),
+            },
+            b"1,,3\n4,5,6\n",
+        )
+        .unwrap();
+        assert_eq!(snapshot.fields, ["ch0", "alias-z", "ch2"]);
+        assert_eq!(
+            snapshot.records[0].fields,
+            [("ch0".into(), 1.), ("ch2".into(), 3.)]
+        );
+    }
+
+    #[test]
+    fn gh3220_uses_custom_v2_csv_source_keys_not_header_labels() {
+        const YAML: &str = r#"version: "2.0"
+chip: gh3220
+protocol: {id: gh-uprotocol, version: 1}
+unknown_function: observe_only
+csv_profiles:
+  compact:
+    info_row: 1
+    info: "Version: custom"
+    header_row: 2
+    data_start_row: 3
+    delimiter: ","
+    encoding: utf-8
+    columns:
+      - {name: Z, source: "algo[1]"}
+      - {name: M, source: frame_id}
+      - {name: A, source: "raw[0]"}
+functions:
+  - {id: 2, name: HRV, label: HRV, csv: compact}
+commands: []
+"#;
+        let profile = Arc::new(janus_protocols::profile::parse(YAML).unwrap());
+        let protocol = *SessionRegistry::DESCRIPTORS
+            .iter()
+            .find(|p| p.id == "gh-uprotocol")
+            .unwrap();
+        let binding = StreamBinding {
+            device_id: 1,
+            generation: 1,
+            transport: TransportType::Tcp,
+            protocol,
+        };
+        let mut history = History {
+            profile: Some(profile.clone()),
+            ..Default::default()
+        };
+        let wire = janus_protocols::gh3220::encode_command(
+            11,
+            &[
+                2, 6, 0, 0, 0, 1, 0, 20, 1, 0, 0, 0, 5, 7, 0, 0, 0, 10, 0x81, 1, 0, 0, 0, 0x81, 2,
+                0, 0, 0,
+            ],
+        )
+        .unwrap();
+        let Session::Structured(mut codec) =
+            SessionRegistry::open("gh-uprotocol", 1, None).unwrap()
+        else {
+            panic!("wrong codec")
+        };
+        let root = std::env::temp_dir().join(format!(
+            "janus-gh-order-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let (mut sink, monitor) =
+            crate::protocol_csv::Sink::start(&root, binding, profile, &[2], "order-test").unwrap();
+        codec.feed_into(&wire, |event| {
+            sink.offer(&event, 42);
+            history.event("rx", 42, event);
+        });
+        sink.stop(None);
+        let deadline = Instant::now() + std::time::Duration::from_secs(4);
+        while !monitor.finished() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(monitor.finished());
+        let status = monitor.status();
+        let csv = std::fs::read_to_string(&status.files[0]).unwrap();
+        assert_eq!(csv.lines().nth(1), Some("Z,M,A"));
+        assert_eq!(
+            history.snapshot(binding, 0, &[]).unwrap().fields,
+            ["f2.algo[1]", "f2.raw[0]"]
+        );
+        for folder in std::fs::read_dir(&root).unwrap() {
+            let folder = folder.unwrap().path();
+            assert_eq!(folder.parent(), Some(root.as_path()));
+            for file in std::fs::read_dir(&folder).unwrap() {
+                std::fs::remove_file(file.unwrap().path()).unwrap();
+            }
+            std::fs::remove_dir(folder).unwrap();
+        }
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn rpc_live_order_matches_recorded_csv_and_handles_late_fields() {
+        let profile = Arc::new(janus_protocols::profile::builtin("gh-rpc").unwrap());
+        let binding = StreamBinding {
+            device_id: 1,
+            transport: TransportType::Tcp,
+            generation: 1,
+            protocol: *SessionRegistry::DESCRIPTORS
+                .iter()
+                .find(|p| p.id == "gh-rpc")
+                .unwrap(),
+        };
+        let root = std::env::temp_dir().join(format!(
+            "janus-rpc-order-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let (mut sink, monitor) =
+            crate::protocol_csv::Sink::start(&root, binding, profile.clone(), &[1], "order-test")
+                .unwrap();
+        let mut history = History {
+            profile: Some(profile),
+            ..Default::default()
+        };
+        let row = |gs: Vec<i32>| {
+            StructuredEvent::RpcSample(janus_protocols::gh_rpc::Sample {
+                id: Some(1),
+                rawdata: vec![7],
+                ipd_pa: vec![8],
+                gs,
+                ..Default::default()
+            })
+        };
+        sink.offer(&row(vec![]), 0);
+        history.event("rx", 0, row(vec![]));
+        sink.offer(&row(vec![9]), 1);
+        history.event("rx", 1, row(vec![9]));
+        sink.stop(None);
+        let deadline = Instant::now() + std::time::Duration::from_secs(4);
+        while !monitor.finished() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(monitor.finished());
+        let status = monitor.status();
+        assert!(!status.files.is_empty());
+        for path in status.files {
+            let csv = std::fs::read_to_string(path).unwrap();
+            let header: Vec<_> = csv
+                .lines()
+                .nth(1)
+                .unwrap()
+                .split(',')
+                .filter(|key| matches!(*key, "ACCX" | "Rawdata0" | "Ipd0"))
+                .collect();
+            assert_eq!(header, ["ACCX", "Ipd0", "Rawdata0"]);
+        }
+        assert_eq!(
+            history.snapshot(binding, 0, &[]).unwrap().fields,
+            ["acc[0]", "ipd_pa[0]", "rawdata[0]"]
+        );
+        for folder in std::fs::read_dir(&root).unwrap() {
+            let folder = folder.unwrap().path();
+            assert_eq!(folder.parent(), Some(root.as_path()));
+            for file in std::fs::read_dir(&folder).unwrap() {
+                std::fs::remove_file(file.unwrap().path()).unwrap();
+            }
+            std::fs::remove_dir(folder).unwrap();
+        }
+        std::fs::remove_dir(root).unwrap();
+    }
+
     #[test]
     fn protocol_history_evicts_old_rows_without_counting_parser_errors() {
         let mut history = History::default();

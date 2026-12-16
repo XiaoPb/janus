@@ -850,6 +850,7 @@ impl Chart {
 
 #[derive(Debug)]
 pub(super) struct Document {
+    pub source_order: Vec<String>,
     pub chart_scroll: gpui_kit::ScrollHandle,
     pub reveal_chart: std::cell::Cell<Option<usize>>,
     pub data: Dataset,
@@ -893,6 +894,7 @@ impl Document {
         Self {
             data,
             charts,
+            source_order: vec![],
             chart_scroll: Default::default(),
             reveal_chart: Default::default(),
             draft: None,
@@ -920,6 +922,26 @@ impl Document {
             repeat: false,
             follow: false,
         }
+    }
+    pub fn ordered_cols(&self) -> Vec<usize> {
+        let mut cols: Vec<_> = (0..self.data.names.len()).collect();
+        cols.sort_by_key(|&col| self.display_rank(col));
+        cols
+    }
+    pub fn display_rank(&self, col: usize) -> (usize, usize) {
+        (
+            self.data
+                .names
+                .get(col)
+                .and_then(|name| self.source_order.iter().position(|key| key == name))
+                .unwrap_or(usize::MAX),
+            col,
+        )
+    }
+    pub fn ordered_lines<'a>(&self, chart: &'a Chart) -> Vec<&'a Line> {
+        let mut lines: Vec<_> = chart.lines.iter().collect();
+        lines.sort_by_key(|line| self.display_rank(line.col));
+        lines
     }
     pub fn begin_chart(&mut self) -> bool {
         if self.charts.len() >= 6 {
