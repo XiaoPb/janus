@@ -12,6 +12,10 @@ use janus_core::mcp_bridge::{
     pairing::Host,
     windows::{HostPending, PipeLiveness, PrivateServer},
 };
+use janus_services::{
+    AppService, McpCaptureAction, McpCaptureConsent, McpCaptureStatus, McpUartCaptureGrant,
+    TransportType,
+};
 use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
@@ -81,6 +85,37 @@ pub(crate) enum Phase {
     Failed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeScope {
+    Chart,
+    Factory,
+    UartCapture,
+}
+
+#[derive(Clone, Copy)]
+enum CaptureCall {
+    Status,
+    Start,
+    Stop,
+}
+
+struct CapturePrompt {
+    serial: u64,
+    until: Instant,
+    consent: McpCaptureConsent,
+}
+
+fn capture_status_reply(s: McpCaptureStatus) -> wire::ReplyBody {
+    wire::ReplyBody::UartCapture(match s {
+        McpCaptureStatus::Idle => wire::UartCaptureStatus::Idle,
+        McpCaptureStatus::Starting => wire::UartCaptureStatus::Starting,
+        McpCaptureStatus::Active => wire::UartCaptureStatus::Active,
+        McpCaptureStatus::Draining => wire::UartCaptureStatus::Draining,
+        McpCaptureStatus::Finished => wire::UartCaptureStatus::Finished,
+        McpCaptureStatus::Failed => wire::UartCaptureStatus::Failed,
+    })
+}
+
 #[derive(Clone)]
 enum Connection {
     Pipe(PipeLiveness),
@@ -105,6 +140,7 @@ enum Event {
     Ready,
     Action(Call),
     FactoryAction(FactoryCall),
+    CaptureAction(CaptureCall),
     Closed,
 }
 
@@ -286,6 +322,9 @@ fn request_event(body: wire::RequestBody) -> Event {
         wire::RequestBody::FactoryOfflineRun => Event::FactoryAction(FactoryCall::Run),
         wire::RequestBody::FactoryOfflineReport => Event::FactoryAction(FactoryCall::Report),
         wire::RequestBody::FactoryOfflineCancel => Event::FactoryAction(FactoryCall::Cancel),
+        wire::RequestBody::UartCaptureStart => Event::CaptureAction(CaptureCall::Start),
+        wire::RequestBody::UartCaptureStatus => Event::CaptureAction(CaptureCall::Status),
+        wire::RequestBody::UartCaptureStop => Event::CaptureAction(CaptureCall::Stop),
         wire::RequestBody::ChartSummary => Event::Action(Call::Summary),
         wire::RequestBody::ChartStatistics => Event::Action(Call::Statistics),
         wire::RequestBody::ChartPause { expected_revision } => {
@@ -430,6 +469,17 @@ impl Task {
 pub(crate) struct Desktop {
     enabled: bool,
     factory_scope: bool,
+    capture_scope: bool,
+    capture_pair: bool,
+    capture_action: Option<CaptureCall>,
+    capture_grant: Option<McpUartCaptureGrant>,
+    revoke_capture: Option<McpUartCaptureGrant>,
+    capture_root: Option<PathBuf>,
+    capture_prompt: Option<CapturePrompt>,
+    capture_prompt_serial: u64,
+    capture_status: Option<McpCaptureStatus>,
+    capture_spent: bool,
+    capture_settling: bool,
     factory: Factory,
     factory_until: Option<Instant>,
     candidates: Vec<(Target, String)>,
@@ -457,6 +507,10 @@ impl Desktop {
         self.enabled = enabled;
         if !enabled {
             self.close(Phase::Idle);
+            self.selected = None;
+            self.selected_trace = None;
+            self.candidates.clear();
+            self.traces.clear();
         }
     }
 
@@ -473,11 +527,53 @@ impl Desktop {
         self.factory_scope
     }
 
-    pub(crate) fn select_factory_scope(&mut self, selected: bool) {
+    pub(crate) fn scope(&self) -> NativeScope {
+        if self.factory_scope {
+            NativeScope::Factory
+        } else if self.capture_scope {
+            NativeScope::UartCapture
+        } else {
+            NativeScope::Chart
+        }
+    }
+
+    pub(crate) fn capture_scope(&self) -> bool {
+        self.capture_scope
+    }
+
+    pub(crate) fn select_scope(&mut self, scope: NativeScope) {
         if self.enabled && self.task.is_none() {
-            self.factory_scope = selected;
+            let entering_capture = !self.capture_scope && scope == NativeScope::UartCapture;
+            self.factory_scope = scope == NativeScope::Factory;
+            self.capture_scope = scope == NativeScope::UartCapture;
+            if entering_capture {
+                // Explicitly select a UART waveform for this scope; never carry
+                // over an earlier generic chart or factory selection.
+                self.selected = None;
+                self.selected_trace = None;
+                self.traces.clear();
+            }
             self.phase = Phase::Idle;
         }
+    }
+
+    #[cfg(test)]
+    fn select_factory_scope(&mut self, enabled: bool) {
+        self.select_scope(if enabled {
+            NativeScope::Factory
+        } else {
+            NativeScope::Chart
+        });
+    }
+
+    pub(crate) fn capture_prompt(&self) -> Option<(u64, McpCaptureAction)> {
+        self.capture_prompt
+            .as_ref()
+            .map(|p| (p.serial, p.consent.action()))
+    }
+
+    pub(crate) fn capture_status(&self) -> Option<McpCaptureStatus> {
+        self.capture_status
     }
 
     pub(crate) fn factory_status(&self) -> Option<wire::FactoryOfflineStatus> {
@@ -529,7 +625,10 @@ impl Desktop {
     }
 
     pub(crate) fn select(&mut self, target: Target) {
-        if self.enabled && self.task.is_none() && self.candidates.iter().any(|(t, _)| *t == target)
+        if self.enabled
+            && self.task.is_none()
+            && self.candidates.iter().any(|(t, _)| *t == target)
+            && (!self.capture_scope || target.binding.transport == TransportType::Serial)
         {
             if self.selected != Some(target) {
                 self.selected_trace = None;
@@ -567,6 +666,18 @@ impl Desktop {
 
     fn close(&mut self, next: Phase) {
         self.permit.revoke();
+        // start_task refuses another pairing until the owner is explicitly
+        // revoked. Dropping a token does not revoke service authority.
+        if let Some(grant) = self.capture_grant.take() {
+            debug_assert!(self.revoke_capture.is_none());
+            self.revoke_capture = Some(grant);
+        }
+        self.capture_pair = false;
+        self.capture_action = None;
+        self.capture_prompt = None;
+        self.capture_status = None;
+        self.capture_root = None;
+        self.capture_spent = false;
         self.factory.retire(Instant::now());
         self.factory_until = None;
         self.task = None;
@@ -600,11 +711,14 @@ impl Desktop {
             || self.factory_scope
             || self.task.is_some()
             || self.selected != Some(expected)
+            || (self.capture_scope && expected.binding.transport != TransportType::Serial)
             || view.observe(expected).is_none()
         {
             return;
         }
-        let frozen = if let Some(trace) = self.selected_trace {
+        let frozen = if !self.capture_scope
+            && let Some(trace) = self.selected_trace
+        {
             let Some(stats) = view.freeze_statistics(expected, trace) else {
                 self.close(Phase::Failed);
                 return;
@@ -628,6 +742,9 @@ impl Desktop {
         frozen: Option<(Trace, wire::ChartStatistics)>,
         now: Instant,
     ) {
+        if self.revoke_capture.is_some() {
+            return;
+        }
         let Some(generation) = self.generation.checked_add(1) else {
             self.close(Phase::Failed);
             return;
@@ -791,6 +908,18 @@ impl Desktop {
                 }
                 self.factory.tick(now);
             }
+        } else if self.task.is_some() && self.capture_scope {
+            if !settings_visible
+                || self
+                    .published_target
+                    .is_none_or(|target| view.observe(target).is_none())
+                || (self.phase != Phase::Connected
+                    && self.invite_by.is_none_or(|until| now >= until))
+                || (self.phase == Phase::Connected
+                    && !self.connection.as_ref().is_some_and(Connection::alive))
+            {
+                self.close(Phase::Idle);
+            }
         } else if self.task.is_some() {
             let elapsed = self.elapsed(now);
             if self
@@ -834,6 +963,11 @@ impl Desktop {
                         self.send(Directive::Grant(wire::GrantRoster::FactoryOffline));
                         continue;
                     }
+                    if self.capture_scope {
+                        self.connection = Some(connection);
+                        self.capture_pair = true;
+                        continue;
+                    }
                     let elapsed = self.elapsed(now);
                     let permit =
                         self.published_target
@@ -854,7 +988,9 @@ impl Desktop {
                 Ok(Event::Ready)
                     if self.phase == Phase::Pairing
                         && settings_visible
-                        && (self.epoch.is_some() || self.factory_until.is_some())
+                        && (self.epoch.is_some()
+                            || self.factory_until.is_some()
+                            || self.capture_grant.is_some())
                         && self.connection.as_ref().is_some_and(Connection::alive) =>
                 {
                     self.phase = Phase::Connected;
@@ -864,8 +1000,17 @@ impl Desktop {
                 {
                     self.factory_action(call, now);
                 }
+                Ok(Event::CaptureAction(call))
+                    if self.phase == Phase::Connected
+                        && self.capture_scope
+                        && settings_visible
+                        && self.capture_action.is_none()
+                        && self.capture_prompt.is_none() =>
+                {
+                    self.capture_action = Some(call);
+                }
                 Ok(Event::Action(call))
-                    if self.phase == Phase::Connected && !self.factory_scope =>
+                    if self.phase == Phase::Connected && self.scope() == NativeScope::Chart =>
                 {
                     let elapsed = self.elapsed(now);
                     let result = if matches!(call, Call::Pause { .. }) && !settings_visible {
@@ -894,6 +1039,199 @@ impl Desktop {
         candidates_changed
             || old != (self.phase, self.selected, self.waiting(), self.reveal_until)
             || old_factory != (self.factory_status(), self.factory_pending())
+    }
+
+    fn capture_live(&self, visible: bool, root: Option<&Path>) -> bool {
+        visible
+            && self.capture_scope
+            && self.phase == Phase::Connected
+            && self.connection.as_ref().is_some_and(Connection::alive)
+            && self.capture_grant.is_some()
+            && self.capture_root.as_deref() == root
+            && self.published_target.is_some()
+    }
+
+    fn settle_capture(&mut self, service: &mut AppService) {
+        if let Some(grant) = self.revoke_capture.take() {
+            service.revoke_mcp_uart_capture(&grant);
+            self.capture_settling = true;
+        }
+        if self.capture_settling {
+            self.capture_settling = service.settle_mcp_uart_capture();
+        }
+    }
+
+    fn sync_capture(
+        &mut self,
+        service: &mut AppService,
+        visible: bool,
+        root: Option<&Path>,
+        now: Instant,
+    ) -> bool {
+        let was = (self.phase, self.capture_status, self.capture_prompt());
+        self.settle_capture(service);
+        if self.capture_pair {
+            self.capture_pair = false;
+            // The worker may have dropped the authenticated pipe after its
+            // paired event. Do not mint a service authority from old events.
+            if visible
+                && self.capture_scope
+                && self.phase == Phase::Pairing
+                && self.connection.as_ref().is_some_and(Connection::alive)
+                && let (Some(target), Some(path)) = (self.published_target, root)
+                && target.binding.transport == TransportType::Serial
+                && !self.capture_settling
+                && service.set_mcp_capture_root(Some(path)).is_ok()
+                && let Ok(grant) = service.authorize_mcp_uart_capture(target.key, target.binding)
+            {
+                self.capture_grant = Some(grant);
+                self.capture_root = Some(path.to_owned());
+                self.capture_status = Some(McpCaptureStatus::Idle);
+                self.send(Directive::Grant(wire::GrantRoster::UartCapture));
+            } else {
+                self.close(Phase::Failed);
+            }
+        }
+        if self.capture_grant.is_some() && self.phase == Phase::Connected {
+            if !self.capture_live(visible, root) {
+                self.close(Phase::Idle);
+            } else if let Some(grant) = self.capture_grant.as_ref() {
+                if let Ok(status) = service.mcp_uart_capture_status(grant) {
+                    self.capture_status = Some(status);
+                } else {
+                    self.close(Phase::Idle);
+                }
+            }
+        }
+        if let Some((serial, _)) = self.capture_prompt()
+            && self
+                .capture_prompt
+                .as_ref()
+                .is_some_and(|prompt| now >= prompt.until)
+        {
+            self.respond_capture(service, (self.generation, serial), false, visible, root);
+        }
+        if let Some(action) = self.capture_action.take() {
+            self.request_capture(service, action, visible, root, now);
+        }
+        self.settle_capture(service);
+        was != (self.phase, self.capture_status, self.capture_prompt())
+    }
+
+    fn request_capture(
+        &mut self,
+        service: &mut AppService,
+        action: CaptureCall,
+        visible: bool,
+        root: Option<&Path>,
+        now: Instant,
+    ) {
+        if !self.capture_live(visible, root) {
+            self.close(Phase::Idle);
+            return;
+        }
+        let Some(grant) = self.capture_grant.as_ref() else {
+            return;
+        };
+        if matches!(action, CaptureCall::Status) {
+            let body = service
+                .mcp_uart_capture_status(grant)
+                .map(capture_status_reply)
+                .unwrap_or(wire::ReplyBody::Refused(wire::Refusal::Unauthorized));
+            self.send(Directive::Answer(body));
+            return;
+        }
+        if matches!(action, CaptureCall::Start) && self.capture_spent {
+            self.send(Directive::Answer(wire::ReplyBody::Refused(
+                wire::Refusal::Unauthorized,
+            )));
+            return;
+        }
+        let next = self.capture_prompt_serial.checked_add(1);
+        let action = match action {
+            CaptureCall::Stop => McpCaptureAction::Stop,
+            _ => McpCaptureAction::Start,
+        };
+        if let Some(serial) = next
+            && let Ok(consent) = service.request_mcp_uart_capture(grant, action)
+        {
+            self.capture_prompt_serial = serial;
+            self.capture_prompt = Some(CapturePrompt {
+                serial,
+                until: now + PAUSE_DECISION,
+                consent,
+            });
+        } else {
+            self.send(Directive::Answer(wire::ReplyBody::Refused(
+                wire::Refusal::Busy,
+            )));
+        }
+    }
+
+    fn respond_capture(
+        &mut self,
+        service: &mut AppService,
+        button: (u64, u64),
+        allow: bool,
+        visible: bool,
+        root: Option<&Path>,
+    ) {
+        let (generation, serial) = button;
+        if self.generation != generation
+            || self
+                .capture_prompt
+                .as_ref()
+                .is_none_or(|prompt| prompt.serial != serial)
+        {
+            return;
+        }
+        // Consume the exact GUI prompt once, then do the last liveness check
+        // immediately before the local service effect. Neither a cached
+        // authorization nor dropping the token may authorize a start.
+        let Some(prompt) = self.capture_prompt.take() else {
+            return;
+        };
+        if !self.capture_live(visible, root) {
+            self.close(Phase::Idle);
+            return;
+        }
+        let Some(grant) = &self.capture_grant else {
+            return;
+        };
+        let result = if allow && Instant::now() < prompt.until {
+            let action = prompt.consent.action();
+            if action == McpCaptureAction::Start {
+                self.capture_spent = true;
+                self.capture_settling = true;
+            }
+            service
+                .confirm_mcp_uart_capture(grant, prompt.consent)
+                .and_then(|()| service.mcp_uart_capture_status(grant))
+                .map(|status| {
+                    let consistent = matches!(
+                        (action, status),
+                        (_, McpCaptureStatus::Failed)
+                            | (
+                                McpCaptureAction::Start,
+                                McpCaptureStatus::Starting | McpCaptureStatus::Active
+                            )
+                            | (
+                                McpCaptureAction::Stop,
+                                McpCaptureStatus::Draining | McpCaptureStatus::Finished
+                            )
+                    );
+                    if consistent {
+                        capture_status_reply(status)
+                    } else {
+                        wire::ReplyBody::Refused(wire::Refusal::Stale)
+                    }
+                })
+                .unwrap_or(wire::ReplyBody::Refused(wire::Refusal::Unauthorized))
+        } else {
+            service.decline_mcp_uart_capture(grant, prompt.consent);
+            wire::ReplyBody::Refused(wire::Refusal::Cancelled)
+        };
+        self.send(Directive::Answer(result));
     }
 }
 
@@ -928,20 +1266,63 @@ impl<T: View> View for CheckedView<'_, T> {
 
 impl JanusApp {
     pub(crate) fn poll_local_mcp(&mut self) -> bool {
+        let visible = self.route == Route::Settings && self.preferences.mcp_storage_visible();
         if !self.preferences.mcp_local.enabled() {
+            self.preferences.mcp_local.settle_capture(&mut self.service);
             return false;
         }
+        let root = self
+            .preferences
+            .mcp_local
+            .capture_scope()
+            .then(|| self.preferences.applied().storage_root())
+            .flatten();
+        let now = Instant::now();
         let fresh = self.plot_workspace.mcp_candidates(&self.service);
-        let visible = self.route == Route::Settings && self.preferences.mcp_storage_visible();
         let traces = self
             .plot_workspace
             .mcp_traces(self.preferences.mcp_local.selected());
         let traces_changed = self.preferences.mcp_local.refresh_traces(traces);
-        let mut view = self.plot_workspace.mcp_view(&self.service);
+        let changed = {
+            let mut view = self.plot_workspace.mcp_view(&self.service);
+            self.preferences
+                .mcp_local
+                .poll(fresh, visible, now, &mut view)
+        };
         self.preferences
             .mcp_local
-            .poll(fresh, visible, Instant::now(), &mut view)
+            .sync_capture(&mut self.service, visible, root.as_deref(), now)
+            || changed
             || traces_changed
+    }
+
+    pub(crate) fn stop_local_mcp(&mut self, generation: u64) {
+        self.preferences.mcp_local.stop(generation);
+        self.preferences.mcp_local.settle_capture(&mut self.service);
+    }
+
+    pub(crate) fn respond_local_mcp_capture(&mut self, generation: u64, serial: u64, allow: bool) {
+        let visible = self.route == Route::Settings
+            && self.preferences.mcp_storage_visible()
+            && self
+                .preferences
+                .mcp_local
+                .published_target
+                .is_some_and(|target| {
+                    self.plot_workspace
+                        .mcp_view(&self.service)
+                        .observe(target)
+                        .is_some()
+                });
+        let root = self.preferences.applied().storage_root();
+        self.preferences.mcp_local.respond_capture(
+            &mut self.service,
+            (generation, serial),
+            allow,
+            visible,
+            root.as_deref(),
+        );
+        self.preferences.mcp_local.settle_capture(&mut self.service);
     }
 
     pub(crate) fn start_local_mcp(&mut self, target: Target) {
@@ -983,6 +1364,84 @@ mod tests {
             "--local-mcp-preview=yes"
         ])));
         assert!(requested(args(&["janus-ui.exe", "--local-mcp-preview"])));
+    }
+
+    #[test]
+    fn uart_capture_scope_never_falls_back_to_tcp_or_factory() {
+        let now = Instant::now();
+        let tcp = crate::mcp_live::tests::target(9, 2, 3);
+        let mut desktop = Desktop::default();
+        desktop.enable(true);
+        desktop.candidates = vec![(tcp, "not UART".into())];
+        desktop.select(tcp);
+        desktop.select_scope(NativeScope::UartCapture);
+        assert!(desktop.capture_scope());
+        assert!(!desktop.factory_scope());
+        assert_eq!(desktop.selected(), None);
+        desktop.select(tcp);
+        assert_eq!(desktop.selected(), None);
+        let view = crate::pages::plot::PlotWorkspace::private_mcp_fixture_view(tcp);
+        desktop.start(tcp, now, &view);
+        assert!(desktop.task.is_none());
+        desktop.select_scope(NativeScope::Factory);
+        assert!(desktop.factory_scope() && !desktop.capture_scope());
+    }
+
+    #[test]
+    fn disabling_preview_requires_fresh_uart_waveform_selection() {
+        let mut uart = crate::mcp_live::tests::target(9, 2, 3);
+        uart.binding.transport = TransportType::Serial;
+        let mut desktop = Desktop::default();
+        desktop.enable(true);
+        desktop.select_scope(NativeScope::UartCapture);
+        desktop.candidates = vec![(uart, "UART waveform".into())];
+        desktop.select(uart);
+        assert_eq!(desktop.selected(), Some(uart));
+        desktop.enable(false);
+        desktop.enable(true);
+        assert_eq!(desktop.selected(), None);
+        assert_eq!(desktop.selected_trace(), None);
+        assert!(desktop.candidates().is_empty());
+        assert!(desktop.traces().is_empty());
+        assert!(desktop.capture_grant.is_none());
+    }
+
+    #[test]
+    fn capture_pair_synthetic_view_does_not_publish_a_uart_capture_roster() {
+        let now = Instant::now();
+        let mut target = crate::mcp_live::tests::target(9, 2, 3);
+        target.binding.transport = TransportType::Serial;
+        let mut view = crate::pages::plot::PlotWorkspace::private_mcp_fixture_view(target);
+        let (task, events, directives, stopped) = channel(now);
+        let alive = Arc::new(AtomicBool::new(true));
+        let mut desktop = Desktop {
+            task: Some(task),
+            phase: Phase::Pairing,
+            enabled: true,
+            capture_scope: true,
+            generation: 1,
+            published_target: Some(target),
+            selected: Some(target),
+            ..Desktop::default()
+        };
+        desktop.time_invitation(now);
+        let candidates = vec![(target, "synthetic view".into())];
+        events
+            .send(Event::Paired(Connection::Fixture(alive)))
+            .unwrap();
+        desktop.poll(candidates, true, now, &mut view);
+        assert!(desktop.capture_pair);
+        assert!(directives.try_recv().is_err());
+        let mut service = AppService::new();
+        desktop.sync_capture(
+            &mut service,
+            true,
+            Some(&std::env::temp_dir()),
+            Instant::now(),
+        );
+        assert_eq!(desktop.phase, Phase::Failed);
+        assert!(stopped.load(Ordering::Acquire));
+        assert!(directives.try_recv().is_err());
     }
 
     fn channel(

@@ -274,11 +274,13 @@ impl Policy {
             self.decision = None;
         }
         let r = self.recording.as_mut()?;
-        if !clock_ok
-            || !current.is_some_and(|c| c.matches(r.scope))
-            || (r.pending() && now >= r.expires)
-        {
+        if !clock_ok || !current.is_some_and(|c| c.matches(r.scope)) {
             r.revoked = true;
+            return r.drain();
+        }
+        if r.pending() && now >= r.expires {
+            // Duration is a normal outcome, not revocation of the observer.
+            // Keep Draining/Finished truthful for the same still-live grant.
             return r.drain();
         }
         None
@@ -545,7 +547,7 @@ mod tests {
                 Some(Directive::Drain(id))
             );
             assert_eq!(recorder.refresh(current, seconds(reason_time)), None);
-            assert_eq!(recorder.status(expected), None);
+            assert_eq!(recorder.status(expected), current.map(|_| Status::Draining));
         }
     }
     #[test]
@@ -1577,6 +1579,17 @@ mod runtime {
                 Some(Status::Finished) => McpCaptureStatus::Finished,
                 Some(Status::Failed) => McpCaptureStatus::Failed,
             })
+        }
+
+        /// Settle a revoked capture's shared slot after actual worker exit,
+        /// even when the desktop no longer has an active grant or L0 traffic.
+        pub fn settle_mcp_uart_capture(&mut self) -> bool {
+            self.poll_mcp_uart_capture();
+            self.mcp_capture
+                .policy
+                .recording
+                .as_ref()
+                .is_some_and(Capture::pending)
         }
 
         pub(in crate::app_service) fn poll_mcp_uart_capture(&mut self) {

@@ -53,3 +53,12 @@
 - 本地 MCP 不可用 / Local MCP unavailable；显示邀请码 / Show Invitation；隐藏邀请码 / Hide Invitation；Janus MCP 配对请求 / Janus MCP pairing request；确认配对 / Confirm Pairing；取消配对 / Cancel Pairing。
 - 已连接 / Connected；拒绝 / Deny；允许暂停波形 / Approve Waveform Pause；撤销授权 / Revoke Access。
 - 仅本机故意揭示时绘制邀请码，不做可选文本、可访问性值、通知或工具提示；动态明文为已选择波形名称，不发往配对进程。
+
+
+### 本地 MCP：串口录制预览
+
+- 串口本地录制 / Local UART Recording；已打开的串口波形 / Open UART Waveform
+- 关闭所选波形会撤销录制授权 / Closing the selected waveform revokes recording access
+- 未录制 / Not Recording；正在开始录制 / Starting Recording；录制中 / Recording；正在结束录制 / Finishing Recording；录制已结束 / Recording Finished；录制失败 / Recording Failed
+- 原始收发数据保存在本地，最多 5 分钟或 32 MiB / Raw RX and TX are stored locally, up to 5 minutes or 32 MiB
+- 批准开始录制 / Approve Recording Start；批准停止录制 / Approve Recording Stop

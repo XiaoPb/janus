@@ -1,7 +1,9 @@
 //! Local-only opt-in preview UI. The invitation never enters a text input,
 //! accessibility value, clipboard, selection, log, or persistent settings.
 use super::super::*;
-use crate::mcp_desktop::{Desktop, INVITATION_CHARS, Invitation, Phase, invitation_char};
+use crate::mcp_desktop::{
+    Desktop, INVITATION_CHARS, Invitation, NativeScope, Phase, invitation_char,
+};
 use std::time::Instant;
 
 const GROUP_WIDTH: usize = 4;
@@ -146,6 +148,61 @@ fn factory_controls(state: &Desktop, en: bool, cx: &mut Context<JanusApp>) -> Di
     body
 }
 
+fn capture_controls(state: &Desktop, en: bool, cx: &mut Context<JanusApp>) -> Div {
+    let l = |cn, english| super::word(en, cn, english);
+    let mut body = div().flex().flex_col().gap(px(space::SM));
+    if let Some(value) = state.capture_status() {
+        use janus_services::McpCaptureStatus::*;
+        body = body.child(match value {
+            Idle => l("未录制", "Not Recording"),
+            Starting => l("正在开始录制", "Starting Recording"),
+            Active => l("录制中", "Recording"),
+            Draining => l("正在结束录制", "Finishing Recording"),
+            Finished => l("录制已结束", "Recording Finished"),
+            Failed => l("录制失败", "Recording Failed"),
+        });
+    }
+    if let Some((serial, action)) = state.capture_prompt() {
+        let generation = state.generation();
+        let start = action == janus_services::McpCaptureAction::Start;
+        let button = |id, label, allowed, cx: &mut Context<JanusApp>| {
+            let button = regular_button(Button::new(id)).label(label);
+            let button = if allowed {
+                button.primary()
+            } else {
+                button.outline()
+            };
+            button.on_click(cx.listener(move |app, _, window, cx| {
+                if !allowed || window.is_window_active() {
+                    app.respond_local_mcp_capture(generation, serial, allowed);
+                    cx.notify();
+                }
+            }))
+        };
+        if start {
+            body = body.child(l(
+                "原始收发数据保存在本地，最多 5 分钟或 32 MiB",
+                "Raw RX and TX are stored locally, up to 5 minutes or 32 MiB",
+            ));
+        }
+        body = body.child(row(div()
+            .flex()
+            .gap(px(space::SM))
+            .child(button("mcp-capture-deny", l("拒绝", "Deny"), false, cx))
+            .child(button(
+                "mcp-capture-approve",
+                if start {
+                    l("批准开始录制", "Approve Recording Start")
+                } else {
+                    l("批准停止录制", "Approve Recording Stop")
+                },
+                true,
+                cx,
+            ))));
+    }
+    body
+}
+
 pub(in crate::pages::settings) fn panel(
     t: &Tokens,
     state: &Desktop,
@@ -156,6 +213,8 @@ pub(in crate::pages::settings) fn panel(
     let generation = state.generation();
     let phase = state.phase();
     let factory_scope = state.factory_scope();
+    let capture_scope = state.capture_scope();
+    let scope = state.scope();
     let mut body = div().flex().flex_col().gap(px(space::SM));
     match phase {
         Phase::Idle | Phase::Failed => {
@@ -164,24 +223,43 @@ pub(in crate::pages::settings) fn panel(
             body = body.child(crate::pages::choice::choice(
                 "mcp-local-scope",
                 l("共享范围", "Sharing Scope"),
-                Some(factory_scope),
+                Some(scope),
                 vec![
-                    (false, l("波形", "Waveform").into()),
-                    (true, l("离线产测演练", "Offline Factory Rehearsal").into()),
+                    (NativeScope::Chart, l("波形", "Waveform").into()),
+                    (
+                        NativeScope::Factory,
+                        l("离线产测演练", "Offline Factory Rehearsal").into(),
+                    ),
+                    (
+                        NativeScope::UartCapture,
+                        l("串口本地录制", "Local UART Recording").into(),
+                    ),
                 ],
-                |app, factory| app.preferences.mcp_local.select_factory_scope(factory),
+                |app, scope| app.preferences.mcp_local.select_scope(scope),
                 cx,
             ));
             if !factory_scope {
                 body = body.child(crate::pages::choice::choice(
                     "mcp-local-view",
-                    l("波形", "Waveform"),
+                    if capture_scope {
+                        l("已打开的串口波形", "Open UART Waveform")
+                    } else {
+                        l("波形", "Waveform")
+                    },
                     selected,
-                    state.candidates().to_vec(),
+                    state
+                        .candidates()
+                        .iter()
+                        .filter(|(target, _)| {
+                            !capture_scope
+                                || target.binding.transport == janus_services::TransportType::Serial
+                        })
+                        .cloned()
+                        .collect(),
                     |app, target| app.preferences.mcp_local.select(target),
                     cx,
                 ));
-                if let Some(target) = selected {
+                if !capture_scope && let Some(target) = selected {
                     let choices =
                         std::iter::once((None, l("不共享统计", "No Statistics").to_string()))
                             .chain(
@@ -216,8 +294,9 @@ pub(in crate::pages::settings) fn panel(
                     if window.is_window_active()
                         && app.route == Route::Settings
                         && app.preferences.mcp_storage_visible()
-                        && app.preferences.mcp_local.factory_scope() == factory_scope
+                        && app.preferences.mcp_local.scope() == scope
                         && (factory_scope
+                            || capture_scope
                             || app.preferences.mcp_local.selected_trace() == selected_trace)
                     {
                         if factory_scope {
@@ -265,7 +344,20 @@ pub(in crate::pages::settings) fn panel(
             {
                 body = body.child(div().truncate().child(name.clone()));
             }
+            if capture_scope {
+                body = body
+                    .child(l("串口本地录制", "Local UART Recording"))
+                    .child(l(
+                        "关闭所选波形会撤销录制授权",
+                        "Closing the selected waveform revokes recording access",
+                    ))
+                    .child(l(
+                        "原始收发数据保存在本地，最多 5 分钟或 32 MiB",
+                        "Raw RX and TX are stored locally, up to 5 minutes or 32 MiB",
+                    ));
+            }
             if !factory_scope
+                && !capture_scope
                 && let Some((_, name)) = state
                     .traces()
                     .iter()
@@ -300,6 +392,9 @@ pub(in crate::pages::settings) fn panel(
                 .find(|(target, _)| Some(*target) == state.selected())
             {
                 body = body.child(div().truncate().child(name.clone()));
+            }
+            if capture_scope {
+                body = body.child(capture_controls(state, en, cx));
             }
             if let Some(ticket) = state.waiting() {
                 let buttons = div()
@@ -341,7 +436,7 @@ pub(in crate::pages::settings) fn panel(
             })
             .outline()
             .on_click(cx.listener(move |app, _, _, cx| {
-                app.preferences.mcp_local.stop(generation);
+                app.stop_local_mcp(generation);
                 cx.notify();
             }))));
     }

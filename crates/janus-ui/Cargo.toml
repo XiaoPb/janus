@@ -9,7 +9,7 @@ license.workspace = true
 # Windows selects Mica Alt with an opaque fallback; other platforms remain Solid.
 default = ["windows-mica-alt"]
 windows-mica-alt = []
-mcp-local-dev = []
+mcp-local-dev = ["janus-services/mcp-local-dev"]
 
 [dependencies]
 janus-automation-lua = { path = "../janus-automation-lua" }

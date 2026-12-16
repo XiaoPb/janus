@@ -25,8 +25,11 @@ fn action(request: wire::Request) -> Call {
         wire::RequestBody::FactoryOfflineOpen
         | wire::RequestBody::FactoryOfflineRun
         | wire::RequestBody::FactoryOfflineReport
-        | wire::RequestBody::FactoryOfflineCancel => {
-            panic!("factory request on chart-only fixture")
+        | wire::RequestBody::FactoryOfflineCancel
+        | wire::RequestBody::UartCaptureStart
+        | wire::RequestBody::UartCaptureStatus
+        | wire::RequestBody::UartCaptureStop => {
+            panic!("non-chart request on chart-only fixture")
         }
     }
 }
