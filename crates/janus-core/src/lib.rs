@@ -2,6 +2,7 @@ use std::time::Instant;
 
 use thiserror::Error;
 
+pub mod mcp_bridge;
 mod source;
 pub mod time;
 pub use source::{LiveSource, PlotSource, SessionKey};

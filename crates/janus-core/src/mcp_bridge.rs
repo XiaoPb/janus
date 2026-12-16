@@ -1,0 +1,314 @@
+//! Versioned, bounded framing for a private local chart bridge.
+//!
+//! No endpoint creation, peer authentication, grants, or dispatch lives here.
+//! The owning process must provide deadlines/cancellation for blocking I/O,
+//! authenticate independently, and close a channel on any framing error.
+//! An application must authorize every action independently of this framing.
+use std::io::{self, Read, Write};
+
+const MAGIC: [u8; 2] = *b"JM";
+const VERSION: u8 = 1;
+const HEADER: usize = 9;
+const MAX_BODY: usize = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestBody {
+    ChartSummary,
+    ChartPause { expected_revision: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Request {
+    pub id: u32,
+    pub body: RequestBody,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChartTransport {
+    Uart,
+    Ble,
+    Tcp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChartState {
+    pub transport: ChartTransport,
+    pub paused: bool,
+    pub revision: u64,
+}
+
+/// Stable coarse failures, never peer names, policy details or local paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    Unauthorized,
+    Stale,
+    Cancelled,
+    Busy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplyBody {
+    ChartSummary(ChartState),
+    ChartPaused(ChartState),
+    Refused(Refusal),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reply {
+    pub id: u32,
+    pub body: ReplyBody,
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid local MCP frame")
+}
+
+fn body_len(kind: u8) -> Option<usize> {
+    match kind {
+        1 => Some(0),
+        2 => Some(8),
+        0x81 | 0x82 => Some(10),
+        0x83 => Some(1),
+        _ => None,
+    }
+}
+
+fn write_frame(out: &mut impl Write, kind: u8, id: u32, body: &[u8]) -> io::Result<()> {
+    if id == 0 || body_len(kind) != Some(body.len()) {
+        return Err(invalid());
+    }
+    let mut frame = [0; HEADER + MAX_BODY];
+    frame[..2].copy_from_slice(&MAGIC);
+    frame[2] = VERSION;
+    frame[3] = kind;
+    frame[4] = body.len() as u8;
+    frame[5..9].copy_from_slice(&id.to_le_bytes());
+    frame[HEADER..HEADER + body.len()].copy_from_slice(body);
+    out.write_all(&frame[..HEADER + body.len()])?;
+    out.flush()
+}
+
+struct Frame {
+    id: u32,
+    kind: u8,
+    body: [u8; MAX_BODY],
+}
+
+fn read_frame(input: &mut impl Read, reply: bool) -> io::Result<Option<Frame>> {
+    let mut header = [0; HEADER];
+    loop {
+        match input.read(&mut header[..1]) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    input.read_exact(&mut header[1..])?;
+    let kind = header[3];
+    let count = usize::from(header[4]);
+    let id = u32::from_le_bytes(header[5..9].try_into().unwrap());
+    if header[..2] != MAGIC
+        || header[2] != VERSION
+        || (kind & 0x80 != 0) != reply
+        || body_len(kind) != Some(count)
+        || id == 0
+    {
+        return Err(invalid());
+    }
+    let mut body = [0; MAX_BODY];
+    input.read_exact(&mut body[..count])?;
+    Ok(Some(Frame { id, kind, body }))
+}
+
+/// Clean EOF between frames returns None; partial EOF is always an error.
+pub fn read_request(input: &mut impl Read) -> io::Result<Option<Request>> {
+    Ok(read_frame(input, false)?.map(|frame| Request {
+        id: frame.id,
+        body: if frame.kind == 1 {
+            RequestBody::ChartSummary
+        } else {
+            RequestBody::ChartPause {
+                expected_revision: u64::from_le_bytes(frame.body[..8].try_into().unwrap()),
+            }
+        },
+    }))
+}
+
+pub fn write_request(out: &mut impl Write, request: Request) -> io::Result<()> {
+    match request.body {
+        RequestBody::ChartSummary => write_frame(out, 1, request.id, &[]),
+        RequestBody::ChartPause { expected_revision } => {
+            write_frame(out, 2, request.id, &expected_revision.to_le_bytes())
+        }
+    }
+}
+
+pub fn read_reply(input: &mut impl Read) -> io::Result<Option<Reply>> {
+    let Some(frame) = read_frame(input, true)? else {
+        return Ok(None);
+    };
+    let body = match frame.kind {
+        0x81 | 0x82 => {
+            let transport = match frame.body[0] {
+                1 => ChartTransport::Uart,
+                2 => ChartTransport::Ble,
+                3 => ChartTransport::Tcp,
+                _ => return Err(invalid()),
+            };
+            let paused = match frame.body[1] {
+                0 => false,
+                1 => true,
+                _ => return Err(invalid()),
+            };
+            let revision = u64::from_le_bytes(frame.body[2..].try_into().unwrap());
+            let state = ChartState {
+                transport,
+                paused,
+                revision,
+            };
+            if frame.kind == 0x81 {
+                ReplyBody::ChartSummary(state)
+            } else if state.paused {
+                ReplyBody::ChartPaused(state)
+            } else {
+                return Err(invalid());
+            }
+        }
+        0x83 => ReplyBody::Refused(match frame.body[0] {
+            1 => Refusal::Unauthorized,
+            2 => Refusal::Stale,
+            3 => Refusal::Cancelled,
+            4 => Refusal::Busy,
+            _ => return Err(invalid()),
+        }),
+        _ => return Err(invalid()),
+    };
+    Ok(Some(Reply { id: frame.id, body }))
+}
+
+pub fn write_reply(out: &mut impl Write, reply: Reply) -> io::Result<()> {
+    match reply.body {
+        ReplyBody::ChartSummary(state) | ReplyBody::ChartPaused(state) => {
+            let is_pause = matches!(reply.body, ReplyBody::ChartPaused(_));
+            if is_pause && !state.paused {
+                return Err(invalid());
+            }
+            let mut body = [0; MAX_BODY];
+            body[0] = match state.transport {
+                ChartTransport::Uart => 1,
+                ChartTransport::Ble => 2,
+                ChartTransport::Tcp => 3,
+            };
+            body[1] = u8::from(state.paused);
+            body[2..].copy_from_slice(&state.revision.to_le_bytes());
+            write_frame(out, if is_pause { 0x82 } else { 0x81 }, reply.id, &body)
+        }
+        ReplyBody::Refused(reason) => write_frame(
+            out,
+            0x83,
+            reply.id,
+            &[match reason {
+                Refusal::Unauthorized => 1,
+                Refusal::Stale => 2,
+                Refusal::Cancelled => 3,
+                Refusal::Busy => 4,
+            }],
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_wire_v1_fragmentation_back_to_back_and_partial_eof() -> io::Result<()> {
+        struct Fragment<'a>(&'a [u8]);
+        impl Read for Fragment<'_> {
+            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                let limit = dst.len().min(1);
+                self.0.read(&mut dst[..limit])
+            }
+        }
+        let mut bytes = Vec::new();
+        let request = Request {
+            id: 23,
+            body: RequestBody::ChartPause {
+                expected_revision: 42,
+            },
+        };
+        write_request(&mut bytes, request)?;
+        assert_eq!(&bytes[..9], b"JM\x01\x02\x08\x17\x00\x00\x00");
+        for end in 1..bytes.len() {
+            assert_eq!(
+                read_request(&mut Fragment(&bytes[..end]))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        }
+        write_request(
+            &mut bytes,
+            Request {
+                id: 24,
+                body: RequestBody::ChartSummary,
+            },
+        )?;
+        let mut input = Fragment(&bytes);
+        assert_eq!(read_request(&mut input)?, Some(request));
+        assert_eq!(read_request(&mut input)?.unwrap().id, 24);
+        assert_eq!(read_request(&mut input)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_headers_are_rejected_without_consuming_body_or_next_frame() -> io::Result<()> {
+        let mut good = Vec::new();
+        write_request(
+            &mut good,
+            Request {
+                id: 1,
+                body: RequestBody::ChartSummary,
+            },
+        )?;
+        for (offset, value) in [(0, 0), (2, 0), (3, 0x81), (4, 255), (5, 0)] {
+            let mut bad = good.clone();
+            bad[offset] = value;
+            bad.extend_from_slice(&good);
+            let mut input = &bad[..];
+            assert_eq!(
+                read_request(&mut input).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            // Caller must close on error, not scan for another frame.
+            assert_eq!(input, &good);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reply_round_trip_validates_transport_bool_and_pause_postcondition() -> io::Result<()> {
+        let status = ChartState {
+            transport: ChartTransport::Ble,
+            paused: true,
+            revision: 99,
+        };
+        let reply = Reply {
+            id: 1,
+            body: ReplyBody::ChartPaused(status),
+        };
+        let mut bytes = Vec::new();
+        write_reply(&mut bytes, reply)?;
+        assert_eq!(read_reply(&mut &bytes[..])?, Some(reply));
+        for (offset, value) in [(HEADER, 4), (HEADER + 1, 2), (HEADER + 1, 0)] {
+            let mut invalid = bytes.clone();
+            invalid[offset] = value;
+            assert_eq!(
+                read_reply(&mut &invalid[..]).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        Ok(())
+    }
+}
