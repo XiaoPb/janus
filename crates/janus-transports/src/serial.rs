@@ -110,6 +110,10 @@ impl SerialConfig {
 #[cfg(windows)]
 #[path = "serial_windows_metadata.rs"]
 mod windows_metadata;
+#[cfg(all(windows, feature = "mcp-serial-identity"))]
+pub use windows_metadata::mcp_serial_identity::{
+    WindowsSerialIdentity, WindowsSerialIdentityError,
+};
 
 /// Enumerates serial ports on the host.
 pub fn list_serial_ports() -> Result<Vec<SerialPortInfo>, SerialError> {
@@ -164,6 +168,15 @@ pub struct SerialTransport {
 }
 
 impl SerialTransport {
+    /// Bind one locally chosen COM name to its present Windows interface.
+    /// Read-only opt-in identity preparation; this never opens a port.
+    #[cfg(all(windows, feature = "mcp-serial-identity"))]
+    pub fn observe_known_windows_port(
+        selected: &str,
+    ) -> Result<WindowsSerialIdentity, WindowsSerialIdentityError> {
+        WindowsSerialIdentity::capture(selected)
+    }
+
     pub fn new(config: SerialConfig) -> Self {
         let (event_sender, event_receiver) = mpsc::channel();
         Self {

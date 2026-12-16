@@ -123,3 +123,595 @@ pub(crate) fn present() -> HashMap<String, PortMetadata> {
     }
     result
 }
+
+#[cfg(feature = "mcp-serial-identity")]
+pub(super) mod mcp_serial_identity {
+    use super::*;
+    use std::{
+        ffi::c_void,
+        mem::{offset_of, size_of},
+        sync::atomic::{AtomicU64, Ordering},
+    };
+    use windows::{
+        Win32::{
+            Devices::{
+                DeviceAndDriverInstallation::{
+                    CM_NOTIFY_ACTION, CM_NOTIFY_EVENT_DATA, CM_NOTIFY_FILTER, CM_NOTIFY_FILTER_0,
+                    CM_NOTIFY_FILTER_0_0, CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE,
+                    CM_Register_Notification, CM_Unregister_Notification, CR_SUCCESS,
+                    DIGCF_DEVICEINTERFACE, HCMNOTIFICATION, SP_DEVICE_INTERFACE_DATA,
+                    SP_DEVICE_INTERFACE_DETAIL_DATA_W, SPINT_ACTIVE, SPINT_REMOVED,
+                    SetupDiEnumDeviceInterfaces, SetupDiGetDeviceInstanceIdW,
+                    SetupDiGetDeviceInterfaceDetailW, SetupDiGetDeviceInterfacePropertyW,
+                },
+                Properties::{DEVPROP_TYPE_STRING, DEVPROPTYPE},
+                SerialCommunication::DEVPKEY_DeviceInterface_Serial_PortName,
+            },
+            Foundation::{
+                ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_KEY_DOES_NOT_EXIST,
+                ERROR_NO_MORE_ITEMS, ERROR_NOT_FOUND, SPAPI_E_KEY_DOES_NOT_EXIST,
+            },
+        },
+        core::{GUID, HRESULT},
+    };
+
+    // Microsoft: GUID_DEVINTERFACE_COMPORT is the device-interface class,
+    // not the Ports setup class. SetupDiGetDeviceInterfaceDetailW returns the
+    // opaque path attached to the same SP_DEVINFO_DATA (never a DOS alias).
+    // https://learn.microsoft.com/windows-hardware/drivers/install/guid-devinterface-comport
+    // https://learn.microsoft.com/windows/win32/api/setupapi/nf-setupapi-setupdigetdeviceinterfacedetailw
+    const COM_INTERFACE: GUID = GUID::from_u128(0x86e0d1e0_8089_11d0_9ce4_08003e301f73);
+    const MAX_ROWS: u32 = 512;
+    const MAX_DETAIL_BYTES: usize = 8192;
+    const MAX_TEXT_WORDS: usize = 512;
+    static PNP_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+    #[non_exhaustive]
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+    pub enum WindowsSerialIdentityError {
+        #[error("not a canonical COM selection")]
+        InvalidSelection,
+        #[error("no matching present serial interface")]
+        Missing,
+        #[error("serial interface association is ambiguous")]
+        Ambiguous,
+        #[error("serial interface metadata unavailable")]
+        Unavailable,
+        #[error("serial interface observation is stale")]
+        Stale,
+    }
+
+    use WindowsSerialIdentityError::{Ambiguous, InvalidSelection, Missing, Stale, Unavailable};
+    type Result<T> = std::result::Result<T, WindowsSerialIdentityError>;
+
+    #[derive(Clone)]
+    struct Interface {
+        registry_port: Option<String>,
+        interface_port: Option<String>,
+        path: Vec<u16>,
+        instance: Vec<u16>,
+    }
+
+    #[derive(PartialEq, Eq)]
+    struct Identity {
+        port: String,
+        path: Vec<u16>,
+        instance: Vec<u16>,
+    }
+
+    struct Snapshot {
+        identity: Identity,
+        epoch: u64,
+    }
+
+    trait Provider {
+        fn epoch(&self) -> u64;
+        fn scan(&self) -> Result<Vec<Interface>>;
+    }
+
+    fn canonical_com(name: &str) -> Option<String> {
+        // No trim, DOS prefix, leading zero, colon, path, or Unicode aliases.
+        if !(4..=13).contains(&name.len()) || !name.is_ascii() {
+            return None;
+        }
+        let (prefix, digits) = name.split_at(3);
+        if !prefix.eq_ignore_ascii_case("COM")
+            || digits.starts_with('0')
+            || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        digits.parse::<u32>().ok()?;
+        Some(name.to_ascii_uppercase())
+    }
+
+    fn observe(provider: &impl Provider, selected: &str) -> Result<Snapshot> {
+        let port = canonical_com(selected).ok_or(InvalidSelection)?;
+        let epoch = provider.epoch();
+        if epoch == u64::MAX {
+            return Err(Stale);
+        }
+        let rows = provider.scan()?;
+        if epoch != provider.epoch() {
+            return Err(Stale);
+        }
+        let mut found = None;
+        for row in rows {
+            let registry = row.registry_port.as_deref().and_then(canonical_com);
+            let published = row.interface_port.as_deref().and_then(canonical_com);
+            let registry_matches = registry.as_ref() == Some(&port);
+            let interface_matches = published.as_ref() == Some(&port);
+            if registry_matches || interface_matches {
+                // Device-interface publication may omit this newer property.
+                // When supplied, it must agree with the same devnode's COM.
+                if found.is_some()
+                    || !registry_matches
+                    || (row.interface_port.is_some() && !interface_matches)
+                {
+                    return Err(Ambiguous);
+                }
+                found = Some(Identity {
+                    port: port.clone(),
+                    path: row.path,
+                    instance: row.instance,
+                });
+            }
+        }
+        let identity = found.ok_or(Missing)?;
+        if epoch != provider.epoch() {
+            return Err(Stale);
+        }
+        Ok(Snapshot { identity, epoch })
+    }
+
+    impl Snapshot {
+        fn current(&self, provider: &impl Provider) -> bool {
+            provider.epoch() == self.epoch
+                && observe(provider, &self.identity.port)
+                    .is_ok_and(|seen| self.epoch == seen.epoch && self.identity == seen.identity)
+        }
+    }
+
+    /// Opaque local proof of one present OS interface, not a hardware serial
+    /// number guarantee. Never send its fields to an external client. The
+    /// guard conservatively invalidates any COM interface notification.
+    pub struct WindowsSerialIdentity {
+        snapshot: Snapshot,
+        _notification: Notification,
+    }
+
+    impl WindowsSerialIdentity {
+        pub(in crate::serial) fn capture(selected: &str) -> Result<Self> {
+            if canonical_com(selected).is_none() {
+                return Err(InvalidSelection);
+            }
+            // Register before observing the current list, per CfgMgr guidance.
+            // https://learn.microsoft.com/windows/win32/api/cfgmgr32/nf-cfgmgr32-cm_register_notification
+            let notification = Notification::register()?;
+            let snapshot = observe(&NativeProvider, selected)?;
+            Ok(Self {
+                snapshot,
+                _notification: notification,
+            })
+        }
+
+        pub fn is_current(&self) -> bool {
+            self.snapshot.current(&NativeProvider)
+        }
+    }
+
+    struct Notification(HCMNOTIFICATION);
+
+    impl Notification {
+        fn register() -> Result<Self> {
+            let filter = CM_NOTIFY_FILTER {
+                cbSize: size_of::<CM_NOTIFY_FILTER>() as u32,
+                FilterType: CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE,
+                u: CM_NOTIFY_FILTER_0 {
+                    DeviceInterface: CM_NOTIFY_FILTER_0_0 {
+                        ClassGuid: COM_INTERFACE,
+                    },
+                },
+                ..Default::default()
+            };
+            let mut handle = HCMNOTIFICATION::default();
+            // SAFETY: fully initialized filter, no caller context, static
+            // callback and a valid writable notification output.
+            let status =
+                unsafe { CM_Register_Notification(&filter, None, Some(notified), &mut handle) };
+            if status != CR_SUCCESS || handle.0.is_null() {
+                return Err(Unavailable);
+            }
+            Ok(Self(handle))
+        }
+    }
+
+    impl Drop for Notification {
+        fn drop(&mut self) {
+            // SAFETY: this guard owns exactly one CfgMgr registration; never
+            // unregister from its callback. Static context cannot dangle.
+            if unsafe { CM_Unregister_Notification(self.0) } != CR_SUCCESS {
+                PNP_EPOCH.store(u64::MAX, Ordering::Release);
+            }
+        }
+    }
+
+    unsafe extern "system" fn notified(
+        _: HCMNOTIFICATION,
+        _: *const c_void,
+        _: CM_NOTIFY_ACTION,
+        _: *const CM_NOTIFY_EVENT_DATA,
+        _: u32,
+    ) -> u32 {
+        let _ = PNP_EPOCH.try_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
+            epoch.checked_add(1)
+        });
+        ERROR_SUCCESS.0
+    }
+
+    struct NativeProvider;
+
+    impl Provider for NativeProvider {
+        fn epoch(&self) -> u64 {
+            PNP_EPOCH.load(Ordering::Acquire)
+        }
+
+        fn scan(&self) -> Result<Vec<Interface>> {
+            // SAFETY: null enumerator/owner, address of static COM class GUID.
+            let devs = unsafe {
+                SetupDiGetClassDevsW(
+                    Some(&COM_INTERFACE),
+                    PCWSTR::null(),
+                    None,
+                    DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+                )
+            }
+            .map(Devices)
+            .map_err(|_| Unavailable)?;
+            let mut rows = Vec::new();
+            for index in 0..=MAX_ROWS {
+                let mut interface = SP_DEVICE_INTERFACE_DATA {
+                    cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+                    ..Default::default()
+                };
+                // SAFETY: live devinfo handle, matching class and valid output.
+                match unsafe {
+                    SetupDiEnumDeviceInterfaces(devs.0, None, &COM_INTERFACE, index, &mut interface)
+                } {
+                    Ok(()) if index < MAX_ROWS => {}
+                    Err(error) if error.code() == ERROR_NO_MORE_ITEMS.to_hresult() => {
+                        return Ok(rows);
+                    }
+                    _ => return Err(Unavailable),
+                }
+                if interface.InterfaceClassGuid != COM_INTERFACE
+                    || interface.Flags & SPINT_ACTIVE == 0
+                    || interface.Flags & SPINT_REMOVED != 0
+                {
+                    return Err(Unavailable);
+                }
+                let (path, device) = detail(devs.0, &interface)?;
+                rows.push(Interface {
+                    registry_port: registry_claim(devs.0, &device)?,
+                    interface_port: interface_claim(devs.0, &interface)?,
+                    path,
+                    instance: instance(devs.0, &device)?,
+                });
+            }
+            Err(Unavailable)
+        }
+    }
+
+    fn detail(
+        devs: HDEVINFO,
+        interface: &SP_DEVICE_INTERFACE_DATA,
+    ) -> Result<(Vec<u16>, SP_DEVINFO_DATA)> {
+        type Detail = SP_DEVICE_INTERFACE_DETAIL_DATA_W;
+        let offset = offset_of!(Detail, DevicePath);
+        let mut size = 0;
+        // SAFETY: per SetupAPI's size query, null detail buffer, zero length,
+        // valid interface and writable required-size out pointer.
+        let query = unsafe {
+            SetupDiGetDeviceInterfaceDetailW(devs, interface, None, 0, Some(&mut size), None)
+        };
+        if !matches!(query, Err(error) if error.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult())
+            || !(size_of::<Detail>().max(offset + size_of::<u16>())..=MAX_DETAIL_BYTES)
+                .contains(&(size as usize))
+            || !size.is_multiple_of(2)
+        {
+            return Err(Unavailable);
+        }
+        // Allocate zeroed, aligned backing including the variable UTF-16 tail.
+        // The binding's C layout gives the x86/x64 native cbSize respectively.
+        let mut data = vec![0u64; (size as usize).div_ceil(size_of::<u64>())];
+        let buffer = data.as_mut_ptr().cast::<Detail>();
+        // SAFETY: valid aligned allocation of checked size, write only cbSize.
+        unsafe {
+            std::ptr::addr_of_mut!((*buffer).cbSize).write_unaligned(size_of::<Detail>() as u32)
+        };
+        let mut device = SP_DEVINFO_DATA {
+            cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
+            ..Default::default()
+        };
+        let mut returned = 0;
+        // SAFETY: detail and devinfo outputs stay live for the synchronous call.
+        unsafe {
+            SetupDiGetDeviceInterfaceDetailW(
+                devs,
+                interface,
+                Some(buffer),
+                size,
+                Some(&mut returned),
+                Some(&mut device),
+            )
+        }
+        .map_err(|_| Unavailable)?;
+        if returned != size {
+            return Err(Unavailable);
+        }
+        // SAFETY: the UTF-16 tail lies within the zeroed allocation, aligned
+        // to u16 at the C field offset, and contains exactly the stated range.
+        let words = unsafe {
+            std::slice::from_raw_parts(
+                data.as_ptr().cast::<u8>().add(offset).cast::<u16>(),
+                (size as usize - offset) / 2,
+            )
+        };
+        Ok((checked_text(words)?.to_vec(), device))
+    }
+
+    fn instance(devs: HDEVINFO, device: &SP_DEVINFO_DATA) -> Result<Vec<u16>> {
+        let mut words = [0u16; MAX_TEXT_WORDS];
+        let mut used = 0;
+        // SAFETY: this devinfo entry came from the same live SetupAPI set.
+        unsafe { SetupDiGetDeviceInstanceIdW(devs, device, Some(&mut words), Some(&mut used)) }
+            .map_err(|_| Unavailable)?;
+        Ok(checked_text(words.get(..used as usize).ok_or(Unavailable)?)?.to_vec())
+    }
+
+    fn absent(error: HRESULT) -> bool {
+        error == ERROR_FILE_NOT_FOUND.to_hresult()
+            || error == ERROR_NOT_FOUND.to_hresult()
+            || error == ERROR_KEY_DOES_NOT_EXIST.to_hresult()
+            || error == SPAPI_E_KEY_DOES_NOT_EXIST
+    }
+
+    fn registry_claim(devs: HDEVINFO, device: &SP_DEVINFO_DATA) -> Result<Option<String>> {
+        // SAFETY: read-only key from same associated devnode; owned closes it.
+        let handle = match unsafe {
+            SetupDiOpenDevRegKey(
+                devs,
+                device,
+                DICS_FLAG_GLOBAL.0,
+                0,
+                DIREG_DEV,
+                KEY_QUERY_VALUE.0,
+            )
+        } {
+            Ok(key) => unsafe { Owned::new(key) },
+            Err(error) if absent(error.code()) => return Ok(None),
+            Err(_) => return Err(Unavailable),
+        };
+        let mut words = [0u16; MAX_TEXT_WORDS];
+        let mut bytes = size_of::<[u16; MAX_TEXT_WORDS]>() as u32;
+        // SAFETY: buffer exactly matches byte count; RRF limits to REG_SZ.
+        let e = unsafe {
+            RegGetValueW(
+                *handle,
+                PCWSTR::null(),
+                w!("PortName"),
+                RRF_RT_REG_SZ,
+                None,
+                Some(words.as_mut_ptr().cast()),
+                Some(&mut bytes),
+            )
+        };
+        if e == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if e != ERROR_SUCCESS || !bytes.is_multiple_of(2) {
+            return Err(Unavailable);
+        }
+        let words = words.get(..bytes as usize / 2).ok_or(Unavailable)?;
+        Ok(Some(String::from_utf16_lossy(checked_text(words)?)))
+    }
+
+    fn interface_claim(
+        devs: HDEVINFO,
+        interface: &SP_DEVICE_INTERFACE_DATA,
+    ) -> Result<Option<String>> {
+        let mut bytes = [0u8; MAX_TEXT_WORDS * 2];
+        let mut used = 0;
+        let mut kind = DEVPROPTYPE::default();
+        // SAFETY: matching SetupAPI interface and property key; valid outputs.
+        match unsafe {
+            SetupDiGetDeviceInterfacePropertyW(
+                devs,
+                interface,
+                &DEVPKEY_DeviceInterface_Serial_PortName,
+                &mut kind,
+                Some(&mut bytes),
+                Some(&mut used),
+                0,
+            )
+        } {
+            Ok(()) if kind == DEVPROP_TYPE_STRING && used.is_multiple_of(2) => {}
+            Err(error) if absent(error.code()) => return Ok(None),
+            _ => return Err(Unavailable),
+        }
+        let mut words = [0u16; MAX_TEXT_WORDS];
+        let used = used as usize;
+        let bytes = bytes.get(..used).ok_or(Unavailable)?;
+        for (word, [a, b]) in words.iter_mut().zip(bytes.as_chunks::<2>().0) {
+            *word = u16::from_le_bytes([*a, *b]);
+        }
+        Ok(Some(String::from_utf16_lossy(checked_text(
+            &words[..used / 2],
+        )?)))
+    }
+
+    fn checked_text(words: &[u16]) -> Result<&[u16]> {
+        let end = words
+            .iter()
+            .position(|&word| word == 0)
+            .ok_or(Unavailable)?;
+        let prefix = &words[..end];
+        if prefix.is_empty()
+            || words[end..].iter().any(|&word| word != 0)
+            || char::decode_utf16(prefix.iter().copied())
+                .any(|ch| ch.is_err() || ch.is_ok_and(char::is_control))
+        {
+            return Err(Unavailable);
+        }
+        Ok(prefix)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::cell::Cell;
+
+        struct Fake {
+            before: u64,
+            after: u64,
+            scanned: Cell<bool>,
+            rows: Result<Vec<Interface>>,
+        }
+
+        impl Provider for Fake {
+            fn epoch(&self) -> u64 {
+                if self.scanned.get() {
+                    self.after
+                } else {
+                    self.before
+                }
+            }
+
+            fn scan(&self) -> Result<Vec<Interface>> {
+                self.scanned.set(true);
+                self.rows.clone()
+            }
+        }
+
+        fn fake(rows: Vec<Interface>) -> Fake {
+            Fake {
+                before: 8,
+                after: 8,
+                scanned: Cell::new(false),
+                rows: Ok(rows),
+            }
+        }
+
+        fn row(port: Option<&str>, interface_port: Option<&str>, identity: &str) -> Interface {
+            Interface {
+                registry_port: port.map(str::to_owned),
+                interface_port: interface_port.map(str::to_owned),
+                path: format!("interface-{identity}").encode_utf16().collect(),
+                instance: format!("instance-{identity}").encode_utf16().collect(),
+            }
+        }
+
+        #[test]
+        fn mcp_serial_identity_fake_only_selects_the_exact_known_com() {
+            let provider = fake(vec![
+                row(Some("COM30"), None, "ignored"),
+                row(Some("COM3"), Some("Com3"), "wanted"),
+            ]);
+            let selected = observe(&provider, "com3").unwrap();
+            assert_eq!(
+                selected.identity.instance,
+                "instance-wanted".encode_utf16().collect::<Vec<_>>()
+            );
+            for invalid in [
+                "",
+                "COM0",
+                "COM03",
+                "COM-3",
+                "COM3 ",
+                "COM4294967296",
+                "tty3",
+                "COM3:",
+            ] {
+                let never = fake(Vec::new());
+                assert!(matches!(
+                    observe(&never, invalid),
+                    Err(WindowsSerialIdentityError::InvalidSelection)
+                ));
+                assert!(!never.scanned.get());
+            }
+        }
+
+        #[test]
+        fn mcp_serial_identity_fake_rejects_duplicates_conflicts_and_partial_scans() {
+            let actual = row(Some("COM9"), None, "one");
+            assert!(matches!(
+                observe(&fake(vec![actual.clone(), actual.clone()]), "COM9"),
+                Err(WindowsSerialIdentityError::Ambiguous)
+            ));
+            assert!(matches!(
+                observe(
+                    &fake(vec![row(Some("COM9"), Some("COM10"), "conflict")]),
+                    "COM9"
+                ),
+                Err(WindowsSerialIdentityError::Ambiguous)
+            ));
+            assert!(matches!(
+                observe(&fake(vec![row(None, Some("COM9"), "unproven")]), "COM9"),
+                Err(WindowsSerialIdentityError::Ambiguous)
+            ));
+            let partial = Fake {
+                rows: Err(WindowsSerialIdentityError::Unavailable),
+                ..fake(vec![actual])
+            };
+            assert!(matches!(
+                observe(&partial, "COM9"),
+                Err(WindowsSerialIdentityError::Unavailable)
+            ));
+        }
+
+        #[test]
+        fn mcp_serial_identity_fake_validates_bounded_kernel_text_and_epoch_exhaustion() {
+            assert_eq!(checked_text(&[65, 0, 0]).unwrap(), &[65]);
+            for malformed in [
+                &[][..],
+                &[0],
+                &[65],
+                &[65, 0, 66, 0],
+                &[0xd800, 0],
+                &[10, 0],
+            ] {
+                assert!(matches!(checked_text(malformed), Err(Unavailable)));
+            }
+            let exhausted = Fake {
+                before: u64::MAX,
+                after: u64::MAX,
+                ..fake(vec![row(Some("COM9"), None, "ignored")])
+            };
+            assert!(matches!(observe(&exhausted, "COM9"), Err(Stale)));
+            assert!(!exhausted.scanned.get());
+        }
+
+        #[test]
+        fn mcp_serial_identity_fake_rejects_replacement_and_notification_aba() {
+            let original = row(Some("COM9"), None, "before");
+            let old = observe(&fake(vec![original.clone()]), "COM9").unwrap();
+            assert!(old.current(&fake(vec![original.clone()])));
+            assert!(!old.current(&fake(vec![row(Some("COM9"), None, "replacement")])));
+            assert!(!old.current(&fake(vec![row(Some("COM10"), None, "before")])));
+            let raced = Fake {
+                after: 9,
+                ..fake(vec![original.clone()])
+            };
+            assert!(matches!(
+                observe(&raced, "COM9"),
+                Err(WindowsSerialIdentityError::Stale)
+            ));
+            let aba = Fake {
+                before: 10,
+                after: 10,
+                ..fake(vec![original])
+            };
+            assert!(!old.current(&aba));
+        }
+    }
+}

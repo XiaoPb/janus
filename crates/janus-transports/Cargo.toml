@@ -26,3 +26,4 @@ windows = { version = "=0.62.2", features = ["Win32_Devices_DeviceAndDriverInsta
 
 [features]
 ble-native = ["dep:bluest"]
+mcp-serial-identity = ["windows/Win32_Devices_Properties", "windows/Win32_Devices_SerialCommunication"]
