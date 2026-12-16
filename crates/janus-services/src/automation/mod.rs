@@ -84,6 +84,15 @@ struct Run {
     last_sent: Option<Instant>,
     binding: Option<crate::StreamBinding>,
 }
+/// Given an elapsed slot, return the next original-grid deadline and how far
+/// into the latest slot we are. Constant work after arbitrarily long stalls.
+fn timer_slot(due: Instant, now: Instant, every: Duration) -> (Instant, Duration) {
+    let remainder = now.duration_since(due).as_nanos() % every.as_nanos();
+    // Remainder is bounded by the validated timer period (at most 60s).
+    let late = Duration::from_nanos(remainder as u64);
+    (now + (every - late), late)
+}
+
 impl Manager {
     pub(crate) fn disconnected(&mut self, id: crate::DeviceId) {
         self.runs.retain(|key, _| key.session_id != id);
@@ -135,7 +144,10 @@ impl Manager {
                         match &mut r.plan {
                             Plan::Once => r.finish(Completed),
                             Plan::Timer { every, count } => {
-                                r.due = packet.timestamp + *every;
+                                if r.snap.state == Running && packet.timestamp >= r.due {
+                                    // Skip elapsed active slots, not the frozen paused schedule.
+                                    r.due = timer_slot(r.due, packet.timestamp, *every).0;
+                                }
                                 if *count == Some(r.snap.written) {
                                     r.finish(Completed)
                                 }
@@ -243,6 +255,14 @@ impl Run {
         if self.snap.state != Running || now < self.due {
             return Ok(false);
         }
+        if let Plan::Timer { every, .. } = self.plan {
+            let (next, late) = timer_slot(self.due, now, every);
+            self.due = next;
+            // Within the first half of a slot, tolerate scheduler jitter. In
+            // its second half, skip instead of crowding the next scheduled send.
+            // Each wake can submit at most one packet; no missed slot is replayed.
+            return Ok(late < every / 2);
+        }
         let min = if matches!(self.plan, Plan::Reply(_)) {
             100
         } else {
@@ -256,7 +276,8 @@ impl Run {
         }
         match &mut self.plan {
             Plan::Finished => Ok(false),
-            Plan::Once | Plan::Timer { .. } => Ok(true),
+            Plan::Once => Ok(true),
+            Plan::Timer { .. } => unreachable!("timer handled above"),
             Plan::External(b) => match b.poll()? {
                 external::Next::Done => {
                     self.finish(Completed);
@@ -402,7 +423,7 @@ impl AppService {
         immediate: bool,
         now: Instant,
     ) -> Result<RunId, String> {
-        if !(Duration::from_millis(100)..=Duration::from_secs(60)).contains(&every)
+        if !(Duration::from_millis(10)..=Duration::from_secs(60)).contains(&every)
             || count == Some(0)
             || request.payload.is_empty()
             || request.payload.len() > WINDOW
@@ -690,5 +711,232 @@ impl Responder {
             .map_or(0, |(_, _, n)| *n);
         self.last = Some((now, msg.clone(), count));
         Some(msg)
+    }
+}
+
+#[cfg(test)]
+mod periodic_tests {
+    use super::*;
+
+    fn at(start: Instant, ms: u64) -> Instant {
+        start + Duration::from_millis(ms)
+    }
+
+    fn run(start: Instant, ms: u64) -> Run {
+        let every = Duration::from_millis(ms);
+        Run {
+            snap: AutomationSnapshot {
+                id: 1,
+                state: Running,
+                submitted: 0,
+                written: 0,
+                matched: 0,
+                step: 0,
+                started_at: start,
+                error: None,
+                pending: None,
+            },
+            request: SendRequest::bytes([1]),
+            rx: None,
+            plan: Plan::Timer { every, count: None },
+            due: start + every,
+            paused: None,
+            owner: None,
+            sequence: None,
+            watermark: start,
+            inbox: VecDeque::new(),
+            expect_until: None,
+            last_sent: None,
+            binding: None,
+        }
+    }
+
+    fn tx(timestamp: Instant, id: u64) -> TransportEvent {
+        TransportEvent::Data {
+            packet: Packet {
+                timestamp,
+                direction: Direction::Tx,
+                route: Route::Default,
+                boundary: Boundary::Stream,
+                payload: Arc::from([1]),
+                retain: false,
+                mqtt_qos: None,
+            },
+            request_id: Some(id),
+        }
+    }
+
+    #[test]
+    fn timer_completion_jitter_does_not_shift_phase() {
+        let start = Instant::now();
+        let key = SessionKey {
+            session_id: 4,
+            epoch: 1,
+        };
+        let mut manager = Manager::default();
+        let mut r = run(start, 100);
+        assert!(r.poll(at(start, 100)).unwrap());
+        // Emulate successful admission and a matching delayed TX from the real observer.
+        r.snap.pending = Some((7, at(start, 1000)));
+        r.last_sent = Some(at(start, 100));
+        manager.runs.insert(key, r);
+        manager.observe(key, 1, &tx(at(start, 104), 7));
+        let r = manager.runs.get_mut(&key).unwrap();
+        assert!(!r.poll(at(start, 199)).unwrap());
+        assert!(r.poll(at(start, 200)).unwrap());
+    }
+
+    #[test]
+    fn timer_minimum_is_ten_and_not_inherited_from_other_plans() {
+        let start = Instant::now();
+        let key = SessionKey {
+            session_id: 4,
+            epoch: 1,
+        };
+        let mut app = AppService::new();
+        let start_timer = |app: &mut AppService, ms| {
+            app.automation_start(
+                key,
+                SendRequest::bytes([1]),
+                Duration::from_millis(ms),
+                None,
+                false,
+                start,
+            )
+            .unwrap_err()
+        };
+        assert_eq!(start_timer(&mut app, 9), "invalid timer");
+        // No open session; a valid interval must reach session admission.
+        assert_eq!(start_timer(&mut app, 10), "session closed or busy");
+        let mut r = run(start, 10);
+        r.last_sent = Some(start);
+        assert!(r.poll(at(start, 10)).unwrap());
+        r.plan = Plan::Once;
+        assert!(!r.poll(at(start, 10)).unwrap());
+    }
+
+    #[test]
+    fn timer_tolerates_small_jitter_but_skips_half_slot_and_long_stalls() {
+        let start = Instant::now();
+        let mut ordinary = run(start, 100);
+        assert!(ordinary.poll(at(start, 101)).unwrap());
+        assert_eq!(ordinary.due, at(start, 200));
+        assert!(ordinary.poll(at(start, 201)).unwrap());
+        assert_eq!(ordinary.due, at(start, 300));
+
+        let mut late = run(start, 100);
+        assert!(!late.poll(at(start, 150)).unwrap());
+        assert_eq!(late.due, at(start, 200));
+        assert!(!late.poll(at(start, 199)).unwrap());
+        assert!(late.poll(at(start, 4001)).unwrap());
+        assert!(!late.poll(at(start, 4001)).unwrap());
+        assert_eq!(late.due, at(start, 4100));
+
+        let mut near_next = run(start, 100);
+        assert!(!near_next.poll(at(start, 199)).unwrap());
+        assert!(near_next.poll(at(start, 200)).unwrap());
+    }
+
+    #[test]
+    fn timer_ignores_foreign_ack_skips_while_pending_and_cannot_rearm_after_stop() {
+        let start = Instant::now();
+        let key = SessionKey {
+            session_id: 4,
+            epoch: 2,
+        };
+        let old = SessionKey { epoch: 1, ..key };
+        let mut r = run(start, 100);
+        assert!(r.poll(at(start, 100)).unwrap());
+        r.snap.pending = Some((7, at(start, 1000)));
+        assert!(!r.poll(at(start, 350)).unwrap());
+        assert_eq!(r.due, at(start, 200));
+        let mut manager = Manager::default();
+        manager.runs.insert(key, r);
+        manager.observe(old, 1, &tx(at(start, 351), 7));
+        manager.observe(key, 1, &tx(at(start, 352), 6));
+        assert_eq!(manager.runs[&key].snap.written, 0);
+        manager.observe(key, 2, &tx(at(start, 353), 7));
+        let r = manager.runs.get_mut(&key).unwrap();
+        assert_eq!(r.snap.written, 1);
+        assert_eq!(r.due, at(start, 400));
+        assert!(!r.poll(at(start, 354)).unwrap());
+        assert!(r.poll(at(start, 400)).unwrap());
+        r.snap.pending = Some((8, at(start, 1000)));
+        r.snap.state = Stopping;
+        manager.observe(key, 3, &tx(at(start, 410), 8));
+        manager.observe(key, 4, &tx(at(start, 411), 8));
+        let r = manager.runs.get_mut(&key).unwrap();
+        assert_eq!(r.snap.state, Stopped);
+        assert_eq!(r.snap.written, 2);
+        assert!(!r.poll(at(start, 900)).unwrap());
+    }
+
+    #[test]
+    fn timer_ack_at_write_deadline_fails_without_rearming() {
+        let start = Instant::now();
+        let key = SessionKey {
+            session_id: 4,
+            epoch: 2,
+        };
+        let mut r = run(start, 10);
+        assert!(r.poll(at(start, 10)).unwrap());
+        r.snap.pending = Some((7, at(start, 100)));
+        let mut manager = Manager::default();
+        manager.runs.insert(key, r);
+        manager.observe(key, 1, &tx(at(start, 100), 7));
+        let r = manager.runs.get_mut(&key).unwrap();
+        assert_eq!(r.snap.state, Failed);
+        assert_eq!(r.snap.written, 0);
+        assert!(!r.poll(at(start, 200)).unwrap());
+    }
+
+    #[test]
+    fn timer_ack_during_pause_preserves_remaining_delay_until_resume() {
+        for ack in [150, 200, 260] {
+            let start = Instant::now();
+            let key = SessionKey {
+                session_id: 4,
+                epoch: 1,
+            };
+            let mut app = AppService::new();
+            let mut r = run(start, 100);
+            assert!(r.poll(at(start, 100)).unwrap());
+            r.snap.pending = Some((7, at(start, 1000)));
+            app.automation.runs.insert(key, r);
+            assert!(app.automation_pause(key, 1, at(start, 110)));
+            app.automation.observe(key, 1, &tx(at(start, ack), 7));
+            assert_eq!(app.automation.runs[&key].snap.written, 1);
+            assert!(app.automation_resume(key, 1, at(start, 300)));
+            let r = app.automation.runs.get_mut(&key).unwrap();
+            assert_eq!(r.due, at(start, 390), "ACK at {ack}ms");
+            assert!(!r.poll(at(start, 389)).unwrap());
+            assert!(r.poll(at(start, 390)).unwrap());
+        }
+    }
+
+    #[test]
+    fn paused_timer_can_complete_final_write_or_fail_at_write_deadline() {
+        for (ack, expected, written) in [(200, Completed, 1), (1000, Failed, 0)] {
+            let start = Instant::now();
+            let key = SessionKey {
+                session_id: 4,
+                epoch: 1,
+            };
+            let mut app = AppService::new();
+            let mut r = run(start, 100);
+            r.plan = Plan::Timer {
+                every: Duration::from_millis(100),
+                count: Some(1),
+            };
+            assert!(r.poll(at(start, 100)).unwrap());
+            r.snap.pending = Some((7, at(start, 1000)));
+            app.automation.runs.insert(key, r);
+            assert!(app.automation_pause(key, 1, at(start, 110)));
+            app.automation.observe(key, 1, &tx(at(start, ack), 7));
+            assert!(!app.automation_resume(key, 1, at(start, 1100)));
+            let r = app.automation.runs.get_mut(&key).unwrap();
+            assert_eq!((r.snap.state, r.snap.written), (expected, written));
+            assert!(!r.poll(at(start, 1100)).unwrap());
+        }
     }
 }
