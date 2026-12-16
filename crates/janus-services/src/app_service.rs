@@ -779,6 +779,11 @@ impl AppService {
         key: crate::SessionKey,
         request: crate::SendRequest,
     ) -> Result<crate::RequestId, Error> {
+        self.ensure_manual_send(key)?;
+        self.devices.send_request(key, request)
+    }
+
+    fn ensure_manual_send(&mut self, key: crate::SessionKey) -> Result<(), Error> {
         if self.automation.exclusive(key) {
             return Err(Error::Operation("automation busy".into()));
         }
@@ -788,7 +793,7 @@ impl AppService {
         {
             stream.history.transactions.before_external()?;
         }
-        self.devices.send_request(key, request)
+        Ok(())
     }
 
     pub fn execute(
@@ -797,12 +802,16 @@ impl AppService {
         control: crate::Control,
     ) -> Result<crate::RequestId, Error> {
         match &control {
-            crate::Control::Subscribe(filter) => {
+            crate::Control::Subscribe(filter) | crate::Control::MqttSubscribe(filter, _) => {
                 self.mqtt_views.validate(key, filter)?;
                 let filter = filter.clone();
                 let id = self.devices.execute(key, control)?;
                 self.mqtt_views.pending(key, id, filter);
                 Ok(id)
+            }
+            crate::Control::MqttPublish(_, _) => {
+                self.ensure_manual_send(key)?;
+                self.devices.execute(key, control)
             }
             crate::Control::Unsubscribe(filter) => {
                 let filter = self.mqtt_views.validate_remove(key, filter)?;

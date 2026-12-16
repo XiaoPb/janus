@@ -498,6 +498,7 @@ mod tests {
                 timestamp,
                 boundary: janus_services::Boundary::Stream,
                 payload: b"ok".to_vec().into(),
+                mqtt_qos: None,
                 retain: false,
             },
             request_id: Some(id),

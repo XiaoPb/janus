@@ -581,6 +581,7 @@ mod tests {
             boundary: crate::Boundary::Message,
             payload: vec![42; MQTT_LIMIT - 3].into(),
             retain: false,
+            mqtt_qos: None,
         };
         for _ in 0..MQTT_BUDGET / MQTT_LIMIT {
             recorder.offer_message(&msg);

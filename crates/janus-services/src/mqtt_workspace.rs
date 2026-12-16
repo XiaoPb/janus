@@ -1,3 +1,4 @@
+use crate::mqtt::MqttQos;
 use crate::{AppService, Direction, Error, Route, SessionKey, TransportEvent};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -16,11 +17,13 @@ pub struct MqttMessage {
     pub direction: Direction,
     pub topic: String,
     pub retain: bool,
+    pub mqtt_qos: Option<MqttQos>,
     pub payload: Arc<[u8]>,
 }
 #[derive(Clone, Debug, Default)]
 pub struct MqttSnapshot {
     pub subscriptions: Vec<String>,
+    pub granted_qos: BTreeMap<String, MqttQos>,
     pub pending: Vec<String>,
     pub pending_unsubscribes: Vec<String>,
     pub messages: Vec<Arc<MqttMessage>>,
@@ -38,7 +41,8 @@ pub(crate) struct Views {
 #[derive(Default)]
 struct View {
     connack: Option<janus_transports::mqtt::MqttConnAck>,
-    subscriptions: BTreeSet<Arc<str>>,
+    subscriptions: BTreeMap<Arc<str>, Option<MqttQos>>,
+    pending_grants: BTreeMap<u64, MqttQos>,
     pending_removals: BTreeMap<u64, Arc<str>>,
     pending: BTreeMap<u64, String>,
     messages: VecDeque<(u64, Arc<MqttMessage>)>,
@@ -71,7 +75,12 @@ impl View {
     fn snapshot(&self, after: u64) -> MqttSnapshot {
         let first = self.messages.partition_point(|(_, m)| m.sequence <= after);
         MqttSnapshot {
-            subscriptions: self.subscriptions.iter().map(|f| f.to_string()).collect(),
+            subscriptions: self.subscriptions.keys().map(|f| f.to_string()).collect(),
+            granted_qos: self
+                .subscriptions
+                .iter()
+                .filter_map(|(f, qos)| Some((f.to_string(), (*qos)?)))
+                .collect(),
             pending_unsubscribes: self
                 .pending_removals
                 .values()
@@ -99,13 +108,13 @@ impl Views {
                 .pending
                 .values()
                 .map(String::as_str)
-                .chain(v.subscriptions.iter().map(AsRef::as_ref))
+                .chain(v.subscriptions.keys().map(AsRef::as_ref))
                 .map(str::len)
                 .sum::<usize>();
             total_bytes += bytes;
             total_count += count;
             if *session == key {
-                if v.subscriptions.contains(topic) || v.pending.values().any(|t| t == topic) {
+                if v.subscriptions.contains_key(topic) || v.pending.values().any(|t| t == topic) {
                     return Err(Error::Operation(
                         "MQTT topic already subscribed or pending".into(),
                     ));
@@ -135,8 +144,8 @@ impl Views {
         // Reuse the confirmed string allocation, so a removal can always be
         // requested for a confirmed entry, including at a full topic quota.
         view.subscriptions
-            .get(filter)
-            .cloned()
+            .get_key_value(filter)
+            .map(|(filter, _)| filter.clone())
             .ok_or_else(|| Error::Operation("MQTT filter is not confirmed".into()))
     }
 
@@ -161,12 +170,20 @@ impl Views {
     }
     pub(crate) fn observe(&mut self, key: SessionKey, sequence: u64, event: &TransportEvent) {
         match event {
+            TransportEvent::MqttSubscriptionGranted { request_id, qos } => {
+                if let Some(v) = self.sessions.get_mut(&key)
+                    && v.pending.contains_key(request_id)
+                {
+                    v.pending_grants.entry(*request_id).or_insert(*qos);
+                }
+            }
             TransportEvent::CommandCompleted { request_id, result } => {
                 if let Some(v) = self.sessions.get_mut(&key) {
+                    let qos = v.pending_grants.remove(request_id);
                     if let Some(filter) = v.pending.remove(request_id)
                         && result.is_ok()
                     {
-                        v.subscriptions.insert(Arc::from(filter));
+                        v.subscriptions.insert(Arc::from(filter), qos);
                     }
                     if let Some(filter) = v.pending_removals.remove(request_id)
                         && result.is_ok()
@@ -193,6 +210,7 @@ impl Views {
                     direction: packet.direction,
                     topic: topic.clone(),
                     retain: packet.retain,
+                    mqtt_qos: packet.mqtt_qos,
                     payload: packet.payload.clone(),
                 });
                 let v = self.sessions.entry(key).or_default();
@@ -391,6 +409,7 @@ mod tests {
                 boundary: Boundary::Message,
                 payload: vec![1; len].into(),
                 retain: true,
+                mqtt_qos: None,
             },
             request_id: None,
         }
@@ -476,8 +495,9 @@ mod tests {
             &shared,
             views.sessions[&k]
                 .subscriptions
-                .get(filter.as_str())
+                .get_key_value(filter.as_str())
                 .unwrap()
+                .0
         ));
         views.pending_remove(k, 2, shared);
         views.observe(wrong_epoch, 2, &complete(2, Ok(())));
@@ -489,8 +509,8 @@ mod tests {
             &complete(2, Err(janus_transports::TransportError::Unsupported)),
         );
         assert_eq!(
-            views.sessions[&k].snapshot(0).subscriptions,
-            [filter.clone()]
+            views.sessions[&k].snapshot(0).subscriptions.as_slice(),
+            std::slice::from_ref(&filter)
         );
         assert!(
             views.sessions[&k]
@@ -510,6 +530,21 @@ mod tests {
         let mut views = Views::default();
         let k = key(1);
         views.pending(k, 2, "a".into());
+        let grant = TransportEvent::MqttSubscriptionGranted {
+            request_id: 2,
+            qos: MqttQos::AtLeastOnce,
+        };
+        views.observe(
+            SessionKey {
+                epoch: k.epoch + 1,
+                ..k
+            },
+            1,
+            &grant,
+        );
+        assert!(views.sessions[&k].pending_grants.is_empty());
+        views.observe(k, 1, &grant);
+        assert!(views.sessions[&k].snapshot(0).granted_qos.is_empty());
         views.observe(
             k,
             1,
@@ -529,6 +564,7 @@ mod tests {
         );
         assert!(views.sessions[&k].subscriptions.is_empty());
         assert!(views.sessions[&k].pending.is_empty());
+        assert!(views.sessions[&k].pending_grants.is_empty());
     }
     #[test]
     fn save_only_non_secret_configuration_and_preserve_bad_files() {

@@ -199,6 +199,7 @@ mod tests {
             direction: Direction::Tx,
             topic: "a/b".into(),
             retain: true,
+            mqtt_qos: None,
             payload: long.as_bytes().into(),
         });
         let output = snapshot_text(Snapshot::Mqtt(Arc::new(vec![msg]))).unwrap();

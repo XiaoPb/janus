@@ -304,15 +304,19 @@ fn incoming(
             let Kind::Subscribe(qos) = p.kind else {
                 unreachable!()
             };
-            let result = match ack.return_codes.as_slice() {
-                [SubscribeReasonCode::Success(granted)] if MqttQos::from(*granted) <= qos => Ok(()),
-                [SubscribeReasonCode::Failure] => Err(TransportError::Io(
-                    ErrorKind::PermissionDenied,
-                    "subscription denied".into(),
-                )),
+            match ack.return_codes.as_slice() {
+                [SubscribeReasonCode::Success(granted)] if MqttQos::from(*granted) <= qos => {
+                    out.mqtt_subscription_granted(p.request, (*granted).into());
+                }
+                [SubscribeReasonCode::Failure] => out.completed(
+                    p.request,
+                    Err(TransportError::Io(
+                        ErrorKind::PermissionDenied,
+                        "subscription denied".into(),
+                    )),
+                ),
                 _ => return Err(INVALID.into()),
-            };
-            out.completed(p.request, result);
+            }
         }
         Packet::UnsubAck(ack) => {
             let Progress::Finished(p) = flights.acknowledge(ack.pkid, ReplyKind::Unsub, now)?
@@ -366,10 +370,15 @@ fn complete_publish(progress: Progress, out: &Output) {
     let Progress::Finished(p) = progress else {
         unreachable!()
     };
-    let Kind::Publish { request, .. } = p.kind else {
+    let Kind::Publish { request, stage } = p.kind else {
         unreachable!()
     };
-    out.sent(p.request, request, Ok(()));
+    let qos = match stage {
+        ReplyKind::PubAck => MqttQos::AtLeastOnce,
+        ReplyKind::PubComp => MqttQos::ExactlyOnce,
+        _ => unreachable!(),
+    };
+    out.mqtt_sent(p.request, request, qos, Ok(()));
 }
 async fn exchange(
     stream: impl AsyncRead + AsyncWrite + Unpin,
@@ -443,7 +452,12 @@ async fn exchange(
                                 outbound = Instant::now();
                             }
                             if let Some(p) = action.deliver {
-                                out.rx(Route::Topic(p.topic), p.payload.to_vec(), p.retain);
+                                out.mqtt_received(
+                                    p.topic,
+                                    p.payload.to_vec(),
+                                    p.retain,
+                                    p.qos.into(),
+                                );
                             }
                         }
                     }
@@ -466,9 +480,10 @@ async fn exchange(
                     publication.retain = request.retain;
                     let result =
                         write(&mut writer, Packet::Publish(publication), limit, deadline).await;
-                    out.sent(
+                    out.mqtt_sent(
                         id,
                         request,
+                        MqttQos::AtMostOnce,
                         result
                             .as_ref()
                             .map(|_| ())

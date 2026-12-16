@@ -495,6 +495,7 @@ mod tests {
             boundary: Boundary::Stream,
             payload: Arc::from(&b"hello\n"[..]),
             retain: false,
+            mqtt_qos: None,
         };
         let mut events = Vec::new();
         SessionManager::translate(
@@ -542,6 +543,7 @@ mod tests {
                     boundary: Boundary::Stream,
                     payload: Arc::from(&b"x"[..]),
                     retain: false,
+                    mqtt_qos: None,
                 },
                 request_id: None,
             })

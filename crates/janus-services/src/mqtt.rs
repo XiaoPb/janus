@@ -5,8 +5,8 @@
 pub use crate::app_service::mqtt_service::Event;
 use janus_transports::mqtt::Mqtt311Client;
 pub use janus_transports::mqtt::{
-    CleartextCredentials, Mqtt311Options, MqttConnAck, MqttTopicFilter, MqttWill, MqttWillQos,
-    Publication, valid_filter,
+    CleartextCredentials, Mqtt311Options, MqttConnAck, MqttQos, MqttTopicFilter, MqttWill,
+    MqttWillQos, Publication, valid_filter,
 };
 use std::{
     io::{self, ErrorKind},

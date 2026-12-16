@@ -58,11 +58,13 @@ fn mqtt_session_pushes_while_idle_and_accepts_commands() {
         && packet.route == Route::Topic("a".into())
         && packet.boundary == Boundary::Message
         && packet.payload.as_ref() == [7]
+        && packet.mqtt_qos == Some(mqtt::MqttQos::AtMostOnce)
         && packet.retain));
     let id = session.send(SendRequest::topic("a", [8])).unwrap();
     assert!(
         matches!(events.recv_timeout(WAIT).unwrap(), Event::Data { packet, request_id: Some(got) }
-        if got == id && packet.direction == janus_core::Direction::Tx && packet.payload.as_ref() == [8])
+        if got == id && packet.direction == janus_core::Direction::Tx && packet.payload.as_ref() == [8]
+            && packet.mqtt_qos==Some(mqtt::MqttQos::AtMostOnce))
     );
     session.close().unwrap();
     assert!(matches!(events.recv_timeout(WAIT).unwrap(), Event::Closing));
@@ -93,6 +95,7 @@ fn mqtt_session_delivers_publish_before_suback_and_reports_denial() {
         matches!(events.recv_timeout(WAIT).unwrap(), Event::Data { packet, request_id: None }
         if packet.route == Route::Topic("a".into()) && packet.payload.as_ref() == [1])
     );
+    assert_grant(&events, first, mqtt::MqttQos::AtMostOnce);
     assert_eq!(
         events.recv_timeout(WAIT).unwrap(),
         Event::CommandCompleted {
@@ -318,6 +321,7 @@ asyncio.run(main())
     let sub = live
         .execute(Control::Subscribe("janus/parity".into()))
         .unwrap();
+    assert_grant(&events, sub, mqtt::MqttQos::AtMostOnce);
     assert_eq!(
         events.recv_timeout(WAIT).unwrap(),
         Event::CommandCompleted {
@@ -570,6 +574,7 @@ fn wildcard_subscription_and_unsubscribe_keep_wire_ids_and_concrete_rx() {
     let add = session
         .execute(Control::Subscribe("a/+/b/#".into()))
         .unwrap();
+    assert_grant(&events, add, mqtt::MqttQos::AtMostOnce);
     assert_eq!(
         events.recv_timeout(WAIT).unwrap(),
         Event::CommandCompleted {
@@ -634,6 +639,9 @@ fn mixed_filter_changes_confirm_out_of_order_by_wire_id() {
     let add = session.execute(Control::Subscribe("a/#".into())).unwrap();
     let rm = session.execute(Control::Unsubscribe("a/+".into())).unwrap();
     for req in [rm, add] {
+        if req == add {
+            assert_grant(&events, req, mqtt::MqttQos::AtMostOnce);
+        }
         assert_eq!(
             events.recv_timeout(WAIT).unwrap(),
             Event::CommandCompleted {
@@ -711,7 +719,7 @@ fn qos1_transmit_is_not_completed_until_puback() {
         }
     ));
     assert!(
-        matches!(events.recv_timeout(WAIT).unwrap(),Event::Data{request_id:Some(got),packet} if got==id&&packet.payload.as_ref()==[7])
+        matches!(events.recv_timeout(WAIT).unwrap(),Event::Data{request_id:Some(got),packet} if got==id&&packet.payload.as_ref()==[7] && packet.mqtt_qos==Some(MqttQos::AtLeastOnce))
     );
     session.close().unwrap();
     server.join().unwrap();
@@ -723,7 +731,7 @@ fn qos2_shares_wire_with_qos1_and_suppresses_duplicate_handshakes() {
     let (addr, server) = broker(|s| {
         // A simultaneous outgoing and incoming delivery may use the same ID.
         read_exact(s, &[0x34, 6, 0, 1, b'a', 0, 1, 7]);
-        s.write_all(&[0x34, 6, 0, 1, b'a', 0, 1, 8, 0x50, 2, 0, 1])
+        s.write_all(&[0x35, 6, 0, 1, b'a', 0, 1, 8, 0x50, 2, 0, 1])
             .unwrap();
         read_exact(s, &[0x50, 2, 0, 1, 0x62, 2, 0, 1]);
         s.write_all(&[0x3c, 6, 0, 1, b'a', 0, 1, 8, 0x50, 2, 0, 1])
@@ -752,10 +760,15 @@ fn qos2_shares_wire_with_qos1_and_suppresses_duplicate_handshakes() {
             MqttQos::ExactlyOnce,
         ))
         .unwrap();
-    for (id, value) in [(None, 10), (None, 8), (Some(tx), 7), (None, 9)] {
+    for (id, value, qos, retain) in [
+        (None, 10, MqttQos::AtLeastOnce, false),
+        (None, 8, MqttQos::ExactlyOnce, true),
+        (Some(tx), 7, MqttQos::ExactlyOnce, false),
+        (None, 9, MqttQos::ExactlyOnce, false),
+    ] {
         assert!(
             matches!(events.recv_timeout(WAIT).unwrap(),Event::Data{request_id,packet}
-            if request_id==id && packet.payload.as_ref()==[value])
+            if request_id==id && packet.payload.as_ref()==[value] && packet.mqtt_qos==Some(qos) && packet.retain==retain)
         );
     }
     assert!(events.try_recv().is_err());
@@ -909,6 +922,41 @@ fn dropping_an_unacknowledged_qos2_send_does_not_replay_into_next_clean_connecti
     assert!(
         matches!(events.recv_timeout(WAIT).unwrap(),Event::Data{request_id:Some(id),packet} if id==after&&packet.payload.as_ref()==[9])
     );
+    session.close().unwrap();
+    server.join().unwrap();
+}
+
+fn assert_grant(events: &flume::Receiver<Event>, request_id: u64, qos: mqtt::MqttQos) {
+    assert_eq!(
+        events.recv_timeout(WAIT).unwrap(),
+        Event::MqttSubscriptionGranted { request_id, qos }
+    );
+}
+
+#[test]
+fn broker_grant_metadata_reports_actual_qos_before_success() {
+    use mqtt::MqttQos;
+    let (addr, server) = broker(|s| {
+        read_exact(s, &[0x82, 6, 0, 1, 0, 1, b'a', 2]);
+        s.write_all(&[0x90, 3, 0, 1, 1]).unwrap();
+        read_exact(s, &[0xe0, 0]);
+    });
+    let mut session = mqtt::session(addr, "j1", WAIT);
+    let events = session.take_events().unwrap();
+    session.open().unwrap();
+    opened(&events);
+    let id = session
+        .execute(Control::MqttSubscribe("a".into(), MqttQos::ExactlyOnce))
+        .unwrap();
+    assert_grant(&events, id, MqttQos::AtLeastOnce);
+    assert_eq!(
+        events.recv_timeout(WAIT).unwrap(),
+        Event::CommandCompleted {
+            request_id: id,
+            result: Ok(())
+        }
+    );
+    assert!(events.try_recv().is_err());
     session.close().unwrap();
     server.join().unwrap();
 }

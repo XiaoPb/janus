@@ -79,15 +79,32 @@ fn pane(t: &Tokens) -> Div {
         .p(px(space::MD))
 }
 fn input(i: &Entity<InputState>, label: &'static str, busy: bool, t: &Tokens) -> Div {
+    marked_input(i, label, busy, false, t)
+}
+fn marked_input(
+    i: &Entity<InputState>,
+    label: &'static str,
+    busy: bool,
+    required: bool,
+    t: &Tokens,
+) -> Div {
     stack()
         .flex_1()
         .gap(px(space::XS))
-        .child(text(label, t.ink_muted))
+        .child(
+            row()
+                .gap(px(space::XS))
+                .child(text(label, t.ink_muted))
+                .children(required.then(|| text("*", t.danger))),
+        )
         .child(
             profile_form::parameter_input(i)
                 .aria_label(label)
                 .disabled(busy),
         )
+}
+fn required(i: &Entity<InputState>, label: &'static str, busy: bool, t: &Tokens) -> Div {
+    marked_input(i, label, busy, true, t)
 }
 fn fixed(label: &'static str, s: &'static str, t: &Tokens) -> Div {
     stack()
@@ -449,9 +466,51 @@ pub(in super::super) fn landing(
         };
         let q = value(&b.query, cx).to_lowercase();
         let mut list = stack().id("mqtt-saved").flex_1().overflow_y_scroll();
+        let connected: Vec<_> = ui
+            .mock
+            .sessions
+            .values()
+            .filter(|s| s.kind == "mqtt" && s.hardware && s.online && !s.disconnect_after_flush)
+            .filter_map(|s| s.network.as_ref().filter(|link| link.key.epoch == s.epoch))
+            .collect();
+        for link in &connected {
+            let saved = b
+                .profiles
+                .iter()
+                .find(|p| Some(&p.id) == link.profile_id.as_ref());
+            let searchable = saved.map_or_else(
+                || link.label.clone(),
+                |p| format!("{} {} {} {}", p.name, p.group, p.host, link.label),
+            );
+            if !searchable.to_lowercase().contains(&q) {
+                continue;
+            }
+            let key = link.key;
+            let label = link.label.clone();
+            list = list.child(
+                crate::ui::regular_button(Button::new(("mqtt-active", key.session_id)))
+                    .ghost()
+                    .w_full()
+                    .tooltip(label.clone())
+                    .child(
+                        Icon::new(IconId::Connection)
+                            .size(px(control::INLINE_ICON))
+                            .text_color(rgb(t.ok)),
+                    )
+                    .child(text(label, t.ink).truncate())
+                    .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
+                        app.focus_connected_mqtt(key, w, cx)
+                    })),
+            );
+        }
         let mut sorted = b
             .profiles
             .iter()
+            .filter(|p| {
+                !connected
+                    .iter()
+                    .any(|link| link.profile_id.as_ref() == Some(&p.id))
+            })
             .filter(|p| {
                 format!("{} {} {}", p.name, p.group, p.host)
                     .to_lowercase()
@@ -605,10 +664,10 @@ pub(in super::super) fn landing(
         .flex_shrink_0()
         .child(
             row()
-                .child(input(&e.values[0].1, l("主机 *", "Host *"), busy, t))
-                .child(div().w(px(BROKER_PORT_WIDTH)).child(input(
+                .child(required(&e.values[0].1, l("主机", "Host"), busy, t))
+                .child(div().w(px(BROKER_PORT_WIDTH)).child(required(
                     &e.values[1].1,
-                    l("端口 *", "Port *"),
+                    l("端口", "Port"),
                     busy,
                     t,
                 ))),
@@ -621,7 +680,7 @@ pub(in super::super) fn landing(
         .child(
             row()
                 .items_end()
-                .child(input(&e.values[2].1, "Client ID *", busy, t))
+                .child(required(&e.values[2].1, "Client ID", busy, t))
                 .child(edit(
                     "mqtt-refresh",
                     l("重新生成", "Generate"),
@@ -632,9 +691,9 @@ pub(in super::super) fn landing(
         .children(e.opts.tls.then(|| {
             row()
                 .items_end()
-                .child(input(
+                .child(required(
                     &e.values[3].1,
-                    l("CA 证书路径 *", "CA certificate path *"),
+                    l("CA 证书路径", "CA certificate path"),
                     busy,
                     t,
                 ))
@@ -691,7 +750,13 @@ pub(in super::super) fn landing(
             )
             .child(
                 row()
-                    .child(input(&eopts.username, l("用户名", "Username"), busy, t))
+                    .child(marked_input(
+                        &eopts.username,
+                        l("用户名", "Username"),
+                        busy,
+                        !value(&eopts.password, cx).is_empty(),
+                        t,
+                    ))
                     .child(input(&eopts.password, l("密码", "Password"), busy, t)),
             );
         if !e.opts.tls {
@@ -715,7 +780,7 @@ pub(in super::super) fn landing(
         ));
         if eopts.will_enabled {
             let mut will = row()
-                .child(input(
+                .child(required(
                     &eopts.will_topic,
                     l("遗嘱主题", "Will topic"),
                     busy,
@@ -1623,6 +1688,7 @@ mod tests {
                 timestamp_ms: sequence,
                 direction,
                 retain: false,
+                mqtt_qos: None,
                 payload: Arc::from(&b"value"[..]),
             })
         };
@@ -1663,6 +1729,7 @@ mod tests {
             timestamp_ms: 0,
             direction: Direction::Rx,
             retain: false,
+            mqtt_qos: None,
             payload: Arc::from(&b"sample"[..]),
         };
         assert!(matches(&m, &v, "amp", TerminalEncoding::Utf8));
@@ -1685,6 +1752,39 @@ mod tests {
 }
 
 impl JanusApp {
+    fn focus_connected_mqtt(&mut self, key: SessionKey, w: &mut Window, cx: &mut Cx<'_>) {
+        if self.route != Route::Mqtt
+            || self.searching
+            || !self
+                .devices_ui
+                .mock
+                .sessions
+                .get(&key.session_id)
+                .is_some_and(|s| {
+                    s.kind == "mqtt"
+                        && s.epoch == key.epoch
+                        && s.online
+                        && !s.disconnect_after_flush
+                        && s.network.as_ref().is_some_and(|link| link.key == key)
+                })
+            || !self
+                .service
+                .live_session(key)
+                .is_some_and(|s| s.state == janus_services::TransportState::Open)
+        {
+            return;
+        }
+        let target = self.session_action_window(Route::Mqtt, key.session_id);
+        if target == w.window_handle() {
+            self.focus_tab(Some(key.session_id), w, cx);
+            cx.notify();
+        } else if self.layout_probe.is_none() {
+            cx.defer(move |cx| {
+                let _ = target.update(cx, |_, target, _| target.activate_window());
+            });
+        }
+    }
+
     fn connect_mqtt_configured(&mut self, w: &mut Window, cx: &mut Cx<'_>) {
         if self.is_mock()
             || self.route != Route::Mqtt

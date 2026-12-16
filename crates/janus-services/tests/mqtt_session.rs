@@ -401,3 +401,75 @@ fn wildcard_filter_and_unsubscribe_commit_only_after_matching_ack() {
     assert!(app.mqtt_snapshot(key).is_none());
     broker.join().unwrap();
 }
+
+#[test]
+fn live_qos_records_real_broker_grant_and_only_acknowledged_tx() {
+    use janus_services::{AppService, Control, Direction, SendRequest};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (release, gate) = mpsc::sync_channel(1);
+    let (submitted, wrote) = mpsc::sync_channel(1);
+    let broker = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        s.set_read_timeout(Some(WAIT + WAIT)).unwrap();
+        expect(&mut s, b"\x10\x0e\0\x04MQTT\x04\x02\0\0\0\x02j1");
+        s.write_all(b"\x20\x02\0\0").unwrap();
+        expect(&mut s, b"\x82\x06\0\x01\0\x01#\x02");
+        // QoS downgrade is legitimate; grant differs from requested.
+        s.write_all(b"\x90\x03\0\x01\x01").unwrap();
+        s.write_all(b"\x33\x06\0\x01a\0\x09R").unwrap();
+        expect(&mut s, b"\x40\x02\0\x09");
+        expect(&mut s, b"\x32\x06\0\x01a\0\x02T");
+        submitted.send(()).unwrap();
+        gate.recv_timeout(WAIT).unwrap();
+        s.write_all(b"\x40\x02\0\x02").unwrap();
+        expect(&mut s, b"\xe0\0");
+    });
+    let mut app = AppService::new();
+    let key = app.connect_mqtt(addr, "j1", WAIT).unwrap();
+    app.execute(
+        key,
+        Control::MqttSubscribe("#".into(), MqttQos::ExactlyOnce),
+    )
+    .unwrap();
+    assert_eq!(app.mqtt_snapshot(key).unwrap().pending, ["#"]);
+    let started = std::time::Instant::now();
+    loop {
+        app.pump();
+        let snapshot = app.mqtt_snapshot(key).unwrap();
+        if let Some(message) = snapshot.messages.first() {
+            assert_eq!(snapshot.granted_qos.get("#"), Some(&MqttQos::AtLeastOnce));
+            assert_eq!(snapshot.subscriptions, ["#"]);
+            assert_eq!(message.direction, Direction::Rx);
+            assert!(message.retain);
+            assert_eq!(message.mqtt_qos, Some(MqttQos::AtLeastOnce));
+            break;
+        }
+        assert!(started.elapsed() < WAIT);
+        thread::yield_now();
+    }
+    app.execute(
+        key,
+        Control::MqttPublish(SendRequest::topic("a", b"T".to_vec()), MqttQos::AtLeastOnce),
+    )
+    .unwrap();
+    wrote.recv_timeout(WAIT).unwrap();
+    app.pump();
+    assert_eq!(app.mqtt_snapshot(key).unwrap().messages.len(), 1);
+    release.send(()).unwrap();
+    let started = std::time::Instant::now();
+    loop {
+        app.pump();
+        let snapshot = app.mqtt_snapshot(key).unwrap();
+        if let Some(tx) = snapshot.messages.get(1) {
+            assert_eq!(tx.direction, Direction::Tx);
+            assert_eq!(tx.mqtt_qos, Some(MqttQos::AtLeastOnce));
+            assert_eq!(tx.payload.as_ref(), b"T");
+            break;
+        }
+        assert!(started.elapsed() < WAIT);
+        thread::yield_now();
+    }
+    app.disconnect_mqtt(key).unwrap();
+    broker.join().unwrap();
+}

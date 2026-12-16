@@ -63,6 +63,8 @@ pub struct Packet {
     pub boundary: Boundary,
     pub payload: Arc<[u8]>,
     pub retain: bool,
+    /// Actual MQTT QoS; absent for byte transports and untyped sources.
+    pub mqtt_qos: Option<crate::mqtt::MqttQos>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,6 +78,11 @@ pub enum Event {
     SendFailed {
         request_id: RequestId,
         error: TransportError,
+    },
+    /// Broker grant from a validated SUBACK, before its terminal completion.
+    MqttSubscriptionGranted {
+        request_id: RequestId,
+        qos: crate::mqtt::MqttQos,
     },
     CommandCompleted {
         request_id: RequestId,
@@ -166,6 +173,25 @@ impl Output {
     }
 
     pub(crate) fn rx(&self, route: Route, payload: Vec<u8>, retain: bool) {
+        self.received(route, payload, retain, None);
+    }
+
+    pub(crate) fn mqtt_received(
+        &self,
+        topic: String,
+        payload: Vec<u8>,
+        retain: bool,
+        qos: crate::mqtt::MqttQos,
+    ) {
+        self.received(Route::Topic(topic), payload, retain, Some(qos));
+    }
+    fn received(
+        &self,
+        route: Route,
+        payload: Vec<u8>,
+        retain: bool,
+        mqtt_qos: Option<crate::mqtt::MqttQos>,
+    ) {
         self.progress.lock().rx += payload.len() as u64;
         self.emit(Event::Data {
             packet: Packet {
@@ -175,12 +201,31 @@ impl Output {
                 boundary: self.boundary,
                 payload: payload.into(),
                 retain,
+                mqtt_qos,
             },
             request_id: None,
         });
     }
 
     pub(crate) fn sent(&self, id: RequestId, request: SendRequest, result: Result<()>) {
+        self.sent_with_qos(id, request, result, None);
+    }
+    pub(crate) fn mqtt_sent(
+        &self,
+        id: RequestId,
+        request: SendRequest,
+        qos: crate::mqtt::MqttQos,
+        result: Result<()>,
+    ) {
+        self.sent_with_qos(id, request, result, Some(qos));
+    }
+    fn sent_with_qos(
+        &self,
+        id: RequestId,
+        request: SendRequest,
+        result: Result<()>,
+        mqtt_qos: Option<crate::mqtt::MqttQos>,
+    ) {
         let mut p = self.progress.lock();
         if p.pending.remove(&id).is_none() {
             return;
@@ -196,6 +241,7 @@ impl Output {
                         boundary: self.boundary,
                         payload: request.payload,
                         retain: request.retain,
+                        mqtt_qos,
                     },
                     request_id: Some(id),
                 }
@@ -218,6 +264,19 @@ impl Output {
         }
     }
 
+    pub(crate) fn mqtt_subscription_granted(&self, id: RequestId, qos: crate::mqtt::MqttQos) {
+        if self.progress.lock().pending.remove(&id).is_some() {
+            // Both events are delivered on the same ordered Session stream.
+            self.emit(Event::MqttSubscriptionGranted {
+                request_id: id,
+                qos,
+            });
+            self.emit(Event::CommandCompleted {
+                request_id: id,
+                result: Ok(()),
+            });
+        }
+    }
     fn finish(&self, result: Result<()>) {
         let pending = {
             let mut p = self.progress.lock();
@@ -493,6 +552,37 @@ mod tests {
     use super::*;
     use std::time::Duration;
     const WAIT: Duration = Duration::from_secs(3);
+
+    #[test]
+    fn raw_packets_do_not_report_mqtt_qos() {
+        let mut session = Session::new(
+            Capabilities {
+                boundary: Boundary::Stream,
+                rx: Route::Default,
+                tx: Route::Default,
+                topics: false,
+            },
+            |commands, out| {
+                out.opened();
+                out.rx(Route::Default, vec![9], false);
+                if let Ok(Command::Send(id, request)) = commands.recv_timeout(WAIT) {
+                    out.sent(id, request, Ok(()));
+                }
+                Ok(())
+            },
+        );
+        let events = session.take_events().unwrap();
+        session.open().unwrap();
+        assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opening);
+        assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opened);
+        assert!(
+            matches!(events.recv_timeout(WAIT).unwrap(),Event::Data{packet,request_id:None} if packet.mqtt_qos.is_none())
+        );
+        let id = session.send(SendRequest::bytes([7])).unwrap();
+        assert!(
+            matches!(events.recv_timeout(WAIT).unwrap(),Event::Data{packet,request_id:Some(request)} if request==id && packet.mqtt_qos.is_none())
+        );
+    }
 
     #[test]
     fn saturated_commands_reserve_close_and_each_request_completes_once() {
