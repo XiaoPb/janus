@@ -113,6 +113,8 @@ pub struct Preferences {
     transfer: Option<&'static str>,
     license: bool,
     sharing: sharing::Preview,
+    #[cfg(all(windows, feature = "mcp-local-dev"))]
+    pub(crate) mcp_local: crate::mcp_desktop::Desktop,
 }
 impl Values {
     pub fn theme_mode(&self) -> ThemeMode {
@@ -138,6 +140,10 @@ impl Values {
 const ABOUT_FEEDBACK: usize = 1;
 
 impl Preferences {
+    #[cfg(all(windows, feature = "mcp-local-dev"))]
+    pub(crate) fn mcp_storage_visible(&self) -> bool {
+        self.state.section == Storage
+    }
     pub(crate) fn interface_family(&self, route: Route) -> &str {
         self.appearance_for(route)
             .interface_font
@@ -1327,6 +1333,15 @@ pub fn render(
                         .flex_shrink_0()
                         .child(sharing::panel(t, &prefs.sharing, locale == "en", cx))
                 }))
+                .when(cfg!(all(windows, feature = "mcp-local-dev")), |panel| {
+                    #[cfg(all(windows, feature = "mcp-local-dev"))]
+                    let panel = panel.children(prefs.mcp_local.enabled().then(|| {
+                        visual::group(t).py(px(space::MD)).flex_shrink_0().child(
+                            sharing::desktop::panel(t, &prefs.mcp_local, locale == "en", cx),
+                        )
+                    }));
+                    panel
+                })
         }),
         Shortcuts => render_section(|| shortcuts::reference(t, locale)),
         About => render_section(|| {

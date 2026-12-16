@@ -45,8 +45,8 @@ mod protocol_source;
 mod source_devices;
 type Cx<'a> = Context<'a, JanusApp>;
 
-#[cfg(test)]
-mod mcp_view {
+#[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
+pub(crate) mod mcp_view {
     use super::*;
     use crate::mcp_live::{Rejected, Summary, Target, View, ViewTransport};
     use janus_services::{AppService, ServiceMode, TransportState, TransportType};
@@ -58,6 +58,7 @@ mod mcp_view {
     }
 
     impl PlotView<'_> {
+        #[cfg(test)]
         pub(crate) fn target(&self, tab: usize) -> Option<Target> {
             let binding = self.waves.get(&tab)?.binding;
             let key = self.service.session_key(binding.device_id)?;
@@ -67,7 +68,7 @@ mod mcp_view {
         }
     }
 
-    fn current_binding(service: &AppService, target: Target) -> bool {
+    pub(super) fn current_binding(service: &AppService, target: Target) -> bool {
         service.mode() == ServiceMode::Hardware
             && service.session_key(target.binding.device_id) == Some(target.key)
             && service
@@ -76,7 +77,7 @@ mod mcp_view {
             && service.stream_binding(target.binding.device_id).ok() == Some(target.binding)
     }
 
-    fn summary(doc: &Document, target: Target) -> Option<Summary> {
+    pub(super) fn summary(doc: &Document, target: Target) -> Option<Summary> {
         // Before the first sample, the generic DeviceWave slot can be rebuilt
         // under the same tab id (or promoted to a GH function tab). It is not
         // stable enough to authorize until it has received data.
@@ -135,7 +136,7 @@ mod mcp_view {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(all(test, windows))]
     pub(super) fn private_fixture_view(target: Target) -> impl View {
         struct ViewFixture {
             target: Target,
@@ -841,6 +842,44 @@ impl PlotWorkspace {
             self.select_tab(next.or(self.live.as_ref().map(|_| LIVE_TAB)).unwrap_or(0));
         }
     }
+    #[cfg(all(windows, feature = "mcp-local-dev"))]
+    pub(crate) fn mcp_candidates(
+        &self,
+        service: &janus_services::AppService,
+    ) -> Vec<(crate::mcp_live::Target, String)> {
+        self.device_waves
+            .iter()
+            .filter_map(|(&tab, wave)| {
+                let binding = wave.binding;
+                let target = crate::mcp_live::Target {
+                    tab,
+                    binding,
+                    key: service.session_key(binding.device_id)?,
+                };
+                let (name, doc) = self.csv.documents.get(&tab)?;
+                if mcp_view::current_binding(service, target)
+                    && mcp_view::summary(doc, target).is_some()
+                {
+                    Some((target, name.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    #[cfg(all(windows, feature = "mcp-local-dev"))]
+    pub(crate) fn mcp_view<'a>(
+        &'a mut self,
+        service: &'a janus_services::AppService,
+    ) -> impl crate::mcp_live::View + 'a {
+        mcp_view::PlotView {
+            waves: &self.device_waves,
+            documents: &mut self.csv.documents,
+            service,
+        }
+    }
+
     #[cfg(all(test, windows))]
     pub(crate) fn private_mcp_fixture_view(
         target: crate::mcp_live::Target,

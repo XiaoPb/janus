@@ -1,4 +1,6 @@
 //! In-process rehearsal only. The grant has no serialization, transport or file capability.
+#[cfg(all(windows, feature = "mcp-local-dev"))]
+pub(super) mod desktop;
 use super::visual::word;
 use super::*;
 use std::time::{Duration, Instant};

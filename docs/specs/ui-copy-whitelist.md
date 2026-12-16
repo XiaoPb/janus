@@ -44,3 +44,11 @@
 - PASS、FAIL、ERROR、CANCEL；完成 / Done；运行中 / Running；等待环境确认 / Awaiting environment confirmation；超时 / Timeout；缺少读数 / Missing Reading；通道数不匹配 / Channel Count Mismatch；夹具断线 / Fixture Disconnected。
 - 请选择 JSON 文件 / Choose a JSON file；无效的产测输入 / Invalid factory input；文件超过 128 KiB / File exceeds 128 KiB；无法读取文件 / Unable to read file；计划与夹具不匹配 / Plan and fixture do not match。
 - 动态数据仅限输入的文件名、步骤判定及合成通道数值（`通道序号: 原始值`）。
+
+
+## 本地 MCP 开发预览（Windows，默认关闭）
+
+- 本地 MCP（开发预览） / Local MCP (Development Preview)；波形 / Waveform；开始配对 / Start Pairing；配对中 / Pairing。
+- 本地 MCP 不可用 / Local MCP unavailable；显示邀请码 / Show Invitation；隐藏邀请码 / Hide Invitation；Janus MCP 配对请求 / Janus MCP pairing request；确认配对 / Confirm Pairing；取消配对 / Cancel Pairing。
+- 已连接 / Connected；拒绝 / Deny；允许暂停波形 / Approve Waveform Pause；撤销授权 / Revoke Access。
+- 仅本机故意揭示时绘制邀请码，不做可选文本、可访问性值、通知或工具提示；动态明文为已选择波形名称，不发往配对进程。

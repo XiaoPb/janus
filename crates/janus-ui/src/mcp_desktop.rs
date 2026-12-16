@@ -1,0 +1,1111 @@
+//! Explicit Windows development preview. OS channel and chart authority are
+//! independent. This module never asks AppService to write to a device.
+use crate::{
+    JanusApp, Route,
+    mcp_live::{Call, HostEpoch, Reducer, Rejected, Reply, Target, Ticket, View, ViewTransport},
+};
+use janus_core::mcp_bridge::{
+    self as wire,
+    pairing::Host,
+    windows::{HostPending, PipeLiveness, PrivateServer},
+};
+use std::{
+    ffi::OsString,
+    fs::{File, OpenOptions},
+    future::Future,
+    io,
+    os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    },
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+    },
+    time::{Duration, Instant},
+};
+
+use windows::Win32::{
+    Foundation::HANDLE,
+    Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_READ, GetFileInformationByHandle,
+    },
+};
+
+const LAUNCH_FLAG: &str = "--local-mcp-preview";
+const INVITATION_TTL: Duration = Duration::from_secs(60);
+const PAIR_DECISION: Duration = Duration::from_secs(10);
+const PAUSE_DECISION: Duration = Duration::from_secs(10);
+const GRANT_TTL: Duration = Duration::from_secs(15 * 60);
+const REPLY_TTL: Duration = Duration::from_secs(5);
+const WORKER_POLL: Duration = Duration::from_millis(20);
+const REQUEST_INTERVAL: Duration = Duration::from_millis(50);
+const REVEAL_TTL: Duration = Duration::from_secs(10);
+const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+pub(crate) const INVITATION_CHARS: usize = 52;
+
+pub(crate) fn requested(args: impl IntoIterator<Item = OsString>) -> bool {
+    args.into_iter().skip(1).any(|arg| arg == LAUNCH_FLAG)
+}
+
+/// Borrowed invitation, independently formatted one visible character at a
+/// time so no shaped full secret or selectable text is cached by GPUI.
+pub(crate) fn invitation_char(secret: &[u8; 32], index: usize) -> Option<char> {
+    if index >= INVITATION_CHARS {
+        return None;
+    }
+    let bit = index * 5;
+    let shift = 11 - bit % 8;
+    let high = u16::from(secret[bit / 8]);
+    let low = secret.get(bit / 8 + 1).copied().unwrap_or(0);
+    Some(char::from(
+        ALPHABET[usize::from(((high << 8 | u16::from(low)) >> shift) & 31)],
+    ))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Phase {
+    #[default]
+    Idle,
+    Starting,
+    Invite,
+    Confirm,
+    Pairing,
+    Connected,
+    Failed,
+}
+
+#[derive(Clone)]
+enum Connection {
+    Pipe(PipeLiveness),
+    #[cfg(test)]
+    Fixture(Arc<AtomicBool>),
+}
+
+impl Connection {
+    fn alive(&self) -> bool {
+        match self {
+            Self::Pipe(guard) => guard.check().is_ok(),
+            #[cfg(test)]
+            Self::Fixture(alive) => alive.load(Ordering::Acquire),
+        }
+    }
+}
+
+enum Event {
+    Listening,
+    AwaitingPair,
+    Paired(Connection),
+    Action(Call),
+    Closed,
+}
+
+enum Directive {
+    Pair,
+    Grant,
+    Answer(wire::ReplyBody),
+}
+
+struct Task {
+    commands: SyncSender<Directive>,
+    events: Receiver<Event>,
+    stop: Arc<AtomicBool>,
+    host: Invitation,
+}
+
+pub(crate) type Invitation = Arc<Mutex<Option<Host>>>;
+
+impl Drop for Task {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Ok(mut slot) = self.host.try_lock()
+            && let Some(mut host) = slot.take()
+        {
+            host.revoke();
+        }
+    }
+}
+
+fn denied() -> io::Error {
+    io::ErrorKind::PermissionDenied.into()
+}
+
+fn require_normal_components(path: &Path) -> io::Result<()> {
+    if !path.is_absolute() || path.as_os_str().as_encoded_bytes().starts_with(b"\\\\") {
+        return Err(denied());
+    }
+    for part in path.ancestors().filter(|part| part.parent().is_some()) {
+        if part.symlink_metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err(denied());
+        }
+    }
+    Ok(())
+}
+
+fn open_image(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(denied());
+    }
+    Ok(file)
+}
+
+fn file_identity(file: &File) -> io::Result<(u32, u32, u32)> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the borrowed handle and writable result remain alive.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(|_| denied())?;
+    if info.nFileIndexHigh == 0 && info.nFileIndexLow == 0 {
+        return Err(denied());
+    }
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
+}
+
+struct InstalledAdapter {
+    raw: PathBuf,
+    canonical: PathBuf,
+    hold: File,
+}
+
+impl InstalledAdapter {
+    fn open(self_path: &Path) -> io::Result<Self> {
+        require_normal_components(self_path)?;
+        if !self_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("janus-ui.exe"))
+        {
+            return Err(denied());
+        }
+        let raw = self_path.with_file_name("janus-mcp.exe");
+        require_normal_components(&raw)?;
+        let hold = open_image(&raw)?;
+        let canonical = raw.canonicalize()?;
+        if canonical.parent() != self_path.canonicalize()?.parent() {
+            return Err(denied());
+        }
+        Ok(Self {
+            raw,
+            canonical,
+            hold,
+        })
+    }
+
+    fn check(&self, reported_path: &Path) -> io::Result<()> {
+        require_normal_components(&self.raw)?;
+        require_normal_components(reported_path)?;
+        if self.raw.canonicalize()? != self.canonical
+            || reported_path.canonicalize()? != self.canonical
+        {
+            return Err(denied());
+        }
+        let observed = open_image(reported_path)?;
+        if file_identity(&observed)? != file_identity(&self.hold)? {
+            return Err(denied());
+        }
+        Ok(())
+    }
+}
+
+fn verified_adapter(candidate: &mut HostPending, expected: &InstalledAdapter) -> io::Result<()> {
+    // The process is retained/revalidated by the OS pipe transport. This
+    // checks the exact installed sibling path and held file identity, not
+    // publisher signature or the bytes mapped into an already-running process.
+    expected.check(&candidate.peer_image_path()?)?;
+    let _ = candidate.peer_pid()?;
+    Ok(())
+}
+
+async fn cancellable<T>(
+    future: impl Future<Output = io::Result<T>>,
+    stop: &AtomicBool,
+) -> io::Result<T> {
+    let mut future = std::pin::pin!(future);
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if let Ok(result) = tokio::time::timeout(WORKER_POLL, future.as_mut()).await {
+            return result;
+        }
+    }
+}
+
+async fn next(
+    commands: &Receiver<Directive>,
+    deadline: Instant,
+    connection: Option<&Connection>,
+) -> io::Result<Directive> {
+    loop {
+        if connection.is_some_and(|connection| !connection.alive()) {
+            return Err(denied());
+        }
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        match commands.try_recv() {
+            Ok(command) => return Ok(command),
+            Err(mpsc::TryRecvError::Empty) => tokio::time::sleep(WORKER_POLL).await,
+            Err(mpsc::TryRecvError::Disconnected) => return Err(denied()),
+        }
+    }
+}
+
+fn emit(events: &SyncSender<Event>, event: Event) -> io::Result<()> {
+    events.try_send(event).map_err(|_| denied())
+}
+
+fn local_call(body: wire::RequestBody) -> Call {
+    match body {
+        wire::RequestBody::ChartSummary => Call::Summary,
+        wire::RequestBody::ChartPause { expected_revision } => Call::Pause { expected_revision },
+    }
+}
+
+fn reply(result: Result<Reply, Rejected>) -> Option<wire::ReplyBody> {
+    use wire::{ChartState, ChartTransport, Refusal, ReplyBody};
+    let state = |s: crate::mcp_live::Summary| ChartState {
+        transport: match s.transport {
+            ViewTransport::Uart => ChartTransport::Uart,
+            ViewTransport::Ble => ChartTransport::Ble,
+            ViewTransport::Tcp => ChartTransport::Tcp,
+        },
+        revision: s.revision,
+        paused: s.paused,
+    };
+    Some(match result {
+        Ok(Reply::Summary(s)) => ReplyBody::ChartSummary(state(s)),
+        Ok(Reply::Paused(s)) => ReplyBody::ChartPaused(state(s)),
+        Ok(Reply::AwaitingApproval(_)) => return None, // only final wire responses
+        Err(Rejected::Unauthorized) => ReplyBody::Refused(Refusal::Unauthorized),
+        Err(Rejected::StaleRevision | Rejected::StaleTarget) => ReplyBody::Refused(Refusal::Stale),
+        Err(Rejected::Pending) => ReplyBody::Refused(Refusal::Busy),
+        Err(Rejected::InvalidTicket | Rejected::Exhausted) => {
+            ReplyBody::Refused(Refusal::Cancelled)
+        }
+    })
+}
+
+async fn worker(
+    host: &Mutex<Option<Host>>,
+    locator: [u8; 16],
+    expires: Instant,
+    events: &SyncSender<Event>,
+    commands: &Receiver<Directive>,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    let expected = InstalledAdapter::open(&std::env::current_exe()?)?;
+    let server = PrivateServer::create(locator)?;
+    emit(events, Event::Listening)?;
+    let candidate = cancellable(server.accept_candidate(expires), stop).await?;
+    let mut pending = {
+        // Move the host out when a candidate arrives; the renderer can no
+        // longer see the invitation, and no render lock spans the await.
+        let mut host = host
+            .lock()
+            .map_err(|_| denied())?
+            .take()
+            .ok_or_else(denied)?;
+        let proved = cancellable(candidate.prove(&mut host, expires), stop).await;
+        host.revoke();
+        proved?
+    };
+    verified_adapter(&mut pending, &expected)?;
+    emit(events, Event::AwaitingPair)?;
+    let confirm_by = expires.min(Instant::now() + PAIR_DECISION);
+    if !matches!(
+        cancellable(next(commands, confirm_by, None), stop).await?,
+        Directive::Pair
+    ) {
+        return Err(denied());
+    }
+    verified_adapter(&mut pending, &expected)?;
+    let mut pipe = cancellable(pending.confirm_locally(confirm_by), stop).await?;
+    let connection = Connection::Pipe(pipe.liveness_guard()?);
+    emit(events, Event::Paired(connection.clone()))?;
+    if !matches!(
+        cancellable(
+            next(commands, Instant::now() + REPLY_TTL, Some(&connection)),
+            stop
+        )
+        .await?,
+        Directive::Grant
+    ) {
+        return Err(denied());
+    }
+    let grant_end = Instant::now() + GRANT_TTL;
+    loop {
+        let request = cancellable(pipe.receive_request(grant_end), stop).await?;
+        emit(events, Event::Action(local_call(request.body)))?;
+        let reply_by = grant_end.min(Instant::now() + PAUSE_DECISION + REPLY_TTL);
+        let Directive::Answer(body) =
+            cancellable(next(commands, reply_by, Some(&connection)), stop).await?
+        else {
+            return Err(denied());
+        };
+        cancellable(
+            pipe.reply(body, grant_end.min(Instant::now() + REPLY_TTL)),
+            stop,
+        )
+        .await?;
+        tokio::time::sleep(REQUEST_INTERVAL).await;
+    }
+}
+
+impl Task {
+    fn start(now: Instant) -> io::Result<Self> {
+        let expires = now + INVITATION_TTL;
+        let mut invite = Host::new(now).map_err(|_| denied())?;
+        let locator = invite.locator(now).map_err(|_| denied())?;
+        let host = Arc::new(Mutex::new(Some(invite)));
+        let (commands, incoming) = mpsc::sync_channel(1);
+        let (out, events) = mpsc::sync_channel(2);
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let worker_host = host.clone();
+        std::thread::Builder::new()
+            .name("janus-mcp-local".into())
+            .spawn(move || {
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    let _ = rt.block_on(worker(
+                        &worker_host,
+                        locator,
+                        expires,
+                        &out,
+                        &incoming,
+                        &worker_stop,
+                    ));
+                }
+                if let Ok(mut slot) = worker_host.lock()
+                    && let Some(mut host) = slot.take()
+                {
+                    host.revoke();
+                }
+                let _ = emit(&out, Event::Closed);
+            })?;
+        Ok(Self {
+            commands,
+            events,
+            stop,
+            host,
+        })
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Desktop {
+    enabled: bool,
+    candidates: Vec<(Target, String)>,
+    selected: Option<Target>,
+    task: Option<Task>,
+    phase: Phase,
+    generation: u64,
+    // Keep a lifetime clock across fresh pairing attempts: Reducer never
+    // rewinds its high-water time, host epochs, or one-use approval tickets.
+    clock_origin: Option<Instant>,
+    invite_by: Option<Instant>,
+    published_target: Option<Target>,
+    permit: Reducer,
+    epoch: Option<HostEpoch>,
+    connection: Option<Connection>,
+    ticket: Option<(Ticket, Instant)>,
+    reveal_until: Option<Instant>,
+}
+
+impl Desktop {
+    pub(crate) fn enable(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.close(Phase::Idle);
+        }
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled
+    }
+    pub(crate) fn phase(&self) -> Phase {
+        self.phase
+    }
+    pub(crate) fn candidates(&self) -> &[(Target, String)] {
+        &self.candidates
+    }
+    pub(crate) fn selected(&self) -> Option<Target> {
+        self.selected
+    }
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub(crate) fn waiting(&self) -> Option<Ticket> {
+        self.ticket.map(|(ticket, _)| ticket)
+    }
+
+    pub(crate) fn select(&mut self, target: Target) {
+        if self.enabled && self.task.is_none() && self.candidates.iter().any(|(t, _)| *t == target)
+        {
+            self.selected = Some(target);
+            self.phase = Phase::Idle;
+        }
+    }
+
+    pub(crate) fn stop(&mut self, generation: u64) {
+        if self.generation == generation {
+            self.close(Phase::Idle);
+        }
+    }
+
+    pub(crate) fn reveal(&mut self, generation: u64, now: Instant) {
+        if self.generation == generation && self.phase == Phase::Invite {
+            self.reveal_until = self.reveal_until.is_none().then_some(now + REVEAL_TTL);
+        }
+    }
+
+    pub(crate) fn hide(&mut self) {
+        self.reveal_until = None;
+    }
+
+    pub(crate) fn shown_invitation(&self) -> Option<(Invitation, Instant)> {
+        let until = self.reveal_until?;
+        if self.phase == Phase::Invite && Instant::now() < until {
+            Some((self.task.as_ref()?.host.clone(), until))
+        } else {
+            None
+        }
+    }
+
+    fn close(&mut self, next: Phase) {
+        self.permit.revoke();
+        self.task = None;
+        self.phase = next;
+        self.published_target = None;
+        self.invite_by = None;
+        self.epoch = None;
+        self.connection = None;
+        self.ticket = None;
+        self.hide();
+    }
+
+    fn send(&mut self, command: Directive) {
+        if !self
+            .task
+            .as_ref()
+            .is_some_and(|task| task.commands.try_send(command).is_ok())
+        {
+            self.close(Phase::Failed);
+        }
+    }
+
+    fn time_invitation(&mut self, now: Instant) {
+        self.clock_origin.get_or_insert(now);
+        self.invite_by = now.checked_add(INVITATION_TTL);
+    }
+
+    pub(crate) fn start(&mut self, expected: Target, now: Instant, view: &impl View) {
+        if !self.enabled
+            || self.task.is_some()
+            || self.selected != Some(expected)
+            || view.observe(expected).is_none()
+        {
+            return;
+        }
+        let Some(generation) = self.generation.checked_add(1) else {
+            self.close(Phase::Failed);
+            return;
+        };
+        self.generation = generation;
+        match Task::start(now) {
+            Ok(task) => {
+                self.task = Some(task);
+                self.published_target = Some(expected);
+                self.time_invitation(now);
+                self.phase = Phase::Starting;
+            }
+            Err(_) => self.close(Phase::Failed),
+        }
+    }
+
+    pub(crate) fn confirm(&mut self, generation: u64) {
+        if self.generation == generation && self.phase == Phase::Confirm {
+            self.phase = Phase::Pairing;
+            self.send(Directive::Pair);
+        }
+    }
+
+    pub(crate) fn respond(
+        &mut self,
+        generation: u64,
+        ticket: Ticket,
+        allow: bool,
+        now: Instant,
+        view: &mut impl View,
+    ) {
+        if self.generation != generation
+            || self.waiting() != Some(ticket)
+            || self.phase != Phase::Connected
+        {
+            return;
+        }
+        self.ticket = None;
+        let Some(connection) = self.connection.clone().filter(Connection::alive) else {
+            self.close(Phase::Idle);
+            return;
+        };
+        let result = if allow {
+            let mut checked = CheckedView { connection, view };
+            self.permit.approve(ticket, self.elapsed(now), &mut checked)
+        } else {
+            self.permit.dismiss(ticket);
+            Err(Rejected::InvalidTicket)
+        };
+        if let Some(body) = reply(result) {
+            self.send(Directive::Answer(body));
+        }
+    }
+
+    fn elapsed(&self, now: Instant) -> Duration {
+        self.clock_origin
+            .and_then(|start| now.checked_duration_since(start))
+            .unwrap_or(Duration::MAX)
+    }
+
+    pub(crate) fn poll(
+        &mut self,
+        candidates: Vec<(Target, String)>,
+        settings_visible: bool,
+        now: Instant,
+        view: &mut impl View,
+    ) -> bool {
+        let old = (self.phase, self.selected, self.waiting(), self.reveal_until);
+        let candidates_changed = self.candidates != candidates;
+        self.candidates = candidates;
+        if let Some(selected) = self.selected
+            && !self
+                .candidates
+                .iter()
+                .any(|(target, _)| *target == selected)
+        {
+            self.selected = None;
+        }
+        if !settings_visible || self.reveal_until.is_some_and(|until| now >= until) {
+            self.hide();
+        }
+        if self.task.is_some() {
+            let elapsed = self.elapsed(now);
+            if self
+                .published_target
+                .is_none_or(|target| view.observe(target).is_none())
+                || (self.phase != Phase::Connected
+                    && (!settings_visible || self.invite_by.is_none_or(|until| now >= until)))
+                || (self.phase == Phase::Connected
+                    && (!self.permit.poll(elapsed, view)
+                        || (self.ticket.is_some()
+                            && !self.connection.as_ref().is_some_and(Connection::alive))))
+            {
+                self.close(Phase::Idle);
+            }
+        }
+        if let Some((ticket, until)) = self.ticket
+            && (!settings_visible || now >= until)
+        {
+            self.respond(self.generation, ticket, false, now, view);
+        }
+
+        // At most two buffered worker transitions, not an unbounded UI queue.
+        for _ in 0..2 {
+            let Some(task) = &self.task else { break };
+            match task.events.try_recv() {
+                Ok(Event::Listening) if self.phase == Phase::Starting => self.phase = Phase::Invite,
+                Ok(Event::AwaitingPair) if self.phase == Phase::Invite => {
+                    self.hide();
+                    self.phase = Phase::Confirm;
+                }
+                Ok(Event::Paired(connection))
+                    if self.phase == Phase::Pairing && settings_visible && connection.alive() =>
+                {
+                    let elapsed = self.elapsed(now);
+                    let permit = self
+                        .published_target
+                        .ok_or(Rejected::StaleTarget)
+                        .and_then(|target| self.permit.issue(target, elapsed, view));
+                    if let Ok(epoch) = permit {
+                        self.epoch = Some(epoch);
+                        self.connection = Some(connection);
+                        self.phase = Phase::Connected;
+                        self.send(Directive::Grant);
+                    } else {
+                        self.close(Phase::Idle);
+                    }
+                }
+                Ok(Event::Action(call)) if self.phase == Phase::Connected => {
+                    let elapsed = self.elapsed(now);
+                    let result = if matches!(call, Call::Pause { .. }) && !settings_visible {
+                        Err(Rejected::InvalidTicket)
+                    } else {
+                        self.epoch
+                            .ok_or(Rejected::Unauthorized)
+                            .and_then(|epoch| self.permit.call(epoch, call, elapsed, view))
+                    };
+                    if let Ok(Reply::AwaitingApproval(ticket)) = result {
+                        self.ticket = Some((ticket, now + PAUSE_DECISION));
+                    } else if let Some(body) = reply(result) {
+                        self.send(Directive::Answer(body));
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Ok(Event::Closed) | Err(mpsc::TryRecvError::Disconnected) => {
+                    if let Some(epoch) = self.epoch {
+                        self.permit.transport_lost(epoch);
+                    }
+                    self.close(Phase::Failed);
+                }
+                _ => self.close(Phase::Failed),
+            }
+        }
+        candidates_changed || old != (self.phase, self.selected, self.waiting(), self.reveal_until)
+    }
+}
+
+struct CheckedView<'a, T> {
+    connection: Connection,
+    view: &'a mut T,
+}
+
+impl<T: View> View for CheckedView<'_, T> {
+    fn observe(&self, target: Target) -> Option<crate::mcp_live::Summary> {
+        self.view.observe(target)
+    }
+
+    fn pause(
+        &mut self,
+        target: Target,
+        revision: u64,
+    ) -> Result<crate::mcp_live::Summary, Rejected> {
+        // Final, synchronous and non-consuming check in the same GPUI
+        // callback as CAS. A disconnect after the check cannot unapply a
+        // local view change, but queued/stale availability is not authority.
+        if !self.connection.alive() {
+            return Err(Rejected::Unauthorized);
+        }
+        self.view.pause(target, revision)
+    }
+}
+
+impl JanusApp {
+    pub(crate) fn poll_local_mcp(&mut self) -> bool {
+        if !self.preferences.mcp_local.enabled() {
+            return false;
+        }
+        let fresh = self.plot_workspace.mcp_candidates(&self.service);
+        let visible = self.route == Route::Settings && self.preferences.mcp_storage_visible();
+        let mut view = self.plot_workspace.mcp_view(&self.service);
+        self.preferences
+            .mcp_local
+            .poll(fresh, visible, Instant::now(), &mut view)
+    }
+
+    pub(crate) fn start_local_mcp(&mut self, target: Target) {
+        if self.route == Route::Settings && self.preferences.mcp_storage_visible() {
+            let view = self.plot_workspace.mcp_view(&self.service);
+            self.preferences
+                .mcp_local
+                .start(target, Instant::now(), &view);
+        }
+    }
+
+    pub(crate) fn respond_local_mcp(&mut self, generation: u64, ticket: Ticket, allow: bool) {
+        if self.route == Route::Settings && self.preferences.mcp_storage_visible() {
+            let mut view = self.plot_workspace.mcp_view(&self.service);
+            self.preferences.mcp_local.respond(
+                generation,
+                ticket,
+                allow,
+                Instant::now(),
+                &mut view,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_disabled_and_exact_explicit_runtime_arg() {
+        let args = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+        let state = Desktop::default();
+        assert!(!state.enabled());
+        assert_eq!(state.phase(), Phase::Idle);
+        assert!(!requested(args(&["janus-ui.exe"])));
+        assert!(!requested(args(&[
+            "janus-ui.exe",
+            "--local-mcp-preview=yes"
+        ])));
+        assert!(requested(args(&["janus-ui.exe", "--local-mcp-preview"])));
+    }
+
+    fn channel(
+        now: Instant,
+    ) -> (
+        Task,
+        SyncSender<Event>,
+        Receiver<Directive>,
+        Arc<AtomicBool>,
+    ) {
+        let (commands, read_commands) = mpsc::sync_channel(1);
+        let (write_events, events) = mpsc::sync_channel(2);
+        let stop = Arc::new(AtomicBool::new(false));
+        let host = Arc::new(Mutex::new(Some(Host::new(now).unwrap())));
+        (
+            Task {
+                commands,
+                events,
+                stop: stop.clone(),
+                host,
+            },
+            write_events,
+            read_commands,
+            stop,
+        )
+    }
+
+    #[test]
+    fn desktop_pair_and_pause_cannot_skip_local_confirmation_or_survive_revocation() {
+        let now = Instant::now();
+        let target = crate::mcp_live::tests::target(1, 2, 3);
+        let mut view = crate::pages::plot::PlotWorkspace::private_mcp_fixture_view(target);
+        let choices = vec![(target, "local waveform".into())];
+        let mut desktop = Desktop::default();
+        desktop.enable(true);
+        desktop.poll(choices.clone(), true, now, &mut view);
+        desktop.select(target);
+        let (task, events, decisions, stopped) = channel(now);
+        desktop.task = Some(task);
+        desktop.phase = Phase::Starting;
+        desktop.time_invitation(now);
+        desktop.generation = 3;
+        desktop.published_target = Some(target);
+
+        events.send(Event::Listening).unwrap();
+        events.send(Event::AwaitingPair).unwrap();
+        desktop.poll(choices.clone(), true, now, &mut view);
+        assert_eq!(desktop.phase(), Phase::Confirm);
+        desktop.confirm(2);
+        assert!(decisions.try_recv().is_err());
+        desktop.confirm(3);
+        assert!(matches!(decisions.try_recv(), Ok(Directive::Pair)));
+        events
+            .send(Event::Paired(Connection::Fixture(Arc::new(
+                AtomicBool::new(true),
+            ))))
+            .unwrap();
+        desktop.poll(choices.clone(), true, now, &mut view);
+        assert_eq!(desktop.phase(), Phase::Connected);
+        assert!(matches!(decisions.try_recv(), Ok(Directive::Grant)));
+
+        events
+            .send(Event::Action(Call::Pause {
+                expected_revision: 0,
+            }))
+            .unwrap();
+        desktop.poll(choices.clone(), false, now, &mut view);
+        assert!(matches!(
+            decisions.try_recv(),
+            Ok(Directive::Answer(wire::ReplyBody::Refused(
+                wire::Refusal::Cancelled
+            )))
+        ));
+        assert!(!view.observe(target).unwrap().paused);
+
+        events
+            .send(Event::Action(Call::Pause {
+                expected_revision: 0,
+            }))
+            .unwrap();
+        desktop.poll(choices, true, now, &mut view);
+        let ticket = desktop.waiting().unwrap();
+        assert!(!view.observe(target).unwrap().paused);
+        desktop.stop(3);
+        desktop.respond(3, ticket, true, now, &mut view);
+        assert!(stopped.load(Ordering::Acquire));
+        assert!(!view.observe(target).unwrap().paused);
+    }
+
+    #[test]
+    fn lost_target_cancels_invitation_without_opening_or_replacing_a_session() {
+        let now = Instant::now();
+        let target = crate::mcp_live::tests::target(1, 2, 3);
+        let wrong = crate::mcp_live::tests::target(1, 3, 3);
+        let mut view = crate::pages::plot::PlotWorkspace::private_mcp_fixture_view(target);
+        let mut desktop = Desktop::default();
+        desktop.enable(true);
+        desktop.poll(vec![(target, "view".into())], true, now, &mut view);
+        desktop.select(wrong);
+        desktop.start(wrong, now, &view);
+        assert!(desktop.task.is_none());
+
+        let (task, _, _, stopped) = channel(now);
+        desktop.task = Some(task);
+        desktop.phase = Phase::Starting;
+        desktop.time_invitation(now);
+        desktop.published_target = Some(wrong);
+        desktop.poll(vec![], true, now, &mut view);
+        assert_eq!(desktop.phase(), Phase::Idle);
+        assert!(stopped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn fresh_pair_after_revoke_uses_the_existing_lifetime_clock() {
+        let now = Instant::now();
+        let target = crate::mcp_live::tests::target(1, 2, 3);
+        let view = crate::pages::plot::PlotWorkspace::private_mcp_fixture_view(target);
+        let mut desktop = Desktop::default();
+        desktop.time_invitation(now);
+        let first = desktop
+            .permit
+            .issue(target, desktop.elapsed(now), &view)
+            .unwrap();
+        let later = now + Duration::from_secs(61);
+        assert!(desktop.permit.poll(desktop.elapsed(later), &view));
+        desktop.close(Phase::Idle);
+        desktop.time_invitation(later);
+        let next = desktop
+            .permit
+            .issue(target, desktop.elapsed(later), &view)
+            .unwrap();
+        assert_ne!(first, next);
+        assert_eq!(desktop.invite_by, Some(later + INVITATION_TTL));
+        assert!(
+            desktop
+                .permit
+                .call(first, Call::Summary, desktop.elapsed(later), &view)
+                .is_err()
+        );
+        assert!(
+            desktop
+                .permit
+                .call(next, Call::Summary, desktop.elapsed(later), &view)
+                .is_ok()
+        );
+    }
+
+    mod peer_exit {
+        use super::*;
+        use janus_core::mcp_bridge::{pairing::Client, windows::connect_candidate};
+        use std::{
+            io::{Read, Write},
+            os::windows::process::CommandExt,
+            process::{Child, Command, Stdio},
+        };
+
+        const CHILD_ARG: &str = "JANUS_MCP_DESKTOP_DROP_FIXTURE";
+        const CHILD_ENTRY: &str = "mcp_desktop::tests::peer_exit::adapter_fixture";
+
+        struct Reap(Child);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                if self.0.try_wait().ok().flatten().is_none() {
+                    let _ = self.0.kill();
+                    let _ = self.0.wait();
+                }
+            }
+        }
+
+        #[test]
+        fn adapter_fixture() -> io::Result<()> {
+            if std::env::var_os(CHILD_ARG).is_none()
+                || std::env::args()
+                    .skip(1)
+                    .ne(["--exact", CHILD_ENTRY, "--nocapture"])
+            {
+                return Ok(());
+            }
+            // Test-only inherited private handle, not a production MCP input.
+            let mut owned = [0; 32];
+            io::stdin().read_exact(&mut owned)?;
+            let finish = Arc::new(AtomicBool::new(false));
+            let reader = finish.clone();
+            std::thread::spawn(move || {
+                let _ = io::stdin().read_exact(&mut [0]);
+                reader.store(true, Ordering::Release);
+            });
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(async {
+                    let now = Instant::now();
+                    let deadline = now + REPLY_TTL;
+                    let mut client =
+                        Client::from_direct_invitation(owned, now).map_err(|_| denied())?;
+                    owned.fill(0);
+                    std::hint::black_box(&mut owned);
+                    let candidate = connect_candidate(&mut client, deadline).await?;
+                    let mut pipe = candidate
+                        .prove(client, deadline)
+                        .await?
+                        .confirm_locally(deadline)
+                        .await?;
+                    let request = wire::Request {
+                        id: 1,
+                        body: wire::RequestBody::ChartPause {
+                            expected_revision: 0,
+                        },
+                    };
+                    let mut pending = std::pin::pin!(pipe.round_trip(request, deadline));
+                    loop {
+                        if finish.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        if tokio::time::timeout(WORKER_POLL, pending.as_mut())
+                            .await
+                            .is_ok()
+                        {
+                            return Err(denied()); // Parent never approves or replies.
+                        }
+                    }
+                })
+        }
+
+        #[test]
+        fn proper_peer_exits_after_prompt_and_queued_operator_click_cannot_pause() -> io::Result<()>
+        {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(async {
+                    let now = Instant::now();
+                    let deadline = now + REPLY_TTL;
+                    let mut host = Host::new(now).map_err(|_| denied())?;
+                    let server = PrivateServer::create(host.locator(now).map_err(|_| denied())?)?;
+                    let executable = std::env::current_exe()?;
+                    let mut command = Command::new(&executable);
+                    command
+                        .current_dir(executable.parent().ok_or_else(denied)?)
+                        .args(["--exact", CHILD_ENTRY, "--nocapture"])
+                        .env_clear()
+                        .env(CHILD_ARG, "1")
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .creation_flags(0x0800_0000);
+                    if let Some(root) = std::env::var_os("SystemRoot") {
+                        command.env("SystemRoot", root);
+                    }
+                    let mut child = Reap(command.spawn()?);
+                    let mut bootstrap = child.0.stdin.take().ok_or_else(denied)?;
+                    bootstrap.write_all(host.direct_invitation(now).map_err(|_| denied())?)?;
+
+                    let candidate = server.accept_candidate(deadline).await?;
+                    let pending = candidate.prove(&mut host, deadline).await?;
+                    let mut pipe = pending.confirm_locally(deadline).await?;
+                    let channel_guard = Connection::Pipe(pipe.liveness_guard()?);
+                    assert!(channel_guard.alive());
+                    let incoming = pipe.receive_request(deadline).await?;
+
+                    // Use the real visible-prompt state and Janus Document, with
+                    // no running Janus window or physical session in the fixture.
+                    let target = crate::mcp_live::tests::target(4, 5, 6);
+                    let mut view =
+                        crate::pages::plot::PlotWorkspace::private_mcp_fixture_view(target);
+                    let choices = vec![(target, "fixture".into())];
+                    let (task, events, decisions, stopped) = channel(Instant::now());
+                    let mut desktop = Desktop {
+                        task: Some(task),
+                        enabled: true,
+                        phase: Phase::Connected,
+                        generation: 9,
+                        published_target: Some(target),
+                        selected: Some(target),
+                        connection: Some(channel_guard.clone()),
+                        ..Desktop::default()
+                    };
+                    desktop.time_invitation(now);
+                    desktop.epoch =
+                        Some(desktop.permit.issue(target, Duration::ZERO, &view).unwrap());
+                    events
+                        .send(Event::Action(local_call(incoming.body)))
+                        .unwrap();
+                    desktop.poll(choices, true, Instant::now(), &mut view);
+                    let shown = desktop
+                        .waiting()
+                        .expect("pause approval is offered on the live channel");
+
+                    bootstrap.write_all(&[1])?;
+                    drop(bootstrap);
+                    loop {
+                        if let Some(exit) = child.0.try_wait()? {
+                            assert!(exit.success());
+                            break;
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(io::ErrorKind::TimedOut.into());
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    assert!(!channel_guard.alive());
+                    // Do not run a liveness poll first: this click must recheck
+                    // the very same closed connection synchronously on its own.
+                    desktop.respond(9, shown, true, Instant::now(), &mut view);
+                    assert!(stopped.load(Ordering::Acquire));
+                    assert!(decisions.try_recv().is_err());
+                    assert!(!view.observe(target).unwrap().paused);
+                    assert_eq!(view.observe(target).unwrap().revision, 0);
+                    Ok(())
+                })
+        }
+    }
+
+    #[test]
+    fn expected_adapter_is_exact_sibling_held_read_only_without_delete_sharing() -> io::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let own = folder.path().join("janus-ui.exe");
+        let sidecar = folder.path().join("janus-mcp.exe");
+        let unrelated = folder.path().join("unrelated.exe");
+        std::fs::write(&own, b"desktop fixture")?;
+        std::fs::write(&sidecar, b"sidecar fixture")?;
+        std::fs::write(&unrelated, b"sidecar fixture")?;
+        let held = InstalledAdapter::open(&own)?;
+        held.check(&sidecar)?;
+        assert_eq!(
+            held.check(&unrelated).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            file_identity(&held.hold)?,
+            file_identity(&open_image(&sidecar)?)?
+        );
+        assert_ne!(
+            file_identity(&held.hold)?,
+            file_identity(&open_image(&unrelated)?)?
+        );
+        assert!(OpenOptions::new().write(true).open(&sidecar).is_err());
+        let renamed = folder.path().join("renamed.exe");
+        assert!(std::fs::rename(&sidecar, &renamed).is_err());
+        drop(held);
+        std::fs::rename(&sidecar, renamed)?;
+        Ok(())
+    }
+
+    #[test]
+    fn invitation_matches_unpadded_base32_and_finishes_on_canonical_bit() {
+        assert!((0..INVITATION_CHARS).all(|i| invitation_char(&[0; 32], i) == Some('A')));
+        let secret = [255; 32];
+        assert_eq!(invitation_char(&secret, 0), Some('7'));
+        assert_eq!(invitation_char(&secret, INVITATION_CHARS - 1), Some('Q'));
+        assert_eq!(invitation_char(&secret, INVITATION_CHARS), None);
+    }
+}

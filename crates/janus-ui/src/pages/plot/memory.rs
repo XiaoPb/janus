@@ -869,7 +869,7 @@ pub(super) struct Document {
     pub source: Option<Source>,
     pub paused: bool,
     pub generation: u64,
-    #[cfg(test)]
+    #[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
     pub(super) mcp_view_revision: u64,
     pub stale: bool,
     pub show_stats: bool,
@@ -913,7 +913,7 @@ impl Document {
             source: None,
             paused: false,
             generation: 0,
-            #[cfg(test)]
+            #[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
             mcp_view_revision: 0,
             stale: false,
             show_stats: true,
@@ -1218,7 +1218,7 @@ impl Document {
             self.latest();
         } else {
             self.paused = true;
-            #[cfg(test)]
+            #[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
             {
                 self.mcp_view_revision = self.mcp_view_revision.saturating_add(1);
             }
@@ -1228,7 +1228,7 @@ impl Document {
         if self.stale {
             return;
         }
-        #[cfg(test)]
+        #[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
         if self.paused {
             self.mcp_view_revision = self.mcp_view_revision.saturating_add(1);
         }

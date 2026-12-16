@@ -8,7 +8,9 @@
 pub mod components;
 
 mod live_uart;
-#[cfg(test)]
+#[cfg(all(windows, feature = "mcp-local-dev"))]
+mod mcp_desktop;
+#[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
 mod mcp_live;
 pub mod pages;
 mod platform_paths;
@@ -138,11 +140,26 @@ impl JanusApp {
         window: &mut Window,
         cx: &mut Context<Self>,
         mut service: AppService,
-        preferences: pages::settings::Preferences,
+        #[allow(unused_mut)] mut preferences: pages::settings::Preferences,
     ) -> Self {
         Self::register_plot_windows(window, cx);
         Self::register_session_windows(window, cx);
         let offline = service.mode() == ServiceMode::Mock;
+        #[cfg(all(windows, feature = "mcp-local-dev"))]
+        {
+            preferences
+                .mcp_local
+                .enable(!offline && mcp_desktop::requested(std::env::args_os()));
+            if preferences.mcp_local.enabled() {
+                cx.observe_window_activation(window, |app, window, cx| {
+                    if !window.is_window_active() {
+                        app.preferences.mcp_local.hide();
+                        cx.notify();
+                    }
+                })
+                .detach();
+            }
+        }
         preferences.restore_artwork(cx);
         let startup = preferences.applied();
         let automation_root = startup.storage_root();
@@ -966,6 +983,10 @@ impl JanusApp {
         }
         if changed && hardware {
             self.sync_uart_plot();
+        }
+        #[cfg(all(windows, feature = "mcp-local-dev"))]
+        {
+            changed |= self.poll_local_mcp();
         }
         changed
     }

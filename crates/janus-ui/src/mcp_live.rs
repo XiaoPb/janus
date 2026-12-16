@@ -3,7 +3,7 @@
 use janus_services::{SessionKey, StreamBinding};
 use std::time::Duration;
 
-#[cfg(windows)]
+#[cfg(all(test, windows))]
 mod fixture_windows;
 
 const GRANT_TTL: Duration = Duration::from_secs(15 * 60);
