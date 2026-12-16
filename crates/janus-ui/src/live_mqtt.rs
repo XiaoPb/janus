@@ -1,7 +1,10 @@
 //! MQTT-specific parts of the R6 connection and session workspace.
 use super::*;
 use gpui_kit::{ClipboardItem, PathPromptOptions, uniform_list};
-use janus_services::{MqttMessage, MqttProfile, MqttSnapshot};
+use janus_services::{
+    MqttMessage, MqttProfile, MqttSnapshot,
+    mqtt::{CleartextCredentials, Mqtt311Options, MqttWill, MqttWillQos},
+};
 use std::{path::PathBuf, sync::Arc};
 
 fn has_rail(grid: Grid) -> bool {
@@ -101,6 +104,46 @@ fn fixed(label: &'static str, s: &'static str, t: &Tokens) -> Div {
                 .child(text(s, t.ink).truncate()),
         )
 }
+struct OneShot {
+    username: Entity<InputState>,
+    password: Entity<InputState>,
+    will_topic: Entity<InputState>,
+    will_payload: Entity<InputState>,
+    will_enabled: bool,
+    will_qos: usize,
+    will_retain: bool,
+    cleartext: bool,
+}
+impl OneShot {
+    fn new(w: &mut Window, cx: &mut Cx<'_>) -> Self {
+        Self {
+            username: field(w, cx, ""),
+            password: cx.new(|cx| InputState::new(w, cx).masked(true)),
+            will_topic: field(w, cx, ""),
+            will_payload: field(w, cx, ""),
+            will_enabled: false,
+            will_qos: 0,
+            will_retain: false,
+            cleartext: false,
+        }
+    }
+}
+
+fn permit_credentials(tls: bool, explicit: bool, username: &str, password: &str) -> bool {
+    if username.is_empty() {
+        return password.is_empty();
+    }
+    tls || explicit
+}
+
+#[test]
+fn mqtt_credentials_require_explicit_plain_consent_and_username() {
+    assert!(permit_credentials(true, false, "broker-user", "secret"));
+    assert!(!permit_credentials(false, false, "broker-user", "secret"));
+    assert!(permit_credentials(false, true, "broker-user", "secret"));
+    assert!(!permit_credentials(true, true, "", "secret"));
+}
+
 pub(super) struct Book {
     profiles: Vec<MqttProfile>,
     pub(super) selected: Option<String>,
@@ -112,7 +155,10 @@ pub(super) struct Book {
     blocked: bool,
     status: Option<String>,
     deleting: bool,
-    drafts: HashMap<String, ([String; 6], bool)>,
+    drafts: HashMap<String, ([String; 7], bool, bool)>,
+    clean_session: bool,
+    keep_alive: Entity<InputState>,
+    one_shot: OneShot,
 }
 impl Book {
     pub(super) fn new(w: &mut Window, cx: &mut Cx<'_>) -> Self {
@@ -136,12 +182,15 @@ impl Book {
             status: None,
             deleting: false,
             drafts: HashMap::new(),
+            clean_session: true,
+            keep_alive: field(w, cx, "0"),
+            one_shot: OneShot::new(w, cx),
         }
     }
     pub(super) fn name(&self, cx: &Cx<'_>) -> String {
         value(&self.name, cx).trim().to_owned()
     }
-    fn values(&self, e: &Editor, cx: &Cx<'_>) -> [String; 6] {
+    fn values(&self, e: &Editor, cx: &Cx<'_>) -> [String; 7] {
         [
             value(&self.name, cx),
             value(&self.group, cx),
@@ -149,11 +198,13 @@ impl Book {
             value(&e.values[1].1, cx),
             value(&e.values[2].1, cx),
             value(&e.values[3].1, cx),
+            value(&self.keep_alive, cx),
         ]
     }
-    fn assign(&self, e: &Editor, v: [String; 6], w: &mut Window, cx: &mut Cx<'_>) {
+    fn assign(&self, e: &Editor, v: [String; 7], w: &mut Window, cx: &mut Cx<'_>) {
         set(&self.name, &v[0], w, cx);
         set(&self.group, &v[1], w, cx);
+        set(&self.keep_alive, &v[6], w, cx);
         for ((_, i), s) in e.values.iter().zip(v.iter().skip(2)) {
             set(i, s, w, cx)
         }
@@ -168,6 +219,10 @@ enum Edit {
     More,
     Refresh,
     Transport(bool),
+    Clean(bool),
+    Consent(bool),
+    Will(bool),
+    WillRetain(bool),
 }
 impl JanusApp {
     fn broker_edit(&mut self, act: Edit, w: &mut Window, cx: &mut Cx<'_>) {
@@ -190,7 +245,12 @@ impl JanusApp {
         let was_delete = std::mem::take(&mut book.deleting);
         cx.notify();
         match act {
+            Edit::Clean(v) => book.clean_session = v,
+            Edit::Consent(v) => book.one_shot.cleartext = v && !e.opts.tls,
+            Edit::Will(v) => book.one_shot.will_enabled = v,
+            Edit::WillRetain(v) => book.one_shot.will_retain = v,
             Edit::Transport(tls) => {
+                book.one_shot.cleartext = false;
                 if e.opts.tls != tls {
                     let port = value(&e.values[1].1, cx);
                     if (tls && port == "1883") || (!tls && port == "8883") {
@@ -208,13 +268,15 @@ impl JanusApp {
                 if matches!(act, Edit::Copy) && book.selected.is_none() {
                     return;
                 }
-                book.drafts.insert(key, (prior.clone(), e.opts.tls));
+                book.one_shot = OneShot::new(w, cx);
+                book.drafts
+                    .insert(key, (prior.clone(), e.opts.tls, book.clean_session));
                 let (id, v) = match act {
                     Edit::Copy => {
                         let mut v = prior;
                         v[0].push_str(" (2)");
                         v[4] = defaults("mqtt").client;
-                        (None, Some((v, e.opts.tls)))
+                        (None, Some((v, e.opts.tls, book.clean_session)))
                     }
                     Edit::Open(id) => {
                         let v = book.drafts.remove(id.as_deref().unwrap_or("")).or_else(|| {
@@ -230,8 +292,10 @@ impl JanusApp {
                                             p.port.to_string(),
                                             p.client_id.clone(),
                                             p.ca_path.clone(),
+                                            p.keep_alive.to_string(),
                                         ],
                                         !p.plain_tcp,
+                                        p.clean_session,
                                     )
                                 })
                         });
@@ -240,13 +304,16 @@ impl JanusApp {
                     _ => unreachable!(),
                 };
                 book.selected = id;
-                if let Some((v, tls)) = v {
+                if let Some((v, tls, clean)) = v {
+                    book.clean_session = clean;
                     e.opts.tls = tls;
                     book.assign(e, v, w, cx)
                 } else {
                     ui.editors.insert(("mqtt", 0), editor("mqtt", w, cx));
                     set(&book.name, "", w, cx);
                     set(&book.group, "", w, cx);
+                    set(&book.keep_alive, "0", w, cx);
+                    book.clean_session = true;
                 }
                 if !wide {
                     book.open = None
@@ -293,6 +360,12 @@ impl JanusApp {
                         book.status = Some(err);
                         return;
                     }
+                    let Some(keep_alive) = value(&book.keep_alive, cx).trim().parse::<u16>().ok()
+                    else {
+                        book.status =
+                            Some(tr2(en, "连接参数无效", "Invalid connection parameters").into());
+                        return;
+                    };
                     let id = selected
                         .get_or_insert_with(|| defaults("mqtt").client)
                         .clone();
@@ -306,6 +379,8 @@ impl JanusApp {
                         ca_path: ca.trim().to_owned(),
                         plain_tcp: !p.tls,
                         collapsed: false,
+                        clean_session: book.clean_session,
+                        keep_alive,
                     };
                     profiles.retain(|p| p.id != id);
                     profiles.push(profile);
@@ -325,6 +400,9 @@ impl JanusApp {
                 }
                 book.profiles = profiles;
                 book.drafts.remove(book.selected.as_deref().unwrap_or(""));
+                if matches!(act, Edit::Delete) {
+                    book.one_shot = OneShot::new(w, cx);
+                }
                 book.selected = selected;
                 book.status = Some(tr2(en, "已保存到本机", "Saved locally").into());
             }
@@ -579,18 +657,106 @@ pub(in super::super) fn landing(
             .ghost(),
         );
     if b.advanced {
-        form = form.child(
-            pane(t).flex_shrink_0().child(
+        let eopts = &b.one_shot;
+        let toggle = |id: &'static str,
+                      label: &'static str,
+                      state: bool,
+                      action: fn(bool) -> Edit,
+                      cx: &mut Cx<'_>| {
+            crate::ui::regular_button(Button::new(id))
+                .label(label)
+                .toggled(state)
+                .disabled(busy)
+                .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
+                    app.broker_edit(action(!state), w, cx)
+                }))
+        };
+        let mut advanced = stack()
+            .gap(px(space::SM))
+            .child(
                 row()
-                    .child(fixed(
-                        l("账户认证", "Authentication"),
-                        l("暂不支持", "Unavailable"),
+                    .child(input(
+                        &b.keep_alive,
+                        l("保活（秒）", "Keep Alive (s)"),
+                        busy,
                         t,
                     ))
-                    .child(fixed("Keep Alive", "0 s", t))
-                    .child(fixed("Clean Session", l("开启", "On"), t)),
-            ),
-        )
+                    .child(toggle(
+                        "mqtt-clean",
+                        l("清除会话", "Clean Session"),
+                        b.clean_session,
+                        Edit::Clean,
+                        cx,
+                    )),
+            )
+            .child(
+                row()
+                    .child(input(&eopts.username, l("用户名", "Username"), busy, t))
+                    .child(input(&eopts.password, l("密码", "Password"), busy, t)),
+            );
+        if !e.opts.tls {
+            advanced = advanced.child(toggle(
+                "mqtt-cleartext",
+                l(
+                    "允许明文发送凭据",
+                    "Allow sending credentials without encryption",
+                ),
+                eopts.cleartext,
+                Edit::Consent,
+                cx,
+            ));
+        }
+        advanced = advanced.child(toggle(
+            "mqtt-will",
+            l("遗嘱", "Will"),
+            eopts.will_enabled,
+            Edit::Will,
+            cx,
+        ));
+        if eopts.will_enabled {
+            let mut will = row()
+                .child(input(
+                    &eopts.will_topic,
+                    l("遗嘱主题", "Will topic"),
+                    busy,
+                    t,
+                ))
+                .child(input(
+                    &eopts.will_payload,
+                    l("遗嘱内容", "Will payload"),
+                    busy,
+                    t,
+                ));
+            if !busy {
+                will = will.child(crate::pages::choice::select(
+                    "mqtt-will-qos",
+                    "QoS",
+                    "QoS",
+                    Some(eopts.will_qos),
+                    (0..3).map(|v| (v, format!("QoS {v}"))).collect(),
+                    |app, v, _, cx| {
+                        if let Some(book) = app
+                            .devices_ui
+                            .network
+                            .as_mut()
+                            .and_then(|n| n.book.as_mut())
+                        {
+                            book.one_shot.will_qos = v;
+                            cx.notify();
+                        }
+                    },
+                    cx,
+                ));
+            }
+            advanced = advanced.child(will.child(toggle(
+                "mqtt-will-retain",
+                l("保留", "Retain"),
+                eopts.will_retain,
+                Edit::WillRetain,
+                cx,
+            )));
+        }
+        form = form.child(pane(t).flex_shrink_0().child(advanced));
     }
     main = main.child(title).child(form);
     if b.blocked {
@@ -650,12 +816,12 @@ pub(in super::super) fn landing(
                 .disabled(busy)
                 .on_click(crate::JanusApp::window_listener(
                     cx,
-                    move |app, _, _, cx| {
+                    move |app, _, w, cx| {
                         if let Some(id) = other {
                             app.devices_ui.select_tab("mqtt", Some(id));
                             cx.notify()
                         } else {
-                            app.connect_network(Route::Mqtt, false, cx)
+                            app.connect_mqtt_configured(w, cx)
                         }
                     },
                 )),
@@ -1304,6 +1470,7 @@ impl JanusApp {
                     port.to_string(),
                     client.into(),
                     ca,
+                    "0".into(),
                 ],
                 w,
                 cx,
@@ -1439,5 +1606,84 @@ mod tests {
     fn mqttx_preview_preserves_binary_and_utc() {
         assert_eq!(payload(&[255, 128], TerminalEncoding::Utf8), "FF 80 ");
         assert_eq!(time(86400045), "00:00:00.045");
+    }
+}
+
+impl JanusApp {
+    fn connect_mqtt_configured(&mut self, w: &mut Window, cx: &mut Cx<'_>) {
+        if self.is_mock()
+            || self.route != Route::Mqtt
+            || self.searching
+            || self.devices_ui.active_tab("mqtt").is_some()
+        {
+            return;
+        }
+        let Some(net) = self.devices_ui.network.as_mut() else {
+            return;
+        };
+        if net.busy.contains(&Route::Mqtt) {
+            return;
+        }
+        let Some(book) = net.book.as_mut() else {
+            return;
+        };
+        let Some(editor) = self.devices_ui.editors.get(&("mqtt", 0)) else {
+            return;
+        };
+        let p = editor.snapshot(cx);
+        let ephemeral = std::mem::replace(&mut book.one_shot, OneShot::new(w, cx));
+        let username = value(&ephemeral.username, cx);
+        let password = value(&ephemeral.password, cx);
+        let options = (|| {
+            if !permit_credentials(p.tls, ephemeral.cleartext, &username, &password) {
+                return None;
+            }
+            let seconds = value(&book.keep_alive, cx).trim().parse::<u16>().ok()?;
+            let mut options = Mqtt311Options::new(p.client.trim().to_owned())
+                .ok()?
+                .with_clean_session(book.clean_session)
+                .with_keep_alive(Duration::from_secs(seconds.into()))
+                .ok()?;
+            if !username.is_empty() {
+                options = options
+                    .with_credentials(
+                        username,
+                        (!password.is_empty()).then_some(password),
+                        if !p.tls && ephemeral.cleartext {
+                            CleartextCredentials::Allow
+                        } else {
+                            CleartextCredentials::Reject
+                        },
+                    )
+                    .ok()?;
+            }
+            if ephemeral.will_enabled {
+                let qos = match ephemeral.will_qos {
+                    1 => MqttWillQos::AtLeastOnce,
+                    2 => MqttWillQos::ExactlyOnce,
+                    _ => MqttWillQos::AtMostOnce,
+                };
+                options = options.with_will(
+                    MqttWill::new(
+                        value(&ephemeral.will_topic, cx),
+                        value(&ephemeral.will_payload, cx).into_bytes(),
+                        qos,
+                        ephemeral.will_retain,
+                    )
+                    .ok()?,
+                );
+            }
+            Some(options)
+        })();
+        let Some(options) = options else {
+            let en = self.language == Language::English;
+            net.errors.insert(
+                Route::Mqtt,
+                tr2(en, "连接参数无效", "Invalid connection parameters").into(),
+            );
+            cx.notify();
+            return;
+        };
+        self.connect_network_source(Route::Mqtt, false, None, Some(options), cx);
     }
 }

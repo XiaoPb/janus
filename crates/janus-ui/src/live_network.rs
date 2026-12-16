@@ -619,6 +619,20 @@ impl JanusApp {
             return summary;
         };
         let rfc = s.network.as_ref().is_some_and(|l| l.rfc2217);
+        let mqtt_present = if k == "mqtt" {
+            s.network
+                .as_ref()
+                .and_then(|link| self.service.mqtt_connack(link.key))
+                .map(|ack| match (ack.session_present, en) {
+                    (true, true) => " · Session present",
+                    (true, false) => " · 已恢复会话",
+                    (false, true) => " · New session",
+                    (false, false) => " · 新会话",
+                })
+                .unwrap_or_default()
+        } else {
+            ""
+        };
         let state = match (s.online, s.disconnect_after_flush, en) {
             (false, _, true) => "Disconnected",
             (false, _, false) => "已断开",
@@ -628,7 +642,7 @@ impl JanusApp {
             _ => "已连接",
         };
         format!(
-            "{} · {state}{}{}{}    {}    TX {} B",
+            "{} · {state}{mqtt_present}{}{}{}    {}    TX {} B",
             if !s.online || k == "ble" {
                 s.name()
             } else if k == "mqtt" {
@@ -980,16 +994,17 @@ impl JanusApp {
     }
 
     pub(crate) fn connect_network(&mut self, route: Route, echo: bool, cx: &mut Cx<'_>) {
-        self.connect_network_source(route, echo, None, cx)
+        self.connect_network_source(route, echo, None, None, cx)
     }
     pub(super) fn connect_tcp_sidebar(&mut self, id: u64, epoch: u64, cx: &mut Cx<'_>) {
-        self.connect_network_source(Route::Tcp, false, Some((id, epoch)), cx);
+        self.connect_network_source(Route::Tcp, false, Some((id, epoch)), None, cx);
     }
     fn connect_network_source(
         &mut self,
         route: Route,
         echo: bool,
         source: Option<(u64, u64)>,
+        mqtt_options: Option<janus_services::mqtt::Mqtt311Options>,
         cx: &mut Cx<'_>,
     ) {
         let k = route.key();
@@ -1177,11 +1192,29 @@ impl JanusApp {
             cx.notify();
             return;
         }
-        let target = match if rfc {
+        let chosen = if rfc {
             rfc2217::target(&p)
         } else {
             target(k, &p, &ca, echo)
-        } {
+        };
+        let target = match chosen.map(|selection| match (selection, mqtt_options) {
+            (NetworkTarget::MqttTcp { host, port, .. }, Some(options)) => {
+                NetworkTarget::MqttTcpConfigured {
+                    host,
+                    port,
+                    options,
+                }
+            }
+            (NetworkTarget::MqttTls { host, port, ca, .. }, Some(options)) => {
+                NetworkTarget::MqttTlsConfigured {
+                    host,
+                    port,
+                    ca,
+                    options,
+                }
+            }
+            (selection, _) => selection,
+        }) {
             Ok(v) => v,
             Err(e) => {
                 if rfc {
