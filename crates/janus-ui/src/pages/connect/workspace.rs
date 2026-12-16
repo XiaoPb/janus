@@ -468,11 +468,7 @@ impl DeviceWorkspace {
             .sessions
             .values()
             .filter(|s| s.kind == kind && !s.hidden_tcp_peer && (!online_only || s.online))
-            .map(|s| {
-                // Only the built-in TCP listener is a UI label, not an endpoint identifier.
-                let label = tr(s.listener() && language == Language::English, s.name());
-                (s.id, label.to_owned())
-            })
+            .map(|s| (s.id, tcp_tab_label(s, language)))
             .collect()
     }
     pub fn active_tab(&self, kind: &str) -> Option<u64> {
@@ -1342,6 +1338,40 @@ enum Action {
     Preflight,
     SaveFail,
 }
+fn tcp_tab_label(s: &Session, language: Language) -> String {
+    if s.kind == "tcp" {
+        if let Some(endpoint) = &s.listener_name {
+            return format!("Server {endpoint}");
+        }
+        if let Some(link) = &s.network {
+            return format!("Client {}", link.label);
+        }
+    }
+    tr(s.listener() && language == Language::English, s.name()).to_owned()
+}
+
+#[test]
+fn tcp_titles_label_roles_without_changing_session_names() {
+    let mut server = Session::new(1, "tcp", 0);
+    server.listener_name = Some("[::1]:9000".into());
+    assert_eq!(
+        tcp_tab_label(&server, Language::SimplifiedChinese),
+        "Server [::1]:9000"
+    );
+    assert_eq!(server.name(), "[::1]:9000");
+    let key = janus_services::SessionKey {
+        session_id: 2,
+        epoch: 1,
+    };
+    let mut client = Session::new(2, "tcp", 0);
+    client.network = Some(network::Link::new(key, "127.0.0.1:2217".into()));
+    assert_eq!(
+        tcp_tab_label(&client, Language::English),
+        "Client 127.0.0.1:2217"
+    );
+    assert_eq!(client.name(), "127.0.0.1:2217");
+}
+
 type Cx<'a> = Context<'a, JanusApp>;
 fn line() -> Div {
     div().flex().items_center().gap(px(space::SM)).flex_wrap()
