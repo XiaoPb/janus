@@ -7,4 +7,5 @@ license.workspace = true
 
 [dependencies]
 jiff = "0.2.46"
+ring = "=0.17.14"
 thiserror.workspace = true

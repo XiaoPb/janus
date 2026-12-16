@@ -3956,6 +3956,7 @@ name = "janus-core"
 version = "0.1.0"
 dependencies = [
  "jiff 0.2.46",
+ "ring",
  "thiserror 2.0.21",
 ]
 

@@ -6,6 +6,8 @@
 //! An application must authorize every action independently of this framing.
 use std::io::{self, Read, Write};
 
+pub mod pairing;
+
 const MAGIC: [u8; 2] = *b"JM";
 const VERSION: u8 = 1;
 const HEADER: usize = 9;
