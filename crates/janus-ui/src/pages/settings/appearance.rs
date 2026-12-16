@@ -99,8 +99,8 @@ fn wash(base: Tokens, color: u32, span: i32) -> u32 {
 pub(super) struct Edits {
     pub(super) hue_drag: bool,
     frame_options: bool,
-    input: [Option<Entity<InputState>>; 4],
-    bad: [bool; 4],
+    input: [Option<Entity<InputState>>; 8],
+    bad: [bool; 8],
 }
 impl Edits {
     pub(super) fn frame_options_open(&self) -> bool {
@@ -114,6 +114,9 @@ impl Edits {
         }
         self.frame_options = !self.frame_options;
         None
+    }
+    pub(super) fn invalid_mqtt_bubbles(&self) -> bool {
+        self.bad[4..].contains(&true)
     }
     pub(super) fn invalid(&self) -> bool {
         self.bad.contains(&true)
@@ -184,11 +187,13 @@ impl Values {
     }
     pub fn appearance_tokens(&self, mut t: Tokens) -> Tokens {
         // The caller already resolved System; previews pass their own base.
+        let dark = t == Tokens::DARK || t == Tokens::DARK_GRAY;
         if self.dark_gray && !self.contrast && t == Tokens::DARK {
             t = Tokens::DARK_GRAY;
         }
         let mut styled = t.with_appearance(self.accent_rgb(), self.contrast);
         styled.density = self.density;
+        styled.mqtt_bubble_overrides = self.mqtt_bubbles.for_mode(dark);
         styled
     }
     fn edit(&mut self, i: usize, s: &str) -> Option<()> {
@@ -205,6 +210,10 @@ impl Values {
             }
             self.size = s.parse().ok().filter(|v| (10..=24).contains(v))?;
         } else {
+            if (4..8).contains(&i) && s.is_empty() {
+                self.mqtt_bubbles.set(i - 4, None);
+                return Some(());
+            }
             let hex = s.strip_prefix('#').unwrap_or(s);
             if hex.len() != 6 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
                 return None;
@@ -213,6 +222,8 @@ impl Values {
             if i == 1 {
                 self.follow_windows_accent = false;
                 self.custom_accent = Some(color)
+            } else if (4..8).contains(&i) {
+                self.mqtt_bubbles.set(i - 4, Some(color));
             } else {
                 self.tint = Some(Tint::Custom);
                 self.custom_background = Some(color)
@@ -234,6 +245,20 @@ pub(super) fn entry(
         0 => v.size.to_string(),
         3 => v.opacity.to_string(),
         1 => format!("#{:06X}", v.manual_accent_rgb()),
+        4..=7 => {
+            let index = i - 4;
+            let base = if index >= 2 {
+                Tokens::DARK
+            } else {
+                Tokens::LIGHT
+            };
+            format!(
+                "#{:06X}",
+                v.mqtt_bubbles
+                    .get(index)
+                    .unwrap_or_else(|| v.appearance_tokens(base).mqtt_bubble(index % 2 == 1).fill)
+            )
+        }
         _ => format!(
             "#{:06X}",
             v.custom_background.unwrap_or(CUSTOM_BACKGROUND_DEFAULT)
@@ -263,7 +288,7 @@ pub(super) fn entry(
         .outline()
         .w(width)
         .label(label.clone())
-        .when(i == 3, |button| {
+        .when(i == 3 || i >= 4, |button| {
             button.accessibility_label(format!("{accessible_name}: {label}"))
         })
         .on_click(cx.listener(move |app, _, window, cx| {
@@ -854,4 +879,27 @@ mod tests {
         v.opacity = 101;
         assert!(v.validate(Appearance).is_err());
     }
+}
+
+#[::core::prelude::v1::test]
+fn mqtt_bubble_hex_edits_only_touch_the_selected_mode_and_direction() {
+    let mut values = Values::default();
+    assert!(values.edit(4, "#123456").is_some());
+    assert!(values.edit(7, "FEDCBA").is_some());
+    assert_eq!(
+        values
+            .appearance_tokens(Tokens::LIGHT)
+            .mqtt_bubble_overrides,
+        [Some(0x123456), None]
+    );
+    values.dark_gray = true;
+    assert_eq!(
+        values.appearance_tokens(Tokens::DARK).mqtt_bubble_overrides,
+        [None, Some(0xfedcba)]
+    );
+    assert!(values.edit(4, "#xyz789").is_none());
+    assert_eq!(values.mqtt_bubbles.get(0), Some(0x123456));
+    assert!(values.edit(4, "").is_some());
+    assert_eq!(values.mqtt_bubbles.get(0), None);
+    assert_eq!(values.mqtt_bubbles.get(3), Some(0xfedcba));
 }

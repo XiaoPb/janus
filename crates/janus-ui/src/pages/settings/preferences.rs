@@ -63,6 +63,46 @@ pub enum Tint {
     Custom,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MqttBubbles {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    light_rx: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    light_tx: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dark_rx: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dark_tx: Option<u32>,
+}
+impl MqttBubbles {
+    pub(super) const fn for_mode(self, dark: bool) -> [Option<u32>; 2] {
+        if dark {
+            [self.dark_rx, self.dark_tx]
+        } else {
+            [self.light_rx, self.light_tx]
+        }
+    }
+    fn values(self) -> [Option<u32>; 4] {
+        [self.light_rx, self.light_tx, self.dark_rx, self.dark_tx]
+    }
+    pub(super) fn get(self, index: usize) -> Option<u32> {
+        self.values()[index]
+    }
+    pub(super) fn set(&mut self, index: usize, value: Option<u32>) {
+        let slots = [
+            &mut self.light_rx,
+            &mut self.light_tx,
+            &mut self.dark_rx,
+            &mut self.dark_tx,
+        ];
+        *slots.into_iter().nth(index).expect("MQTT bubble slot") = value;
+    }
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Values {
@@ -75,6 +115,8 @@ pub struct Values {
     pub custom_accent: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_background: Option<u32>,
+    #[serde(default, skip_serializing_if = "MqttBubbles::is_default")]
+    pub(super) mqtt_bubbles: MqttBubbles,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artwork: Option<super::artwork::Selection>,
     // Absent in earlier v1 snapshots and bundled recipes.
@@ -154,6 +196,7 @@ impl Default for Values {
             follow_windows_accent: false,
             custom_accent: None,
             custom_background: None,
+            mqtt_bubbles: MqttBubbles::default(),
             artwork: None,
             tint: None,
             density: ListDensity::Standard,
@@ -248,6 +291,7 @@ impl Values {
                 follow_windows_accent,
                 custom_accent,
                 custom_background,
+                mqtt_bubbles,
                 artwork,
                 tint,
                 density,
@@ -294,6 +338,7 @@ impl Values {
                         .is_some_and(|a| !(5..=100).contains(&a.opacity))
                     || [self.custom_accent, self.custom_background]
                         .into_iter()
+                        .chain(self.mqtt_bubbles.values())
                         .flatten()
                         .any(|v| v > 0xffffff)
                     || self.accent >= super::visual::COLORS.len() =>
@@ -743,4 +788,43 @@ mod tests {
             "Janus 1 · windows · Hardware"
         );
     }
+}
+
+#[::core::prelude::v1::test]
+fn mqtt_bubbles_are_optional_and_roundtrip_with_appearance() {
+    let default = Values::default();
+    let legacy = serde_json::to_value(&default).unwrap();
+    assert!(legacy.get("mqtt_bubbles").is_none());
+    assert_eq!(
+        serde_json::from_value::<Values>(legacy)
+            .unwrap()
+            .mqtt_bubbles,
+        MqttBubbles::default()
+    );
+    let mut custom = default.clone();
+    for (i, value) in [0x0099cc, 0x99cc00, 0x9900cc, 0xcc9900]
+        .into_iter()
+        .enumerate()
+    {
+        custom.mqtt_bubbles.set(i, Some(value));
+    }
+    assert!(custom.validate(Appearance).is_ok());
+    let json = serde_json::to_value(&custom).unwrap();
+    assert_eq!(json["mqtt_bubbles"]["dark_rx"], 0x9900cc);
+    let restored: Values = serde_json::from_value(json).unwrap();
+    assert_eq!(
+        restored.mqtt_bubbles.for_mode(false),
+        [Some(0x0099cc), Some(0x99cc00)]
+    );
+    assert_eq!(
+        restored.mqtt_bubbles.for_mode(true),
+        [Some(0x9900cc), Some(0xcc9900)]
+    );
+    let mut applied = default.clone();
+    applied.copy_section(&restored, Appearance);
+    assert_eq!(applied.mqtt_bubbles, restored.mqtt_bubbles);
+    applied.copy_section(&default, Appearance);
+    assert_eq!(applied.mqtt_bubbles, MqttBubbles::default());
+    custom.mqtt_bubbles.set(2, Some(0x1000000));
+    assert!(custom.validate(Appearance).is_err());
 }

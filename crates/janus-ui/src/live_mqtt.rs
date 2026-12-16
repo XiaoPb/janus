@@ -1112,20 +1112,17 @@ fn visible_messages(v: &View, q: &str, encoding: TerminalEncoding) -> Vec<Arc<Mq
     }
     rows
 }
-fn mqtt_bubble_fill(t: &Tokens, tx: bool) -> u32 {
-    if tx { t.accent_soft } else { t.surface_hover }
-}
-
 #[test]
 fn mqtt_bubble_palette_keeps_payload_and_metadata_readable() {
     for base in [Tokens::LIGHT, Tokens::DARK] {
         for high_contrast in [false, true] {
             let t = base.with_appearance(0x00765f, high_contrast);
-            assert_ne!(mqtt_bubble_fill(&t, false), mqtt_bubble_fill(&t, true));
+            assert_ne!(t.mqtt_bubble(false).fill, t.mqtt_bubble(true).fill);
             for tx in [false, true] {
-                for ink in [t.ink, t.ink_muted] {
+                let bubble = t.mqtt_bubble(tx);
+                for ink in [bubble.ink, bubble.muted] {
                     assert!(
-                        crate::ui::contrast(ink, mqtt_bubble_fill(&t, tx))
+                        crate::ui::contrast(ink, bubble.fill)
                             >= if high_contrast { 7.0 } else { 4.5 }
                     );
                 }
@@ -1246,6 +1243,7 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
     wrap = wrap.child(header);
     let ink = t.ink;
     let tokens = *t;
+    let bubble_palette = [tokens.mqtt_bubble(false), tokens.mqtt_bubble(true)];
     wrap = wrap.child(
         row().child(
             Button::new("mqtt-order")
@@ -1280,6 +1278,7 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
                 m.payload.len()
             );
             let header = MessageHeader::new().child(text(meta, tokens.ink_muted).text_xs());
+            let colors = bubble_palette[usize::from(tx)];
             let bubble = Bubble::new()
                 .with_variant(if tx {
                     BubbleVariant::Tinted
@@ -1288,7 +1287,7 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
                 })
                 .content(
                     BubbleContent::new()
-                        .bg(rgb(mqtt_bubble_fill(&tokens, tx)))
+                        .bg(rgb(colors.fill))
                         .rounded(crate::ui::design::corner::LG)
                         .border_color(rgb(tokens.line))
                         .px(px(space::MD))
@@ -1300,19 +1299,19 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
                                     row()
                                         .min_w_0()
                                         .child(
-                                            text(m.topic.clone(), tokens.ink_muted)
+                                            text(m.topic.clone(), colors.muted)
                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                 .min_w_0()
                                                 .truncate()
                                                 .text_xs(),
                                         )
                                         .children(m.retain.then(|| {
-                                            text(l("保留", "Retain"), tokens.ink_muted)
+                                            text(l("保留", "Retain"), colors.muted)
                                                 .flex_shrink_0()
                                                 .text_xs()
                                         })),
                                 )
-                                .child(text(short(&m.payload, encoding), tokens.ink)),
+                                .child(text(short(&m.payload, encoding), colors.ink)),
                         ),
                 );
             Button::new(("mqtt-row", seq))
