@@ -1,5 +1,6 @@
 //! MQTT 3.1.1 over TCP or native TLS via [`tls_session`]. Use [`session`] for push I/O or [`Mqtt311Client`] on a blocking worker.
-//! Clean sessions, exact topics, QoS 0, no keepalive or client authentication.
+//! Legacy constructors use clean sessions without keepalive or authentication; typed live options can opt in.
+//! Live subscriptions/publications use exact topics and QoS 0; Will QoS is independently configurable.
 //! No automatic retries. Explicit reconnect drops pending messages and subscriptions.
 //! Maximum Remaining Length: 1 MiB; the blocking client buffers up to eight messages before SUBACK.
 //! Wire rules: <https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html>
@@ -12,7 +13,13 @@ use std::{
 };
 
 mod live;
-pub use live::{session, tcp_session, tls_session};
+pub use live::{
+    session, tcp_session, tcp_session_with_options, tls_session, tls_session_with_options,
+};
+mod options;
+pub use options::{
+    CleartextCredentials, Mqtt311Options, MqttConnAck, MqttReady, MqttWill, MqttWillQos,
+};
 
 fn packet(header: u8, body: &[u8]) -> Vec<u8> {
     let mut p = vec![header];

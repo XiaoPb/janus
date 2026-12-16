@@ -298,10 +298,23 @@ asyncio.run(main())
         Event::Closed { .. }
     ));
 
-    let mut live = mqtt::tls_session("127.0.0.1", port, "verified", &files.0.join("ca.pem"), WAIT);
+    let (mut live, ready) = mqtt::tls_session_with_options(
+        "127.0.0.1",
+        port,
+        &files.0.join("ca.pem"),
+        mqtt::Mqtt311Options::new("verified").unwrap(),
+        WAIT,
+    )
+    .unwrap();
     let events = live.take_events().unwrap();
     live.open().unwrap();
     opened(&events);
+    assert_eq!(
+        ready.snapshot(),
+        Some(mqtt::MqttConnAck {
+            session_present: false
+        })
+    );
     let sub = live
         .execute(Control::Subscribe("janus/parity".into()))
         .unwrap();
@@ -349,5 +362,181 @@ fn malformed_single_topic_suback_length_is_rejected_before_body_read() {
         }
     }
     assert!(malformed);
+    server.join().unwrap();
+}
+
+#[test]
+fn configured_mqtt_clean_session_controls_connack_metadata() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        // Clean Session false; otherwise the legacy CONNECT is unchanged.
+        read_exact(&mut s, b"\x10\x0e\0\x04MQTT\x04\x00\0\0\0\x02j1");
+        s.write_all(&[0x20, 2, 1, 0]).unwrap();
+        read_exact(&mut s, &[0xe0, 0]);
+    });
+    let options = mqtt::Mqtt311Options::new("j1")
+        .unwrap()
+        .with_clean_session(false);
+    let (mut session, ready) =
+        mqtt::tcp_session_with_options("127.0.0.1", addr.port(), options, WAIT).unwrap();
+    let events = session.take_events().unwrap();
+    assert_eq!(ready.snapshot(), None);
+    session.open().unwrap();
+    opened(&events);
+    assert!(ready.snapshot().unwrap().session_present);
+    session.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn configured_mqtt_credentials_require_explicit_cleartext_and_are_redacted() {
+    let secret = || {
+        mqtt::Mqtt311Options::new("j1")
+            .unwrap()
+            .with_credentials(
+                "synthetic-user",
+                Some("synthetic-pass".into()),
+                mqtt::CleartextCredentials::Reject,
+            )
+            .unwrap()
+    };
+    let formatted = format!("{:?}", secret());
+    assert!(!formatted.contains("synthetic-user") && !formatted.contains("synthetic-pass"));
+    assert!(mqtt::tcp_session_with_options("127.0.0.1", 1, secret(), WAIT).is_err());
+    let options = mqtt::Mqtt311Options::new("j1")
+        .unwrap()
+        .with_credentials("u", Some("p".into()), mqtt::CleartextCredentials::Allow)
+        .unwrap()
+        .with_will(
+            mqtt::MqttWill::new("gone", [0, 255], mqtt::MqttWillQos::AtLeastOnce, true).unwrap(),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        read_exact(
+            &mut s,
+            b"\x10\x1e\0\x04MQTT\x04\xee\0\0\0\x02j1\0\x04gone\0\x02\0\xff\0\x01u\0\x01p",
+        );
+        s.write_all(&[0x20, 2, 0, 5]).unwrap();
+    });
+    let (mut session, ready) =
+        mqtt::tcp_session_with_options("127.0.0.1", addr.port(), options, WAIT).unwrap();
+    let events = session.take_events().unwrap();
+    session.open().unwrap();
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opening);
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Closing);
+    assert!(matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        Event::Error(TransportError::Io(std::io::ErrorKind::ConnectionRefused, _))
+    ));
+    assert!(matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        Event::Closed { .. }
+    ));
+    assert_eq!(ready.snapshot(), None);
+    server.join().unwrap();
+}
+
+#[test]
+fn clean_session_rejects_session_present() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let fixture = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        read_exact(&mut stream, CONNECT);
+        stream.write_all(&[0x20, 2, 1, 0]).unwrap();
+    });
+    let (mut session, ready) = mqtt::tcp_session_with_options(
+        "127.0.0.1",
+        port,
+        mqtt::Mqtt311Options::new("j1").unwrap(),
+        WAIT,
+    )
+    .unwrap();
+    let events = session.take_events().unwrap();
+    session.open().unwrap();
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opening);
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Closing);
+    assert!(matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        Event::Error(TransportError::Io(std::io::ErrorKind::InvalidData, _))
+    ));
+    assert_eq!(ready.snapshot(), None);
+    fixture.join().unwrap();
+}
+
+#[test]
+fn configured_keepalive_is_real_and_requires_ping_response() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        read_exact(&mut s, b"\x10\x0e\0\x04MQTT\x04\x02\0\x01\0\x02j1");
+        s.write_all(CONNACK).unwrap();
+        read_exact(&mut s, &[0xc0, 0]);
+        s.write_all(&[0xd0, 0]).unwrap();
+        read_exact(&mut s, &[0xc0, 0]);
+        // Ordinary traffic cannot satisfy the pending PINGREQ.
+        s.write_all(&[0x30, 4, 0, 1, b'a', 7]).unwrap();
+        assert_eq!(s.read(&mut [0; 1]).unwrap(), 0);
+    });
+    let options = mqtt::Mqtt311Options::new("j1")
+        .unwrap()
+        .with_keep_alive(Duration::from_secs(1))
+        .unwrap();
+    let (mut live, _) =
+        mqtt::tcp_session_with_options("127.0.0.1", port, options, Duration::from_millis(250))
+            .unwrap();
+    let events = live.take_events().unwrap();
+    live.open().unwrap();
+    opened(&events);
+    assert!(matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        Event::Data {
+            request_id: None,
+            ..
+        }
+    ));
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Closing);
+    assert!(matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        Event::Error(TransportError::Io(std::io::ErrorKind::TimedOut, _))
+    ));
+    server.join().unwrap();
+}
+
+#[test]
+fn delayed_connack_does_not_restart_keepalive_clock() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        read_exact(&mut s, b"\x10\x0e\0\x04MQTT\x04\x02\0\x01\0\x02j1");
+        thread::sleep(Duration::from_millis(850));
+        s.write_all(CONNACK).unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(550)))
+            .unwrap();
+        read_exact(&mut s, &[0xc0, 0]);
+        s.write_all(&[0xd0, 0]).unwrap();
+        read_exact(&mut s, &[0xe0, 0]);
+    });
+    let opts = mqtt::Mqtt311Options::new("j1")
+        .unwrap()
+        .with_keep_alive(Duration::from_secs(1))
+        .unwrap();
+    let (mut live, _) = mqtt::tcp_session_with_options("127.0.0.1", port, opts, WAIT).unwrap();
+    let events = live.take_events().unwrap();
+    live.open().unwrap();
+    opened(&events);
+    thread::sleep(Duration::from_millis(450));
+    live.close().unwrap();
     server.join().unwrap();
 }

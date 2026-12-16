@@ -1,0 +1,196 @@
+//! Immutable MQTT 3.1.1 client settings; credentials are held only in memory.
+use super::{INPUT, LIMIT, client_field, valid_topic};
+use rumqttc::mqttbytes::{
+    QoS,
+    v4::{Connect, LastWill},
+};
+use std::{
+    fmt, io,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CleartextCredentials {
+    #[default]
+    Reject,
+    /// Credentials become visible on the network; requires explicit opt-in.
+    Allow,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MqttWillQos {
+    AtMostOnce,
+    AtLeastOnce,
+    ExactlyOnce,
+}
+pub struct MqttWill {
+    topic: String,
+    payload: Vec<u8>,
+    qos: MqttWillQos,
+    retain: bool,
+}
+impl MqttWill {
+    pub fn new(
+        topic: impl Into<String>,
+        payload: impl Into<Vec<u8>>,
+        qos: MqttWillQos,
+        retain: bool,
+    ) -> io::Result<Self> {
+        let topic = topic.into();
+        let payload = payload.into();
+        if !valid_topic(&topic) || payload.len() > u16::MAX as usize {
+            return Err(io::Error::new(INPUT, "invalid MQTT will topic or payload"));
+        }
+        Ok(Self {
+            topic,
+            payload,
+            qos,
+            retain,
+        })
+    }
+}
+struct Credentials {
+    username: String,
+    password: Option<String>,
+    cleartext: CleartextCredentials,
+}
+pub struct Mqtt311Options {
+    client_id: String,
+    clean_session: bool,
+    keep_alive: u16,
+    credentials: Option<Credentials>,
+    will: Option<MqttWill>,
+}
+impl fmt::Debug for Mqtt311Options {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Mqtt311Options")
+            .field("client_id", &self.client_id)
+            .field("clean_session", &self.clean_session)
+            .field("keep_alive", &self.keep_alive)
+            .field("credentials_configured", &self.credentials.is_some())
+            .field("will_configured", &self.will.is_some())
+            .finish()
+    }
+}
+impl Mqtt311Options {
+    pub fn new(id: impl Into<String>) -> io::Result<Self> {
+        let options = Self::legacy(id.into());
+        client_field(&options.client_id)?;
+        Ok(options)
+    }
+    pub(super) fn legacy(client_id: String) -> Self {
+        Self {
+            client_id,
+            clean_session: true,
+            keep_alive: 0,
+            credentials: None,
+            will: None,
+        }
+    }
+    pub fn client_id(&self) -> &str {
+        &self.client_id
+    }
+    pub fn with_clean_session(mut self, clean_session: bool) -> Self {
+        self.clean_session = clean_session;
+        self
+    }
+    pub fn with_keep_alive(mut self, keep_alive: Duration) -> io::Result<Self> {
+        if keep_alive.subsec_nanos() != 0 {
+            return Err(io::Error::new(
+                INPUT,
+                "MQTT keepalive must be a whole number of seconds",
+            ));
+        }
+        self.keep_alive = u16::try_from(keep_alive.as_secs())
+            .map_err(|_| io::Error::new(INPUT, "MQTT keepalive exceeds protocol range"))?;
+        Ok(self)
+    }
+    pub fn with_credentials(
+        mut self,
+        username: impl Into<String>,
+        password: Option<String>,
+        cleartext: CleartextCredentials,
+    ) -> io::Result<Self> {
+        let username = username.into();
+        if username.is_empty()
+            || username.len() > u16::MAX as usize
+            || username.contains('\0')
+            || password
+                .as_ref()
+                .is_some_and(|p| p.is_empty() || p.len() > u16::MAX as usize)
+        {
+            return Err(io::Error::new(
+                INPUT,
+                "invalid MQTT credentials length or username",
+            ));
+        }
+        self.credentials = Some(Credentials {
+            username,
+            password,
+            cleartext,
+        });
+        Ok(self)
+    }
+    pub fn with_will(mut self, will: MqttWill) -> Self {
+        self.will = Some(will);
+        self
+    }
+    pub(super) fn connect(&self, tls: bool) -> io::Result<Connect> {
+        client_field(&self.client_id)?;
+        if !tls
+            && self
+                .credentials
+                .as_ref()
+                .is_some_and(|c| c.cleartext != CleartextCredentials::Allow)
+        {
+            return Err(io::Error::new(
+                INPUT,
+                "MQTT credentials require TLS or explicit cleartext opt-in",
+            ));
+        }
+        let mut connect = Connect::new(&self.client_id);
+        connect.clean_session = self.clean_session;
+        connect.keep_alive = self.keep_alive;
+        if let Some(w) = &self.will {
+            connect.last_will = Some(LastWill::new(
+                w.topic.clone(),
+                w.payload.clone(),
+                match w.qos {
+                    MqttWillQos::AtMostOnce => QoS::AtMostOnce,
+                    MqttWillQos::AtLeastOnce => QoS::AtLeastOnce,
+                    MqttWillQos::ExactlyOnce => QoS::ExactlyOnce,
+                },
+                w.retain,
+            ));
+        }
+        if let Some(c) = &self.credentials {
+            // rumqttc v4 encodes an empty password as absent (valid username-only).
+            connect.set_login(c.username.clone(), c.password.clone().unwrap_or_default());
+        }
+        if connect.size() > LIMIT {
+            return Err(io::Error::new(
+                INPUT,
+                "MQTT CONNECT exceeds maximum packet size",
+            ));
+        }
+        Ok(connect)
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MqttConnAck {
+    pub session_present: bool,
+}
+#[derive(Clone, Default)]
+pub struct MqttReady(Arc<Mutex<Option<MqttConnAck>>>);
+impl MqttReady {
+    /// Most recent accepted CONNACK, cleared when a new worker starts.
+    ///
+    /// Sample this after that cycle's Opened event. A raw Session emits Opening
+    /// before the worker starts, so Opening alone does not reset this snapshot.
+    pub fn snapshot(&self) -> Option<MqttConnAck> {
+        *self.0.lock().unwrap()
+    }
+    pub(super) fn set(&self, value: Option<MqttConnAck>) {
+        *self.0.lock().unwrap() = value;
+    }
+}
