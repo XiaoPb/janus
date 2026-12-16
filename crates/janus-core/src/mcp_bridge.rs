@@ -7,6 +7,8 @@
 use std::io::{self, Read, Write};
 
 pub mod pairing;
+#[cfg(windows)]
+pub mod windows;
 
 const MAGIC: [u8; 2] = *b"JM";
 const VERSION: u8 = 1;

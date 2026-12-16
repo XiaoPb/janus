@@ -2,7 +2,7 @@
 use janus_core::mcp_bridge::*;
 use std::{
     io,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -99,4 +99,280 @@ fn inherit_two_pipes_for_bounded_round_trip() -> io::Result<()> {
     );
     assert_eq!(eof, None);
     Ok(())
+}
+
+#[test]
+fn exact_one_instance() -> io::Result<()> {
+    use janus_core::mcp_bridge::pairing::Host;
+    use janus_core::mcp_bridge::windows::{ExpectedPeer, PrivateServer};
+    use std::time::Instant;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let instant = Instant::now();
+            let locator = Host::new(instant).unwrap().locator(instant).unwrap();
+            let listening = PrivateServer::create(locator)?;
+            assert!(PrivateServer::create(locator).is_err());
+            assert!(ExpectedPeer::open(std::process::id()).is_err());
+            drop(listening);
+            assert!(PrivateServer::create(locator).is_ok());
+            Ok(())
+        })
+}
+
+struct Reap(Child);
+impl Drop for Reap {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn test_runtime() -> io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+}
+
+#[test]
+#[ignore = "named-pipe subprocess, not a standalone test"]
+fn named_pipe_child() -> io::Result<()> {
+    use janus_core::mcp_bridge::{
+        pairing::{Challenge, Client},
+        windows::{ExpectedPeer, connect},
+    };
+    use std::{io::Read as _, time::Instant};
+    if std::env::var_os("JANUS_PRIVATE_NAMED_PIPE_TEST").is_none() {
+        return Ok(());
+    }
+    let mut bootstrap = io::stdin().lock();
+    let mut pid = [0; 4];
+    let mut invite = [0; 32];
+    bootstrap.read_exact(&mut pid)?;
+    bootstrap.read_exact(&mut invite)?;
+    let peer = ExpectedPeer::open(u32::from_le_bytes(pid))?;
+    test_runtime()?.block_on(async {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(3);
+        let mut client = Client::from_direct_invitation(invite, now).unwrap();
+        let mut pipe = connect(client.locator(now).unwrap(), peer, deadline).await?;
+        let ctx = pipe.peer_context()?;
+        pipe.write_all(&client.nonce(now).unwrap(), deadline)
+            .await?;
+        let mut challenge = [0; 64];
+        pipe.read_exact(&mut challenge, deadline).await?;
+        let (hello, pending) = client
+            .verify_host(
+                ctx,
+                Challenge {
+                    nonce: challenge[..32].try_into().unwrap(),
+                    host_proof: challenge[32..].try_into().unwrap(),
+                },
+                Instant::now(),
+            )
+            .unwrap();
+        pipe.write_all(&hello, deadline).await?;
+        let mut approval = pending.approve_locally(Instant::now()).unwrap();
+        let mut host_proof = [0; 32];
+        pipe.read_exact(&mut host_proof, deadline).await?;
+        pipe.write_all(&approval.proof(Instant::now()).unwrap(), deadline)
+            .await?;
+        let _paired = approval.verify_peer(host_proof, Instant::now()).unwrap();
+        let mut message = [0; 9];
+        pipe.read_exact(&mut message, deadline).await?;
+        assert_eq!(read_request(&mut &message[..])?.unwrap().id, 456);
+        // A generic typed transport failure only, never reads or mutates a chart.
+        let mut result = Vec::new();
+        write_reply(
+            &mut result,
+            Reply {
+                id: 456,
+                body: ReplyBody::Refused(Refusal::Unauthorized),
+            },
+        )?;
+        pipe.write_all(&result, deadline).await?;
+        // Parent deliberately waits on an idle channel until its deadline.
+        assert!(pipe.read_exact(&mut [0; 1], deadline).await.is_err());
+        Ok(())
+    })
+}
+
+#[test]
+fn owned_process_pipe_auth_and_cancelled_pending_read() -> io::Result<()> {
+    use janus_core::mcp_bridge::{
+        pairing::Host,
+        windows::{ExpectedPeer, PrivateServer},
+    };
+    use std::{io::Write as _, time::Instant};
+
+    test_runtime()?.block_on(async {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(3);
+        let mut host = Host::new(now).unwrap();
+        let locator = host.locator(now).unwrap();
+        let server = PrivateServer::create(locator)?;
+        let mut child = Reap(
+            Command::new(std::env::current_exe()?)
+                .args(["--ignored", "--exact", "named_pipe_child", "--nocapture"])
+                .env("JANUS_PRIVATE_NAMED_PIPE_TEST", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()?,
+        );
+        let peer = ExpectedPeer::open(child.0.id())?;
+        let mut bootstrap = child.0.stdin.take().unwrap();
+        bootstrap.write_all(&std::process::id().to_le_bytes())?;
+        bootstrap.write_all(host.direct_invitation(now).unwrap())?;
+        drop(bootstrap);
+        let mut pipe = server.accept(peer, deadline).await?;
+        let ctx = pipe.peer_context()?;
+        let mut nonce = [0; 32];
+        pipe.read_exact(&mut nonce, deadline).await?;
+        let challenge = host.challenge(ctx, nonce, Instant::now()).unwrap();
+        let mut body = [0; 64];
+        body[..32].copy_from_slice(&challenge.nonce);
+        body[32..].copy_from_slice(&challenge.host_proof);
+        pipe.write_all(&body, deadline).await?;
+        let mut proof = [0; 32];
+        pipe.read_exact(&mut proof, deadline).await?;
+        let mut approved = host
+            .verify_client(proof, Instant::now())
+            .unwrap()
+            .approve_locally(Instant::now())
+            .unwrap();
+        pipe.write_all(&approved.proof(Instant::now()).unwrap(), deadline)
+            .await?;
+        pipe.read_exact(&mut proof, deadline).await?;
+        let paired = approved.verify_peer(proof, Instant::now()).unwrap();
+        assert!(paired.matches_channel(pipe.peer_context()?, locator));
+        let mut request = Vec::new();
+        write_request(
+            &mut request,
+            Request {
+                id: 456,
+                body: RequestBody::ChartSummary,
+            },
+        )?;
+        pipe.write_all(&request, deadline).await?;
+        let mut result = [0; 10];
+        pipe.read_exact(&mut result, deadline).await?;
+        assert_eq!(
+            read_reply(&mut &result[..])?.unwrap(),
+            Reply {
+                id: 456,
+                body: ReplyBody::Refused(Refusal::Unauthorized)
+            }
+        );
+        // Second idle read's outer cancellation must drop the inner connection,
+        // even though the operation's own deadline remains in the future.
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                pipe.read_exact(&mut [0; 1], deadline)
+            )
+            .await
+            .is_err()
+        );
+        assert!(pipe.peer_context().is_err());
+        let status = loop {
+            if let Some(status) = child.0.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert!(status.success());
+        Ok(())
+    })
+}
+
+#[test]
+fn idle_accept_expires_and_releases_instance() -> io::Result<()> {
+    use janus_core::mcp_bridge::{
+        pairing::Host,
+        windows::{ExpectedPeer, PrivateServer},
+    };
+    use std::time::Instant;
+    test_runtime()?.block_on(async {
+        let now = Instant::now();
+        let name = Host::new(now).unwrap().locator(now).unwrap();
+        let listener = PrivateServer::create(name)?;
+        let child = Reap(
+            Command::new(std::env::current_exe()?)
+                .args(["--ignored", "--exact", "ipc_child", "--nocapture"])
+                .env("JANUS_PRIVATE_IPC_TEST_CHILD", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?,
+        );
+        let expected = ExpectedPeer::open(child.0.id())?;
+        let err = listener
+            .accept(expected, Instant::now() + Duration::from_millis(100))
+            .await
+            .err()
+            .expect("idle pipe cannot be accepted");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        // Windows can complete an already-cancelled overlapped accept on a
+        // subsequent reactor tick. Real invitations always choose a fresh name.
+        let release_deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            match PrivateServer::create(name) {
+                Ok(_) => break,
+                Err(error) if Instant::now() >= release_deadline => return Err(error),
+                Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn same_logon_wrong_owned_process_never_gets_a_channel() -> io::Result<()> {
+    use janus_core::mcp_bridge::{
+        pairing::Host,
+        windows::{ExpectedPeer, PrivateServer},
+    };
+    use std::{io::Write as _, time::Instant};
+    test_runtime()?.block_on(async {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(3);
+        let mut host = Host::new(now).unwrap();
+        let server = PrivateServer::create(host.locator(now).unwrap())?;
+        let mut expected = Reap(
+            Command::new(std::env::current_exe()?)
+                .args(["--ignored", "--exact", "ipc_child", "--nocapture"])
+                .env("JANUS_PRIVATE_IPC_TEST_CHILD", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?,
+        );
+        let held_expected = ExpectedPeer::open(expected.0.id())?;
+        let mut actual = Reap(
+            Command::new(std::env::current_exe()?)
+                .args(["--ignored", "--exact", "named_pipe_child", "--nocapture"])
+                .env("JANUS_PRIVATE_NAMED_PIPE_TEST", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?,
+        );
+        let mut bootstrap = actual.0.stdin.take().unwrap();
+        bootstrap.write_all(&std::process::id().to_le_bytes())?;
+        bootstrap.write_all(host.direct_invitation(now).unwrap())?;
+        drop(bootstrap);
+        let error = server
+            .accept(held_expected, deadline)
+            .await
+            .err()
+            .expect("wrong owned process must be rejected");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        // Keep the expected PID live through validation; do not test unrelated PIDs.
+        assert!(expected.0.try_wait()?.is_none());
+        Ok(())
+    })
 }
