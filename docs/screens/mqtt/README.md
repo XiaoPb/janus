@@ -10,6 +10,8 @@
 
 接收格式支持 Plaintext、JSON、Base64、Hex、CBOR、MsgPack，只影响接收消息的预览，不改变原始字节、导出或复制。无法按所选格式解读时，预览回退到 Hex。
 
+点击「EMQX 测试配置」仅创建一份未保存的表单草稿，填入 [EMQX 公共 Broker](https://www.emqx.com/en/mqtt/public-mqtt5-broker) 的 `broker.emqx.io:1883` 和新客户端 ID。它保留当前 MQTT 版本，不会自动连接、保存或覆盖原配置。此地址使用明文通信，请勿发送敏感数据。需要测试时再点击「连接」。
+
 连接时可选择 MQTT 3.1.1（默认）或 MQTT 5，两种版本均可使用 TCP 或 TLS。MQTT 5 固定开启 Clean Start，不保留会话，也不显示 3.1.1 的进程内恢复选项。选择 MQTT 5 不会在失败后降级到 3.1.1。
 
 实际连上 MQTT 5 后，新建订阅可展开「订阅选项」，配置订阅标识符、No Local、Retain as Published、保留消息处理和用户属性。订阅标识符可留空；填写时须为 1–268435455。用户属性以输入顺序发送，可重复使用同一个名称。

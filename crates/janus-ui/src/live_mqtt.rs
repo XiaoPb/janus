@@ -295,12 +295,49 @@ impl Book {
     }
 }
 type SavedDraft = ([String; 7], bool, bool, MqttVersion);
+
+fn emqx_test_draft(version: MqttVersion) -> SavedDraft {
+    (
+        [
+            String::new(), // Unnamed and unsaved: never update the selected profile.
+            String::new(),
+            "broker.emqx.io".into(),
+            "1883".into(),
+            defaults("mqtt").client,
+            String::new(), // No CA for intentional plaintext TCP.
+            "0".into(),
+        ],
+        false,
+        true,
+        version,
+    )
+}
 fn take_open_draft(
     drafts: &mut HashMap<String, SavedDraft>,
     key: Option<&str>,
 ) -> Option<SavedDraft> {
     drafts.remove(key?)
 }
+#[test]
+fn mqtt_emqx_preset_is_an_independent_insecure_public_draft_with_fresh_client() {
+    for version in [MqttVersion::V311, MqttVersion::V5] {
+        let (fields, tls, clean, selected_version) = emqx_test_draft(version);
+        assert_eq!(
+            [fields[0].as_str(), fields[1].as_str(), fields[5].as_str()],
+            ["", "", ""]
+        );
+        assert_eq!(
+            (fields[2].as_str(), fields[3].as_str(), fields[6].as_str()),
+            ("broker.emqx.io", "1883", "0")
+        );
+        assert!(!tls);
+        assert!(clean);
+        assert_eq!(selected_version, version);
+        assert!(!fields[4].is_empty());
+        assert!(fields[4].bytes().all(|byte| byte.is_ascii_alphanumeric()));
+    }
+}
+
 #[test]
 fn mqtt_new_never_resumes_the_anonymous_draft() {
     let mut saved = HashMap::new();
@@ -318,6 +355,7 @@ fn mqtt_new_never_resumes_the_anonymous_draft() {
 
 enum Edit {
     New,
+    EmqxPreset,
     Open(String),
     Copy,
     Save,
@@ -409,7 +447,7 @@ impl JanusApp {
                 book.one_shot.recovery = None;
                 set(&e.values[2].1, &defaults("mqtt").client, w, cx);
             }
-            Edit::Open(_) | Edit::New | Edit::Copy => {
+            Edit::Open(_) | Edit::New | Edit::Copy | Edit::EmqxPreset => {
                 let prior = book.values(e, cx);
                 let key = book.selected.clone();
                 if matches!(act, Edit::Copy) && book.selected.is_none() {
@@ -422,7 +460,9 @@ impl JanusApp {
                         (prior.clone(), e.opts.tls, book.clean_session, book.protocol),
                     );
                 }
+                let preset = matches!(act, Edit::EmqxPreset);
                 let (id, v) = match act {
+                    Edit::EmqxPreset => (None, Some(emqx_test_draft(book.protocol))),
                     Edit::Copy => {
                         let mut v = prior;
                         v[0].push_str(" (2)");
@@ -467,8 +507,17 @@ impl JanusApp {
                 if let Some((v, tls, clean, protocol)) = v {
                     book.protocol = protocol;
                     book.clean_session = clean;
-                    e.opts.tls = tls;
-                    book.assign(e, v, w, cx)
+                    if preset {
+                        // Fresh editor identities reject any old async CA picker result.
+                        net.ca_pick = None;
+                        let mut fresh = editor("mqtt", w, cx);
+                        fresh.opts.tls = tls;
+                        book.assign(&fresh, v, w, cx);
+                        ui.editors.insert(("mqtt", 0), fresh);
+                    } else {
+                        e.opts.tls = tls;
+                        book.assign(e, v, w, cx);
+                    }
                 } else {
                     ui.editors.insert(("mqtt", 0), editor("mqtt", w, cx));
                     set(&book.name, "", w, cx);
@@ -754,6 +803,7 @@ pub(in super::super) fn landing(
             .detach();
         }));
     let title = row()
+        .flex_wrap()
         .child(
             edit(
                 "mqtt-library",
@@ -770,6 +820,19 @@ pub(in super::super) fn landing(
         .child(
             text(l("连接配置", "Connection configuration"), t.ink)
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD),
+        )
+        .child(
+            edit(
+                "mqtt-emqx-preset",
+                l("EMQX 测试配置", "EMQX Test Preset"),
+                || Edit::EmqxPreset,
+                cx,
+            )
+            .disabled(busy)
+            .tooltip(l(
+                "仅填入公共明文连接配置，请勿发送敏感数据。",
+                "Fills a public, unencrypted connection preset. Do not send sensitive data.",
+            )),
         );
     let mut name = row()
         .child(input(&b.name, l("名称", "Name"), busy, t))
