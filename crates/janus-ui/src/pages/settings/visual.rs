@@ -1228,9 +1228,10 @@ pub(super) fn about(
                                     w("复制版本", "Copy version")
                                 })
                                 .on_click(cx.listener(|app, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        concat!("Janus ", env!("CARGO_PKG_VERSION")).to_owned(),
-                                    ));
+                                    cx.write_to_clipboard(ClipboardItem::new_string(format!(
+                                        "Janus {}",
+                                        about_version()
+                                    )));
                                     app.preferences.version_copied = true;
                                     cx.notify();
                                 })),

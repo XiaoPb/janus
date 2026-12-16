@@ -71,6 +71,22 @@ use preferences::{
     Drafts, Feedback, MemoryOnly, SECTIONS, Section, Section::*, Values, diagnostic,
 };
 
+fn format_about_version(version: &str, revision: Option<&str>) -> String {
+    match revision
+        .filter(|hash| hash.len() == 7 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        Some(hash) => format!("v{version}-{hash}"),
+        None => format!("v{version}"),
+    }
+}
+
+fn about_version() -> String {
+    format_about_version(
+        env!("CARGO_PKG_VERSION"),
+        option_env!("JANUS_BUILD_REVISION"),
+    )
+}
+
 #[derive(Default)]
 pub struct Preferences {
     pub(crate) interface_fonts: Vec<String>,
@@ -1275,11 +1291,7 @@ pub fn render(
         }),
         Shortcuts => render_section(|| shortcuts::reference(t, locale)),
         About => render_section(|| {
-            let summary = diagnostic(
-                env!("CARGO_PKG_VERSION"),
-                std::env::consts::OS,
-                context.mock(),
-            );
+            let summary = diagnostic(&about_version(), std::env::consts::OS, context.mock());
             let (header, updates) = visual::about(prefs, *t, locale, summary, cx);
             div()
                 .flex()
@@ -1466,6 +1478,19 @@ mod localization_tests {
             localized_feedback("连接参数无效，请检查速率与超时。", true)
                 .starts_with("Invalid connection parameters.")
         );
+    }
+
+    #[test]
+    fn about_version_falls_back_without_git_metadata() {
+        assert_eq!(
+            super::format_about_version("0.1.0", Some("837225e")),
+            "v0.1.0-837225e"
+        );
+        assert_eq!(
+            super::format_about_version("0.1.0", Some("bad hash")),
+            "v0.1.0"
+        );
+        assert_eq!(super::format_about_version("0.1.0", None), "v0.1.0");
     }
 
     #[test]

@@ -1,6 +1,72 @@
-use std::{env, fs, path::PathBuf};
+use std::{env, fs, path::PathBuf, process::Command};
+
+fn git(args: &[&str]) -> Option<String> {
+    let output = Command::new("git").args(args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let value = text.trim_end_matches(['\r', '\n']);
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn git_path(name: &str) -> Option<PathBuf> {
+    // Git resolves linked-worktree HEAD and shared refs to their actual
+    // locations. The build script runs in the crate's manifest directory.
+    git(&["rev-parse", "--git-path", name]).map(PathBuf::from)
+}
+
+fn watch(path: &std::path::Path) {
+    println!("cargo:rerun-if-changed={}", path.display());
+}
+
+fn stamp_source_revision() {
+    if let Some(revision) = source_revision() {
+        println!("cargo:rustc-env=JANUS_BUILD_REVISION={revision}");
+    } else {
+        // Don't inherit an unrelated revision from the build environment.
+        println!("cargo:rustc-env=JANUS_BUILD_REVISION=");
+    }
+}
+
+fn source_revision() -> Option<String> {
+    // Be explicit so non-Windows builds don't fall back to scanning the crate.
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=GIT_DIR");
+    println!("cargo:rerun-if-env-changed=GIT_COMMON_DIR");
+    // An archive may be extracted inside an unrelated repository.
+    let workspace = fs::canonicalize("../..").ok()?;
+    let root = fs::canonicalize(git(&["rev-parse", "--show-toplevel"])?).ok()?;
+    if workspace != root {
+        return None;
+    }
+    let head = git_path("HEAD").filter(|path| path.is_file())?;
+    watch(&head);
+
+    for name in ["packed-refs", "reftable/tables.list"] {
+        if let Some(path) = git_path(name).filter(|path| path.is_file()) {
+            watch(&path);
+        }
+    }
+    if let Some(reference) =
+        git(&["symbolic-ref", "--quiet", "HEAD"]).and_then(|name| git_path(&name))
+    {
+        if reference.is_file() {
+            watch(&reference);
+        } else if let Some(parent) = reference.ancestors().skip(1).find(|path| path.is_dir()) {
+            // A packed or unborn ref can first appear as a loose ref. Watching
+            // the missing file itself would rerun the build on every invocation.
+            watch(parent);
+        }
+    }
+
+    git(&["rev-parse", "--verify", "HEAD^{commit}"])
+        .filter(|hash| hash.len() >= 7 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .map(|hash| hash[..7].to_owned())
+}
 
 fn main() {
+    stamp_source_revision();
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
