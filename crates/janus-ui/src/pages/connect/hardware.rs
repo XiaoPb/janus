@@ -70,6 +70,8 @@ impl DeviceWorkspace {
 }
 impl JanusApp {
     pub(crate) fn sync_hardware_console(&mut self, w: &mut Window, cx: &mut Cx<'_>) {
+        #[cfg(all(windows, feature = "mcp-local-dev"))]
+        self.attach_local_mcp_uart_receipt(w, cx);
         let ui = &mut self.devices_ui;
         ui.mock
             .sessions
@@ -163,6 +165,65 @@ impl JanusApp {
         let Some(id) = self.live_tab else {
             return;
         };
+        self.initialize_hardware_console(id, port, p, w, cx);
+        self.devices_ui.select_tab("uart", Some(id));
+    }
+
+    #[cfg(all(windows, feature = "mcp-local-dev"))]
+    fn attach_local_mcp_uart_receipt(&mut self, w: &mut Window, cx: &mut Cx<'_>) {
+        let Some(opened) = self.preferences.mcp_local.take_uart_open_receipt() else {
+            return;
+        };
+        let id = opened.key.session_id;
+        if self.service.session_key(id) != Some(opened.key)
+            || !self
+                .service
+                .live_session(opened.key)
+                .is_some_and(|live| live.state == janus_services::TransportState::Open)
+            || self.live_configs.contains_key(&id)
+            || self.devices.iter().any(|tab| tab.device_id == id)
+        {
+            return;
+        }
+        let params = opened.params;
+        let port = params.port_name.clone();
+        let Some(parity) = super::super::models::PARITY_OPTIONS
+            .iter()
+            .position(|p| *p == params.parity)
+        else {
+            return;
+        };
+        let Some(stop) = params.stop_bits.checked_sub(1).filter(|stop| *stop <= 1) else {
+            return;
+        };
+        let mut profile = Profile::sample("uart", 0);
+        profile.baud = params.baud_rate.to_string();
+        profile.bits = params.data_bits;
+        profile.parity = parity;
+        profile.stop = stop as usize;
+        profile.flow = 0;
+        profile.dtr = false;
+        profile.rts = false;
+        self.live_configs.insert(id, params);
+        self.devices.push(crate::DeviceTab {
+            device_id: id,
+            port_name: port.clone(),
+            connected: true,
+        });
+        self.views.insert(id, crate::DeviceView::default());
+        // The service already opened and adopted this exact session. Only
+        // create its local presentation; never connect, focus or change route.
+        self.initialize_hardware_console(id, &port, profile, w, cx);
+    }
+
+    fn initialize_hardware_console(
+        &mut self,
+        id: u64,
+        port: &str,
+        p: Profile,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
+    ) {
         let prefs = self.preferences.applied();
         let mut s = Session::new(id, "uart", 0);
         s.hardware = true;
@@ -187,7 +248,6 @@ impl JanusApp {
             ));
         }
         self.devices_ui.mock.sessions.insert(id, s);
-        self.devices_ui.select_tab("uart", Some(id));
     }
     pub(super) fn console_action(
         &mut self,

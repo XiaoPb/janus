@@ -308,6 +308,7 @@ pub(in crate::pages::settings) fn panel(
     let gh_link_scope = state.gh_link_scope();
     let scope = state.scope();
     let uart_close_scope = scope == NativeScope::UartIdleClose;
+    let uart_open_scope = scope == NativeScope::UartDraftOpen;
     let rehearsal_scope = scope == NativeScope::UartWaitOnlyRehearsal;
     let mut body = div().flex().flex_col().gap(px(space::SM));
     match phase {
@@ -315,6 +316,7 @@ pub(in crate::pages::settings) fn panel(
             let selected = state.selected();
             let selected_trace = state.selected_trace();
             let close_selected = state.uart_close_selected();
+            let open_selected = state.uart_open_selected();
             body = body.child(crate::pages::choice::choice(
                 "mcp-local-scope",
                 l("共享范围", "Sharing Scope"),
@@ -338,6 +340,10 @@ pub(in crate::pages::settings) fn panel(
                         l("断开串口", "UART Disconnect").into(),
                     ),
                     (
+                        NativeScope::UartDraftOpen,
+                        l("打开串口", "Open UART").into(),
+                    ),
+                    (
                         NativeScope::UartWaitOnlyRehearsal,
                         l("串口等待演练", "UART Wait-Only Rehearsal").into(),
                     ),
@@ -352,6 +358,18 @@ pub(in crate::pages::settings) fn panel(
                     close_selected,
                     state.uart_close_candidates().to_vec(),
                     |app, target| app.preferences.mcp_local.select_uart_close(target),
+                    cx,
+                ));
+            } else if uart_open_scope {
+                body = body.child(crate::pages::choice::choice(
+                    "mcp-open-draft",
+                    l(
+                        "本次运行已用的串口配置",
+                        "Prior UART Configuration (This Run)",
+                    ),
+                    open_selected,
+                    state.uart_open_options(),
+                    |app, choice| app.preferences.mcp_local.select_uart_open(choice),
                     cx,
                 ));
             } else if !factory_scope {
@@ -413,6 +431,8 @@ pub(in crate::pages::settings) fn panel(
                 .primary()
                 .disabled(if uart_close_scope {
                     close_selected.is_none()
+                } else if uart_open_scope {
+                    open_selected.is_none()
                 } else {
                     !factory_scope && selected.is_none()
                 })
@@ -425,6 +445,7 @@ pub(in crate::pages::settings) fn panel(
                             || capture_scope
                             || gh_link_scope
                             || uart_close_scope
+                            || uart_open_scope
                             || app.preferences.mcp_local.selected_trace() == selected_trace)
                     {
                         if factory_scope {
@@ -432,6 +453,10 @@ pub(in crate::pages::settings) fn panel(
                         } else if uart_close_scope {
                             if let Some(target) = close_selected {
                                 app.start_local_mcp_uart_close(target);
+                            }
+                        } else if uart_open_scope {
+                            if let Some(choice) = open_selected {
+                                app.start_local_mcp_uart_open(choice, window, cx);
                             }
                         } else if let Some(target) = selected {
                             app.start_local_mcp(target);
@@ -469,6 +494,11 @@ pub(in crate::pages::settings) fn panel(
                     "离线产测演练 · 允许取消本次演练",
                     "Offline Factory Rehearsal · Allow Cancelling This Rehearsal",
                 ));
+            } else if uart_open_scope {
+                body = body.child(l("打开串口", "Open UART"));
+                if let Some(label) = state.uart_open_label() {
+                    body = body.child(div().truncate().child(label));
+                }
             } else if uart_close_scope {
                 body = body.child(l("断开串口", "UART Disconnect"));
                 if let Some((_, name)) = state
@@ -513,6 +543,7 @@ pub(in crate::pages::settings) fn panel(
                 && !capture_scope
                 && !gh_link_scope
                 && !uart_close_scope
+                && !uart_open_scope
                 && let Some((_, name)) = state
                     .traces()
                     .iter()
@@ -581,6 +612,49 @@ pub(in crate::pages::settings) fn panel(
                                 })),
                         );
                     body = body.child(row(buttons));
+                }
+            } else if uart_open_scope {
+                use janus_core::mcp_bridge::UartOpenStatus;
+                if let Some(label) = state.uart_open_label() {
+                    body = body.child(div().truncate().child(label));
+                }
+                if state.uart_open_waiting() {
+                    body = body.child(l(
+                        "打开串口可能改变设备状态。是否打开所选串口？",
+                        "Opening a UART may change device state. Open the selected UART?",
+                    ));
+                    let buttons = div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(space::SM))
+                        .child(
+                            regular_button(Button::new("mcp-open-deny"))
+                                .label(l("拒绝", "Deny"))
+                                .outline()
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    app.respond_local_mcp_uart_open(generation, false, window);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            regular_button(Button::new("mcp-open-approve"))
+                                .label(l("打开串口", "Open UART"))
+                                .primary()
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    app.respond_local_mcp_uart_open(generation, true, window);
+                                    cx.notify();
+                                })),
+                        );
+                    body = body.child(row(buttons));
+                } else if let Some(status) = match state.uart_open_status() {
+                    UartOpenStatus::Idle => None,
+                    UartOpenStatus::Opening => Some(l("正在打开串口", "Opening UART")),
+                    UartOpenStatus::Opened => Some(l("串口已打开", "UART Opened")),
+                    UartOpenStatus::Failed => Some(l("串口打开失败", "UART Open Failed")),
+                    UartOpenStatus::Cancelled => Some(l("已取消", "Cancelled")),
+                    UartOpenStatus::TimedOut => Some(l("超时", "Timed Out")),
+                } {
+                    body = body.child(status);
                 }
             } else if factory_scope {
                 body = body.child(factory_controls(state, en, cx));

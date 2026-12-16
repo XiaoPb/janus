@@ -12,9 +12,11 @@ use janus_core::mcp_bridge::{
     windows::{HostPending, PipeLiveness, PrivateServer},
 };
 use janus_services::{
-    AppService, McpCaptureAction, McpCaptureConsent, McpCaptureStatus, McpGhRpcLinkStatusConsent,
-    McpGhRpcQueryRefusal, McpUartCaptureGrant, McpUartCloseConsent, McpUartCloseRefusal,
-    ServiceMode, SessionKey, StreamBinding, TransportState, TransportType,
+    AppService, ConnectParams, McpCaptureAction, McpCaptureConsent, McpCaptureStatus,
+    McpGhRpcLinkStatusConsent, McpGhRpcQueryRefusal, McpUartCaptureGrant, McpUartCloseConsent,
+    McpUartCloseRefusal, McpUartOpenConsent, McpUartOpenGrant, McpUartOpenRefusal,
+    McpUartOpenState, McpUartOpened, ServiceMode, SessionKey, StreamBinding, TransportState,
+    TransportType,
     automation::mcp_rehearsal::{
         McpAutomationRehearsal, RehearsalAction, RehearsalConsent, RehearsalRefusal,
         RehearsalStatus,
@@ -96,6 +98,7 @@ pub(crate) enum NativeScope {
     UartCapture,
     GhRpcLinkStatus,
     UartIdleClose,
+    UartDraftOpen,
     UartWaitOnlyRehearsal,
 }
 
@@ -211,6 +214,68 @@ impl UartClose {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct UartOpenChoice {
+    epoch: u64,
+    index: usize,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum UartOpenCall {
+    Request,
+    Status,
+}
+
+#[derive(Default)]
+struct UartOpen {
+    selected: Option<UartOpenChoice>,
+    grant: Option<McpUartOpenGrant>,
+    revision: u64,
+    focus: Option<Arc<AtomicBool>>,
+    window: Option<gpui_kit::WindowId>,
+    activation: Option<gpui_kit::Subscription>,
+    offered: bool,
+    spent: bool,
+    action: Option<UartOpenCall>,
+    consent: Option<McpUartOpenConsent>,
+    status: Option<wire::UartOpenStatus>,
+}
+
+fn uart_open_label(draft: &ConnectParams) -> String {
+    let parity = match draft.parity {
+        janus_services::Parity::None => "N",
+        janus_services::Parity::Even => "E",
+        janus_services::Parity::Odd => "O",
+    };
+    format!(
+        "{} / {} / {}{}{}",
+        draft.port_name, draft.baud_rate, draft.data_bits, parity, draft.stop_bits
+    )
+}
+
+fn uart_open_request_receipt(status: wire::UartOpenStatus) -> wire::ReplyBody {
+    use wire::{Refusal, ReplyBody, UartOpenStatus};
+    // The authenticated pipe validates replies against the exact request.
+    // Only the separate Status call can carry a UartOpen(status) payload.
+    match status {
+        UartOpenStatus::Opening => ReplyBody::OpenRequested,
+        UartOpenStatus::Cancelled | UartOpenStatus::TimedOut => {
+            ReplyBody::Refused(Refusal::Cancelled)
+        }
+        UartOpenStatus::Failed => ReplyBody::Refused(Refusal::Unauthorized),
+        UartOpenStatus::Idle | UartOpenStatus::Opened => ReplyBody::Refused(Refusal::Stale),
+    }
+}
+
+fn uart_open_refusal(reason: McpUartOpenRefusal) -> wire::Refusal {
+    match reason {
+        McpUartOpenRefusal::Busy => wire::Refusal::Busy,
+        McpUartOpenRefusal::Stale => wire::Refusal::Stale,
+        McpUartOpenRefusal::Cancelled => wire::Refusal::Cancelled,
+        McpUartOpenRefusal::Unavailable => wire::Refusal::Unauthorized,
+    }
+}
+
 fn uart_close_refusal(reason: McpUartCloseRefusal) -> wire::ReplyBody {
     use McpUartCloseRefusal::*;
     wire::ReplyBody::Refused(match reason {
@@ -280,6 +345,7 @@ enum Event {
     CaptureAction(CaptureCall),
     GhLinkAction,
     UartCloseAction,
+    UartOpenAction(UartOpenCall),
     RehearsalAction(RehearsalCall),
     TerminalDone,
     Closed,
@@ -469,6 +535,8 @@ fn request_event(body: wire::RequestBody) -> Event {
         wire::RequestBody::UartCaptureStop => Event::CaptureAction(CaptureCall::Stop),
         wire::RequestBody::GhRpcRequestLinkStatus => Event::GhLinkAction,
         wire::RequestBody::UartRequestClose => Event::UartCloseAction,
+        wire::RequestBody::UartRequestOpen => Event::UartOpenAction(UartOpenCall::Request),
+        wire::RequestBody::UartOpenStatus => Event::UartOpenAction(UartOpenCall::Status),
         wire::RequestBody::UartRehearsalStart => {
             Event::RehearsalAction(RehearsalCall::Change(RehearsalAction::Start))
         }
@@ -636,6 +704,12 @@ pub(crate) struct Desktop {
     gh_link_scope: bool,
     uart_close_scope: bool,
     uart_close: UartClose,
+    uart_open_scope: bool,
+    uart_open: UartOpen,
+    uart_open_choices: Vec<ConnectParams>,
+    uart_open_revision: u64,
+    uart_open_attempt: u64,
+    uart_open_receipt: Option<McpUartOpened>,
     rehearsal_scope: bool,
     rehearsal: UartRehearsal,
     gh_link_until: Option<Instant>,
@@ -707,6 +781,8 @@ impl Desktop {
             NativeScope::UartCapture
         } else if self.uart_close_scope {
             NativeScope::UartIdleClose
+        } else if self.uart_open_scope {
+            NativeScope::UartDraftOpen
         } else if self.rehearsal_scope {
             NativeScope::UartWaitOnlyRehearsal
         } else if self.gh_link_scope {
@@ -728,12 +804,17 @@ impl Desktop {
                     NativeScope::UartCapture
                         | NativeScope::GhRpcLinkStatus
                         | NativeScope::UartIdleClose
+                        | NativeScope::UartDraftOpen
                         | NativeScope::UartWaitOnlyRehearsal
                 );
             self.factory_scope = scope == NativeScope::Factory;
             self.capture_scope = scope == NativeScope::UartCapture;
             self.gh_link_scope = scope == NativeScope::GhRpcLinkStatus;
             self.uart_close_scope = scope == NativeScope::UartIdleClose;
+            self.uart_open_scope = scope == NativeScope::UartDraftOpen;
+            if entering_sensitive || !self.uart_open_scope {
+                self.uart_open = UartOpen::default();
+            }
             self.rehearsal_scope = scope == NativeScope::UartWaitOnlyRehearsal;
             if entering_sensitive || !self.uart_close_scope {
                 self.uart_close = UartClose::default();
@@ -947,6 +1028,10 @@ impl Desktop {
         self.gh_link_prompt = None;
         self.gh_link_spent = false;
         self.uart_close = UartClose::default();
+        // Dropping the exact grant immediately revokes new worker IO; its
+        // service-side reservation survives until the worker proves release.
+        self.uart_open = UartOpen::default();
+        self.uart_open_choices.clear();
         self.factory.retire(Instant::now());
         self.factory_until = None;
         self.task = None;
@@ -979,6 +1064,7 @@ impl Desktop {
         if !self.enabled
             || self.factory_scope
             || self.uart_close_scope
+            || self.uart_open_scope
             || self.task.is_some()
             || self.selected != Some(expected)
             || ((self.capture_scope || self.rehearsal_scope)
@@ -1194,6 +1280,15 @@ impl Desktop {
                 }
                 self.factory.tick(now);
             }
+        } else if self.task.is_some() && self.uart_open_scope {
+            if !settings_visible
+                || !self.uart_open_focused()
+                || (self.phase != Phase::Connected
+                    && self.invite_by.is_none_or(|until| now >= until))
+                || self.connection.as_ref().is_some_and(|c| !c.alive())
+            {
+                self.close(Phase::Idle);
+            }
         } else if self.task.is_some() && self.uart_close_scope {
             if self.phase != Phase::Connected
                 && (!settings_visible
@@ -1279,6 +1374,12 @@ impl Desktop {
                         self.send(Directive::Grant(wire::GrantRoster::FactoryOffline));
                         continue;
                     }
+                    if self.uart_open_scope {
+                        self.connection = Some(connection);
+                        // L2 alone decides when the frozen draft is observable.
+                        // sync_uart_open will advertise only when it is ready.
+                        continue;
+                    }
                     if self.uart_close_scope {
                         self.uart_close.until = Some(now + GRANT_TTL);
                         self.connection = Some(connection);
@@ -1327,7 +1428,8 @@ impl Desktop {
                             || self.capture_grant.is_some()
                             || self.rehearsal.grant.is_some()
                             || self.gh_link_until.is_some()
-                            || self.uart_close.until.is_some())
+                            || self.uart_close.until.is_some()
+                            || self.uart_open.offered)
                         && self.connection.as_ref().is_some_and(Connection::alive) =>
                 {
                     self.phase = Phase::Connected;
@@ -1336,6 +1438,15 @@ impl Desktop {
                     if self.phase == Phase::Connected && self.factory_scope && settings_visible =>
                 {
                     self.factory_action(call, now);
+                }
+                Ok(Event::UartOpenAction(call))
+                    if self.phase == Phase::Connected
+                        && self.uart_open_scope
+                        && settings_visible
+                        && self.uart_open.action.is_none()
+                        && self.uart_open.consent.is_none() =>
+                {
+                    self.uart_open.action = Some(call);
                 }
                 Ok(Event::UartCloseAction)
                     if self.phase == Phase::Connected
@@ -1408,6 +1519,240 @@ impl Desktop {
         candidates_changed
             || old != (self.phase, self.selected, self.waiting(), self.reveal_until)
             || old_factory != (self.factory_status(), self.factory_pending())
+    }
+
+    pub(crate) fn uart_open_selected(&self) -> Option<UartOpenChoice> {
+        self.uart_open.selected
+    }
+
+    pub(crate) fn uart_open_options(&self) -> Vec<(UartOpenChoice, String)> {
+        self.uart_open_choices
+            .iter()
+            .enumerate()
+            .map(|(index, draft)| {
+                (
+                    UartOpenChoice {
+                        epoch: self.uart_open_revision,
+                        index,
+                    },
+                    uart_open_label(draft),
+                )
+            })
+            .collect()
+    }
+
+    pub(crate) fn uart_open_label(&self) -> Option<String> {
+        self.uart_open_draft().map(uart_open_label)
+    }
+
+    pub(crate) fn uart_open_waiting(&self) -> bool {
+        self.uart_open.consent.is_some()
+    }
+
+    pub(crate) fn uart_open_status(&self) -> wire::UartOpenStatus {
+        self.uart_open.status.unwrap_or(wire::UartOpenStatus::Idle)
+    }
+
+    fn uart_open_focused(&self) -> bool {
+        self.uart_open
+            .focus
+            .as_ref()
+            .is_some_and(|focus| focus.load(Ordering::Acquire))
+    }
+
+    fn uart_open_draft(&self) -> Option<&ConnectParams> {
+        let choice = self.uart_open_selected()?;
+        (choice.epoch != 0 && choice.epoch == self.uart_open_revision)
+            .then(|| self.uart_open_choices.get(choice.index))
+            .flatten()
+    }
+
+    fn refresh_uart_open(&mut self, choices: &[ConnectParams]) -> bool {
+        if self.task.is_some() {
+            if self.uart_open_scope && self.uart_open_draft().is_none_or(|c| !choices.contains(c)) {
+                self.close(Phase::Idle);
+                return true;
+            }
+            return false;
+        }
+        if self.uart_open_choices == choices {
+            return false;
+        }
+        self.uart_open_choices.clear();
+        self.uart_open.selected = None;
+        // No wrap or reuse of a GPUI menu selection ID.
+        if let Some(revision) = self.uart_open_revision.checked_add(1) {
+            self.uart_open_revision = revision;
+            if self.uart_open_scope {
+                self.uart_open_choices.extend_from_slice(choices);
+            }
+        }
+        true
+    }
+
+    pub(crate) fn select_uart_open(&mut self, choice: UartOpenChoice) {
+        if self.enabled
+            && self.uart_open_scope
+            && self.task.is_none()
+            && choice.epoch == self.uart_open_revision
+            && self.uart_open_choices.get(choice.index).is_some()
+        {
+            self.uart_open.selected = Some(choice);
+        }
+    }
+
+    pub(crate) fn take_uart_open_receipt(&mut self) -> Option<McpUartOpened> {
+        self.uart_open_receipt.take()
+    }
+
+    fn sync_uart_open(&mut self, service: &mut AppService, visible: bool, now: Instant) -> bool {
+        service.settle_mcp_uart_open(now);
+        let Some(grant) = self.uart_open.grant.as_ref() else {
+            return false;
+        };
+        let active = visible
+            && self.uart_open_focused()
+            && self.uart_open_draft().is_some()
+            && self.connection.as_ref().is_none_or(Connection::alive);
+        if !active {
+            service.revoke_mcp_uart_open(grant, now);
+            self.close(Phase::Idle);
+            return true;
+        }
+        let before = (
+            self.uart_open_status(),
+            self.uart_open_waiting(),
+            self.uart_open.offered,
+        );
+        let Ok((state, opened)) =
+            service.poll_mcp_uart_open(grant, self.uart_open.revision, active, now)
+        else {
+            self.close(Phase::Failed);
+            return true;
+        };
+        if let Some(opened) = opened {
+            self.uart_open_receipt = Some(opened);
+        }
+        self.uart_open.status = Some(match state {
+            McpUartOpenState::Observing | McpUartOpenState::ReadyForApproval => {
+                wire::UartOpenStatus::Idle
+            }
+            McpUartOpenState::Opening => wire::UartOpenStatus::Opening,
+            McpUartOpenState::Opened => wire::UartOpenStatus::Opened,
+            McpUartOpenState::Failed => wire::UartOpenStatus::Failed,
+            McpUartOpenState::Cancelled => wire::UartOpenStatus::Cancelled,
+            McpUartOpenState::TimedOut => wire::UartOpenStatus::TimedOut,
+        });
+        if !self.uart_open.offered
+            && matches!(
+                state,
+                McpUartOpenState::Failed | McpUartOpenState::Cancelled | McpUartOpenState::TimedOut
+            )
+        {
+            self.close(Phase::Failed);
+            return true;
+        }
+        if self.phase == Phase::Pairing
+            && self.connection.is_some()
+            && !self.uart_open.offered
+            && state == McpUartOpenState::ReadyForApproval
+        {
+            self.uart_open.offered = true;
+            self.send(Directive::Grant(wire::GrantRoster::UartDraftOpen));
+            return true;
+        }
+        if !matches!(
+            state,
+            McpUartOpenState::Observing | McpUartOpenState::ReadyForApproval
+        ) && self.uart_open.consent.take().is_some()
+        {
+            self.send(Directive::Answer(uart_open_request_receipt(
+                self.uart_open_status(),
+            )));
+            return true;
+        }
+        if let Some(action) = self.uart_open.action.take() {
+            let body = match action {
+                UartOpenCall::Status => wire::ReplyBody::UartOpen(self.uart_open_status()),
+                UartOpenCall::Request if self.uart_open.spent => {
+                    wire::ReplyBody::Refused(wire::Refusal::Unauthorized)
+                }
+                UartOpenCall::Request => {
+                    self.uart_open.spent = true;
+                    match service.prepare_mcp_uart_open(grant, self.uart_open.revision, active, now)
+                    {
+                        Ok(consent) => {
+                            self.uart_open.consent = Some(consent);
+                            return true;
+                        }
+                        Err(reason) => wire::ReplyBody::Refused(uart_open_refusal(reason)),
+                    }
+                }
+            };
+            self.send(Directive::Answer(body));
+        }
+        before
+            != (
+                self.uart_open_status(),
+                self.uart_open_waiting(),
+                self.uart_open.offered,
+            )
+    }
+
+    fn respond_uart_open(
+        &mut self,
+        service: &mut AppService,
+        generation: u64,
+        window: gpui_kit::WindowId,
+        allow: bool,
+        visible: bool,
+        now: Instant,
+    ) {
+        if self.generation != generation
+            || !self.uart_open_scope
+            || self.phase != Phase::Connected
+            || self.uart_open.window != Some(window)
+        {
+            return;
+        }
+        let Some(consent) = self.uart_open.consent.take() else {
+            return;
+        };
+        let Some(grant) = self.uart_open.grant.as_ref() else {
+            return;
+        };
+        let Some((focus, connection)) = self.uart_open.focus.clone().zip(self.connection.clone())
+        else {
+            self.close(Phase::Idle);
+            return;
+        };
+        let live = move || {
+            focus.load(Ordering::Acquire) && connection.alive() && focus.load(Ordering::Acquire)
+        };
+        if !visible || !live() || self.uart_open_draft().is_none() {
+            service.revoke_mcp_uart_open(grant, now);
+            self.close(Phase::Idle);
+            return;
+        }
+        let body = match service.approve_mcp_uart_open(
+            grant,
+            consent,
+            allow,
+            self.uart_open.revision,
+            live,
+            now,
+        ) {
+            Ok(()) if allow => {
+                self.uart_open.status = Some(wire::UartOpenStatus::Opening);
+                uart_open_request_receipt(wire::UartOpenStatus::Opening)
+            }
+            Ok(()) | Err(McpUartOpenRefusal::Cancelled) => {
+                self.uart_open.status = Some(wire::UartOpenStatus::Cancelled);
+                uart_open_request_receipt(wire::UartOpenStatus::Cancelled)
+            }
+            Err(reason) => wire::ReplyBody::Refused(uart_open_refusal(reason)),
+        };
+        self.send(Directive::Answer(body));
     }
 
     fn finish_uart_close(&mut self, body: wire::ReplyBody, now: Instant) {
@@ -1988,6 +2333,7 @@ impl JanusApp {
     pub(crate) fn poll_local_mcp(&mut self) -> bool {
         let visible = self.route == Route::Settings && self.preferences.mcp_storage_visible();
         if !self.preferences.mcp_local.enabled() {
+            self.service.settle_mcp_uart_open(Instant::now());
             self.preferences.mcp_local.settle_capture(&mut self.service);
             self.preferences
                 .mcp_local
@@ -2017,6 +2363,12 @@ impl JanusApp {
             Vec::new()
         };
         let close_choices_changed = self.preferences.mcp_local.refresh_uart_close(close_choices);
+        let open_choices = if self.preferences.mcp_local.uart_open_scope {
+            self.service.settings().recent_connections()
+        } else {
+            &[]
+        };
+        let open_choices_changed = self.preferences.mcp_local.refresh_uart_open(open_choices);
         let mut fresh = self.plot_workspace.mcp_candidates(&self.service);
         if self.preferences.mcp_local.gh_link_scope() {
             filter_gh_link_candidates(&self.service, &mut fresh);
@@ -2042,6 +2394,10 @@ impl JanusApp {
             .preferences
             .mcp_local
             .sync_uart_close(&self.service, visible, now);
+        let open_changed =
+            self.preferences
+                .mcp_local
+                .sync_uart_open(&mut self.service, visible, now);
         let rehearsal_changed =
             self.preferences
                 .mcp_local
@@ -2052,9 +2408,90 @@ impl JanusApp {
             || rehearsal_changed
             || close_changed
             || close_choices_changed
+            || open_choices_changed
+            || open_changed
             || link_changed
             || changed
             || traces_changed
+    }
+
+    pub(crate) fn start_local_mcp_uart_open(
+        &mut self,
+        choice: UartOpenChoice,
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::Context<JanusApp>,
+    ) {
+        let visible = self.route == Route::Settings && self.preferences.mcp_storage_visible();
+        let state = &mut self.preferences.mcp_local;
+        if !visible
+            || !window.is_window_active()
+            || !state.enabled
+            || !state.uart_open_scope
+            || state.task.is_some()
+            || state.uart_open_selected() != Some(choice)
+            || state.uart_open_receipt.is_some()
+        {
+            return;
+        }
+        let Some(draft) = state.uart_open_draft().cloned() else {
+            return;
+        };
+        if !self
+            .service
+            .settings()
+            .recent_connections()
+            .contains(&draft)
+        {
+            return;
+        }
+        let Some(revision) = state.uart_open_attempt.checked_add(1) else {
+            state.close(Phase::Failed);
+            return;
+        };
+        state.uart_open_attempt = revision;
+        let now = Instant::now();
+        let Ok(grant) = self
+            .service
+            .capture_mcp_uart_open_draft(draft, revision, now)
+        else {
+            state.close(Phase::Failed);
+            return;
+        };
+        state.start_task(None, None, now);
+        if state.phase == Phase::Starting {
+            let focus = Arc::new(AtomicBool::new(true));
+            let observer = focus.clone();
+            state.uart_open.activation =
+                Some(cx.observe_window_activation(window, move |_, window, _| {
+                    if !window.is_window_active() {
+                        // Losing focus permanently revokes this attempt.
+                        observer.store(false, Ordering::Release);
+                    }
+                }));
+            state.uart_open.window = Some(window.window_handle().window_id());
+            state.uart_open.focus = Some(focus);
+            state.uart_open.revision = revision;
+            state.uart_open.grant = Some(grant);
+        }
+    }
+
+    pub(crate) fn respond_local_mcp_uart_open(
+        &mut self,
+        generation: u64,
+        allow: bool,
+        window: &gpui_kit::Window,
+    ) {
+        let visible = self.route == Route::Settings
+            && self.preferences.mcp_storage_visible()
+            && window.is_window_active();
+        self.preferences.mcp_local.respond_uart_open(
+            &mut self.service,
+            generation,
+            window.window_handle().window_id(),
+            allow,
+            visible,
+            Instant::now(),
+        );
     }
 
     pub(crate) fn start_local_mcp_uart_close(&mut self, target: UartCloseTarget) {
@@ -2077,6 +2514,7 @@ impl JanusApp {
 
     pub(crate) fn stop_local_mcp(&mut self, generation: u64) {
         self.preferences.mcp_local.stop(generation);
+        self.service.settle_mcp_uart_open(Instant::now());
         self.preferences.mcp_local.settle_capture(&mut self.service);
         self.preferences
             .mcp_local
@@ -2581,6 +3019,114 @@ mod tests {
         desktop.poll(vec![], true, now, &mut view);
         assert_eq!(desktop.phase(), Phase::Idle);
         assert!(stopped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn uart_open_choices_are_explicit_and_stale_snapshot_indexes_cannot_retarget() {
+        let mut desktop = Desktop::default();
+        desktop.enable(true);
+        desktop.select_scope(NativeScope::UartDraftOpen);
+        let a = ConnectParams {
+            port_name: "COM71".into(),
+            baud_rate: 9600,
+            ..Default::default()
+        };
+        let b = ConnectParams {
+            port_name: "COM71".into(),
+            baud_rate: 115_200,
+            ..Default::default()
+        };
+        assert!(desktop.refresh_uart_open(&[a.clone(), b.clone()]));
+        assert!(desktop.uart_open_selected().is_none());
+        let choice = desktop.uart_open_options()[0].0;
+        desktop.select_uart_open(choice);
+        assert_eq!(desktop.uart_open_draft(), Some(&a));
+        assert!(desktop.refresh_uart_open(std::slice::from_ref(&b)));
+        assert!(desktop.uart_open_selected().is_none());
+        desktop.select_uart_open(choice);
+        assert!(desktop.uart_open_draft().is_none());
+        let choice = desktop.uart_open_options()[0].0;
+        desktop.select_uart_open(choice);
+        assert_eq!(desktop.uart_open_draft(), Some(&b));
+        desktop.select_scope(NativeScope::Chart);
+        desktop.select_scope(NativeScope::UartDraftOpen);
+        assert!(desktop.uart_open_draft().is_none());
+    }
+
+    #[test]
+    fn uart_open_never_offers_unobserved_draft_and_cancels_on_focus_or_route_loss() {
+        let now = Instant::now();
+        let target = crate::mcp_live::tests::target(9, 2, 3);
+        let mut view = crate::pages::plot::PlotWorkspace::private_mcp_fixture_view(target);
+        for focus_lost in [false, true] {
+            let (task, events, directives, stopped) = channel(now);
+            let focus = Arc::new(AtomicBool::new(true));
+            let mut desktop = Desktop {
+                enabled: true,
+                task: Some(task),
+                phase: Phase::Pairing,
+                uart_open_scope: true,
+                uart_open: UartOpen {
+                    focus: Some(focus.clone()),
+                    ..UartOpen::default()
+                },
+                ..Desktop::default()
+            };
+            desktop.time_invitation(now);
+            events
+                .send(Event::Paired(Connection::Fixture(Arc::new(
+                    AtomicBool::new(true),
+                ))))
+                .unwrap();
+            desktop.poll(Vec::new(), true, now, &mut view);
+            assert_eq!(desktop.phase(), Phase::Pairing);
+            assert!(!desktop.uart_open.offered);
+            assert!(directives.try_recv().is_err());
+            if focus_lost {
+                focus.store(false, Ordering::Release);
+            }
+            desktop.poll(Vec::new(), focus_lost, now, &mut view);
+            assert_eq!(desktop.phase(), Phase::Idle);
+            assert!(stopped.load(Ordering::Acquire));
+            assert!(directives.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn uart_open_request_replies_never_use_status_payload() {
+        use wire::{Refusal, ReplyBody, UartOpenStatus};
+        assert_eq!(
+            uart_open_request_receipt(UartOpenStatus::Opening),
+            ReplyBody::OpenRequested
+        );
+        assert_eq!(
+            uart_open_request_receipt(UartOpenStatus::Cancelled),
+            ReplyBody::Refused(Refusal::Cancelled)
+        );
+        assert_eq!(
+            uart_open_request_receipt(UartOpenStatus::TimedOut),
+            ReplyBody::Refused(Refusal::Cancelled)
+        );
+        assert!(matches!(
+            uart_open_request_receipt(UartOpenStatus::Failed),
+            ReplyBody::Refused(_)
+        ));
+    }
+
+    #[test]
+    fn uart_open_wire_requests_do_not_carry_target_configuration() {
+        assert!(matches!(
+            request_event(wire::RequestBody::UartRequestOpen),
+            Event::UartOpenAction(UartOpenCall::Request)
+        ));
+        assert!(matches!(
+            request_event(wire::RequestBody::UartOpenStatus),
+            Event::UartOpenAction(UartOpenCall::Status)
+        ));
+        assert_eq!(
+            Desktop::default().uart_open_status(),
+            wire::UartOpenStatus::Idle
+        );
     }
 
     #[test]

@@ -31,6 +31,8 @@ fn action(request: wire::Request) -> Call {
         | wire::RequestBody::UartCaptureStop
         | wire::RequestBody::GhRpcRequestLinkStatus
         | wire::RequestBody::UartRequestClose
+        | wire::RequestBody::UartRequestOpen
+        | wire::RequestBody::UartOpenStatus
         | wire::RequestBody::UartRehearsalStart
         | wire::RequestBody::UartRehearsalStatus
         | wire::RequestBody::UartRehearsalStop => {

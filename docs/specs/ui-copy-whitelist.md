@@ -77,3 +77,16 @@
 - 已打开的 GH-RPC 串口波形 / Open GH-RPC UART Waveform
 - 只读查询；仅报告是否已入队 / Read-only query; reports queue admission only
 - 批准发送 LinkStatus 查询 / Approve LinkStatus Query
+
+
+### Local MCP preview: same-app-session UART open
+
+- 打开串口 / Open UART
+- 本次运行已用的串口配置 / Prior UART Configuration (This Run)
+- Selected local configuration: port, baud and data bits/parity/stop bits; no transport identifiers, paths or data.
+- 打开串口可能改变设备状态。是否打开所选串口？ / Opening a UART may change device state. Open the selected UART?
+- 正在打开串口 / Opening UART
+- 串口已打开 / UART Opened
+- 串口打开失败 / UART Open Failed
+- 已取消 / Cancelled
+- 超时 / Timed Out
