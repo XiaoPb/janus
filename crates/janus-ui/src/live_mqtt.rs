@@ -1197,25 +1197,30 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
     let epoch = s.epoch;
     let mut wrap = stack().flex_1().min_h_0().overflow_hidden();
     let mut header = row().flex_wrap();
-    header = header.child(crate::pages::choice::select(
-        format!("mqtt-receive-format-{id}"),
-        l("接收格式", "Receive format"),
-        "Plaintext",
-        Some(v.receive_format),
-        received_format::Format::ALL
-            .iter()
-            .map(|item| (*item, item.label().into()))
-            .collect(),
-        move |app, format, w, cx| {
-            app.with_session_window(w, cx, |app, w, cx| {
-                if let Some(view) = subscriptions::view_mut(app, key, w) {
-                    view.receive_format = format;
-                    cx.notify();
-                }
-            });
-        },
-        cx,
-    ));
+    header = header.child(
+        div()
+            .w(px(ENCODING_WIDTH))
+            .flex_shrink_0()
+            .child(crate::pages::choice::select(
+                format!("mqtt-receive-format-{id}"),
+                l("接收格式", "Receive format"),
+                "Plaintext",
+                Some(v.receive_format),
+                received_format::Format::ALL
+                    .iter()
+                    .map(|item| (*item, item.label().into()))
+                    .collect(),
+                move |app, format, w, cx| {
+                    app.with_session_window(w, cx, |app, w, cx| {
+                        if let Some(view) = subscriptions::view_mut(app, key, w) {
+                            view.receive_format = format;
+                            cx.notify();
+                        }
+                    });
+                },
+                cx,
+            )),
+    );
     if let Some(filter) = confirmed_filter(v) {
         header = header.child(
             crate::ui::regular_button(Button::new(("mqtt-filter-chip", id)))

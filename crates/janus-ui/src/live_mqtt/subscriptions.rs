@@ -445,23 +445,26 @@ pub(super) fn rail(
             .flex_1()
             .min_w_0()
             .tooltip(filter.clone())
+            .accessibility_label(filter.clone())
             .toggled(active)
-            .h(px(control::COMFORTABLE))
+            .h_auto()
+            .min_h(px(control::COMFORTABLE))
+            .py(px(space::XS))
             .child(
                 stack()
                     .min_w_0()
                     .gap_0()
-                    .children(alias.map(|alias| text(alias, t.ink).truncate()))
+                    .child(text(filter.clone(), t.ink).truncate())
                     .child(
                         row()
                             .min_w_0()
                             .gap(px(space::XS))
-                            .child(
+                            .children(alias.map(|alias| {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(text(filter.clone(), t.ink).truncate()),
-                            )
+                                    .child(text(alias, t.ink_muted).text_xs().truncate())
+                            }))
                             .children(v.snapshot.granted_qos.get(&filter).map(|q| {
                                 div().flex_shrink_0().child(
                                     text(format!("QoS {}", qos_number(*q)), t.ink_muted).text_xs(),
