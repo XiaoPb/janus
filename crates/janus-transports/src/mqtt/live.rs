@@ -134,40 +134,169 @@ fn build(
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?;
-                match &endpoint {
-                    Endpoint::Tcp(addr) => {
-                        if addr.port() == 0 {
-                            return Err(io::Error::new(INPUT, "expected nonzero MQTT port"));
-                        }
-                        let stream = rt.block_on(bounded(limit, TcpStream::connect(addr)))?;
-                        rt.block_on(exchange(stream, hello, limit, commands, out, &ready))
-                    }
-                    Endpoint::Host(host, port) => {
-                        if *port == 0 || host.trim().is_empty() {
-                            return Err(INPUT.into());
-                        }
-                        let stream = rt
-                            .block_on(bounded(limit, TcpStream::connect((host.as_str(), *port))))?;
-                        rt.block_on(exchange(stream, hello, limit, commands, out, &ready))
-                    }
-                    Endpoint::Tls { host, port, ca } => {
-                        if *port == 0 {
-                            return Err(INPUT.into());
-                        }
-                        let name = rustls::pki_types::ServerName::try_from(host.clone())
-                            .map_err(|e| io::Error::new(INPUT, e))?;
-                        let connector = tls_connector(ca)?;
-                        let stream = rt.block_on(bounded(limit, async {
-                            let tcp = TcpStream::connect((host.as_str(), *port)).await?;
-                            connector.connect(name, tcp).await
-                        }))?;
-                        rt.block_on(exchange(stream, hello, limit, commands, out, &ready))
-                    }
-                }
+                let target = Target::new(&endpoint)?;
+                rt.block_on(run_session(
+                    &target,
+                    hello,
+                    limit,
+                    &commands,
+                    &out,
+                    &ready,
+                    options.recover_in_process(),
+                ))
             };
             run().map_err(transport_error)
         },
     )
+}
+
+trait WireIo: AsyncRead + AsyncWrite + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Unpin> WireIo for T {}
+type Stream = Box<dyn WireIo>;
+enum Target<'a> {
+    Socket(SocketAddr),
+    Host(&'a str, u16),
+    Tls {
+        host: &'a str,
+        port: u16,
+        name: rustls::pki_types::ServerName<'static>,
+        connector: tokio_rustls::TlsConnector,
+    },
+}
+impl<'a> Target<'a> {
+    fn new(endpoint: &'a Endpoint) -> io::Result<Self> {
+        Ok(match endpoint {
+            Endpoint::Tcp(addr) if addr.port() != 0 => Self::Socket(*addr),
+            Endpoint::Host(host, port) if *port != 0 && !host.trim().is_empty() => {
+                Self::Host(host, *port)
+            }
+            Endpoint::Tls { host, port, ca } if *port != 0 => Self::Tls {
+                host,
+                port: *port,
+                name: rustls::pki_types::ServerName::try_from(host.clone())
+                    .map_err(|e| io::Error::new(INPUT, e))?,
+                connector: tls_connector(ca)?,
+            },
+            _ => return Err(INPUT.into()),
+        })
+    }
+    /// Initially resolve the configured hostname as usual. A continuation
+    /// must dial the exact established peer, not another DNS answer.
+    async fn connect(
+        &self,
+        limit: Duration,
+        pinned: Option<SocketAddr>,
+    ) -> io::Result<(Stream, SocketAddr)> {
+        bounded(limit, async {
+            let tcp = if let Some(peer) = pinned {
+                TcpStream::connect(peer).await?
+            } else {
+                match self {
+                    Self::Socket(addr) => TcpStream::connect(addr).await?,
+                    Self::Host(host, port) | Self::Tls { host, port, .. } => {
+                        TcpStream::connect((*host, *port)).await?
+                    }
+                }
+            };
+            let peer = tcp.peer_addr()?;
+            let stream: Stream = match self {
+                // Still authenticate the originally selected DNS name and
+                // root configuration when dialing the pinned numeric address.
+                Self::Tls {
+                    name, connector, ..
+                } => Box::new(connector.connect(name.clone(), tcp).await?),
+                _ => Box::new(tcp),
+            };
+            Ok((stream, peer))
+        })
+        .await
+    }
+}
+
+struct Cycle<'a> {
+    limit: Duration,
+    commands: &'a flume::Receiver<Command>,
+    out: &'a Output,
+    ready: &'a MqttReady,
+    recover: bool,
+    acknowledged: bool,
+    flights: Inflight,
+}
+fn retryable(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::UnexpectedEof
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+    )
+}
+async fn stop_requested(out: &Output) {
+    while !out.is_closing() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn run_session(
+    target: &Target<'_>,
+    hello: Connect,
+    limit: Duration,
+    commands: &flume::Receiver<Command>,
+    out: &Output,
+    ready: &MqttReady,
+    recover: bool,
+) -> io::Result<()> {
+    let mut cycle = Cycle {
+        limit,
+        commands,
+        out,
+        ready,
+        recover,
+        acknowledged: false,
+        flights: Inflight::default(),
+    };
+    let (stream, peer) = target.connect(limit, None).await?;
+    let result = exchange(stream, hello.clone(), &mut cycle, None).await;
+    let Err(error) = result else { return result };
+    if !recover || !cycle.acknowledged || !retryable(&error) || out.is_closing() {
+        return Err(error);
+    }
+    out.suspend_mqtt_admission(true);
+    if cycle.flights.has_ambiguous_filter() {
+        return Err(io::Error::other(
+            "MQTT subscription outcome unknown; recovery stopped",
+        ));
+    }
+    ready.set(None);
+    // Commands admitted before the transport noticed the loss were never
+    // written. Fail them rather than surprise-send after a reconnection.
+    while let Ok(cmd) = commands.try_recv() {
+        let failure = TransportError::Operation("not sent: MQTT recovering".into());
+        match cmd {
+            Command::Send(id, request) | Command::MqttPublish(id, request, _) => {
+                out.sent(id, request, Err(failure))
+            }
+            Command::Subscribe(id, ..)
+            | Command::Unsubscribe(id, ..)
+            | Command::ConfigureSerial(id, _) => out.completed(id, Err(failure)),
+            Command::Close => return Ok(()),
+        }
+    }
+    // One attempt per logical open cycle. A timeout never extends original
+    // message deadlines; neither connection nor replay can create new work.
+    // As with an ordinary Session, timer progress assumes consumers drain
+    // the established bounded event stream (Output applies backpressure).
+    let ceiling = write_deadline(Instant::now(), limit, cycle.flights.deadline());
+    let dial = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        target.connect(limit, Some(peer)).await
+    };
+    let (stream, _) = tokio::select! {
+        biased;
+        _=stop_requested(out)=>return Ok(()),
+        result=timeout_at(ceiling,dial)=>result.map_err(|_|io::Error::from(ErrorKind::TimedOut))??,
+    };
+    exchange(stream, hello, &mut cycle, Some(ceiling)).await
 }
 
 fn transport_error(e: io::Error) -> TransportError {
@@ -285,13 +414,15 @@ fn write_deadline(now: Instant, limit: Duration, active: Option<Instant>) -> Ins
 struct Incoming {
     reply: Option<Packet>,
     deliver: Option<Publish>,
+    comp_marker: Option<u16>,
 }
 
 fn incoming(
     packet: Packet,
     flights: &mut Inflight,
     out: &Output,
-    clean: bool,
+    high_qos: bool,
+    recover: bool,
     limit: Duration,
 ) -> io::Result<Incoming> {
     let now = Instant::now();
@@ -340,21 +471,29 @@ fn incoming(
         }
         Packet::Publish(p) if valid_topic(&p.topic) => match p.qos {
             QoS::AtMostOnce => action.deliver = Some(p),
-            QoS::AtLeastOnce if clean && p.pkid != 0 => {
+            QoS::AtLeastOnce if high_qos && p.pkid != 0 => {
                 action.reply = Some(Packet::PubAck(PubAck::new(p.pkid)));
                 action.deliver = Some(p);
             }
-            QoS::ExactlyOnce if clean && p.pkid != 0 => {
+            QoS::ExactlyOnce if high_qos && p.pkid != 0 => {
                 let id = p.pkid;
                 flights.accept_qos2(p, now + limit)?;
                 action.reply = Some(Packet::PubRec(PubRec::new(id)));
             }
             _ => return Err(INVALID.into()),
         },
-        Packet::PubRel(rel) if clean && rel.pkid != 0 => {
+        Packet::PubRel(rel) if high_qos && rel.pkid != 0 => {
             // Reply even if the prior PUBCOMP was lost. Unknown IDs never
             // create deliveries or consume memory.
-            if let Some((p, expires)) = flights.release_incoming(rel.pkid) {
+            let released = if recover {
+                flights.mark_delivered(rel.pkid)
+            } else {
+                flights.release_incoming(rel.pkid)
+            };
+            if recover {
+                action.comp_marker = Some(rel.pkid);
+            }
+            if let Some((p, expires)) = released {
                 if now >= expires {
                     return Err(ErrorKind::TimedOut.into());
                 }
@@ -383,34 +522,86 @@ fn complete_publish(progress: Progress, out: &Output) {
 async fn exchange(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     hello: Connect,
-    limit: Duration,
-    commands: flume::Receiver<Command>,
-    out: Output,
-    ready: &MqttReady,
+    cycle: &mut Cycle<'_>,
+    resume: Option<Instant>,
 ) -> io::Result<()> {
+    let Cycle {
+        limit,
+        commands,
+        out,
+        ready,
+        recover,
+        acknowledged,
+        flights,
+    } = cycle;
+    let (limit, commands, out, ready, recover) = (*limit, *commands, *out, *ready, *recover);
     let (mut reader, mut writer) = tokio::io::split(stream);
     let clean = hello.clean_session;
+    let high_qos = clean || recover;
     let keepalive = Duration::from_secs(u64::from(hello.keep_alive));
-    write(&mut writer, Packet::Connect(hello), limit, None).await?;
-    let mut outbound = Instant::now();
-    match bounded(limit, frame(&mut reader, limit)).await? {
-        Packet::ConnAck(ack)
-            if ack.code == ConnectReturnCode::Success && (!clean || !ack.session_present) =>
-        {
-            ready.set(Some(MqttConnAck {
-                session_present: ack.session_present,
-            }));
-        }
-        Packet::ConnAck(ack) if ack.code != ConnectReturnCode::Success && !ack.session_present => {
-            return Err(io::Error::new(
-                ErrorKind::ConnectionRefused,
-                "broker refused CONNECT",
+    let establish = async {
+        write(&mut writer, Packet::Connect(hello), limit, resume).await?;
+        let mut outbound = Instant::now();
+        let ack = match bounded(limit, frame(&mut reader, limit)).await? {
+            Packet::ConnAck(ack)
+                if ack.code == ConnectReturnCode::Success && (!clean || !ack.session_present) =>
+            {
+                ack
+            }
+            Packet::ConnAck(ack)
+                if ack.code != ConnectReturnCode::Success && !ack.session_present =>
+            {
+                return Err(io::Error::new(
+                    ErrorKind::ConnectionRefused,
+                    "broker refused CONNECT",
+                ));
+            }
+            _ => return Err(INVALID.into()),
+        };
+        if recover && ack.session_present != resume.is_some() {
+            // If either peer has no matching state, reject the session rather
+            // than sending any replay, fresh PUBLISH or SUBSCRIBE.
+            return Err(io::Error::other(
+                "MQTT persisted state mismatch; delivery outcome unknown",
             ));
         }
-        _ => return Err(INVALID.into()),
+        if let Some(deadline) = resume {
+            for packet in flights.replay()? {
+                if out.is_closing() {
+                    return Ok(None);
+                }
+                write(&mut writer, packet, limit, Some(deadline)).await?;
+                outbound = Instant::now();
+            }
+        }
+        if resume.is_some() && out.is_closing() {
+            return Ok(None);
+        }
+        ready.set(Some(MqttConnAck {
+            session_present: ack.session_present,
+        }));
+        Ok(Some(outbound))
+    };
+    let Some(mut outbound) = (if let Some(ceiling) = resume {
+        tokio::select! {
+            biased;
+            _=stop_requested(out)=>return Ok(()),
+            result=timeout_at(ceiling,establish)=>result.map_err(|_|io::Error::from(ErrorKind::TimedOut))??,
+        }
+    } else {
+        establish.await?
+    }) else {
+        return Ok(());
+    };
+    *acknowledged = true;
+    if resume.is_some() {
+        if out.is_closing() {
+            return Ok(());
+        }
+        out.suspend_mqtt_admission(false)
+    } else {
+        out.opened()
     }
-    out.opened();
-    let mut flights = Inflight::default();
     let mut pong_due = None;
 
     loop {
@@ -446,10 +637,24 @@ async fn exchange(
                     match packet? {
                         Packet::PingResp if pong_due.take().is_some() => {}
                         packet => {
-                            let action = incoming(packet, &mut flights, &out, clean, limit)?;
+                            let mut action =
+                                incoming(packet, flights, out, high_qos, recover, limit)?;
+                            if action.comp_marker.is_some()
+                                && let Some(p) = action.deliver.take()
+                            {
+                                out.mqtt_received(
+                                    p.topic,
+                                    p.payload.to_vec(),
+                                    p.retain,
+                                    p.qos.into(),
+                                );
+                            }
                             if let Some(reply) = action.reply {
                                 write(&mut writer, reply, limit, deadline).await?;
                                 outbound = Instant::now();
+                                if let Some(id) = action.comp_marker {
+                                    flights.finish_incoming(id);
+                                }
                             }
                             if let Some(p) = action.deliver {
                                 out.mqtt_received(
@@ -496,11 +701,11 @@ async fn exchange(
                     out.completed(id, Err(TransportError::Unsupported))
                 }
                 Ok(Command::MqttPublish(id, request, qos)) => {
-                    if !clean || !flights.may_publish(request.payload.len()) {
+                    if !high_qos || !flights.may_publish(request.payload.len()) {
                         out.sent(
                             id,
                             request,
-                            Err(if clean {
+                            Err(if high_qos {
                                 TransportError::Operation(
                                     "MQTT in-flight byte capacity exceeded".into(),
                                 )
@@ -521,36 +726,56 @@ async fn exchange(
                     );
                     publication.pkid = packet_id;
                     publication.retain = request.retain;
-                    if let Err(e) =
-                        write(&mut writer, Packet::Publish(publication), limit, deadline).await
-                    {
-                        out.sent(
-                            id,
-                            request,
-                            Err(TransportError::Io(e.kind(), e.to_string())),
-                        );
-                        return Err(e);
-                    }
-                    outbound = Instant::now();
                     let stage = if qos == MqttQos::AtLeastOnce {
                         ReplyKind::PubAck
                     } else {
                         ReplyKind::PubRec
                     };
-                    flights.insert(
-                        packet_id,
-                        Pending {
-                            request: id,
-                            deadline: outbound + limit,
-                            kind: Kind::Publish { stage, request },
-                        },
-                    );
+                    let pending = Pending {
+                        request: id,
+                        deadline: Instant::now() + limit,
+                        kind: Kind::Publish { stage, request },
+                    };
+                    if recover {
+                        // Record intent before any bytes reach the socket.
+                        flights.insert(packet_id, pending);
+                        write(
+                            &mut writer,
+                            Packet::Publish(publication),
+                            limit,
+                            flights.deadline().into_iter().chain(pong_due).min(),
+                        )
+                        .await?;
+                        outbound = Instant::now();
+                    } else {
+                        if let Err(e) =
+                            write(&mut writer, Packet::Publish(publication), limit, deadline).await
+                        {
+                            let Kind::Publish { request, .. } = pending.kind else {
+                                unreachable!()
+                            };
+                            out.sent(
+                                id,
+                                request,
+                                Err(TransportError::Io(e.kind(), e.to_string())),
+                            );
+                            return Err(e);
+                        }
+                        outbound = Instant::now();
+                        flights.insert(
+                            packet_id,
+                            Pending {
+                                deadline: outbound + limit,
+                                ..pending
+                            },
+                        );
+                    }
                 }
                 Ok(command @ (Command::Subscribe(..) | Command::Unsubscribe(..))) => {
                     let id = flights.next_id()?;
                     let (request, kind, wire) = match command {
                         Command::Subscribe(request, filter, qos) => {
-                            if !clean && qos != MqttQos::AtMostOnce {
+                            if !high_qos && qos != MqttQos::AtMostOnce {
                                 out.completed(request, Err(TransportError::Unsupported));
                                 continue;
                             }
@@ -565,16 +790,34 @@ async fn exchange(
                         }
                         _ => unreachable!(),
                     };
-                    write(&mut writer, wire, limit, deadline).await?;
-                    outbound = Instant::now();
-                    flights.insert(
-                        id,
-                        Pending {
-                            request,
-                            deadline: outbound + limit,
-                            kind,
-                        },
-                    );
+                    let pending = Pending {
+                        request,
+                        deadline: Instant::now() + limit,
+                        kind,
+                    };
+                    if recover {
+                        // A partial SUB/UNSUB is ambiguous. Record it before
+                        // writing so a broken socket cannot auto-replay it.
+                        flights.insert(id, pending);
+                        write(
+                            &mut writer,
+                            wire,
+                            limit,
+                            flights.deadline().into_iter().chain(pong_due).min(),
+                        )
+                        .await?;
+                        outbound = Instant::now();
+                    } else {
+                        write(&mut writer, wire, limit, deadline).await?;
+                        outbound = Instant::now();
+                        flights.insert(
+                            id,
+                            Pending {
+                                deadline: outbound + limit,
+                                ..pending
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -584,6 +827,46 @@ async fn exchange(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recovery_dials_pinned_peer_even_if_configured_resolution_changes() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let original = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                    .await
+                    .unwrap();
+                let replacement = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                    .await
+                    .unwrap();
+                let limit = Duration::from_secs(1);
+                let (first, peer) =
+                    Target::Host("127.0.0.1", original.local_addr().unwrap().port())
+                        .connect(limit, None)
+                        .await
+                        .unwrap();
+                let _ = original.accept().await.unwrap();
+                assert_eq!(peer, original.local_addr().unwrap());
+                drop(first);
+                let (_next, actual) =
+                    Target::Host("127.0.0.1", replacement.local_addr().unwrap().port())
+                        .connect(limit, Some(peer))
+                        .await
+                        .unwrap();
+                assert_eq!(actual, peer);
+                tokio::time::timeout(limit, original.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(20), replacement.accept())
+                        .await
+                        .is_err()
+                );
+            });
+    }
+
     #[test]
     fn mqtt_blocked_packet_write_ends_at_active_ack_deadline() {
         tokio::runtime::Builder::new_current_thread()

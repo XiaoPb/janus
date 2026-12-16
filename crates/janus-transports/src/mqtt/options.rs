@@ -57,6 +57,7 @@ struct Credentials {
 pub struct Mqtt311Options {
     client_id: String,
     clean_session: bool,
+    recover_in_process: bool,
     keep_alive: u16,
     credentials: Option<Credentials>,
     will: Option<MqttWill>,
@@ -82,6 +83,7 @@ impl Mqtt311Options {
         Self {
             client_id,
             clean_session: true,
+            recover_in_process: false,
             keep_alive: 0,
             credentials: None,
             will: None,
@@ -93,6 +95,21 @@ impl Mqtt311Options {
     pub fn with_clean_session(mut self, clean_session: bool) -> Self {
         self.clean_session = clean_session;
         self
+    }
+    /// Opt into one bounded recovery attempt during this logical connection.
+    /// Requires Clean Session=false and locally retained state. No disk replay.
+    pub fn with_in_process_recovery(mut self) -> io::Result<Self> {
+        if self.clean_session {
+            return Err(io::Error::new(
+                INPUT,
+                "MQTT in-process recovery requires Clean Session off",
+            ));
+        }
+        self.recover_in_process = true;
+        Ok(self)
+    }
+    pub(super) fn recover_in_process(&self) -> bool {
+        self.recover_in_process
     }
     pub fn with_keep_alive(mut self, keep_alive: Duration) -> io::Result<Self> {
         if keep_alive.subsec_nanos() != 0 {
@@ -137,6 +154,12 @@ impl Mqtt311Options {
     }
     pub(super) fn connect(&self, tls: bool) -> io::Result<Connect> {
         client_field(&self.client_id)?;
+        if self.clean_session && self.recover_in_process {
+            return Err(io::Error::new(
+                INPUT,
+                "MQTT in-process recovery requires Clean Session off",
+            ));
+        }
         if !tls
             && self
                 .credentials

@@ -960,3 +960,328 @@ fn broker_grant_metadata_reports_actual_qos_before_success() {
     session.close().unwrap();
     server.join().unwrap();
 }
+
+#[test]
+fn opt_in_persistent_resume_replays_original_qos1_id_with_dup() {
+    use mqtt::MqttQos;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let hello = b"\x10\x0e\0\x04MQTT\x04\x00\0\0\0\x02j1";
+        let (mut a, _) = listener.accept().unwrap();
+        a.set_read_timeout(Some(WAIT)).unwrap();
+        read_exact(&mut a, hello);
+        a.write_all(CONNACK).unwrap();
+        read_exact(&mut a, &[0x32, 6, 0, 1, b'a', 0, 1, 7]);
+        drop(a);
+        let (mut b, _) = listener.accept().unwrap();
+        b.set_read_timeout(Some(WAIT)).unwrap();
+        read_exact(&mut b, hello);
+        b.write_all(&[0x20, 2, 1, 0]).unwrap();
+        read_exact(&mut b, &[0x3a, 6, 0, 1, b'a', 0, 1, 7]);
+        b.write_all(&[0x40, 2, 0, 1]).unwrap();
+        read_exact(&mut b, &[0xe0, 0]);
+    });
+    let options = mqtt::Mqtt311Options::new("j1")
+        .unwrap()
+        .with_clean_session(false)
+        .with_in_process_recovery()
+        .unwrap();
+    let (mut session, ready) =
+        mqtt::tcp_session_with_options("127.0.0.1", port, options, WAIT).unwrap();
+    let events = session.take_events().unwrap();
+    session.open().unwrap();
+    opened(&events);
+    let id = session
+        .execute(Control::MqttPublish(
+            SendRequest::topic("a", [7]),
+            MqttQos::AtLeastOnce,
+        ))
+        .unwrap();
+    assert!(
+        matches!(events.recv_timeout(WAIT).unwrap(),Event::Data{request_id:Some(request),packet} if id==request && packet.payload.as_ref()==[7])
+    );
+    assert!(ready.snapshot().unwrap().session_present);
+    assert!(events.try_recv().is_err());
+    session.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn persistent_recovery_refuses_missing_or_unowned_broker_state_without_replay() {
+    use mqtt::MqttQos;
+    for initial_present in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let hello = b"\x10\x0e\0\x04MQTT\x04\x00\0\0\0\x02j1";
+            let (mut a, _) = listener.accept().unwrap();
+            a.set_read_timeout(Some(WAIT)).unwrap();
+            read_exact(&mut a, hello);
+            a.write_all(&[0x20, 2, u8::from(initial_present), 0])
+                .unwrap();
+            if initial_present {
+                assert_eq!(a.read(&mut [0; 1]).unwrap(), 0);
+                return;
+            }
+            read_exact(&mut a, &[0x32, 6, 0, 1, b'a', 0, 1, 7]);
+            drop(a);
+            let (mut b, _) = listener.accept().unwrap();
+            b.set_read_timeout(Some(WAIT)).unwrap();
+            read_exact(&mut b, hello);
+            b.write_all(CONNACK).unwrap();
+            assert_eq!(b.read(&mut [0; 1]).unwrap(), 0);
+        });
+        let options = mqtt::Mqtt311Options::new("j1")
+            .unwrap()
+            .with_clean_session(false)
+            .with_in_process_recovery()
+            .unwrap();
+        let (mut session, ready) =
+            mqtt::tcp_session_with_options("127.0.0.1", port, options, WAIT).unwrap();
+        let events = session.take_events().unwrap();
+        session.open().unwrap();
+        assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opening);
+        let expected = if initial_present {
+            None
+        } else {
+            assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opened);
+            Some(
+                session
+                    .execute(Control::MqttPublish(
+                        SendRequest::topic("a", [7]),
+                        MqttQos::AtLeastOnce,
+                    ))
+                    .unwrap(),
+            )
+        };
+        assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Closing);
+        if let Some(id) = expected {
+            assert!(
+                matches!(events.recv_timeout(WAIT).unwrap(),Event::SendFailed{request_id,error} if request_id==id && error.to_string().contains("outcome unknown"))
+            );
+        }
+        assert!(
+            matches!(events.recv_timeout(WAIT).unwrap(),Event::Error(error) if error.to_string().contains("state mismatch"))
+        );
+        assert!(matches!(
+            events.recv_timeout(WAIT).unwrap(),
+            Event::Closed { .. }
+        ));
+        assert!(events.try_recv().is_err());
+        assert!(ready.snapshot().is_none());
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn persistent_recovery_replays_qos2_release_and_does_not_repeat_app_delivery() {
+    use mqtt::MqttQos;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let hello = b"\x10\x0e\0\x04MQTT\x04\x00\0\0\0\x02j1";
+        let (mut a, _) = listener.accept().unwrap();
+        a.set_read_timeout(Some(WAIT)).unwrap();
+        read_exact(&mut a, hello);
+        a.write_all(CONNACK).unwrap();
+        read_exact(&mut a, &[0x34, 6, 0, 1, b'a', 0, 1, 7]);
+        a.write_all(&[0x35, 6, 0, 1, b'a', 0, 1, 8, 0x50, 2, 0, 1])
+            .unwrap();
+        read_exact(&mut a, &[0x50, 2, 0, 1, 0x62, 2, 0, 1]);
+        a.write_all(&[0x62, 2, 0, 1]).unwrap();
+        read_exact(&mut a, &[0x70, 2, 0, 1]);
+        drop(a);
+        let (mut b, _) = listener.accept().unwrap();
+        b.set_read_timeout(Some(WAIT)).unwrap();
+        read_exact(&mut b, hello);
+        b.write_all(&[0x20, 2, 1, 0]).unwrap();
+        read_exact(&mut b, &[0x62, 2, 0, 1]);
+        b.write_all(&[0x62, 2, 0, 1, 0x70, 2, 0, 1]).unwrap();
+        read_exact(&mut b, &[0x70, 2, 0, 1, 0xe0, 0]);
+    });
+    let options = mqtt::Mqtt311Options::new("j1")
+        .unwrap()
+        .with_clean_session(false)
+        .with_in_process_recovery()
+        .unwrap();
+    let (mut session, _) =
+        mqtt::tcp_session_with_options("127.0.0.1", port, options, WAIT).unwrap();
+    let events = session.take_events().unwrap();
+    session.open().unwrap();
+    opened(&events);
+    let id = session
+        .execute(Control::MqttPublish(
+            SendRequest::topic("a", [7]),
+            MqttQos::ExactlyOnce,
+        ))
+        .unwrap();
+    assert!(
+        matches!(events.recv_timeout(WAIT).unwrap(),Event::Data{request_id:None,packet} if packet.payload.as_ref()==[8]&&packet.retain)
+    );
+    assert!(
+        matches!(events.recv_timeout(WAIT).unwrap(),Event::Data{request_id:Some(request),packet} if id==request&&packet.payload.as_ref()==[7])
+    );
+    assert!(events.try_recv().is_err());
+    session.close().unwrap();
+    server.join().unwrap();
+}
+#[test]
+fn persistent_recovery_rejects_fresh_traffic_and_cancels_a_stalled_connack() {
+    use mqtt::MqttQos;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (at_handshake, confirmed) = flume::bounded(1);
+    let server = thread::spawn(move || {
+        let hello = b"\x10\x0e\0\x04MQTT\x04\x00\0\0\0\x02j1";
+        let (mut a, _) = listener.accept().unwrap();
+        a.set_read_timeout(Some(WAIT)).unwrap();
+        read_exact(&mut a, hello);
+        a.write_all(CONNACK).unwrap();
+        read_exact(&mut a, &[0x32, 6, 0, 1, b'a', 0, 1, 7]);
+        drop(a);
+        let (mut b, _) = listener.accept().unwrap();
+        b.set_read_timeout(Some(WAIT)).unwrap();
+        read_exact(&mut b, hello);
+        at_handshake.send(()).unwrap();
+        assert_eq!(b.read(&mut [0; 1]).unwrap(), 0);
+    });
+    let options = mqtt::Mqtt311Options::new("j1")
+        .unwrap()
+        .with_clean_session(false)
+        .with_in_process_recovery()
+        .unwrap();
+    let (mut session, _) =
+        mqtt::tcp_session_with_options("127.0.0.1", port, options, WAIT).unwrap();
+    let events = session.take_events().unwrap();
+    session.open().unwrap();
+    opened(&events);
+    let id = session
+        .execute(Control::MqttPublish(
+            SendRequest::topic("a", [7]),
+            MqttQos::AtLeastOnce,
+        ))
+        .unwrap();
+    confirmed.recv_timeout(WAIT).unwrap();
+    assert!(matches!(
+        session.send(SendRequest::topic("a", [42])),
+        Err(TransportError::NotOpen)
+    ));
+    session.close().unwrap();
+    let soon = Duration::from_millis(600);
+    assert_eq!(events.recv_timeout(soon).unwrap(), Event::Closing);
+    assert!(
+        matches!(events.recv_timeout(soon).unwrap(),Event::SendFailed{request_id,..} if request_id==id)
+    );
+    assert!(matches!(
+        events.recv_timeout(soon).unwrap(),
+        Event::Closed { .. }
+    ));
+    assert!(events.try_recv().is_err());
+    server.join().unwrap();
+}
+
+#[test]
+fn persistent_recovery_never_reconnects_when_filter_outcome_is_ambiguous() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut a, _) = listener.accept().unwrap();
+        a.set_read_timeout(Some(WAIT)).unwrap();
+        read_exact(&mut a, b"\x10\x0e\0\x04MQTT\x04\x00\0\0\0\x02j1");
+        a.write_all(CONNACK).unwrap();
+        read_exact(&mut a, &[0x82, 6, 0, 1, 0, 1, b'a', 0]);
+        drop(a);
+        thread::sleep(Duration::from_millis(200));
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    });
+    let options = mqtt::Mqtt311Options::new("j1")
+        .unwrap()
+        .with_clean_session(false)
+        .with_in_process_recovery()
+        .unwrap();
+    let (mut session, _) =
+        mqtt::tcp_session_with_options("127.0.0.1", port, options, WAIT).unwrap();
+    let events = session.take_events().unwrap();
+    session.open().unwrap();
+    opened(&events);
+    let id = session.execute(Control::Subscribe("a".into())).unwrap();
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Closing);
+    assert!(
+        matches!(events.recv_timeout(WAIT).unwrap(),Event::CommandCompleted{request_id,result:Err(_)} if request_id==id)
+    );
+    assert!(
+        matches!(events.recv_timeout(WAIT).unwrap(),Event::Error(error) if error.to_string().contains("filter")||error.to_string().contains("subscription"))
+    );
+    assert!(matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        Event::Closed { .. }
+    ));
+    server.join().unwrap();
+}
+
+#[test]
+fn close_queued_before_resume_connack_forbids_replay_bytes() {
+    use mqtt::MqttQos;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (armed, at_handshake) = flume::bounded(1);
+    let (allow_ack, queued) = flume::bounded(1);
+    let server = thread::spawn(move || {
+        let hello = b"\x10\x0e\0\x04MQTT\x04\x00\0\0\0\x02j1";
+        let (mut a, _) = listener.accept().unwrap();
+        a.set_read_timeout(Some(WAIT)).unwrap();
+        read_exact(&mut a, hello);
+        a.write_all(CONNACK).unwrap();
+        read_exact(&mut a, &[0x32, 6, 0, 1, b'a', 0, 1, 7]);
+        drop(a);
+        let (mut b, _) = listener.accept().unwrap();
+        b.set_read_timeout(Some(WAIT)).unwrap();
+        read_exact(&mut b, hello);
+        armed.send(()).unwrap();
+        queued.recv_timeout(WAIT).unwrap();
+        let _ = b.write_all(&[0x20, 2, 1, 0]);
+        match b.read(&mut [0; 1]) {
+            Ok(0) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                ) => {}
+            other => panic!("received data after close: {other:?}"),
+        }
+    });
+    let options = mqtt::Mqtt311Options::new("j1")
+        .unwrap()
+        .with_clean_session(false)
+        .with_in_process_recovery()
+        .unwrap();
+    let (mut session, ready) =
+        mqtt::tcp_session_with_options("127.0.0.1", port, options, WAIT).unwrap();
+    let events = session.take_events().unwrap();
+    session.open().unwrap();
+    opened(&events);
+    let id = session
+        .execute(Control::MqttPublish(
+            SendRequest::topic("a", [7]),
+            MqttQos::AtLeastOnce,
+        ))
+        .unwrap();
+    at_handshake.recv_timeout(WAIT).unwrap();
+    session.close().unwrap();
+    allow_ack.send(()).unwrap();
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Closing);
+    assert!(
+        matches!(events.recv_timeout(WAIT).unwrap(),Event::SendFailed{request_id,..} if request_id==id)
+    );
+    assert!(matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        Event::Closed { .. }
+    ));
+    assert!(ready.snapshot().is_none());
+    server.join().unwrap();
+}

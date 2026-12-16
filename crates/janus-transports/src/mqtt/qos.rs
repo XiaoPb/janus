@@ -1,8 +1,15 @@
 //! Connection-local bounded MQTT 3.1.1 QoS state. No persisted replay.
 use super::INVALID;
 use crate::session::{RequestId, SendRequest};
-use rumqttc::mqttbytes::{QoS, v4::Publish};
-use std::{collections::HashMap, io};
+use bytes::Bytes;
+use rumqttc::mqttbytes::{
+    QoS,
+    v4::{Packet, PubRel, Publish},
+};
+use std::{
+    collections::{HashMap, VecDeque},
+    io,
+};
 use tokio::time::Instant;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -71,7 +78,8 @@ const LIMIT_COUNT: usize = 32;
 pub(super) struct Inflight {
     next: u16,
     outgoing: HashMap<u16, Pending>,
-    incoming: HashMap<u16, (Publish, Instant)>,
+    wire_order: VecDeque<u16>,
+    incoming: HashMap<u16, (Option<Publish>, Instant)>,
     rx_bytes: usize,
     tx_bytes: usize,
 }
@@ -96,6 +104,7 @@ impl Inflight {
             self.tx_bytes += request.payload.len();
         }
         assert!(self.outgoing.insert(id, item).is_none());
+        self.wire_order.push_back(id);
     }
     pub(super) fn deadline(&self) -> Option<Instant> {
         self.outgoing
@@ -116,8 +125,12 @@ impl Inflight {
         }
         let expected = p.kind.expected();
         if ack == ReplyKind::PubRec && matches!(expected, ReplyKind::PubRec | ReplyKind::PubComp) {
-            if let Kind::Publish { stage, .. } = &mut p.kind {
+            if let Kind::Publish { stage, .. } = &mut p.kind
+                && *stage == ReplyKind::PubRec
+            {
                 *stage = ReplyKind::PubComp;
+                self.wire_order.retain(|&x| x != id);
+                self.wire_order.push_back(id);
             }
             return Ok(Progress::SendRelease);
         }
@@ -128,6 +141,7 @@ impl Inflight {
             .outgoing
             .remove(&id)
             .expect("validated packet identifier");
+        self.wire_order.retain(|&x| x != id);
         if let Kind::Publish { request, .. } = &done.kind {
             self.tx_bytes -= request.payload.len();
         }
@@ -136,19 +150,74 @@ impl Inflight {
     pub(super) fn accept_qos2(&mut self, publish: Publish, deadline: Instant) -> io::Result<()> {
         // Retransmissions before PUBREL are acknowledged again but cannot
         // replace the original payload or extend its deadline.
-        if self.incoming.contains_key(&publish.pkid) {
+        let old = self.incoming.get(&publish.pkid);
+        if old.is_some_and(|(p, _)| p.is_some()) {
             return Ok(());
         }
+        // A sender may not resend its old PUBLISH after PUBREL; a PUBLISH
+        // reusing a delivered ID therefore starts a new transaction.
         let cost = rx_cost(&publish);
-        if self.incoming.len() >= LIMIT_COUNT || self.rx_bytes.saturating_add(cost) > LIMIT_BYTES {
+        if (old.is_none() && self.incoming.len() >= LIMIT_COUNT)
+            || self.rx_bytes.saturating_add(cost) > LIMIT_BYTES
+        {
             return Err(io::Error::other("MQTT incoming QoS 2 capacity exceeded"));
         }
         self.rx_bytes += cost;
-        self.incoming.insert(publish.pkid, (publish, deadline));
+        self.incoming
+            .insert(publish.pkid, (Some(publish), deadline));
         Ok(())
+    }
+    pub(super) fn has_ambiguous_filter(&self) -> bool {
+        self.outgoing
+            .values()
+            .any(|p| !matches!(p.kind, Kind::Publish { .. }))
+    }
+    pub(super) fn replay(&self) -> io::Result<Vec<Packet>> {
+        self.wire_order
+            .iter()
+            .map(|&id| {
+                let Kind::Publish { stage, request } = &self.outgoing[&id].kind else {
+                    return Err(io::Error::other(
+                        "MQTT filter outcome unknown; recovery stopped",
+                    ));
+                };
+                if *stage == ReplyKind::PubComp {
+                    return Ok(Packet::PubRel(PubRel::new(id)));
+                }
+                let crate::session::Route::Topic(topic) = &request.route else {
+                    return Err(INVALID.into());
+                };
+                let qos = match stage {
+                    ReplyKind::PubAck => QoS::AtLeastOnce,
+                    ReplyKind::PubRec => QoS::ExactlyOnce,
+                    _ => return Err(INVALID.into()),
+                };
+                let mut p = Publish::from_bytes(
+                    topic.clone(),
+                    qos,
+                    Bytes::copy_from_slice(&request.payload),
+                );
+                p.pkid = id;
+                p.dup = true;
+                p.retain = request.retain;
+                Ok(Packet::Publish(p))
+            })
+            .collect()
+    }
+    pub(super) fn mark_delivered(&mut self, id: u16) -> Option<(Publish, Instant)> {
+        let (slot, deadline) = self.incoming.get_mut(&id)?;
+        let p = slot.take()?;
+        self.rx_bytes -= rx_cost(&p);
+        Some((p, *deadline))
+    }
+    pub(super) fn finish_incoming(&mut self, id: u16) {
+        if self.incoming.get(&id).is_some_and(|(p, _)| p.is_none()) {
+            self.incoming.remove(&id);
+        }
     }
     pub(super) fn release_incoming(&mut self, id: u16) -> Option<(Publish, Instant)> {
         let (p, deadline) = self.incoming.remove(&id)?;
+        let p = p?;
         self.rx_bytes -= rx_cost(&p);
         Some((p, deadline))
     }
@@ -215,6 +284,69 @@ mod tests {
                 .acknowledge(first, ReplyKind::Sub, Instant::now())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn marker_survives_unknown_pubcomp_flush_without_repeating_delivery() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut state = Inflight::default();
+        let mut packet = Publish::from_bytes("a", QoS::ExactlyOnce, Bytes::from_static(&[0, 255]));
+        packet.pkid = 4;
+        packet.retain = true;
+        state.accept_qos2(packet.clone(), deadline).unwrap();
+        assert_eq!(state.mark_delivered(4), Some((packet.clone(), deadline)));
+        // The write failed before finish_incoming. Another PUBREL on the
+        // resumed socket cannot produce a second application event.
+        assert_eq!(state.deadline(), Some(deadline));
+        assert_eq!(state.rx_bytes, 0);
+        assert!(state.mark_delivered(4).is_none());
+        state.finish_incoming(4);
+        assert_eq!(state.deadline(), None);
+        // A subsequent PUBLISH with the same identifier is new work.
+        state.accept_qos2(packet.clone(), deadline).unwrap();
+        assert_eq!(state.mark_delivered(4), Some((packet, deadline)));
+    }
+
+    #[test]
+    fn replay_wire_order_follows_publish_and_first_release_transitions() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(1);
+        let mut state = Inflight::default();
+        for (id, stage) in [
+            (65535, ReplyKind::PubAck),
+            (1, ReplyKind::PubRec),
+            (2, ReplyKind::PubRec),
+            (3, ReplyKind::PubRec),
+        ] {
+            let mut request = SendRequest::topic("a", [0, 255]);
+            request.retain = true;
+            state.insert(
+                id,
+                Pending {
+                    request: u64::from(id),
+                    deadline,
+                    kind: Kind::Publish { stage, request },
+                },
+            );
+        }
+        for id in [3, 2, 3] {
+            assert!(matches!(
+                state.acknowledge(id, ReplyKind::PubRec, now),
+                Ok(Progress::SendRelease)
+            ));
+        }
+        let mut bytes = bytes::BytesMut::new();
+        for packet in state.replay().unwrap() {
+            packet.write(&mut bytes, 1024).unwrap();
+        }
+        assert_eq!(
+            &bytes[..],
+            &[
+                0x3b, 7, 0, 1, b'a', 255, 255, 0, 255, 0x3d, 7, 0, 1, b'a', 0, 1, 0, 255, 0x62, 2,
+                0, 3, 0x62, 2, 0, 2,
+            ]
+        );
+        assert_eq!(state.deadline(), Some(deadline));
     }
 
     #[test]

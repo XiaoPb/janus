@@ -133,6 +133,7 @@ pub enum State {
 #[derive(Default)]
 struct Progress {
     state: State,
+    mqtt_recovering: bool,
     next: RequestId,
     pending: BTreeMap<RequestId, Operation>,
     rx: u64,
@@ -161,6 +162,13 @@ impl Output {
         {
             let _ = wake.try_send(());
         }
+    }
+
+    pub(crate) fn suspend_mqtt_admission(&self, suspended: bool) {
+        self.progress.lock().mqtt_recovering = suspended;
+    }
+    pub(crate) fn is_closing(&self) -> bool {
+        self.progress.lock().state == State::Closing
     }
 
     pub(crate) fn opened(&self) {
@@ -278,14 +286,18 @@ impl Output {
         }
     }
     fn finish(&self, result: Result<()>) {
-        let pending = {
+        let (pending, recovering) = {
             let mut p = self.progress.lock();
             p.state = State::Closing;
-            std::mem::take(&mut p.pending)
+            (std::mem::take(&mut p.pending), p.mqtt_recovering)
         };
         self.emit(Event::Closing);
         for (request_id, op) in pending {
-            let error = TransportError::Operation("cancelled on close".into());
+            let error = TransportError::Operation(if recovering {
+                "MQTT operation outcome unknown after recovery ended".into()
+            } else {
+                "cancelled on close".into()
+            });
             self.emit(match op {
                 Operation::Write => Event::SendFailed { request_id, error },
                 Operation::Control => Event::CommandCompleted {
@@ -302,7 +314,11 @@ impl Output {
                 reason
             }
         };
-        self.progress.lock().state = State::Closed;
+        {
+            let mut p = self.progress.lock();
+            p.state = State::Closed;
+            p.mqtt_recovering = false;
+        }
         self.emit(Event::Closed { reason });
     }
 }
@@ -374,7 +390,7 @@ impl Session {
 
     fn submit(&self, op: Operation, make: impl FnOnce(RequestId) -> Command) -> Result<RequestId> {
         let mut p = self.output.progress.lock();
-        if p.state != State::Open {
+        if p.state != State::Open || p.mqtt_recovering {
             return Err(TransportError::NotOpen);
         }
         if p.pending.len() >= LIMIT {
