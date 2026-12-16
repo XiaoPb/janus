@@ -263,6 +263,10 @@ fn valid_reply(request: Request, body: ReplyBody) -> bool {
             )
             | (RequestBody::UartCaptureStatus, ReplyBody::UartCapture(_))
             | (
+                RequestBody::GhRpcRequestLinkStatus,
+                ReplyBody::GhRpcLinkStatusQueued
+            )
+            | (
                 RequestBody::UartCaptureStart,
                 ReplyBody::UartCapture(
                     UartCaptureStatus::Starting

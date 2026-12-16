@@ -28,6 +28,7 @@ pub enum RequestBody {
     UartCaptureStart,
     UartCaptureStatus,
     UartCaptureStop,
+    GhRpcRequestLinkStatus,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +114,7 @@ pub enum GrantRoster {
     Chart(ChartRoster),
     FactoryOffline,
     UartCapture,
+    GhRpcLinkStatus,
 }
 impl From<ChartRoster> for GrantRoster {
     fn from(value: ChartRoster) -> Self {
@@ -128,6 +130,9 @@ impl GrantRoster {
     }
     pub const fn is_uart_capture(self) -> bool {
         matches!(self, Self::UartCapture)
+    }
+    pub const fn is_gh_rpc_link_status(self) -> bool {
+        matches!(self, Self::GhRpcLinkStatus)
     }
     pub const fn allows(self, body: RequestBody) -> bool {
         match (self, body) {
@@ -146,6 +151,7 @@ impl GrantRoster {
                 | RequestBody::UartCaptureStatus
                 | RequestBody::UartCaptureStop,
             ) => true,
+            (Self::GhRpcLinkStatus, RequestBody::GhRpcRequestLinkStatus) => true,
             _ => false,
         }
     }
@@ -156,6 +162,7 @@ impl GrantRoster {
             Self::Chart(chart) => u8::from(chart.has_statistics()),
             Self::FactoryOffline => 2,
             Self::UartCapture => 4,
+            Self::GhRpcLinkStatus => 5,
         }
     }
 
@@ -165,6 +172,7 @@ impl GrantRoster {
             0 | 1 => Some(Self::Chart(ChartRoster::with_statistics(value == 1))),
             2 => Some(Self::FactoryOffline),
             4 => Some(Self::UartCapture),
+            5 => Some(Self::GhRpcLinkStatus),
             _ => None,
         }
     }
@@ -313,6 +321,7 @@ pub enum ReplyBody {
     ChartPaused(ChartState),
     FactoryOffline(FactoryOfflineStatus),
     UartCapture(UartCaptureStatus),
+    GhRpcLinkStatusQueued,
     Refused(Refusal),
 }
 
@@ -328,7 +337,7 @@ fn invalid() -> io::Error {
 
 fn body_len(kind: u8) -> Option<usize> {
     match kind {
-        1 | 3..=10 => Some(0),
+        1 | 3..=11 | 0x87 => Some(0),
         2 => Some(8),
         0x81 | 0x82 => Some(10),
         0x83 => Some(1),
@@ -401,6 +410,7 @@ pub fn read_request(input: &mut impl Read) -> io::Result<Option<Request>> {
             8 => RequestBody::UartCaptureStart,
             9 => RequestBody::UartCaptureStatus,
             10 => RequestBody::UartCaptureStop,
+            11 => RequestBody::GhRpcRequestLinkStatus,
             _ => RequestBody::ChartPause {
                 expected_revision: u64::from_le_bytes(frame.body[..8].try_into().unwrap()),
             },
@@ -419,6 +429,7 @@ pub fn write_request(out: &mut impl Write, request: Request) -> io::Result<()> {
         RequestBody::UartCaptureStart => write_frame(out, 8, request.id, &[]),
         RequestBody::UartCaptureStatus => write_frame(out, 9, request.id, &[]),
         RequestBody::UartCaptureStop => write_frame(out, 10, request.id, &[]),
+        RequestBody::GhRpcRequestLinkStatus => write_frame(out, 11, request.id, &[]),
         RequestBody::ChartPause { expected_revision } => {
             write_frame(out, 2, request.id, &expected_revision.to_le_bytes())
         }
@@ -480,6 +491,7 @@ pub fn read_reply(input: &mut impl Read) -> io::Result<Option<Reply>> {
             )
             .ok_or_else(invalid)?,
         ),
+        0x87 => ReplyBody::GhRpcLinkStatusQueued,
         0x86 => {
             ReplyBody::UartCapture(UartCaptureStatus::from_wire(frame.body[0]).ok_or_else(invalid)?)
         }
@@ -534,6 +546,7 @@ pub fn write_reply(out: &mut impl Write, reply: Reply) -> io::Result<()> {
             ],
         ),
         ReplyBody::UartCapture(state) => write_frame(out, 0x86, reply.id, &[state as u8]),
+        ReplyBody::GhRpcLinkStatusQueued => write_frame(out, 0x87, reply.id, &[]),
         ReplyBody::Refused(reason) => write_frame(
             out,
             0x83,
@@ -614,6 +627,43 @@ mod tests {
             // Caller must close on error, not scan for another frame.
             assert_eq!(input, &good);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn gh_rpc_link_status_wire_is_empty_and_exclusive() -> io::Result<()> {
+        let request = Request {
+            id: 1,
+            body: RequestBody::GhRpcRequestLinkStatus,
+        };
+        let reply = Reply {
+            id: 1,
+            body: ReplyBody::GhRpcLinkStatusQueued,
+        };
+        let mut bytes = Vec::new();
+        write_request(&mut bytes, request)?;
+        assert_eq!(&bytes[3..5], &[11, 0]);
+        assert_eq!(read_request(&mut bytes.as_slice())?, Some(request));
+        bytes[4] = 1;
+        bytes.push(0);
+        assert!(read_request(&mut bytes.as_slice()).is_err());
+        bytes.clear();
+        write_reply(&mut bytes, reply)?;
+        assert_eq!(&bytes[3..5], &[0x87, 0]);
+        assert_eq!(read_reply(&mut bytes.as_slice())?, Some(reply));
+        #[cfg(windows)]
+        {
+            assert_eq!(GrantRoster::GhRpcLinkStatus.wire(), 5);
+            assert_eq!(
+                GrantRoster::from_wire(5),
+                Some(GrantRoster::GhRpcLinkStatus)
+            );
+            assert_eq!(GrantRoster::from_wire(3), None);
+        }
+        assert!(GrantRoster::GhRpcLinkStatus.allows(request.body));
+        assert!(!GrantRoster::GhRpcLinkStatus.allows(RequestBody::UartCaptureStatus));
+        assert!(!GrantRoster::UartCapture.allows(request.body));
+        assert!(!GrantRoster::FactoryOffline.allows(request.body));
         Ok(())
     }
 

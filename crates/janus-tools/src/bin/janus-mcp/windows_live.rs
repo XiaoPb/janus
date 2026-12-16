@@ -52,6 +52,7 @@ enum Name {
     CaptureStart,
     CaptureStatus,
     CaptureStop,
+    GhRpcRequestLinkStatus,
 }
 
 impl Name {
@@ -67,6 +68,7 @@ impl Name {
             "uart_capture_start" => Some(Self::CaptureStart),
             "uart_capture_status" => Some(Self::CaptureStatus),
             "uart_capture_stop" => Some(Self::CaptureStop),
+            "gh_rpc_request_link_status" => Some(Self::GhRpcRequestLinkStatus),
             _ => None,
         }
     }
@@ -74,6 +76,14 @@ impl Name {
     fn tools(scope: Scope) -> Value {
         if scope == Scope::Closed {
             return Value::Array(Vec::new());
+        }
+        if scope == Scope::Active(GrantRoster::GhRpcLinkStatus) {
+            return json!([{
+                "name":"gh_rpc_request_link_status",
+                "description":"Request local approval to queue the fixed GH-RPC LinkStatus query; no device reply is returned.",
+                "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
+                "annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}
+            }]);
         }
         if scope == Scope::Active(GrantRoster::UartCapture) {
             return Value::Array([
@@ -132,6 +142,9 @@ impl Name {
             Self::CaptureStart if args.is_empty() => Some(RequestBody::UartCaptureStart),
             Self::CaptureStatus if args.is_empty() => Some(RequestBody::UartCaptureStatus),
             Self::CaptureStop if args.is_empty() => Some(RequestBody::UartCaptureStop),
+            Self::GhRpcRequestLinkStatus if args.is_empty() => {
+                Some(RequestBody::GhRpcRequestLinkStatus)
+            }
             Self::Pause if args.len() == 1 => Some(RequestBody::ChartPause {
                 expected_revision: args.get("expectedRevision")?.as_u64()?,
             }),
@@ -239,6 +252,10 @@ fn output(body: ReplyBody) -> Value {
         ReplyBody::ChartStatistics(stats) => frozen_statistics(stats),
         ReplyBody::FactoryOffline(stats) => factory(stats),
         ReplyBody::UartCapture(state) => capture(state),
+        ReplyBody::GhRpcLinkStatusQueued => {
+            let data = json!({"status": "queued"});
+            json!({"isError":false,"structuredContent":data,"content":[{"type":"text","text":data.to_string()}]})
+        }
         ReplyBody::Refused(reason) => {
             match reason {
                 Refusal::Unauthorized => {
@@ -777,6 +794,30 @@ mod tests {
             })
         );
     }
+    #[test]
+    fn gh_rpc_link_status_only_lists_one_parameterless_scoped_query() {
+        let scope = Scope::Active(GrantRoster::GhRpcLinkStatus);
+        let tool = "gh_rpc_request_link_status";
+        assert_eq!(tools(scope).as_array().unwrap().len(), 1);
+        assert_eq!(tools(scope)[0]["name"], tool);
+        assert_eq!(
+            tools(scope)[0]["inputSchema"]["additionalProperties"],
+            false
+        );
+        assert!(request(tool, &Map::new(), Scope::Preview).is_none());
+        assert!(request("uart_capture_status", &Map::new(), scope).is_none());
+        assert!(request("chart_summary", &Map::new(), scope).is_none());
+        assert!(request(tool, json!({"kind":1}).as_object().unwrap(), scope).is_none());
+        assert_eq!(
+            request(tool, &Map::new(), scope),
+            Some(RequestBody::GhRpcRequestLinkStatus)
+        );
+        assert_eq!(
+            output(ReplyBody::GhRpcLinkStatusQueued)["structuredContent"],
+            json!({"status":"queued"})
+        );
+    }
+
     #[test]
     fn uart_capture_status_has_one_field_and_exclusive_parameterless_schema() {
         let scope = Scope::Active(GrantRoster::UartCapture);

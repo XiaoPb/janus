@@ -461,6 +461,27 @@ fn sealed_candidate_child() -> io::Result<()> {
             }
             return Ok(());
         }
+        if mode == "gh-rpc" {
+            assert!(
+                channel
+                    .receive_roster(deadline)
+                    .await?
+                    .is_gh_rpc_link_status()
+            );
+            assert_eq!(
+                channel
+                    .round_trip(
+                        Request {
+                            id: 2,
+                            body: RequestBody::GhRpcRequestLinkStatus
+                        },
+                        deadline
+                    )
+                    .await?,
+                ReplyBody::GhRpcLinkStatusQueued
+            );
+            return Ok(());
+        }
         if mode == "capture"
             || mode == "capture-cross"
             || mode == "chart-capture-cross"
@@ -614,6 +635,7 @@ fn sealed_candidate_requires_both_local_confirmations() -> io::Result<()> {
             "capture-cross",
             "chart-capture-cross",
             "capture-bad-ack",
+            "gh-rpc",
         ] {
             let now = Instant::now();
             let deadline = now + Duration::from_secs(3);
@@ -648,6 +670,21 @@ fn sealed_candidate_requires_both_local_confirmations() -> io::Result<()> {
             } else {
                 let mut channel = pending.confirm_locally(deadline).await?;
                 match mode {
+                    "gh-rpc" => {
+                        channel
+                            .publish_roster(GrantRoster::GhRpcLinkStatus, deadline)
+                            .await?;
+                        assert_eq!(
+                            channel.receive_request(deadline).await?,
+                            Request {
+                                id: 2,
+                                body: RequestBody::GhRpcRequestLinkStatus
+                            }
+                        );
+                        channel
+                            .reply(ReplyBody::GhRpcLinkStatusQueued, deadline)
+                            .await?;
+                    }
                     "capture" => {
                         channel
                             .publish_roster(GrantRoster::UartCapture, deadline)
