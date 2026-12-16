@@ -5,7 +5,7 @@
 <p align="center"><strong>Connect devices, exchange data, and view live waveforms.</strong></p>
 
 <p align="center">
-  <a href="../../Cargo.toml"><img src="https://img.shields.io/badge/build-v0.1.0--dev-blue" alt="Development build v0.1.0-dev, not released"></a>
+  <a href="../../Cargo.toml"><img src="https://img.shields.io/badge/dev%20build-v0.1.0-blue" alt="Development build v0.1.0, not released"></a>
   <a href="https://github.com/XiaoPb/janus/stargazers"><img src="https://img.shields.io/github/stars/XiaoPb/janus" alt="GitHub stars"></a>
   <a href="../upgrade/34-cross-platform-desktop.md"><img src="https://img.shields.io/badge/targets-Windows%20%7C%20macOS%20%7C%20Linux-6e7781" alt="Target platforms: Windows, macOS, Linux"></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache 2.0 license"></a>
@@ -16,7 +16,7 @@
 
 ![Janus desktop workspace](images/overview.jpg)
 
-*Janus receives test data sent from COM10 to COM9 through a live serial loopback, not a UI mock.*
+*Serial terminal: traffic history, encoding selection, and sending.*
 
 ## Quick start
 
@@ -45,7 +45,7 @@ MQTT 5 supports Clean Start and advanced subscriptions. Persistent session recov
 
 ![Janus waveform workspace](images/waveform.jpg)
 
-*The same delimited serial stream is decoded and plotted live, with three channels and statistics.*
+*Waveform workspace: live multi-channel plots, statistics, and linked X axes.*
 
 ## Documentation and contributing
 

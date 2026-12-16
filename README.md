@@ -5,7 +5,7 @@
 <p align="center"><strong>连接设备，收发数据，查看实时波形。</strong></p>
 
 <p align="center">
-  <a href="Cargo.toml"><img src="https://img.shields.io/badge/build-v0.1.0--dev-blue" alt="开发版本 v0.1.0-dev，尚未发布"></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/dev%20build-v0.1.0-blue" alt="开发版本 v0.1.0，尚未发布"></a>
   <a href="https://github.com/XiaoPb/janus/stargazers"><img src="https://img.shields.io/github/stars/XiaoPb/janus" alt="GitHub 星标数"></a>
   <a href="docs/upgrade/34-cross-platform-desktop.md"><img src="https://img.shields.io/badge/targets-Windows%20%7C%20macOS%20%7C%20Linux-6e7781" alt="目标平台：Windows、macOS、Linux"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache 2.0 许可证"></a>
@@ -16,7 +16,7 @@
 
 ![Janus 桌面应用工作区](docs/readme/images/overview.jpg)
 
-*Janus 连接本机 COM9，接收由 COM10 发出的测试数据。截图为真实串口回环，不是界面 Mock。*
+*串口终端：收发记录、编码切换与发送。*
 
 ## 快速开始
 
@@ -45,7 +45,7 @@ MQTT 5 目前支持 Clean Start 和高级订阅选项，暂不支持持久会话
 
 ![Janus 绘图工作区](docs/readme/images/waveform.jpg)
 
-*同一条串口数据流按分隔符解析后，实时绘制三个通道并显示统计。*
+*波形工作区：多通道实时曲线、统计与 X 轴联动。*
 
 ## 文档与贡献
 
