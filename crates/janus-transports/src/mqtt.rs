@@ -1,4 +1,4 @@
-//! MQTT clients over explicit TCP or verified TLS. The legacy and blocking APIs are 3.1.1.
+//! MQTT clients over explicit TCP, TLS, WS or WSS. The legacy and blocking APIs are 3.1.1.
 //! Legacy constructors use clean sessions without keepalive or authentication; typed live options can opt in.
 //! Live subscriptions accept topic filters; publications use concrete topics.
 //! The default API uses QoS 0. MQTT 3.1.1 recovery is opt-in and remains in process.
@@ -19,9 +19,11 @@ mod lease;
 mod live;
 use lease::ClientIdLease;
 mod qos;
+mod websocket;
 pub use live::{
     session, tcp_session, tcp_session_v5, tcp_session_with_options, tls_session, tls_session_v5,
-    tls_session_with_options,
+    tls_session_with_options, ws_session_v5, ws_session_with_options, wss_session_v5,
+    wss_session_with_options,
 };
 pub use qos::MqttQos;
 mod options;

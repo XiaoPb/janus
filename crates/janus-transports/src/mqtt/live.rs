@@ -2,6 +2,7 @@
 //! is the only writer. A partially read packet survives intervening commands.
 use super::qos::{Inflight, Kind, MqttQos, Pending, Progress, ReplyKind};
 use super::v5;
+use super::websocket;
 use super::{
     ClientIdLease, INPUT, INVALID, LIMIT, Mqtt311Options, MqttConnAck, MqttReady, valid_topic,
 };
@@ -38,6 +39,17 @@ enum Endpoint {
         port: u16,
         ca: PathBuf,
     },
+    WebSocket {
+        host: String,
+        port: u16,
+        uri: tokio_tungstenite::tungstenite::http::Uri,
+        ca: Option<PathBuf>,
+    },
+}
+impl Endpoint {
+    fn verified_tls(&self) -> bool {
+        matches!(self, Self::Tls { .. } | Self::WebSocket { ca: Some(_), .. })
+    }
 }
 
 pub fn session(addr: SocketAddr, id: &str, limit: Duration) -> Session {
@@ -109,7 +121,7 @@ fn configured(
     limit: Duration,
 ) -> io::Result<(Session, MqttReady)> {
     validate_timeout(limit)?;
-    options.connect(matches!(endpoint, Endpoint::Tls { .. }))?;
+    options.connect(endpoint.verified_tls())?;
     let ready = MqttReady::default();
     Ok((build(endpoint, options, limit, ready.clone(), false), ready))
 }
@@ -142,13 +154,78 @@ pub fn tls_session_v5(
     )
 }
 
+fn websocket_endpoint(
+    host: &str,
+    port: u16,
+    path: &str,
+    ca: Option<&Path>,
+) -> io::Result<Endpoint> {
+    Ok(Endpoint::WebSocket {
+        host: host.into(),
+        port,
+        uri: websocket::uri(host, port, path, ca.is_some())?,
+        ca: ca.map(Path::to_owned),
+    })
+}
+
+/// Explicit MQTT 3.1.1 over WS. The path is an HTTP origin-form path.
+pub fn ws_session_with_options(
+    host: &str,
+    port: u16,
+    path: &str,
+    options: Mqtt311Options,
+    limit: Duration,
+) -> io::Result<(Session, MqttReady)> {
+    configured(websocket_endpoint(host, port, path, None)?, options, limit)
+}
+/// Explicit MQTT 3.1.1 over WSS, verifying the caller-supplied CA and host.
+pub fn wss_session_with_options(
+    host: &str,
+    port: u16,
+    path: &str,
+    ca: &Path,
+    options: Mqtt311Options,
+    limit: Duration,
+) -> io::Result<(Session, MqttReady)> {
+    configured(
+        websocket_endpoint(host, port, path, Some(ca))?,
+        options,
+        limit,
+    )
+}
+/// Explicit MQTT 5 over WS, with Clean Start and no persisted recovery.
+pub fn ws_session_v5(
+    host: &str,
+    port: u16,
+    path: &str,
+    options: Mqtt311Options,
+    limit: Duration,
+) -> io::Result<(Session, MqttReady)> {
+    configured_v5(websocket_endpoint(host, port, path, None)?, options, limit)
+}
+/// Explicit MQTT 5 over WSS, verifying the caller-supplied CA and host.
+pub fn wss_session_v5(
+    host: &str,
+    port: u16,
+    path: &str,
+    ca: &Path,
+    options: Mqtt311Options,
+    limit: Duration,
+) -> io::Result<(Session, MqttReady)> {
+    configured_v5(
+        websocket_endpoint(host, port, path, Some(ca))?,
+        options,
+        limit,
+    )
+}
+
 fn configured_v5(
     endpoint: Endpoint,
     options: Mqtt311Options,
     limit: Duration,
 ) -> io::Result<(Session, MqttReady)> {
     validate_timeout(limit)?;
-    let hello = options.connect(matches!(endpoint, Endpoint::Tls { .. }))?;
+    let hello = options.connect(endpoint.verified_tls())?;
     if !hello.clean_session || options.recover_in_process() {
         return Err(io::Error::new(
             INPUT,
@@ -184,7 +261,7 @@ fn build(
             ready.set(None);
             let run = || -> io::Result<()> {
                 validate_timeout(limit)?;
-                let hello = options.connect(matches!(endpoint, Endpoint::Tls { .. }))?;
+                let hello = options.connect(endpoint.verified_tls())?;
                 let recovery = options.recover_in_process();
                 // Outlives the runtime/socket and every recovery attempt.
                 let _lease = ClientIdLease::acquire(options.client_id(), recovery)?;
@@ -225,6 +302,15 @@ enum Target<'a> {
         name: rustls::pki_types::ServerName<'static>,
         connector: tokio_rustls::TlsConnector,
     },
+    WebSocket {
+        host: &'a str,
+        port: u16,
+        uri: &'a tokio_tungstenite::tungstenite::http::Uri,
+        tls: Option<(
+            rustls::pki_types::ServerName<'static>,
+            tokio_rustls::TlsConnector,
+        )>,
+    },
 }
 impl<'a> Target<'a> {
     fn new(endpoint: &'a Endpoint) -> io::Result<Self> {
@@ -240,6 +326,27 @@ impl<'a> Target<'a> {
                     .map_err(|e| io::Error::new(INPUT, e))?,
                 connector: tls_connector(ca)?,
             },
+            Endpoint::WebSocket {
+                host,
+                port,
+                uri,
+                ca,
+            } => {
+                let tls = match ca {
+                    Some(ca) => Some((
+                        rustls::pki_types::ServerName::try_from(host.clone())
+                            .map_err(|e| io::Error::new(INPUT, e))?,
+                        tls_connector(ca)?,
+                    )),
+                    None => None,
+                };
+                Self::WebSocket {
+                    host,
+                    port: *port,
+                    uri,
+                    tls,
+                }
+            }
             _ => return Err(INPUT.into()),
         })
     }
@@ -256,7 +363,9 @@ impl<'a> Target<'a> {
             } else {
                 match self {
                     Self::Socket(addr) => TcpStream::connect(addr).await?,
-                    Self::Host(host, port) | Self::Tls { host, port, .. } => {
+                    Self::Host(host, port)
+                    | Self::Tls { host, port, .. }
+                    | Self::WebSocket { host, port, .. } => {
                         TcpStream::connect((*host, *port)).await?
                     }
                 }
@@ -268,6 +377,15 @@ impl<'a> Target<'a> {
                 Self::Tls {
                     name, connector, ..
                 } => Box::new(connector.connect(name.clone(), tcp).await?),
+                Self::WebSocket { uri, tls, .. } => {
+                    let base: Stream = match tls {
+                        Some((name, connector)) => {
+                            Box::new(connector.connect(name.clone(), tcp).await?)
+                        }
+                        None => Box::new(tcp),
+                    };
+                    Box::new(websocket::connect(base, uri).await?)
+                }
                 _ => Box::new(tcp),
             };
             Ok((stream, peer))
@@ -319,7 +437,8 @@ async fn run_session(target: &Target<'_>, hello: Connect, mut cycle: Cycle<'_>) 
     } else {
         dial.await?
     };
-    let result = exchange(stream, hello.clone(), &mut cycle, None).await;
+    let websocket = matches!(target, Target::WebSocket { .. });
+    let result = exchange(stream, hello.clone(), &mut cycle, None, websocket).await;
     let Err(error) = result else { return result };
     if !recover || !cycle.acknowledged || !retryable(&error) || out.is_closing() {
         return Err(error);
@@ -360,7 +479,7 @@ async fn run_session(target: &Target<'_>, hello: Connect, mut cycle: Cycle<'_>) 
         _=stop_requested(out)=>return Ok(()),
         result=timeout_at(ceiling,dial)=>result.map_err(|_|io::Error::from(ErrorKind::TimedOut))??,
     };
-    exchange(stream, hello, &mut cycle, Some(ceiling)).await
+    exchange(stream, hello, &mut cycle, Some(ceiling), websocket).await
 }
 
 fn transport_error(e: io::Error) -> TransportError {
@@ -639,6 +758,7 @@ async fn exchange(
     hello: Connect,
     cycle: &mut Cycle<'_>,
     resume: Option<Instant>,
+    websocket: bool,
 ) -> io::Result<()> {
     let Cycle {
         limit,
@@ -860,13 +980,23 @@ async fn exchange(
             };
             match command {
                 Ok(Command::Close) | Err(_) => {
-                    return write(
+                    write(
                         &mut writer,
                         encode(Packet::Disconnect, max_v5),
                         limit,
                         deadline,
                     )
-                    .await;
+                    .await?;
+                    if websocket {
+                        // MQTT DISCONNECT must reach the peer before the RFC 6455 close frame.
+                        timeout_at(
+                            write_deadline(Instant::now(), limit, deadline),
+                            writer.shutdown(),
+                        )
+                        .await
+                        .map_err(|_| io::Error::from(ErrorKind::TimedOut))??;
+                    }
+                    return Ok(());
                 }
                 Ok(Command::Send(id, request)) => {
                     let Route::Topic(topic) = &request.route else {

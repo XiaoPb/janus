@@ -13,7 +13,8 @@ serialport.workspace = true
 parking_lot.workspace = true
 bluest = { version = "0.7.0", optional = true }
 tokio = { version = "1", features = ["rt","time","sync","macros","net","io-util"] }
-futures-util = { version = "0.3", optional = true }
+futures-util = { version = "0.3", features = ["sink"] }
+tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls-pemfile = "2"
 bytes = "1"
@@ -24,4 +25,4 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 windows = { version = "=0.62.2", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Foundation", "Win32_System_Registry"] }
 
 [features]
-ble-native = ["dep:bluest","dep:futures-util"]
+ble-native = ["dep:bluest"]
