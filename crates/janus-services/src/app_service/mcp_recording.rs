@@ -1,6 +1,8 @@
-//! Test-gated reducer and isolated Windows recorder proofs. The reducer has no
-//! I/O, and fixtures use synthetic provenance-bearing events and scratch storage.
-//! No MCP endpoint, real-device access, or production action is implemented.
+//! Windows preview authority for a bounded local UART recording, with a
+//! no-I/O reducer and isolated Windows fixtures. The actual AppService gate
+//! is opt-in and requires a registered open UART; the positive fixture uses
+//! only synthetic provenance-bearing events and scratch storage. This module
+//! does not serve MCP, render prompts, or grant application/operator consent.
 //! The trusted app supplies current authorized exact source/owner/root identity
 //! and one monotonic clock sampled on dispatch. An authenticated admission layer
 //! must never present a previously retired epoch as current. Before opening any
@@ -14,7 +16,7 @@ use crate::SessionKey;
 use janus_core::TransportType;
 use std::time::Duration;
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 mod writer;
 
 const CONSENT_TTL: Duration = Duration::from_secs(10);
@@ -628,7 +630,7 @@ mod tests {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 #[derive(Clone, Copy)]
 struct FixtureAdmission<'a> {
     // Synthetic open snapshot: real integration must derive it from the
@@ -639,7 +641,7 @@ struct FixtureAdmission<'a> {
     origin: std::time::Instant,
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 impl super::AppService {
     pub(super) fn fixture_uart_witness(
         &self,
@@ -732,6 +734,7 @@ impl super::AppService {
                 limits.max_bytes,
                 deadline,
                 witness,
+                None,
             )?;
             writer.bind_fixture_source(scope.source, scope.binding);
             self.recording_epoch = next;
@@ -830,7 +833,7 @@ impl super::AppService {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 #[test]
 fn real_recorder_respects_shared_slot_and_counts_both_raw_files() -> std::io::Result<()> {
     use super::{AppService, Connection, DataPacket, DeviceEvent, Direction, PlainStream};
@@ -1103,6 +1106,7 @@ fn real_recorder_respects_shared_slot_and_counts_both_raw_files() -> std::io::Re
         LIMITS.max_bytes,
         Instant::now() + Duration::from_secs(2),
         Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        None,
     )?;
     let until = Instant::now() + Duration::from_secs(2);
     while !worker.done() {
@@ -1127,6 +1131,7 @@ fn real_recorder_respects_shared_slot_and_counts_both_raw_files() -> std::io::Re
                 LIMITS.max_bytes,
                 Instant::now() + Duration::from_secs(2),
                 Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                None,
             )?;
             let until = Instant::now() + Duration::from_secs(2);
             while !writer.done() {
@@ -1149,6 +1154,7 @@ fn real_recorder_respects_shared_slot_and_counts_both_raw_files() -> std::io::Re
                 LIMITS.max_bytes,
                 Instant::now() + Duration::from_secs(2),
                 Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                None,
             )?;
             let until = Instant::now() + Duration::from_secs(2);
             while !writer.done() {
@@ -1162,4 +1168,517 @@ fn real_recorder_respects_shared_slot_and_counts_both_raw_files() -> std::io::Re
         Err(error) => return Err(error),
     }
     Ok(())
+}
+
+#[cfg(all(windows, feature = "mcp-local-dev"))]
+mod runtime {
+    use super::super::{AppService, Connection, ServiceMode};
+    use super::*;
+    use std::{
+        io::{self, ErrorKind},
+        path::{Component, Path, PathBuf},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::Instant,
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum McpCaptureAction {
+        Start,
+        Stop,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum McpCaptureStatus {
+        Idle,
+        Starting,
+        Active,
+        Draining,
+        Finished,
+        Failed,
+    }
+
+    /// Opaque capability for the trusted local desktop owner. Never serialize.
+    pub struct McpUartCaptureGrant {
+        instance: Arc<()>,
+        scope: Scope,
+    }
+
+    /// Single-use local prompt capability consumed by answer. Creating this
+    /// shows nothing by itself and does not authorize any filesystem effect.
+    pub struct McpCaptureConsent {
+        instance: Arc<()>,
+        scope: Scope,
+        ticket: Ticket,
+        action: McpCaptureAction,
+    }
+
+    impl McpCaptureConsent {
+        pub fn action(&self) -> McpCaptureAction {
+            self.action
+        }
+    }
+
+    struct Authorized {
+        scope: Scope,
+        closes: Instant,
+        live: Arc<AtomicBool>,
+    }
+
+    pub(in crate::app_service) struct Runtime {
+        instance: Arc<()>,
+        origin: Instant,
+        root: Option<PathBuf>,
+        root_revision: u64,
+        next_owner: u64,
+        grant: Option<Authorized>,
+        policy: Policy,
+    }
+
+    impl Default for Runtime {
+        fn default() -> Self {
+            Self {
+                instance: Arc::new(()),
+                origin: Instant::now(),
+                root: None,
+                root_revision: 0,
+                next_owner: 0,
+                grant: None,
+                policy: Policy::default(),
+            }
+        }
+    }
+
+    impl Drop for Runtime {
+        fn drop(&mut self) {
+            if let Some(grant) = &self.grant {
+                grant.live.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    fn denied() -> io::Error {
+        ErrorKind::PermissionDenied.into()
+    }
+    fn failure(reason: Reject) -> io::Error {
+        if reason == Reject::Busy {
+            ErrorKind::WouldBlock.into()
+        } else {
+            denied()
+        }
+    }
+
+    impl AppService {
+        /// The local desktop calls this with its *applied* app root, never
+        /// user-provided command arguments. The worker validates path metadata
+        /// again. Trusted, non-adversarial local root required.
+        pub fn set_mcp_capture_root(&mut self, applied: Option<&Path>) -> io::Result<()> {
+            if applied.is_some_and(|p| !p.is_absolute() || !matches!(p.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::Disk(_))) || p.components().any(|part| matches!(part, Component::ParentDir))) {
+                return Err(denied());
+            }
+            if self.mcp_capture.root.as_deref() == applied {
+                return Ok(());
+            }
+            self.retire_mcp_capture();
+            self.mcp_capture.root_revision = self
+                .mcp_capture
+                .root_revision
+                .checked_add(1)
+                .ok_or_else(denied)?;
+            self.mcp_capture.root = applied.map(Path::to_owned);
+            Ok(())
+        }
+
+        fn physical_uart(&self, source: SessionKey, binding: StreamBinding) -> bool {
+            self.mode() == ServiceMode::Hardware
+                && binding.device_id == source.session_id
+                && binding.transport == TransportType::Serial
+                && self.session_key(source.session_id) == Some(source)
+                && self
+                    .live_session(source)
+                    .is_some_and(|session| session.state == crate::TransportState::Open)
+                && self.stream_binding(source.session_id).ok() == Some(binding)
+        }
+
+        pub(in crate::app_service) fn mcp_uart_source_is_current(
+            &self,
+            source: SessionKey,
+            binding: StreamBinding,
+        ) -> bool {
+            self.mcp_capture.grant.as_ref().is_some_and(|grant| {
+                grant.scope.source == source
+                    && grant.scope.binding == binding
+                    && grant.scope.root_revision == self.mcp_capture.root_revision
+                    && grant.live.load(Ordering::Acquire)
+                    && Instant::now() < grant.closes
+            }) && self.physical_uart(source, binding)
+        }
+
+        /// Trusted local caller only, after independently validating the paired
+        /// chart authorization. A grant alone cannot start/stop the recorder.
+        pub fn authorize_mcp_uart_capture(
+            &mut self,
+            source: SessionKey,
+            binding: StreamBinding,
+        ) -> io::Result<McpUartCaptureGrant> {
+            self.poll_mcp_uart_capture();
+            if self.mcp_capture.grant.is_some()
+                || self.mcp_capture.root.is_none()
+                || !self.physical_uart(source, binding)
+            {
+                return Err(denied());
+            }
+            self.mcp_capture.next_owner = self
+                .mcp_capture
+                .next_owner
+                .checked_add(1)
+                .ok_or_else(denied)?;
+            let scope = Scope {
+                root_revision: self.mcp_capture.root_revision,
+                source,
+                binding,
+                owner: OwnerEpoch(self.mcp_capture.next_owner),
+            };
+            self.mcp_capture.grant = Some(Authorized {
+                scope,
+                closes: Instant::now() + Duration::from_secs(15 * 60),
+                live: Arc::new(AtomicBool::new(true)),
+            });
+            Ok(McpUartCaptureGrant {
+                instance: self.mcp_capture.instance.clone(),
+                scope,
+            })
+        }
+
+        fn grant_matches(&self, grant: &McpUartCaptureGrant) -> bool {
+            Arc::ptr_eq(&grant.instance, &self.mcp_capture.instance)
+                && self
+                    .mcp_capture
+                    .grant
+                    .as_ref()
+                    .is_some_and(|owned| owned.scope == grant.scope)
+        }
+
+        fn observed_capture_scope(&self, scope: Scope) -> Current {
+            Current {
+                scope,
+                eligible: self.mcp_uart_source_is_current(scope.source, scope.binding),
+                writer_busy: self
+                    .recordings
+                    .get(&scope.source.session_id)
+                    .is_some_and(|writer| !writer.done() || writer.fixture_owner().is_some()),
+            }
+        }
+
+        /// The trusted local desktop retains this value for one specific
+        /// prompt, bound to its paired grant, exact source and root revision.
+        pub fn request_mcp_uart_capture(
+            &mut self,
+            grant: &McpUartCaptureGrant,
+            action: McpCaptureAction,
+        ) -> io::Result<McpCaptureConsent> {
+            self.poll_mcp_uart_capture();
+            if !self.grant_matches(grant) {
+                return Err(denied());
+            }
+            let intent = match action {
+                McpCaptureAction::Start => Action::Start,
+                McpCaptureAction::Stop => Action::Stop,
+            };
+            let current = self.observed_capture_scope(grant.scope);
+            let ticket = self
+                .mcp_capture
+                .policy
+                .request(
+                    grant.scope,
+                    intent,
+                    current,
+                    self.mcp_capture.origin.elapsed(),
+                )
+                .map_err(failure)?;
+            Ok(McpCaptureConsent {
+                instance: grant.instance.clone(),
+                scope: grant.scope,
+                ticket,
+                action,
+            })
+        }
+
+        /// Invoked by the local operator's affirmative handler only. Consumes
+        /// the sealed pending prompt, not a caller flag or request ID.
+        pub fn confirm_mcp_uart_capture(
+            &mut self,
+            grant: &McpUartCaptureGrant,
+            consent: McpCaptureConsent,
+        ) -> io::Result<()> {
+            self.answer_mcp_uart_capture(grant, consent, true)
+        }
+
+        /// Consumes a declined local prompt, with no device or file effects.
+        pub fn decline_mcp_uart_capture(
+            &mut self,
+            grant: &McpUartCaptureGrant,
+            consent: McpCaptureConsent,
+        ) {
+            let _ = self.answer_mcp_uart_capture(grant, consent, false);
+        }
+
+        fn answer_mcp_uart_capture(
+            &mut self,
+            grant: &McpUartCaptureGrant,
+            consent: McpCaptureConsent,
+            approved: bool,
+        ) -> io::Result<()> {
+            self.poll_mcp_uart_capture();
+            if !self.grant_matches(grant)
+                || grant.scope != consent.scope
+                || !Arc::ptr_eq(&consent.instance, &self.mcp_capture.instance)
+            {
+                return Err(denied());
+            }
+            let current = self.observed_capture_scope(grant.scope);
+            let now = self.mcp_capture.origin.elapsed();
+            let directive = self
+                .mcp_capture
+                .policy
+                .decide(grant.scope, consent.ticket, approved, current, now)
+                .map_err(failure)?;
+            match directive {
+                Directive::Drain(_) => {
+                    if self.drain_mcp_capture(directive) {
+                        Ok(())
+                    } else {
+                        Err(denied())
+                    }
+                }
+                Directive::Start(id, limits) => {
+                    let result = self.attach_mcp_uart_worker(grant.scope, id, limits);
+                    if result.is_err() {
+                        self.mcp_capture.policy.writer_finished(
+                            id,
+                            Outcome::Failed,
+                            self.mcp_capture.origin.elapsed(),
+                        );
+                    }
+                    result
+                }
+            }
+        }
+
+        fn attach_mcp_uart_worker(
+            &mut self,
+            scope: Scope,
+            id: CaptureId,
+            limits: Limits,
+        ) -> io::Result<()> {
+            let authority = self
+                .mcp_capture
+                .grant
+                .as_ref()
+                .filter(|p| p.scope == scope)
+                .ok_or_else(denied)?;
+            let current = self.observed_capture_scope(scope);
+            if !current.eligible || current.writer_busy {
+                return Err(denied());
+            }
+            let Some(Connection::Hardware { generation, .. }) =
+                self.connections.get(&scope.source.session_id)
+            else {
+                return Err(denied());
+            };
+            let next = self.recording_epoch.checked_add(1).ok_or_else(denied)?;
+            let writer_key = SessionKey {
+                session_id: scope.source.session_id,
+                epoch: next,
+            };
+            let root = self.mcp_capture.root.as_deref().ok_or_else(denied)?;
+            let deadline = (Instant::now() + limits.max_duration).min(authority.closes);
+            let mut writer = crate::recorder::Recorder::start_bounded_raw(
+                root,
+                writer_key,
+                id.0,
+                limits.max_bytes,
+                deadline,
+                authority.live.clone(),
+                Some((generation.clone(), scope.binding.generation)),
+            )?;
+            writer.bind_fixture_source(scope.source, scope.binding);
+            self.recording_epoch = next;
+            self.recordings.insert(scope.source.session_id, writer);
+            Ok(())
+        }
+
+        fn drain_mcp_capture(&mut self, directive: Directive) -> bool {
+            let Directive::Drain(id) = directive else {
+                return false;
+            };
+            let Some(record) = self
+                .mcp_capture
+                .policy
+                .recording
+                .as_ref()
+                .filter(|record| record.id == id && record.status == Status::Draining)
+            else {
+                return false;
+            };
+            if let Some(writer) = self.recordings.get_mut(&record.scope.source.session_id)
+                && writer.live_bounded()
+                && writer.fixture_owner() == Some(id.0)
+            {
+                writer.stop();
+                true
+            } else {
+                false
+            }
+        }
+
+        fn retire_mcp_capture(&mut self) {
+            if let Some(grant) = self.mcp_capture.grant.take() {
+                grant.live.store(false, Ordering::Release);
+                if let Some(drain) = self.mcp_capture.policy.revoke(grant.scope.owner) {
+                    self.drain_mcp_capture(drain);
+                }
+            }
+        }
+
+        /// Close only the exact local grant. Does not disconnect the UART.
+        pub fn revoke_mcp_uart_capture(&mut self, grant: &McpUartCaptureGrant) {
+            if self.grant_matches(grant) {
+                self.retire_mcp_capture();
+            }
+        }
+
+        pub(in crate::app_service) fn mcp_capture_transport_lost(&mut self, device_id: u64) {
+            if self
+                .mcp_capture
+                .grant
+                .as_ref()
+                .is_some_and(|grant| grant.scope.source.session_id == device_id)
+            {
+                self.retire_mcp_capture();
+            }
+        }
+
+        pub fn mcp_uart_capture_status(
+            &mut self,
+            grant: &McpUartCaptureGrant,
+        ) -> io::Result<McpCaptureStatus> {
+            self.poll_mcp_uart_capture();
+            if !self.grant_matches(grant) {
+                return Err(denied());
+            }
+            Ok(match self.mcp_capture.policy.status(grant.scope) {
+                None => McpCaptureStatus::Idle,
+                Some(Status::Starting) => McpCaptureStatus::Starting,
+                Some(Status::Active) => McpCaptureStatus::Active,
+                Some(Status::Draining) => McpCaptureStatus::Draining,
+                Some(Status::Finished) => McpCaptureStatus::Finished,
+                Some(Status::Failed) => McpCaptureStatus::Failed,
+            })
+        }
+
+        pub(in crate::app_service) fn poll_mcp_uart_capture(&mut self) {
+            if self
+                .mcp_capture
+                .grant
+                .as_ref()
+                .is_some_and(|p| !self.mcp_uart_source_is_current(p.scope.source, p.scope.binding))
+            {
+                self.retire_mcp_capture();
+            }
+            let Some(record) = self
+                .mcp_capture
+                .policy
+                .recording
+                .as_ref()
+                .filter(|r| r.pending())
+            else {
+                return;
+            };
+            let (scope, id) = (record.scope, record.id);
+            let now = self.mcp_capture.origin.elapsed();
+            let current = self
+                .mcp_capture
+                .grant
+                .as_ref()
+                .filter(|p| p.scope == scope)
+                .map(|_| self.observed_capture_scope(scope));
+            if let Some(drain) = self.mcp_capture.policy.refresh(current, now) {
+                self.drain_mcp_capture(drain);
+            }
+            let Some(writer) = self
+                .recordings
+                .get(&scope.source.session_id)
+                .filter(|r| r.live_bounded() && r.fixture_owner() == Some(id.0))
+            else {
+                return;
+            };
+            let (opened, done, ended) = (writer.fixture_opened(), writer.done(), writer.status());
+            if opened && let Some(drain) = self.mcp_capture.policy.writer_opened(id, current, now) {
+                self.drain_mcp_capture(drain);
+            }
+            if done {
+                let outcome = if ended == crate::RecordingStatus::Finished
+                    && (opened
+                        || self
+                            .mcp_capture
+                            .policy
+                            .recording
+                            .as_ref()
+                            .is_some_and(|r| r.status == Status::Draining))
+                {
+                    Outcome::Finished
+                } else {
+                    Outcome::Failed
+                };
+                if self.mcp_capture.policy.writer_finished(id, outcome, now) {
+                    self.recordings.remove(&scope.source.session_id);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(windows, feature = "mcp-local-dev"))]
+pub(super) use runtime::Runtime;
+#[cfg(all(windows, feature = "mcp-local-dev"))]
+pub use runtime::{McpCaptureAction, McpCaptureConsent, McpCaptureStatus, McpUartCaptureGrant};
+#[cfg(all(windows, feature = "mcp-local-dev"))]
+#[test]
+fn runtime_admission_refuses_synthetic_registry_and_untrusted_root() {
+    use super::{AppService, Connection, PlainStream};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicU64},
+        },
+        time::Instant,
+    };
+    let mut app = AppService::new();
+    let source = SessionKey {
+        session_id: 9,
+        epoch: 4,
+    };
+    let valid_sibling = std::env::temp_dir();
+    app.set_mcp_capture_root(Some(&valid_sibling)).unwrap();
+    app.connections.insert(
+        9,
+        Connection::Hardware {
+            stream: PlainStream::new("serial", Instant::now()),
+            generation: Arc::new(AtomicU64::new(0)),
+        },
+    );
+    app.fixture_uart_registry
+        .insert(9, (source, Arc::new(AtomicBool::new(true))));
+    let binding = app.stream_binding(9).unwrap();
+    // Neither an existing synthetic UART registry nor a local caller's guessed
+    // session grants authority in the actual feature-enabled path.
+    assert!(app.authorize_mcp_uart_capture(source, binding).is_err());
+    assert!(
+        app.set_mcp_capture_root(Some(std::path::Path::new("relative-local-root")))
+            .is_err()
+    );
+    assert!(app.authorize_mcp_uart_capture(source, binding).is_err());
 }

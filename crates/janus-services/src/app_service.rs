@@ -34,9 +34,13 @@ use crate::{
 use janus_protocols::{DecodeEvent, TextCodec, session::Session};
 mod binding;
 mod commands;
-#[cfg(test)]
+#[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
 mod mcp_recording;
 pub use commands::{CommandPreview, ProtocolCommand};
+#[cfg(all(windows, feature = "mcp-local-dev"))]
+pub use mcp_recording::{
+    McpCaptureAction, McpCaptureConsent, McpCaptureStatus, McpUartCaptureGrant,
+};
 mod protocol;
 pub use protocol::{
     GH_DEFAULT_FPS, GH_FRAME_ID, GhBatch, GhFrame, GhGroup, ProtocolConfig, ProtocolRecord,
@@ -373,6 +377,8 @@ pub struct AppService {
     pipeline: PlotPipeline,
     recordings: HashMap<DeviceId, crate::recorder::Recorder>,
     recording_epoch: u64,
+    #[cfg(all(windows, feature = "mcp-local-dev"))]
+    mcp_capture: mcp_recording::Runtime,
     #[cfg(all(test, windows))]
     fixture_uart_registry: HashMap<DeviceId, (crate::SessionKey, Arc<AtomicBool>)>,
     retired_queries: std::collections::VecDeque<(StreamBinding, TypedStatus)>,
@@ -409,6 +415,8 @@ impl AppService {
             pipeline: PlotPipeline::default(),
             recordings: HashMap::new(),
             recording_epoch: 0,
+            #[cfg(all(windows, feature = "mcp-local-dev"))]
+            mcp_capture: Default::default(),
             #[cfg(all(test, windows))]
             fixture_uart_registry: HashMap::new(),
             retired_queries: Default::default(),
@@ -603,6 +611,8 @@ impl AppService {
     }
 
     fn disconnect_at(&mut self, device_id: DeviceId, requested_at: Instant) -> Result<(), Error> {
+        #[cfg(all(windows, feature = "mcp-local-dev"))]
+        self.mcp_capture_transport_lost(device_id);
         if self.mode == ServiceMode::Hardware {
             if let Some(a) = self.mqtt_sessions.get(&device_id) {
                 let key = a.key;
@@ -854,6 +864,8 @@ impl AppService {
     /// Compatibility entry point for manually driven embedders.
     pub fn pump(&mut self) {
         self.dispatch_ready();
+        #[cfg(all(windows, feature = "mcp-local-dev"))]
+        self.poll_mcp_uart_capture();
     }
 
     /// Dispatch one fair, bounded batch after a readiness notification.
@@ -870,14 +882,43 @@ impl AppService {
     }
 
     fn handle_device_event(&mut self, device_id: DeviceId, event: DeviceEvent) {
-        #[cfg(all(test, windows))]
+        #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
         if let Some((expected_key, binding)) = self
             .recordings
             .get(&device_id)
             .and_then(crate::recorder::Recorder::fixture_source)
         {
-            let same_current = self.stream_binding(device_id).ok() == Some(binding)
-                && self.fixture_uart_witness(expected_key).is_some();
+            #[cfg(all(windows, feature = "mcp-local-dev"))]
+            if self
+                .recordings
+                .get(&device_id)
+                .is_some_and(crate::recorder::Recorder::live_bounded)
+                && matches!(&event, DeviceEvent::Transport(key, _, crate::TransportEvent::Closing | crate::TransportEvent::Closed { .. } | crate::TransportEvent::Error(_)) if *key == expected_key)
+            {
+                self.mcp_capture_transport_lost(device_id);
+            }
+            let mut same_current = false;
+            #[cfg(all(windows, feature = "mcp-local-dev"))]
+            if self
+                .recordings
+                .get(&device_id)
+                .is_some_and(crate::recorder::Recorder::live_bounded)
+            {
+                same_current = self.mcp_uart_source_is_current(expected_key, binding);
+            }
+            #[cfg(test)]
+            if !same_current {
+                #[cfg(feature = "mcp-local-dev")]
+                let synthetic = self
+                    .recordings
+                    .get(&device_id)
+                    .is_some_and(|r| !r.live_bounded());
+                #[cfg(not(feature = "mcp-local-dev"))]
+                let synthetic = true;
+                same_current = synthetic
+                    && self.stream_binding(device_id).ok() == Some(binding)
+                    && self.fixture_uart_witness(expected_key).is_some();
+            }
             if let Some(writer) = self.recordings.get_mut(&device_id) {
                 if !same_current {
                     writer.stop();
@@ -922,9 +963,9 @@ impl AppService {
             #[cfg(feature = "ble-native")]
             DeviceEvent::GattPacket(packet, path) => {
                 if let Some(writer) = self.recordings.get_mut(&device_id) {
-                    #[cfg(all(test, windows))]
+                    #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
                     let legacy = writer.fixture_owner().is_none();
-                    #[cfg(not(all(test, windows)))]
+                    #[cfg(not(all(windows, any(test, feature = "mcp-local-dev"))))]
                     let legacy = true;
                     if legacy {
                         writer.offer_gatt(&packet, path.service, path.characteristic);
@@ -979,9 +1020,9 @@ impl AppService {
             }
             DeviceEvent::Packet(packet) => {
                 if let Some(writer) = self.recordings.get_mut(&device_id) {
-                    #[cfg(all(test, windows))]
+                    #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
                     let legacy = writer.fixture_owner().is_none();
-                    #[cfg(not(all(test, windows)))]
+                    #[cfg(not(all(windows, any(test, feature = "mcp-local-dev"))))]
                     let legacy = true;
                     if legacy {
                         writer.offer(&packet);
@@ -1118,7 +1159,7 @@ impl AppService {
                 "previous recording still running",
             ));
         }
-        #[cfg(all(test, windows))]
+        #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
         if self
             .recordings
             .get(&id)
@@ -1143,7 +1184,7 @@ impl AppService {
             .recordings
             .get_mut(&id)
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no recording"))?;
-        #[cfg(all(test, windows))]
+        #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
         if writer.fixture_owner().is_some() {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }

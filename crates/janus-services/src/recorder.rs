@@ -38,7 +38,7 @@ struct Progress {
     opened: AtomicBool,
     terminal_path: OnceLock<PathBuf>,
     error: OnceLock<String>,
-    #[cfg(all(test, windows))]
+    #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
     fixture_finished: AtomicBool,
 }
 
@@ -155,12 +155,14 @@ pub(crate) struct Recorder {
     queue: Option<SyncSender<Capture>>,
     progress: Arc<Progress>,
     worker: Option<JoinHandle<()>>,
-    #[cfg(all(test, windows))]
+    #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
     fixture: Option<(u64, Arc<AtomicBool>)>,
-    #[cfg(all(test, windows))]
+    #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
     fixture_source: Option<(SessionKey, crate::StreamBinding)>,
-    #[cfg(all(test, windows))]
+    #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
     fixture_sequence: u64,
+    #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
+    live_bounded: bool,
 }
 
 impl Recorder {
@@ -337,9 +339,11 @@ impl Recorder {
         Ok(recorder)
     }
 
-    /// Test-only path through the real recorder and raw sink. Host-owned root
-    /// is trusted; no address, route strings, text, sidecars or policy files.
-    #[cfg(all(test, windows))]
+    /// Opt-in bounded path through the existing raw sink. Requires a trusted
+    /// host-owned root; no address, route strings, text or transport sidecars.
+    /// Cooperative revocation is checked near I/O but cannot cancel a
+    /// synchronous filesystem call already in progress.
+    #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
     pub(crate) fn start_bounded_raw(
         root: &Path,
         key: SessionKey,
@@ -347,15 +351,22 @@ impl Recorder {
         max_bytes: u64,
         deadline: Instant,
         witness: Arc<AtomicBool>,
+        bound_generation: Option<(Arc<std::sync::atomic::AtomicU64>, u64)>,
     ) -> io::Result<Self> {
         let mut left = RecordingSink::raw_budget(key, max_bytes)?;
         let started = Instant::now();
         let root = root.to_owned();
         let shutdown = Arc::new(AtomicBool::new(false));
         let stop = shutdown.clone();
+        let live = bound_generation.is_some();
         let mut recorder = Self::spawn(CAPACITY, move |rx, progress| {
             let expired = || {
                 !witness.load(Ordering::Acquire)
+                    || bound_generation
+                        .as_ref()
+                        .is_some_and(|(generation, expected)| {
+                            generation.load(Ordering::Acquire) != *expected
+                        })
                     || stop.load(Ordering::Acquire)
                     || Instant::now() >= deadline
             };
@@ -418,30 +429,31 @@ impl Recorder {
         })?;
         recorder.since = Some(started);
         recorder.fixture = Some((capture, shutdown));
+        recorder.live_bounded = live;
         Ok(recorder)
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
     pub(crate) fn fixture_owner(&self) -> Option<u64> {
         self.fixture.as_ref().map(|(owner, _)| *owner)
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
     pub(crate) fn fixture_opened(&self) -> bool {
         self.fixture.is_some() && self.progress.opened.load(Ordering::Acquire)
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
     pub(crate) fn bind_fixture_source(&mut self, key: SessionKey, binding: crate::StreamBinding) {
         self.fixture_source = Some((key, binding));
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
     pub(crate) fn fixture_source(&self) -> Option<(SessionKey, crate::StreamBinding)> {
         self.fixture_source
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
     pub(crate) fn offer_fixture_data(&mut self, sequence: u64, packet: &crate::Packet) {
         if sequence <= self.fixture_sequence
             || self.queue.is_none()
@@ -465,6 +477,11 @@ impl Recorder {
             message: None,
             gatt: None,
         });
+    }
+
+    #[cfg(all(windows, feature = "mcp-local-dev"))]
+    pub(crate) fn live_bounded(&self) -> bool {
+        self.live_bounded
     }
 
     fn spawn(
@@ -491,12 +508,14 @@ impl Recorder {
             until: None,
             worker: Some(worker),
             progress,
-            #[cfg(all(test, windows))]
+            #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
             fixture: None,
-            #[cfg(all(test, windows))]
+            #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
             fixture_source: None,
-            #[cfg(all(test, windows))]
+            #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
             fixture_sequence: 0,
+            #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
+            live_bounded: false,
         })
     }
 
@@ -513,7 +532,7 @@ impl Recorder {
             return RecordingStatus::Failed(e.clone());
         }
         if done {
-            #[cfg(all(test, windows))]
+            #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
             if self.fixture.is_some() && self.progress.fixture_finished.load(Ordering::Acquire) {
                 return RecordingStatus::Finished;
             }
@@ -541,7 +560,7 @@ impl Recorder {
         self.since.is_some_and(|start| at < start) || self.until.is_some_and(|end| at > end)
     }
     pub fn stop(&mut self) {
-        #[cfg(all(test, windows))]
+        #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
         if let Some((_, halt)) = &self.fixture {
             halt.store(true, Ordering::Release);
         }
@@ -617,7 +636,7 @@ impl Recorder {
         });
     }
     fn enqueue(&mut self, capture: Capture) {
-        #[cfg(all(test, windows))]
+        #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
         if self.fixture.is_some() && self.done() {
             return;
         }
@@ -633,7 +652,7 @@ impl Recorder {
             let reason = match e {
                 TrySendError::Full(_) => "recording queue full; capture interrupted",
                 TrySendError::Disconnected(_) => {
-                    #[cfg(all(test, windows))]
+                    #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
                     if self.fixture.is_some() {
                         // Worker owns the outcome. It may be dropping its
                         // receiver immediately before publishing terminal state.
@@ -650,6 +669,13 @@ impl Drop for Recorder {
     fn drop(&mut self) {
         self.stop();
         if let Some(worker) = self.worker.take() {
+            #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
+            if self.fixture.is_some() && !worker.is_finished() {
+                // Dropping the service must not indefinitely join a bounded
+                // recorder in synchronous OS I/O. Its own handles remain
+                // exclusive to that worker until it exits.
+                return;
+            }
             let _ = worker.join();
         }
     }

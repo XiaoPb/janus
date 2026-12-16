@@ -24,6 +24,8 @@ pub use app_service::{
     TcpListenerStatus, TypedPhase, TypedPreview, TypedStatus, gh_field_label, parse_key_value,
     preview_json_lines, preview_protocol, validate_params,
 };
+#[cfg(all(windows, feature = "mcp-local-dev"))]
+pub use app_service::{McpCaptureAction, McpCaptureConsent, McpCaptureStatus, McpUartCaptureGrant};
 pub use device_manager::{DeviceEvent, DeviceManager, LiveSession, SessionManager};
 pub use event_bus::{
     AppEvent, AppEventKind, BoundedRecvError, BoundedSubscription, EventBus, EventFilter,

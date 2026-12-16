@@ -136,11 +136,11 @@ fn write_index_row(
     writeln!(writer, "{ms}\t{}\t{offset}\t{len}", tag(direction))
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
 #[derive(Default)]
 struct CountIndex(u64);
 
-#[cfg(all(test, windows))]
+#[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
 impl Write for CountIndex {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.0 = self
@@ -283,7 +283,7 @@ impl RecordingSink {
         Ok(())
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
     pub(crate) fn raw_budget(session: SessionKey, max: u64) -> io::Result<u64> {
         let mut header = CountIndex::default();
         write_index_header(&mut header, session)?;
@@ -292,7 +292,7 @@ impl RecordingSink {
     }
 
     /// A false result is a normal limit, with neither file modified.
-    #[cfg(all(test, windows))]
+    #[cfg(all(windows, any(test, feature = "mcp-local-dev")))]
     pub(crate) fn budgeted_raw_chunk(
         &mut self,
         session: SessionKey,
