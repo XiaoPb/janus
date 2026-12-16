@@ -38,6 +38,8 @@ pub(crate) struct Link {
     pub(super) inline_selection: Option<(u64, u64)>,
     pub(super) tcp_tab_endpoint: Option<std::net::SocketAddr>,
     mqtt_clean_session: bool,
+    mqtt_recovery_enabled: bool,
+    mqtt_recovering: bool,
     pub(crate) label: String,
     // Only the original advertised name or explicit user alias. Never the display fallback.
     recording_alias: Option<String>,
@@ -345,6 +347,8 @@ impl Link {
             inline_selection: None,
             tcp_tab_endpoint: None,
             mqtt_clean_session: true,
+            mqtt_recovery_enabled: false,
+            mqtt_recovering: false,
             label,
             recording_alias: None,
             error: None,
@@ -359,6 +363,19 @@ impl Link {
             gh: None,
         }
     }
+    fn mqtt_high_qos(&self) -> bool {
+        self.mqtt_clean_session || self.mqtt_recovery_enabled
+    }
+
+    fn mqtt_actions_allowed(&self, ready: bool) -> bool {
+        !self.mqtt_recovering && (!self.mqtt_recovery_enabled || ready)
+    }
+
+    fn update_mqtt_recovery(&mut self, live: bool, ready: bool) -> bool {
+        let next = self.mqtt_recovery_enabled && live && !ready;
+        std::mem::replace(&mut self.mqtt_recovering, next) != next
+    }
+
     pub(super) fn repeat_destination(
         &self,
         kind: &str,
@@ -370,7 +387,7 @@ impl Link {
                 gatt.tx.filter(|p| gatt.writable(*p))?.into()
             }
             "tcp" => janus_services::Route::Default,
-            "mqtt" if exact(topic) && !topic.trim().is_empty() => {
+            "mqtt" if !self.mqtt_recovering && exact(topic) && !topic.trim().is_empty() => {
                 janus_services::Route::Topic(topic.to_owned())
             }
             _ => return None,
@@ -648,6 +665,7 @@ impl JanusApp {
         let mqtt_present = if k == "mqtt" {
             s.network
                 .as_ref()
+                .filter(|link| !link.mqtt_recovering)
                 .and_then(|link| self.service.mqtt_connack(link.key))
                 .map(|ack| match (ack.session_present, en) {
                     (true, true) => " · Session present",
@@ -659,12 +677,15 @@ impl JanusApp {
         } else {
             ""
         };
-        let state = match (s.online, s.disconnect_after_flush, en) {
-            (false, _, true) => "Disconnected",
-            (false, _, false) => "已断开",
-            (_, true, true) => "Closing",
-            (_, true, false) => "断开中",
-            (_, _, true) => "Connected",
+        let recovering = k == "mqtt" && s.network.as_ref().is_some_and(|link| link.mqtt_recovering);
+        let state = match (s.online, s.disconnect_after_flush, recovering, en) {
+            (false, _, _, true) => "Disconnected",
+            (false, _, _, false) => "已断开",
+            (_, true, _, true) => "Closing",
+            (_, true, _, false) => "断开中",
+            (_, _, true, true) => "Recovering",
+            (_, _, true, false) => "恢复中",
+            (_, _, _, true) => "Connected",
             _ => "已连接",
         };
         format!(
@@ -695,6 +716,47 @@ impl JanusApp {
             s.tx
         )
     }
+    pub(crate) fn poll_mqtt_recovery(&mut self) -> bool {
+        let mut changed = false;
+        for s in self
+            .devices_ui
+            .mock
+            .sessions
+            .values_mut()
+            .filter(|s| s.kind == "mqtt")
+        {
+            let Some(link) = s.network.as_mut().filter(|link| {
+                link.mqtt_recovery_enabled
+                    && link.key.session_id == s.id
+                    && link.key.epoch == s.epoch
+            }) else {
+                continue;
+            };
+            let live = s.online
+                && !s.disconnect_after_flush
+                && self
+                    .service
+                    .live_session(link.key)
+                    .is_some_and(|session| session.state == janus_services::TransportState::Open);
+            let updated =
+                link.update_mqtt_recovery(live, self.service.mqtt_connack(link.key).is_some());
+            changed |= updated;
+            if updated
+                && link.mqtt_recovering
+                && let Some(fields) = self.devices_ui.fields.get_mut(&s.id)
+            {
+                repeat::stop_for_mqtt_recovery(
+                    &mut fields.repeat,
+                    link.key,
+                    &mut self.service,
+                    std::time::Instant::now(),
+                );
+                fields.repeat_open = false;
+            }
+        }
+        changed
+    }
+
     pub(crate) fn sync_network(&mut self, w: &mut Window, cx: &mut Cx<'_>) {
         if !self.network_route() || self.is_mock() {
             return;
@@ -784,6 +846,9 @@ impl JanusApp {
                     ui.editors[&(k, 0)].values[3]
                         .1
                         .update(cx, |s, cx| s.set_value(v, w, cx));
+                }
+                if let Some(book) = &mut net.book {
+                    book.clear_stale_recovery(&ui.editors[&(k, 0)], cx);
                 }
             }
             if let Some(id) = ui.active_tab(k)
@@ -1021,7 +1086,7 @@ impl JanusApp {
         route: Route,
         echo: bool,
         source: Option<(u64, u64)>,
-        mqtt_options: Option<(janus_services::mqtt::Mqtt311Options, bool)>,
+        mqtt_options: Option<(janus_services::mqtt::Mqtt311Options, bool, bool)>,
         cx: &mut Cx<'_>,
     ) {
         let k = route.key();
@@ -1214,16 +1279,19 @@ impl JanusApp {
         } else {
             target(k, &p, &ca, echo)
         };
-        let mqtt_clean_session = mqtt_options.as_ref().is_none_or(|(_, clean)| *clean);
+        let mqtt_clean_session = mqtt_options.as_ref().is_none_or(|(_, clean, _)| *clean);
+        let mqtt_recovery_enabled = mqtt_options
+            .as_ref()
+            .is_some_and(|(_, _, recovery)| *recovery);
         let target = match chosen.map(|selection| match (selection, mqtt_options) {
-            (NetworkTarget::MqttTcp { host, port, .. }, Some((options, _))) => {
+            (NetworkTarget::MqttTcp { host, port, .. }, Some((options, _, _))) => {
                 NetworkTarget::MqttTcpConfigured {
                     host,
                     port,
                     options,
                 }
             }
-            (NetworkTarget::MqttTls { host, port, ca, .. }, Some((options, _))) => {
+            (NetworkTarget::MqttTls { host, port, ca, .. }, Some((options, _, _))) => {
                 NetworkTarget::MqttTlsConfigured {
                     host,
                     port,
@@ -1315,6 +1383,7 @@ impl JanusApp {
                         link.profile_id = profile_id;
                         link.rfc2217 = rfc;
                         link.mqtt_clean_session = mqtt_clean_session;
+                        link.mqtt_recovery_enabled = mqtt_recovery_enabled;
                         if !echo || !crate::workspace_probe_enabled() {
                             link.tcp_tab_endpoint = peer_endpoint;
                         }
@@ -1408,6 +1477,11 @@ impl JanusApp {
             Action::Connection => self.close_network(id, false),
             Action::Send | Action::Subscribe
                 if s.can_send()
+                    && (k != "mqtt"
+                        || s.network
+                            .as_ref()
+                            .unwrap()
+                            .mqtt_actions_allowed(self.service.mqtt_connack(key).is_some()))
                     && self
                         .service
                         .live_session(key)
@@ -2123,6 +2197,32 @@ mod tests {
             assert_eq!(session.network.as_ref().unwrap().error.as_deref(), expected);
             assert_eq!(session.lines[0].data, b"closed");
         }
+    }
+
+    #[test]
+    fn mqtt_recovery_changes_only_on_transitions_and_blocks_new_actions() {
+        let key = SessionKey {
+            session_id: 1,
+            epoch: 7,
+        };
+        let mut link = Link::new(key, "fixture".into());
+        link.mqtt_clean_session = false;
+        assert!(!link.mqtt_high_qos());
+        assert!(!link.update_mqtt_recovery(true, false));
+        assert!(link.mqtt_actions_allowed(false));
+        link.mqtt_recovery_enabled = true;
+        assert!(link.mqtt_high_qos());
+        assert!(!link.mqtt_actions_allowed(false));
+        assert!(link.update_mqtt_recovery(true, false));
+        assert!(!link.update_mqtt_recovery(true, false));
+        assert!(!link.mqtt_actions_allowed(true));
+        assert!(link.repeat_destination("mqtt", "fixture/topic").is_none());
+        assert!(link.update_mqtt_recovery(true, true));
+        assert!(link.mqtt_actions_allowed(true));
+        assert!(link.repeat_destination("mqtt", "fixture/topic").is_some());
+        assert!(link.update_mqtt_recovery(true, false));
+        assert!(link.update_mqtt_recovery(false, false));
+        assert!(!link.mqtt_recovering);
     }
 
     #[test]

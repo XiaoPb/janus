@@ -125,7 +125,30 @@ fn fixed(label: &'static str, s: &'static str, t: &Tokens) -> Div {
                 .child(text(s, t.ink).truncate()),
         )
 }
+#[derive(PartialEq, Eq)]
+struct RecoveryTarget {
+    host: String,
+    port: String,
+    client: String,
+    tls: bool,
+    ca: String,
+}
+
+impl RecoveryTarget {
+    fn from_editor(e: &Editor, cx: &Cx<'_>) -> Self {
+        let profile = e.snapshot(cx);
+        Self {
+            host: profile.host,
+            port: profile.port,
+            client: profile.client,
+            tls: profile.tls,
+            ca: value(&e.values[3].1, cx),
+        }
+    }
+}
+
 struct OneShot {
+    recovery: Option<RecoveryTarget>,
     username: Entity<InputState>,
     password: Entity<InputState>,
     will_topic: Entity<InputState>,
@@ -146,6 +169,7 @@ impl OneShot {
             will_qos: 0,
             will_retain: false,
             cleartext: false,
+            recovery: None,
         }
     }
 }
@@ -259,10 +283,24 @@ enum Edit {
     Refresh,
     Transport(bool),
     Clean(bool),
+    Recovery(bool),
     Consent(bool),
     Will(bool),
     WillRetain(bool),
 }
+impl Book {
+    pub(super) fn clear_stale_recovery(&mut self, editor: &Editor, cx: &Cx<'_>) {
+        if self
+            .one_shot
+            .recovery
+            .as_ref()
+            .is_some_and(|target| *target != RecoveryTarget::from_editor(editor, cx))
+        {
+            self.one_shot.recovery = None;
+        }
+    }
+}
+
 impl JanusApp {
     fn broker_edit(&mut self, act: Edit, w: &mut Window, cx: &mut Cx<'_>) {
         if self.route != Route::Mqtt || self.devices_ui.active_tab("mqtt").is_some() {
@@ -284,12 +322,20 @@ impl JanusApp {
         let was_delete = std::mem::take(&mut book.deleting);
         cx.notify();
         match act {
-            Edit::Clean(v) => book.clean_session = v,
+            Edit::Clean(v) => {
+                book.clean_session = v;
+                book.one_shot.recovery = None;
+            }
+            Edit::Recovery(v) => {
+                book.one_shot.recovery =
+                    (v && !book.clean_session).then(|| RecoveryTarget::from_editor(e, cx));
+            }
             Edit::Consent(v) => book.one_shot.cleartext = v && !e.opts.tls,
             Edit::Will(v) => book.one_shot.will_enabled = v,
             Edit::WillRetain(v) => book.one_shot.will_retain = v,
             Edit::Transport(tls) => {
                 book.one_shot.cleartext = false;
+                book.one_shot.recovery = None;
                 if e.opts.tls != tls {
                     let port = value(&e.values[1].1, cx);
                     if (tls && port == "1883") || (!tls && port == "8883") {
@@ -300,7 +346,10 @@ impl JanusApp {
             }
             Edit::Toggle => book.open = Some(!book.open.unwrap_or(wide)),
             Edit::More => book.advanced = !book.advanced,
-            Edit::Refresh => set(&e.values[2].1, &defaults("mqtt").client, w, cx),
+            Edit::Refresh => {
+                book.one_shot.recovery = None;
+                set(&e.values[2].1, &defaults("mqtt").client, w, cx);
+            }
             Edit::Open(_) | Edit::New | Edit::Copy => {
                 let prior = book.values(e, cx);
                 let key = book.selected.clone();
@@ -783,6 +832,23 @@ pub(in super::super) fn landing(
                     ))
                     .child(input(&eopts.password, l("密码", "Password"), busy, t)),
             );
+        if !b.clean_session {
+            advanced = advanced.child(
+                toggle(
+                    "mqtt-recovery",
+                    l("进程内恢复", "Same-process recovery"),
+                    eopts.recovery.as_ref().is_some_and(|target| {
+                        *target == RecoveryTarget::from_editor(e, cx)
+                    }),
+                    Edit::Recovery,
+                    cx,
+                )
+                .tooltip(l(
+                    "断线后使用同一客户端 ID 尝试恢复一次。重启应用不会恢复。",
+                    "Tries once with the same Client ID after connection loss. Does not resume after app restart.",
+                )),
+            );
+        }
         if !e.opts.tls {
             advanced = advanced.child(toggle(
                 "mqtt-cleartext",
@@ -1404,7 +1470,7 @@ pub(in super::super) fn session(
     let v = &link.view;
     let wide = has_rail(grid);
     let hidden = v.collapsed.unwrap_or(!wide);
-    let off = !s.can_send();
+    let off = !s.can_send() || link.mqtt_recovering;
     let toolbar = row()
         .flex_wrap()
         .child(
@@ -1453,7 +1519,7 @@ pub(in super::super) fn session(
                 } else {
                     l("已断开", "Offline")
                 },
-                off,
+                !s.can_send(),
                 cx,
             ))
             .ghost(),
@@ -1685,7 +1751,11 @@ pub(in super::super) fn session(
     }
     page.child(body)
         .child(publisher)
-        .children(repeat::controls(s, f, t, en, cx))
+        .children(
+            (!link.mqtt_recovering)
+                .then(|| repeat::controls(s, f, t, en, cx))
+                .flatten(),
+        )
         .child(
             row()
                 .flex_wrap()
@@ -1957,6 +2027,11 @@ impl JanusApp {
         };
         let p = editor.snapshot(cx);
         let ephemeral = std::mem::replace(&mut book.one_shot, OneShot::new(w, cx));
+        let recovery = !book.clean_session
+            && ephemeral
+                .recovery
+                .as_ref()
+                .is_some_and(|target| *target == RecoveryTarget::from_editor(editor, cx));
         let username = value(&ephemeral.username, cx);
         let password = value(&ephemeral.password, cx);
         let options = (|| {
@@ -1969,6 +2044,9 @@ impl JanusApp {
                 .with_clean_session(book.clean_session)
                 .with_keep_alive(Duration::from_secs(seconds.into()))
                 .ok()?;
+            if recovery {
+                options = options.with_in_process_recovery().ok()?;
+            }
             if !username.is_empty() {
                 options = options
                     .with_credentials(
@@ -2010,7 +2088,13 @@ impl JanusApp {
             return;
         };
         let clean = book.clean_session;
-        self.connect_network_source(Route::Mqtt, false, None, Some((options, clean)), cx);
+        self.connect_network_source(
+            Route::Mqtt,
+            false,
+            None,
+            Some((options, clean, recovery)),
+            cx,
+        );
     }
 }
 
@@ -2037,7 +2121,7 @@ fn qos_select(s: &Session, subscribe: bool, off: bool, cx: &mut Cx<'_>) -> Div {
     let Some(link) = s.network.as_ref().filter(|_| !off) else {
         return div().child(format!("QoS {value}"));
     };
-    if !link.mqtt_clean_session {
+    if !link.mqtt_high_qos() {
         return div().child(format!("QoS {value}"));
     }
     let key = link.key;
@@ -2067,7 +2151,7 @@ fn qos_select(s: &Session, subscribe: bool, off: bool, cx: &mut Cx<'_>) -> Div {
                         s.can_send()
                             && s.network
                                 .as_ref()
-                                .is_some_and(|l| l.key == key && l.mqtt_clean_session)
+                                .is_some_and(|l| l.key == key && l.mqtt_high_qos())
                     })
                 {
                     if subscribe {
@@ -2167,6 +2251,9 @@ impl JanusApp {
         let Some(link) = s.network.as_mut() else {
             return;
         };
+        if !link.mqtt_actions_allowed(self.service.mqtt_connack(link.key).is_some()) {
+            return;
+        }
         let Some(snapshot) = self.service.mqtt_snapshot(link.key) else {
             return;
         };
@@ -2177,7 +2264,7 @@ impl JanusApp {
             &snapshot,
             &filter,
             remove.is_some(),
-            qos_level(if link.mqtt_clean_session {
+            qos_level(if link.mqtt_high_qos() {
                 s.request_qos
             } else {
                 0

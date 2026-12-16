@@ -239,6 +239,24 @@ impl Run {
     }
 }
 
+pub(super) fn stop_for_mqtt_recovery(
+    repeat: &mut Option<Run>,
+    key: SessionKey,
+    service: &mut AppService,
+    now: Instant,
+) {
+    let Some(live) = repeat
+        .as_ref()
+        .and_then(|run| run.live.as_ref())
+        .filter(|live| live.key == key)
+    else {
+        return;
+    };
+    // Cancel the exact service run while it still has its UI owner.
+    service.automation_stop(key, live.run_id, now);
+    *repeat = None;
+}
+
 impl DeviceWorkspace {
     pub(crate) fn observe_repeat(&mut self, key: SessionKey, event: &TransportEvent) -> bool {
         let Some(f) = self.fields.get_mut(&key.session_id) else {
@@ -509,6 +527,35 @@ mod tests {
         assert_eq!(run.live.as_ref().unwrap().pending, Some((7, deadline)));
         assert!(run.observe(key, &tx(7, deadline - Duration::from_millis(1))));
         assert!(run.live.as_ref().unwrap().pending.is_none());
+    }
+
+    #[test]
+    fn mqtt_recovery_cancels_exact_quick_run_before_releasing_owner() {
+        use std::net::{Ipv4Addr, TcpListener};
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut service = AppService::new();
+        let id = service.connect_tcp(listener.local_addr().unwrap()).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        let key = service.session_key(id).unwrap();
+        let mut s = Session::new(id, "tcp", 0);
+        s.hardware = true;
+        s.epoch = key.epoch;
+        s.network = Some(network::Link::new(key, "loopback".into()));
+        let now = Instant::now();
+        let mut run = Run::start_live(&s, "fixture", "100", "", now, &mut service);
+        assert!(run.is_some());
+        let stale_key = SessionKey {
+            epoch: key.epoch + 1,
+            ..key
+        };
+        stop_for_mqtt_recovery(&mut run, stale_key, &mut service, now);
+        assert!(run.is_some());
+        assert!(service.automation_snapshot(key).unwrap().active());
+        stop_for_mqtt_recovery(&mut run, key, &mut service, now);
+        assert!(run.is_none());
+        assert!(!service.automation_snapshot(key).unwrap().active());
+        service.automation_tick(now + Duration::from_secs(1));
+        assert_eq!(service.automation_snapshot(key).unwrap().submitted, 0);
     }
 
     #[test]
