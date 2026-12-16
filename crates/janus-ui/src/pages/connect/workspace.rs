@@ -1719,19 +1719,8 @@ fn landing(
                     .child(details.children(notice))
             }
         } else if k == "tcp" && ui.network.is_some() {
-            // Show the editable endpoint first even when there are no saved sessions.
-            // Do not let an empty list occupy the primary pane of a new connection.
-            let mut content =
-                root.child(details.w_full().flex_none().children(notice).child(footer));
-            if ui
-                .mock
-                .sessions
-                .values()
-                .any(|s| s.kind == k && s.network.is_some() && !s.hidden_tcp_peer)
-            {
-                content = content.child(page.w_full().flex_none().mt(px(space::MD)).child(rows));
-            }
-            content
+            // The TCP entry owns one shared connections/server List below the form.
+            root.child(details.w_full().flex_none().children(notice).child(footer))
         } else if k == "uart" {
             page = page
                 .flex_none()
@@ -4146,9 +4135,6 @@ pub fn render_workspace_with_tokens(
 impl JanusApp {
     pub(crate) fn render_device_workspace(&self, t: Tokens, cx: &mut Context<Self>) -> AnyElement {
         if self.route == crate::Route::Tcp {
-            if let Some(listener) = self.render_tcp_listener_tab(t, cx) {
-                return listener;
-            }
             if self.devices_ui.active_tab("tcp").is_none() && !self.is_mock() {
                 let client = |cx: &mut Cx<'_>| {
                     landing(

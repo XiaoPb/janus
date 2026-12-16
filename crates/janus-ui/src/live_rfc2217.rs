@@ -70,13 +70,18 @@ pub(super) fn form(app: &JanusApp, t: Tokens, server: bool, cx: &mut Cx<'_>) -> 
     let field = |name: &'static str, input: &Entity<InputState>| {
         col()
             .flex_1()
-            .min_w_0()
+            .min_w(px(140.))
+            .max_w_full()
             .child(text(name, t.ink))
             .child(crate::ui::regular_input(input).aria_label(name))
     };
     let pick =
         |idx, caption: &'static str, value, options: Vec<(usize, String)>, cx: &mut Cx<'_>| {
-            let mut field = col().flex_1().min_w_0().child(text(caption, t.ink));
+            let mut field = col()
+                .flex_1()
+                .min_w(px(140.))
+                .max_w_full()
+                .child(text(caption, t.ink));
             field = field.child(crate::pages::choice::select(
                 format!("rfc-2217-{server}-{idx}"),
                 caption,
@@ -111,9 +116,7 @@ pub(super) fn form(app: &JanusApp, t: Tokens, server: bool, cx: &mut Cx<'_>) -> 
         .rounded(crate::ui::design::corner::LG)
         .bg(rgb(t.surface))
         .child(
-            div()
-                .flex()
-                .gap(px(space::MD))
+            super::tcp_server::server_fields()
                 .child(field(
                     if server {
                         l("监听地址", "Bind address")
@@ -125,9 +128,7 @@ pub(super) fn form(app: &JanusApp, t: Tokens, server: bool, cx: &mut Cx<'_>) -> 
                 .child(field(l("端口", "Port"), &d.port)),
         )
         .child(
-            div()
-                .flex()
-                .gap(px(space::MD))
+            super::tcp_server::server_fields()
                 .child(field(l("波特率", "Baud rate"), &d.baud))
                 .child(pick(
                     0,
@@ -138,9 +139,7 @@ pub(super) fn form(app: &JanusApp, t: Tokens, server: bool, cx: &mut Cx<'_>) -> 
                 )),
         )
         .child(
-            div()
-                .flex()
-                .gap(px(space::MD))
+            super::tcp_server::server_fields()
                 .child(pick(
                     1,
                     l("校验位", "Parity"),
@@ -186,7 +185,7 @@ pub(super) fn form(app: &JanusApp, t: Tokens, server: bool, cx: &mut Cx<'_>) -> 
                 )
                 .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
                     if server {
-                        app.start_rfc2217_server_tab(cx);
+                        app.start_rfc2217_server_row(cx);
                     } else {
                         app.connect_network(Route::Tcp, false, cx);
                     }
@@ -253,13 +252,14 @@ pub(super) struct ServerUi {
     ports: Vec<janus_services::SerialPortInfo>,
     selected: Option<String>,
     error: Option<&'static str>,
-    tabs: BTreeMap<u64, BridgeTab>,
+    rows: BTreeMap<u64, BridgeRow>,
 }
-struct BridgeTab {
+struct BridgeRow {
     id: u64,
     endpoint: std::net::SocketAddr,
     serial: String,
     status: Option<BridgeStatus>,
+    stop_failed: bool,
 }
 #[derive(PartialEq, Eq)]
 struct BridgeStatus {
@@ -276,7 +276,7 @@ impl From<janus_services::Rfc2217ServerStatus> for BridgeStatus {
         }
     }
 }
-impl BridgeTab {
+impl BridgeRow {
     fn update_status(&mut self, next: Option<BridgeStatus>) -> bool {
         if self.status == next {
             return false;
@@ -312,9 +312,10 @@ impl ServerUi {
     }
     pub(super) fn poll(&mut self, service: &janus_services::AppService) -> bool {
         let mut changed = false;
-        for tab in self.tabs.values_mut().filter(|t| t.status.is_some()) {
+        for tab in self.rows.values_mut().filter(|t| t.status.is_some()) {
             changed |= tab.update_status(service.rfc2217_server_status(tab.id).map(Into::into));
         }
+        super::tcp_server::prune_stopped(&mut self.rows, |row| row.status.is_none());
         changed
     }
     pub(super) fn entry_status(&self, en: bool) -> Option<String> {
@@ -385,7 +386,7 @@ impl ServerUi {
     }
 }
 impl JanusApp {
-    fn start_rfc2217_server_tab(&mut self, cx: &mut Cx<'_>) {
+    fn start_rfc2217_server_row(&mut self, cx: &mut Cx<'_>) {
         if self.is_mock() || self.route != Route::Tcp || self.devices_ui.active_tab("tcp").is_some()
         {
             return;
@@ -414,118 +415,85 @@ impl JanusApp {
         if let Some(info) =
             request.and_then(|(addr, serial)| self.service.start_rfc2217_server(addr, serial).ok())
         {
-            let Some(id) = (3_u64 << 62)
-                .checked_add(info.id)
-                .filter(|id| !self.devices_ui.mock.sessions.contains_key(id))
-            else {
-                let _ = self.service.stop_rfc2217_server(info.id);
-                cx.notify();
-                return;
-            };
-            let mut session = Session::new(id, "tcp", 0);
-            session.online = false;
-            session.listener_name = Some(info.endpoint.to_string());
-            self.devices_ui.mock.sessions.insert(id, session);
-            ui.tabs.insert(
-                id,
-                BridgeTab {
+            ui.rows.insert(
+                info.id,
+                BridgeRow {
                     id: info.id,
                     endpoint: info.endpoint,
                     serial: info.serial_path.clone(),
                     status: Some(info.into()),
+                    stop_failed: false,
                 },
             );
             ui.error = None;
-            self.devices_ui.select_tab("tcp", Some(id));
         }
         cx.notify();
     }
-    pub(super) fn stop_rfc2217_server_tab(&mut self, id: u64, close: bool) -> bool {
+    pub(super) fn manage_rfc2217_server_row(&mut self, id: u64, stopped: bool) {
         let Some(n) = self.devices_ui.network.as_mut() else {
-            return false;
+            return;
         };
-        let Some(tab) = n.rfc_server.tabs.get_mut(&id) else {
-            return false;
-        };
-        if self.service.rfc2217_server_status(tab.id).is_some() {
-            let _ = self.service.stop_rfc2217_server(tab.id);
-        }
-        tab.update_status(None);
-        if close {
-            n.rfc_server.tabs.remove(&id);
-            self.devices_ui.close_tab("tcp", id);
-        }
-        true
-    }
-    pub(super) fn rfc2217_server_footer(&self, id: u64, en: bool) -> Option<String> {
-        let tab = self.devices_ui.network.as_ref()?.rfc_server.tabs.get(&id)?;
-        use janus_services::Rfc2217ServerState as State;
-        let info = tab.status.as_ref();
-        let state = info.map(|s| s.state);
-        let label = match (state, en) {
-            (Some(State::Listening), true) => "Listening",
-            (Some(State::Listening), false) => "监听中",
-            (Some(State::Negotiating), true) => "Negotiating",
-            (Some(State::Negotiating), false) => "协商中",
-            (Some(State::Connected), true) => "Connected",
-            (Some(State::Connected), false) => "已连接",
-            (_, true) => "Stopped",
-            (_, false) => "已停止",
-        };
-        let peer = info
-            .as_ref()
-            .and_then(|s| s.peer)
-            .map(|peer| format!(" · {peer}"))
-            .unwrap_or_default();
-        let failed = info.is_some_and(|s| s.failed);
-        let error = if failed {
-            if en {
-                " · Bridge error"
+        if let Some(row) = n
+            .rfc_server
+            .rows
+            .get_mut(&id)
+            .filter(|row| row.status.is_none() == stopped)
+        {
+            if row.status.is_none() {
+                n.rfc_server.rows.remove(&id);
             } else {
-                " · 桥接错误"
+                row.stop_failed = self.service.stop_rfc2217_server(row.id).is_err();
+                row.update_status(self.service.rfc2217_server_status(row.id).map(Into::into));
             }
-        } else {
-            ""
-        };
-        Some(format!(
-            "RFC 2217 · {} · {} · {label}{peer}{error}",
-            tab.endpoint, tab.serial
-        ))
+        }
     }
-    pub(super) fn render_rfc2217_server_tab(
-        &self,
-        id: u64,
-        t: Tokens,
-        cx: &mut Cx<'_>,
-    ) -> Option<AnyElement> {
-        let tab = self.devices_ui.network.as_ref()?.rfc_server.tabs.get(&id)?;
-        let en = self.language == Language::English;
-        // A failed worker may still own the managed service lease until Stop.
-        let running = tab.status.is_some();
-        let button = crate::ui::regular_button(Button::new("rfc-server-stop"))
-            .label(if en { "Stop listening" } else { "停止监听" })
-            .danger()
-            .disabled(!running)
-            .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
-                app.stop_rfc2217_server_tab(id, false);
-                cx.notify();
-            }));
-        Some(
-            col()
-                .min_h_0()
-                .flex_1()
-                .p(px(space::MD))
-                .gap(px(space::MD))
-                .child(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .items_center()
-                        .child(text(tab.serial.clone(), t.ink))
-                        .child(button),
-                )
-                .into_any_element(),
-        )
+
+    pub(super) fn rfc_server_items(&self, en: bool) -> Vec<super::tcp_server::ServerItem> {
+        use super::tcp_server::{ServerId, ServerItem};
+        let Some(net) = self.devices_ui.network.as_ref() else {
+            return vec![];
+        };
+        let mut rows = Vec::new();
+        use janus_services::Rfc2217ServerState as State;
+        for (&id, row) in &net.rfc_server.rows {
+            let status = row.status.as_ref();
+            let detail = match (status.map(|s| s.state), en) {
+                (Some(State::Listening), true) => "Listening",
+                (Some(State::Listening), false) => "监听中",
+                (Some(State::Negotiating), true) => "Negotiating",
+                (Some(State::Negotiating), false) => "协商中",
+                (Some(State::Connected), true) => "Connected",
+                (Some(State::Connected), false) => "已连接",
+                (_, true) => "Stopped",
+                (_, false) => "已停止",
+            };
+            let peer = status.and_then(|s| s.peer);
+            let clients = usize::from(peer.is_some());
+            let failed = status.is_some_and(|s| s.failed);
+            let mut summary = format!(
+                "{detail} · {clients} {}",
+                if en { "clients" } else { "个客户端" }
+            );
+            if let Some(peer) = peer {
+                summary.push_str(&format!(" · {peer}"));
+            }
+            if failed {
+                summary.push_str(if en {
+                    " · Bridge error"
+                } else {
+                    " · 桥接错误"
+                });
+            }
+            summary.push_str(super::tcp_server::stop_error(row.stop_failed, en));
+            rows.push(ServerItem {
+                id: ServerId::Rfc(id),
+                name: format!("RFC 2217 · {} · {}", row.endpoint, row.serial),
+                detail: summary,
+                stopped: status.is_none(),
+                en,
+            });
+        }
+        rows
     }
 }
 
@@ -533,11 +501,12 @@ impl JanusApp {
 fn bridge_status_repaints_only_meaningful_transitions() {
     use janus_services::Rfc2217ServerState as State;
     let endpoint = "127.0.0.1:2217".parse().unwrap();
-    let mut tab = BridgeTab {
+    let mut tab = BridgeRow {
         id: 1,
         endpoint,
         serial: "COM9".into(),
         status: None,
+        stop_failed: false,
     };
     let listening = || {
         Some(BridgeStatus {

@@ -77,15 +77,33 @@ impl JanusApp {
             .unwrap_or(self.session_windows.primary)
     }
 
-    pub(crate) fn focus_tcp_peer(&mut self, key: janus_services::SessionKey, cx: &mut Cx<'_>) {
-        let route = Route::Tcp;
-        let target = self.session_action_window(route, key.session_id);
-        let in_primary = target == self.session_windows.primary;
+    pub(crate) fn focus_existing_tcp_client(
+        &mut self,
+        key: janus_services::SessionKey,
+        cx: &mut Cx<'_>,
+    ) {
         let weak = cx.weak_entity();
         cx.defer(move |cx| {
+            let route = Route::Tcp;
+            let Some((target, in_primary)) = weak
+                .update(cx, |app, _| {
+                    if !app.is_open_tcp_client(key) || app.shell_locked() {
+                        return None;
+                    }
+                    let target = app.session_action_window(route, key.session_id);
+                    Some((target, target == app.session_windows.primary))
+                })
+                .ok()
+                .flatten()
+            else {
+                return;
+            };
             let _ = target.update(cx, |_, window, cx| {
                 let _ = weak.update(cx, |app, cx| {
-                    if app.service.session_key(key.session_id) != Some(key) || app.shell_locked() {
+                    if !app.is_open_tcp_client(key)
+                        || app.shell_locked()
+                        || app.session_action_window(route, key.session_id) != target
+                    {
                         return;
                     }
                     if in_primary {
