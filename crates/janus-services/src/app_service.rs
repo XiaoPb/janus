@@ -354,7 +354,7 @@ impl PlainStream {
 
 pub(crate) mod mqtt_service;
 mod network;
-pub use network::{NetworkTarget, PreparedNetwork};
+pub use network::{NetworkTarget, PreparedNetwork, TcpAcceptedPeer, TcpListenerStatus};
 
 /// Coordinates devices, the event bus, settings and the plot cache.
 pub struct AppService {
@@ -373,6 +373,7 @@ pub struct AppService {
     pub(crate) mqtt_views: crate::mqtt_workspace::Views,
     mqtt_sessions: HashMap<DeviceId, mqtt_service::Actor>,
     next_device_id: DeviceId,
+    tcp_listeners: network::TcpListeners,
 }
 
 impl Default for AppService {
@@ -405,6 +406,7 @@ impl AppService {
             mqtt_views: Default::default(),
             mqtt_sessions: HashMap::new(),
             next_device_id: 1,
+            tcp_listeners: Default::default(),
         }
     }
 

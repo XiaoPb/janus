@@ -16,6 +16,8 @@ use crate::{
 };
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
+// Short idle wake for accepted peers: stopping a listener drains up to eight.
+const SERVER_READ_TIMEOUT: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
 struct State {
@@ -83,6 +85,8 @@ pub struct TcpTransport {
     endpoint: Endpoint,
     state: Arc<Mutex<State>>,
     reader: Option<JoinHandle<()>>,
+    incoming: Option<TcpStream>,
+    server_peer: bool,
 }
 
 impl TcpTransport {
@@ -129,7 +133,19 @@ impl TcpTransport {
             endpoint,
             state: Arc::default(),
             reader: None,
+            incoming: None,
+            server_peer: false,
         }
+    }
+
+    /// Adopt a connected socket exactly once; never dial this inbound peer on reopen.
+    pub fn adopt(stream: TcpStream) -> io::Result<Self> {
+        let addr = stream.peer_addr()?;
+        stream.set_nonblocking(false)?;
+        let mut transport = Self::for_endpoint(Endpoint::Address(addr));
+        transport.incoming = Some(stream);
+        transport.server_peer = true;
+        Ok(transport)
     }
 
     fn connect_peer(&self) -> io::Result<TcpStream> {
@@ -238,10 +254,25 @@ impl Transport for TcpTransport {
         }
         self.close()?; // Join a prior EOF reader before publishing a new session.
         let fail = |e: io::Error| TransportError::OpenFailed(format!("TCP {}: {e}", self.endpoint));
-        let writer = self.connect_peer().map_err(fail)?;
+        let writer = if self.server_peer {
+            self.incoming.take().ok_or_else(|| {
+                fail(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "accepted socket already consumed",
+                ))
+            })?
+        } else {
+            self.connect_peer().map_err(fail)?
+        };
         writer.set_nodelay(true).map_err(fail)?;
         writer.set_write_timeout(Some(IO_TIMEOUT)).map_err(fail)?;
-        writer.set_read_timeout(Some(IO_TIMEOUT)).map_err(fail)?;
+        writer
+            .set_read_timeout(Some(if self.server_peer {
+                SERVER_READ_TIMEOUT
+            } else {
+                IO_TIMEOUT
+            }))
+            .map_err(fail)?;
         let reader = writer.try_clone().map_err(fail)?;
         let shared = self.state.clone();
         // Serialize Open before any RX or immediate peer EOF.

@@ -4,6 +4,8 @@
 mod ble_terminal;
 #[path = "live_mqtt.rs"]
 pub(super) mod mqtt;
+#[path = "live_tcp_server.rs"]
+mod tcp_server;
 use super::*;
 use crate::{Direction, Route};
 use janus_services::{Control, NetworkTarget, ScanDevice, SendRequest, SessionKey, TransportEvent};
@@ -163,6 +165,7 @@ pub(super) struct Network {
     scan: Scan,
     scan_seconds: Option<u16>,
     default_scan_seconds: u16,
+    tcp_server: tcp_server::ServerUi,
 }
 #[path = "tcp_address.rs"]
 mod tcp_address;
@@ -558,6 +561,11 @@ impl JanusApp {
     pub(crate) fn network_status(&self) -> String {
         let k = self.route.key();
         let en = self.language == Language::English;
+        if k == "tcp"
+            && let Some(status) = self.tcp_listener_footer(en)
+        {
+            return status;
+        }
         let Some(s) = self
             .devices_ui
             .active_tab(k)
@@ -637,6 +645,9 @@ impl JanusApp {
         let detached = self.in_session_window();
         let ui = &mut self.devices_ui;
         let net = ui.network.get_or_insert_with(Default::default);
+        if k == "tcp" && !detached {
+            net.tcp_server.ensure(w, cx);
+        }
         if k == "ble" && !detached {
             let default = self.preferences.applied().ble.clamp(1, 60);
             if net.default_scan_seconds != 0 && net.default_scan_seconds != default {
@@ -726,6 +737,14 @@ impl JanusApp {
             }
         }
         if let Some(id) = ui.active_tab(k) {
+            if ui
+                .mock
+                .sessions
+                .get(&id)
+                .is_some_and(|session| session.listener_name.is_some())
+            {
+                return;
+            }
             if !ui.fields.contains_key(&id)
                 && let Some(s) = ui.mock.sessions.remove(&id)
             {
@@ -759,6 +778,9 @@ impl JanusApp {
         }
     }
     pub(crate) fn close_network(&mut self, id: u64, close_tab: bool) {
+        if self.stop_tcp_listener_tab(id, close_tab) {
+            return;
+        }
         let k = self.route.key();
         let Some(s) = self
             .devices_ui
@@ -1734,7 +1756,7 @@ impl Network {
                 .mock
                 .sessions
                 .values()
-                .filter(|s| s.kind == k && s.network.is_some());
+                .filter(|s| s.kind == k && s.network.is_some() && !s.hidden_tcp_peer);
             count = profiles.clone().count();
             for s in profiles {
                 let id = s.id;

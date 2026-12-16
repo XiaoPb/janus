@@ -100,6 +100,8 @@ pub(super) struct Line {
 #[derive(Debug)]
 pub(super) struct Session {
     pub hardware: bool,
+    pub(super) listener_name: Option<String>,
+    pub(super) hidden_tcp_peer: bool,
     pub network: Option<super::workspace::network::Link>,
     pub id: u64,
     pub kind: &'static str,
@@ -192,6 +194,8 @@ impl Session {
             kind,
             target,
             hardware: false,
+            listener_name: None,
+            hidden_tcp_peer: false,
             network: None,
             epoch: 1,
             online: true,
@@ -262,6 +266,9 @@ impl Session {
         self.profile = profile;
     }
     pub fn name(&self) -> &str {
+        if let Some(name) = &self.listener_name {
+            return name;
+        }
         if let Some(link) = &self.network {
             return &link.label;
         }
@@ -823,7 +830,7 @@ impl Mock {
             land.active = self
                 .sessions
                 .values()
-                .filter(|s| s.kind == k)
+                .filter(|s| s.kind == k && !s.hidden_tcp_peer)
                 .min_by_key(|s| s.id.abs_diff(id))
                 .map(|s| s.id)
         }

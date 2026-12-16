@@ -178,3 +178,164 @@ impl AppService {
         self.devices.disconnect(key.session_id)
     }
 }
+
+/// The listener is not a stream. Send and recording target a concrete accepted peer.
+pub const TCP_LISTENER_MAX_PEERS: usize = 8;
+const TCP_LISTENER_MAX: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpAcceptedPeer {
+    pub session: SessionKey,
+    pub endpoint: SocketAddr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TcpListenerStatus {
+    pub id: u64,
+    pub endpoint: SocketAddr,
+    pub peers: Vec<TcpAcceptedPeer>,
+}
+
+struct Listener {
+    socket: TcpListener,
+    status: TcpListenerStatus,
+}
+
+#[derive(Default)]
+pub(super) struct TcpListeners {
+    next: u64,
+    listeners: std::collections::BTreeMap<u64, Listener>,
+}
+
+fn listener_missing() -> Error {
+    Error::InvalidConfiguration("unknown TCP listener".into())
+}
+
+fn listener_io(e: io::Error) -> Error {
+    Error::Operation(format!("TCP listener: {e}"))
+}
+
+impl AppService {
+    pub fn start_tcp_listener(&mut self, addr: SocketAddr) -> Result<TcpListenerStatus, Error> {
+        if self.mode != ServiceMode::Hardware {
+            return Err(Error::InvalidConfiguration("requires hardware mode".into()));
+        }
+        let ip = addr.ip().to_canonical();
+        if ip.is_unspecified() || ip.is_multicast() || ip == std::net::Ipv4Addr::BROADCAST {
+            return Err(Error::InvalidConfiguration(
+                "TCP listener needs a concrete unicast address".into(),
+            ));
+        }
+        if self.tcp_listeners.listeners.len() >= TCP_LISTENER_MAX {
+            return Err(Error::InvalidConfiguration(
+                "TCP listener limit reached".into(),
+            ));
+        }
+        let socket = TcpListener::bind(addr).map_err(listener_io)?;
+        socket.set_nonblocking(true).map_err(listener_io)?;
+        let endpoint = socket.local_addr().map_err(listener_io)?;
+        let id = self
+            .tcp_listeners
+            .next
+            .checked_add(1)
+            .ok_or_else(listener_missing)?;
+        self.tcp_listeners.next = id;
+        let status = TcpListenerStatus {
+            id,
+            endpoint,
+            peers: vec![],
+        };
+        self.tcp_listeners.listeners.insert(
+            id,
+            Listener {
+                socket,
+                status: status.clone(),
+            },
+        );
+        Ok(status)
+    }
+
+    pub fn tcp_listener_status(&self, id: u64) -> Option<TcpListenerStatus> {
+        let mut status = self.tcp_listeners.listeners.get(&id)?.status.clone();
+        status.peers.retain(|peer| {
+            self.live_session(peer.session)
+                .is_some_and(|s| s.state == crate::TransportState::Open)
+        });
+        Some(status)
+    }
+
+    /// Nonblocking accept; keep the existing per-session transport limits and a
+    /// per-poll budget, including excess clients rejected at the peer cap.
+    pub fn poll_tcp_listener(&mut self, id: u64) -> Result<Vec<TcpAcceptedPeer>, Error> {
+        let mut listener = self
+            .tcp_listeners
+            .listeners
+            .remove(&id)
+            .ok_or_else(listener_missing)?;
+        let result = self.accept_tcp_peers(&mut listener);
+        self.tcp_listeners.listeners.insert(id, listener);
+        result
+    }
+
+    fn accept_tcp_peers(&mut self, listener: &mut Listener) -> Result<Vec<TcpAcceptedPeer>, Error> {
+        // Keep closing peer IDs until the service drains them, so Stop can
+        // still close its own complete tail rather than orphaning it.
+        listener
+            .status
+            .peers
+            .retain(|peer| self.session_key(peer.session.session_id) == Some(peer.session));
+        let mut accepted = Vec::new();
+        for _ in 0..TCP_LISTENER_MAX_PEERS {
+            let (stream, endpoint) = match listener.socket.accept() {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) if accepted.is_empty() => return Err(listener_io(e)),
+                Err(_) => break,
+            };
+            if listener.status.peers.len() >= TCP_LISTENER_MAX_PEERS {
+                continue;
+            }
+            let ready = TcpTransport::adopt(stream)
+                .and_then(|tcp| DeviceHandle::open(TransportSession::from(tcp)));
+            let Ok(handle) = ready else { continue };
+            let session = self.attach_network(PreparedNetwork {
+                handle,
+                kind: TransportType::Tcp,
+                started: Instant::now(),
+                endpoint: endpoint.to_string(),
+                // Ephemeral remote ports cannot identify a durable automation target.
+                identity: None,
+            })?;
+            let peer = TcpAcceptedPeer { session, endpoint };
+            listener.status.peers.push(peer);
+            accepted.push(peer);
+        }
+        Ok(accepted)
+    }
+
+    pub fn stop_tcp_listener(&mut self, id: u64) -> Result<(), Error> {
+        let Listener { socket, status } = self
+            .tcp_listeners
+            .listeners
+            .remove(&id)
+            .ok_or_else(listener_missing)?;
+        drop(socket);
+        let mut error = None;
+        for peer in status.peers {
+            if self.session_key(peer.session.session_id) == Some(peer.session)
+                && let Err(e) = self.request_disconnect(peer.session)
+            {
+                error.get_or_insert(e);
+            }
+        }
+        error.map_or(Ok(()), Err)
+    }
+}

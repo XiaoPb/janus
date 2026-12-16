@@ -237,3 +237,132 @@ fn emqx_app_session() {
         Some(topic),
     );
 }
+
+#[test]
+fn tcp_listener_routes_two_peers_and_releases_the_port() {
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+    };
+    let mut app = AppService::new();
+    let events = app.subscribe(EventFilter::all().event_kind(AppEventKind::Transport));
+    let listener = app
+        .start_tcp_listener("127.0.0.1:0".parse().unwrap())
+        .unwrap();
+    let mut first = TcpStream::connect(listener.endpoint).unwrap();
+    let mut second = TcpStream::connect(listener.endpoint).unwrap();
+    for stream in [&first, &second] {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+    }
+    let peers = app.poll_tcp_listener(listener.id).unwrap();
+    assert_eq!(peers.len(), 2);
+    let find = |stream: &TcpStream| {
+        peers
+            .iter()
+            .find(|p| p.endpoint == stream.local_addr().unwrap())
+            .unwrap()
+            .session
+    };
+    let one = find(&first);
+    let two = find(&second);
+    assert_ne!(one, two);
+    first.write_all(b"first").unwrap();
+    second.write_all(b"other").unwrap();
+    app.send_request(one, SendRequest::bytes(b"1".to_vec()))
+        .unwrap();
+    app.send_request(two, SendRequest::bytes(b"2".to_vec()))
+        .unwrap();
+    let mut buf = [0];
+    first.read_exact(&mut buf).unwrap();
+    assert_eq!(buf, *b"1");
+    second.read_exact(&mut buf).unwrap();
+    assert_eq!(buf, *b"2");
+    let start = Instant::now();
+    let mut rx_one = Vec::new();
+    let mut rx_two = Vec::new();
+    while rx_one.len() < 5 || rx_two.len() < 5 {
+        assert!(start.elapsed() < Duration::from_secs(2));
+        app.pump();
+        for event in events.try_iter() {
+            if let AppEvent::Transport {
+                session,
+                event: TransportEvent::Data { packet, .. },
+                ..
+            } = event
+                && packet.direction == Direction::Rx
+            {
+                if session == one {
+                    rx_one.extend_from_slice(&packet.payload);
+                } else if session == two {
+                    rx_two.extend_from_slice(&packet.payload);
+                }
+            }
+        }
+        std::thread::yield_now();
+    }
+    assert_eq!(rx_one, b"first");
+    assert_eq!(rx_two, b"other");
+    assert!(app.start_tcp_listener(listener.endpoint).is_err());
+    assert!(
+        app.start_tcp_listener("0.0.0.0:0".parse().unwrap())
+            .is_err()
+    );
+    drop(first);
+    let start = Instant::now();
+    while app.tcp_listener_status(listener.id).unwrap().peers.len() != 1 {
+        assert!(start.elapsed() < Duration::from_secs(2));
+        app.pump();
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        app.tcp_listener_status(listener.id).unwrap().peers[0].session,
+        two
+    );
+    let third = TcpStream::connect(listener.endpoint).unwrap();
+    let replacement = app.poll_tcp_listener(listener.id).unwrap()[0];
+    assert_eq!(replacement.endpoint, third.local_addr().unwrap());
+    assert_ne!(replacement.session, one);
+    assert_ne!(replacement.session, two);
+    app.stop_tcp_listener(listener.id).unwrap();
+    assert!(app.tcp_listener_status(listener.id).is_none());
+    assert!(app.send_request(one, SendRequest::bytes(vec![0])).is_err());
+    assert!(TcpListener::bind(listener.endpoint).is_ok());
+    let start = Instant::now();
+    while [two, replacement.session]
+        .iter()
+        .any(|key| app.session_key(key.session_id).is_some())
+    {
+        assert!(start.elapsed() < Duration::from_secs(2));
+        app.pump();
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn tcp_listener_rejects_excess_connections_without_reassigning_peers() {
+    use std::{io::Read, net::TcpStream};
+    let mut app = AppService::new();
+    let listener = app
+        .start_tcp_listener("127.0.0.1:0".parse().unwrap())
+        .unwrap();
+    let existing: Vec<_> = (0..8)
+        .map(|_| TcpStream::connect(listener.endpoint).unwrap())
+        .collect();
+    let peers = app.poll_tcp_listener(listener.id).unwrap();
+    assert_eq!(peers.len(), existing.len());
+    let mut excess = TcpStream::connect(listener.endpoint).unwrap();
+    excess
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    assert!(app.poll_tcp_listener(listener.id).unwrap().is_empty());
+    assert_eq!(app.tcp_listener_status(listener.id).unwrap().peers, peers);
+    let mut byte = [0];
+    match excess.read(&mut byte) {
+        Ok(0) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!("excess socket should close immediately, got {other:?}"),
+    }
+    app.stop_tcp_listener(listener.id).unwrap();
+}

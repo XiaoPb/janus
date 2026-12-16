@@ -438,7 +438,7 @@ impl DeviceWorkspace {
         self.mock
             .sessions
             .values()
-            .filter(|s| s.hardware && s.online)
+            .filter(|s| s.hardware && s.online && !s.hidden_tcp_peer)
             .filter_map(|s| {
                 let key = service
                     .session_key(s.id)
@@ -467,7 +467,7 @@ impl DeviceWorkspace {
         self.mock
             .sessions
             .values()
-            .filter(|s| s.kind == kind && (!online_only || s.online))
+            .filter(|s| s.kind == kind && !s.hidden_tcp_peer && (!online_only || s.online))
             .map(|s| {
                 // Only the built-in TCP listener is a UI label, not an endpoint identifier.
                 let label = tr(s.listener() && language == Language::English, s.name());
@@ -1685,7 +1685,7 @@ fn landing(
                 .mock
                 .sessions
                 .values()
-                .any(|s| s.kind == k && s.network.is_some())
+                .any(|s| s.kind == k && s.network.is_some() && !s.hidden_tcp_peer)
             {
                 content = content.child(page.w_full().flex_none().mt(px(space::MD)).child(rows));
             }
@@ -4103,6 +4103,23 @@ pub fn render_workspace_with_tokens(
 
 impl JanusApp {
     pub(crate) fn render_device_workspace(&self, t: Tokens, cx: &mut Context<Self>) -> AnyElement {
+        if self.route == crate::Route::Tcp {
+            if let Some(listener) = self.render_tcp_listener_tab(t, cx) {
+                return listener;
+            }
+            if self.devices_ui.active_tab("tcp").is_none() && !self.is_mock() {
+                let client = |cx: &mut Cx<'_>| {
+                    landing(
+                        &self.devices_ui,
+                        "tcp",
+                        &t,
+                        self.language == Language::English,
+                        cx,
+                    )
+                };
+                return self.render_tcp_entry(t, client, cx);
+            }
+        }
         render_workspace_inner(
             SessionHost {
                 ui: &self.devices_ui,
