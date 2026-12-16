@@ -1,14 +1,50 @@
 # Janus desktop packages
 
-In GitHub Actions, open **Desktop checks**, choose **Run workflow**, and enable
-**Build portable and installer artifacts after tests**. Pushing a version tag
-matching the workspace version (e.g. v0.1.0) runs the same packaging jobs.
-Branch pushes and pull requests only run tests. All three platform tests must
-pass before packaging starts. The workflow only uploads Actions artifacts; it
-does not push commits or create a GitHub Release. Hosted runners do not
-currently have a provisioned signing identity. Windows version-tag packaging
-fails closed until a release signer is configured; manual builds on a fresh
-hosted runner produce unsigned Windows artifacts.
+In GitHub Actions, open **Desktop checks**, choose a branch and **Run workflow**,
+then enable **Build portable and installer artifacts after tests**. Branch pushes
+and pull requests only run tests. Manual branch builds can upload Actions
+artifacts, but never publish a Release. A push of a tag matching the workspace
+version (for example `v0.1.0`) runs the publishing pipeline described below.
+All three platform test jobs must pass before packaging starts.
+
+### Publish a version tag
+
+1. Set the workspace version and write the public highlights in
+   `docs/releases/v<version>.md`. Merge the reviewed commit to `master`.
+   Keep that branch and version-tag creation protected. Do not tag before all
+   signing and GitHub prerequisites below are ready.
+2. Provision a **dedicated isolated, ephemeral Windows x64 signing runner**,
+   limited by a GitHub runner group or equivalent controls to this trusted
+   release workflow/ref. Register its label `janus-release-signing`, install
+   NSIS, the pinned Rust toolchain prerequisites and PowerShell, and provision
+   the real private key for the signing account. Never register an unrestricted
+   always-on or personal workstation runner on a public repo. If a sufficiently
+   restricted runner cannot be provisioned, keep releases blocked or use a
+   managed signing service instead. A protected environment is an additional
+   gate, not a substitute for restricting which workflows can target the runner.
+3. Create the protected `windows-release-signing` environment, restrict it to
+   trusted version tags and set its nonsecret variables
+   `JANUS_WINDOWS_SIGNING_THUMBPRINT` and `JANUS_WINDOWS_TIMESTAMP_URL`.
+   Only after the environment and the runner are configured, set the repository
+   variable `JANUS_RELEASE_SIGNER_READY=true`. Do not store a private key or
+   development certificate in the repository, Actions artifacts or workflow.
+4. Push the intended version tag. CI requires the tagged commit to be on
+   `origin/master`; only the protected Windows tag job can sign packages. CI
+   then verifies this exact run attempt's three sets of packages and checksums.
+   It builds the title `Janus v<version>` and release body (versioned highlights,
+   asset table, SHA-256 values, and commit/CI links), creates a draft and checks
+   GitHub's uploaded asset sizes and SHA-256 digests before publishing. A
+   prerelease version suffix marks the Release as a prerelease.
+5. On a failure, no incomplete Release is made public. Re-run **all jobs**
+   on the same workflow run to regenerate the three artifact sets. A retry
+   resumes only its own unchanged draft and only reuses fully verified assets.
+   If GitHub exposes no digest, an upload is incomplete, or an unrelated draft
+   exists, stop and review the draft manually. The workflow does not replace
+   existing public Releases or overwrite draft assets.
+
+No release is created when a manual package build succeeds. Tag packaging
+fails closed without trusted Windows signing. macOS still uses ad hoc signing
+for the app and an unsigned PKG; it is not notarized.
 
 | Runner | Portable | Installer |
 | --- | --- | --- |
@@ -90,8 +126,8 @@ HTTPS URL supplied by the timestamp authority. The packager aborts if the
 signer is missing, untrusted, self-signed, expired, or either executable lacks a
 verifiable timestamped signature. Signed files are hashed after signing. Windows
 version-tag builds enforce the same policy and cannot use development mode.
-Hosted release runs need the real signing identity provisioned before pushing
-a version tag; a thumbprint alone cannot provision a private key. The generated
+The protected release signing host needs the real signing identity before a
+version tag is pushed; a thumbprint alone cannot provision a private key. The generated
 NSIS uninstaller is not signed separately.
 
 ## Acceptance before distribution

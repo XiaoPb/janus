@@ -37,16 +37,51 @@ jobs:
         run: cargo fmt --check -p janus-core -p janus-transports -p janus-protocols -p janus-services -p janus-tools -p janus-ui
       - name: Compile and run noninteractive tests
         run: cargo test --workspace --all-features --locked
+      - name: Verify release publisher offline
+        if: runner.os == 'Linux'
+        run: python3 packaging/test_publish_release.py
+
+  release_preflight:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate tag and signer availability
+        env:
+          SIGNER_READY: ${{ vars.JANUS_RELEASE_SIGNER_READY }}
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/master
+          python3 - <<'PY'
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+          version = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
+          if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?", version):
+              raise SystemExit("Unsupported workspace release version")
+          if os.environ["GITHUB_REF_NAME"] != f"v{version}":
+              raise SystemExit("Release tag must match the workspace version")
+          if not Path(f"docs/releases/v{version}.md").is_file():
+              raise SystemExit("Add reviewed release highlights for this tag")
+          if os.environ.get("SIGNER_READY") != "true":
+              raise SystemExit("Provision the trusted Windows release signer before publishing")
+          PY
 
   package:
-    needs: desktop
+    needs: [desktop, release_preflight]
     if: >-
-      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
-      (github.event_name == 'workflow_dispatch' && inputs.build_packages)
+      ${{ !cancelled() && needs.desktop.result == 'success' &&
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+        needs.release_preflight.result == 'success') ||
+       (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.build_packages)) }}
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-24.04, macos-15]
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["windows-latest","ubuntu-24.04","macos-15"]' || '["ubuntu-24.04","macos-15"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
@@ -83,3 +118,88 @@ jobs:
           path: target/packages/*
           if-no-files-found: error
           compression-level: 0
+
+
+  windows_release_package:
+    needs: [desktop, release_preflight]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: [self-hosted, Windows, X64, janus-release-signing]
+    environment: windows-release-signing
+    timeout-minutes: 90
+    env:
+      JANUS_WITH_LUA: 'false'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Check signer prerequisites
+        shell: pwsh
+        env:
+          JANUS_WINDOWS_SIGNING_THUMBPRINT: ${{ vars.JANUS_WINDOWS_SIGNING_THUMBPRINT }}
+          JANUS_WINDOWS_TIMESTAMP_URL: ${{ vars.JANUS_WINDOWS_TIMESTAMP_URL }}
+        run: |
+          git merge-base --is-ancestor $env:GITHUB_SHA refs/remotes/origin/master
+          if ($LASTEXITCODE -ne 0) { throw 'Release commit must be on origin/master.' }
+          if ($env:JANUS_WINDOWS_SIGNING_THUMBPRINT -notmatch '^[0-9a-fA-F]{40}$') {
+            throw 'Configure the release signer thumbprint in the protected environment.'
+          }
+          $certificate = Get-Item -LiteralPath "Cert:\CurrentUser\My\$env:JANUS_WINDOWS_SIGNING_THUMBPRINT"
+          if (!$certificate.HasPrivateKey) { throw 'The signing key is not accessible to the runner.' }
+          if (([uri]$env:JANUS_WINDOWS_TIMESTAMP_URL).Scheme -ne 'https') {
+            throw 'Configure an HTTPS release timestamp provider.'
+          }
+          $nsis = "${env:ProgramFiles(x86)}\NSIS"
+          if (!(Test-Path "$nsis\makensis.exe")) { throw 'Install NSIS on the dedicated signing host.' }
+          $nsis >> $env:GITHUB_PATH
+          if (Test-Path target/packages) { throw 'Signing job requires a clean package output directory.' }
+      - run: rustup show
+      - run: cargo build --locked --release -p janus-ui --bin janus-ui
+      - run: python packaging/test_build.py
+      - name: Produce trusted signed Windows packages
+        env:
+          JANUS_WINDOWS_SIGNING: release
+          JANUS_WINDOWS_SIGNING_THUMBPRINT: ${{ vars.JANUS_WINDOWS_SIGNING_THUMBPRINT }}
+          JANUS_WINDOWS_TIMESTAMP_URL: ${{ vars.JANUS_WINDOWS_TIMESTAMP_URL }}
+        run: python packaging/build.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: janus-${{ runner.os }}-${{ runner.arch }}-${{ github.run_attempt }}
+          path: target/packages/*
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    needs: [desktop, release_preflight, package, windows_release_package]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency:
+      group: janus-release-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: janus-*-${{ github.run_attempt }}
+          path: target/release-assets
+      - name: Verify, compose and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          checked_out=$(git rev-parse 'HEAD^{commit}')
+          event_commit=$(git rev-parse "${GITHUB_SHA}^{commit}")
+          if [[ "$checked_out" != "$event_commit" ]]; then
+            echo "Release checkout does not match the tag event commit" >&2
+            exit 1
+          fi
+          git merge-base --is-ancestor "$checked_out" refs/remotes/origin/master
+          JANUS_RELEASE_COMMIT="$checked_out" python3 packaging/publish_release.py target/release-assets
