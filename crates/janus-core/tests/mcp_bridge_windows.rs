@@ -400,6 +400,7 @@ fn sealed_candidate_child() -> io::Result<()> {
     let mut bootstrap = io::stdin().lock();
     let mut invite = [0; 32];
     bootstrap.read_exact(&mut invite)?;
+    drop(bootstrap);
     test_runtime()?.block_on(async {
         let now = Instant::now();
         let deadline = now + Duration::from_secs(3);
@@ -412,6 +413,54 @@ fn sealed_candidate_child() -> io::Result<()> {
             return Ok(());
         }
         let mut channel = channel?;
+        if mode == "drop-pending" {
+            let (signal, control) = std::sync::mpsc::sync_channel(2);
+            std::thread::spawn(move || {
+                for _ in 0..2 {
+                    if io::stdin().read_exact(&mut [0]).is_err() || signal.send(()).is_err() {
+                        break;
+                    }
+                }
+            });
+            // The parent signals only after it sees the pending request and a live pipe.
+            {
+                let mut pending = std::pin::pin!(channel.round_trip(
+                    Request {
+                        id: 82,
+                        body: RequestBody::ChartPause {
+                            expected_revision: 0
+                        },
+                    },
+                    deadline,
+                ));
+                loop {
+                    assert!(Instant::now() < deadline);
+                    match control.try_recv() {
+                        Ok(()) => break,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                        Err(error) => return Err(io::Error::other(error)),
+                    }
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(5), pending.as_mut())
+                            .await
+                            .is_err()
+                    );
+                }
+            }
+            drop(channel);
+            // Remain alive until the parent has proved the disconnected endpoint is rejected.
+            loop {
+                assert!(Instant::now() < deadline);
+                match control.try_recv() {
+                    Ok(()) => break,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        tokio::time::sleep(Duration::from_millis(5)).await
+                    }
+                    Err(error) => return Err(io::Error::other(error)),
+                }
+            }
+            return Ok(());
+        }
         let reply = channel
             .round_trip(
                 Request {
@@ -570,6 +619,73 @@ fn pre_confirmation_chart_frame_yields_no_metadata() -> io::Result<()> {
             if Instant::now() >= deadline {
                 return Err(io::ErrorKind::TimedOut.into());
             }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn pending_pause_liveness_refuses_closed_child_endpoint() -> io::Result<()> {
+    use janus_core::mcp_bridge::{
+        pairing::Host,
+        windows::{PipeLiveness, PrivateServer},
+    };
+    use std::{io::Write as _, time::Instant};
+    fn shareable<T: Send + Sync + Clone>() {}
+    shareable::<PipeLiveness>();
+    test_runtime()?.block_on(async {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(3);
+        let mut host = Host::new(now).unwrap();
+        let server = PrivateServer::create(host.locator(now).unwrap())?;
+        let mut child = Reap(
+            Command::new(std::env::current_exe()?)
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "sealed_candidate_child",
+                    "--nocapture",
+                ])
+                .env("JANUS_PRIVATE_CANDIDATE_TEST", "drop-pending")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()?,
+        );
+        let mut control = child.0.stdin.take().unwrap();
+        control.write_all(host.direct_invitation(now).unwrap())?;
+        let candidate = server.accept_candidate(deadline).await?;
+        let pending = candidate.prove(&mut host, deadline).await?;
+        let mut channel = pending.confirm_locally(deadline).await?;
+        let gate = channel.liveness_guard()?;
+        assert_eq!(
+            channel.receive_request(deadline).await?,
+            Request {
+                id: 82,
+                body: RequestBody::ChartPause {
+                    expected_revision: 0
+                },
+            }
+        );
+        gate.check()?;
+        control.write_all(&[1])?;
+        while gate.check().is_ok() {
+            assert!(Instant::now() < deadline, "closed endpoint not observed");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The pipe closure, not process death, invalidated local approval.
+        assert!(child.0.try_wait()?.is_none());
+        let copy = gate.clone();
+        drop(channel);
+        assert!(copy.check().is_err());
+        control.write_all(&[2])?;
+        drop(control);
+        loop {
+            if let Some(status) = child.0.try_wait()? {
+                assert!(status.success());
+                break;
+            }
+            assert!(Instant::now() < deadline);
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         Ok(())

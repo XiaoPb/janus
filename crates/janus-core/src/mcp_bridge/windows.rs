@@ -16,6 +16,7 @@ use std::{
     },
     path::PathBuf,
     ptr,
+    sync::{Arc, Mutex, Weak},
     time::Instant,
 };
 use tokio::{
@@ -41,7 +42,7 @@ use windows::{
             SECURITY_SQOS_PRESENT, SYNCHRONIZE,
         },
         System::{
-            Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId},
+            Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId, PeekNamedPipe},
             Threading::{
                 GetCurrentProcess, GetProcessId, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
                 PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
@@ -370,10 +371,7 @@ impl PrivateServer {
     }
 
     pub async fn accept(self, peer: ExpectedPeer, deadline: Instant) -> io::Result<PrivatePipe> {
-        let mut pipe = PrivatePipe {
-            io: Some(self.accept_io(deadline).await?),
-            peer,
-        };
+        let mut pipe = PrivatePipe::new(self.accept_io(deadline).await?, peer);
         pipe.peer_context()?;
         check_deadline(deadline)?;
         Ok(pipe)
@@ -386,10 +384,7 @@ pub async fn connect(
     deadline: Instant,
 ) -> io::Result<PrivatePipe> {
     check_deadline(deadline)?;
-    let mut pipe = PrivatePipe {
-        io: Some(open_client(locator)?),
-        peer,
-    };
+    let mut pipe = PrivatePipe::new(open_client(locator)?, peer);
     pipe.peer_context()?;
     check_deadline(deadline)?;
     Ok(pipe)
@@ -425,23 +420,22 @@ enum PipeIo {
 
 impl PipeIo {
     fn remote_ids(&self) -> io::Result<(u32, u32, u32)> {
-        let mut observed = 0;
-        // SAFETY: each raw handle is borrowed from a live, connected pipe of the matching role.
-        let (host, client) = unsafe {
-            match self {
-                Self::Server(pipe) => {
-                    GetNamedPipeClientProcessId(HANDLE(pipe.as_raw_handle()), &mut observed)
-                        .map_err(sys)?;
-                    (std::process::id(), observed)
-                }
-                Self::Client(pipe) => {
-                    GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle()), &mut observed)
-                        .map_err(sys)?;
-                    (observed, std::process::id())
-                }
-            }
+        let (handle, server) = self.endpoint();
+        let observed = remote_pid(handle, server)?;
+        let local = std::process::id();
+        let (host, client) = if server {
+            (local, observed)
+        } else {
+            (observed, local)
         };
         Ok((host, client, observed))
+    }
+
+    fn endpoint(&self) -> (HANDLE, bool) {
+        match self {
+            Self::Server(pipe) => (HANDLE(pipe.as_raw_handle()), true),
+            Self::Client(pipe) => (HANDLE(pipe.as_raw_handle()), false),
+        }
     }
 
     fn context(&self, peer: &ExpectedPeer) -> io::Result<PeerContext> {
@@ -451,36 +445,113 @@ impl PipeIo {
     }
 }
 
+fn remote_pid(handle: HANDLE, server: bool) -> io::Result<u32> {
+    let mut observed = 0;
+    // SAFETY: caller borrows a live pipe handle of the matching role.
+    unsafe {
+        if server {
+            GetNamedPipeClientProcessId(handle, &mut observed)
+        } else {
+            GetNamedPipeServerProcessId(handle, &mut observed)
+        }
+    }
+    .map_err(sys)?;
+    Ok(observed)
+}
+
+struct Endpoint {
+    // Raw handle bits held only while its unique GuardedIo owner keeps it valid.
+    handle: usize,
+    server: bool,
+    peer: Arc<ExpectedPeer>,
+}
+
+type Lease = Mutex<Option<Endpoint>>;
+
+struct GuardedIo {
+    io: PipeIo,
+    lease: Arc<Lease>,
+}
+
+impl Drop for GuardedIo {
+    fn drop(&mut self) {
+        // Keep the OS handle alive until an in-flight zero-buffer probe returns.
+        // This lock is never held across asynchronous I/O.
+        self.lease.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
+/// Read-only advisory check for one authenticated endpoint. A clone does not
+/// own the pipe or extend its lifetime. Check immediately before the local
+/// effect; a concurrent OS disconnect can always occur after the check.
+#[derive(Clone)]
+pub struct PipeLiveness(Weak<Lease>);
+
+impl PipeLiveness {
+    pub fn check(&self) -> io::Result<()> {
+        let lease = self.0.upgrade().ok_or_else(denied)?;
+        let slot = lease.try_lock().map_err(|_| denied())?;
+        let endpoint = slot.as_ref().ok_or_else(denied)?;
+        let handle = HANDLE(endpoint.handle as *mut c_void);
+        endpoint.peer.verify(remote_pid(handle, endpoint.server)?)?;
+        // SAFETY: the lease prevents handle teardown until this returns. Both
+        // constructors use overlapped handles. A zero-buffer peek observes
+        // connection state only: it reads/copies/consumes no queued bytes.
+        unsafe { PeekNamedPipe(handle, None, 0, None, None, None) }.map_err(sys)
+    }
+}
+
 /// Any failed, expired or cancelled I/O drops the complete channel. Dropping
 /// this object does not signal an application grant; caller must revoke it.
 pub struct PrivatePipe {
-    io: Option<PipeIo>,
-    peer: ExpectedPeer,
+    io: Option<GuardedIo>,
+    peer: Arc<ExpectedPeer>,
 }
 
 impl PrivatePipe {
+    fn new(io: PipeIo, peer: ExpectedPeer) -> Self {
+        let peer = Arc::new(peer);
+        let (handle, server) = io.endpoint();
+        let lease = Arc::new(Mutex::new(Some(Endpoint {
+            handle: handle.0 as usize,
+            server,
+            peer: peer.clone(),
+        })));
+        Self {
+            io: Some(GuardedIo { io, lease }),
+            peer,
+        }
+    }
+
+    fn liveness_guard(&self) -> io::Result<PipeLiveness> {
+        let io = self.io.as_ref().ok_or_else(denied)?;
+        let guard = PipeLiveness(Arc::downgrade(&io.lease));
+        guard.check()?;
+        Ok(guard)
+    }
+
     pub fn peer_context(&mut self) -> io::Result<PeerContext> {
         let io = self.io.take().ok_or_else(denied)?;
-        let context = io.context(&self.peer)?;
+        let context = io.io.context(&self.peer)?;
         self.io = Some(io);
         Ok(context)
     }
 
     pub async fn read_exact(&mut self, bytes: &mut [u8], deadline: Instant) -> io::Result<()> {
         let mut io = self.io.take().ok_or_else(denied)?;
-        check_transfer(&io, &self.peer, bytes.len(), deadline)?;
+        check_transfer(&io.io, &self.peer, bytes.len(), deadline)?;
         // Do not expose a partially read body, even if caller cancels this future.
         let mut scratch = [0; PIPE_BUFFER];
         let staged = &mut scratch[..bytes.len()];
         timeout_at(deadline.into(), async {
-            match &mut io {
+            match &mut io.io {
                 PipeIo::Server(pipe) => pipe.read_exact(staged).await,
                 PipeIo::Client(pipe) => pipe.read_exact(staged).await,
             }
         })
         .await
         .map_err(|_| expired())??;
-        check_transfer(&io, &self.peer, bytes.len(), deadline)?;
+        check_transfer(&io.io, &self.peer, bytes.len(), deadline)?;
         bytes.copy_from_slice(staged);
         self.io = Some(io);
         Ok(())
@@ -488,16 +559,16 @@ impl PrivatePipe {
 
     pub async fn write_all(&mut self, bytes: &[u8], deadline: Instant) -> io::Result<()> {
         let mut io = self.io.take().ok_or_else(denied)?;
-        check_transfer(&io, &self.peer, bytes.len(), deadline)?;
+        check_transfer(&io.io, &self.peer, bytes.len(), deadline)?;
         timeout_at(deadline.into(), async {
-            match &mut io {
+            match &mut io.io {
                 PipeIo::Server(pipe) => pipe.write_all(bytes).await,
                 PipeIo::Client(pipe) => pipe.write_all(bytes).await,
             }
         })
         .await
         .map_err(|_| expired())??;
-        check_transfer(&io, &self.peer, bytes.len(), deadline)?;
+        check_transfer(&io.io, &self.peer, bytes.len(), deadline)?;
         self.io = Some(io);
         Ok(())
     }

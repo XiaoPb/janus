@@ -1,7 +1,8 @@
 //! Sealed local candidate, proof and operator-confirmation phases.
 //! Never pass route, chart state, revision or tool arguments pre-confirmation.
 use super::{
-    ExpectedPeer, PipeIo, PrivatePipe, PrivateServer, check_deadline, denied, open_client,
+    ExpectedPeer, PipeIo, PipeLiveness, PrivatePipe, PrivateServer, check_deadline, denied,
+    open_client,
 };
 use crate::mcp_bridge::{
     HEADER, MAX_BODY, Reply, ReplyBody, Request, RequestBody,
@@ -28,10 +29,7 @@ struct Candidate {
 impl Candidate {
     fn from_observed(io: PipeIo, locator: [u8; 16], deadline: Instant) -> io::Result<Self> {
         let (_, _, pid) = io.remote_ids()?;
-        let mut pipe = PrivatePipe {
-            io: Some(io),
-            peer: ExpectedPeer::open(pid)?,
-        };
+        let mut pipe = PrivatePipe::new(io, ExpectedPeer::open(pid)?);
         pipe.peer_context()?;
         check_deadline(deadline)?;
         Ok(Self { pipe, locator })
@@ -252,6 +250,11 @@ fn valid_reply(request: Request, body: ReplyBody) -> bool {
 }
 
 impl AuthenticatedPipe<true> {
+    /// Read-only, non-owning guard for UI effects after a typed request arrives.
+    pub fn liveness_guard(&self) -> io::Result<PipeLiveness> {
+        self.pipe.as_ref().ok_or_else(denied)?.liveness_guard()
+    }
+
     pub async fn receive_request(&mut self, deadline: Instant) -> io::Result<Request> {
         let mut pipe = self.pipe.take().ok_or_else(denied)?;
         if self.pending_request.is_some() {
