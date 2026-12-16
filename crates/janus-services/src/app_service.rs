@@ -34,6 +34,8 @@ use crate::{
 use janus_protocols::{DecodeEvent, TextCodec, session::Session};
 mod binding;
 mod commands;
+#[cfg(test)]
+mod mcp_recording;
 pub use commands::{CommandPreview, ProtocolCommand};
 mod protocol;
 pub use protocol::{
