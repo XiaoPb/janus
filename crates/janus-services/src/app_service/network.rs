@@ -306,6 +306,57 @@ pub(super) struct TcpListeners {
     listeners: std::collections::BTreeMap<u64, Listener>,
 }
 
+#[test]
+fn duplicate_listener_reports_address_in_use() {
+    let mut app = AppService::with_mode(ServiceMode::Hardware);
+    let first = app
+        .start_tcp_listener("127.0.0.1:0".parse().unwrap())
+        .unwrap();
+    let failure = app.start_tcp_listener_detailed(first.endpoint).unwrap_err();
+    assert!(app.tcp_listener_status(first.id).is_some());
+    assert_eq!(failure, ListenerStartReason::AddressInUse);
+}
+
+/// Stable, user-presentable failure class; never contains OS messages or paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ListenerStartReason {
+    InvalidAddress,
+    InvalidPort,
+    AddressInUse,
+    AddressUnavailable,
+    PermissionDenied,
+    Capacity,
+    InvalidSerialSettings,
+    SerialPortLeased,
+    SerialPortUnavailable,
+    SerialScanFailed,
+    Other,
+}
+
+#[derive(Debug)]
+struct StartFailure {
+    reason: ListenerStartReason,
+    legacy: Error,
+}
+
+impl StartFailure {
+    fn new(reason: ListenerStartReason, legacy: Error) -> Self {
+        Self { reason, legacy }
+    }
+    fn invalid(reason: ListenerStartReason, detail: &'static str) -> Self {
+        Self::new(reason, Error::InvalidConfiguration(detail.into()))
+    }
+    fn socket_kind(kind: io::ErrorKind) -> ListenerStartReason {
+        match kind {
+            io::ErrorKind::AddrInUse => ListenerStartReason::AddressInUse,
+            io::ErrorKind::AddrNotAvailable => ListenerStartReason::AddressUnavailable,
+            io::ErrorKind::PermissionDenied => ListenerStartReason::PermissionDenied,
+            _ => ListenerStartReason::Other,
+        }
+    }
+}
+
 fn listener_missing() -> Error {
     Error::InvalidConfiguration("unknown TCP listener".into())
 }
@@ -316,28 +367,50 @@ fn listener_io(e: io::Error) -> Error {
 
 impl AppService {
     pub fn start_tcp_listener(&mut self, addr: SocketAddr) -> Result<TcpListenerStatus, Error> {
+        self.start_tcp_listener_inner(addr).map_err(|e| e.legacy)
+    }
+
+    pub fn start_tcp_listener_detailed(
+        &mut self,
+        addr: SocketAddr,
+    ) -> Result<TcpListenerStatus, ListenerStartReason> {
+        self.start_tcp_listener_inner(addr).map_err(|e| e.reason)
+    }
+
+    fn start_tcp_listener_inner(
+        &mut self,
+        addr: SocketAddr,
+    ) -> Result<TcpListenerStatus, StartFailure> {
+        use ListenerStartReason as Reason;
         if self.mode != ServiceMode::Hardware {
-            return Err(Error::InvalidConfiguration("requires hardware mode".into()));
+            return Err(StartFailure::invalid(
+                Reason::Other,
+                "requires hardware mode",
+            ));
         }
         let ip = addr.ip().to_canonical();
         if ip.is_unspecified() || ip.is_multicast() || ip == std::net::Ipv4Addr::BROADCAST {
-            return Err(Error::InvalidConfiguration(
-                "TCP listener needs a concrete unicast address".into(),
+            return Err(StartFailure::invalid(
+                Reason::InvalidAddress,
+                "TCP listener needs a concrete unicast address",
             ));
         }
         if self.tcp_listeners.listeners.len() >= TCP_LISTENER_MAX {
-            return Err(Error::InvalidConfiguration(
-                "TCP listener limit reached".into(),
+            return Err(StartFailure::invalid(
+                Reason::Capacity,
+                "TCP listener limit reached",
             ));
         }
-        let socket = TcpListener::bind(addr).map_err(listener_io)?;
-        socket.set_nonblocking(true).map_err(listener_io)?;
-        let endpoint = socket.local_addr().map_err(listener_io)?;
+        let socket = TcpListener::bind(addr)
+            .map_err(|e| StartFailure::new(StartFailure::socket_kind(e.kind()), listener_io(e)))?;
+        let startup_io = |e| StartFailure::new(Reason::Other, listener_io(e));
+        socket.set_nonblocking(true).map_err(startup_io)?;
+        let endpoint = socket.local_addr().map_err(startup_io)?;
         let id = self
             .tcp_listeners
             .next
             .checked_add(1)
-            .ok_or_else(listener_missing)?;
+            .ok_or_else(|| StartFailure::new(Reason::Capacity, listener_missing()))?;
         self.tcp_listeners.next = id;
         let status = TcpListenerStatus {
             id,
@@ -562,6 +635,16 @@ impl AppService {
         serial: janus_core::ConnectParams,
     ) -> Result<Rfc2217ServerStatus, Error> {
         self.start_rfc2217_server_with(bind, serial, Rfc2217Server::start)
+            .map_err(|e| e.legacy)
+    }
+
+    pub fn start_rfc2217_server_detailed(
+        &mut self,
+        bind: SocketAddr,
+        serial: janus_core::ConnectParams,
+    ) -> Result<Rfc2217ServerStatus, ListenerStartReason> {
+        self.start_rfc2217_server_with(bind, serial, Rfc2217Server::start)
+            .map_err(|e| e.reason)
     }
 
     fn start_rfc2217_server_with(
@@ -569,38 +652,47 @@ impl AppService {
         bind: SocketAddr,
         serial: janus_core::ConnectParams,
         launch: impl FnOnce(SocketAddr, janus_transports::SerialConfig) -> io::Result<Rfc2217Server>,
-    ) -> Result<Rfc2217ServerStatus, Error> {
+    ) -> Result<Rfc2217ServerStatus, StartFailure> {
+        use ListenerStartReason as Reason;
         if self.mode != ServiceMode::Hardware {
-            return Err(Error::InvalidConfiguration("requires hardware mode".into()));
+            return Err(StartFailure::invalid(
+                Reason::Other,
+                "requires hardware mode",
+            ));
         }
         let ip = bind.ip().to_canonical();
         if ip.is_unspecified() || ip.is_multicast() || ip == std::net::Ipv4Addr::BROADCAST {
-            return Err(Error::InvalidConfiguration(
-                "RFC 2217 server needs a concrete unicast address".into(),
+            return Err(StartFailure::invalid(
+                Reason::InvalidAddress,
+                "RFC 2217 server needs a concrete unicast address",
             ));
         }
-        super::validate_params(&serial)?;
-        self.ensure_serial_not_bridged(&serial.port_name)?;
+        super::validate_params(&serial)
+            .map_err(|e| StartFailure::new(Reason::InvalidSerialSettings, e))?;
+        self.ensure_serial_not_bridged(&serial.port_name)
+            .map_err(|e| StartFailure::new(Reason::SerialPortLeased, e))?;
         let lease_key = serial_lease_key(&serial.port_name);
         if self.automation_devices.iter().any(|(&id, identity)| {
             use crate::automation_plans::DeviceIdentity;
             matches!(identity, DeviceIdentity::Uart { port } if serial_lease_key(port) == lease_key)
                 && self.session_key(id).is_some()
         }) {
-            return Err(Error::InvalidConfiguration(
-                "serial port already owned by a Janus session".into(),
+            return Err(StartFailure::invalid(
+                Reason::SerialPortLeased,
+                "serial port already owned by a Janus session",
             ));
         }
         if self.rfc2217_servers.servers.len() >= RFC2217_SERVER_MAX {
-            return Err(Error::InvalidConfiguration(
-                "RFC 2217 server limit reached".into(),
+            return Err(StartFailure::invalid(
+                Reason::Capacity,
+                "RFC 2217 server limit reached",
             ));
         }
         let id = self
             .rfc2217_servers
             .next
             .checked_add(1)
-            .ok_or_else(rfc_server_missing)?;
+            .ok_or_else(|| StartFailure::new(Reason::Capacity, rfc_server_missing()))?;
         // Startup binds and spawns the owner; the backend opens the serial
         // endpoint only after a negotiated client arrives. AppService is
         // exclusively borrowed until the lease is published below.
@@ -615,7 +707,7 @@ impl AppService {
                 stop_bits: serial.stop_bits,
             },
         )
-        .map_err(rfc_server_io)?;
+        .map_err(|e| StartFailure::new(StartFailure::socket_kind(e.kind()), rfc_server_io(e)))?;
         self.rfc2217_servers.next = id;
         let status = Rfc2217ServerStatus {
             id,
@@ -699,6 +791,33 @@ mod rfc_server_tests {
     }
 
     #[test]
+    fn rfc_start_keeps_bind_error_distinct_from_deferred_serial_open() {
+        let bind = "127.0.0.1:0".parse().unwrap();
+        let mut app = AppService::with_mode(ServiceMode::Hardware);
+        let serial = ConnectParams {
+            port_name: "JANUS-FAKE".into(),
+            ..Default::default()
+        };
+        for (kind, expected) in [
+            (io::ErrorKind::AddrInUse, ListenerStartReason::AddressInUse),
+            (
+                io::ErrorKind::AddrNotAvailable,
+                ListenerStartReason::AddressUnavailable,
+            ),
+            (
+                io::ErrorKind::PermissionDenied,
+                ListenerStartReason::PermissionDenied,
+            ),
+        ] {
+            let error = app
+                .start_rfc2217_server_with(bind, serial.clone(), |_, _| Err(io::Error::from(kind)))
+                .unwrap_err();
+            assert_eq!(error.reason, expected);
+        }
+        assert!(app.ensure_serial_not_bridged(&serial.port_name).is_ok());
+    }
+
+    #[test]
     fn rfc_server_leases_exact_serial_path_and_bridges_only_after_negotiation() {
         let bind = "127.0.0.1:0".parse().unwrap();
         let mut app = AppService::new();
@@ -719,11 +838,13 @@ mod rfc_server_tests {
             .unwrap();
         assert_eq!(status.state, Rfc2217ServerState::Listening);
         assert_eq!(count.load(Ordering::Relaxed), 0);
-        assert!(
+        assert_eq!(
             app.start_rfc2217_server_with(bind, params.clone(), |_, _| {
                 panic!("duplicate serial lease must not launch")
             })
-            .is_err()
+            .unwrap_err()
+            .reason,
+            ListenerStartReason::SerialPortLeased
         );
         assert!(matches!(
             app.connect(params.clone()),
@@ -791,7 +912,10 @@ mod rfc_server_tests {
             app.start_rfc2217_server_with("127.0.0.1:0".parse().unwrap(), params, |_, _| {
                 panic!("existing ordinary serial session owns the leased path")
             });
-        assert!(matches!(result, Err(Error::InvalidConfiguration(_))));
+        assert_eq!(
+            result.unwrap_err().reason,
+            ListenerStartReason::SerialPortLeased
+        );
         app.disconnect(key.session_id).unwrap();
     }
 }

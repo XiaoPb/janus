@@ -355,8 +355,8 @@ impl PlainStream {
 pub(crate) mod mqtt_service;
 mod network;
 pub use network::{
-    NetworkTarget, PreparedNetwork, Rfc2217ServerState, Rfc2217ServerStatus, TcpAcceptedPeer,
-    TcpListenerStatus,
+    ListenerStartReason, NetworkTarget, PreparedNetwork, Rfc2217ServerState, Rfc2217ServerStatus,
+    TcpAcceptedPeer, TcpListenerStatus,
 };
 
 /// Coordinates devices, the event bus, settings and the plot cache.

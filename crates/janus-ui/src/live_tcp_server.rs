@@ -1,17 +1,140 @@
-use gpui_kit::{Modifiers, Role};
+use gpui_kit::{
+    Anchor, FontWeight, Modifiers, Role,
+    component::{
+        WindowExt,
+        live_region::LiveRegion,
+        notification::{Notification, NotificationDelivery},
+    },
+};
+use janus_services::ListenerStartReason;
 use std::net::SocketAddr;
 
 pub(super) fn listener_address(host: &str, port: &str) -> Option<SocketAddr> {
+    listener_bind(host, port).ok()
+}
+
+pub(super) fn listener_bind(host: &str, port: &str) -> Result<SocketAddr, ListenerStartReason> {
     let host = host.trim();
     let host = host
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host);
-    let ip: std::net::IpAddr = host.parse().ok()?;
-    if ip.is_unspecified() || ip.is_multicast() || ip == std::net::Ipv4Addr::BROADCAST {
-        return None;
+    let ip: std::net::IpAddr = host
+        .parse()
+        .map_err(|_| ListenerStartReason::InvalidAddress)?;
+    let canonical = ip.to_canonical();
+    if canonical.is_unspecified()
+        || canonical.is_multicast()
+        || canonical == std::net::Ipv4Addr::BROADCAST
+    {
+        return Err(ListenerStartReason::InvalidAddress);
     }
-    Some(SocketAddr::new(ip, port.trim().parse().ok()?))
+    let port = port
+        .trim()
+        .parse()
+        .map_err(|_| ListenerStartReason::InvalidPort)?;
+    Ok(SocketAddr::new(ip, port))
+}
+
+pub(super) fn start_failure_reason(reason: ListenerStartReason, en: bool) -> &'static str {
+    let labels = match reason {
+        ListenerStartReason::InvalidAddress => ("监听地址无效", "Invalid bind address"),
+        ListenerStartReason::InvalidPort => ("端口必须为 0–65535", "Port must be 0–65535"),
+        ListenerStartReason::AddressInUse => (
+            "此监听地址和端口已被占用",
+            "This address and port are already in use",
+        ),
+        ListenerStartReason::AddressUnavailable => (
+            "本机没有此监听地址",
+            "This bind address is not available on this machine",
+        ),
+        ListenerStartReason::PermissionDenied => (
+            "系统拒绝监听此地址和端口",
+            "The system denied permission to listen on this address and port",
+        ),
+        ListenerStartReason::Capacity => ("已达到监听器数量上限", "Listener limit reached"),
+        ListenerStartReason::InvalidSerialSettings => ("串口参数无效", "Invalid serial settings"),
+        ListenerStartReason::SerialPortLeased => (
+            "串口已由 Janus 的另一连接或桥接使用",
+            "Another Janus connection or bridge is using this serial port",
+        ),
+        ListenerStartReason::SerialPortUnavailable => ("串口不可用", "Serial port unavailable"),
+        ListenerStartReason::SerialScanFailed => ("无法扫描串口", "Could not scan serial ports"),
+        _ => ("无法启动监听器", "Could not start the listener"),
+    };
+    if en { labels.1 } else { labels.0 }
+}
+
+const LISTENER_TOAST_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+struct ListenerFailureToast;
+
+pub(super) fn notify_start_failure(
+    reason: ListenerStartReason,
+    rfc: bool,
+    en: bool,
+    t: Tokens,
+    window: &mut Window,
+    cx: &mut Cx<'_>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NOTIFICATION_ID: AtomicUsize = AtomicUsize::new(0);
+    let id = NOTIFICATION_ID.fetch_add(1, Ordering::Relaxed);
+    let title = match (rfc, en) {
+        (false, false) => "TCP 监听失败",
+        (false, true) => "TCP listen failed",
+        (true, false) => "RFC 2217 监听失败",
+        (true, true) => "RFC 2217 listen failed",
+    };
+    let detail = start_failure_reason(reason, en);
+    window.push_notification(
+        Notification::new()
+            .id1::<ListenerFailureToast>(id)
+            .delivery(NotificationDelivery::InApp)
+            .placement(Anchor::BottomRight)
+            .autohide(false)
+            .p(px(0.))
+            .border_color(rgb(t.line))
+            .bg(rgb(t.surface))
+            .rounded(crate::ui::design::corner::LG)
+            .content(move |_, _, _| {
+                col()
+                    .id(("listener-failure-alert", id))
+                    .role(Role::Alert)
+                    .min_w_0()
+                    .child(
+                        div()
+                            .px(px(space::MD))
+                            .pr(px(space::XL + space::SM))
+                            .py(px(space::SM))
+                            .border_b_1()
+                            .border_color(rgb(t.line))
+                            .bg(rgb(t.background))
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.danger))
+                            .child(title),
+                    )
+                    .child(
+                        LiveRegion::new(("listener-failure-reason", id), detail)
+                            .assertive()
+                            .p(px(space::MD))
+                            .whitespace_normal()
+                            .text_sm()
+                            .text_color(rgb(t.ink)),
+                    )
+                    .into_any_element()
+            }),
+        cx,
+    );
+    // The Kit countdown pauses under focus. This notice has a fixed lifetime
+    // and uses an instance ID so a prior timeout cannot dismiss a later notice.
+    cx.spawn_in(window, async move |app, cx| {
+        cx.background_executor().timer(LISTENER_TOAST_TTL).await;
+        let _ = app.update_in(cx, |_, window, cx| {
+            window.remove_notification1::<ListenerFailureToast>(id, cx);
+        });
+    })
+    .detach();
 }
 
 use super::*;
@@ -34,7 +157,7 @@ pub(super) struct ServerUi {
     pub(super) rfc_server: bool,
     pub(super) rfc_failure: Option<bool>,
     draft: Option<Draft>,
-    error: Option<&'static str>,
+    error: Option<ListenerStartReason>,
     rows: BTreeMap<u64, ListenerRow>,
     list: Option<Entity<ListState<ServerList>>>,
     mode_focus: Option<[FocusHandle; 4]>,
@@ -310,7 +433,7 @@ impl JanusApp {
         true
     }
 
-    fn start_tcp_listener_row(&mut self, cx: &mut Cx<'_>) {
+    fn start_tcp_listener_row(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         if self.is_mock() || self.route != Route::Tcp {
             return;
         }
@@ -327,24 +450,38 @@ impl JanusApp {
         {
             return;
         }
-        let endpoint = net
+        let request = net
             .tcp_server
             .draft
             .as_ref()
-            .and_then(|d| listener_address(&d.host.read(cx).value(), &d.port.read(cx).value()));
-        net.tcp_server.error = Some(if endpoint.is_none() {
-            "invalid"
-        } else {
-            "bind"
-        });
-        if let Some(info) = endpoint.and_then(|a| self.service.start_tcp_listener(a).ok()) {
-            let id = info.id;
-            let mut tcp = std::mem::take(&mut net.tcp_server);
-            let ui = &mut self.devices_ui;
-            if tcp.add_listener(info, ui).is_none() {
-                let _ = self.service.stop_tcp_listener(id);
+            .ok_or(ListenerStartReason::Other)
+            .and_then(|d| listener_bind(&d.host.read(cx).value(), &d.port.read(cx).value()));
+        let mut failure = None;
+        match request.and_then(|endpoint| self.service.start_tcp_listener_detailed(endpoint)) {
+            Ok(info) => {
+                let id = info.id;
+                let mut tcp = std::mem::take(&mut net.tcp_server);
+                let ui = &mut self.devices_ui;
+                if tcp.add_listener(info, ui).is_none() {
+                    let _ = self.service.stop_tcp_listener(id);
+                    failure = Some(ListenerStartReason::Other);
+                }
+                ui.network.as_mut().expect("TCP registry owner").tcp_server = tcp;
             }
-            ui.network.as_mut().expect("TCP registry owner").tcp_server = tcp;
+            Err(reason) => failure = Some(reason),
+        }
+        if let Some(reason) = failure {
+            if let Some(net) = self.devices_ui.network.as_mut() {
+                net.tcp_server.error = Some(reason);
+            }
+            notify_start_failure(
+                reason,
+                false,
+                self.language == Language::English,
+                self.ui_tokens(),
+                window,
+                cx,
+            );
         }
         cx.notify();
     }
@@ -369,15 +506,7 @@ impl JanusApp {
                 .tcp_server
                 .error
                 .filter(|_| net.tcp_server.server)
-                .map(|error| {
-                    match (error, en) {
-                        ("invalid", true) => "Invalid bind address or port",
-                        ("invalid", false) => "监听地址或端口无效",
-                        (_, true) => "Listen failed",
-                        _ => "监听失败",
-                    }
-                    .into()
-                });
+                .map(|reason| start_failure_reason(reason, en).into());
         }
         let id = self
             .devices_ui
@@ -612,8 +741,8 @@ impl JanusApp {
             let action = crate::ui::regular_button(Button::new("tcp-start-listener"))
                 .label(w("开始监听", "Start listening"))
                 .primary()
-                .on_click(JanusApp::window_listener(cx, |app, _, _, cx| {
-                    app.start_tcp_listener_row(cx)
+                .on_click(JanusApp::window_listener(cx, |app, _, window, cx| {
+                    app.start_tcp_listener_row(window, cx)
                 }));
             let field = |label: &'static str, state: &Entity<InputState>| {
                 col()
@@ -1182,6 +1311,24 @@ impl ListDelegate for ServerList {
                 ),
         )
     }
+}
+
+#[test]
+fn listener_feedback_is_specific_and_safe_in_both_locales() {
+    use ListenerStartReason::*;
+    assert_eq!(listener_bind("unknown", "6826"), Err(InvalidAddress));
+    assert_eq!(listener_bind("127.0.0.1", "99999"), Err(InvalidPort));
+    for en in [false, true] {
+        assert_ne!(
+            start_failure_reason(AddressInUse, en),
+            start_failure_reason(Other, en)
+        );
+        assert_ne!(
+            start_failure_reason(AddressInUse, en),
+            start_failure_reason(SerialPortLeased, en)
+        );
+    }
+    assert_eq!(LISTENER_TOAST_TTL.as_secs(), 5);
 }
 
 #[test]

@@ -1,5 +1,6 @@
+use super::tcp_server::{listener_bind, notify_start_failure, start_failure_reason};
 use super::*;
-use janus_services::{ConnectParams, Parity};
+use janus_services::{ConnectParams, ListenerStartReason, Parity};
 
 fn framing(p: &Profile) -> Option<ConnectParams> {
     Some(ConnectParams {
@@ -179,27 +180,31 @@ pub(super) fn form(app: &JanusApp, t: Tokens, server: bool, cx: &mut Cx<'_>) -> 
                 .disabled(
                     net.busy.contains(&Route::Tcp) || server && net.rfc_server.selected.is_none(),
                 )
-                .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
-                    if server {
-                        app.start_rfc2217_server_row(cx);
-                    } else {
-                        app.connect_network(Route::Tcp, false, cx);
-                    }
-                })),
+                .on_click(JanusApp::window_listener(
+                    cx,
+                    move |app, _, window, cx| {
+                        if server {
+                            app.start_rfc2217_server_row(window, cx);
+                        } else {
+                            app.connect_network(Route::Tcp, false, cx);
+                        }
+                    },
+                )),
             ),
         )
 }
 
-fn server_config(p: &Profile, port: Option<&str>) -> Option<(std::net::SocketAddr, ConnectParams)> {
-    let port = port.filter(|value| !value.trim().is_empty())?;
-    let mut serial = framing(p)?;
+fn server_config(
+    p: &Profile,
+    port: Option<&str>,
+) -> Result<(std::net::SocketAddr, ConnectParams), ListenerStartReason> {
+    let bind = listener_bind(&p.host, &p.port)?;
+    let port = port
+        .filter(|s| !s.trim().is_empty())
+        .ok_or(ListenerStartReason::SerialPortUnavailable)?;
+    let mut serial = framing(p).ok_or(ListenerStartReason::InvalidSerialSettings)?;
     serial.port_name = port.to_owned();
-    let bind = super::tcp_server::listener_address(&p.host, &p.port)?;
-    let ip = bind.ip().to_canonical();
-    if ip.is_unspecified() || ip.is_multicast() || ip == std::net::Ipv4Addr::BROADCAST {
-        return None;
-    }
-    Some((bind, serial))
+    Ok((bind, serial))
 }
 
 #[test]
@@ -208,13 +213,13 @@ fn server_config_requires_exact_selected_port_and_concrete_bind() {
     p.host = "::1".into();
     p.port = "0".into();
     p.baud = "115200".into();
-    assert!(server_config(&p, None).is_none());
+    assert!(server_config(&p, None).is_err());
     let (addr, serial) = server_config(&p, Some("COM24")).unwrap();
     assert_eq!(addr, "[::1]:0".parse().unwrap());
     assert_eq!(serial.port_name, "COM24");
     for host in ["0.0.0.0", "::ffff:0.0.0.0", "::ffff:255.255.255.255"] {
         p.host = host.into();
-        assert!(server_config(&p, Some("COM24")).is_none(), "{host}");
+        assert!(server_config(&p, Some("COM24")).is_err(), "{host}");
     }
 }
 
@@ -247,7 +252,7 @@ pub(super) struct ServerUi {
     draft: Option<Draft>,
     ports: Vec<janus_services::SerialPortInfo>,
     selected: Option<String>,
-    error: Option<&'static str>,
+    error: Option<ListenerStartReason>,
     rows: BTreeMap<u64, BridgeRow>,
 }
 struct BridgeRow {
@@ -298,12 +303,12 @@ impl ServerUi {
             if missing {
                 self.selected = None;
             }
-            self.error = missing.then_some("missing");
+            self.error = missing.then_some(ListenerStartReason::SerialPortUnavailable);
         } else {
             self.ports.clear();
             // Keep the exact target for a later successful scan; never open on
             // the failed enumeration or quietly substitute another port.
-            self.error = Some("scan");
+            self.error = Some(ListenerStartReason::SerialScanFailed);
         }
     }
     pub(super) fn poll(&mut self, service: &janus_services::AppService) -> bool {
@@ -315,19 +320,8 @@ impl ServerUi {
         changed
     }
     pub(super) fn entry_status(&self, en: bool) -> Option<String> {
-        self.error.map(|error| {
-            match (error, en) {
-                ("invalid", true) => "Invalid RFC 2217 parameters",
-                ("invalid", false) => "RFC 2217 参数无效",
-                ("scan", true) => "Scan failed",
-                ("scan", false) => "扫描失败",
-                ("missing", true) => "Port unavailable",
-                ("missing", false) => "串口不可用",
-                (_, true) => "RFC 2217 server start failed",
-                _ => "RFC 2217 服务端启动失败",
-            }
-            .into()
-        })
+        self.error
+            .map(|reason| start_failure_reason(reason, en).into())
     }
     fn serial_picker(&self, t: Tokens, en: bool, cx: &mut Cx<'_>) -> Div {
         let label = if en { "Serial port" } else { "串口" };
@@ -382,7 +376,7 @@ impl ServerUi {
     }
 }
 impl JanusApp {
-    fn start_rfc2217_server_row(&mut self, cx: &mut Cx<'_>) {
+    fn start_rfc2217_server_row(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         if self.is_mock() || self.route != Route::Tcp || self.devices_ui.active_tab("tcp").is_some()
         {
             return;
@@ -395,33 +389,41 @@ impl JanusApp {
         }
         let ui = &mut n.rfc_server;
         ui.refresh(&self.service);
-        if ui.error.is_some() {
-            cx.notify();
-            return;
-        }
-        let request = ui.draft.as_ref().and_then(|d| {
-            server_config(
-                &d.profile(cx),
-                ui.selected
-                    .as_deref()
-                    .filter(|path| ui.ports.iter().any(|p| p.port_name == *path)),
-            )
-        });
-        ui.error = Some(if request.is_none() { "invalid" } else { "bind" });
-        if let Some(info) =
-            request.and_then(|(addr, serial)| self.service.start_rfc2217_server(addr, serial).ok())
+        let request = match ui.error {
+            Some(reason) => Err(reason),
+            None => ui
+                .draft
+                .as_ref()
+                .ok_or(ListenerStartReason::Other)
+                .and_then(|d| server_config(&d.profile(cx), ui.selected.as_deref())),
+        };
+        match request
+            .and_then(|(addr, serial)| self.service.start_rfc2217_server_detailed(addr, serial))
         {
-            ui.rows.insert(
-                info.id,
-                BridgeRow {
-                    id: info.id,
-                    endpoint: info.endpoint,
-                    serial: info.serial_path.clone(),
-                    status: Some(info.into()),
-                    stop_failed: false,
-                },
-            );
-            ui.error = None;
+            Ok(info) => {
+                ui.rows.insert(
+                    info.id,
+                    BridgeRow {
+                        id: info.id,
+                        endpoint: info.endpoint,
+                        serial: info.serial_path.clone(),
+                        status: Some(info.into()),
+                        stop_failed: false,
+                    },
+                );
+                ui.error = None;
+            }
+            Err(reason) => {
+                ui.error = Some(reason);
+                notify_start_failure(
+                    reason,
+                    true,
+                    self.language == Language::English,
+                    self.ui_tokens(),
+                    window,
+                    cx,
+                );
+            }
         }
         cx.notify();
     }
@@ -531,13 +533,13 @@ fn bridge_rescan_distinguishes_failed_scan_from_missing_exact_port() {
         ..Default::default()
     };
     ui.apply_scan(None);
-    assert_eq!(ui.error, Some("scan"));
+    assert_eq!(ui.error, Some(ListenerStartReason::SerialScanFailed));
     assert_eq!(ui.selected.as_deref(), Some("COM9"));
     ui.apply_scan(Some(vec![janus_services::SerialPortInfo {
         port_name: "COM10".into(),
         manufacturer: None,
         product: None,
     }]));
-    assert_eq!(ui.error, Some("missing"));
+    assert_eq!(ui.error, Some(ListenerStartReason::SerialPortUnavailable));
     assert!(ui.selected.is_none());
 }
