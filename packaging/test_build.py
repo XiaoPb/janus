@@ -40,6 +40,35 @@ class Packaging(unittest.TestCase):
                     self.assertEqual("Janus/Lua-LICENSE" in files.namelist(), enabled)
                     self.assertEqual("Janus/" + self.worker.name in files.namelist(), enabled)
 
+    def test_windows_unsigned_first_release_only(self):
+        tag = dict(
+            GITHUB_EVENT_NAME="push", GITHUB_REF_TYPE="tag", GITHUB_REF_NAME="v0.1.0",
+            JANUS_WINDOWS_SIGNING="unsigned", JANUS_UNSIGNED_WINDOWS_V010="true",
+            JANUS_WITH_LUA="false",
+        )
+        with patch.object(build, "VERSION", "0.1.0"), patch.dict(os.environ, tag):
+            self.assertIsNone(build.windows_signing())
+            with patch.object(build.subprocess, "run") as native:
+                archive, _ = build.windows(self.root / "first-release")
+            native.assert_called_once()
+            self.assertEqual(native.call_args.args[0][0], "makensis")
+            with zipfile.ZipFile(archive) as files:
+                self.assertEqual(files.read("Janus/janus-ui.exe"), b"ui")
+
+        for version, changes in [
+            ("0.1.1", {"GITHUB_REF_NAME": "v0.1.1"}),
+            ("0.1.1", {}),
+            ("0.1.0", {"GITHUB_REF_NAME": "v0.1.1"}),
+            ("0.1.0", {"GITHUB_EVENT_NAME": "workflow_dispatch"}),
+            ("0.1.0", {"JANUS_UNSIGNED_WINDOWS_V010": "false"}),
+            ("0.1.0", {"JANUS_WINDOWS_SIGNING": "development"}),
+        ]:
+            with self.subTest(version=version, changes=changes), \
+                    patch.object(build, "VERSION", version), \
+                    patch.dict(os.environ, {**tag, **changes}):
+                with self.assertRaisesRegex(ValueError, "require trusted release signing"):
+                    build.windows_signing()
+
     def test_unix_paths(self):
         binary = self.root / "janus-ui"
         binary.write_bytes(b"ui")

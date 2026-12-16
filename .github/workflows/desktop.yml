@@ -53,12 +53,15 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    outputs:
+      unsigned_windows: ${{ steps.tag_policy.outputs.unsigned_windows }}
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Validate tag and signer availability
+        id: tag_policy
         env:
           SIGNER_READY: ${{ vars.JANUS_RELEASE_SIGNER_READY }}
         run: |
@@ -66,17 +69,21 @@ jobs:
           python3 - <<'PY'
           import os
           import re
-          import tomllib
+          import sys
           from pathlib import Path
-          version = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
+          sys.path.insert(0, "packaging")
+          from build import VERSION as version, unsigned_windows_tag_allowed
           if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?", version):
               raise SystemExit("Unsupported workspace release version")
           if os.environ["GITHUB_REF_NAME"] != f"v{version}":
               raise SystemExit("Release tag must match the workspace version")
           if not Path(f"docs/releases/v{version}.md").is_file():
               raise SystemExit("Add reviewed release highlights for this tag")
-          if os.environ.get("SIGNER_READY") != "true":
+          unsigned = unsigned_windows_tag_allowed()
+          if not unsigned and os.environ.get("SIGNER_READY") != "true":
               raise SystemExit("Provision the trusted Windows release signer before publishing")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf8") as output:
+              print(f"unsigned_windows={str(unsigned).lower()}", file=output)
           PY
 
   package:
@@ -89,7 +96,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["windows-latest","ubuntu-24.04","macos-15"]' || '["ubuntu-24.04","macos-15"]') }}
+        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' || needs.release_preflight.outputs.unsigned_windows == 'true') && '["windows-latest","ubuntu-24.04","macos-15"]' || '["ubuntu-24.04","macos-15"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
@@ -120,6 +127,9 @@ jobs:
         run: cargo build --locked --release -p janus-automation-lua --features worker --bin janus-automation-lua
       - run: python packaging/test_build.py
       - run: python packaging/build.py
+        env:
+          JANUS_WINDOWS_SIGNING: unsigned
+          JANUS_UNSIGNED_WINDOWS_V010: ${{ needs.release_preflight.outputs.unsigned_windows }}
       - uses: actions/upload-artifact@v4
         with:
           name: janus-${{ runner.os }}-${{ runner.arch }}-${{ github.run_attempt }}
@@ -130,7 +140,9 @@ jobs:
 
   windows_release_package:
     needs: [desktop, release_preflight]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+      needs.release_preflight.outputs.unsigned_windows == 'false'
     runs-on: [self-hosted, Windows, X64, janus-release-signing]
     environment: windows-release-signing
     timeout-minutes: 90
@@ -182,7 +194,14 @@ jobs:
 
   release:
     needs: [desktop, release_preflight, package, windows_release_package]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+      needs.desktop.result == 'success' && needs.release_preflight.result == 'success' &&
+      needs.package.result == 'success' &&
+      ((github.ref_name == 'v0.1.0' && needs.release_preflight.outputs.unsigned_windows == 'true' &&
+        needs.windows_release_package.result == 'skipped') ||
+       (needs.release_preflight.outputs.unsigned_windows == 'false' &&
+        needs.windows_release_package.result == 'success')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     concurrency:

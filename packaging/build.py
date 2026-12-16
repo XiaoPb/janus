@@ -62,12 +62,26 @@ def licenses(dst):
     put(ICON / "tabler/LICENSE", dst / "Tabler-LICENSE")
 
 
+def unsigned_windows_tag_allowed():
+    """The approved first release only; never apply to manual or later tags."""
+    return (
+        VERSION == "0.1.0"
+        and os.getenv("GITHUB_EVENT_NAME") == "push"
+        and os.getenv("GITHUB_REF_TYPE") == "tag"
+        and os.getenv("GITHUB_REF_NAME") == "v0.1.0"
+    )
+
+
 def windows_signing():
     mode = os.getenv("JANUS_WINDOWS_SIGNING", "unsigned")
     if mode not in {"unsigned", "development", "release"}:
         raise ValueError("Invalid JANUS_WINDOWS_SIGNING")
     if os.getenv("GITHUB_REF_TYPE") == "tag" and mode != "release":
-        raise ValueError("Windows version-tag packages require trusted release signing")
+        allowed = (mode == "unsigned"
+                   and os.getenv("JANUS_UNSIGNED_WINDOWS_V010") == "true"
+                   and unsigned_windows_tag_allowed())
+        if not allowed:
+            raise ValueError("Windows version-tag packages require trusted release signing")
     if mode == "unsigned":
         return None
     thumbprint = os.getenv("JANUS_WINDOWS_SIGNING_THUMBPRINT", "")

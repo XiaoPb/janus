@@ -9,10 +9,15 @@ All three platform test jobs must pass before packaging starts.
 
 ### Publish a version tag
 
+`v0.1.0` is a one-time exception: its unsigned Windows packages build on the
+hosted Windows runner without a signing identity. The three-platform tests,
+tag ancestry and draft/asset verification gates still apply. Only this exact
+tag uses the exception. The signing provisions below are required for later tags.
+
 1. Set the workspace version and write the public highlights in
    `docs/releases/v<version>.md`. Merge the reviewed commit to `master`.
    Keep that branch and version-tag creation protected. Do not tag before all
-   signing and GitHub prerequisites below are ready.
+   applicable signing and GitHub prerequisites below are ready.
 2. Provision a **dedicated isolated, ephemeral Windows x64 signing runner**,
    limited by a GitHub runner group or equivalent controls to this trusted
    release workflow/ref. Register its label `janus-release-signing`, install
@@ -42,8 +47,8 @@ All three platform test jobs must pass before packaging starts.
    exists, stop and review the draft manually. The workflow does not replace
    existing public Releases or overwrite draft assets.
 
-No release is created when a manual package build succeeds. Tag packaging
-fails closed without trusted Windows signing. macOS still uses ad hoc signing
+No release is created when a manual package build succeeds. Except for the
+unsigned `v0.1.0` opt-out, tag packaging fails closed without trusted Windows signing. macOS still uses ad hoc signing
 for the app and an unsigned PKG; it is not notarized.
 
 | Runner | Portable | Installer |
@@ -124,8 +129,8 @@ On that signing host set `JANUS_WINDOWS_SIGNING=release`,
 `JANUS_WINDOWS_SIGNING_THUMBPRINT`, and `JANUS_WINDOWS_TIMESTAMP_URL` to the
 HTTPS URL supplied by the timestamp authority. The packager aborts if the
 signer is missing, untrusted, self-signed, expired, or either executable lacks a
-verifiable timestamped signature. Signed files are hashed after signing. Windows
-version-tag builds enforce the same policy and cannot use development mode.
+verifiable timestamped signature. Signed files are hashed after signing. Except for unsigned `v0.1.0`, Windows
+version-tag builds enforce the same policy. No version-tag build can use development mode.
 The protected release signing host needs the real signing identity before a
 version tag is pushed; a thumbprint alone cannot provision a private key. The generated
 NSIS uninstaller is not signed separately.
