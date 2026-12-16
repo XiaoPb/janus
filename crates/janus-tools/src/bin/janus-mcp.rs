@@ -1,4 +1,4 @@
-//! Opt-in MCP stdio development server. It has no live device or network backend.
+//! MCP stdio: default-off synthetic fixture, or an explicit Windows paired chart adapter.
 
 use serde::{Deserialize, Deserializer, de};
 use serde_json::{Map, Value, json};
@@ -10,6 +10,13 @@ use std::{
     process::ExitCode,
     time::{Duration, Instant},
 };
+
+#[cfg(windows)]
+#[path = "janus-mcp/windows_live.rs"]
+mod windows_live;
+#[cfg(windows)]
+#[path = "janus-mcp/windows_prompt.rs"]
+mod windows_prompt;
 
 const CURRENT: &str = "2026-07-28";
 const LEGACY: &str = "2025-11-25";
@@ -94,13 +101,6 @@ impl Policy {
     }
     fn may_write(&self) -> bool {
         self.enabled && self.allow_demo_write
-    }
-    fn versions(&self) -> Vec<&'static str> {
-        if self.legacy() {
-            vec![CURRENT, LEGACY]
-        } else {
-            vec![CURRENT]
-        }
     }
 }
 
@@ -202,9 +202,9 @@ fn ok(id: Value, mut result: Value, era: Era) -> Value {
 fn error(id: Value, code: i64, message: &'static str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
-fn unsupported(id: Value, requested: &str, policy: &Policy) -> Value {
+fn unsupported(id: Value, requested: &str, supported: &[&str]) -> Value {
     let mut out = error(id, -32022, "Unsupported protocol version");
-    out["error"]["data"] = json!({"supported":policy.versions(),"requested":requested});
+    out["error"]["data"] = json!({"supported":supported,"requested":requested});
     out
 }
 
@@ -320,12 +320,30 @@ impl Fixture {
 
 #[derive(Default)]
 struct State {
+    #[cfg(windows)]
+    live: Option<windows_live::Live>,
     handshake: Handshake,
     fixture: Fixture,
     rate_start: Option<Instant>,
     count: u16,
 }
 impl State {
+    fn allows_legacy(&self, policy: &Policy) -> bool {
+        #[cfg(windows)]
+        if self.live.is_some() {
+            return true;
+        }
+        policy.legacy()
+    }
+
+    fn versions(&self, policy: &Policy) -> &'static [&'static str] {
+        if self.allows_legacy(policy) {
+            &[CURRENT, LEGACY]
+        } else {
+            &[CURRENT]
+        }
+    }
+
     fn allow_call(&mut self, now: Instant) -> bool {
         if self
             .rate_start
@@ -349,9 +367,24 @@ impl State {
             }
             Some(id) => id,
             None => {
+                #[cfg(windows)]
+                if let Some(live) = self.live.as_ref()
+                    && req.jsonrpc == "2.0"
+                    && req.method == "notifications/cancelled"
+                    && let Some(params) = req.params.as_ref().and_then(Value::as_object)
+                    && params
+                        .keys()
+                        .all(|k| matches!(k.as_str(), "requestId" | "reason" | "_meta"))
+                    && params.get("reason").is_none_or(Value::is_string)
+                    && let Some(id) = params.get("requestId").filter(|id| id_ok(id))
+                {
+                    // Never log or display the optional untrusted reason.
+                    live.cancel(id);
+                    return None;
+                }
                 if req.jsonrpc == "2.0"
                     && req.method == "notifications/initialized"
-                    && policy.legacy()
+                    && self.allows_legacy(policy)
                     && self.handshake == Handshake::AwaitingInitialized
                     && req
                         .params
@@ -374,7 +407,7 @@ impl State {
         };
         let meta = params.remove("_meta");
         if req.method == "initialize" {
-            if !policy.legacy() {
+            if !self.allows_legacy(policy) {
                 return reply(error(id, -32601, "Method not found"));
             }
             let Some(version) = params.get("protocolVersion").and_then(Value::as_str) else {
@@ -403,7 +436,10 @@ impl State {
         let era = if let Some(meta) = meta {
             let Some(version) = meta.get(PROTOCOL).and_then(Value::as_str) else {
                 // Older clients can include context-only legacy metadata after initialize.
-                if self.handshake == Handshake::Ready && policy.legacy() && meta.is_object() {
+                if self.handshake == Handshake::Ready
+                    && self.allows_legacy(policy)
+                    && meta.is_object()
+                {
                     return self.dispatch_legacy(id, &req.method, &params, policy, start);
                 }
                 return reply(error(id, -32602, "Missing protocol version"));
@@ -412,13 +448,13 @@ impl State {
                 return reply(error(id, -32602, "Invalid protocol version"));
             }
             if version != CURRENT {
-                return reply(unsupported(id, version, policy));
+                return reply(unsupported(id, version, self.versions(policy)));
             }
             if !meta.get(CAPABILITIES).is_some_and(Value::is_object) {
                 return reply(error(id, -32602, "Missing client capabilities"));
             }
             Era::Modern
-        } else if self.handshake == Handshake::Ready && policy.legacy() {
+        } else if self.handshake == Handshake::Ready && self.allows_legacy(policy) {
             Era::Legacy
         } else {
             return reply(error(id, -32602, "Missing protocol version"));
@@ -451,18 +487,29 @@ impl State {
             "server/discover" if era == Era::Modern && params.is_empty() => reply(ok(
                 id,
                 json!({
-                    "supportedVersions":policy.versions(),"capabilities":{"tools":{}},"ttlMs":0,"cacheScope":"private"
+                    "supportedVersions":self.versions(policy),"capabilities":{"tools":{}},"ttlMs":0,"cacheScope":"private"
                 }),
                 era,
             )),
             "server/discover" if era == Era::Modern => reply(error(id, -32602, "Invalid params")),
             "ping" if era == Era::Legacy && params.is_empty() => reply(ok(id, json!({}), era)),
             "tools/list" if params.is_empty() => {
-                let tools: Vec<_> = Tool::ALL
-                    .into_iter()
-                    .filter(|tool| tool.visible(policy))
-                    .map(Tool::schema)
-                    .collect();
+                let synthetic = || {
+                    Value::Array(
+                        Tool::ALL
+                            .into_iter()
+                            .filter(|tool| tool.visible(policy))
+                            .map(Tool::schema)
+                            .collect(),
+                    )
+                };
+                #[cfg(windows)]
+                let tools = self
+                    .live
+                    .as_ref()
+                    .map_or_else(synthetic, |_| windows_live::tools());
+                #[cfg(not(windows))]
+                let tools = synthetic();
                 let mut result = json!({"tools":tools});
                 if era == Era::Modern {
                     result["ttlMs"] = 0.into();
@@ -477,6 +524,38 @@ impl State {
                     .any(|k| !matches!(k.as_str(), "name" | "arguments"))
                 {
                     return reply(error(id, -32602, "Invalid params"));
+                }
+                #[cfg(windows)]
+                if self.live.is_some() {
+                    let empty = Map::new();
+                    let arguments = match params.get("arguments") {
+                        Some(Value::Object(args)) => args,
+                        None => &empty,
+                        _ => return reply(error(id, -32602, "Invalid arguments object")),
+                    };
+                    let Some(request) = params
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .and_then(|name| windows_live::request(name, arguments))
+                    else {
+                        return reply(error(id, -32602, "Unknown tool or invalid arguments"));
+                    };
+                    if !self.allow_call(start) {
+                        return reply(ok(
+                            id,
+                            tool_error("rateLimited", "Too many chart requests.").response,
+                            era,
+                        ));
+                    }
+                    return match self
+                        .live
+                        .as_ref()
+                        .unwrap()
+                        .enqueue(request, id.clone(), era)
+                    {
+                        Ok(()) => None,
+                        Err(unavailable) => reply(ok(id, unavailable.response(), era)),
+                    };
                 }
                 let Some(tool) = params.get("name").and_then(Value::as_str).and_then(|name| {
                     Tool::ALL
@@ -586,8 +665,12 @@ fn bounded_depth(bytes: &[u8]) -> bool {
     true
 }
 
-fn run(mut reader: impl BufRead, mut writer: impl Write, policy: &Policy) -> io::Result<()> {
-    let mut state = State::default();
+fn run(
+    mut reader: impl BufRead,
+    mut writer: impl Write,
+    policy: &Policy,
+    mut state: State,
+) -> io::Result<()> {
     let mut bytes = Vec::new();
     loop {
         let (reply, close) = match read_frame(&mut reader, &mut bytes, policy.max_request_bytes)? {
@@ -636,12 +719,67 @@ fn run(mut reader: impl BufRead, mut writer: impl Write, policy: &Policy) -> io:
             } else if let Some(next) = update {
                 state.fixture = next;
             }
+            encoded.push(b'\n');
             writer.write_all(&encoded)?;
-            writer.write_all(b"\n")?;
             writer.flush()?;
         }
         if close {
             return Ok(());
+        }
+    }
+}
+
+#[cfg(windows)]
+fn live_stdio() -> io::Result<()> {
+    use std::sync::{Arc, Mutex};
+    // Serialize complete JSON lines; never hold the lock while awaiting consent.
+    struct Output(Arc<Mutex<io::Stdout>>);
+    impl Write for Output {
+        fn write(&mut self, line: &[u8]) -> io::Result<usize> {
+            self.write_all(line)?;
+            Ok(line.len())
+        }
+        fn write_all(&mut self, line: &[u8]) -> io::Result<()> {
+            let mut stream = self
+                .0
+                .lock()
+                .map_err(|_| io::Error::other("MCP output unavailable"))?;
+            stream.write_all(line)?;
+            stream.flush()
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let output = Arc::new(Mutex::new(io::stdout()));
+    let mut worker = Output(output.clone());
+    let live = windows_live::Live::start(move |response| {
+        let mut bytes = serde_json::to_vec(&response)?;
+        if bytes.len() >= Policy::default().max_response_bytes {
+            return Err(io::Error::other("MCP response too large"));
+        }
+        bytes.push(b'\n');
+        worker.write_all(&bytes)
+    });
+    run(
+        io::stdin().lock(),
+        Output(output),
+        &Policy::default(),
+        State {
+            live: Some(live),
+            ..State::default()
+        },
+    )
+}
+
+fn status(result: io::Result<()>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(_) => {
+            eprintln!("Janus MCP stream closed with an I/O error.");
+            ExitCode::FAILURE
         }
     }
 }
@@ -651,18 +789,18 @@ fn main() -> ExitCode {
     let policy = match (args.next(), args.next(), args.next()) {
         (None, None, None) => Ok(Policy::default()),
         (Some(flag), Some(path), None) if flag == "--policy" => Policy::load(Path::new(&path)),
+        #[cfg(windows)]
+        (Some(flag), None, None) if flag == "--live-windows" => return status(live_stdio()),
         _ => Err(()),
     };
     let Ok(policy) = policy else {
         eprintln!("Janus MCP policy is invalid or unavailable.");
         return ExitCode::FAILURE;
     };
-    match run(io::stdin().lock(), io::stdout().lock(), &policy) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
-        Err(_) => {
-            eprintln!("Janus MCP stream closed with an I/O error.");
-            ExitCode::FAILURE
-        }
-    }
+    status(run(
+        io::stdin().lock(),
+        io::stdout().lock(),
+        &policy,
+        State::default(),
+    ))
 }

@@ -25,3 +25,8 @@ tracing = "0.1"
 [dev-dependencies]
 parking_lot = "0.12"
 ciborium = "0.2.2"
+
+[target.'cfg(windows)'.dependencies]
+janus-core.workspace = true
+tokio = { version = "1", features = ["net", "io-util"] }
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }

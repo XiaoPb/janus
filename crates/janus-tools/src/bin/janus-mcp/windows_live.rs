@@ -1,0 +1,528 @@
+//! Windows-only explicitly enabled adapter for a locally paired chart.
+//! Its UI, proof and confirmation run off the MCP stdio request loop.
+use super::{Era, ok, tool_error, windows_prompt};
+use janus_core::mcp_bridge::{
+    ChartState, ChartTransport, Refusal, ReplyBody, Request, RequestBody, pairing::Client,
+    windows::connect_candidate,
+};
+use serde_json::{Map, Value, json};
+use std::{
+    ffi::OsStr,
+    fs::{File, OpenOptions},
+    future::Future,
+    io,
+    os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    },
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, SyncSender},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tokio::sync::Notify;
+use windows::Win32::{
+    Foundation::HANDLE,
+    Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_READ, GetFileInformationByHandle,
+    },
+};
+
+const ADAPTER_NAME: &str = "janus-mcp.exe";
+const DESKTOP_NAME: &str = "janus-ui.exe";
+const INVITATION_TIME: Duration = Duration::from_secs(60);
+const APPROVAL_TIME: Duration = Duration::from_secs(10);
+const CALL_TIME: Duration = Duration::from_secs(12);
+
+enum Name {
+    Summary,
+    Pause,
+}
+
+impl Name {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "chart_summary" => Some(Self::Summary),
+            "chart_pause" => Some(Self::Pause),
+            _ => None,
+        }
+    }
+
+    pub fn tools() -> Value {
+        json!([
+            {
+                "name":"chart_summary", "description":"Read the locally paired Janus chart summary.",
+                "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
+                "annotations":{"readOnlyHint":true,"openWorldHint":false}
+            },
+            {
+                "name":"chart_pause", "description":"Request local approval to pause the paired Janus chart display.",
+                "inputSchema":{"type":"object","properties":{"expectedRevision":{"type":"integer","minimum":0,"maximum":u64::MAX}},"required":["expectedRevision"],"additionalProperties":false},
+                "annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}
+            }
+        ])
+    }
+
+    fn input(self, args: &Map<String, Value>) -> Option<RequestBody> {
+        match self {
+            Self::Summary if args.is_empty() => Some(RequestBody::ChartSummary),
+            Self::Pause if args.len() == 1 => Some(RequestBody::ChartPause {
+                expected_revision: args.get("expectedRevision")?.as_u64()?,
+            }),
+            _ => None,
+        }
+    }
+}
+
+pub fn tools() -> Value {
+    Name::tools()
+}
+
+pub fn request(name: &str, args: &Map<String, Value>) -> Option<RequestBody> {
+    Name::parse(name)?.input(args)
+}
+
+#[derive(Clone, Copy)]
+pub enum Unavailable {
+    NotPaired,
+    Busy,
+}
+
+impl Unavailable {
+    pub fn response(self) -> Value {
+        match self {
+            Self::NotPaired => {
+                tool_error("notPaired", "Use the local Janus pairing windows.").response
+            }
+            Self::Busy => tool_error("busy", "Another live chart request is pending.").response,
+        }
+    }
+}
+
+fn chart(state: ChartState) -> Value {
+    let transport = match state.transport {
+        ChartTransport::Uart => "uart",
+        ChartTransport::Ble => "ble",
+        ChartTransport::Tcp => "tcp",
+    };
+    let data = json!({"transport":transport,"paused":state.paused,"revision":state.revision});
+    json!({"isError":false,"structuredContent":data,"content":[{"type":"text","text":data.to_string()}]})
+}
+
+fn output(body: ReplyBody) -> Value {
+    match body {
+        ReplyBody::ChartSummary(state) | ReplyBody::ChartPaused(state) => chart(state),
+        ReplyBody::Refused(reason) => {
+            match reason {
+                Refusal::Unauthorized => {
+                    tool_error("unauthorized", "Janus did not authorize this operation.")
+                }
+                Refusal::Stale => tool_error("stale", "The Janus chart state changed."),
+                Refusal::Cancelled => {
+                    tool_error("cancelled", "Janus did not approve this request.")
+                }
+                Refusal::Busy => tool_error("busy", "Another live chart request is pending."),
+            }
+            .response
+        }
+    }
+}
+
+struct Job {
+    request: RequestBody,
+    id: Value,
+    era: Era,
+    cancel: Arc<Notify>,
+}
+
+struct Active {
+    id: Value,
+    cancel: Arc<Notify>,
+}
+
+async fn cancellable<T>(signal: &Notify, future: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = signal.notified() => None,
+        answer = future => Some(answer),
+    }
+}
+
+pub struct Live {
+    sender: SyncSender<Job>,
+    ready: Arc<AtomicBool>,
+    active: Arc<Mutex<Option<Active>>>,
+    closed: Arc<AtomicBool>,
+}
+
+impl Live {
+    pub fn start(mut emit: impl FnMut(Value) -> io::Result<()> + Send + 'static) -> Self {
+        let (sender, receiver) = mpsc::sync_channel::<Job>(1);
+        let ready = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(Mutex::new(None::<Active>));
+        let closed = Arc::new(AtomicBool::new(false));
+        let worker_closed = Arc::clone(&closed);
+        let worker_ready = Arc::clone(&ready);
+        let worker_active = Arc::clone(&active);
+        // No output from setup or native dialogs. A failure is simply unpaired.
+        let _ = thread::Builder::new()
+            .name("janus-mcp-live".into())
+            .spawn(move || {
+                let mut run = || -> Option<()> {
+                    let desktop = expected_desktop().ok()?;
+                    let deadline = Instant::now() + INVITATION_TIME;
+                    let invite = windows_prompt::invitation(deadline)?;
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .ok()?;
+                    let mut client = Client::from_direct_invitation(invite, Instant::now()).ok()?;
+                    let pending = runtime
+                        .block_on(async {
+                            connect_candidate(&mut client, deadline)
+                                .await?
+                                .prove(client, deadline)
+                                .await
+                        })
+                        .ok()?;
+                    let mut pending = pending;
+                    let observed = pending.peer_image_path().ok()?;
+                    desktop.check(&observed).ok()?;
+                    let confirm = deadline.min(Instant::now() + APPROVAL_TIME);
+                    if !windows_prompt::confirm(confirm) {
+                        return None;
+                    }
+                    desktop.check(&pending.peer_image_path().ok()?).ok()?;
+                    let mut channel = runtime.block_on(pending.confirm_locally(confirm)).ok()?;
+                    if worker_closed.load(Ordering::Acquire) {
+                        return None;
+                    }
+                    worker_ready.store(true, Ordering::Release);
+                    let mut sequence = 0u32;
+                    while let Ok(job) = receiver.recv() {
+                        if worker_closed.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let Some(id) = sequence.checked_add(1) else {
+                            break;
+                        };
+                        sequence = id;
+                        let response = runtime.block_on(cancellable(
+                            &job.cancel,
+                            channel.round_trip(
+                                Request {
+                                    id,
+                                    body: job.request,
+                                },
+                                Instant::now() + CALL_TIME,
+                            ),
+                        ));
+                        // Retire this exact in-flight ID before writing any completed response.
+                        // A cancellation accepted under this lock must suppress the reply.
+                        let Ok(mut pending) = worker_active.lock() else {
+                            break;
+                        };
+                        pending.take();
+                        if worker_closed.load(Ordering::Acquire)
+                            || !worker_ready.load(Ordering::Acquire)
+                            || response.is_none()
+                        {
+                            break;
+                        }
+                        let (result, terminal) = match response.unwrap() {
+                            Ok(body) => (output(body), false),
+                            Err(_) => {
+                                worker_ready.store(false, Ordering::Release);
+                                (
+                                    tool_error("connectionLost", "No confirmed reply from Janus.")
+                                        .response,
+                                    true,
+                                )
+                            }
+                        };
+                        drop(pending);
+                        let sent = emit(ok(job.id, result, job.era));
+                        if terminal || sent.is_err() {
+                            break;
+                        }
+                    }
+                    Some(())
+                };
+                let _ = run();
+                worker_ready.store(false, Ordering::Release);
+                if let Ok(mut pending) = worker_active.lock() {
+                    pending.take();
+                }
+            });
+        Self {
+            sender,
+            ready,
+            active,
+            closed,
+        }
+    }
+
+    pub fn enqueue(&self, request: RequestBody, id: Value, era: Era) -> Result<(), Unavailable> {
+        let mut active = self.active.lock().map_err(|_| Unavailable::NotPaired)?;
+        if self.closed.load(Ordering::Acquire) || !self.ready.load(Ordering::Acquire) {
+            return Err(Unavailable::NotPaired);
+        }
+        if active.is_some() {
+            return Err(Unavailable::Busy);
+        }
+        let cancel = Arc::new(Notify::new());
+        *active = Some(Active {
+            id: id.clone(),
+            cancel: Arc::clone(&cancel),
+        });
+        if self
+            .sender
+            .try_send(Job {
+                request,
+                id,
+                era,
+                cancel,
+            })
+            .is_err()
+        {
+            active.take();
+            return Err(Unavailable::NotPaired);
+        }
+        Ok(())
+    }
+
+    /// Matching pending cancellation retires the complete relay. A cancellation
+    /// arriving after retirement cannot undo an action already committed in Janus.
+    pub fn cancel(&self, id: &Value) {
+        self.cancel_matching(Some(id));
+    }
+
+    fn cancel_matching(&self, id: Option<&Value>) {
+        if let Ok(active) = self.active.lock()
+            && let Some(active) = active.as_ref()
+            && id.is_none_or(|id| *id == active.id)
+        {
+            self.ready.store(false, Ordering::Release);
+            active.cancel.notify_one();
+        }
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        self.ready.store(false, Ordering::Release);
+        self.cancel_matching(None);
+    }
+}
+
+fn not_trusted() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "Unverified Janus installation",
+    )
+}
+
+fn require_normal_components(path: &Path) -> io::Result<()> {
+    if !path.is_absolute() || path.as_os_str().as_encoded_bytes().starts_with(b"\\\\") {
+        return Err(not_trusted());
+    }
+    for prefix in path.ancestors() {
+        if prefix.parent().is_none() {
+            continue;
+        }
+        let info = prefix.symlink_metadata()?;
+        if info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err(not_trusted());
+        }
+    }
+    Ok(())
+}
+
+struct Desktop {
+    raw: PathBuf,
+    canonical: PathBuf,
+    hold: File,
+}
+
+impl Desktop {
+    fn check(&self, path: &Path) -> io::Result<()> {
+        require_normal_components(path)?;
+        // Require a matching path and continue holding the exact opened sibling
+        // without write/delete sharing throughout pairing and all operations.
+        if path.canonicalize()? != self.canonical || self.raw.canonicalize()? != self.canonical {
+            return Err(not_trusted());
+        }
+        let observed = open_image(path)?;
+        if file_identity(&observed)? != file_identity(&self.hold)? {
+            return Err(not_trusted());
+        }
+        Ok(())
+    }
+}
+
+fn file_identity(file: &File) -> io::Result<(u32, u32, u32)> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the borrowed file handle and writable result remain alive.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(|_| not_trusted())?;
+    if info.nFileIndexHigh == 0 && info.nFileIndexLow == 0 {
+        return Err(not_trusted());
+    }
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
+}
+
+fn open_image(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(not_trusted());
+    }
+    Ok(file)
+}
+
+fn expected_desktop() -> io::Result<Desktop> {
+    let adapter = std::env::current_exe()?;
+    require_normal_components(&adapter)?;
+    if adapter.file_name() != Some(OsStr::new(ADAPTER_NAME)) {
+        return Err(not_trusted());
+    }
+    let raw = adapter.with_file_name(DESKTOP_NAME);
+    require_normal_components(&raw)?;
+    let hold = open_image(&raw)?;
+    let canonical = raw.canonicalize()?;
+    Ok(Desktop {
+        raw,
+        canonical,
+        hold,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn waiting() -> (Live, mpsc::Receiver<Job>) {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        (
+            Live {
+                sender,
+                ready: Arc::new(AtomicBool::new(true)),
+                active: Arc::new(Mutex::new(None)),
+                closed: Arc::new(AtomicBool::new(false)),
+            },
+            receiver,
+        )
+    }
+
+    fn time_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn wrong_identifier_keeps_one_request_live_exact_cancel_retires_it() {
+        let (live, receiver) = waiting();
+        assert!(
+            live.enqueue(
+                RequestBody::ChartPause {
+                    expected_revision: 7
+                },
+                json!(11),
+                Era::Modern
+            )
+            .is_ok()
+        );
+        let job = receiver.recv().unwrap();
+        live.cancel(&json!("11"));
+        live.cancel(&json!(12));
+        assert!(matches!(
+            live.enqueue(RequestBody::ChartSummary, json!(12), Era::Modern),
+            Err(Unavailable::Busy)
+        ));
+        let runtime = time_runtime();
+        assert_eq!(
+            runtime.block_on(cancellable(&job.cancel, std::future::ready(7))),
+            Some(7)
+        );
+        live.cancel(&json!(11));
+        assert!(matches!(
+            live.enqueue(RequestBody::ChartSummary, json!(12), Era::Modern),
+            Err(Unavailable::NotPaired)
+        ));
+
+        struct MarkDrop(Arc<AtomicBool>);
+        impl Drop for MarkDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let marker = MarkDrop(dropped.clone());
+        assert_eq!(
+            runtime.block_on(cancellable(&job.cancel, async move {
+                let _owner = marker;
+                7
+            })),
+            None
+        );
+        assert!(dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn stdin_eof_style_drop_signals_active_job_and_closes_admission() {
+        let (live, receiver) = waiting();
+        assert!(
+            live.enqueue(RequestBody::ChartSummary, json!(3), Era::Modern)
+                .is_ok()
+        );
+        let job = receiver.recv().unwrap();
+        assert!(live.ready.load(Ordering::Acquire));
+        let ready = live.ready.clone();
+        drop(live);
+        assert!(!ready.load(Ordering::Acquire));
+        assert_eq!(
+            time_runtime().block_on(cancellable(&job.cancel, std::future::ready(7))),
+            None
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
+    #[test]
+    fn exact_sibling_comparison_checks_file_identity() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let raw = root.path().join(DESKTOP_NAME);
+        std::fs::write(&raw, b"expected file fixture")?;
+        let desktop = Desktop {
+            canonical: raw.canonicalize()?,
+            hold: open_image(&raw)?,
+            raw,
+        };
+        assert!(desktop.check(&desktop.raw).is_ok());
+        let other = root.path().join("other");
+        std::fs::create_dir(&other)?;
+        let other = other.join(DESKTOP_NAME);
+        std::fs::write(&other, b"other fixture with same executable basename")?;
+        assert_eq!(
+            desktop.check(&other).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        Ok(())
+    }
+}

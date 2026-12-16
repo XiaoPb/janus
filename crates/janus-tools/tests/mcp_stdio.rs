@@ -318,3 +318,66 @@ fn explicit_null_legacy_initialized_does_not_activate_the_adapter() {
     assert_eq!(replies[1]["error"]["code"], -32602);
     assert_eq!(replies[2]["result"]["tools"].as_array().unwrap().len(), 2);
 }
+
+#[cfg(windows)]
+#[test]
+fn explicit_live_mode_has_only_static_tools_and_unpaired_denial() {
+    let root = tempfile::tempdir().unwrap();
+    let isolated = root.path().join("janus-mcp.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_janus-mcp"), &isolated).unwrap();
+    let mut child = Command::new(isolated)
+        .arg("--live-windows")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for request in [
+        modern(1, "tools/list", json!({})),
+        modern(
+            2,
+            "tools/call",
+            json!({"name":"chart_summary","arguments":{}}),
+        ),
+        modern(
+            3,
+            "tools/call",
+            json!({"name":"chart_pause","arguments":{"expectedRevision":0}}),
+        ),
+        modern(
+            4,
+            "tools/call",
+            json!({"name":"demo_inspect","arguments":{}}),
+        ),
+        modern(
+            5,
+            "tools/call",
+            json!({"name":"chart_pause","arguments":{"expectedRevision":1,"target":"COM9"}}),
+        ),
+    ] {
+        writeln!(input, "{request}").unwrap();
+    }
+    drop(input);
+    let replies = read_child(child);
+    assert_eq!(
+        replies[0]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["chart_summary", "chart_pause"]
+    );
+    for id in [1, 2] {
+        assert_eq!(replies[id]["result"]["isError"], true);
+        assert_eq!(
+            replies[id]["result"]["structuredContent"]["code"],
+            "notPaired"
+        );
+        assert!(replies[id]["result"]["structuredContent"]["revision"].is_null());
+    }
+    for id in [3, 4] {
+        assert_eq!(replies[id]["error"]["code"], -32602);
+    }
+}
