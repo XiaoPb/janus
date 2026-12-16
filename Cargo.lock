@@ -3949,6 +3949,7 @@ dependencies = [
 name = "janus-core"
 version = "0.1.0"
 dependencies = [
+ "jiff 0.2.46",
  "thiserror 2.0.21",
 ]
 
@@ -4043,6 +4044,7 @@ dependencies = [
  "hyper-util",
  "image",
  "janus-automation-lua",
+ "janus-core",
  "janus-services",
  "jiff 0.2.46",
  "png",

@@ -12,6 +12,7 @@ windows-mica-alt = []
 
 [dependencies]
 janus-automation-lua = { path = "../janus-automation-lua" }
+janus-core.workspace = true
 janus-services = { workspace = true, features = ["ble-native"] }
 gpui-kit.workspace = true
 encoding_rs = "0.8"

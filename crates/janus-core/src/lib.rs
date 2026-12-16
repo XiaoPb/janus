@@ -3,6 +3,7 @@ use std::time::Instant;
 use thiserror::Error;
 
 mod source;
+pub mod time;
 pub use source::{LiveSource, PlotSource, SessionKey};
 
 pub type DeviceId = u64;
