@@ -13,6 +13,9 @@ use janus_transports::{
     session::{Capabilities, Control, Event, RequestId, SendRequest, Session, Transport as _},
 };
 
+#[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
+use janus_transports::session::{IdleCloseOutcome, IdleCloseWitness};
+
 const EVENT_BUDGET: usize = 32;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -193,6 +196,31 @@ impl SessionManager {
             false
         }
     }
+    #[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
+    pub(crate) fn idle_close_witness(&self, key: SessionKey) -> Option<IdleCloseWitness> {
+        let handle = self
+            .devices
+            .get(&key.session_id)
+            .filter(|handle| handle.key == key)?;
+        handle.session.idle_close_witness()
+    }
+
+    #[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
+    pub(crate) fn request_idle_close(
+        &self,
+        key: SessionKey,
+        witness: IdleCloseWitness,
+    ) -> IdleCloseOutcome {
+        let Some(handle) = self
+            .devices
+            .get(&key.session_id)
+            .filter(|handle| handle.key == key)
+        else {
+            return IdleCloseOutcome::Stale;
+        };
+        handle.session.close_if_idle(witness)
+    }
+
     /// Request shutdown. Continue draining until Disconnected removes the handle.
     pub fn disconnect(&mut self, id: DeviceId) -> Result<(), Error> {
         let h = self.devices.get(&id).ok_or(Error::DeviceNotFound(id))?;

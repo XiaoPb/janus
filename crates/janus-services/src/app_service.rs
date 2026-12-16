@@ -36,6 +36,10 @@ mod binding;
 mod commands;
 #[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
 mod mcp_recording;
+#[cfg(any(test, all(windows, feature = "mcp-local-dev")))]
+mod mcp_uart_close;
+#[cfg(all(windows, feature = "mcp-local-dev"))]
+pub use mcp_uart_close::{McpUartCloseConsent, McpUartCloseRefusal};
 pub use commands::{CommandPreview, ProtocolCommand};
 #[cfg(all(windows, feature = "mcp-local-dev"))]
 pub use mcp_recording::{
