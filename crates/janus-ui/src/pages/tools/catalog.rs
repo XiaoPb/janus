@@ -531,7 +531,7 @@ pub(super) fn directory(
 const DEVICE_GATEWAY: usize = CATALOG.len();
 fn directory_order(device: bool, hardware: bool) -> &'static [usize] {
     if hardware {
-        &[7, 12, 10, 0, 1, 2, 3, 4]
+        &[7, 12, 10, 8, 0, 1, 2, 3, 4]
     } else if device {
         &[7, 10, 8, 9, 5, 11, 6]
     } else {
@@ -554,6 +554,7 @@ mod layout_tests {
                 "smp-ota",
                 "automation",
                 "goodix-ota",
+                "factory",
                 "hex",
                 "crc",
                 "rate",
@@ -584,6 +585,7 @@ mod layout_tests {
                 "smp-ota",
                 "automation",
                 "goodix-ota",
+                "factory",
                 "hex",
                 "crc",
                 "rate",
@@ -644,7 +646,12 @@ mod layout_tests {
     }
     #[test]
     fn device_demos_are_only_available_in_mock_mode() {
-        assert_eq!(directory_order(false, true), &[7, 12, 10, 0, 1, 2, 3, 4]);
+        assert_eq!(directory_order(false, true), &[7, 12, 10, 8, 0, 1, 2, 3, 4]);
+        assert!(
+            !directory_order(false, true)
+                .iter()
+                .any(|i| [6, 9, 11].contains(i))
+        );
         assert_eq!(directory_order(true, true), directory_order(false, true));
         assert!(directory_order(false, false).contains(&super::CATALOG.len()));
         assert!(directory_order(true, false).contains(&7));

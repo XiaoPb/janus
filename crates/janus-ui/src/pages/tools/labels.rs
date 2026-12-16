@@ -26,6 +26,7 @@ pub(super) fn label(en: bool, key: &'static str) -> &'static str {
         "固件升级" => "Firmware update",
         "模拟预检 · 未接入" => "Preflight simulation · No device access",
         "产测" => "Factory test",
+        "GH3220 离线产测" => "GH3220 Offline Factory Test",
         "分项结果示例 · 未接入" => "Sample test results · No device access",
         "回环测试" => "Loopback",
         "RTT 与丢包示例 · 未接入" => "Sample RTT and loss · No device access",
@@ -219,7 +220,10 @@ mod tests {
         for (tool, name, description) in CATALOG {
             assert!(!name.is_empty() && !label(true, name).is_empty());
             assert_ne!(label(true, name), name);
-            if tool == super::super::Tool::Automation {
+            if matches!(
+                tool,
+                super::super::Tool::Automation | super::super::Tool::Factory
+            ) {
                 assert!(description.is_empty());
             } else {
                 assert_ne!(label(true, description), description);

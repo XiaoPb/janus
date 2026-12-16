@@ -3,6 +3,7 @@ mod automation;
 mod baud;
 const RESULT_TEXT: f32 = 15.;
 mod catalog;
+mod factory;
 mod jobs;
 mod labels;
 mod local;
@@ -60,7 +61,7 @@ const CATALOG: [(Tool, &str, &str); 13] = [
     (Record, "记录与回放", "会话记录入口 · 只读虚拟源"),
     (Queue, "任务队列", "模拟进度、日志与安全取消"),
     (Ota, "SMP / MCUmgr 升级", "SMP 固件包"),
-    (Factory, "产测", "分项结果示例 · 未接入"),
+    (Factory, "GH3220 离线产测", ""),
     (Loopback, "回环测试", "RTT 与丢包示例 · 未接入"),
     (Goodix, "Goodix 升级", "Goodix 双区固件"),
     (Batch, "批量命令", "有限循环预览 · 未接入"),
@@ -99,6 +100,7 @@ pub struct Toolbox {
     tick: Option<Task<()>>,
     jobs: MockJobs,
     ota: ota::Pages,
+    factory: factory::Workspace,
     automation: Option<automation::Workspace>,
     automation_boot_root: Option<std::path::PathBuf>,
     automation_drafts: std::collections::HashMap<Option<std::path::PathBuf>, automation::Workspace>,
@@ -213,6 +215,9 @@ impl Toolbox {
             return;
         };
         let closed = self.open_tabs.remove(index);
+        if closed == Factory {
+            self.factory.close();
+        }
         if self.active == closed {
             let next = self
                 .open_tabs
@@ -255,7 +260,7 @@ impl Toolbox {
             || (!mock
                 && !matches!(
                     self.active,
-                    Hex | Crc | Rate | Timer | Codec | Record | Ota | Goodix | Automation
+                    Hex | Crc | Rate | Timer | Codec | Record | Ota | Goodix | Automation | Factory
                 ))
         {
             return if en {
@@ -263,6 +268,9 @@ impl Toolbox {
             } else {
                 "本地工具".into()
             };
+        }
+        if self.active == Factory {
+            return self.factory.status(en);
         }
         let name = CATALOG
             .iter()
@@ -318,6 +326,9 @@ impl Toolbox {
             return false;
         };
         self.open(tool, 0, window, cx);
+        if tool == Factory {
+            self.factory.use_bundled();
+        }
         true
     }
 
@@ -558,7 +569,7 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
         || (hardware
             && !matches!(
                 tb.active,
-                Hex | Crc | Rate | Timer | Codec | Record | Ota | Goodix | Automation
+                Hex | Crc | Rate | Timer | Codec | Record | Ota | Goodix | Automation | Factory
             ))
     {
         return catalog::directory(
@@ -774,13 +785,13 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
                 }
             }
         }
-        Factory | Loopback => {
-            body = if tb.active == Factory {
-                measurements::factory(t, en)
-            } else {
-                measurements::loopback(t, en)
-            }
-            .child(simulation_controls(en, tb, t, cx));
+        Factory => {
+            return page
+                .child(factory::view(&tb.factory, area, *t, en, cx))
+                .into_any_element();
+        }
+        Loopback => {
+            body = measurements::loopback(t, en).child(simulation_controls(en, tb, t, cx));
         }
         Batch => {
             body = measurements::batch(t, en).child(simulation_controls(en, tb, t, cx));

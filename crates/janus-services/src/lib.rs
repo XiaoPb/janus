@@ -5,11 +5,13 @@
 mod app_service;
 pub mod automation;
 pub use janus_tools::automation as automation_plans;
+pub use janus_tools::factory;
 #[cfg(feature = "ble-native")]
 mod ble_scan;
 mod device_manager;
 mod event_bus;
 mod facade;
+pub mod factory_files;
 pub mod mqtt;
 mod plot_pipeline;
 mod settings;

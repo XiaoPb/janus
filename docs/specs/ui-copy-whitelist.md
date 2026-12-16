@@ -35,3 +35,12 @@
 
 
 - TCP / RFC 2217 启动监听失败：底部状态栏保留具体原因，右下角应用内 Toast 显示「TCP 监听失败」或「RFC 2217 监听失败」及同一原因（含对应英文）。仅允许监听地址无效、端口必须为 0–65535、地址和端口已被占用、本机没有此地址、系统拒绝监听、达到监听器上限、串口参数无效、串口被 Janus 另一连接或桥接使用、串口不可用、串口扫描失败或无法启动监听器。不显示系统原始错误、堆栈或路径。通知五秒后关闭，不改变输入焦点；不是系统通知。
+
+
+## GH3220 离线产测
+
+- GH3220 离线产测 / GH3220 Offline Factory Test；合成演练 / Synthetic Rehearsal；导入计划 / Plan JSON；导入夹具 / Fixture JSON；内置合成夹具 / Built-in Synthetic Fixture；运行 / Run；取消 / Cancel；确认环境切换 / Confirm Environment Change。
+- 准备 / Prepare；芯片初始化 / Chip Init；芯片标识 / Chip UID；底噪 / Base Noise；PPG Noise；LPCTR；LPLCTR；环境切换 / Environment Change；结束 / Cleanup。
+- PASS、FAIL、ERROR、CANCEL；完成 / Done；运行中 / Running；等待环境确认 / Awaiting environment confirmation；超时 / Timeout；缺少读数 / Missing Reading；通道数不匹配 / Channel Count Mismatch；夹具断线 / Fixture Disconnected。
+- 请选择 JSON 文件 / Choose a JSON file；无效的产测输入 / Invalid factory input；文件超过 128 KiB / File exceeds 128 KiB；无法读取文件 / Unable to read file；计划与夹具不匹配 / Plan and fixture do not match。
+- 动态数据仅限输入的文件名、步骤判定及合成通道数值（`通道序号: 原始值`）。

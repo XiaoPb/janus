@@ -180,6 +180,14 @@ fn decode<T: serde::de::DeserializeOwned>(json: &[u8]) -> Result<T, InputError> 
 }
 
 impl Plan {
+    /// Canonical order for the offline UI preview, including local cleanup.
+    pub fn preview_steps(&self) -> Vec<Step> {
+        let items: Vec<_> = self.measurements.iter().map(|m| m.item).collect();
+        let mut steps = fixture_steps(&items);
+        steps.push(Step::Cleanup);
+        steps
+    }
+
     pub fn parse_json(json: &[u8]) -> Result<Self, InputError> {
         let plan: Self = decode(json)?;
         plan.validate()?;
