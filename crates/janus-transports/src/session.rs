@@ -100,6 +100,8 @@ pub enum Control {
     Subscribe(String),
     /// MQTT filter with an explicit requested QoS. QoS 1/2 require Clean Session.
     MqttSubscribe(String, crate::mqtt::MqttQos),
+    /// Advanced SUBSCRIBE options; never accepted on a 3.1.1 connection.
+    Mqtt5Subscribe(String, crate::mqtt::Mqtt5SubscribeOptions),
     /// MQTT publication. QoS 1/2 complete on PUBACK/PUBCOMP, require Clean Session,
     /// and are never replayed automatically after disconnect.
     MqttPublish(SendRequest, crate::mqtt::MqttQos),
@@ -114,6 +116,11 @@ pub(crate) enum Command {
         RequestId,
         crate::mqtt::MqttTopicFilter,
         crate::mqtt::MqttQos,
+    ),
+    Mqtt5Subscribe(
+        RequestId,
+        crate::mqtt::MqttTopicFilter,
+        crate::mqtt::Mqtt5SubscribeOptions,
     ),
     MqttPublish(RequestId, SendRequest, crate::mqtt::MqttQos),
     Unsubscribe(RequestId, crate::mqtt::MqttTopicFilter),
@@ -331,6 +338,7 @@ pub struct Session {
     #[cfg(feature = "ble-native")]
     pub(crate) gatt: Option<crate::ble::SharedCatalog>,
     capabilities: Capabilities,
+    mqtt5: bool,
     driver: Arc<Mutex<Driver>>,
     output: Output,
     events: Option<Receiver<Event>>,
@@ -367,6 +375,11 @@ impl Session {
         false
     }
 
+    pub(crate) fn with_mqtt5(mut self, enabled: bool) -> Self {
+        self.mqtt5 = enabled;
+        self
+    }
+
     pub(crate) fn new(
         capabilities: Capabilities,
         driver: impl FnMut(Receiver<Command>, Output) -> Result<()> + Send + 'static,
@@ -382,6 +395,7 @@ impl Session {
             #[cfg(feature = "ble-native")]
             gatt: None,
             capabilities,
+            mqtt5: false,
             driver: Arc::new(Mutex::new(Box::new(driver))),
             events: Some(rx),
             commands: None,
@@ -520,6 +534,14 @@ impl Transport for Session {
                 let filter = crate::mqtt::MqttTopicFilter::parse(topic)
                     .map_err(|e| TransportError::InvalidConfiguration(e.to_string()))?;
                 self.submit(Operation::Control, |id| Command::Subscribe(id, filter, qos))
+            }
+            Control::Mqtt5Subscribe(topic, options) if self.mqtt5 => {
+                let filter = crate::mqtt::MqttTopicFilter::parse(topic)
+                    .and_then(|filter| options.validate_filter(&filter).map(|()| filter))
+                    .map_err(|e| TransportError::InvalidConfiguration(e.to_string()))?;
+                self.submit(Operation::Control, |id| {
+                    Command::Mqtt5Subscribe(id, filter, options)
+                })
             }
             Control::MqttPublish(request, qos) if self.capabilities.topics => {
                 if qos == crate::mqtt::MqttQos::AtMostOnce {

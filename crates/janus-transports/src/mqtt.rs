@@ -1,12 +1,13 @@
-//! MQTT 3.1.1 over TCP or native TLS via [`tls_session`]. Use [`session`] for push I/O or [`Mqtt311Client`] on a blocking worker.
+//! MQTT clients over explicit TCP or verified TLS. The legacy and blocking APIs are 3.1.1.
 //! Legacy constructors use clean sessions without keepalive or authentication; typed live options can opt in.
 //! Live subscriptions accept topic filters; publications use concrete topics.
-//! The default API uses QoS 0; explicit QoS 1/2 controls require Clean Session and do not replay.
+//! The default API uses QoS 0. MQTT 3.1.1 recovery is opt-in and remains in process.
 //! Will QoS is independently configurable.
-//! No automatic retries. Explicit reconnect drops pending messages and subscriptions.
+//! MQTT 5 constructors explicitly select Clean Start with zero session expiry; no downgrade, replay,
+//! topic aliases, enhanced authentication, or broker redirection. This does not change legacy defaults.
 //! Maximum Remaining Length: 1 MiB; the blocking client buffers up to eight messages before SUBACK.
 //! Wire rules: <https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html>
-//! A successful publish means written to TCP, not acknowledged by the broker.
+//! A QoS 0 publish reports local flush; QoS 1/2 completion requires the final broker acknowledgement.
 use std::{
     collections::VecDeque,
     io::{self, Error, ErrorKind, Read, Write},
@@ -19,13 +20,16 @@ mod live;
 use lease::ClientIdLease;
 mod qos;
 pub use live::{
-    session, tcp_session, tcp_session_with_options, tls_session, tls_session_with_options,
+    session, tcp_session, tcp_session_v5, tcp_session_with_options, tls_session, tls_session_v5,
+    tls_session_with_options,
 };
 pub use qos::MqttQos;
 mod options;
+mod v5;
 pub use options::{
     CleartextCredentials, Mqtt311Options, MqttConnAck, MqttReady, MqttWill, MqttWillQos,
 };
+pub use v5::{Mqtt5RetainHandling, Mqtt5SubscribeOptions};
 
 fn packet(header: u8, body: &[u8]) -> Vec<u8> {
     let mut p = vec![header];

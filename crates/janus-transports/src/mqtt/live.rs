@@ -1,6 +1,7 @@
 //! Both TCP and TLS use the same MQTT state machine. The session worker
 //! is the only writer. A partially read packet survives intervening commands.
 use super::qos::{Inflight, Kind, MqttQos, Pending, Progress, ReplyKind};
+use super::v5;
 use super::{
     ClientIdLease, INPUT, INVALID, LIMIT, Mqtt311Options, MqttConnAck, MqttReady, valid_topic,
 };
@@ -45,6 +46,7 @@ pub fn session(addr: SocketAddr, id: &str, limit: Duration) -> Session {
         Mqtt311Options::legacy(id.into()),
         limit,
         MqttReady::default(),
+        false,
     )
 }
 
@@ -55,6 +57,7 @@ pub fn tcp_session(host: &str, port: u16, id: &str, limit: Duration) -> Session 
         Mqtt311Options::legacy(id.into()),
         limit,
         MqttReady::default(),
+        false,
     )
 }
 
@@ -69,6 +72,7 @@ pub fn tls_session(host: &str, port: u16, id: &str, ca: &Path, limit: Duration) 
         Mqtt311Options::legacy(id.into()),
         limit,
         MqttReady::default(),
+        false,
     )
 }
 
@@ -107,8 +111,55 @@ fn configured(
     validate_timeout(limit)?;
     options.connect(matches!(endpoint, Endpoint::Tls { .. }))?;
     let ready = MqttReady::default();
-    Ok((build(endpoint, options, limit, ready.clone()), ready))
+    Ok((build(endpoint, options, limit, ready.clone(), false), ready))
 }
+/// Explicit MQTT 5 over TCP. This first slice supports Clean Start and no session persistence.
+pub fn tcp_session_v5(
+    host: &str,
+    port: u16,
+    options: Mqtt311Options,
+    limit: Duration,
+) -> io::Result<(Session, MqttReady)> {
+    configured_v5(Endpoint::Host(host.into(), port), options, limit)
+}
+
+/// Explicit MQTT 5 over TLS using the selected certificate roots, with no downgrade.
+pub fn tls_session_v5(
+    host: &str,
+    port: u16,
+    ca: &Path,
+    options: Mqtt311Options,
+    limit: Duration,
+) -> io::Result<(Session, MqttReady)> {
+    configured_v5(
+        Endpoint::Tls {
+            host: host.into(),
+            port,
+            ca: ca.into(),
+        },
+        options,
+        limit,
+    )
+}
+
+fn configured_v5(
+    endpoint: Endpoint,
+    options: Mqtt311Options,
+    limit: Duration,
+) -> io::Result<(Session, MqttReady)> {
+    validate_timeout(limit)?;
+    let hello = options.connect(matches!(endpoint, Endpoint::Tls { .. }))?;
+    if !hello.clean_session || options.recover_in_process() {
+        return Err(io::Error::new(
+            INPUT,
+            "MQTT 5 currently requires Clean Start and no recovery",
+        ));
+    }
+    v5::encode(Packet::Connect(hello), LIMIT as u32)?;
+    let ready = MqttReady::default();
+    Ok((build(endpoint, options, limit, ready.clone(), true), ready))
+}
+
 fn validate_timeout(limit: Duration) -> io::Result<()> {
     if limit.is_zero() || limit > Duration::from_secs(300) {
         return Err(io::Error::new(INPUT, "invalid MQTT timeout"));
@@ -120,6 +171,7 @@ fn build(
     options: Mqtt311Options,
     limit: Duration,
     ready: MqttReady,
+    mqtt5: bool,
 ) -> Session {
     Session::new(
         Capabilities {
@@ -141,12 +193,24 @@ fn build(
                     .build()?;
                 let target = Target::new(&endpoint)?;
                 rt.block_on(run_session(
-                    &target, hello, limit, &commands, &out, &ready, recovery,
+                    &target,
+                    hello,
+                    Cycle {
+                        limit,
+                        commands: &commands,
+                        out: &out,
+                        ready: &ready,
+                        recover: recovery,
+                        mqtt5,
+                        acknowledged: false,
+                        flights: Inflight::default(),
+                    },
                 ))
             };
             run().map_err(transport_error)
         },
     )
+    .with_mqtt5(mqtt5)
 }
 
 trait WireIo: AsyncRead + AsyncWrite + Unpin {}
@@ -218,6 +282,7 @@ struct Cycle<'a> {
     out: &'a Output,
     ready: &'a MqttReady,
     recover: bool,
+    mqtt5: bool,
     acknowledged: bool,
     flights: Inflight,
 }
@@ -236,25 +301,24 @@ async fn stop_requested(out: &Output) {
     }
 }
 
-async fn run_session(
-    target: &Target<'_>,
-    hello: Connect,
-    limit: Duration,
-    commands: &flume::Receiver<Command>,
-    out: &Output,
-    ready: &MqttReady,
-    recover: bool,
-) -> io::Result<()> {
-    let mut cycle = Cycle {
-        limit,
-        commands,
-        out,
-        ready,
-        recover,
-        acknowledged: false,
-        flights: Inflight::default(),
+async fn run_session(target: &Target<'_>, hello: Connect, mut cycle: Cycle<'_>) -> io::Result<()> {
+    let (limit, commands, out, ready, recover) = (
+        cycle.limit,
+        cycle.commands,
+        cycle.out,
+        cycle.ready,
+        cycle.recover,
+    );
+    let dial = target.connect(limit, None);
+    let (stream, peer) = if cycle.mqtt5 {
+        tokio::select! {
+            biased;
+            _ = stop_requested(out) => return Ok(()),
+            result = dial => result?,
+        }
+    } else {
+        dial.await?
     };
-    let (stream, peer) = target.connect(limit, None).await?;
     let result = exchange(stream, hello.clone(), &mut cycle, None).await;
     let Err(error) = result else { return result };
     if !recover || !cycle.acknowledged || !retryable(&error) || out.is_closing() {
@@ -276,6 +340,7 @@ async fn run_session(
                 out.sent(id, request, Err(failure))
             }
             Command::Subscribe(id, ..)
+            | Command::Mqtt5Subscribe(id, ..)
             | Command::Unsubscribe(id, ..)
             | Command::ConfigureSerial(id, _) => out.completed(id, Err(failure)),
             Command::Close => return Ok(()),
@@ -337,7 +402,11 @@ async fn bounded<T>(limit: Duration, future: impl Future<Output = io::Result<T>>
         .map_err(|_| io::Error::from(ErrorKind::TimedOut))?
 }
 
-async fn frame(reader: &mut (impl AsyncRead + Unpin), limit: Duration) -> io::Result<Packet> {
+async fn frame(
+    reader: &mut (impl AsyncRead + Unpin),
+    limit: Duration,
+    mqtt5: bool,
+) -> io::Result<v5::Incoming> {
     // Idle connections wait for a first byte without an artificial timeout.
     let header = reader.read_u8().await?;
     bounded(limit, async {
@@ -352,30 +421,44 @@ async fn frame(reader: &mut (impl AsyncRead + Unpin), limit: Duration) -> io::Re
                 return Err(INVALID.into());
             }
             if byte < 128 {
-                let valid = match header {
-                    0x20 => size == 2,
-                    0x40 | 0x50 | 0x62 | 0x70 | 0xb0 => size == 2,
-                    0x90 => size == 3,
-                    0xd0 => size == 0,
-                    0x30..=0x3f => {
-                        let qos = (header >> 1) & 3;
-                        qos != 3 && (qos != 0 || header & 8 == 0)
+                let valid = if mqtt5 {
+                    match header {
+                        0x20 => size >= 3,
+                        0x40 | 0x50 | 0x62 | 0x70 => size >= 2,
+                        0x90 | 0xb0 => size >= 4,
+                        0xd0 => size == 0,
+                        0xe0 => true,
+                        0x30..=0x3f => valid_publish_header(header),
+                        _ => false,
                     }
-                    _ => false,
+                } else {
+                    match header {
+                        0x20 => size == 2,
+                        0x40 | 0x50 | 0x62 | 0x70 | 0xb0 => size == 2,
+                        0x90 => size == 3,
+                        0xd0 => size == 0,
+                        0x30..=0x3f => valid_publish_header(header),
+                        _ => false,
+                    }
                 };
-                if !valid {
+                let prefix = 2 + shift / 7;
+                if !valid || (mqtt5 && size + prefix > LIMIT) {
                     return Err(INVALID.into());
                 }
-                let prefix = 2 + shift / 7;
                 let mut wire = BytesMut::with_capacity(size + prefix);
                 wire.extend_from_slice(&header_wire[..prefix]);
                 wire.resize(size + prefix, 0);
                 reader.read_exact(&mut wire[prefix..]).await?;
+                if mqtt5 {
+                    return v5::decode(wire, prefix);
+                }
                 // CONNACK permits only bit 0; validate clean-session semantics in exchange.
                 if header == 0x20 && wire[prefix] & !1 != 0 {
                     return Err(INVALID.into());
                 }
-                return Packet::read(&mut wire, LIMIT).map_err(|e| io::Error::new(INVALID, e));
+                return Packet::read(&mut wire, LIMIT)
+                    .map(v5::Incoming::Shared)
+                    .map_err(|e| io::Error::new(INVALID, e));
             }
         }
         Err(INVALID.into())
@@ -383,25 +466,58 @@ async fn frame(reader: &mut (impl AsyncRead + Unpin), limit: Duration) -> io::Re
     .await
 }
 
+fn valid_publish_header(header: u8) -> bool {
+    let qos = (header >> 1) & 3;
+    qos != 3 && (qos != 0 || header & 8 == 0)
+}
+
+fn encode(packet: Packet, max_v5: Option<u32>) -> io::Result<BytesMut> {
+    if let Some(max) = max_v5 {
+        return v5::encode(packet, max);
+    }
+    let mut wire = BytesMut::new();
+    packet
+        .write(&mut wire, LIMIT + 4)
+        .map_err(|e| io::Error::new(INPUT, e))?;
+    Ok(wire)
+}
+
 async fn write(
     writer: &mut (impl AsyncWrite + Unpin),
-    packet: Packet,
+    wire: io::Result<BytesMut>,
     limit: Duration,
     active_deadline: Option<Instant>,
 ) -> io::Result<()> {
     // Drop the session on an interrupted write: a prefix may already be on
     // the stream. Never resume that packet or account it as successful.
     let deadline = write_deadline(Instant::now(), limit, active_deadline);
-    let mut wire = BytesMut::new();
-    packet
-        .write(&mut wire, LIMIT + 4)
-        .map_err(|e| io::Error::new(INPUT, e))?;
+    let wire = wire?;
     timeout_at(deadline, async {
         writer.write_all(&wire).await?;
         writer.flush().await
     })
     .await
     .map_err(|_| io::Error::from(ErrorKind::TimedOut))?
+}
+
+async fn write_missing_release(
+    writer: &mut (impl AsyncWrite + Unpin),
+    id: u16,
+    max_v5: Option<u32>,
+    limit: Duration,
+    deadline: Option<Instant>,
+) -> io::Result<()> {
+    use rumqttc::v5::mqttbytes::v5 as wire;
+    if id == 0 {
+        return Err(INVALID.into());
+    }
+    let mut reply = wire::PubComp::new(id, None);
+    reply.reason = wire::PubCompReason::PacketIdentifierNotFound;
+    let packet = v5::encode5(
+        wire::Packet::PubComp(reply),
+        max_v5.expect("validated MQTT 5 version"),
+    );
+    write(writer, packet, limit, deadline).await
 }
 
 fn write_deadline(now: Instant, limit: Duration, active: Option<Instant>) -> Instant {
@@ -530,6 +646,7 @@ async fn exchange(
         out,
         ready,
         recover,
+        mqtt5,
         acknowledged,
         flights,
     } = cycle;
@@ -537,17 +654,35 @@ async fn exchange(
     let (mut reader, mut writer) = tokio::io::split(stream);
     let clean = hello.clean_session;
     let high_qos = clean || recover;
-    let keepalive = Duration::from_secs(u64::from(hello.keep_alive));
+    let mqtt5 = *mqtt5;
+    let mut max_v5 = mqtt5.then_some(LIMIT as u32);
+    let mut limits = None;
+    let mut keepalive = Duration::from_secs(u64::from(hello.keep_alive));
     let establish = async {
-        write(&mut writer, Packet::Connect(hello), limit, resume).await?;
+        write(
+            &mut writer,
+            encode(Packet::Connect(hello), max_v5),
+            limit,
+            resume,
+        )
+        .await?;
         let mut outbound = Instant::now();
-        let ack = match bounded(limit, frame(&mut reader, limit)).await? {
-            Packet::ConnAck(ack)
+        let session_present = match bounded(limit, frame(&mut reader, limit, mqtt5)).await? {
+            v5::Incoming::Shared(Packet::ConnAck(ack))
                 if ack.code == ConnectReturnCode::Success && (!clean || !ack.session_present) =>
             {
-                ack
+                ack.session_present
             }
-            Packet::ConnAck(ack)
+            v5::Incoming::ConnAck(ack) => {
+                let negotiated = v5::Limits::from_ack(ack)?;
+                max_v5 = Some(negotiated.packet_size);
+                if let Some(seconds) = negotiated.keep_alive {
+                    keepalive = Duration::from_secs(u64::from(seconds));
+                }
+                limits = Some(negotiated);
+                false
+            }
+            v5::Incoming::Shared(Packet::ConnAck(ack))
                 if ack.code != ConnectReturnCode::Success && !ack.session_present =>
             {
                 return Err(io::Error::new(
@@ -557,7 +692,7 @@ async fn exchange(
             }
             _ => return Err(INVALID.into()),
         };
-        if recover && ack.session_present != resume.is_some() {
+        if recover && session_present != resume.is_some() {
             // If either peer has no matching state, reject the session rather
             // than sending any replay, fresh PUBLISH or SUBSCRIBE.
             return Err(io::Error::other(
@@ -569,16 +704,14 @@ async fn exchange(
                 if out.is_closing() {
                     return Ok(None);
                 }
-                write(&mut writer, packet, limit, Some(deadline)).await?;
+                write(&mut writer, encode(packet, max_v5), limit, Some(deadline)).await?;
                 outbound = Instant::now();
             }
         }
         if resume.is_some() && out.is_closing() {
             return Ok(None);
         }
-        ready.set(Some(MqttConnAck {
-            session_present: ack.session_present,
-        }));
+        ready.set(Some(MqttConnAck { session_present }));
         Ok(Some(outbound))
     };
     let Some(mut outbound) = (if let Some(ceiling) = resume {
@@ -586,6 +719,12 @@ async fn exchange(
             biased;
             _=stop_requested(out)=>return Ok(()),
             result=timeout_at(ceiling,establish)=>result.map_err(|_|io::Error::from(ErrorKind::TimedOut))??,
+        }
+    } else if mqtt5 {
+        tokio::select! {
+            biased;
+            _ = stop_requested(out) => return Ok(()),
+            result = establish => result?,
         }
     } else {
         establish.await?
@@ -604,7 +743,7 @@ async fn exchange(
     let mut pong_due = None;
 
     loop {
-        let next = frame(&mut reader, limit);
+        let next = frame(&mut reader, limit, mqtt5);
         tokio::pin!(next);
         loop {
             let now = Instant::now();
@@ -615,14 +754,20 @@ async fn exchange(
             let ping_due =
                 (!keepalive.is_zero() && pong_due.is_none()).then_some(outbound + keepalive);
             if ping_due.is_some_and(|d| d <= now) {
-                write(&mut writer, Packet::PingReq, limit, deadline).await?;
+                write(
+                    &mut writer,
+                    encode(Packet::PingReq, max_v5),
+                    limit,
+                    deadline,
+                )
+                .await?;
                 outbound = Instant::now();
                 pong_due = Some(outbound + limit);
                 continue;
             }
             let wake = deadline.into_iter().chain(ping_due).min();
             enum Next {
-                Packet(io::Result<Packet>),
+                Packet(io::Result<v5::Incoming>),
                 Command(Result<Command, flume::RecvError>),
             }
             let event = tokio::select! {
@@ -634,8 +779,53 @@ async fn exchange(
                 Next::Command(command) => command,
                 Next::Packet(packet) => {
                     match packet? {
-                        Packet::PingResp if pong_due.take().is_some() => {}
-                        packet => {
+                        v5::Incoming::Shared(Packet::PingResp) if pong_due.take().is_some() => {}
+                        v5::Incoming::UnsubDenied(id) => {
+                            let Progress::Finished(p) =
+                                flights.acknowledge(id, ReplyKind::Unsub, Instant::now())?
+                            else {
+                                unreachable!()
+                            };
+                            out.completed(
+                                p.request,
+                                Err(TransportError::Operation(
+                                    "broker denied UNSUBSCRIBE".into(),
+                                )),
+                            );
+                        }
+                        v5::Incoming::PublishDenied(id, stage) => {
+                            let p = flights.deny_publish(id, stage, Instant::now())?;
+                            let Kind::Publish { request, .. } = p.kind else {
+                                unreachable!()
+                            };
+                            out.sent(
+                                p.request,
+                                request,
+                                Err(TransportError::Operation(
+                                    "broker denied MQTT publication".into(),
+                                )),
+                            );
+                        }
+                        v5::Incoming::ReleaseMissing(id) => {
+                            let _ = flights.release_incoming(id);
+                            write_missing_release(&mut writer, id, max_v5, limit, deadline).await?;
+                            outbound = Instant::now();
+                        }
+                        v5::Incoming::Shared(Packet::PubRel(rel))
+                            if mqtt5 && !flights.has_incoming(rel.pkid) =>
+                        {
+                            write_missing_release(&mut writer, rel.pkid, max_v5, limit, deadline)
+                                .await?;
+                            outbound = Instant::now();
+                        }
+                        v5::Incoming::Disconnect => {
+                            return Err(io::Error::new(
+                                ErrorKind::ConnectionAborted,
+                                "broker sent MQTT 5 DISCONNECT",
+                            ));
+                        }
+                        v5::Incoming::ConnAck(_) => return Err(INVALID.into()),
+                        v5::Incoming::Shared(packet) => {
                             let mut action =
                                 incoming(packet, flights, out, high_qos, recover, limit)?;
                             if action.comp_marker.is_some()
@@ -649,7 +839,7 @@ async fn exchange(
                                 );
                             }
                             if let Some(reply) = action.reply {
-                                write(&mut writer, reply, limit, deadline).await?;
+                                write(&mut writer, encode(reply, max_v5), limit, deadline).await?;
                                 outbound = Instant::now();
                                 if let Some(id) = action.comp_marker {
                                     flights.finish_incoming(id);
@@ -670,20 +860,40 @@ async fn exchange(
             };
             match command {
                 Ok(Command::Close) | Err(_) => {
-                    return write(&mut writer, Packet::Disconnect, limit, deadline).await;
+                    return write(
+                        &mut writer,
+                        encode(Packet::Disconnect, max_v5),
+                        limit,
+                        deadline,
+                    )
+                    .await;
                 }
                 Ok(Command::Send(id, request)) => {
                     let Route::Topic(topic) = &request.route else {
                         return Err(INPUT.into());
                     };
+                    if limits.as_ref().is_some_and(|l| !l.retain && request.retain) {
+                        out.sent(id, request, Err(TransportError::Unsupported));
+                        continue;
+                    }
                     let mut publication = Publish::from_bytes(
                         topic.clone(),
                         QoS::AtMostOnce,
                         Bytes::copy_from_slice(&request.payload),
                     );
                     publication.retain = request.retain;
-                    let result =
-                        write(&mut writer, Packet::Publish(publication), limit, deadline).await;
+                    let wire = encode(Packet::Publish(publication), max_v5);
+                    if limits.is_some() && wire.is_err() {
+                        out.sent(
+                            id,
+                            request,
+                            Err(TransportError::InvalidConfiguration(
+                                "MQTT 5 packet exceeds negotiated limits".into(),
+                            )),
+                        );
+                        continue;
+                    }
+                    let result = write(&mut writer, wire, limit, deadline).await;
                     out.mqtt_sent(
                         id,
                         request,
@@ -700,6 +910,26 @@ async fn exchange(
                     out.completed(id, Err(TransportError::Unsupported))
                 }
                 Ok(Command::MqttPublish(id, request, qos)) => {
+                    if limits
+                        .as_ref()
+                        .is_some_and(|l| qos > l.qos || (request.retain && !l.retain))
+                    {
+                        out.sent(id, request, Err(TransportError::Unsupported));
+                        continue;
+                    }
+                    if limits
+                        .as_ref()
+                        .is_some_and(|l| flights.publish_count() >= l.receive_max)
+                    {
+                        out.sent(
+                            id,
+                            request,
+                            Err(TransportError::Operation(
+                                "broker MQTT 5 receive maximum reached".into(),
+                            )),
+                        );
+                        continue;
+                    }
                     if !high_qos || !flights.may_publish(request.payload.len()) {
                         out.sent(
                             id,
@@ -730,6 +960,17 @@ async fn exchange(
                     } else {
                         ReplyKind::PubRec
                     };
+                    let wire = encode(Packet::Publish(publication), max_v5);
+                    if limits.is_some() && wire.is_err() {
+                        out.sent(
+                            id,
+                            request,
+                            Err(TransportError::InvalidConfiguration(
+                                "MQTT 5 packet exceeds negotiated limits".into(),
+                            )),
+                        );
+                        continue;
+                    }
                     let pending = Pending {
                         request: id,
                         deadline: Instant::now() + limit,
@@ -740,16 +981,14 @@ async fn exchange(
                         flights.insert(packet_id, pending);
                         write(
                             &mut writer,
-                            Packet::Publish(publication),
+                            wire,
                             limit,
                             flights.deadline().into_iter().chain(pong_due).min(),
                         )
                         .await?;
                         outbound = Instant::now();
                     } else {
-                        if let Err(e) =
-                            write(&mut writer, Packet::Publish(publication), limit, deadline).await
-                        {
+                        if let Err(e) = write(&mut writer, wire, limit, deadline).await {
                             let Kind::Publish { request, .. } = pending.kind else {
                                 unreachable!()
                             };
@@ -770,25 +1009,86 @@ async fn exchange(
                         );
                     }
                 }
-                Ok(command @ (Command::Subscribe(..) | Command::Unsubscribe(..))) => {
+                Ok(
+                    command @ (Command::Subscribe(..)
+                    | Command::Mqtt5Subscribe(..)
+                    | Command::Unsubscribe(..)),
+                ) => {
                     let id = flights.next_id()?;
                     let (request, kind, wire) = match command {
-                        Command::Subscribe(request, filter, qos) => {
+                        Command::Subscribe(request, filter, qos) if limits.is_none() => {
                             if !high_qos && qos != MqttQos::AtMostOnce {
                                 out.completed(request, Err(TransportError::Unsupported));
                                 continue;
                             }
                             let mut p = Subscribe::new(filter.into_string(), qos.into());
                             p.pkid = id;
-                            (request, Kind::Subscribe(qos), Packet::Subscribe(p))
+                            (
+                                request,
+                                Kind::Subscribe(qos),
+                                encode(Packet::Subscribe(p), None),
+                            )
+                        }
+                        Command::Subscribe(request, filter, qos) => {
+                            let limits = limits.as_ref().expect("MQTT 5 negotiated");
+                            let opt = super::Mqtt5SubscribeOptions::plain(qos);
+                            if opt.validate_filter(&filter).is_err()
+                                || !limits.allows_subscribe(&filter, &opt)
+                            {
+                                out.completed(request, Err(TransportError::Unsupported));
+                                continue;
+                            }
+                            let wire = v5::encode5(
+                                rumqttc::v5::mqttbytes::v5::Packet::Subscribe(opt.wire(id, filter)),
+                                limits.packet_size,
+                            );
+                            (request, Kind::Subscribe(qos), wire)
+                        }
+                        Command::Mqtt5Subscribe(request, filter, opt) => {
+                            let Some(limits) = limits.as_ref() else {
+                                out.completed(request, Err(TransportError::Unsupported));
+                                continue;
+                            };
+                            if !limits.allows_subscribe(&filter, &opt) {
+                                out.completed(request, Err(TransportError::Unsupported));
+                                continue;
+                            }
+                            let qos = opt.qos();
+                            let wire = v5::encode5(
+                                rumqttc::v5::mqttbytes::v5::Packet::Subscribe(opt.wire(id, filter)),
+                                limits.packet_size,
+                            );
+                            (request, Kind::Subscribe(qos), wire)
                         }
                         Command::Unsubscribe(request, filter) => {
+                            if limits.is_some() && v5::validate_filter(&filter).is_err() {
+                                out.completed(
+                                    request,
+                                    Err(TransportError::InvalidConfiguration(
+                                        "invalid MQTT 5 subscription filter".into(),
+                                    )),
+                                );
+                                continue;
+                            }
                             let mut p = Unsubscribe::new(filter.into_string());
                             p.pkid = id;
-                            (request, Kind::Unsubscribe, Packet::Unsubscribe(p))
+                            (
+                                request,
+                                Kind::Unsubscribe,
+                                encode(Packet::Unsubscribe(p), max_v5),
+                            )
                         }
                         _ => unreachable!(),
                     };
+                    if limits.is_some() && wire.is_err() {
+                        out.completed(
+                            request,
+                            Err(TransportError::InvalidConfiguration(
+                                "MQTT 5 packet exceeds negotiated limits".into(),
+                            )),
+                        );
+                        continue;
+                    }
                     let pending = Pending {
                         request,
                         deadline: Instant::now() + limit,
@@ -877,7 +1177,7 @@ mod tests {
                 let now = Instant::now();
                 let error = write(
                     &mut writer,
-                    Packet::PingReq,
+                    encode(Packet::PingReq, None),
                     Duration::from_secs(2),
                     Some(now + Duration::from_millis(35)),
                 )

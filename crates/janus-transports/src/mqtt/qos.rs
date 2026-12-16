@@ -147,6 +147,42 @@ impl Inflight {
         }
         Ok(Progress::Finished(done))
     }
+    pub(super) fn has_incoming(&self, id: u16) -> bool {
+        self.incoming.contains_key(&id)
+    }
+
+    pub(super) fn publish_count(&self) -> usize {
+        self.outgoing
+            .values()
+            .filter(|p| matches!(p.kind, Kind::Publish { .. }))
+            .count()
+    }
+
+    pub(super) fn deny_publish(
+        &mut self,
+        id: u16,
+        stage: ReplyKind,
+        now: Instant,
+    ) -> io::Result<Pending> {
+        let p = self.outgoing.get(&id).ok_or_else(invalid_ack)?;
+        if now >= p.deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        if !matches!(p.kind, Kind::Publish { stage: active, .. } if active == stage) {
+            return Err(invalid_ack());
+        }
+        let p = self
+            .outgoing
+            .remove(&id)
+            .expect("validated packet identifier");
+        self.wire_order.retain(|&x| x != id);
+        let Kind::Publish { request, .. } = &p.kind else {
+            unreachable!()
+        };
+        self.tx_bytes -= request.payload.len();
+        Ok(p)
+    }
+
     pub(super) fn accept_qos2(&mut self, publish: Publish, deadline: Instant) -> io::Result<()> {
         // Retransmissions before PUBREL are acknowledged again but cannot
         // replace the original payload or extend its deadline.
