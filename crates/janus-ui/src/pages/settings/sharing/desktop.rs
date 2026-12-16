@@ -203,6 +203,68 @@ fn capture_controls(state: &Desktop, en: bool, cx: &mut Context<JanusApp>) -> Di
     body
 }
 
+fn rehearsal_controls(state: &Desktop, en: bool, cx: &mut Context<JanusApp>) -> Div {
+    use janus_services::automation::mcp_rehearsal::{RehearsalAction, RehearsalStatus::*};
+    let l = |cn, english| super::word(en, cn, english);
+    let mut body = div().flex().flex_col().gap(px(space::SM));
+    if let Some(status) = state.rehearsal_status() {
+        body = body.child(match status {
+            Idle => l("未开始", "Not Started"),
+            Running => l("运行中", "Running"),
+            Paused => l("已暂停", "Paused"),
+            Stopping => l("正在停止", "Stopping"),
+            Completed => l("已完成", "Completed"),
+            Stopped => l("已停止", "Stopped"),
+            Failed => l("错误", "Error"),
+        });
+    }
+    if let Some((serial, action)) = state.rehearsal_prompt() {
+        let generation = state.generation();
+        let button = |id, label, allow, cx: &mut Context<JanusApp>| {
+            let button = regular_button(Button::new(id)).label(label);
+            let button = if allow {
+                button.primary()
+            } else {
+                button.outline()
+            };
+            button.on_click(cx.listener(move |app, _, window, cx| {
+                if window.is_window_active() {
+                    app.respond_local_mcp_rehearsal(generation, serial, allow);
+                    cx.notify();
+                }
+            }))
+        };
+        let start = action == RehearsalAction::Start;
+        if start {
+            body = body.child(rehearsal_disclosure(en));
+        }
+        body = body.child(row(div()
+            .flex()
+            .gap(px(space::SM))
+            .flex_wrap()
+            .child(button("mcp-rehearsal-deny", l("拒绝", "Deny"), false, cx))
+            .child(button(
+                "mcp-rehearsal-approve",
+                if start {
+                    l("批准开始演练", "Approve Rehearsal Start")
+                } else {
+                    l("批准停止演练", "Approve Rehearsal Stop")
+                },
+                true,
+                cx,
+            ))));
+    }
+    body
+}
+
+fn rehearsal_disclosure(en: bool) -> &'static str {
+    super::word(
+        en,
+        "固定等待两次，每次 10 秒；不收发数据，不运行脚本",
+        "Two fixed 10-second waits; no data exchange or scripts",
+    )
+}
+
 fn gh_link_controls(state: &Desktop, en: bool, cx: &mut Context<JanusApp>) -> Option<Div> {
     let serial = state.gh_link_prompt()?;
     let generation = state.generation();
@@ -246,6 +308,7 @@ pub(in crate::pages::settings) fn panel(
     let gh_link_scope = state.gh_link_scope();
     let scope = state.scope();
     let uart_close_scope = scope == NativeScope::UartIdleClose;
+    let rehearsal_scope = scope == NativeScope::UartWaitOnlyRehearsal;
     let mut body = div().flex().flex_col().gap(px(space::SM));
     match phase {
         Phase::Idle | Phase::Failed => {
@@ -274,6 +337,10 @@ pub(in crate::pages::settings) fn panel(
                         NativeScope::UartIdleClose,
                         l("断开串口", "UART Disconnect").into(),
                     ),
+                    (
+                        NativeScope::UartWaitOnlyRehearsal,
+                        l("串口等待演练", "UART Wait-Only Rehearsal").into(),
+                    ),
                 ],
                 |app, scope| app.preferences.mcp_local.select_scope(scope),
                 cx,
@@ -292,7 +359,7 @@ pub(in crate::pages::settings) fn panel(
                     "mcp-local-view",
                     if gh_link_scope {
                         l("已打开的 GH-RPC 串口波形", "Open GH-RPC UART Waveform")
-                    } else if capture_scope {
+                    } else if capture_scope || rehearsal_scope {
                         l("已打开的串口波形", "Open UART Waveform")
                     } else {
                         l("波形", "Waveform")
@@ -302,7 +369,7 @@ pub(in crate::pages::settings) fn panel(
                         .candidates()
                         .iter()
                         .filter(|(target, _)| {
-                            !capture_scope
+                            !(capture_scope || rehearsal_scope)
                                 || target.binding.transport == janus_services::TransportType::Serial
                         })
                         .cloned()
@@ -311,6 +378,7 @@ pub(in crate::pages::settings) fn panel(
                     cx,
                 ));
                 if !capture_scope
+                    && !rehearsal_scope
                     && !gh_link_scope
                     && let Some(target) = selected
                 {
@@ -435,7 +503,13 @@ pub(in crate::pages::settings) fn panel(
                     "Read-only query; reports queue admission only",
                 ));
             }
+            if rehearsal_scope {
+                body = body
+                    .child(l("串口等待演练", "UART Wait-Only Rehearsal"))
+                    .child(rehearsal_disclosure(en));
+            }
             if !factory_scope
+                && !rehearsal_scope
                 && !capture_scope
                 && !gh_link_scope
                 && !uart_close_scope
@@ -519,6 +593,9 @@ pub(in crate::pages::settings) fn panel(
             }
             if capture_scope {
                 body = body.child(capture_controls(state, en, cx));
+            }
+            if rehearsal_scope {
+                body = body.child(rehearsal_controls(state, en, cx));
             }
             if gh_link_scope && let Some(controls) = gh_link_controls(state, en, cx) {
                 body = body.child(controls);

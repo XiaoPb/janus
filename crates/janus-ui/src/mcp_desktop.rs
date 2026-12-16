@@ -14,7 +14,11 @@ use janus_core::mcp_bridge::{
 use janus_services::{
     AppService, McpCaptureAction, McpCaptureConsent, McpCaptureStatus, McpGhRpcLinkStatusConsent,
     McpGhRpcQueryRefusal, McpUartCaptureGrant, McpUartCloseConsent, McpUartCloseRefusal,
-    SessionKey, StreamBinding, TransportType,
+    ServiceMode, SessionKey, StreamBinding, TransportState, TransportType,
+    automation::mcp_rehearsal::{
+        McpAutomationRehearsal, RehearsalAction, RehearsalConsent, RehearsalRefusal,
+        RehearsalStatus,
+    },
 };
 use std::{
     ffi::OsString,
@@ -92,6 +96,76 @@ pub(crate) enum NativeScope {
     UartCapture,
     GhRpcLinkStatus,
     UartIdleClose,
+    UartWaitOnlyRehearsal,
+}
+
+#[derive(Clone, Copy)]
+enum RehearsalCall {
+    Status,
+    Change(RehearsalAction),
+}
+
+struct RehearsalPrompt {
+    serial: u64,
+    action: RehearsalAction,
+    until: Instant,
+    consent: RehearsalConsent,
+}
+
+#[derive(Default)]
+struct UartRehearsal {
+    pairing: bool,
+    grant: Option<McpAutomationRehearsal>,
+    revoke: Option<McpAutomationRehearsal>,
+    until: Option<Instant>,
+    action: Option<RehearsalCall>,
+    prompt: Option<RehearsalPrompt>,
+    serial: u64,
+    status: Option<RehearsalStatus>,
+}
+
+fn rehearsal_target_current(service: &AppService, target: Target) -> bool {
+    service.mode() == ServiceMode::Hardware
+        && target.binding.transport == TransportType::Serial
+        && target.key.session_id == target.binding.device_id
+        && service
+            .live_session(target.key)
+            .is_some_and(|live| live.state == TransportState::Open)
+        && service.stream_binding(target.binding.device_id).ok() == Some(target.binding)
+}
+
+fn rehearsal_reply(
+    result: Result<RehearsalStatus, RehearsalRefusal>,
+    action: Option<RehearsalAction>,
+) -> wire::ReplyBody {
+    use RehearsalStatus::*;
+    let status = match result {
+        Ok(s) => s,
+        Err(reason) => {
+            return wire::ReplyBody::Refused(match reason {
+                RehearsalRefusal::Stale => wire::Refusal::Stale,
+                RehearsalRefusal::Busy => wire::Refusal::Busy,
+                RehearsalRefusal::Cancelled => wire::Refusal::Cancelled,
+            });
+        }
+    };
+    if !matches!(
+        (action, status),
+        (None, _)
+            | (Some(RehearsalAction::Start), Running)
+            | (Some(RehearsalAction::Stop), Stopping | Stopped)
+    ) {
+        return wire::ReplyBody::Refused(wire::Refusal::Stale);
+    }
+    wire::ReplyBody::UartRehearsal(match status {
+        Idle => wire::UartRehearsalStatus::Idle,
+        Running => wire::UartRehearsalStatus::Running,
+        Paused => wire::UartRehearsalStatus::Paused,
+        Stopping => wire::UartRehearsalStatus::Stopping,
+        Completed => wire::UartRehearsalStatus::Completed,
+        Stopped => wire::UartRehearsalStatus::Stopped,
+        Failed => wire::UartRehearsalStatus::Failed,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -206,7 +280,7 @@ enum Event {
     CaptureAction(CaptureCall),
     GhLinkAction,
     UartCloseAction,
-    Unsupported,
+    RehearsalAction(RehearsalCall),
     TerminalDone,
     Closed,
 }
@@ -395,9 +469,13 @@ fn request_event(body: wire::RequestBody) -> Event {
         wire::RequestBody::UartCaptureStop => Event::CaptureAction(CaptureCall::Stop),
         wire::RequestBody::GhRpcRequestLinkStatus => Event::GhLinkAction,
         wire::RequestBody::UartRequestClose => Event::UartCloseAction,
-        wire::RequestBody::UartRehearsalStart
-        | wire::RequestBody::UartRehearsalStatus
-        | wire::RequestBody::UartRehearsalStop => Event::Unsupported,
+        wire::RequestBody::UartRehearsalStart => {
+            Event::RehearsalAction(RehearsalCall::Change(RehearsalAction::Start))
+        }
+        wire::RequestBody::UartRehearsalStatus => Event::RehearsalAction(RehearsalCall::Status),
+        wire::RequestBody::UartRehearsalStop => {
+            Event::RehearsalAction(RehearsalCall::Change(RehearsalAction::Stop))
+        }
         wire::RequestBody::ChartSummary => Event::Action(Call::Summary),
         wire::RequestBody::ChartStatistics => Event::Action(Call::Statistics),
         wire::RequestBody::ChartPause { expected_revision } => {
@@ -558,6 +636,8 @@ pub(crate) struct Desktop {
     gh_link_scope: bool,
     uart_close_scope: bool,
     uart_close: UartClose,
+    rehearsal_scope: bool,
+    rehearsal: UartRehearsal,
     gh_link_until: Option<Instant>,
     gh_link_action: bool,
     gh_link_prompt: Option<GhLinkPrompt>,
@@ -627,6 +707,8 @@ impl Desktop {
             NativeScope::UartCapture
         } else if self.uart_close_scope {
             NativeScope::UartIdleClose
+        } else if self.rehearsal_scope {
+            NativeScope::UartWaitOnlyRehearsal
         } else if self.gh_link_scope {
             NativeScope::GhRpcLinkStatus
         } else {
@@ -646,11 +728,13 @@ impl Desktop {
                     NativeScope::UartCapture
                         | NativeScope::GhRpcLinkStatus
                         | NativeScope::UartIdleClose
+                        | NativeScope::UartWaitOnlyRehearsal
                 );
             self.factory_scope = scope == NativeScope::Factory;
             self.capture_scope = scope == NativeScope::UartCapture;
             self.gh_link_scope = scope == NativeScope::GhRpcLinkStatus;
             self.uart_close_scope = scope == NativeScope::UartIdleClose;
+            self.rehearsal_scope = scope == NativeScope::UartWaitOnlyRehearsal;
             if entering_sensitive || !self.uart_close_scope {
                 self.uart_close = UartClose::default();
             }
@@ -789,7 +873,8 @@ impl Desktop {
         if self.enabled
             && self.task.is_none()
             && self.candidates.iter().any(|(t, _)| *t == target)
-            && (!self.capture_scope || target.binding.transport == TransportType::Serial)
+            && (!(self.capture_scope || self.rehearsal_scope)
+                || target.binding.transport == TransportType::Serial)
             && (!self.gh_link_scope || gh_link_target(target))
         {
             if self.selected != Some(target) {
@@ -844,6 +929,13 @@ impl Desktop {
             debug_assert!(self.revoke_capture.is_none());
             self.revoke_capture = Some(grant);
         }
+        let revoked = self.rehearsal.grant.take();
+        let pending = self.rehearsal.revoke.take();
+        debug_assert!(revoked.is_none() || pending.is_none());
+        self.rehearsal = UartRehearsal {
+            revoke: revoked.or(pending),
+            ..UartRehearsal::default()
+        };
         self.capture_pair = false;
         self.capture_action = None;
         self.capture_prompt = None;
@@ -889,7 +981,8 @@ impl Desktop {
             || self.uart_close_scope
             || self.task.is_some()
             || self.selected != Some(expected)
-            || (self.capture_scope && expected.binding.transport != TransportType::Serial)
+            || ((self.capture_scope || self.rehearsal_scope)
+                && expected.binding.transport != TransportType::Serial)
             || (self.gh_link_scope && !gh_link_target(expected))
             || view.observe(expected).is_none()
         {
@@ -935,7 +1028,7 @@ impl Desktop {
         frozen: Option<(Trace, wire::ChartStatistics)>,
         now: Instant,
     ) {
-        if self.revoke_capture.is_some() {
+        if self.revoke_capture.is_some() || self.rehearsal.revoke.is_some() {
             return;
         }
         let Some(generation) = self.generation.checked_add(1) else {
@@ -1126,11 +1219,16 @@ impl Desktop {
             {
                 self.close(Phase::Idle);
             }
-        } else if self.task.is_some() && self.capture_scope {
+        } else if self.task.is_some() && (self.capture_scope || self.rehearsal_scope) {
             if !settings_visible
-                || self
-                    .published_target
-                    .is_none_or(|target| view.observe(target).is_none())
+                || self.published_target.is_none_or(|target| {
+                    view.observe(target).is_none()
+                        || (self.rehearsal_scope
+                            && !self
+                                .candidates
+                                .iter()
+                                .any(|(candidate, _)| *candidate == target))
+                })
                 || (self.phase != Phase::Connected
                     && self.invite_by.is_none_or(|until| now >= until))
                 || (self.phase == Phase::Connected
@@ -1194,6 +1292,11 @@ impl Desktop {
                         self.send(Directive::Grant(wire::GrantRoster::GhRpcLinkStatus));
                         continue;
                     }
+                    if self.rehearsal_scope {
+                        self.connection = Some(connection);
+                        self.rehearsal.pairing = true;
+                        continue;
+                    }
                     if self.capture_scope {
                         self.connection = Some(connection);
                         self.capture_pair = true;
@@ -1222,6 +1325,7 @@ impl Desktop {
                         && (self.epoch.is_some()
                             || self.factory_until.is_some()
                             || self.capture_grant.is_some()
+                            || self.rehearsal.grant.is_some()
                             || self.gh_link_until.is_some()
                             || self.uart_close.until.is_some())
                         && self.connection.as_ref().is_some_and(Connection::alive) =>
@@ -1252,6 +1356,13 @@ impl Desktop {
                         && self.gh_link_prompt.is_none() =>
                 {
                     self.gh_link_action = true;
+                }
+                Ok(Event::RehearsalAction(call))
+                    if self.rehearsal_live(settings_visible, now)
+                        && self.rehearsal.action.is_none()
+                        && self.rehearsal.prompt.is_none() =>
+                {
+                    self.rehearsal.action = Some(call);
                 }
                 Ok(Event::CaptureAction(call))
                     if self.phase == Phase::Connected
@@ -1488,6 +1599,168 @@ impl Desktop {
         self.send(Directive::Answer(result));
     }
 
+    pub(crate) fn rehearsal_status(&self) -> Option<RehearsalStatus> {
+        self.rehearsal.status
+    }
+
+    pub(crate) fn rehearsal_prompt(&self) -> Option<(u64, RehearsalAction)> {
+        self.rehearsal.prompt.as_ref().map(|p| (p.serial, p.action))
+    }
+
+    fn rehearsal_live(&self, visible: bool, now: Instant) -> bool {
+        self.enabled
+            && visible
+            && self.rehearsal_scope
+            && self.phase == Phase::Connected
+            && self.rehearsal.until.is_some_and(|until| now < until)
+            && self.rehearsal.grant.is_some()
+            && self.connection.as_ref().is_some_and(Connection::alive)
+    }
+
+    fn settle_rehearsal(&mut self, service: &mut AppService, now: Instant) {
+        if let Some(mut grant) = self.rehearsal.revoke.take() {
+            service.revoke_mcp_automation_rehearsal(&mut grant, now);
+        }
+    }
+
+    fn sync_rehearsal(&mut self, service: &mut AppService, visible: bool, now: Instant) -> bool {
+        let previous = (self.phase, self.rehearsal.status, self.rehearsal_prompt());
+        self.settle_rehearsal(service, now);
+        if std::mem::take(&mut self.rehearsal.pairing) {
+            if self.enabled
+                && visible
+                && self.rehearsal_scope
+                && self.phase == Phase::Pairing
+                && self.connection.as_ref().is_some_and(Connection::alive)
+                && let Some(target) = self.published_target
+                && let Some(until) = now.checked_add(GRANT_TTL)
+                && let Ok(grant) =
+                    service.grant_mcp_automation_rehearsal(target.binding, target.key, now)
+            {
+                self.rehearsal.grant = Some(grant);
+                self.rehearsal.until = Some(until);
+                self.rehearsal.status = Some(RehearsalStatus::Idle);
+                self.send(Directive::Grant(wire::GrantRoster::UartWaitOnlyRehearsal));
+            } else {
+                self.close(Phase::Idle);
+            }
+        }
+        if self.rehearsal.grant.is_some() && self.phase == Phase::Connected {
+            if self.rehearsal_live(visible, now)
+                && let Some(grant) = self.rehearsal.grant.as_mut()
+                && let Ok(status) = service.mcp_automation_rehearsal_status(grant, now)
+            {
+                self.rehearsal.status = Some(status);
+            } else {
+                self.close(Phase::Idle);
+            }
+        }
+        if let Some(prompt) = self.rehearsal.prompt.as_ref()
+            && now >= prompt.until
+        {
+            self.respond_rehearsal(
+                service,
+                (self.generation, prompt.serial),
+                false,
+                visible,
+                now,
+            );
+        }
+        if let Some(call) = self.rehearsal.action.take() {
+            self.rehearsal_call(service, call, visible, now);
+        }
+        self.settle_rehearsal(service, now);
+        previous != (self.phase, self.rehearsal.status, self.rehearsal_prompt())
+    }
+
+    fn rehearsal_call(
+        &mut self,
+        service: &mut AppService,
+        call: RehearsalCall,
+        visible: bool,
+        now: Instant,
+    ) {
+        if !self.rehearsal_live(visible, now) {
+            self.close(Phase::Idle);
+            return;
+        }
+        let rehears = &mut self.rehearsal;
+        let Some(grant) = rehears.grant.as_mut() else {
+            return;
+        };
+        match call {
+            RehearsalCall::Status => {
+                let response =
+                    rehearsal_reply(service.mcp_automation_rehearsal_status(grant, now), None);
+                self.send(Directive::Answer(response));
+            }
+            RehearsalCall::Change(action) => {
+                let Some(serial) = rehears.serial.checked_add(1) else {
+                    self.close(Phase::Failed);
+                    return;
+                };
+                match service.prepare_mcp_automation_rehearsal(grant, action, now) {
+                    Ok(consent) => {
+                        rehears.serial = serial;
+                        rehears.prompt = Some(RehearsalPrompt {
+                            serial,
+                            action,
+                            until: now + PAUSE_DECISION,
+                            consent,
+                        });
+                    }
+                    Err(reason) => self.send(Directive::Answer(rehearsal_reply(
+                        Err(reason),
+                        Some(action),
+                    ))),
+                }
+            }
+        }
+    }
+
+    fn respond_rehearsal(
+        &mut self,
+        service: &mut AppService,
+        (generation, serial): (u64, u64),
+        allow: bool,
+        visible_current: bool,
+        now: Instant,
+    ) {
+        if self.generation != generation
+            || self.rehearsal_prompt().is_none_or(|(id, _)| id != serial)
+        {
+            return;
+        }
+        let Some(prompt) = self.rehearsal.prompt.take() else {
+            return;
+        };
+        if !self.rehearsal_live(visible_current, now) {
+            self.close(Phase::Idle);
+            self.settle_rehearsal(service, now);
+            return;
+        }
+        let (Some(connection), Some(grant)) =
+            (self.connection.as_ref(), self.rehearsal.grant.as_mut())
+        else {
+            return;
+        };
+        let result = service.finish_mcp_automation_rehearsal(
+            grant,
+            prompt.consent,
+            allow && now < prompt.until,
+            || connection.alive(),
+            now,
+        );
+        if let Ok(status) = result {
+            self.rehearsal.status = Some(status);
+        }
+        self.send(Directive::Answer(rehearsal_reply(
+            result,
+            Some(prompt.action),
+        )));
+        self.settle_rehearsal(service, now);
+    }
+
     fn capture_live(&self, visible: bool, root: Option<&Path>) -> bool {
         visible
             && self.capture_scope
@@ -1716,6 +1989,9 @@ impl JanusApp {
         let visible = self.route == Route::Settings && self.preferences.mcp_storage_visible();
         if !self.preferences.mcp_local.enabled() {
             self.preferences.mcp_local.settle_capture(&mut self.service);
+            self.preferences
+                .mcp_local
+                .settle_rehearsal(&mut self.service, Instant::now());
             return false;
         }
         let root = self
@@ -1745,6 +2021,9 @@ impl JanusApp {
         if self.preferences.mcp_local.gh_link_scope() {
             filter_gh_link_candidates(&self.service, &mut fresh);
         }
+        if self.preferences.mcp_local.rehearsal_scope {
+            fresh.retain(|(target, _)| rehearsal_target_current(&self.service, *target));
+        }
         let traces = self
             .plot_workspace
             .mcp_traces(self.preferences.mcp_local.selected());
@@ -1763,9 +2042,14 @@ impl JanusApp {
             .preferences
             .mcp_local
             .sync_uart_close(&self.service, visible, now);
+        let rehearsal_changed =
+            self.preferences
+                .mcp_local
+                .sync_rehearsal(&mut self.service, visible, now);
         self.preferences
             .mcp_local
             .sync_capture(&mut self.service, visible, root.as_deref(), now)
+            || rehearsal_changed
             || close_changed
             || close_choices_changed
             || link_changed
@@ -1794,6 +2078,9 @@ impl JanusApp {
     pub(crate) fn stop_local_mcp(&mut self, generation: u64) {
         self.preferences.mcp_local.stop(generation);
         self.preferences.mcp_local.settle_capture(&mut self.service);
+        self.preferences
+            .mcp_local
+            .settle_rehearsal(&mut self.service, Instant::now());
     }
 
     pub(crate) fn respond_local_mcp_capture(&mut self, generation: u64, serial: u64, allow: bool) {
@@ -1820,9 +2107,40 @@ impl JanusApp {
         self.preferences.mcp_local.settle_capture(&mut self.service);
     }
 
+    pub(crate) fn respond_local_mcp_rehearsal(
+        &mut self,
+        generation: u64,
+        serial: u64,
+        allow: bool,
+    ) {
+        let visible_current = self.route == Route::Settings
+            && self.preferences.mcp_storage_visible()
+            && self
+                .preferences
+                .mcp_local
+                .published_target
+                .is_some_and(|target| {
+                    rehearsal_target_current(&self.service, target)
+                        && self
+                            .plot_workspace
+                            .mcp_view(&self.service)
+                            .observe(target)
+                            .is_some()
+                });
+        self.preferences.mcp_local.respond_rehearsal(
+            &mut self.service,
+            (generation, serial),
+            allow,
+            visible_current,
+            Instant::now(),
+        );
+    }
+
     pub(crate) fn start_local_mcp(&mut self, target: Target) {
         if self.route == Route::Settings
             && self.preferences.mcp_storage_visible()
+            && (!self.preferences.mcp_local.rehearsal_scope
+                || rehearsal_target_current(&self.service, target))
             && (!self.preferences.mcp_local.gh_link_scope()
                 || self
                     .service
@@ -1894,6 +2212,74 @@ mod tests {
             "--local-mcp-preview=yes"
         ])));
         assert!(requested(args(&["janus-ui.exe", "--local-mcp-preview"])));
+    }
+
+    #[test]
+    fn rehearsal_scope_requires_fresh_explicit_uart_selection_and_service_authority() {
+        let mut desktop = Desktop::default();
+        desktop.enable(true);
+        let tcp = crate::mcp_live::tests::target(7, 11, 13);
+        let uart = Target {
+            binding: StreamBinding {
+                transport: TransportType::Serial,
+                ..tcp.binding
+            },
+            ..tcp
+        };
+        desktop.candidates = vec![(tcp, "tcp".into()), (uart, "synthetic only".into())];
+        desktop.select(tcp);
+        desktop.select_scope(NativeScope::UartWaitOnlyRehearsal);
+        assert!(desktop.scope() == NativeScope::UartWaitOnlyRehearsal);
+        assert!(desktop.selected().is_none());
+        desktop.select(tcp);
+        assert!(desktop.selected().is_none());
+        desktop.select(uart);
+        assert!(desktop.selected() == Some(uart));
+        let mut app = AppService::new();
+        let now = Instant::now();
+        assert!(!rehearsal_target_current(&app, uart));
+        assert!(
+            app.grant_mcp_automation_rehearsal(uart.binding, uart.key, now)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn rehearsal_actions_are_distinct_and_never_acknowledge_a_wrong_phase() {
+        use RehearsalAction::{Start, Stop};
+        use RehearsalStatus::{Completed, Idle, Running, Stopped};
+        assert!(matches!(
+            request_event(wire::RequestBody::UartRehearsalStart),
+            Event::RehearsalAction(RehearsalCall::Change(Start))
+        ));
+        assert!(matches!(
+            request_event(wire::RequestBody::UartRehearsalStop),
+            Event::RehearsalAction(RehearsalCall::Change(Stop))
+        ));
+        assert!(matches!(
+            request_event(wire::RequestBody::UartRehearsalStatus),
+            Event::RehearsalAction(RehearsalCall::Status)
+        ));
+        assert_eq!(
+            rehearsal_reply(Ok(Idle), Some(Start)),
+            wire::ReplyBody::Refused(wire::Refusal::Stale)
+        );
+        assert_eq!(
+            rehearsal_reply(Ok(Running), Some(Stop)),
+            wire::ReplyBody::Refused(wire::Refusal::Stale)
+        );
+        assert_eq!(
+            rehearsal_reply(Ok(Completed), None),
+            wire::ReplyBody::UartRehearsal(wire::UartRehearsalStatus::Completed)
+        );
+        assert_eq!(
+            rehearsal_reply(Ok(Stopped), Some(Stop)),
+            wire::ReplyBody::UartRehearsal(wire::UartRehearsalStatus::Stopped)
+        );
+        assert_eq!(
+            rehearsal_reply(Err(RehearsalRefusal::Cancelled), Some(Start)),
+            wire::ReplyBody::Refused(wire::Refusal::Cancelled)
+        );
     }
 
     #[test]
@@ -2527,6 +2913,8 @@ mod assembled_fixture {
     const ENTRY: &str = "mcp_desktop::assembled_fixture::desktop_fixture_entry";
     const UART_CLOSE_ENTRY: &str =
         "mcp_desktop::assembled_fixture::desktop_uart_close_fixture_entry";
+    const REHEARSAL_ENTRY: &str =
+        "mcp_desktop::assembled_fixture::desktop_rehearsal_refusal_fixture_entry";
     const FACTORY_ENTRY: &str = "mcp_desktop::assembled_fixture::desktop_factory_fixture_entry";
     const FACTORY_CANCEL_ENTRY: &str =
         "mcp_desktop::assembled_fixture::desktop_factory_cancel_entry";
@@ -2598,6 +2986,12 @@ mod assembled_fixture {
     #[ignore = "requires the explicitly assembled harness-free Windows MCP adapter"]
     fn assembled_uart_close_refusal_owned_stdio() -> io::Result<()> {
         assemble(UART_CLOSE_ENTRY)
+    }
+
+    #[test]
+    #[ignore = "requires the explicitly assembled harness-free Windows MCP adapter"]
+    fn assembled_uart_rehearsal_refusal_owned_stdio() -> io::Result<()> {
+        assemble(REHEARSAL_ENTRY)
     }
 
     fn assemble(entry: &str) -> io::Result<()> {
@@ -2864,6 +3258,97 @@ mod assembled_fixture {
                 && reason.is_none_or(|code| payload["structuredContent"]["code"] == code),
             "refusal missing or leaks chart state",
         )
+    }
+
+    #[test]
+    fn desktop_rehearsal_refusal_fixture_entry() -> io::Result<()> {
+        if std::env::args()
+            .skip(1)
+            .ne(["--exact", REHEARSAL_ENTRY, "--nocapture"])
+        {
+            return Ok(());
+        }
+        let path = std::env::current_exe()?;
+        require(
+            path.file_name() == Some(std::ffi::OsStr::new("janus-ui.exe")),
+            "unexpected isolated desktop name",
+        )?;
+        let base = crate::mcp_live::tests::target(8, 12, 14);
+        let target = Target {
+            binding: StreamBinding {
+                transport: TransportType::Serial,
+                ..base.binding
+            },
+            ..base
+        };
+        let mut world = FixtureWorld {
+            target,
+            view: crate::pages::plot::PlotWorkspace::private_mcp_fixture_view(target),
+            desktop: Desktop::default(),
+        };
+        let mut service = AppService::new();
+        world.desktop.enable(true);
+        world
+            .desktop
+            .select_scope(NativeScope::UartWaitOnlyRehearsal);
+        require(
+            !rehearsal_target_current(&service, target),
+            "fabricated UART entered eligible picker",
+        )?;
+        // Deliberately inject a synthetic view into the desktop for this negative
+        // test. The real Windows peer handshake must still not publish a roster.
+        world.poll();
+        world.desktop.select(target);
+        world.desktop.start_task(Some(target), None, Instant::now());
+        world.phase(Phase::Invite)?;
+        let invitation = &world.desktop.task.as_ref().ok_or_else(denied)?.host;
+        let mut client = Client::open(&path.with_file_name("janus-mcp.exe"), invitation)?;
+        world.phase(Phase::Confirm)?;
+        let roster_is_absent = |answer: &Value| {
+            answer["result"]["tools"].as_array().is_some_and(|tools| {
+                tools.iter().all(|tool| {
+                    tool["name"]
+                        .as_str()
+                        .is_some_and(|name| !name.starts_with("uart_rehearsal_"))
+                })
+            })
+        };
+        client.send(1, "tools/list", json!({}))?;
+        require(
+            roster_is_absent(&world.response(&client, 1)?),
+            "rehearsal scope visible before grant",
+        )?;
+        world.desktop.confirm(world.desktop.generation());
+        tick(|| {
+            world.poll();
+            let observed = world.desktop.rehearsal.pairing;
+            world
+                .desktop
+                .sync_rehearsal(&mut service, true, Instant::now());
+            Ok(observed)
+        })?;
+        require(
+            world.desktop.phase() == Phase::Idle && world.desktop.rehearsal.grant.is_none(),
+            "synthetic view gained rehearsal authority",
+        )?;
+        client.send(2, "tools/list", json!({}))?;
+        require(
+            roster_is_absent(&world.response(&client, 2)?),
+            "refused UART published rehearsal tools",
+        )?;
+        client.call(3, "uart_rehearsal_start", json!({}))?;
+        let result = world.response(&client, 3)?;
+        require(
+            result["error"]["code"] == -32602
+                || (result["result"]["isError"] == true
+                    && result["result"]["structuredContent"]["code"] == "notPaired"),
+            "refused UART accepted rehearsal Start",
+        )?;
+        staged(
+            client.finish(),
+            "waiting for refused rehearsal adapter stdio EOF",
+        )?;
+        io::stderr().write_all(PASS)
     }
 
     #[test]

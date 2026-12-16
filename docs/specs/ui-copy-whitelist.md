@@ -64,6 +64,13 @@
 - 原始收发数据保存在本地，最多 5 分钟或 32 MiB / Raw RX and TX are stored locally, up to 5 minutes or 32 MiB
 - 批准开始录制 / Approve Recording Start；批准停止录制 / Approve Recording Stop
 
+### 本地 MCP：串口等待演练预览
+
+- 串口等待演练 / UART Wait-Only Rehearsal；已打开的串口波形 / Open UART Waveform。
+- 固定等待两次，每次 10 秒；不收发数据，不运行脚本 / Two fixed 10-second waits; no data exchange or scripts。
+- 批准开始演练 / Approve Rehearsal Start；批准停止演练 / Approve Rehearsal Stop；拒绝 / Deny。
+- 未开始 / Not Started；运行中 / Running；已暂停 / Paused；正在停止 / Stopping；已完成 / Completed；已停止 / Stopped；错误 / Error。
+
 ### 本地 MCP：GH-RPC 查询预览
 
 - GH-RPC LinkStatus 查询 / GH-RPC LinkStatus Query
