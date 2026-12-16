@@ -176,7 +176,7 @@ pub(super) struct Book {
     blocked: bool,
     status: Option<String>,
     deleting: bool,
-    drafts: HashMap<String, ([String; 7], bool, bool)>,
+    drafts: HashMap<String, SavedDraft>,
     clean_session: bool,
     keep_alive: Entity<InputState>,
     one_shot: OneShot,
@@ -231,8 +231,26 @@ impl Book {
         }
     }
 }
+type SavedDraft = ([String; 7], bool, bool);
+fn take_open_draft(
+    drafts: &mut HashMap<String, SavedDraft>,
+    key: Option<&str>,
+) -> Option<SavedDraft> {
+    drafts.remove(key?)
+}
+#[test]
+fn mqtt_new_never_resumes_the_anonymous_draft() {
+    let mut saved = HashMap::new();
+    let prior = (std::array::from_fn(|i| format!("field{i}")), false, false);
+    saved.insert("".into(), prior.clone());
+    saved.insert("saved".into(), prior.clone());
+    assert_eq!(take_open_draft(&mut saved, None), None);
+    assert_eq!(take_open_draft(&mut saved, Some("saved")), Some(prior));
+}
+
 enum Edit {
-    Open(Option<String>),
+    New,
+    Open(String),
     Copy,
     Save,
     Delete,
@@ -283,15 +301,17 @@ impl JanusApp {
             Edit::Toggle => book.open = Some(!book.open.unwrap_or(wide)),
             Edit::More => book.advanced = !book.advanced,
             Edit::Refresh => set(&e.values[2].1, &defaults("mqtt").client, w, cx),
-            Edit::Open(_) | Edit::Copy => {
+            Edit::Open(_) | Edit::New | Edit::Copy => {
                 let prior = book.values(e, cx);
-                let key = book.selected.clone().unwrap_or_default();
+                let key = book.selected.clone();
                 if matches!(act, Edit::Copy) && book.selected.is_none() {
                     return;
                 }
                 book.one_shot = OneShot::new(w, cx);
-                book.drafts
-                    .insert(key, (prior.clone(), e.opts.tls, book.clean_session));
+                if let Some(key) = key {
+                    book.drafts
+                        .insert(key, (prior.clone(), e.opts.tls, book.clean_session));
+                }
                 let (id, v) = match act {
                     Edit::Copy => {
                         let mut v = prior;
@@ -299,8 +319,13 @@ impl JanusApp {
                         v[4] = defaults("mqtt").client;
                         (None, Some((v, e.opts.tls, book.clean_session)))
                     }
-                    Edit::Open(id) => {
-                        let v = book.drafts.remove(id.as_deref().unwrap_or("")).or_else(|| {
+                    Edit::Open(_) | Edit::New => {
+                        let id = if let Edit::Open(id) = act {
+                            Some(id)
+                        } else {
+                            None
+                        };
+                        let v = take_open_draft(&mut book.drafts, id.as_deref()).or_else(|| {
                             book.profiles
                                 .iter()
                                 .find(|p| Some(&p.id) == id.as_ref())
@@ -556,7 +581,7 @@ pub(in super::super) fn landing(
                         .truncate(),
                     )
                     .on_click(crate::JanusApp::window_listener(cx, move |a, _, w, cx| {
-                        a.broker_edit(Edit::Open(Some(id.clone())), w, cx)
+                        a.broker_edit(Edit::Open(id.clone()), w, cx)
                     })),
             );
         }
@@ -571,12 +596,7 @@ pub(in super::super) fn landing(
                         .aria_label(l("搜索连接", "Search connections"))
                         .prefix(Icon::new(IconId::Search).size(px(control::INLINE_ICON))),
                 )
-                .child(edit(
-                    "mqtt-new",
-                    l("+ 新建连接", "+ New"),
-                    || Edit::Open(None),
-                    cx,
-                ))
+                .child(edit("mqtt-new", l("+ 新建连接", "+ New"), || Edit::New, cx))
                 .child(list),
         )
     }
