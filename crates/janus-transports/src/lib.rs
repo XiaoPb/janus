@@ -12,7 +12,13 @@ mod serial;
 mod tcp;
 pub use tcp::TcpTransport;
 
+#[cfg(all(windows, feature = "mcp-serial-unconfigured-open"))]
+pub use serial::WindowsUnconfiguredSerial;
 pub use serial::{SerialConfig, SerialError, SerialPortInfo, SerialTransport, list_serial_ports};
+#[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
+pub use serial::{WindowsConfiguredSerial, WindowsSerialCleanupWitness, WindowsSerialHandoffOwner};
+#[cfg(all(windows, feature = "mcp-serial-identity"))]
+pub use serial::{WindowsSerialIdentity, WindowsSerialIdentityError};
 
 use parking_lot::Mutex;
 use std::{

@@ -5,7 +5,7 @@
 //! never waits on a read call.
 
 use std::{
-    io::{ErrorKind, Read, Write},
+    io::{ErrorKind, Read},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -115,6 +115,13 @@ pub use windows_metadata::mcp_serial_identity::{
     WindowsSerialIdentity, WindowsSerialIdentityError,
 };
 
+#[cfg(all(windows, feature = "mcp-serial-unconfigured-open"))]
+pub use windows_metadata::mcp_serial_identity::WindowsUnconfiguredSerial;
+#[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
+pub use windows_metadata::mcp_serial_identity::{
+    WindowsConfiguredSerial, WindowsSerialHandoffOwner,
+};
+
 /// Enumerates serial ports on the host.
 pub fn list_serial_ports() -> Result<Vec<SerialPortInfo>, SerialError> {
     let ports =
@@ -153,13 +160,125 @@ pub fn list_serial_ports() -> Result<Vec<SerialPortInfo>, SerialError> {
 
 use crate::Subscribers;
 
+// Declare the handle first so its OS close precedes signal release.
+struct SerialHandle {
+    port: Box<dyn SerialPort>,
+    #[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
+    _marker: Option<Arc<()>>,
+}
+
+#[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
+mod verified {
+    use super::*;
+
+    pub(super) enum OpenSource {
+        Ordinary,
+        VerifiedOnce(Option<(SerialHandle, SerialHandle)>, Arc<Lease>),
+    }
+    impl OpenSource {
+        pub(super) fn take_verified(
+            &mut self,
+        ) -> Result<Option<(SerialHandle, SerialHandle)>, TransportError> {
+            match self {
+                Self::Ordinary => Ok(None),
+                Self::VerifiedOnce(port, lease) => {
+                    let port = port.take().ok_or(TransportError::NotOpen)?;
+                    if lease.state() != State::Reserved {
+                        return Err(TransportError::NotOpen);
+                    }
+                    Ok(Some(port))
+                }
+            }
+        }
+        pub(super) fn retire_unused(&mut self) {
+            if let Self::VerifiedOnce(port, lease) = self {
+                lease.revoke();
+                drop(port.take());
+            }
+        }
+        pub(super) fn lease(&self) -> Option<Arc<Lease>> {
+            match self {
+                Self::Ordinary => None,
+                Self::VerifiedOnce(_, lease) => Some(lease.clone()),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum State {
+        Reserved,
+        Started,
+        Adopted,
+        Revoked,
+    }
+    pub(super) struct Lease {
+        state: Mutex<State>,
+        deadline: Instant,
+    }
+    impl Lease {
+        pub(super) fn new(deadline: Instant) -> Self {
+            Self {
+                state: Mutex::new(State::Reserved),
+                deadline,
+            }
+        }
+        fn update_expiry(&self, state: &mut State) {
+            if matches!(*state, State::Reserved | State::Started) && Instant::now() >= self.deadline
+            {
+                *state = State::Revoked;
+            }
+        }
+        pub(super) fn state(&self) -> State {
+            let mut state = self.state.lock();
+            self.update_expiry(&mut state);
+            *state
+        }
+        fn transition(&self, from: State, to: State) -> bool {
+            let mut state = self.state.lock();
+            self.update_expiry(&mut state);
+            if *state != from {
+                return false;
+            }
+            *state = to;
+            true
+        }
+        pub(super) fn start(&self) -> bool {
+            self.transition(State::Reserved, State::Started)
+        }
+        pub(super) fn adopt(&self) -> bool {
+            self.transition(State::Started, State::Adopted)
+        }
+        pub(super) fn revoke(&self) {
+            let mut state = self.state.lock();
+            if *state != State::Adopted {
+                *state = State::Revoked;
+            }
+        }
+    }
+
+    /// Read-only release signal for one staged port, never a name-based close.
+    /// After all handle markers die, the exact one-shot handles cannot reappear.
+    pub struct WindowsSerialCleanupWitness(pub(super) std::sync::Weak<()>);
+    impl WindowsSerialCleanupWitness {
+        pub fn is_released(&self) -> bool {
+            self.0.strong_count() == 0
+        }
+    }
+}
+#[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
+pub use verified::WindowsSerialCleanupWitness;
+#[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
+use verified::{Lease as WindowsSerialLease, OpenSource, State as VerifiedState};
+
 /// Serial transport owning the port handle, a reader thread and statistics.
 pub struct SerialTransport {
     config: SerialConfig,
     subscribers: Subscribers<DataPacket>,
     event_sender: Option<mpsc::Sender<TransportEvent>>,
     event_receiver: Mutex<Option<mpsc::Receiver<TransportEvent>>>,
-    write_port: Arc<Mutex<Option<Box<dyn SerialPort>>>>,
+    write_port: Arc<Mutex<Option<SerialHandle>>>,
+    #[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
+    open_source: OpenSource,
     stop: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
     rx_bytes: Arc<AtomicU64>,
@@ -187,12 +306,63 @@ impl SerialTransport {
             event_sender: Some(event_sender),
             event_receiver: Mutex::new(Some(event_receiver)),
             write_port: Arc::new(Mutex::new(None)),
+            #[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
+            open_source: OpenSource::Ordinary,
             stop: Arc::new(AtomicBool::new(false)),
             reader: None,
             rx_bytes: Arc::new(AtomicU64::new(0)),
             tx_bytes: Arc::new(AtomicU64::new(0)),
             session: Arc::new(Mutex::new(None)),
         }
+    }
+
+    #[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
+    fn verified_once(
+        config: SerialConfig,
+        writer: serialport::COMPort,
+        reader: serialport::COMPort,
+        deadline: Instant,
+    ) -> (Self, Arc<WindowsSerialLease>, WindowsSerialCleanupWitness) {
+        Self::verified_port(config, Box::new(writer), Box::new(reader), deadline)
+    }
+
+    #[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
+    fn verified_port(
+        config: SerialConfig,
+        writer: Box<dyn SerialPort>,
+        reader: Box<dyn SerialPort>,
+        deadline: Instant,
+    ) -> (Self, Arc<WindowsSerialLease>, WindowsSerialCleanupWitness) {
+        let mut transport = Self::new(config);
+        let marker = Arc::new(());
+        let cleanup = WindowsSerialCleanupWitness(Arc::downgrade(&marker));
+        let lease = Arc::new(WindowsSerialLease::new(deadline));
+        transport.open_source = OpenSource::VerifiedOnce(
+            Some((
+                SerialHandle {
+                    port: writer,
+                    _marker: Some(marker.clone()),
+                },
+                SerialHandle {
+                    port: reader,
+                    _marker: Some(marker),
+                },
+            )),
+            lease.clone(),
+        );
+        (transport, lease, cleanup)
+    }
+
+    fn require_adopted(&self) -> Result<(), TransportError> {
+        #[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
+        if self
+            .open_source
+            .lease()
+            .is_some_and(|lease| lease.state() != VerifiedState::Adopted)
+        {
+            return Err(TransportError::NotOpen);
+        }
+        Ok(())
     }
 
     pub fn config(&self) -> &SerialConfig {
@@ -305,8 +475,9 @@ impl Transport for SerialTransport {
                 "Cannot change port in an open session".into(),
             ));
         }
+        self.require_adopted()?;
         let mut guard = self.write_port.lock();
-        let port = guard.as_deref_mut().ok_or(TransportError::NotOpen)?;
+        let port = guard.as_mut().ok_or(TransportError::NotOpen)?.port.as_mut();
         if let Err(e) = apply_settings(port, &next) {
             apply_settings(port, &self.config).map_err(|rollback| {
                 TransportError::Operation(format!(
@@ -326,12 +497,37 @@ impl Transport for SerialTransport {
         }
 
         self.stop.store(false, Ordering::Release);
-        let port = self.open_port()?;
-        let read_port = port.try_clone().map_err(|error| SerialError::Open {
-            port: self.config.port_name.clone(),
-            message: error.to_string(),
-        })?;
+        #[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
+        let lease = self.open_source.lease();
+        #[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
+        let verified = self.open_source.take_verified()?;
+        #[cfg(not(all(windows, feature = "mcp-serial-configured-handoff")))]
+        let verified = None;
+        let (port, read_port) = match verified {
+            Some(pair) => pair,
+            None => {
+                // Ordinary path only: verified sources deliver an already
+                // prepared non-inheritable pair and cannot reach this branch.
+                let writer = self.open_port()?;
+                let reader = writer.try_clone().map_err(|error| SerialError::Open {
+                    port: self.config.port_name.clone(),
+                    message: error.to_string(),
+                })?;
+                let wrap = |port| SerialHandle {
+                    port,
+                    #[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
+                    _marker: None,
+                };
+                (wrap(writer), wrap(reader))
+            }
+        };
+        #[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
+        if lease.as_ref().is_some_and(|lease| !lease.start()) {
+            return Err(TransportError::NotOpen);
+        }
         *self.write_port.lock() = Some(port);
+        #[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
+        let provisional_writer = self.write_port.clone();
 
         let stop = Arc::clone(&self.stop);
         let subscribers = self.subscribers.clone();
@@ -343,9 +539,29 @@ impl Transport for SerialTransport {
             .name(format!("janus-serial-rx-{port_name}"))
             .spawn(move || {
                 let mut port = read_port;
+                #[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
+                if let Some(lease) = lease {
+                    while !stop.load(Ordering::Acquire) {
+                        match lease.state() {
+                            VerifiedState::Adopted => break,
+                            VerifiedState::Reserved | VerifiedState::Started => {
+                                thread::sleep(READ_TIMEOUT)
+                            }
+                            VerifiedState::Revoked => {
+                                drop(provisional_writer.lock().take());
+                                drop(port);
+                                if let Some(sender) = session.lock().as_ref() {
+                                    let _ = sender
+                                        .send(driver::Notice::End(Err(TransportError::NotOpen)));
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
                 let mut buffer = [0_u8; READ_BUFFER_SIZE];
                 while !stop.load(Ordering::Acquire) {
-                    match port.read(&mut buffer) {
+                    match port.port.read(&mut buffer) {
                         Ok(0) => {}
                         Ok(count) => {
                             rx_bytes.fetch_add(count as u64, Ordering::Relaxed);
@@ -400,9 +616,10 @@ impl Transport for SerialTransport {
     }
 
     fn send(&mut self, data: &[u8]) -> Result<(), TransportError> {
+        self.require_adopted()?;
         {
             let mut guard = self.write_port.lock();
-            let port = guard.as_mut().ok_or(TransportError::NotOpen)?;
+            let port = guard.as_mut().ok_or(TransportError::NotOpen)?.port.as_mut();
             port.write_all(data)
                 .and_then(|()| port.flush())
                 .map_err(|error| {
@@ -420,6 +637,8 @@ impl Transport for SerialTransport {
     }
 
     fn close(&mut self) -> Result<(), TransportError> {
+        #[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
+        self.open_source.retire_unused();
         self.stop.store(true, Ordering::Release);
         let was_open = self.release_port().is_some();
         if let Some(reader) = self.reader.take() {
@@ -454,7 +673,7 @@ impl Transport for SerialTransport {
 }
 
 impl SerialTransport {
-    fn release_port(&self) -> Option<Box<dyn SerialPort>> {
+    fn release_port(&self) -> Option<SerialHandle> {
         self.write_port.lock().take()
     }
 }
@@ -493,6 +712,196 @@ impl From<SerialTransport> for Session {
 mod tests {
     use super::*;
 
+    #[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
+    #[test]
+    fn verified_handoff_once_never_falls_back_after_pending_cancel() {
+        let mut source = OpenSource::VerifiedOnce(
+            None,
+            Arc::new(WindowsSerialLease::new(Instant::now() + READ_TIMEOUT)),
+        );
+        assert!(source.take_verified().is_err());
+        assert!(source.take_verified().is_err());
+        source.retire_unused();
+        assert!(source.take_verified().is_err());
+        assert!(OpenSource::Ordinary.take_verified().unwrap().is_none());
+    }
+
+    #[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
+    mod verified_tests {
+        use super::*;
+        use serialport::{ClearBuffer, DataBits, FlowControl, StopBits};
+
+        #[derive(Default)]
+        struct Counters {
+            reads: AtomicU64,
+            writes: AtomicU64,
+            drops: AtomicU64,
+        }
+
+        struct Port {
+            counters: Arc<Counters>,
+        }
+        impl Drop for Port {
+            fn drop(&mut self) {
+                self.counters.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        impl std::io::Read for Port {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                self.counters.reads.fetch_add(1, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(1));
+                Err(ErrorKind::TimedOut.into())
+            }
+        }
+        impl std::io::Write for Port {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.counters.writes.fetch_add(1, Ordering::SeqCst);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        macro_rules! unused {
+            ($($name:ident($self:ident $(, $args:ident : $arg_types:ty)*) -> $ret:ty);*;) => {
+                $(fn $name(&$self,$($args:$arg_types),*) -> $ret { panic!(concat!(stringify!($name), " unexpected")) })*
+            };
+        }
+        macro_rules! unused_mut {
+            ($($name:ident($self:ident $(, $args:ident : $arg_types:ty)*) -> $ret:ty);*;) => {
+                $(fn $name(&mut $self,$($args:$arg_types),*) -> $ret { panic!(concat!(stringify!($name), " unexpected")) })*
+            };
+        }
+        impl SerialPort for Port {
+            unused! {
+                name(self) -> Option<String>;
+                baud_rate(self) -> serialport::Result<u32>;
+                data_bits(self) -> serialport::Result<DataBits>;
+                flow_control(self) -> serialport::Result<FlowControl>;
+                parity(self) -> serialport::Result<serialport::Parity>;
+                stop_bits(self) -> serialport::Result<StopBits>;
+                timeout(self) -> Duration;
+                bytes_to_read(self) -> serialport::Result<u32>;
+                bytes_to_write(self) -> serialport::Result<u32>;
+                clear(self, _buf: ClearBuffer) -> serialport::Result<()>;
+                set_break(self) -> serialport::Result<()>;
+                clear_break(self) -> serialport::Result<()>;
+            }
+            unused_mut! {
+                set_baud_rate(self, _val: u32) -> serialport::Result<()>;
+                set_data_bits(self, _val: DataBits) -> serialport::Result<()>;
+                set_flow_control(self, _val: FlowControl) -> serialport::Result<()>;
+                set_parity(self, _val: serialport::Parity) -> serialport::Result<()>;
+                set_stop_bits(self, _val: StopBits) -> serialport::Result<()>;
+                set_timeout(self, _val: Duration) -> serialport::Result<()>;
+                write_request_to_send(self, _val: bool) -> serialport::Result<()>;
+                write_data_terminal_ready(self, _val: bool) -> serialport::Result<()>;
+                read_clear_to_send(self) -> serialport::Result<bool>;
+                read_data_set_ready(self) -> serialport::Result<bool>;
+                read_ring_indicator(self) -> serialport::Result<bool>;
+                read_carrier_detect(self) -> serialport::Result<bool>;
+            }
+            fn try_clone(&self) -> serialport::Result<Box<dyn SerialPort>> {
+                panic!("guarded ports must never call serialport::try_clone")
+            }
+        }
+
+        fn owned(
+            deadline: Instant,
+        ) -> (
+            SerialTransport,
+            Arc<WindowsSerialLease>,
+            WindowsSerialCleanupWitness,
+            Arc<Counters>,
+        ) {
+            let counters = Arc::new(Counters::default());
+            let (transport, lease, cleanup) = SerialTransport::verified_port(
+                SerialConfig {
+                    port_name: "invalid:fixture:never-open".into(),
+                    ..SerialConfig::default()
+                },
+                Box::new(Port {
+                    counters: counters.clone(),
+                }),
+                Box::new(Port {
+                    counters: counters.clone(),
+                }),
+                deadline,
+            );
+            (transport, lease, cleanup, counters)
+        }
+
+        #[test]
+        fn verified_handoff_pending_never_reads_or_writes_and_revokes_exact_handles() {
+            let (mut transport, lease, cleanup, counters) =
+                owned(Instant::now() + Duration::from_secs(5));
+            assert!(!lease.adopt());
+            assert!(!cleanup.is_released());
+            transport.open().unwrap();
+            assert_eq!(lease.state(), VerifiedState::Started);
+            assert!(matches!(transport.send(b"x"), Err(TransportError::NotOpen)));
+            let params = janus_core::ConnectParams {
+                port_name: transport.config().port_name.clone(),
+                ..Default::default()
+            };
+            assert!(matches!(
+                transport.configure_serial(params),
+                Err(TransportError::NotOpen)
+            ));
+            lease.revoke();
+            let until = Instant::now() + Duration::from_secs(2);
+            while !cleanup.is_released() && Instant::now() < until {
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!lease.adopt());
+            assert!(cleanup.is_released());
+            assert!(!transport.is_open());
+            assert_eq!(counters.reads.load(Ordering::SeqCst), 0);
+            assert_eq!(counters.writes.load(Ordering::SeqCst), 0);
+            assert_eq!(counters.drops.load(Ordering::SeqCst), 2);
+            assert!(matches!(transport.open(), Err(TransportError::NotOpen)));
+        }
+
+        #[test]
+        fn verified_handoff_close_and_expired_sources_release_pair_cannot_open_twice() {
+            for early_close in [false, true] {
+                let now = Instant::now();
+                let deadline = if early_close {
+                    now + Duration::from_secs(5)
+                } else {
+                    now
+                };
+                let (mut transport, lease, cleanup, counters) = owned(deadline);
+                if early_close {
+                    transport.close().unwrap();
+                }
+                assert!(transport.open().is_err());
+                assert!(matches!(transport.open(), Err(TransportError::NotOpen)));
+                assert!(!lease.adopt());
+                assert!(cleanup.is_released());
+                assert_eq!(counters.drops.load(Ordering::SeqCst), 2);
+            }
+        }
+
+        #[test]
+        fn verified_handoff_adoption_transfers_exact_live_handles_to_local_close() {
+            let (mut transport, lease, cleanup, counters) =
+                owned(Instant::now() + Duration::from_secs(5));
+            transport.open().unwrap();
+            assert!(lease.adopt());
+            assert!(!lease.adopt());
+            lease.revoke();
+            assert_eq!(lease.state(), VerifiedState::Adopted);
+            assert!(!cleanup.is_released());
+            transport.send(b"local test").unwrap();
+            transport.close().unwrap();
+            assert!(cleanup.is_released());
+            assert_eq!(counters.writes.load(Ordering::SeqCst), 1);
+            assert_eq!(counters.drops.load(Ordering::SeqCst), 2);
+            assert!(matches!(transport.open(), Err(TransportError::NotOpen)));
+        }
+    }
+
     #[test]
     #[ignore = "enumerates host serial devices; run explicitly in an approved environment"]
     fn listing_ports_never_panics_on_the_host() {
@@ -525,7 +934,7 @@ mod tests {
             "{port:?}"
         );
         println!(
-            "{} · {} · {}",
+            "{} 路 {} 路 {}",
             port.port_name,
             port.manufacturer.unwrap_or_default(),
             port.product.unwrap_or_default()

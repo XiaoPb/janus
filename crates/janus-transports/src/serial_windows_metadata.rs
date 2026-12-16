@@ -165,9 +165,16 @@ pub(super) mod mcp_serial_identity {
     };
 
     #[cfg(feature = "mcp-serial-configured-handoff")]
-    use crate::serial::{READ_TIMEOUT, SerialConfig};
+    use crate::serial::{
+        READ_TIMEOUT, SerialConfig, SerialTransport, WindowsSerialCleanupWitness,
+        WindowsSerialLease,
+    };
     #[cfg(feature = "mcp-serial-configured-handoff")]
-    use std::time::Instant;
+    use std::{
+        os::windows::io::{BorrowedHandle, IntoRawHandle},
+        sync::Arc,
+        time::Instant,
+    };
     #[cfg(feature = "mcp-serial-configured-handoff")]
     use windows::Win32::Devices::Communication::{
         COMMTIMEOUTS, EVENPARITY, GetCommTimeouts, NOPARITY, ODDPARITY, ONESTOPBIT, SetCommState,
@@ -447,14 +454,128 @@ pub(super) mod mcp_serial_identity {
     /// This stage has no accessors for the handle, I/O, or runtime registration.
     #[cfg(feature = "mcp-serial-configured-handoff")]
     pub struct WindowsConfiguredSerial {
-        _handle: OwnedHandle,
+        handle: OwnedHandle,
         identity: WindowsSerialIdentity,
+        config: SerialConfig,
+        deadline: Instant,
+    }
+
+    /// Owner-thread authority for one provisional transport. It retains the
+    /// original !Send PnP witness, never the driver's serial handle.
+    #[cfg(feature = "mcp-serial-configured-handoff")]
+    pub struct WindowsSerialHandoffOwner {
+        identity: WindowsSerialIdentity,
+        deadline: Instant,
+        lease: Arc<WindowsSerialLease>,
+    }
+
+    #[cfg(feature = "mcp-serial-configured-handoff")]
+    impl WindowsSerialHandoffOwner {
+        /// Call only after the exact privately staged driver reports Open.
+        /// Before this CAS the driver cannot consume RX, transmit, or configure.
+        /// On error/drop the staged driver releases its own handles only.
+        pub fn adopt(self, current_local_approval: impl Fn() -> bool) -> Result<()> {
+            let active = || approval_active(self.deadline, Instant::now, &current_local_approval);
+            if active() && self.identity.is_current() && active() && self.lease.adopt() {
+                Ok(())
+            } else {
+                Err(Stale)
+            }
+        }
+    }
+
+    #[cfg(feature = "mcp-serial-configured-handoff")]
+    impl Drop for WindowsSerialHandoffOwner {
+        fn drop(&mut self) {
+            self.lease.revoke();
+        }
     }
 
     #[cfg(feature = "mcp-serial-configured-handoff")]
     impl WindowsConfiguredSerial {
         pub fn identity_is_current(&self) -> bool {
             self.identity.is_current()
+        }
+    }
+
+    #[cfg(feature = "mcp-serial-configured-handoff")]
+    impl WindowsConfiguredSerial {
+        /// Transfer only the owned exact interface handle and frozen framing.
+        /// The prospective driver can display the frozen port name, but has no
+        /// resolver or mutable approval callback, and cannot reopen by name.
+        pub fn prepare_handoff(
+            self,
+            deadline: Instant,
+            current_local_approval: impl Fn() -> bool,
+        ) -> Result<(
+            SerialTransport,
+            WindowsSerialHandoffOwner,
+            WindowsSerialCleanupWitness,
+        )> {
+            use serialport::SerialPort;
+            let Self {
+                handle,
+                identity,
+                config,
+                deadline: previous_deadline,
+            } = self;
+            let deadline = deadline.min(previous_deadline);
+            let active = || approval_active(deadline, Instant::now, &current_local_approval);
+            let guard = || {
+                if active() && identity.is_current() && active() {
+                    Ok(())
+                } else {
+                    Err(Stale)
+                }
+            };
+            guard()?;
+            // SAFETY: exclusive owned Win32 communications handle verified by
+            // previous stages. FromRawHandle transfers it unchanged, but its
+            // internal timeout cache starts at 100ms. Explicitly reapply the
+            // already approved timeout once on this SAME handle to sync cache.
+            // No DCB, line control or data operation dispatches during transfer.
+            let mut port =
+                unsafe { serialport::COMPort::from_raw_handle(handle.into_raw_handle()) };
+            guard()?;
+            port.set_timeout(READ_TIMEOUT)
+                .map_err(|_| ConfigurationFailed)?;
+            guard()?;
+            let raw = HANDLE(port.as_raw_handle());
+            let mut timeouts = COMMTIMEOUTS::default();
+            // SAFETY: exact owned communications handle still held by COMPort;
+            // GetCommTimeouts writes into a valid local structure, no new open.
+            unsafe { GetCommTimeouts(raw, &mut timeouts) }.map_err(|_| ConfigurationFailed)?;
+            if timeouts != guarded_timeouts() {
+                return Err(ConfigurationFailed);
+            }
+            guard()?;
+            // Do not use COMPort::try_clone: pinned serialport's Win32
+            // implementation creates an inheritable handle. BorrowedHandle's
+            // audited Windows std implementation duplicates with inherit=false
+            // and DUPLICATE_SAME_ACCESS, without any inheritable interval.
+            // SAFETY: this exact COMPort stays owned here through duplication.
+            let original = unsafe { BorrowedHandle::borrow_raw(port.as_raw_handle()) };
+            let read_owned = original
+                .try_clone_to_owned()
+                .map_err(|_| HandleUnavailable)?;
+            guard()?;
+            // SAFETY: ownership of the exact non-inheritable duplicate transfers.
+            // Its cache defaults to 100ms; this receive-only handle's Read impl
+            // uses ReadFile directly and the existing kernel timeouts.
+            // Do not reset any settings or timeouts on this duplicate.
+            let reader =
+                unsafe { serialport::COMPort::from_raw_handle(read_owned.into_raw_handle()) };
+            let (transport, lease, cleanup) =
+                SerialTransport::verified_once(config, port, reader, deadline);
+            Ok((
+                transport,
+                WindowsSerialHandoffOwner {
+                    identity,
+                    deadline,
+                    lease,
+                },
+                cleanup,
+            ))
         }
     }
 
@@ -483,8 +604,10 @@ pub(super) mod mcp_serial_identity {
                 active() && identity.is_current() && active()
             })?;
             Ok(WindowsConfiguredSerial {
-                _handle: handle,
+                handle,
                 identity,
+                config: approved,
+                deadline,
             })
         }
     }
@@ -561,15 +684,7 @@ pub(super) mod mcp_serial_identity {
         ) {
             return Err(ConfigurationFailed);
         }
-        let read_write_ms = READ_TIMEOUT.as_millis() as u32;
-        // Matches the existing synchronous serialport Windows timeout policy.
-        let timeouts = COMMTIMEOUTS {
-            ReadIntervalTimeout: u32::MAX,
-            ReadTotalTimeoutMultiplier: u32::MAX,
-            ReadTotalTimeoutConstant: read_write_ms,
-            WriteTotalTimeoutMultiplier: 0,
-            WriteTotalTimeoutConstant: read_write_ms,
-        };
+        let timeouts = guarded_timeouts();
         guard()?;
         backend.write_timeouts(&handle, &timeouts)?;
         guard()?;
@@ -578,6 +693,19 @@ pub(super) mod mcp_serial_identity {
         }
         guard()?;
         Ok(handle)
+    }
+
+    #[cfg(feature = "mcp-serial-configured-handoff")]
+    fn guarded_timeouts() -> COMMTIMEOUTS {
+        let read_write_ms = READ_TIMEOUT.as_millis() as u32;
+        // Matches the existing synchronous serialport Windows timeout policy.
+        COMMTIMEOUTS {
+            ReadIntervalTimeout: u32::MAX,
+            ReadTotalTimeoutMultiplier: u32::MAX,
+            ReadTotalTimeoutConstant: read_write_ms,
+            WriteTotalTimeoutMultiplier: 0,
+            WriteTotalTimeoutConstant: read_write_ms,
+        }
     }
 
     #[cfg(feature = "mcp-serial-configured-handoff")]
