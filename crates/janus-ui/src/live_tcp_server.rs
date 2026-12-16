@@ -29,12 +29,17 @@ struct ListenerTab {
 #[derive(Default)]
 pub(super) struct ServerUi {
     server: bool,
+    rfc_client: bool,
+    pub(super) rfc_failure: Option<bool>,
     draft: Option<Draft>,
     error: Option<&'static str>,
     tabs: BTreeMap<u64, ListenerTab>,
 }
 
 impl ServerUi {
+    pub(super) fn rfc_client_selected(&self) -> bool {
+        self.rfc_client
+    }
     pub(super) fn ensure(&mut self, w: &mut Window, cx: &mut Cx<'_>) {
         if self.draft.is_none() {
             let host = cx.new(|cx| InputState::new(w, cx).default_value("127.0.0.1"));
@@ -134,7 +139,9 @@ impl JanusApp {
                 s.epoch = key.epoch;
                 s.hardware = true;
                 s.hidden_tcp_peer = true;
-                s.network = Some(Link::new(*key, endpoint.to_string()));
+                let mut link = Link::new(*key, endpoint.to_string());
+                link.tcp_tab_endpoint = Some(*endpoint);
+                s.network = Some(link);
                 let mut profile = Profile::sample("tcp", 0);
                 profile.host = endpoint.ip().to_string();
                 profile.port = endpoint.port().to_string();
@@ -232,6 +239,17 @@ impl JanusApp {
     pub(super) fn tcp_listener_footer(&self, en: bool) -> Option<String> {
         let net = self.devices_ui.network.as_ref()?;
         let Some(id) = self.devices_ui.active_tab("tcp") else {
+            if net.tcp_server.rfc_client_selected() {
+                return net.tcp_server.rfc_failure.map(|invalid| {
+                    match (invalid, en) {
+                        (true, true) => "Invalid RFC 2217 parameters",
+                        (true, false) => "RFC 2217 参数无效",
+                        (false, true) => "RFC 2217 connection failed",
+                        (false, false) => "RFC 2217 连接失败",
+                    }
+                    .into()
+                });
+            }
             return net
                 .tcp_server
                 .error
@@ -278,17 +296,31 @@ impl JanusApp {
             return client(cx);
         };
         let mut modes = div().flex().gap(px(space::SM));
-        for (server, label) in [
-            (false, if en { "Client" } else { "客户端" }),
-            (true, if en { "Server" } else { "服务端" }),
+        for (mode, label) in [
+            (0, if en { "Client" } else { "客户端" }),
+            (1, if en { "Server" } else { "服务端" }),
+            (
+                2,
+                if en {
+                    "RFC 2217 Client"
+                } else {
+                    "RFC 2217 客户端"
+                },
+            ),
         ] {
             modes = modes.child(
-                crate::ui::regular_button(Button::new(("tcp-mode", usize::from(server))))
+                crate::ui::regular_button(Button::new(("tcp-mode", mode as usize)))
                     .label(label)
-                    .toggled(net.tcp_server.server == server)
+                    .toggled(match mode {
+                        1 => net.tcp_server.server,
+                        2 => net.tcp_server.rfc_client,
+                        _ => !net.tcp_server.server && !net.tcp_server.rfc_client,
+                    })
+                    .disabled(net.busy.contains(&Route::Tcp))
                     .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
                         if let Some(net) = &mut app.devices_ui.network {
-                            net.tcp_server.server = server;
+                            net.tcp_server.server = mode == 1;
+                            net.tcp_server.rfc_client = mode == 2;
                             net.tcp_server.error = None;
                             cx.notify();
                         }
@@ -302,6 +334,11 @@ impl JanusApp {
             .p(px(space::MD))
             .gap(px(space::MD))
             .child(modes);
+        if net.tcp_server.rfc_client {
+            return body
+                .child(super::rfc2217::client_form(self, t, cx))
+                .into_any_element();
+        }
         if !net.tcp_server.server {
             return body.child(client(cx)).into_any_element();
         }

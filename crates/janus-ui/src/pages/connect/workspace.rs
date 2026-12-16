@@ -1344,7 +1344,11 @@ fn tcp_tab_label(s: &Session, language: Language) -> String {
             return format!("Server {endpoint}");
         }
         if let Some(link) = &s.network {
-            return format!("Client {}", link.label);
+            return if let Some(endpoint) = link.tcp_tab_endpoint {
+                format!("Client {endpoint}")
+            } else {
+                format!("Client {}", link.label)
+            };
         }
     }
     tr(s.listener() && language == Language::English, s.name()).to_owned()
@@ -1370,6 +1374,14 @@ fn tcp_titles_label_roles_without_changing_session_names() {
         "Client 127.0.0.1:2217"
     );
     assert_eq!(client.name(), "127.0.0.1:2217");
+    let mut dns = network::Link::new(key, "localhost:2217".into());
+    dns.tcp_tab_endpoint = Some("[::1]:2217".parse().unwrap());
+    client.network = Some(dns);
+    assert_eq!(
+        tcp_tab_label(&client, Language::English),
+        "Client [::1]:2217"
+    );
+    assert_eq!(client.name(), "localhost:2217");
 }
 
 type Cx<'a> = Context<'a, JanusApp>;

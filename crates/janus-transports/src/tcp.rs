@@ -1,7 +1,7 @@
 use std::{
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs},
-    sync::{Arc, mpsc},
+    sync::{Arc, OnceLock, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -247,8 +247,8 @@ impl TcpTransport {
     }
 }
 
-impl Transport for TcpTransport {
-    fn open(&mut self) -> Result<(), TransportError> {
+impl TcpTransport {
+    fn open_with_peer(&mut self) -> Result<SocketAddr, TransportError> {
         if self.is_open() {
             return Err(TransportError::AlreadyOpen);
         }
@@ -273,6 +273,7 @@ impl Transport for TcpTransport {
                 IO_TIMEOUT
             }))
             .map_err(fail)?;
+        let address = writer.peer_addr().map_err(fail)?;
         let reader = writer.try_clone().map_err(fail)?;
         let shared = self.state.clone();
         // Serialize Open before any RX or immediate peer EOF.
@@ -285,7 +286,13 @@ impl Transport for TcpTransport {
         );
         state.writer = Some(writer);
         state.emit(TransportEvent::Open);
-        Ok(())
+        Ok(address)
+    }
+}
+
+impl Transport for TcpTransport {
+    fn open(&mut self) -> Result<(), TransportError> {
+        self.open_with_peer().map(drop)
     }
 
     fn send(&mut self, data: &[u8]) -> Result<(), TransportError> {
@@ -331,10 +338,25 @@ impl Drop for TcpTransport {
     }
 }
 
-impl From<TcpTransport> for Session {
-    fn from(mut transport: TcpTransport) -> Self {
-        let address = transport.endpoint.to_string();
-        Session::new(
+/// Read-only record of the actual peer selected by a TCP session handshake.
+#[derive(Clone, Default)]
+pub struct TcpConnectedPeer(Arc<OnceLock<SocketAddr>>);
+
+impl TcpConnectedPeer {
+    /// Set only after a successful socket open, before the session emits Opened.
+    pub fn get(&self) -> Option<&SocketAddr> {
+        self.0.get()
+    }
+}
+
+impl TcpTransport {
+    /// Build the normal push session and an observer for the connected peer.
+    /// Hostnames resolve only through the original connect path.
+    pub fn into_session_with_peer(mut self) -> (Session, TcpConnectedPeer) {
+        let endpoint = self.endpoint.to_string();
+        let peer = TcpConnectedPeer::default();
+        let record = peer.clone();
+        let session = Session::new(
             Capabilities {
                 boundary: Boundary::Stream,
                 rx: Route::Default,
@@ -343,13 +365,21 @@ impl From<TcpTransport> for Session {
             },
             move |commands, out| {
                 let (notice_tx, notice_rx) = driver::notice_channel();
-                transport.state.lock().session = Some(notice_tx);
-                transport.open()?;
+                self.state.lock().session = Some(notice_tx);
+                let address = self.open_with_peer()?;
+                let _ = record.0.set(address);
                 out.opened();
-                driver::run(&mut transport, commands, notice_rx, out, Route::Default)
-                    .map_err(|e| TransportError::Operation(format!("TCP session {address}: {e}")))
+                driver::run(&mut self, commands, notice_rx, out, Route::Default)
+                    .map_err(|e| TransportError::Operation(format!("TCP session {endpoint}: {e}")))
             },
-        )
+        );
+        (session, peer)
+    }
+}
+
+impl From<TcpTransport> for Session {
+    fn from(transport: TcpTransport) -> Self {
+        transport.into_session_with_peer().0
     }
 }
 
@@ -374,6 +404,28 @@ mod tests {
             }
             Err(e) => panic!("loopback bind failed: {e}"),
         }
+    }
+
+    #[test]
+    fn hostname_session_reports_only_the_connected_peer() {
+        use crate::session::Transport as _;
+        let Some(server) = listener() else { return };
+        let address = server.local_addr().unwrap();
+        let (mut session, peer) = TcpTransport::with_host("localhost", address.port())
+            .unwrap()
+            .into_session_with_peer();
+        assert!(peer.get().is_none());
+        let events = session.take_events().unwrap();
+        session.open().unwrap();
+        assert_eq!(
+            events.recv_timeout(IO_TIMEOUT).unwrap(),
+            crate::session::Event::Opening
+        );
+        assert_eq!(
+            events.recv_timeout(IO_TIMEOUT).unwrap(),
+            crate::session::Event::Opened
+        );
+        assert_eq!(peer.get().copied(), Some(address));
     }
 
     #[test]

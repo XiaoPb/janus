@@ -15,6 +15,11 @@ pub enum NetworkTarget {
         host: String,
         port: u16,
     },
+    Rfc2217 {
+        host: String,
+        port: u16,
+        serial: ConnectParams,
+    },
     LocalEcho,
     MqttTcp {
         host: String,
@@ -34,6 +39,7 @@ pub struct PreparedNetwork {
     kind: TransportType,
     started: Instant,
     pub endpoint: String,
+    pub peer_endpoint: Option<SocketAddr>,
     identity: Option<crate::automation_plans::DeviceIdentity>,
 }
 
@@ -61,6 +67,9 @@ impl NetworkTarget {
             _ => None,
         };
         let mut echo = None;
+        let mut rfc_probe = None;
+        let mut peer_probe = None;
+        let rfc = matches!(&self, Self::Rfc2217 { .. });
         let (session, kind, endpoint) = match self {
             Self::MqttTcp {
                 host,
@@ -91,6 +100,23 @@ impl NetworkTarget {
                 );
                 (session, TransportType::Mqtt, format!("{host}:{port}"))
             }
+            Self::Rfc2217 { host, port, serial } => {
+                use std::net::ToSocketAddrs;
+                // Same syntax checks as raw clients, without opening a raw session.
+                let probe = TcpTransport::with_host(&host, port).map_err(io::Error::other)?;
+                let literal = host
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(&host);
+                let client = janus_transports::rfc2217::Rfc2217Client::with_addresses(
+                    (literal, port).to_socket_addrs()?,
+                    serial,
+                )
+                .map_err(io::Error::other)?;
+                let (session, connected_peer) = client.into_session_with_peer();
+                rfc_probe = Some(connected_peer);
+                (session, TransportType::Tcp, probe.endpoint())
+            }
             target => {
                 let tcp = match target {
                     Self::Tcp(addr) => TcpTransport::new(addr),
@@ -105,11 +131,16 @@ impl NetworkTarget {
                 }
                 .map_err(io::Error::other)?;
                 let endpoint = tcp.endpoint();
-                (TransportSession::from(tcp), TransportType::Tcp, endpoint)
+                let (session, probe) = tcp.into_session_with_peer();
+                peer_probe = Some(probe);
+                (session, TransportType::Tcp, endpoint)
             }
         };
         let handle = DeviceHandle::open(session)?;
-        let identity = if echo.is_some() {
+        let peer_endpoint = rfc_probe
+            .and_then(|probe| probe.get().copied())
+            .or_else(|| peer_probe.and_then(|probe| probe.get().copied()));
+        let identity = if echo.is_some() || rfc {
             None
         } else {
             mqtt.or_else(|| {
@@ -140,6 +171,7 @@ impl NetworkTarget {
             kind,
             started,
             endpoint,
+            peer_endpoint,
             identity,
         })
     }
@@ -311,6 +343,7 @@ impl AppService {
                 kind: TransportType::Tcp,
                 started: Instant::now(),
                 endpoint: endpoint.to_string(),
+                peer_endpoint: Some(endpoint),
                 // Ephemeral remote ports cannot identify a durable automation target.
                 identity: None,
             })?;
@@ -337,5 +370,50 @@ impl AppService {
             }
         }
         error.map_or(Ok(()), Err)
+    }
+}
+
+#[cfg(test)]
+mod rfc2217_target_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn rfc2217_target_refuses_raw_tcp_without_fallback() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            // TELNET DONT COM-PORT-OPTION: not a negotiated RFC 2217 session.
+            socket.write_all(&[255, 254, 44]).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let _ = io::copy(&mut socket, &mut io::sink());
+        });
+        let bad = NetworkTarget::Rfc2217 {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            serial: ConnectParams::default(),
+        }
+        .open();
+        assert!(bad.is_err());
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn raw_dns_keeps_configured_endpoint_and_reports_connected_peer() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ready = NetworkTarget::TcpHost {
+            host: "localhost".into(),
+            port: addr.port(),
+        }
+        .open()
+        .unwrap();
+        assert_eq!(ready.endpoint, format!("localhost:{}", addr.port()));
+        assert_eq!(ready.peer_endpoint, Some(addr));
+        let (peer, _) = listener.accept().unwrap();
+        drop(peer);
     }
 }

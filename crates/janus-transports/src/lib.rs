@@ -120,3 +120,4 @@ impl<T: Clone + Send + 'static> Subscribers<T> {
 
 #[cfg(feature = "ble-native")]
 pub mod ble;
+pub mod rfc2217;

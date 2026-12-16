@@ -4,6 +4,8 @@
 mod ble_terminal;
 #[path = "live_mqtt.rs"]
 pub(super) mod mqtt;
+#[path = "live_rfc2217.rs"]
+mod rfc2217;
 #[path = "live_tcp_server.rs"]
 mod tcp_server;
 use super::*;
@@ -31,6 +33,8 @@ const BLE_RESULT_HEIGHT: f32 = 52.;
 #[derive(Debug)]
 pub(crate) struct Link {
     key: SessionKey,
+    pub(super) rfc2217: bool,
+    pub(super) tcp_tab_endpoint: Option<std::net::SocketAddr>,
     pub(crate) label: String,
     // Only the original advertised name or explicit user alias. Never the display fallback.
     recording_alias: Option<String>,
@@ -166,6 +170,7 @@ pub(super) struct Network {
     scan_seconds: Option<u16>,
     default_scan_seconds: u16,
     tcp_server: tcp_server::ServerUi,
+    rfc_client: Option<rfc2217::Draft>,
 }
 #[path = "tcp_address.rs"]
 mod tcp_address;
@@ -328,6 +333,8 @@ impl Link {
     pub(super) fn new(key: SessionKey, label: String) -> Self {
         Self {
             key,
+            rfc2217: false,
+            tcp_tab_endpoint: None,
             label,
             recording_alias: None,
             error: None,
@@ -610,6 +617,7 @@ impl JanusApp {
             }
             return summary;
         };
+        let rfc = s.network.as_ref().is_some_and(|l| l.rfc2217);
         let state = match (s.online, s.disconnect_after_flush, en) {
             (false, _, true) => "Disconnected",
             (false, _, false) => "已断开",
@@ -619,13 +627,22 @@ impl JanusApp {
             _ => "已连接",
         };
         format!(
-            "{} · {state}{}{}    {}    TX {} B",
+            "{} · {state}{}{}{}    {}    TX {} B",
             if !s.online || k == "ble" {
                 s.name()
             } else if k == "mqtt" {
                 &s.profile.client
             } else {
                 "TCP"
+            },
+            if rfc {
+                format!(
+                    " · RFC 2217 · {} · {}",
+                    s.profile.baud,
+                    s.profile.frame_shorthand()
+                )
+            } else {
+                String::new()
             },
             ble_footer(s, en),
             status_config::summary(s, en),
@@ -647,6 +664,8 @@ impl JanusApp {
         let net = ui.network.get_or_insert_with(Default::default);
         if k == "tcp" && !detached {
             net.tcp_server.ensure(w, cx);
+            net.rfc_client
+                .get_or_insert_with(|| rfc2217::Draft::new(w, cx));
         }
         if k == "ble" && !detached {
             let default = self.preferences.applied().ble.clamp(1, 60);
@@ -749,6 +768,11 @@ impl JanusApp {
                 && let Some(s) = ui.mock.sessions.remove(&id)
             {
                 ui.create_fields(&s, w, cx);
+                if s.network.as_ref().is_some_and(|l| l.rfc2217)
+                    && let Some(f) = ui.fields.get_mut(&id)
+                {
+                    f.tcp_next = None;
+                }
                 let prefs = self.preferences.applied();
                 if let Some(fields) = ui.fields.get_mut(&id) {
                     fields.capture = Some(capture::Capture::new(
@@ -975,7 +999,11 @@ impl JanusApp {
                     route != Route::Tcp
                         || self.devices_ui.active_tab(k) != Some(id)
                         || !self.devices_ui.mock.sessions.get(&id).is_some_and(|s| {
-                            s.hardware && s.kind == "tcp" && s.epoch == epoch && s.panel.is_none()
+                            s.hardware
+                                && s.kind == "tcp"
+                                && s.epoch == epoch
+                                && s.panel.is_none()
+                                && s.network.as_ref().is_some_and(|link| !link.rfc2217)
                         })
                         || !self.devices_ui.fields.get(&id).is_some_and(|f| {
                             f.sidebar
@@ -1123,7 +1151,13 @@ impl JanusApp {
         if net.busy.contains(&route) {
             return;
         }
-        let mut p = e.snapshot(cx);
+        let rfc = k == "tcp" && source.is_none() && !echo && net.tcp_server.rfc_client_selected();
+        let mut p = if rfc {
+            let Some(d) = &net.rfc_client else { return };
+            d.profile(cx)
+        } else {
+            e.snapshot(cx)
+        };
         p.host = p.host.trim().to_owned();
         p.port = p.port.trim().to_owned();
         let ca = e.values.last().unwrap().1.read(cx).value().to_string();
@@ -1140,10 +1174,16 @@ impl JanusApp {
             cx.notify();
             return;
         }
-        let target = match target(k, &p, &ca, echo) {
+        let target = match if rfc {
+            rfc2217::target(&p)
+        } else {
+            target(k, &p, &ca, echo)
+        } {
             Ok(v) => v,
             Err(e) => {
-                if let Some((id, epoch)) = source {
+                if rfc {
+                    net.tcp_server.rfc_failure = Some(true);
+                } else if let Some((id, epoch)) = source {
                     if let Some(s) = ui.mock.sessions.get_mut(&id).filter(|s| s.epoch == epoch) {
                         s.config_error = if self.language == Language::English {
                             "Invalid connection parameters"
@@ -1169,6 +1209,9 @@ impl JanusApp {
             .filter(|_| k == "mqtt")
             .map(|b| b.name(cx))
             .filter(|s| !s.is_empty());
+        if rfc {
+            net.tcp_server.rfc_failure = None;
+        }
         net.busy.insert(route);
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -1182,12 +1225,13 @@ impl JanusApp {
                 net.busy.remove(&route);
                 match ready.map_err(|e| e.to_string()).and_then(|prepared| {
                     let endpoint = prepared.endpoint.clone();
+                    let peer_endpoint = prepared.peer_endpoint;
                     app.service
                         .attach_network(prepared)
-                        .map(|key| (key, endpoint))
+                        .map(|key| (key, endpoint, peer_endpoint))
                         .map_err(|e| e.to_string())
                 }) {
-                    Ok((key, endpoint)) => {
+                    Ok((key, endpoint, peer_endpoint)) => {
                         if echo && let Ok(addr) = endpoint.parse::<std::net::SocketAddr>() {
                             p.host = addr.ip().to_string();
                             p.port = addr.port().to_string();
@@ -1215,6 +1259,10 @@ impl JanusApp {
                         let mut link = Link::new(key, label);
                         link.recording_alias = profile_name;
                         link.profile_id = profile_id;
+                        link.rfc2217 = rfc;
+                        if !echo || !crate::workspace_probe_enabled() {
+                            link.tcp_tab_endpoint = peer_endpoint;
+                        }
                         s.network = Some(link);
                         s.configure(p);
                         let prefs = app.preferences.applied();
@@ -1243,7 +1291,9 @@ impl JanusApp {
                         crate::runtime_log::emit(crate::runtime_log::Event::TransportError(
                             crate::runtime_log::Transport::network(k),
                         ));
-                        if let Some((id, epoch)) = source {
+                        if rfc {
+                            net.tcp_server.rfc_failure = Some(false);
+                        } else if let Some((id, epoch)) = source {
                             if let Some(s) =
                                 ui.mock.sessions.get_mut(&id).filter(|s| s.epoch == epoch)
                             {

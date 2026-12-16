@@ -143,7 +143,12 @@ pub(super) fn parameters(s: &Session, f: &Fields, en: bool) -> Vec<(&'static str
         }
         "tcp" => {
             let mut rows = session_params::rows(s, f.applied_serial.as_ref(), en);
-            rows.push((l("超时 (s)", "Timeout (s)"), s.profile.seconds.clone()));
+            if s.network.as_ref().is_some_and(|link| link.rfc2217) {
+                rows.push((l("波特率", "Baud rate"), s.profile.baud.clone()));
+                rows.push((l("串口参数", "Frame"), s.profile.frame_shorthand()));
+            } else {
+                rows.push((l("超时 (s)", "Timeout (s)"), s.profile.seconds.clone()));
+            }
             rows
         }
         _ => session_params::rows(s, f.applied_serial.as_ref(), en),
