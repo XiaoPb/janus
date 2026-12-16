@@ -2,6 +2,8 @@
 //! Only explicit actions initiate I/O. A submitted request is not a wire event.
 #[path = "live_ble_terminal.rs"]
 mod ble_terminal;
+#[path = "network_history.rs"]
+mod history;
 #[path = "live_mqtt.rs"]
 pub(super) mod mqtt;
 #[path = "live_rfc2217.rs"]
@@ -36,6 +38,7 @@ struct MqttConnect {
     options: Mqtt311Options,
     clean: bool,
     recovery: bool,
+    keep_alive: u16,
     version: MqttVersion,
     websocket_path: Option<String>,
 }
@@ -247,12 +250,82 @@ pub(super) struct Network {
     scan: Scan,
     scan_seconds: Option<u16>,
     default_scan_seconds: u16,
+    history: Option<history::History>,
+    history_error: bool,
+    history_writer: Option<history::Writer>,
     tcp_server: tcp_server::ServerUi,
     rfc_client: Option<rfc2217::Draft>,
     rfc_server: rfc2217::ServerUi,
 }
 #[path = "tcp_address.rs"]
 mod tcp_address;
+
+fn remember_history(net: &mut Network, record: history::Completed, cx: &mut Cx<'_>) {
+    if net.history_writer.is_none() {
+        let Some(root) = crate::platform_paths::config_dir() else {
+            net.history_error = true;
+            return;
+        };
+        let Ok((writer, mut results)) = history::Writer::new(root) else {
+            net.history_error = true;
+            return;
+        };
+        net.history_writer = Some(writer);
+        cx.spawn(async move |this, cx| {
+            while let Some(result) = results.recv().await {
+                if this
+                    .update(cx, |app, cx| {
+                        let Some(net) = &mut app.devices_ui.network else {
+                            return;
+                        };
+                        net.history_error = result.is_err();
+                        if let Ok(history) = result {
+                            net.history = Some(history);
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+    if !net
+        .history_writer
+        .as_ref()
+        .is_some_and(|writer| writer.submit(record))
+    {
+        net.history_error = true;
+    }
+}
+
+fn set_tcp_history(e: &Editor, from: &history::Client, w: &mut Window, cx: &mut Cx<'_>) {
+    for (index, value) in [(0, from.host.clone()), (1, from.port.to_string())] {
+        e.values[index]
+            .1
+            .update(cx, |input, cx| input.set_value(value, w, cx));
+    }
+}
+
+fn pick_tcp_history(app: &mut JanusApp, record: history::Client, w: &mut Window, cx: &mut Cx<'_>) {
+    let ui = &mut app.devices_ui;
+    if app.route == Route::Tcp
+        && ui.active_tab("tcp").is_none()
+        && ui.network.as_ref().is_some_and(|net| {
+            !net.busy.contains(&Route::Tcp)
+                && net
+                    .history
+                    .as_ref()
+                    .is_some_and(|h| h.clients.contains(&record))
+        })
+        && let Some(editor) = ui.editors.get(&("tcp", 0))
+    {
+        set_tcp_history(editor, &record, w, cx);
+        cx.notify();
+    }
+}
 
 fn defaults(k: &str) -> Profile {
     defaults_with_route(k, tcp_address::local_host)
@@ -864,8 +937,19 @@ impl JanusApp {
         let detached = self.in_session_window();
         let ui = &mut self.devices_ui;
         let net = ui.network.get_or_insert_with(Default::default);
+        if matches!(k, "tcp" | "mqtt") && !detached && net.history.is_none() {
+            let result = history::History::local();
+            net.history_error = result.is_err();
+            net.history = Some(result.unwrap_or_default());
+        }
         if k == "tcp" && !detached {
-            net.tcp_server.ensure(w, cx);
+            net.tcp_server.ensure(
+                net.history
+                    .as_ref()
+                    .and_then(|h| h.listeners.first().copied()),
+                w,
+                cx,
+            );
             net.rfc_client
                 .get_or_insert_with(|| rfc2217::Draft::new(w, cx));
             net.rfc_server.ensure(w, cx);
@@ -935,12 +1019,48 @@ impl JanusApp {
         }
         ui.search_language = Some(self.language);
         if k != "ble" && !detached {
-            ui.editors.entry((k, 0)).or_insert_with(|| editor(k, w, cx));
+            ui.editors.entry((k, 0)).or_insert_with(|| {
+                let editor = editor(k, w, cx);
+                if k == "tcp"
+                    && let Some(record) = net.history.as_ref().and_then(|h| h.clients.first())
+                {
+                    set_tcp_history(&editor, record, w, cx);
+                    if history::startup_probe() {
+                        let restored = editor.snapshot(cx);
+                        assert_eq!(
+                            (restored.host, restored.port),
+                            (record.host.clone(), record.port.to_string())
+                        );
+                        assert!(net.history.as_ref().unwrap().clients.len() >= 2);
+                        eprintln!("JANUS_TCP_HISTORY_UI_OK");
+                    }
+                }
+                editor
+            });
         }
         if k == "mqtt" {
             let net = ui.network.as_mut().unwrap();
             if !detached {
-                net.book.get_or_insert_with(|| mqtt::Book::new(w, cx));
+                if net.book.is_none() {
+                    let mut book = mqtt::Book::new(w, cx);
+                    if let Some(record) = net.history.as_ref().and_then(|h| h.brokers.first()) {
+                        book.prefill_history(
+                            ui.editors.get_mut(&(k, 0)).expect("MQTT draft"),
+                            record,
+                            w,
+                            cx,
+                        );
+                    }
+                    if history::startup_probe() {
+                        let records = &net.history.as_ref().unwrap().brokers;
+                        let initial = records.first().expect("fixture broker");
+                        assert!(records.len() >= 2);
+                        assert!(!ui.mock.sessions.values().any(|s| s.kind == "mqtt"));
+                        book.verify_history_draft(&ui.editors[&(k, 0)], initial, cx);
+                        eprintln!("JANUS_MQTT_HISTORY_UI_OK");
+                    }
+                    net.book = Some(book);
+                }
                 if let Some(v) = net.ca_pick.take() {
                     ui.editors[&(k, 0)].values[3]
                         .1
@@ -1387,6 +1507,51 @@ impl JanusApp {
         let mqtt_recovery_enabled = mqtt_options
             .as_ref()
             .is_some_and(|connect| connect.recovery);
+        let history_entry = if echo || rfc {
+            None
+        } else if let Ok(port) = p.port.parse() {
+            let address = history::Client {
+                host: p.host.clone(),
+                port,
+            };
+            if let Some(connect) = &mqtt_options {
+                Some(history::Completed::Broker(history::Broker {
+                    address,
+                    client_id: p.client.trim().to_owned(),
+                    tls: p.tls,
+                    ca_path: if p.tls {
+                        ca.trim().to_owned()
+                    } else {
+                        String::new()
+                    },
+                    clean: connect.clean,
+                    protocol: connect.version,
+                    websocket_path: connect.websocket_path.clone(),
+                    keep_alive: connect.keep_alive,
+                }))
+            } else if k == "mqtt" {
+                Some(history::Completed::Broker(history::Broker {
+                    address,
+                    client_id: p.client.trim().to_owned(),
+                    tls: p.tls,
+                    ca_path: if p.tls {
+                        ca.trim().to_owned()
+                    } else {
+                        String::new()
+                    },
+                    clean: true,
+                    protocol: MqttVersion::V311,
+                    websocket_path: None,
+                    keep_alive: 0,
+                }))
+            } else if k == "tcp" {
+                Some(history::Completed::Client(address))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let chosen = match mqtt_options {
             Some(connect) => chosen.and_then(|base| connect.target(base)),
             None => chosen,
@@ -1445,6 +1610,12 @@ impl JanusApp {
                         .map_err(|e| e.to_string())
                 }) {
                     Ok((key, endpoint, peer_endpoint)) => {
+                        // The background open waited for Opened (after validated
+                        // MQTT CONNACK). A subsequent remote close or reconnect
+                        // can clear current readiness but cannot undo that success.
+                        if let Some(record) = history_entry {
+                            remember_history(net, record, cx);
+                        }
                         if echo && let Ok(addr) = endpoint.parse::<std::net::SocketAddr>() {
                             p.host = addr.ip().to_string();
                             p.port = addr.port().to_string();
@@ -2301,6 +2472,7 @@ mod tests {
     #[test]
     fn selected_mqtt_version_preserves_tcp_and_tls_without_downgrading() {
         let build = |version| MqttConnect {
+            keep_alive: 0,
             options: Mqtt311Options::new("fixture").unwrap(),
             clean: true,
             recovery: false,
@@ -2343,6 +2515,7 @@ mod tests {
     #[test]
     fn mqtt_websocket_path_and_tls_are_explicit_without_raw_fallback() {
         let config = |path: &str| MqttConnect {
+            keep_alive: 0,
             options: Mqtt311Options::new("fixture").unwrap(),
             clean: true,
             recovery: false,

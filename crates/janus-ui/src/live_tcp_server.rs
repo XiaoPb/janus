@@ -265,7 +265,7 @@ impl ServerUi {
     pub(super) fn rfc_client_selected(&self) -> bool {
         self.rfc_client
     }
-    pub(super) fn ensure(&mut self, w: &mut Window, cx: &mut Cx<'_>) {
+    pub(super) fn ensure(&mut self, saved: Option<SocketAddr>, w: &mut Window, cx: &mut Cx<'_>) {
         self.mode_focus
             .get_or_insert_with(|| std::array::from_fn(|_| cx.focus_handle()));
         if self.list.is_none() {
@@ -287,13 +287,25 @@ impl ServerUi {
             }));
         }
         if self.draft.is_none() {
-            let host = cx.new(|cx| InputState::new(w, cx).default_value("127.0.0.1"));
+            let (host, port) = saved
+                .map(|addr| (addr.ip().to_string(), addr.port().to_string()))
+                .unwrap_or_else(|| ("127.0.0.1".into(), "9000".into()));
+            let host = cx.new(|cx| InputState::new(w, cx).default_value(host));
             cx.subscribe(&host, |_, _, _: &InputEvent, cx| cx.notify())
                 .detach();
             self.draft = Some(Draft {
                 host,
-                port: cx.new(|cx| InputState::new(w, cx).default_value("9000")),
+                port: cx.new(|cx| InputState::new(w, cx).default_value(port)),
             });
+            if history::startup_probe() {
+                let draft = self.draft.as_ref().unwrap();
+                assert_eq!(
+                    listener_bind(&draft.host.read(cx).value(), &draft.port.read(cx).value()),
+                    saved.ok_or(ListenerStartReason::Other)
+                );
+                assert!(self.rows.is_empty() && !self.server);
+                eprintln!("JANUS_TCP_LISTENER_HISTORY_UI_OK");
+            }
         }
     }
 }
@@ -524,16 +536,25 @@ impl JanusApp {
             .ok_or(ListenerStartReason::Other)
             .and_then(|d| listener_bind(&d.host.read(cx).value(), &d.port.read(cx).value()));
         let mut failure = None;
-        match request.and_then(|endpoint| self.service.start_tcp_listener_detailed(endpoint)) {
-            Ok(info) => {
+        match request.and_then(|endpoint| {
+            self.service
+                .start_tcp_listener_detailed(endpoint)
+                .map(|info| (endpoint, info))
+        }) {
+            Ok((requested, info)) => {
                 let id = info.id;
                 let mut tcp = std::mem::take(&mut net.tcp_server);
                 let ui = &mut self.devices_ui;
-                if tcp.add_listener(info, ui).is_none() {
+                let added = tcp.add_listener(info, ui).is_some();
+                let net = ui.network.as_mut().expect("TCP registry owner");
+                if !added {
                     let _ = self.service.stop_tcp_listener(id);
                     failure = Some(ListenerStartReason::Other);
+                } else {
+                    // Port 0 is the reusable configuration; not the assigned ephemeral port.
+                    super::remember_history(net, history::Completed::Listener(requested), cx);
                 }
-                ui.network.as_mut().expect("TCP registry owner").tcp_server = tcp;
+                net.tcp_server = tcp;
             }
             Err(reason) => failure = Some(reason),
         }
@@ -857,9 +878,35 @@ impl JanusApp {
             modes = modes.child(item);
         }
         let mut body = col().min_h_0().min_w_0().flex_1();
+        if net.history_error && !net.tcp_server.rfc_server && !net.tcp_server.rfc_client {
+            body = body.child(text(history::unavailable(en), t.danger));
+        }
         if net.tcp_server.rfc_server || net.tcp_server.rfc_client {
             body = body.child(super::rfc2217::form(self, t, net.tcp_server.rfc_server, cx));
         } else if !net.tcp_server.server {
+            if !busy
+                && let Some(history) = &net.history
+                && !history.clients.is_empty()
+            {
+                let label = if en {
+                    "Connection history"
+                } else {
+                    "连接记录"
+                };
+                body = body.child(crate::pages::choice::select(
+                    "tcp-client-history",
+                    label,
+                    label,
+                    None,
+                    history
+                        .clients
+                        .iter()
+                        .map(|item| (item.clone(), item.caption()))
+                        .collect(),
+                    super::pick_tcp_history,
+                    cx,
+                ));
+            }
             body = body.child(client(cx));
         } else if let Some(d) = &net.tcp_server.draft {
             let w = |zh, en_label| if en { en_label } else { zh };
@@ -879,6 +926,51 @@ impl JanusApp {
             };
             body = body.child(
                 entry_card(t)
+                    .children(
+                        net.history
+                            .as_ref()
+                            .filter(|h| !h.listeners.is_empty())
+                            .map(|h| {
+                                let label = w("监听记录", "Listener history");
+                                crate::pages::choice::select(
+                                    "tcp-listener-history",
+                                    label,
+                                    label,
+                                    None,
+                                    h.listeners
+                                        .iter()
+                                        .map(|endpoint| (*endpoint, endpoint.to_string()))
+                                        .collect(),
+                                    |app, record: SocketAddr, win, cx| {
+                                        let ui = &mut app.devices_ui;
+                                        if app.route != Route::Tcp || ui.active_tab("tcp").is_some()
+                                        {
+                                            return;
+                                        }
+                                        let Some(net) = &mut ui.network else { return };
+                                        if !net.tcp_server.server
+                                            || !net
+                                                .history
+                                                .as_ref()
+                                                .is_some_and(|h| h.listeners.contains(&record))
+                                        {
+                                            return;
+                                        }
+                                        let Some(d) = &net.tcp_server.draft else {
+                                            return;
+                                        };
+                                        d.host.update(cx, |s, cx| {
+                                            s.set_value(record.ip().to_string(), win, cx)
+                                        });
+                                        d.port.update(cx, |s, cx| {
+                                            s.set_value(record.port().to_string(), win, cx)
+                                        });
+                                        cx.notify();
+                                    },
+                                    cx,
+                                )
+                            }),
+                    )
                     .child(endpoint_fields(
                         entry_grid(self.devices_ui.workspace_width, self.visual_font_size()),
                         field(w("监听地址", "Bind address"), &d.host),

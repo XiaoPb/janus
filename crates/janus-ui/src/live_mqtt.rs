@@ -327,6 +327,79 @@ impl Book {
             one_shot: OneShot::new(w, cx),
         }
     }
+    pub(super) fn prefill_history(
+        &mut self,
+        editor: &mut Editor,
+        record: &history::Broker,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
+    ) {
+        if let Some(old) = self.selected.take() {
+            self.drafts.insert(
+                old,
+                (
+                    self.values(editor, cx),
+                    BrokerWire::new(editor.opts.tls, self.websocket),
+                    self.clean_session,
+                    self.protocol,
+                ),
+            );
+        }
+        let mut fresh = super::editor("mqtt", w, cx);
+        fresh.opts.tls = record.tls;
+        self.protocol = record.protocol;
+        self.websocket = record.websocket_path.is_some();
+        self.clean_session = record.clean;
+        self.pending_ca_pick = None;
+        self.one_shot = OneShot::new(w, cx);
+        self.status = None;
+        self.deleting = false;
+        self.assign(
+            &fresh,
+            [
+                String::new(),
+                String::new(),
+                record.address.host.clone(),
+                record.address.port.to_string(),
+                record.client_id.clone(),
+                record.ca_path.clone(),
+                record.keep_alive.to_string(),
+                record
+                    .websocket_path
+                    .clone()
+                    .unwrap_or_else(|| "/mqtt".into()),
+            ],
+            w,
+            cx,
+        );
+        *editor = fresh;
+    }
+
+    pub(super) fn verify_history_draft(
+        &self,
+        editor: &Editor,
+        record: &history::Broker,
+        cx: &Cx<'_>,
+    ) {
+        let p = editor.snapshot(cx);
+        assert_eq!(
+            (p.host, p.port, p.client, p.tls),
+            (
+                record.address.host.clone(),
+                record.address.port.to_string(),
+                record.client_id.clone(),
+                record.tls
+            )
+        );
+        assert_eq!(self.protocol, record.protocol);
+        assert_eq!(self.ws_path(cx), record.websocket_path);
+        assert_eq!(self.clean_session, record.clean);
+        assert_eq!(value(&self.keep_alive, cx), record.keep_alive.to_string());
+        assert!(value(&self.one_shot.username, cx).is_empty());
+        assert!(value(&self.one_shot.password, cx).is_empty());
+        assert!(self.selected.is_none() && !self.one_shot.will_enabled && !self.one_shot.cleartext);
+    }
+
     pub(super) fn name(&self, cx: &Cx<'_>) -> String {
         value(&self.name, cx).trim().to_owned()
     }
@@ -1031,6 +1104,56 @@ pub(in super::super) fn landing(
     let mut basic = pane(t)
         .gap(px(space::MD))
         .flex_shrink_0()
+        .children(
+            ui.network
+                .as_ref()
+                .filter(|n| n.history_error)
+                .map(|_| text(history::unavailable(en), t.danger)),
+        )
+        .children(
+            ui.network
+                .as_ref()
+                .and_then(|n| n.history.as_ref())
+                .filter(|h| !busy && !h.brokers.is_empty())
+                .map(|h| {
+                    let label = l("连接记录", "Connection history");
+                    crate::pages::choice::select(
+                        "mqtt-connection-history",
+                        label,
+                        label,
+                        None,
+                        h.brokers
+                            .iter()
+                            .map(|item| (item.clone(), item.caption()))
+                            .collect(),
+                        |app, record: history::Broker, w, cx| {
+                            let ui = &mut app.devices_ui;
+                            if app.route != Route::Mqtt || ui.active_tab("mqtt").is_some() {
+                                return;
+                            }
+                            let (Some(net), Some(editor)) =
+                                (&mut ui.network, ui.editors.get_mut(&("mqtt", 0)))
+                            else {
+                                return;
+                            };
+                            if net.busy.contains(&Route::Mqtt)
+                                || !net
+                                    .history
+                                    .as_ref()
+                                    .is_some_and(|h| h.brokers.contains(&record))
+                            {
+                                return;
+                            }
+                            net.ca_pick = None;
+                            if let Some(book) = &mut net.book {
+                                book.prefill_history(editor, &record, w, cx);
+                                cx.notify();
+                            }
+                        },
+                        cx,
+                    )
+                }),
+        )
         .child(
             row()
                 .child(text(l("协议版本", "Protocol version"), t.ink_muted))
@@ -2562,11 +2685,12 @@ impl JanusApp {
                 .is_some_and(|target| *target == target_identity);
         let username = value(&ephemeral.username, cx);
         let password = value(&ephemeral.password, cx);
+        let keep_alive = value(&book.keep_alive, cx).trim().parse::<u16>().ok();
         let options = (|| {
             if !permit_credentials(p.tls, cleartext, &username, &password) {
                 return None;
             }
-            let seconds = value(&book.keep_alive, cx).trim().parse::<u16>().ok()?;
+            let seconds = keep_alive?;
             let mut options = Mqtt311Options::new(p.client.trim().to_owned())
                 .ok()?
                 .with_clean_session(clean)
@@ -2623,6 +2747,7 @@ impl JanusApp {
                 options,
                 clean,
                 recovery,
+                keep_alive: keep_alive.expect("validated keepalive"),
                 version,
                 websocket_path,
             }),
