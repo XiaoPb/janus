@@ -310,6 +310,45 @@ impl Preferences {
         Ok(())
     }
 
+    pub(crate) fn remember_toolbox_order(&mut self, group: usize, order: Vec<String>) {
+        let path = (!self.memory_only).then(storage::location);
+        let result = path
+            .transpose()
+            .and_then(|path| self.store_toolbox_order(group, order, path));
+        if result.is_err() {
+            crate::runtime_log::emit(crate::runtime_log::Event::PreferencesFailed);
+        }
+    }
+
+    fn store_toolbox_order(
+        &mut self,
+        group: usize,
+        order: Vec<String>,
+        path: Option<std::path::PathBuf>,
+    ) -> Result<(), &'static str> {
+        let mut next = self.state.applied.clone();
+        let target = next
+            .toolbox_order
+            .get_mut(group)
+            .ok_or("invalid toolbox catalog")?;
+        *target = order;
+        if let Some(path) = path {
+            let mut store = storage::LocalStore {
+                path,
+                revision: self.revision,
+            };
+            store.save(&next)?;
+            self.revision = store.revision;
+            self.restore_issue = None;
+        }
+        self.state
+            .draft
+            .toolbox_order
+            .clone_from(&next.toolbox_order);
+        self.state.applied = next;
+        Ok(())
+    }
+
     pub(crate) fn smoke_date(&self) -> bool {
         self.state.draft.slash
     }
@@ -1641,6 +1680,48 @@ mod localization_tests {
 mod recovery_tests {
     use super::{Appearance, Preferences, Terminal, Values, localized_feedback, storage};
     use std::fs;
+
+    #[test]
+    fn toolbox_order_reloads_without_committing_unrelated_settings_draft() {
+        let dir = std::env::temp_dir().join(format!(
+            "janus-toolbox-{}-{}",
+            std::process::id(),
+            janus_core::time::wall_now().as_nanosecond(),
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("preferences-v1.json");
+        let reopen = || Preferences::restore(storage::read(&path));
+        let mut p = reopen();
+        p.commit(Some(Ok(path.clone()))).unwrap();
+        // A default v1 snapshot omits the new field and still loads.
+        assert!(!fs::read_to_string(&path).unwrap().contains("toolbox_order"));
+        assert!(reopen().applied().toolbox_order.iter().all(Vec::is_empty));
+        p.state.section = Appearance;
+        p.state.draft.size = 23;
+        let main = vec!["timer".into(), "crc".into()];
+        let demo = vec!["record".into(), "queue".into()];
+        p.store_toolbox_order(0, main.clone(), Some(path.clone()))
+            .unwrap();
+        p.store_toolbox_order(2, demo.clone(), Some(path.clone()))
+            .unwrap();
+        let saved = reopen();
+        assert_eq!(saved.applied().toolbox_order, [main, vec![], demo]);
+        assert_eq!(saved.applied().size, Values::default().size);
+        assert_eq!(p.state.draft.size, 23);
+        assert!(p.state.dirty(Appearance));
+        let snapshot = fs::read(&path).unwrap();
+        let mut stale = Preferences::default();
+        assert!(
+            stale
+                .store_toolbox_order(0, vec!["hex".into()], Some(path.clone()))
+                .is_err()
+        );
+        assert!(stale.applied().toolbox_order[0].is_empty());
+        assert_eq!(fs::read(&path).unwrap(), snapshot);
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(path.with_extension("lock")).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn quick_language_restarts_only_after_explicit_save_without_other_drafts() {

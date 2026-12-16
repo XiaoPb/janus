@@ -92,9 +92,118 @@ fn title_line(tool: Tool, label: &'static str, color: u32, t: Tokens) -> Div {
                 .text_color(rgb(t.ink_muted)),
         )
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(usize)]
+pub(super) enum CatalogLevel {
+    Hardware,
+    DemoTools,
+    DemoJobs,
+}
+impl CatalogLevel {
+    pub(super) fn of(device: bool, hardware: bool) -> Self {
+        if hardware {
+            Self::Hardware
+        } else if device {
+            Self::DemoJobs
+        } else {
+            Self::DemoTools
+        }
+    }
+    fn available(self) -> &'static [usize] {
+        directory_order(self == Self::DemoJobs, self == Self::Hardware)
+    }
+}
+
+fn stable_id(tool: Tool) -> &'static str {
+    match tool {
+        Hex => "hex",
+        Crc => "crc",
+        Rate => "rate",
+        Timer => "timer",
+        Codec => "codec",
+        Record => "record",
+        Queue => "queue",
+        Ota => "smp-ota",
+        Factory => "factory",
+        Loopback => "loopback",
+        Goodix => "goodix-ota",
+        Batch => "batch",
+        Automation => "automation",
+        Catalog => "catalog",
+        DeviceCatalog => "device-jobs",
+    }
+}
+
+fn ordered_indices(level: CatalogLevel, saved: &[String]) -> Vec<usize> {
+    let defaults = level.available();
+    let mut indices = Vec::with_capacity(defaults.len());
+    for id in saved {
+        if let Some(index) = defaults.iter().copied().find(|&i| {
+            CATALOG
+                .get(i)
+                .is_some_and(|(tool, _, _)| stable_id(*tool) == id)
+        }) && !indices.contains(&index)
+        {
+            indices.push(index);
+        }
+    }
+    for &index in defaults {
+        if !indices.contains(&index) {
+            indices.push(index);
+        }
+    }
+    indices
+}
+
+fn reordered_ids(
+    level: CatalogLevel,
+    saved: &[String],
+    from: usize,
+    to: usize,
+) -> Option<Vec<String>> {
+    if from == to || from == DEVICE_GATEWAY || to == DEVICE_GATEWAY {
+        return None;
+    }
+    let mut order = ordered_indices(level, saved);
+    let from = order.iter().position(|&i| i == from)?;
+    let to = order.iter().position(|&i| i == to)?;
+    let tool = order.remove(from);
+    order.insert(to, tool);
+    Some(
+        order
+            .into_iter()
+            .filter_map(|i| CATALOG.get(i))
+            .map(|(tool, _, _)| stable_id(*tool).to_owned())
+            .collect(),
+    )
+}
+
+#[derive(Clone, Copy)]
+struct ToolDrag {
+    level: CatalogLevel,
+    index: usize,
+}
+struct ToolDragPreview {
+    label: SharedString,
+    tokens: Tokens,
+}
+impl Render for ToolDragPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .rounded(crate::ui::design::corner::LG)
+            .border_1()
+            .border_color(rgb(self.tokens.accent))
+            .bg(rgb(self.tokens.surface))
+            .text_color(rgb(self.tokens.ink))
+            .p(px(space::SM))
+            .child(self.label.clone())
+    }
+}
+
 #[inline(never)]
 fn tile(
     index: usize,
+    level: CatalogLevel,
     en: bool,
     t: Tokens,
     hardware: bool,
@@ -123,6 +232,40 @@ fn tile(
         .cursor_pointer()
         .hover(move |s| s.border_color(rgb(t.accent)))
         .focus(move |s| s.border_color(rgb(t.accent)).border_2())
+        .on_drag(ToolDrag { level, index }, move |_: &ToolDrag, _, _, cx| {
+            cx.new(|_| ToolDragPreview {
+                label: label.into(),
+                tokens: t,
+            })
+        })
+        .drag_over(move |style, drag: &ToolDrag, _, _| {
+            if drag.level == level && drag.index != index {
+                style.border_color(rgb(t.accent))
+            } else {
+                style
+            }
+        })
+        .on_drop(cx.listener(move |app, drag: &ToolDrag, _, cx| {
+            let hardware = !app.is_mock();
+            let active = app.toolbox.active;
+            if app.route != crate::Route::Tools
+                || drag.level != level
+                || CatalogLevel::of(active == DeviceCatalog, hardware) != level
+                || !matches!(active, Catalog | DeviceCatalog)
+            {
+                return;
+            }
+            let group = level as usize;
+            if let Some(order) = reordered_ids(
+                level,
+                &app.preferences.applied().toolbox_order[group],
+                drag.index,
+                index,
+            ) {
+                app.preferences.remember_toolbox_order(group, order);
+                cx.notify();
+            }
+        }))
         .on_click(cx.listener(move |app, _, w, cx| app.toolbox.open(tool, 0, w, cx)))
         .on_key_down(cx.listener(move |app, e: &KeyDownEvent, w, cx| {
             if matches!(e.keystroke.key.as_str(), "enter" | "space")
@@ -279,14 +422,16 @@ fn catalog_columns(area: f32, en: bool, font: u8) -> usize {
 
 #[inline(never)]
 pub(super) fn directory(
-    device: bool,
-    hardware: bool,
+    level: CatalogLevel,
     en: bool,
     t: Tokens,
     area: f32,
     font: u8,
+    saved: &[Vec<String>; 3],
     cx: &mut Context<JanusApp>,
 ) -> AnyElement {
+    let device = level == CatalogLevel::DemoJobs;
+    let hardware = level == CatalogLevel::Hardware;
     let title = if en { "Toolbox" } else { "工具箱" };
     let mut top = div()
         .flex()
@@ -361,13 +506,13 @@ pub(super) fn directory(
                     }),
             ),
     );
-    for line in directory_order(device, hardware).chunks(columns) {
+    for line in ordered_indices(level, &saved[level as usize]).chunks(columns) {
         let mut row = div().flex().flex_shrink_0().gap(px(gap));
         for &index in line {
             let item = if index == CATALOG.len() {
                 gateway(en, t, cx).into_any_element()
             } else {
-                tile(index, en, t, hardware, cx)
+                tile(index, level, en, t, hardware, cx)
             };
             row = row.child(
                 div()
@@ -396,6 +541,34 @@ fn directory_order(device: bool, hardware: bool) -> &'static [usize] {
 #[cfg(test)]
 mod layout_tests {
     use super::{catalog_columns, directory_order, job_columns};
+    #[test]
+    fn tool_order_uses_stable_ids_and_keeps_catalog_boundaries() {
+        use super::{CatalogLevel, ordered_indices, reordered_ids};
+        let original = vec![
+            "timer".into(),
+            "retired".into(),
+            "timer".into(),
+            "queue".into(),
+        ];
+        let main = CatalogLevel::Hardware;
+        assert_eq!(&ordered_indices(main, &original)[..3], &[3, 0, 1]);
+        assert_eq!(
+            &reordered_ids(main, &original, 3, 1).unwrap()[..3],
+            &["hex", "crc", "timer"]
+        );
+        assert_eq!(
+            &reordered_ids(main, &original, 1, 3).unwrap()[..3],
+            &["crc", "timer", "hex"]
+        );
+        assert!(reordered_ids(main, &original, 6, 3).is_none());
+        assert!(reordered_ids(main, &original, 3, 3).is_none());
+        let demo = CatalogLevel::DemoTools;
+        assert_eq!(
+            ordered_indices(demo, &original).last(),
+            Some(&super::DEVICE_GATEWAY)
+        );
+    }
+
     #[test]
     fn examples_stay_legible_on_the_tile_in_both_contrast_modes() {
         use super::{Codec, Crc, Hex, Rate, Timer, Tokens, example, example_ink};

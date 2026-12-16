@@ -514,12 +514,12 @@ pub fn render(context: &PageContext<'_>, area: f32, cx: &mut Context<JanusApp>) 
             ))
     {
         return catalog::directory(
-            tb.active == DeviceCatalog && !hardware,
-            hardware,
+            catalog::CatalogLevel::of(tb.active == DeviceCatalog, hardware),
             en,
             *t,
             area,
             context.service.settings().font_size(),
+            &context.preferences.applied().toolbox_order,
             cx,
         );
     }

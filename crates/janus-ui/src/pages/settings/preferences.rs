@@ -144,6 +144,8 @@ pub struct Values {
     pub path: String,
     #[serde(default)]
     pub(crate) app_log_level: crate::runtime_log::Level,
+    #[serde(default, skip_serializing_if = "toolbox_order_empty")]
+    pub(crate) toolbox_order: [Vec<String>; 3],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) update_channel: Option<super::release_feed::Channel>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -159,6 +161,10 @@ fn default_bits() -> u8 {
 fn opaque() -> u8 {
     100
 }
+fn toolbox_order_empty(groups: &[Vec<String>; 3]) -> bool {
+    groups.iter().all(Vec::is_empty)
+}
+
 impl Default for Values {
     fn default() -> Self {
         Self {
@@ -208,6 +214,7 @@ impl Default for Values {
             window: 10,
             path: janus_services::SettingsStore::DATA_ALIAS.into(),
             app_log_level: crate::runtime_log::Level::default(),
+            toolbox_order: Default::default(),
             update_channel: None,
             auto_check_updates: false,
             lines: 2000,
