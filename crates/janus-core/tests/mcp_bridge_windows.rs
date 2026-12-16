@@ -461,6 +461,53 @@ fn sealed_candidate_child() -> io::Result<()> {
             }
             return Ok(());
         }
+        if matches!(
+            mode.to_str(),
+            Some("rehearsal" | "rehearsal-bad-start" | "rehearsal-bad-stop" | "rehearsal-cross")
+        ) {
+            use janus_core::mcp_bridge::UartRehearsalStatus as State;
+            assert!(
+                channel
+                    .receive_roster(deadline)
+                    .await?
+                    .is_uart_wait_only_rehearsal()
+            );
+            let call = |id, body| Request { id, body };
+            match mode.to_str() {
+                Some("rehearsal-cross") => assert!(
+                    channel
+                        .round_trip(call(1, RequestBody::UartRequestClose), deadline)
+                        .await
+                        .is_err()
+                ),
+                Some("rehearsal-bad-start") => assert!(
+                    channel
+                        .round_trip(call(1, RequestBody::UartRehearsalStart), deadline)
+                        .await
+                        .is_err()
+                ),
+                Some("rehearsal-bad-stop") => assert!(
+                    channel
+                        .round_trip(call(1, RequestBody::UartRehearsalStop), deadline)
+                        .await
+                        .is_err()
+                ),
+                _ => {
+                    for (id, body, status) in [
+                        (1, RequestBody::UartRehearsalStatus, State::Idle),
+                        (2, RequestBody::UartRehearsalStart, State::Running),
+                        (3, RequestBody::UartRehearsalStatus, State::Paused),
+                        (4, RequestBody::UartRehearsalStop, State::Stopped),
+                    ] {
+                        assert_eq!(
+                            channel.round_trip(call(id, body), deadline).await?,
+                            ReplyBody::UartRehearsal(status)
+                        );
+                    }
+                }
+            }
+            return Ok(());
+        }
         if mode == "close" || mode == "close-deny" || mode == "close-wrong-ack" {
             assert_eq!(
                 channel.receive_roster(deadline).await?,
@@ -665,6 +712,10 @@ fn sealed_candidate_requires_both_local_confirmations() -> io::Result<()> {
             "close",
             "close-deny",
             "close-wrong-ack",
+            "rehearsal",
+            "rehearsal-bad-start",
+            "rehearsal-bad-stop",
+            "rehearsal-cross",
         ] {
             let now = Instant::now();
             let deadline = now + Duration::from_secs(3);
@@ -699,6 +750,47 @@ fn sealed_candidate_requires_both_local_confirmations() -> io::Result<()> {
             } else {
                 let mut channel = pending.confirm_locally(deadline).await?;
                 match mode {
+                    "rehearsal"
+                    | "rehearsal-bad-start"
+                    | "rehearsal-bad-stop"
+                    | "rehearsal-cross" => {
+                        use janus_core::mcp_bridge::UartRehearsalStatus as State;
+                        channel
+                            .publish_roster(GrantRoster::UartWaitOnlyRehearsal, deadline)
+                            .await?;
+                        if mode == "rehearsal-cross" {
+                            assert!(channel.receive_request(deadline).await.is_err());
+                        } else if mode == "rehearsal" {
+                            for (id, body, status) in [
+                                (1, RequestBody::UartRehearsalStatus, State::Idle),
+                                (2, RequestBody::UartRehearsalStart, State::Running),
+                                (3, RequestBody::UartRehearsalStatus, State::Paused),
+                                (4, RequestBody::UartRehearsalStop, State::Stopped),
+                            ] {
+                                assert_eq!(
+                                    channel.receive_request(deadline).await?,
+                                    Request { id, body }
+                                );
+                                channel
+                                    .reply(ReplyBody::UartRehearsal(status), deadline)
+                                    .await?;
+                            }
+                        } else {
+                            let (body, status) = if mode == "rehearsal-bad-start" {
+                                (RequestBody::UartRehearsalStart, State::Completed)
+                            } else {
+                                (RequestBody::UartRehearsalStop, State::Running)
+                            };
+                            assert_eq!(channel.receive_request(deadline).await?.body, body);
+                            assert!(
+                                channel
+                                    .reply(ReplyBody::UartRehearsal(status), deadline)
+                                    .await
+                                    .is_err()
+                            );
+                        }
+                    }
+
                     "close" | "close-deny" | "close-wrong-ack" => {
                         channel
                             .publish_roster(GrantRoster::UartIdleClose, deadline)

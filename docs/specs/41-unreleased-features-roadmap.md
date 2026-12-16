@@ -92,6 +92,13 @@ cargo build --locked -p janus-tools --bin janus-mcp
 
 - **空闲串口关闭（预览协议）**：配对后仅可公布独立的 `uart_request_close`，无参数，不接受端口、路径、ID 或命令。必须由 Janus 原生窗口对已打开的精确空闲 UART 单次确认。唯一成功结果 `{"status":"closeRequested"}` 只表示关闭已入队，不代表设备已经断开；拒绝同样终止此轮授权。适配器先接收并回传唯一回执，再撤下该授权范围，不关闭窗口或主动连接设备。当前此段仅声明 v2 约束与隔离验证，不代表实机验收。
 
+### 独立 UART 等待演练范围
+
+私有 v2 另设独立等待演练授权。Janus 本机须明确选择已打开的 UART；每次开始、停止均须独立在 Janus 本机确认。配对后只公布 `uart_rehearsal_start`、`uart_rehearsal_status`、`uart_rehearsal_stop`，三者均仅接受 `{}`。成功结果只包含 `status`（`idle`、`running`、`paused`、`stopping`、`completed`、`stopped`、`failed`）。工具只运行两次固定 10 秒等待，不发送或读取设备数据，不导入脚本、命令或规则，不接受设备标识或时间参数；撤销仅停止本轮授权创建的演练。
+
+本段仅声明隔离协议边界。服务层另有执行器、所有权和零收发的独立测试；桌面组合流程与实机状态另行验证。
+
+
 ### 验收与后续边界
 
 - 合成模式：独立 Windows RMCP 3.8.0 客户端验证了两版 stdio 的发现/握手、工具列表、模拟读写和退出。

@@ -3,7 +3,7 @@
 use super::{Era, ok, tool_error, windows_prompt};
 use janus_core::mcp_bridge::{
     ChartRoster, ChartState, ChartStatistics, ChartTransport, FactoryOfflineStatus, FactoryPhase,
-    GrantRoster, Refusal, ReplyBody, Request, RequestBody, UartCaptureStatus,
+    GrantRoster, Refusal, ReplyBody, Request, RequestBody, UartCaptureStatus, UartRehearsalStatus,
     pairing::Client,
     windows::{PipeLiveness, connect_candidate},
 };
@@ -54,6 +54,9 @@ enum Name {
     CaptureStop,
     GhRpcRequestLinkStatus,
     UartRequestClose,
+    RehearsalStart,
+    RehearsalStatus,
+    RehearsalStop,
 }
 
 impl Name {
@@ -71,6 +74,9 @@ impl Name {
             "uart_capture_stop" => Some(Self::CaptureStop),
             "gh_rpc_request_link_status" => Some(Self::GhRpcRequestLinkStatus),
             "uart_request_close" => Some(Self::UartRequestClose),
+            "uart_rehearsal_start" => Some(Self::RehearsalStart),
+            "uart_rehearsal_status" => Some(Self::RehearsalStatus),
+            "uart_rehearsal_stop" => Some(Self::RehearsalStop),
             _ => None,
         }
     }
@@ -78,6 +84,17 @@ impl Name {
     fn tools(scope: Scope) -> Value {
         if scope == Scope::Closed {
             return Value::Array(Vec::new());
+        }
+        if scope == Scope::Active(GrantRoster::UartWaitOnlyRehearsal) {
+            return Value::Array([
+                ("uart_rehearsal_start", "Request local approval for one 20-second wait-only rehearsal; no data is sent or read.", false),
+                ("uart_rehearsal_status", "Read the granted wait-only rehearsal's current status.", true),
+                ("uart_rehearsal_stop", "Request local approval to stop only the granted wait-only rehearsal.", false),
+            ].into_iter().map(|(name, description, read_only)| json!({
+                "name":name,"description":description,
+                "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
+                "annotations":{"readOnlyHint":read_only,"destructiveHint":false,"openWorldHint":false}
+            })).collect());
         }
         if scope == Scope::Active(GrantRoster::UartIdleClose) {
             return json!([{
@@ -153,6 +170,9 @@ impl Name {
             Self::CaptureStatus if args.is_empty() => Some(RequestBody::UartCaptureStatus),
             Self::CaptureStop if args.is_empty() => Some(RequestBody::UartCaptureStop),
             Self::UartRequestClose if args.is_empty() => Some(RequestBody::UartRequestClose),
+            Self::RehearsalStart if args.is_empty() => Some(RequestBody::UartRehearsalStart),
+            Self::RehearsalStatus if args.is_empty() => Some(RequestBody::UartRehearsalStatus),
+            Self::RehearsalStop if args.is_empty() => Some(RequestBody::UartRehearsalStop),
             Self::GhRpcRequestLinkStatus if args.is_empty() => {
                 Some(RequestBody::GhRpcRequestLinkStatus)
             }
@@ -257,12 +277,27 @@ fn capture(state: UartCaptureStatus) -> Value {
     json!({"isError":false,"structuredContent":data,"content":[{"type":"text","text":data.to_string()}]})
 }
 
+fn rehearsal(state: UartRehearsalStatus) -> Value {
+    let status = match state {
+        UartRehearsalStatus::Idle => "idle",
+        UartRehearsalStatus::Running => "running",
+        UartRehearsalStatus::Paused => "paused",
+        UartRehearsalStatus::Stopping => "stopping",
+        UartRehearsalStatus::Completed => "completed",
+        UartRehearsalStatus::Stopped => "stopped",
+        UartRehearsalStatus::Failed => "failed",
+    };
+    let data = json!({"status": status});
+    json!({"isError":false,"structuredContent":data,"content":[{"type":"text","text":data.to_string()}]})
+}
+
 fn output(body: ReplyBody) -> Value {
     match body {
         ReplyBody::ChartSummary(state) | ReplyBody::ChartPaused(state) => chart(state),
         ReplyBody::ChartStatistics(stats) => frozen_statistics(stats),
         ReplyBody::FactoryOffline(stats) => factory(stats),
         ReplyBody::UartCapture(state) => capture(state),
+        ReplyBody::UartRehearsal(state) => rehearsal(state),
         ReplyBody::CloseRequested => {
             let data = json!({"status": "closeRequested"});
             json!({"isError":false,"structuredContent":data,"content":[{"type":"text","text":data.to_string()}]})
@@ -853,6 +888,45 @@ mod tests {
         assert_eq!(
             output(ReplyBody::CloseRequested)["structuredContent"],
             json!({"status":"closeRequested"})
+        );
+    }
+
+    #[test]
+    fn wait_only_rehearsal_has_no_plan_or_caller_inputs_and_coarse_output() {
+        let scope = Scope::Active(GrantRoster::UartWaitOnlyRehearsal);
+        let names = [
+            "uart_rehearsal_start",
+            "uart_rehearsal_status",
+            "uart_rehearsal_stop",
+        ];
+        let listed = tools(scope);
+        assert_eq!(listed.as_array().unwrap().len(), 3);
+        for (index, name) in names.into_iter().enumerate() {
+            assert_eq!(listed[index]["name"], name);
+            assert_eq!(listed[index]["inputSchema"]["additionalProperties"], false);
+            assert!(request(name, &Map::new(), Scope::Preview).is_none());
+            assert!(
+                request(name, &Map::new(), Scope::Active(GrantRoster::UartIdleClose)).is_none()
+            );
+            assert!(request(name, json!({"duration":1}).as_object().unwrap(), scope).is_none());
+        }
+        assert_eq!(
+            request(names[0], &Map::new(), scope),
+            Some(RequestBody::UartRehearsalStart)
+        );
+        assert_eq!(
+            request(names[1], &Map::new(), scope),
+            Some(RequestBody::UartRehearsalStatus)
+        );
+        assert_eq!(
+            request(names[2], &Map::new(), scope),
+            Some(RequestBody::UartRehearsalStop)
+        );
+        assert!(request("uart_capture_start", &Map::new(), scope).is_none());
+        assert!(request("uart_request_close", &Map::new(), scope).is_none());
+        assert_eq!(
+            output(ReplyBody::UartRehearsal(UartRehearsalStatus::Paused))["structuredContent"],
+            json!({"status":"paused"})
         );
     }
 
