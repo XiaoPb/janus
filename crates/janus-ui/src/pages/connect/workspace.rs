@@ -4336,6 +4336,8 @@ fn render_workspace_inner(
                 &t,
                 language == Language::English,
                 panel_grid(ui.workspace_width, "mqtt"),
+                host.app
+                    .map(|app| app.session_action_window(crate::Route::Mqtt, id)),
                 cx,
             );
             return session_with_panel(terminal, s, fields, &t, language == Language::English, cx);

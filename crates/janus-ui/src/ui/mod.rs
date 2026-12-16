@@ -70,8 +70,6 @@ pub struct Tokens {
     pub accent: u32,
     pub accent_ink: u32,
     pub accent_soft: u32,
-    pub(crate) mqtt_bubble_overrides: [Option<u32>; 2],
-    mqtt_high_contrast: bool,
     pub danger: u32,
     pub warn: u32,
     pub ok: u32,
@@ -83,38 +81,7 @@ pub struct Tokens {
     channels: [u32; 8],
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct MqttBubbleColors {
-    pub(crate) fill: u32,
-    pub(crate) ink: u32,
-    pub(crate) muted: u32,
-}
-
 impl Tokens {
-    pub(crate) fn mqtt_bubble(&self, tx: bool) -> MqttBubbleColors {
-        let default_fill = if tx {
-            self.accent_soft
-        } else {
-            self.surface_hover
-        };
-        let threshold = if self.mqtt_high_contrast { 7.0 } else { 4.5 };
-        let fill = self.mqtt_bubble_overrides[usize::from(tx)]
-            .filter(|&color| contrast(contrasting_ink(color), color) >= threshold)
-            .unwrap_or(default_fill);
-        // Against a custom surface, retain themed ink only when it is readable.
-        let ink = if contrast(self.ink, fill) >= threshold {
-            self.ink
-        } else {
-            contrasting_ink(fill)
-        };
-        let muted = if contrast(self.ink_muted, fill) >= threshold {
-            self.ink_muted
-        } else {
-            ink
-        };
-        MqttBubbleColors { fill, ink, muted }
-    }
-
     pub fn for_theme(mode: ThemeMode) -> Self {
         match mode {
             ThemeMode::Dark => Self::DARK,
@@ -133,8 +100,6 @@ impl Tokens {
         accent: 0x1356b0,
         accent_ink: 0xffffff,
         accent_soft: 0xe0ecff,
-        mqtt_bubble_overrides: [None; 2],
-        mqtt_high_contrast: false,
         danger: 0xb32643,
         warn: 0x8b4a05,
         ok: 0x006946,
@@ -160,8 +125,6 @@ impl Tokens {
         accent: 0x8abfff,
         accent_ink: 0x0b1a2c,
         accent_soft: 0x223e5e,
-        mqtt_bubble_overrides: [None; 2],
-        mqtt_high_contrast: false,
         danger: 0xff99ac,
         warn: 0xf6c36b,
         ok: 0x72d7ad,
@@ -274,7 +237,6 @@ impl Tokens {
     pub fn with_appearance(mut self, accent: u32, high_contrast: bool) -> Self {
         const DEFAULT_BLUE: u32 = 0x1265d7;
         let default = accent == DEFAULT_BLUE || accent == self.accent;
-        self.mqtt_high_contrast = high_contrast;
         if high_contrast {
             self.shell_stops = [self.background; 2];
             self.ink_muted = self.ink;
@@ -625,29 +587,6 @@ mod tests {
             ] {
                 assert!(contrast(tone.foreground(&base), tone.background(&base)) >= 4.5);
             }
-        }
-    }
-}
-
-#[test]
-fn mqtt_custom_bubble_colors_are_independent_and_keep_text_readable() {
-    for base in [Tokens::LIGHT, Tokens::DARK] {
-        let mut t = base.with_appearance(base.accent, false);
-        t.mqtt_bubble_overrides = [Some(0x121212), Some(0xeff5cc)];
-        for (tx, fill) in [(false, 0x121212), (true, 0xeff5cc)] {
-            let bubble = t.mqtt_bubble(tx);
-            assert_eq!(bubble.fill, fill);
-            assert!(contrast(bubble.ink, bubble.fill) >= 4.5);
-            assert!(contrast(bubble.muted, bubble.fill) >= 4.5);
-        }
-        let mut high = base.with_appearance(base.accent, true);
-        high.mqtt_bubble_overrides = [Some(0x757575), Some(0x121212)];
-        assert_ne!(high.mqtt_bubble(false).fill, 0x757575);
-        assert_eq!(high.mqtt_bubble(true).fill, 0x121212);
-        for tx in [false, true] {
-            let bubble = high.mqtt_bubble(tx);
-            assert!(contrast(bubble.ink, bubble.fill) >= 7.0);
-            assert!(contrast(bubble.muted, bubble.fill) >= 7.0);
         }
     }
 }

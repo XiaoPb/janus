@@ -1388,87 +1388,8 @@ fn step_size(inc: bool, cx: &mut Cx<'_>) -> Button {
 fn custom_colors(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
     group(&t)
         .child(palette(p, en, t, cx))
-        .child(mqtt_bubble_colors(p, en, t, cx))
         .child(material_field(p, t, en, cx))
         .child(artwork::panel(p, en, t, cx))
-}
-
-fn mqtt_bubble_colors(p: &Preferences, en: bool, t: Tokens, cx: &mut Cx<'_>) -> Div {
-    let title = word(en, "MQTT 气泡颜色", "MQTT bubble colors");
-    let reset = word(en, "恢复默认气泡颜色", "Reset bubble colors");
-    let draft = &p.state.draft;
-    let changed = (0..4).any(|i| draft.mqtt_bubbles.get(i).is_some());
-    let invalid = p.edits.invalid_mqtt_bubbles();
-    let mut out = div()
-        .flex()
-        .flex_col()
-        .gap(px(space::XS))
-        .py(px(space::SM))
-        .border_b_1()
-        .border_color(rgb(t.line))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .child(copy(&t, IconId::Mqtt, title, ""))
-                .when(changed || invalid, |h| {
-                    h.child(
-                        regular_button(Button::new("mqtt-bubble-reset"))
-                            .w(px(control::FORM))
-                            .ghost()
-                            .child(glyph(IconId::Retry, t.ink_muted))
-                            .accessibility_label(reset)
-                            .tooltip(reset)
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                let p = &mut app.preferences;
-                                p.state.draft.mqtt_bubbles = Default::default();
-                                for i in 4..8 {
-                                    p.edits.clear(i);
-                                }
-                                p.state.note = None;
-                                cx.notify();
-                            })),
-                    )
-                }),
-        );
-    for (i, (base, label)) in [
-        (Tokens::LIGHT, word(en, "浅色接收", "Light received")),
-        (Tokens::LIGHT, word(en, "浅色发送", "Light sent")),
-        (Tokens::DARK, word(en, "深色接收", "Dark received")),
-        (Tokens::DARK, word(en, "深色发送", "Dark sent")),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let fill = draft.appearance_tokens(base).mqtt_bubble(i % 2 == 1).fill;
-        out = out.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(space::SM))
-                .min_w_0()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_sm()
-                        .text_color(rgb(t.ink))
-                        .truncate()
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .size(px(control::INLINE_ICON))
-                        .bg(rgb(fill))
-                        .rounded(crate::ui::design::corner::MD)
-                        .border_1()
-                        .border_color(rgb(t.line)),
-                )
-                .child(super::appearance::entry(4 + i, label, p, t, cx)),
-        );
-    }
-    out
 }
 
 #[cfg(test)]

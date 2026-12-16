@@ -1,5 +1,11 @@
 //! MQTT-specific parts of the R6 connection and session workspace.
 use super::*;
+#[path = "live_mqtt/received_format.rs"]
+mod received_format;
+#[path = "live_mqtt/subscription_colors.rs"]
+mod subscription_colors;
+#[path = "live_mqtt/subscriptions.rs"]
+mod subscriptions;
 use gpui_kit::{
     ClipboardItem, PathPromptOptions,
     component::{
@@ -13,6 +19,7 @@ use janus_services::{
     mqtt::{CleartextCredentials, Mqtt311Options, MqttQos, MqttWill, MqttWillQos},
 };
 use std::{path::PathBuf, sync::Arc};
+use subscription_colors::SubscriptionColors;
 
 fn has_rail(grid: Grid) -> bool {
     grid.fits(&[(6, 170.), (18, 450.)])
@@ -27,8 +34,6 @@ fn mqtt_rail_folds_when_profiles_cannot_fit() {
 }
 const BROKER_PORT_WIDTH: f32 = 112.;
 const NARROW_PROFILE_RAIL_HEIGHT: f32 = 184.;
-const FILTER_MIN_WIDTH: f32 = 128.;
-const ALIAS_WIDTH: f32 = 120.;
 const TOPIC_MIN_WIDTH: f32 = 112.;
 const ENCODING_WIDTH: f32 = 104.;
 // The header and the virtual list must agree on all fixed column widths.
@@ -1002,6 +1007,9 @@ pub(super) struct View {
     pub(super) retain: bool,
     pub(super) confirm_empty: Option<String>,
     pub(super) aliases: HashMap<String, String>,
+    subscription_ui: subscriptions::Ui,
+    subscription_colors: std::cell::RefCell<SubscriptionColors>,
+    receive_format: received_format::Format,
 }
 fn payload(b: &[u8], encoding: TerminalEncoding) -> String {
     encoding
@@ -1178,35 +1186,68 @@ fn visible_messages(v: &View, q: &str, encoding: TerminalEncoding) -> Vec<Arc<Mq
     }
     rows
 }
-#[test]
-fn mqtt_bubble_palette_keeps_payload_and_metadata_readable() {
-    for base in [Tokens::LIGHT, Tokens::DARK] {
-        for high_contrast in [false, true] {
-            let t = base.with_appearance(0x00765f, high_contrast);
-            assert_ne!(t.mqtt_bubble(false).fill, t.mqtt_bubble(true).fill);
-            for tx in [false, true] {
-                let bubble = t.mqtt_bubble(tx);
-                for ink in [bubble.ink, bubble.muted] {
-                    assert!(
-                        crate::ui::contrast(ink, bubble.fill)
-                            >= if high_contrast { 7.0 } else { 4.5 }
-                    );
-                }
-            }
-        }
-    }
-}
-
 fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'_>) -> Div {
     let l = move |zh, eng| tr2(en, zh, eng);
     let id = s.id;
+    let key = s.network.as_ref().unwrap().key;
     let q = value(&f.query, cx);
     let encoding = s.effective_encoding();
     let rows = Arc::new(visible_messages(v, &q, encoding));
     let export_rows = rows.clone();
     let epoch = s.epoch;
     let mut wrap = stack().flex_1().min_h_0().overflow_hidden();
-    let mut header = row();
+    let mut header = row().flex_wrap();
+    header = header.child(crate::pages::choice::select(
+        format!("mqtt-receive-format-{id}"),
+        l("接收格式", "Receive format"),
+        "Plaintext",
+        Some(v.receive_format),
+        received_format::Format::ALL
+            .iter()
+            .map(|item| (*item, item.label().into()))
+            .collect(),
+        move |app, format, w, cx| {
+            app.with_session_window(w, cx, |app, w, cx| {
+                if let Some(view) = subscriptions::view_mut(app, key, w) {
+                    view.receive_format = format;
+                    cx.notify();
+                }
+            });
+        },
+        cx,
+    ));
+    if let Some(filter) = confirmed_filter(v) {
+        header = header.child(
+            crate::ui::regular_button(Button::new(("mqtt-filter-chip", id)))
+                .ghost()
+                .max_w(px(ENCODING_WIDTH + space::PAGE))
+                .overflow_hidden()
+                .tooltip(filter.to_owned())
+                .accessibility_label(l("清除主题筛选", "Clear topic filter"))
+                .child(
+                    row()
+                        .gap(px(space::XS))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(text(filter.to_owned(), t.accent).truncate()),
+                        )
+                        .child(
+                            Icon::new(IconId::Close)
+                                .size(px(control::INLINE_ICON))
+                                .flex_shrink_0(),
+                        ),
+                )
+                .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
+                    if let Some(view) = subscriptions::view_mut(app, key, w) {
+                        view.topic = None;
+                        cx.notify();
+                    }
+                })),
+        );
+    }
     for (i, name) in [l("全部", "All"), l("接收", "RX"), l("发布", "TX")]
         .into_iter()
         .enumerate()
@@ -1309,7 +1350,14 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
     wrap = wrap.child(header);
     let ink = t.ink;
     let tokens = *t;
-    let bubble_palette = [tokens.mqtt_bubble(false), tokens.mqtt_bubble(true)];
+    let receive_format = v.receive_format;
+    let dark = subscriptions::dark(t);
+    let stripes: Vec<_> = {
+        let colors = v.subscription_colors.borrow();
+        rows.iter()
+            .map(|m| colors.topic_color(&m.topic, m.direction, dark))
+            .collect()
+    };
     wrap = wrap.child(
         row().child(
             Button::new("mqtt-order")
@@ -1344,7 +1392,11 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
                 m.payload.len()
             );
             let header = MessageHeader::new().child(text(meta, tokens.ink_muted).text_xs());
-            let colors = bubble_palette[usize::from(tx)];
+            let (fill, text_ink, metadata) = if tx {
+                (tokens.accent, tokens.accent_ink, tokens.accent_ink)
+            } else {
+                (tokens.surface, tokens.ink, tokens.ink_muted)
+            };
             let bubble = Bubble::new()
                 .with_variant(if tx {
                     BubbleVariant::Tinted
@@ -1353,9 +1405,12 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
                 })
                 .content(
                     BubbleContent::new()
-                        .bg(rgb(colors.fill))
+                        .bg(rgb(fill))
                         .rounded(crate::ui::design::corner::LG)
                         .border_color(rgb(tokens.line))
+                        .when_some(stripes[index], |body, stripe| {
+                            body.border_l(px(space::XS)).border_color(rgb(stripe))
+                        })
                         .px(px(space::MD))
                         .py(px(space::SM))
                         .child(
@@ -1365,19 +1420,26 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
                                     row()
                                         .min_w_0()
                                         .child(
-                                            text(m.topic.clone(), colors.muted)
+                                            text(m.topic.clone(), metadata)
                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                 .min_w_0()
                                                 .truncate()
                                                 .text_xs(),
                                         )
                                         .children(m.retain.then(|| {
-                                            text(l("保留", "Retain"), colors.muted)
+                                            text(l("保留", "Retain"), metadata)
                                                 .flex_shrink_0()
                                                 .text_xs()
                                         })),
                                 )
-                                .child(text(short(&m.payload, encoding), colors.ink)),
+                                .child(text(
+                                    if tx {
+                                        short(&m.payload, encoding)
+                                    } else {
+                                        receive_format.preview(&m.payload, encoding)
+                                    },
+                                    text_ink,
+                                )),
                         ),
                 );
             Button::new(("mqtt-row", seq))
@@ -1461,6 +1523,7 @@ pub(in super::super) fn session(
     t: &Tokens,
     en: bool,
     grid: Grid,
+    owner: Option<gpui_kit::AnyWindowHandle>,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
     let l = move |zh, eng| tr2(en, zh, eng);
@@ -1471,6 +1534,7 @@ pub(in super::super) fn session(
     let wide = has_rail(grid);
     let hidden = v.collapsed.unwrap_or(!wide);
     let off = !s.can_send() || link.mqtt_recovering;
+    v.subscription_ui.sync(v);
     let toolbar = row()
         .flex_wrap()
         .child(
@@ -1486,25 +1550,8 @@ pub(in super::super) fn session(
                     move |app, _, _, cx| mutate(app, id, |v| v.collapsed = Some(!hidden), cx),
                 )),
         )
-        .child(
-            div().flex_1().min_w(px(FILTER_MIN_WIDTH)).child(
-                profile_form::parameter_input(&f.filter)
-                    .aria_label(l("订阅筛选器", "Subscription filter")),
-            ),
-        )
-        .child(qos_select(s, true, off, cx))
-        .child(div().w(px(ALIAS_WIDTH)).child(
-            profile_form::parameter_input(&f.folder).aria_label(l("本地别名", "Local alias")),
-        ))
-        .child(
-            crate::ui::regular_button(Button::new(("mqtt-subscribe", id)))
-                .label(l("+ 订阅", "+ Subscribe"))
-                .disabled(off)
-                .with_variant(ButtonVariant::Primary)
-                .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
-                    app.change_mqtt_filter(id, epoch, None, cx)
-                })),
-        )
+        .child(div().flex_1())
+        .children(hidden.then(|| subscriptions::new_button(s, v, t, en, off, owner, cx)))
         .children(
             f.capture
                 .as_ref()
@@ -1531,93 +1578,15 @@ pub(in super::super) fn session(
         .min_h(px(message_pane_min_height(v.selected.is_some())))
         .overflow_hidden();
     if !hidden {
-        let mut rail = stack()
-            .w(px(grid.span(if wide { 6 } else { 8 })))
-            .flex_shrink_0()
-            .pr(px(space::SM))
-            .border_r_1()
-            .border_color(rgb(t.line))
-            .child(
-                crate::ui::regular_button(Button::new("mqtt-all-topics"))
-                    .ghost()
-                    .label(format!(
-                        "{} · {}",
-                        l("全部订阅", "Subscriptions"),
-                        v.snapshot.subscriptions.len()
-                    ))
-                    .on_click(crate::JanusApp::window_listener(cx, move |a, _, _, cx| {
-                        mutate(a, id, |v| v.topic = None, cx)
-                    })),
-            );
-        let mut items = stack().id("mqtt-subs").flex_1().overflow_y_scroll();
-        for (i, topic) in v.snapshot.subscriptions.iter().enumerate() {
-            let topic = topic.clone();
-            let label = v.aliases.get(&topic).unwrap_or(&topic);
-            let label = if let Some(granted) = v.snapshot.granted_qos.get(&topic) {
-                format!("{label} · QoS {}", qos_number(*granted))
-            } else {
-                label.clone()
-            };
-            let active = v.topic.as_ref() == Some(&topic);
-            let pending = v.snapshot.pending_unsubscribes.contains(&topic);
-            let removal_topic = topic.clone();
-            let unsubscribe = l("取消订阅", "Unsubscribe");
-            let waiting = l("等待确认", "Awaiting confirmation");
-            items = items.child(
-                row()
-                    .min_w_0()
-                    .gap(px(space::XS))
-                    .child(
-                        crate::ui::regular_button(Button::new(format!("mqtt-sub-{i}")))
-                            .ghost()
-                            .flex_1()
-                            .min_w_0()
-                            .tooltip(topic.clone())
-                            .child(
-                                text(
-                                    format!("● {label}"),
-                                    if pending {
-                                        t.warn
-                                    } else if active {
-                                        t.accent
-                                    } else {
-                                        t.ink
-                                    },
-                                )
-                                .truncate(),
-                            )
-                            .on_click(crate::JanusApp::window_listener(cx, move |a, _, _, cx| {
-                                mutate(a, id, |v| v.topic = Some(topic.clone()), cx)
-                            })),
-                    )
-                    .child(
-                        crate::ui::regular_button(Button::new(format!("mqtt-unsub-{i}")))
-                            .ghost()
-                            .size(px(control::TERMINAL))
-                            .flex_shrink_0()
-                            .tooltip(if pending { waiting } else { unsubscribe })
-                            .accessibility_label(format!(
-                                "{} {removal_topic}",
-                                if pending { waiting } else { unsubscribe }
-                            ))
-                            .disabled(off || pending)
-                            .child(
-                                Icon::new(if pending { IconId::Time } else { IconId::Close })
-                                    .size(px(control::INLINE_ICON)),
-                            )
-                            .on_click(JanusApp::window_listener(cx, move |app, _, _, cx| {
-                                app.change_mqtt_filter(id, epoch, Some(&removal_topic), cx)
-                            })),
-                    ),
-            );
-        }
-        rail = rail.child(
-            items.children(
-                v.snapshot
-                    .pending
-                    .iter()
-                    .map(|s| text(format!("… {s}"), t.warn).truncate()),
-            ),
+        let rail = subscriptions::rail(
+            s,
+            v,
+            t,
+            en,
+            off,
+            grid.span(if wide { 6 } else { 8 }),
+            owner,
+            cx,
         );
         body = body.child(rail);
     }
@@ -2229,43 +2198,45 @@ fn mqtt_pending_unsubscribe_remains_a_confirmed_row_until_ack() {
     assert_eq!(confirmed_filter(&view), None);
 }
 impl JanusApp {
-    fn change_mqtt_filter(&mut self, id: u64, epoch: u64, remove: Option<&str>, cx: &mut Cx<'_>) {
+    fn change_mqtt_filter(
+        &mut self,
+        id: u64,
+        epoch: u64,
+        remove: Option<&str>,
+        add: Option<subscriptions::Submission>,
+        cx: &mut Cx<'_>,
+    ) -> bool {
         if self.route != Route::Mqtt
             || self.searching
             || self.devices_ui.active_tab("mqtt") != Some(id)
         {
-            return;
+            return false;
         }
-        let Some((s, f)) = self
-            .devices_ui
-            .mock
-            .sessions
-            .get_mut(&id)
-            .zip(self.devices_ui.fields.get(&id))
-        else {
-            return;
+        let Some(s) = self.devices_ui.mock.sessions.get_mut(&id) else {
+            return false;
         };
         if s.epoch != epoch || s.kind != "mqtt" || !s.hardware || !s.can_send() {
-            return;
+            return false;
         }
         let Some(link) = s.network.as_mut() else {
-            return;
+            return false;
         };
         if !link.mqtt_actions_allowed(self.service.mqtt_connack(link.key).is_some()) {
-            return;
+            return false;
         }
         let Some(snapshot) = self.service.mqtt_snapshot(link.key) else {
-            return;
+            return false;
         };
         let filter = remove
             .map(str::to_owned)
-            .unwrap_or_else(|| f.filter.read(cx).value().to_string());
+            .or_else(|| add.as_ref().map(|draft| draft.filter.clone()))
+            .unwrap_or_default();
         let Some(request) = filter_request(
             &snapshot,
             &filter,
             remove.is_some(),
             qos_level(if link.mqtt_high_qos() {
-                s.request_qos
+                add.as_ref().map_or(0, |draft| draft.qos)
             } else {
                 0
             }),
@@ -2276,28 +2247,39 @@ impl JanusApp {
                 "Invalid subscription filter / 订阅筛选器无效"
             };
             cx.notify();
-            return;
+            return false;
         };
         link.view.aliases.retain(|name, _| {
             snapshot.subscriptions.contains(name) || snapshot.pending.contains(name)
         });
-        match self.service.execute(link.key, request) {
+        let accepted = match self.service.execute(link.key, request) {
             Ok(request) => {
                 s.error = "";
                 link.error = None;
-                if remove.is_none() {
-                    let alias = f.folder.read(cx).value().trim().to_owned();
-                    if !alias.is_empty() {
-                        link.view.aliases.insert(filter.clone(), alias);
+                if let Some(add) = add {
+                    if !add.alias.is_empty() {
+                        link.view.aliases.insert(filter.clone(), add.alias);
+                    }
+                    if let Some(choice) = add.choice {
+                        link.view
+                            .subscription_ui
+                            .pending
+                            .borrow_mut()
+                            .insert(filter.clone(), choice);
                     }
                 }
                 link.pending.insert(request, filter);
+                true
             }
-            Err(e) => link.error = Some(e.to_string()),
-        }
+            Err(e) => {
+                link.error = Some(e.to_string());
+                false
+            }
+        };
         if let Some(snapshot) = self.service.mqtt_snapshot(link.key) {
             link.view.snapshot = snapshot;
         }
         cx.notify();
+        accepted
     }
 }
