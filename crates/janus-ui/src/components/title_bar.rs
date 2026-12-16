@@ -82,11 +82,6 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
     let en = app.language == Language::English;
     let word = move |cn: &'static str, eng: &'static str| if en { eng } else { cn };
     let locked = app.shell_locked();
-    let width = app
-        .layout_probe
-        .as_ref()
-        .map_or_else(|| f32::from(window.viewport_size().width), |p| p.1.0);
-    let (search_width, search_left) = search_geometry(width, caption_width, compact);
     let toggle = || {
         control(
             "rail-toggle",
@@ -217,26 +212,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             row.window_control_area(WindowControlArea::Drag)
         })
         .child(brand)
-        .child(
-            control(
-                "search",
-                word("搜索页面", "Find module").into(),
-                IconId::Search,
-                search_width == shell::SEARCH_WIDE_WIDTH,
-                app.searching,
-                t,
-                cx.listener(|this, _, window, cx| this.toggle_search(window, cx)),
-            )
-            .tab_stop(!locked)
-            .occlude()
-            .bg(rgb(t.background))
-            .text_color(rgb(t.ink_muted))
-            .absolute()
-            .left(px(search_left))
-            .top(px((TITLE_ROW - TAB_HEIGHT) / 2.))
-            .w(px(search_width))
-            .aria_keyshortcuts("Control+K"),
-        )
+        .child(app.search_title_input(window, cx))
         .child(
             div()
                 .ml_auto()
@@ -491,27 +467,6 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
             .child(div().absolute().inset_0().occlude());
     }
     body.into_any_element()
-}
-
-// Anchor the search to the whole client area. Reserve only enough room for
-// the independent caption groups; shrink to icon form before clamping.
-fn search_geometry(width: f32, brand: f32, compact: bool) -> (f32, f32) {
-    let left = brand + space::SM;
-    let reserved = 2. * shell::CAPTION_QUICK_WIDTH + 3. * shell::CAPTION_BUTTON_WIDTH + space::SM;
-    let size = if !compact && (width - shell::SEARCH_WIDE_WIDTH) / 2. >= left.max(reserved) {
-        shell::SEARCH_WIDE_WIDTH
-    } else {
-        shell::SEARCH_TIGHT_WIDTH
-    };
-    let safe_right = (width - reserved - size).max(0.);
-    let x = if compact {
-        safe_right
-    } else {
-        ((width - size) / 2.)
-            .max(left.min(safe_right))
-            .min(safe_right)
-    };
-    (size, x)
 }
 
 fn module_tab_width(english: bool) -> f32 {

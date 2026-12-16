@@ -44,7 +44,7 @@ pub(crate) fn search_header(app: &Entity<JanusApp>, window: &mut Window, cx: &mu
         draw(window, cx);
         let m = app.read(cx);
         let probe = m.layout_probe.as_ref().expect("search layout probe");
-        probe.check_search_trigger(window, compact);
+        probe.check_search_trigger(window);
         probe.check_toggle(window, m.rail.width(), compact);
         press(window, cx, "ctrl-k");
         draw(window, cx);
@@ -54,6 +54,38 @@ pub(crate) fn search_header(app: &Entity<JanusApp>, window: &mut Window, cx: &mu
             .as_ref()
             .unwrap()
             .check_search_center(window);
+        press(window, cx, "escape");
+        assert!(!app.read(cx).searching);
+        let point = app
+            .read(cx)
+            .layout_probe
+            .as_ref()
+            .unwrap()
+            .search_input_center();
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
+                button: gpui_kit::MouseButton::Left,
+                position: point,
+                modifiers: Default::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent {
+                button: gpui_kit::MouseButton::Left,
+                position: point,
+                modifiers: Default::default(),
+                click_count: 1,
+            }),
+            cx,
+        );
+        draw(window, cx);
+        assert!(
+            app.read(cx).searching,
+            "click reopens the same field after Escape"
+        );
         press(window, cx, "escape");
         assert!(!app.read(cx).searching);
     }

@@ -172,6 +172,12 @@ impl JanusApp {
             &search,
             window,
             |this, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Focus)
+                    && !this.searching
+                    && input.read(cx).focus_handle(cx).is_focused(window)
+                {
+                    this.toggle_search(window, cx);
+                }
                 if !this.searching {
                     return;
                 }

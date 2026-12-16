@@ -69,8 +69,6 @@ pub(crate) mod shell {
     pub const CAPTION_BUTTON_WIDTH: f32 = 46.;
     pub const CAPTION_QUICK_WIDTH: f32 = control::COMFORTABLE;
     pub const CAPTION_ICON: f32 = 17.;
-    pub const SEARCH_TIGHT_WIDTH: f32 = 38.;
-    pub const SEARCH_WIDE_WIDTH: f32 = 190.;
     pub const SEARCH_DIALOG_WIDTH: f32 = 464.;
     pub const SEARCH_VISIBLE_ROWS: f32 = 9.;
     pub const SEARCH_ROW_HEIGHT: f32 = control::FORM;

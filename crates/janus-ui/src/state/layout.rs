@@ -73,37 +73,43 @@ impl LayoutProbe {
             );
         }
     }
-    pub(crate) fn check_search_trigger(&self, window: &Window, compact: bool) {
+    pub(crate) fn search_input_center(&self) -> gpui_kit::Point<Pixels> {
+        self.0.borrow()[Part::Search as usize]
+            .expect("missing search field")
+            .center()
+    }
+
+    pub(crate) fn check_search_trigger(&self, window: &Window) {
         let b = self.0.borrow();
-        let search = b[Part::Search as usize].expect("missing search trigger");
+        let search = b[Part::Search as usize].expect("missing search field");
         let shell = b[Part::Shell as usize].expect("missing shell bounds");
         let right = b[Part::CaptionActions as usize].expect("missing caption actions");
         assert!(search.right() <= right.left());
-        let delta = if compact {
-            right.left() - search.right() - gpui_kit::px(crate::ui::design::space::SM)
-        } else {
-            search.center().x - shell.center().x
-        };
+        let delta = search.center().x - shell.center().x;
         let error = f32::from(delta.abs()) * window.scale_factor();
-        assert!(error <= 1.01, "search trigger alignment error: {error}px");
+        assert!(error <= 1.01, "search input alignment error: {error}px");
     }
     pub(crate) fn check_search_center(&self, window: &Window) {
+        self.check_search_trigger(window);
         let bounds = self.0.borrow();
-        let dialog = bounds[Part::SearchDialog as usize].expect("missing search dialog bounds");
-        // The hidden fixture may use a fixed shell inside a larger OS viewport.
-        // In production the shell fills the client area.
-        let shell = bounds[Part::Shell as usize].expect("missing shell bounds");
+        let input = bounds[Part::Search as usize].expect("missing search field");
+        let panel = bounds[Part::SearchDialog as usize].expect("missing search results");
         for (name, actual, expected) in [
-            ("x", dialog.center().x, shell.center().x),
-            ("y", dialog.center().y, shell.center().y),
+            ("left", panel.left(), input.left()),
+            ("right", panel.right(), input.right()),
+            (
+                "top",
+                panel.top(),
+                input.bottom() + gpui_kit::px(crate::ui::design::space::XS),
+            ),
         ] {
             let error = f32::from((actual - expected).abs()) * window.scale_factor();
             assert!(
                 error <= 1.01,
-                "search center {name}: {actual:?} != {expected:?} ({error}px)"
+                "search anchor {name}: {actual:?} != {expected:?} ({error}px)"
             );
         }
-        eprintln!("JANUS_SEARCH viewport_center=ok");
+        eprintln!("JANUS_SEARCH centered_input_anchored_results=ok");
     }
     pub(crate) fn status_top(&self) -> f32 {
         self.0.borrow()[Part::Status as usize]

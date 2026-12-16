@@ -183,7 +183,8 @@ impl JanusApp {
         }
         self.searching = !self.searching;
         if self.searching {
-            self.input.previous_focus = window.focused(cx);
+            let search = self.search.read(cx).focus_handle(cx);
+            self.input.previous_focus = window.focused(cx).filter(|id| *id != search);
             self.reset_search_cursor();
             self.search.update(cx, |input, cx| {
                 input.set_value("", window, cx);
@@ -470,6 +471,11 @@ impl JanusApp {
         if window.focused(cx).is_none() && !self.searching && !self.shell_locked() {
             self.input.shell.focus(window, cx);
         }
+        let label = self.search_label();
+        if self.search.read(cx).presentation().placeholder().as_ref() != label {
+            self.search
+                .update(cx, |state, cx| state.set_placeholder(label, window, cx));
+        }
         let t = self.ui_tokens();
         let prefs = self.preferences.appearance_for(self.route);
         let material = self
@@ -561,6 +567,6 @@ impl JanusApp {
                             .children(self.searching.then(|| self.search_backdrop(t, cx))),
                     ),
             )
-            .children(self.searching.then(|| self.search_overlay(t, cx)))
+            .children(self.searching.then(|| self.search_overlay(t, window, cx)))
     }
 }
