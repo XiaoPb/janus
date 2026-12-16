@@ -1,11 +1,8 @@
 <p align="center"><img src="assets/icons/app_icon_128.png" width="88" height="88" alt="Janus 应用图标"></p>
-
 <h1 align="center">Janus</h1>
-
 <p align="center"><strong>连接设备，收发数据，查看实时波形。</strong></p>
-
 <p align="center">
-  <a href="Cargo.toml"><img src="https://img.shields.io/badge/dev%20build-v0.1.0-blue" alt="开发版本 v0.1.0，尚未发布"></a>
+  <a href="https://github.com/XiaoPb/janus/releases"><img src="https://img.shields.io/github/v/release/XiaoPb/janus?label=version&color=c2410c" alt="Latest release"></a>
   <a href="https://github.com/XiaoPb/janus/stargazers"><img src="https://img.shields.io/github/stars/XiaoPb/janus" alt="GitHub 星标数"></a>
   <a href="docs/upgrade/34-cross-platform-desktop.md"><img src="https://img.shields.io/badge/targets-Windows%20%7C%20macOS%20%7C%20Linux-6e7781" alt="目标平台：Windows、macOS、Linux"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache 2.0 许可证"></a>

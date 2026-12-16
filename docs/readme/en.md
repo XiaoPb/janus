@@ -1,11 +1,8 @@
 <p align="center"><img src="../../assets/icons/app_icon_128.png" width="88" height="88" alt="Janus app icon"></p>
-
 <h1 align="center">Janus</h1>
-
 <p align="center"><strong>Connect devices, exchange data, and view live waveforms.</strong></p>
-
 <p align="center">
-  <a href="../../Cargo.toml"><img src="https://img.shields.io/badge/dev%20build-v0.1.0-blue" alt="Development build v0.1.0, not released"></a>
+  <a href="https://github.com/XiaoPb/janus/releases"><img src="https://img.shields.io/github/v/release/XiaoPb/janus?label=version&color=c2410c" alt="Latest release"></a>
   <a href="https://github.com/XiaoPb/janus/stargazers"><img src="https://img.shields.io/github/stars/XiaoPb/janus" alt="GitHub stars"></a>
   <a href="../upgrade/34-cross-platform-desktop.md"><img src="https://img.shields.io/badge/targets-Windows%20%7C%20macOS%20%7C%20Linux-6e7781" alt="Target platforms: Windows, macOS, Linux"></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache 2.0 license"></a>
