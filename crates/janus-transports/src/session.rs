@@ -91,6 +91,11 @@ pub enum Event {
 #[derive(Clone, Debug)]
 pub enum Control {
     Subscribe(String),
+    /// MQTT filter with an explicit requested QoS. QoS 1/2 require Clean Session.
+    MqttSubscribe(String, crate::mqtt::MqttQos),
+    /// MQTT publication. QoS 1/2 complete on PUBACK/PUBCOMP, require Clean Session,
+    /// and are never replayed automatically after disconnect.
+    MqttPublish(SendRequest, crate::mqtt::MqttQos),
     Unsubscribe(String),
     ConfigureSerial(janus_core::ConnectParams),
 }
@@ -98,7 +103,12 @@ pub enum Control {
 #[derive(Debug)]
 pub(crate) enum Command {
     Send(RequestId, SendRequest),
-    Subscribe(RequestId, crate::mqtt::MqttTopicFilter),
+    Subscribe(
+        RequestId,
+        crate::mqtt::MqttTopicFilter,
+        crate::mqtt::MqttQos,
+    ),
+    MqttPublish(RequestId, SendRequest, crate::mqtt::MqttQos),
     Unsubscribe(RequestId, crate::mqtt::MqttTopicFilter),
     ConfigureSerial(RequestId, janus_core::ConnectParams),
     Close,
@@ -428,10 +438,27 @@ impl Transport for Session {
                     Command::ConfigureSerial(id, params)
                 })
             }
-            Control::Subscribe(topic) if self.capabilities.topics => {
+            Control::Subscribe(topic) if self.capabilities.topics => self.execute(
+                Control::MqttSubscribe(topic, crate::mqtt::MqttQos::AtMostOnce),
+            ),
+            Control::MqttSubscribe(topic, qos) if self.capabilities.topics => {
                 let filter = crate::mqtt::MqttTopicFilter::parse(topic)
                     .map_err(|e| TransportError::InvalidConfiguration(e.to_string()))?;
-                self.submit(Operation::Control, |id| Command::Subscribe(id, filter))
+                self.submit(Operation::Control, |id| Command::Subscribe(id, filter, qos))
+            }
+            Control::MqttPublish(request, qos) if self.capabilities.topics => {
+                if qos == crate::mqtt::MqttQos::AtMostOnce {
+                    return self.send(request);
+                }
+                if !matches!(&request.route, Route::Topic(t) if crate::mqtt::valid_topic(t) && request.payload.len()<=crate::mqtt::LIMIT-4-t.len())
+                {
+                    return Err(TransportError::InvalidConfiguration(
+                        "invalid MQTT publication".into(),
+                    ));
+                }
+                self.submit(Operation::Write, |id| {
+                    Command::MqttPublish(id, request, qos)
+                })
             }
             Control::Unsubscribe(topic) if self.capabilities.topics => {
                 let filter = crate::mqtt::MqttTopicFilter::parse(topic)

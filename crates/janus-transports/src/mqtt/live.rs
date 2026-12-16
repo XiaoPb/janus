@@ -1,19 +1,20 @@
 //! Both TCP and TLS use the same MQTT state machine. The session worker
 //! is the only writer. A partially read packet survives intervening commands.
+use super::qos::{Inflight, Kind, MqttQos, Pending, Progress, ReplyKind};
 use super::{INPUT, INVALID, LIMIT, Mqtt311Options, MqttConnAck, MqttReady, valid_topic};
 use crate::{
     TransportError,
-    session::{Boundary, Capabilities, Command, Output, RequestId, Route, Session},
+    session::{Boundary, Capabilities, Command, Output, Route, Session},
 };
 use bytes::{Bytes, BytesMut};
 use rumqttc::mqttbytes::{
     QoS,
     v4::{
-        Connect, ConnectReturnCode, Packet, Publish, Subscribe, SubscribeReasonCode, Unsubscribe,
+        Connect, ConnectReturnCode, Packet, PubAck, PubComp, PubRec, PubRel, Publish, Subscribe,
+        SubscribeReasonCode, Unsubscribe,
     },
 };
 use std::{
-    collections::HashMap,
     io::{self, ErrorKind},
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -223,12 +224,18 @@ async fn frame(reader: &mut (impl AsyncRead + Unpin), limit: Duration) -> io::Re
                 return Err(INVALID.into());
             }
             if byte < 128 {
-                if !matches!(header, 0x20 | 0x30 | 0x31 | 0x90 | 0xb0 | 0xd0)
-                    || (header == 0x20 && size != 2)
-                    || (header == 0x90 && size != 3)
-                    || (header == 0xb0 && size != 2)
-                    || (header == 0xd0 && size != 0)
-                {
+                let valid = match header {
+                    0x20 => size == 2,
+                    0x40 | 0x50 | 0x62 | 0x70 | 0xb0 => size == 2,
+                    0x90 => size == 3,
+                    0xd0 => size == 0,
+                    0x30..=0x3f => {
+                        let qos = (header >> 1) & 3;
+                        qos != 3 && (qos != 0 || header & 8 == 0)
+                    }
+                    _ => false,
+                };
+                if !valid {
                     return Err(INVALID.into());
                 }
                 let prefix = 2 + shift / 7;
@@ -274,58 +281,96 @@ fn write_deadline(now: Instant, limit: Duration, active: Option<Instant>) -> Ins
     active.map_or(limit, |active| active.min(limit))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FilterOperation {
-    Subscribe,
-    Unsubscribe,
+#[derive(Default)]
+struct Incoming {
+    reply: Option<Packet>,
+    deliver: Option<Publish>,
 }
 
-struct PendingFilter {
-    request: RequestId,
-    deadline: Instant,
-    kind: FilterOperation,
-}
-type Pending = HashMap<u16, PendingFilter>;
-
-fn acknowledged(pending: &mut Pending, pkid: u16, kind: FilterOperation) -> io::Result<RequestId> {
-    if !pending
-        .get(&pkid)
-        .is_some_and(|request| request.kind == kind)
-    {
-        return Err(io::Error::new(
-            INVALID,
-            "unexpected MQTT subscription acknowledgment",
-        ));
-    }
-    Ok(pending.remove(&pkid).expect("validated packet id").request)
-}
-
-fn incoming(packet: Packet, pending: &mut Pending, out: &Output) -> io::Result<()> {
+fn incoming(
+    packet: Packet,
+    flights: &mut Inflight,
+    out: &Output,
+    clean: bool,
+    limit: Duration,
+) -> io::Result<Incoming> {
+    let now = Instant::now();
+    let mut action = Incoming::default();
     match packet {
         Packet::SubAck(ack) => {
-            let id = acknowledged(pending, ack.pkid, FilterOperation::Subscribe)?;
+            let Progress::Finished(p) = flights.acknowledge(ack.pkid, ReplyKind::Sub, now)? else {
+                unreachable!()
+            };
+            let Kind::Subscribe(qos) = p.kind else {
+                unreachable!()
+            };
             let result = match ack.return_codes.as_slice() {
-                [SubscribeReasonCode::Success(QoS::AtMostOnce)] => Ok(()),
+                [SubscribeReasonCode::Success(granted)] if MqttQos::from(*granted) <= qos => Ok(()),
                 [SubscribeReasonCode::Failure] => Err(TransportError::Io(
                     ErrorKind::PermissionDenied,
                     "subscription denied".into(),
                 )),
                 _ => return Err(INVALID.into()),
             };
-            out.completed(id, result);
+            out.completed(p.request, result);
         }
-        Packet::UnsubAck(ack) => out.completed(
-            acknowledged(pending, ack.pkid, FilterOperation::Unsubscribe)?,
-            Ok(()),
-        ),
-        Packet::Publish(p) if valid_topic(&p.topic) => {
-            out.rx(Route::Topic(p.topic), p.payload.to_vec(), p.retain);
+        Packet::UnsubAck(ack) => {
+            let Progress::Finished(p) = flights.acknowledge(ack.pkid, ReplyKind::Unsub, now)?
+            else {
+                unreachable!()
+            };
+            out.completed(p.request, Ok(()));
+        }
+        Packet::PubAck(ack) => {
+            complete_publish(flights.acknowledge(ack.pkid, ReplyKind::PubAck, now)?, out)
+        }
+        Packet::PubComp(ack) => {
+            complete_publish(flights.acknowledge(ack.pkid, ReplyKind::PubComp, now)?, out)
+        }
+        Packet::PubRec(ack) => {
+            let Progress::SendRelease = flights.acknowledge(ack.pkid, ReplyKind::PubRec, now)?
+            else {
+                unreachable!()
+            };
+            action.reply = Some(Packet::PubRel(PubRel::new(ack.pkid)));
+        }
+        Packet::Publish(p) if valid_topic(&p.topic) => match p.qos {
+            QoS::AtMostOnce => action.deliver = Some(p),
+            QoS::AtLeastOnce if clean && p.pkid != 0 => {
+                action.reply = Some(Packet::PubAck(PubAck::new(p.pkid)));
+                action.deliver = Some(p);
+            }
+            QoS::ExactlyOnce if clean && p.pkid != 0 => {
+                let id = p.pkid;
+                flights.accept_qos2(p, now + limit)?;
+                action.reply = Some(Packet::PubRec(PubRec::new(id)));
+            }
+            _ => return Err(INVALID.into()),
+        },
+        Packet::PubRel(rel) if clean && rel.pkid != 0 => {
+            // Reply even if the prior PUBCOMP was lost. Unknown IDs never
+            // create deliveries or consume memory.
+            if let Some((p, expires)) = flights.release_incoming(rel.pkid) {
+                if now >= expires {
+                    return Err(ErrorKind::TimedOut.into());
+                }
+                action.deliver = Some(p);
+            }
+            action.reply = Some(Packet::PubComp(PubComp::new(rel.pkid)));
         }
         _ => return Err(INVALID.into()),
     }
-    Ok(())
+    Ok(action)
 }
-
+fn complete_publish(progress: Progress, out: &Output) {
+    let Progress::Finished(p) = progress else {
+        unreachable!()
+    };
+    let Kind::Publish { request, .. } = p.kind else {
+        unreachable!()
+    };
+    out.sent(p.request, request, Ok(()));
+}
 async fn exchange(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     hello: Connect,
@@ -356,8 +401,7 @@ async fn exchange(
         _ => return Err(INVALID.into()),
     }
     out.opened();
-    let mut pending = Pending::new();
-    let mut next_id = 0u16;
+    let mut flights = Inflight::default();
     let mut pong_due = None;
 
     loop {
@@ -365,11 +409,7 @@ async fn exchange(
         tokio::pin!(next);
         loop {
             let now = Instant::now();
-            let deadline = pending
-                .values()
-                .map(|request| request.deadline)
-                .chain(pong_due)
-                .min();
+            let deadline = flights.deadline().into_iter().chain(pong_due).min();
             if deadline.is_some_and(|d| d <= now) {
                 return Err(ErrorKind::TimedOut.into());
             }
@@ -382,16 +422,33 @@ async fn exchange(
                 continue;
             }
             let wake = deadline.into_iter().chain(ping_due).min();
-            let command = tokio::select! {
-                data=&mut next => {
-                    match data?{
-                        Packet::PingResp if pong_due.take().is_some()=>{},
-                        packet=>incoming(packet,&mut pending,&out)?,
+            enum Next {
+                Packet(io::Result<Packet>),
+                Command(Result<Command, flume::RecvError>),
+            }
+            let event = tokio::select! {
+                data=&mut next=>Next::Packet(data),
+                command=commands.recv_async()=>Next::Command(command),
+                _=tokio::time::sleep_until(wake.unwrap_or(now)), if wake.is_some()=>continue,
+            };
+            let command = match event {
+                Next::Command(command) => command,
+                Next::Packet(packet) => {
+                    match packet? {
+                        Packet::PingResp if pong_due.take().is_some() => {}
+                        packet => {
+                            let action = incoming(packet, &mut flights, &out, clean, limit)?;
+                            if let Some(reply) = action.reply {
+                                write(&mut writer, reply, limit, deadline).await?;
+                                outbound = Instant::now();
+                            }
+                            if let Some(p) = action.deliver {
+                                out.rx(Route::Topic(p.topic), p.payload.to_vec(), p.retain);
+                            }
+                        }
                     }
                     break;
                 }
-                command=commands.recv_async()=>command,
-                _=tokio::time::sleep_until(wake.unwrap_or(now)), if wake.is_some()=>continue,
             };
             match command {
                 Ok(Command::Close) | Err(_) => {
@@ -423,37 +480,81 @@ async fn exchange(
                 Ok(Command::ConfigureSerial(id, _)) => {
                     out.completed(id, Err(TransportError::Unsupported))
                 }
+                Ok(Command::MqttPublish(id, request, qos)) => {
+                    if !clean || !flights.may_publish(request.payload.len()) {
+                        out.sent(
+                            id,
+                            request,
+                            Err(if clean {
+                                TransportError::Operation(
+                                    "MQTT in-flight byte capacity exceeded".into(),
+                                )
+                            } else {
+                                TransportError::Unsupported
+                            }),
+                        );
+                        continue;
+                    }
+                    let Route::Topic(topic) = &request.route else {
+                        return Err(INPUT.into());
+                    };
+                    let packet_id = flights.next_id()?;
+                    let mut publication = Publish::from_bytes(
+                        topic.clone(),
+                        qos.into(),
+                        Bytes::copy_from_slice(&request.payload),
+                    );
+                    publication.pkid = packet_id;
+                    publication.retain = request.retain;
+                    if let Err(e) =
+                        write(&mut writer, Packet::Publish(publication), limit, deadline).await
+                    {
+                        out.sent(
+                            id,
+                            request,
+                            Err(TransportError::Io(e.kind(), e.to_string())),
+                        );
+                        return Err(e);
+                    }
+                    outbound = Instant::now();
+                    let stage = if qos == MqttQos::AtLeastOnce {
+                        ReplyKind::PubAck
+                    } else {
+                        ReplyKind::PubRec
+                    };
+                    flights.insert(
+                        packet_id,
+                        Pending {
+                            request: id,
+                            deadline: outbound + limit,
+                            kind: Kind::Publish { stage, request },
+                        },
+                    );
+                }
                 Ok(command @ (Command::Subscribe(..) | Command::Unsubscribe(..))) => {
-                    let (request, filter, kind) = match command {
-                        Command::Subscribe(id, filter) => (id, filter, FilterOperation::Subscribe),
-                        Command::Unsubscribe(id, filter) => {
-                            (id, filter, FilterOperation::Unsubscribe)
+                    let id = flights.next_id()?;
+                    let (request, kind, wire) = match command {
+                        Command::Subscribe(request, filter, qos) => {
+                            if !clean && qos != MqttQos::AtMostOnce {
+                                out.completed(request, Err(TransportError::Unsupported));
+                                continue;
+                            }
+                            let mut p = Subscribe::new(filter.into_string(), qos.into());
+                            p.pkid = id;
+                            (request, Kind::Subscribe(qos), Packet::Subscribe(p))
+                        }
+                        Command::Unsubscribe(request, filter) => {
+                            let mut p = Unsubscribe::new(filter.into_string());
+                            p.pkid = id;
+                            (request, Kind::Unsubscribe, Packet::Unsubscribe(p))
                         }
                         _ => unreachable!(),
                     };
-                    let n = (0..u16::MAX)
-                        .find_map(|_| {
-                            next_id = if next_id == u16::MAX { 1 } else { next_id + 1 };
-                            (!pending.contains_key(&next_id)).then_some(next_id)
-                        })
-                        .ok_or_else(|| io::Error::other("no MQTT identifier available"))?;
-                    let wire = match kind {
-                        FilterOperation::Subscribe => {
-                            let mut sub = Subscribe::new(filter.into_string(), QoS::AtMostOnce);
-                            sub.pkid = n;
-                            Packet::Subscribe(sub)
-                        }
-                        FilterOperation::Unsubscribe => {
-                            let mut unsub = Unsubscribe::new(filter.into_string());
-                            unsub.pkid = n;
-                            Packet::Unsubscribe(unsub)
-                        }
-                    };
                     write(&mut writer, wire, limit, deadline).await?;
                     outbound = Instant::now();
-                    pending.insert(
-                        n,
-                        PendingFilter {
+                    flights.insert(
+                        id,
+                        Pending {
                             request,
                             deadline: outbound + limit,
                             kind,

@@ -683,3 +683,232 @@ fn wrong_kind_wrong_id_or_missing_unsuback_never_completes_successfully() {
         server.join().unwrap();
     }
 }
+
+#[test]
+fn qos1_transmit_is_not_completed_until_puback() {
+    use mqtt::MqttQos;
+    let (addr, server) = broker(|s| {
+        read_exact(s, &[0x32, 6, 0, 1, b'a', 0, 1, 7]);
+        s.write_all(&[0x30, 4, 0, 1, b'a', 1, 0x40, 2, 0, 1])
+            .unwrap();
+        read_exact(s, &[0xe0, 0]);
+    });
+    let mut session = mqtt::session(addr, "j1", WAIT);
+    let events = session.take_events().unwrap();
+    session.open().unwrap();
+    opened(&events);
+    let id = session
+        .execute(Control::MqttPublish(
+            SendRequest::topic("a", [7]),
+            MqttQos::AtLeastOnce,
+        ))
+        .unwrap();
+    assert!(matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        Event::Data {
+            request_id: None,
+            ..
+        }
+    ));
+    assert!(
+        matches!(events.recv_timeout(WAIT).unwrap(),Event::Data{request_id:Some(got),packet} if got==id&&packet.payload.as_ref()==[7])
+    );
+    session.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn qos2_shares_wire_with_qos1_and_suppresses_duplicate_handshakes() {
+    use mqtt::MqttQos;
+    let (addr, server) = broker(|s| {
+        // A simultaneous outgoing and incoming delivery may use the same ID.
+        read_exact(s, &[0x34, 6, 0, 1, b'a', 0, 1, 7]);
+        s.write_all(&[0x34, 6, 0, 1, b'a', 0, 1, 8, 0x50, 2, 0, 1])
+            .unwrap();
+        read_exact(s, &[0x50, 2, 0, 1, 0x62, 2, 0, 1]);
+        s.write_all(&[0x3c, 6, 0, 1, b'a', 0, 1, 8, 0x50, 2, 0, 1])
+            .unwrap();
+        read_exact(s, &[0x50, 2, 0, 1, 0x62, 2, 0, 1]);
+        // A QoS1 message acts as a visible marker before terminal ACKs.
+        s.write_all(&[0x32, 6, 0, 1, b'a', 0, 2, 10]).unwrap();
+        read_exact(s, &[0x40, 2, 0, 2]);
+        s.write_all(&[0x62, 2, 0, 1, 0x70, 2, 0, 1, 0x62, 2, 0, 1])
+            .unwrap();
+        read_exact(s, &[0x70, 2, 0, 1, 0x70, 2, 0, 1]);
+        // A PUBLISH using the same ID after PUBCOMP is a fresh publication,
+        // even with DUP set. The old payload must not leak.
+        s.write_all(&[0x3c, 6, 0, 1, b'a', 0, 1, 9]).unwrap();
+        read_exact(s, &[0x50, 2, 0, 1]);
+        s.write_all(&[0x62, 2, 0, 1]).unwrap();
+        read_exact(s, &[0x70, 2, 0, 1, 0xe0, 0]);
+    });
+    let mut session = mqtt::session(addr, "j1", WAIT);
+    let events = session.take_events().unwrap();
+    session.open().unwrap();
+    opened(&events);
+    let tx = session
+        .execute(Control::MqttPublish(
+            SendRequest::topic("a", [7]),
+            MqttQos::ExactlyOnce,
+        ))
+        .unwrap();
+    for (id, value) in [(None, 10), (None, 8), (Some(tx), 7), (None, 9)] {
+        assert!(
+            matches!(events.recv_timeout(WAIT).unwrap(),Event::Data{request_id,packet}
+            if request_id==id && packet.payload.as_ref()==[value])
+        );
+    }
+    assert!(events.try_recv().is_err());
+    session.close().unwrap();
+    server.join().unwrap();
+}
+#[test]
+fn invalid_qos_grant_and_wrong_phase_ack_never_confirm() {
+    use mqtt::MqttQos;
+    for (command, wire, invalid) in [
+        (
+            Control::MqttSubscribe("a".into(), MqttQos::AtLeastOnce),
+            [0x82, 6, 0, 1, 0, 1, b'a', 1].as_slice(),
+            [0x90, 3, 0, 1, 2].as_slice(),
+        ),
+        (
+            Control::MqttPublish(SendRequest::topic("a", [7]), MqttQos::ExactlyOnce),
+            [0x34, 6, 0, 1, b'a', 0, 1, 7].as_slice(),
+            [0x70, 2, 0, 1].as_slice(),
+        ),
+        (
+            Control::MqttPublish(SendRequest::topic("a", [7]), MqttQos::AtLeastOnce),
+            [0x32, 6, 0, 1, b'a', 0, 1, 7].as_slice(),
+            [0x40, 2, 0, 2].as_slice(),
+        ),
+    ] {
+        let (addr, server) = broker(move |s| {
+            read_exact(s, wire);
+            s.write_all(invalid).unwrap();
+            assert_eq!(s.read(&mut [0; 1]).unwrap(), 0);
+        });
+        let mut session = mqtt::session(addr, "j1", WAIT);
+        let events = session.take_events().unwrap();
+        session.open().unwrap();
+        opened(&events);
+        let id = session.execute(command).unwrap();
+        assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Closing);
+        match events.recv_timeout(WAIT).unwrap() {
+            Event::SendFailed { request_id, .. }
+            | Event::CommandCompleted {
+                request_id,
+                result: Err(_),
+            } => assert_eq!(request_id, id),
+            other => panic!("expected request failure, got {other:?}"),
+        }
+        assert!(matches!(
+            events.recv_timeout(WAIT).unwrap(),
+            Event::Error(TransportError::Io(std::io::ErrorKind::InvalidData, _))
+        ));
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn legacy_clean_defaults_and_no_qos_replay_from_resumed_broker_session() {
+    use mqtt::MqttQos;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        read_exact(&mut stream, b"\x10\x0e\0\x04MQTT\x04\x00\0\0\0\x02j1");
+        stream.write_all(&[0x20, 2, 1, 0]).unwrap();
+        read_exact(&mut stream, &[0xe0, 0]);
+    });
+    let options = mqtt::Mqtt311Options::new("j1")
+        .unwrap()
+        .with_clean_session(false);
+    let (mut session, ready) =
+        mqtt::tcp_session_with_options("127.0.0.1", addr.port(), options, WAIT).unwrap();
+    let events = session.take_events().unwrap();
+    session.open().unwrap();
+    opened(&events);
+    assert!(ready.snapshot().unwrap().session_present);
+    let pub_id = session
+        .execute(Control::MqttPublish(
+            SendRequest::topic("a", [7]),
+            MqttQos::ExactlyOnce,
+        ))
+        .unwrap();
+    let sub_id = session
+        .execute(Control::MqttSubscribe("a".into(), MqttQos::AtLeastOnce))
+        .unwrap();
+    assert!(
+        matches!(events.recv_timeout(WAIT).unwrap(),Event::SendFailed{request_id,error:TransportError::Unsupported} if request_id==pub_id)
+    );
+    assert_eq!(
+        events.recv_timeout(WAIT).unwrap(),
+        Event::CommandCompleted {
+            request_id: sub_id,
+            result: Err(TransportError::Unsupported)
+        }
+    );
+    session.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn dropping_an_unacknowledged_qos2_send_does_not_replay_into_next_clean_connection() {
+    use mqtt::MqttQos;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut first, _) = listener.accept().unwrap();
+        first.set_read_timeout(Some(WAIT)).unwrap();
+        read_exact(&mut first, CONNECT);
+        first.write_all(CONNACK).unwrap();
+        read_exact(&mut first, &[0x34, 6, 0, 1, b'a', 0, 1, 7]);
+        first.write_all(&[0x50, 2, 0, 1]).unwrap();
+        read_exact(&mut first, &[0x62, 2, 0, 1]);
+        drop(first);
+        let (mut second, _) = listener.accept().unwrap();
+        second.set_read_timeout(Some(WAIT)).unwrap();
+        read_exact(&mut second, CONNECT);
+        second.write_all(CONNACK).unwrap();
+        read_exact(&mut second, &[0x32, 6, 0, 1, b'a', 0, 1, 9]);
+        second.write_all(&[0x40, 2, 0, 1]).unwrap();
+        read_exact(&mut second, &[0xe0, 0]);
+    });
+    let mut session = mqtt::session(addr, "j1", WAIT);
+    let events = session.take_events().unwrap();
+    session.open().unwrap();
+    opened(&events);
+    let before = session
+        .execute(Control::MqttPublish(
+            SendRequest::topic("a", [7]),
+            MqttQos::ExactlyOnce,
+        ))
+        .unwrap();
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Closing);
+    assert!(
+        matches!(events.recv_timeout(WAIT).unwrap(),Event::SendFailed{request_id,..} if request_id==before)
+    );
+    assert!(matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        Event::Error(_)
+    ));
+    assert!(matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        Event::Closed { .. }
+    ));
+    session.open().unwrap();
+    opened(&events);
+    let after = session
+        .execute(Control::MqttPublish(
+            SendRequest::topic("a", [9]),
+            MqttQos::AtLeastOnce,
+        ))
+        .unwrap();
+    assert_ne!(before, after);
+    assert!(
+        matches!(events.recv_timeout(WAIT).unwrap(),Event::Data{request_id:Some(id),packet} if id==after&&packet.payload.as_ref()==[9])
+    );
+    session.close().unwrap();
+    server.join().unwrap();
+}

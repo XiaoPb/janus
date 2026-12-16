@@ -86,8 +86,11 @@ pub(crate) fn run_with<T: Transport + Send>(
                     break Err(e);
                 }
             }
-            Selected::Command(Ok(Command::Subscribe(id, _) | Command::Unsubscribe(id, _))) => {
+            Selected::Command(Ok(Command::Subscribe(id, _, _) | Command::Unsubscribe(id, _))) => {
                 out.completed(id, Err(TransportError::Unsupported));
+            }
+            Selected::Command(Ok(Command::MqttPublish(id, request, _))) => {
+                out.sent(id, request, Err(TransportError::Unsupported))
             }
             Selected::Notice(Ok(notice)) => {
                 if let Some(end) = notice.forward(&out, &route) {

@@ -1,6 +1,7 @@
 //! MQTT 3.1.1 over TCP or native TLS via [`tls_session`]. Use [`session`] for push I/O or [`Mqtt311Client`] on a blocking worker.
 //! Legacy constructors use clean sessions without keepalive or authentication; typed live options can opt in.
-//! Live subscriptions accept topic filters; publications use concrete topics and QoS 0.
+//! Live subscriptions accept topic filters; publications use concrete topics.
+//! The default API uses QoS 0; explicit QoS 1/2 controls require Clean Session and do not replay.
 //! Will QoS is independently configurable.
 //! No automatic retries. Explicit reconnect drops pending messages and subscriptions.
 //! Maximum Remaining Length: 1 MiB; the blocking client buffers up to eight messages before SUBACK.
@@ -14,9 +15,11 @@ use std::{
 };
 
 mod live;
+mod qos;
 pub use live::{
     session, tcp_session, tcp_session_with_options, tls_session, tls_session_with_options,
 };
+pub use qos::MqttQos;
 mod options;
 pub use options::{
     CleartextCredentials, Mqtt311Options, MqttConnAck, MqttReady, MqttWill, MqttWillQos,
