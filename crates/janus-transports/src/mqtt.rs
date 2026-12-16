@@ -14,7 +14,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod lease;
 mod live;
+use lease::ClientIdLease;
 mod qos;
 pub use live::{
     session, tcp_session, tcp_session_with_options, tls_session, tls_session_with_options,
@@ -50,11 +52,18 @@ pub struct Publication {
     pub retain: bool,
 }
 
+struct Connected {
+    // Close the socket before allowing a replacement CONNECT.
+    socket: TcpStream,
+    _lease: ClientIdLease,
+}
+
 pub struct Mqtt311Client {
     addr: SocketAddr,
     timeout: Duration,
     hello: Vec<u8>,
-    stream: Option<TcpStream>,
+    stream: Option<Connected>,
+    client_id: String,
     pending: VecDeque<Publication>,
 }
 
@@ -73,6 +82,7 @@ impl Mqtt311Client {
             timeout,
             hello,
             stream: None,
+            client_id: id.to_owned(),
             pending: VecDeque::new(),
         };
         client.reconnect()?;
@@ -83,12 +93,16 @@ impl Mqtt311Client {
     pub fn reconnect(&mut self) -> io::Result<()> {
         self.stream = None;
         self.pending.clear();
+        let lease = ClientIdLease::acquire(&self.client_id, false)?;
         let mut socket = TcpStream::connect_timeout(&self.addr, self.timeout)?;
         send(&mut socket, 0x10, &self.hello, self.timeout)?;
         match frame(&mut socket, Instant::now() + self.timeout)? {
             None => Err(ErrorKind::TimedOut.into()),
             Some((0x20, body)) if body == [0, 0] => {
-                self.stream = Some(socket);
+                self.stream = Some(Connected {
+                    socket,
+                    _lease: lease,
+                });
                 Ok(())
             }
             Some((0x20, body)) if matches!(body.as_slice(), [0, 1..=5]) => Err(Error::new(
@@ -106,9 +120,9 @@ impl Mqtt311Client {
         &mut self,
         op: impl FnOnce(&mut TcpStream, &mut VecDeque<Publication>) -> io::Result<T>,
     ) -> io::Result<T> {
-        let mut socket = self.stream.take().ok_or(ErrorKind::NotConnected)?;
-        let result = op(&mut socket, &mut self.pending)?;
-        self.stream = Some(socket);
+        let mut connected = self.stream.take().ok_or(ErrorKind::NotConnected)?;
+        let result = op(&mut connected.socket, &mut self.pending)?;
+        self.stream = Some(connected);
         Ok(result)
     }
 
@@ -172,8 +186,8 @@ impl Mqtt311Client {
 
     pub fn disconnect(&mut self) -> io::Result<()> {
         self.pending.clear();
-        if let Some(mut socket) = self.stream.take() {
-            send(&mut socket, 0xe0, &[], self.timeout)?
+        if let Some(mut connected) = self.stream.take() {
+            send(&mut connected.socket, 0xe0, &[], self.timeout)?
         }
         Ok(())
     }

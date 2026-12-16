@@ -1,7 +1,9 @@
 //! Both TCP and TLS use the same MQTT state machine. The session worker
 //! is the only writer. A partially read packet survives intervening commands.
 use super::qos::{Inflight, Kind, MqttQos, Pending, Progress, ReplyKind};
-use super::{INPUT, INVALID, LIMIT, Mqtt311Options, MqttConnAck, MqttReady, valid_topic};
+use super::{
+    ClientIdLease, INPUT, INVALID, LIMIT, Mqtt311Options, MqttConnAck, MqttReady, valid_topic,
+};
 use crate::{
     TransportError,
     session::{Boundary, Capabilities, Command, Output, Route, Session},
@@ -131,18 +133,15 @@ fn build(
             let run = || -> io::Result<()> {
                 validate_timeout(limit)?;
                 let hello = options.connect(matches!(endpoint, Endpoint::Tls { .. }))?;
+                let recovery = options.recover_in_process();
+                // Outlives the runtime/socket and every recovery attempt.
+                let _lease = ClientIdLease::acquire(options.client_id(), recovery)?;
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?;
                 let target = Target::new(&endpoint)?;
                 rt.block_on(run_session(
-                    &target,
-                    hello,
-                    limit,
-                    &commands,
-                    &out,
-                    &ready,
-                    options.recover_in_process(),
+                    &target, hello, limit, &commands, &out, &ready, recovery,
                 ))
             };
             run().map_err(transport_error)

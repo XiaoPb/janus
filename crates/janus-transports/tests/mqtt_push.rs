@@ -963,11 +963,12 @@ fn broker_grant_metadata_reports_actual_qos_before_success() {
 
 #[test]
 fn opt_in_persistent_resume_replays_original_qos1_id_with_dup() {
+    const ID: &str = "lease-resume-0";
     use mqtt::MqttQos;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = thread::spawn(move || {
-        let hello = b"\x10\x0e\0\x04MQTT\x04\x00\0\0\0\x02j1";
+        let hello = &lease_connect(ID, false);
         let (mut a, _) = listener.accept().unwrap();
         a.set_read_timeout(Some(WAIT)).unwrap();
         read_exact(&mut a, hello);
@@ -982,7 +983,7 @@ fn opt_in_persistent_resume_replays_original_qos1_id_with_dup() {
         b.write_all(&[0x40, 2, 0, 1]).unwrap();
         read_exact(&mut b, &[0xe0, 0]);
     });
-    let options = mqtt::Mqtt311Options::new("j1")
+    let options = mqtt::Mqtt311Options::new(ID)
         .unwrap()
         .with_clean_session(false)
         .with_in_process_recovery()
@@ -1009,12 +1010,13 @@ fn opt_in_persistent_resume_replays_original_qos1_id_with_dup() {
 
 #[test]
 fn persistent_recovery_refuses_missing_or_unowned_broker_state_without_replay() {
+    const ID: &str = "lease-resume-2";
     use mqtt::MqttQos;
     for initial_present in [false, true] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = thread::spawn(move || {
-            let hello = b"\x10\x0e\0\x04MQTT\x04\x00\0\0\0\x02j1";
+            let hello = &lease_connect(ID, false);
             let (mut a, _) = listener.accept().unwrap();
             a.set_read_timeout(Some(WAIT)).unwrap();
             read_exact(&mut a, hello);
@@ -1032,7 +1034,7 @@ fn persistent_recovery_refuses_missing_or_unowned_broker_state_without_replay() 
             b.write_all(CONNACK).unwrap();
             assert_eq!(b.read(&mut [0; 1]).unwrap(), 0);
         });
-        let options = mqtt::Mqtt311Options::new("j1")
+        let options = mqtt::Mqtt311Options::new(ID)
             .unwrap()
             .with_clean_session(false)
             .with_in_process_recovery()
@@ -1076,11 +1078,12 @@ fn persistent_recovery_refuses_missing_or_unowned_broker_state_without_replay() 
 
 #[test]
 fn persistent_recovery_replays_qos2_release_and_does_not_repeat_app_delivery() {
+    const ID: &str = "lease-resume-4";
     use mqtt::MqttQos;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = thread::spawn(move || {
-        let hello = b"\x10\x0e\0\x04MQTT\x04\x00\0\0\0\x02j1";
+        let hello = &lease_connect(ID, false);
         let (mut a, _) = listener.accept().unwrap();
         a.set_read_timeout(Some(WAIT)).unwrap();
         read_exact(&mut a, hello);
@@ -1100,7 +1103,7 @@ fn persistent_recovery_replays_qos2_release_and_does_not_repeat_app_delivery() {
         b.write_all(&[0x62, 2, 0, 1, 0x70, 2, 0, 1]).unwrap();
         read_exact(&mut b, &[0x70, 2, 0, 1, 0xe0, 0]);
     });
-    let options = mqtt::Mqtt311Options::new("j1")
+    let options = mqtt::Mqtt311Options::new(ID)
         .unwrap()
         .with_clean_session(false)
         .with_in_process_recovery()
@@ -1128,12 +1131,13 @@ fn persistent_recovery_replays_qos2_release_and_does_not_repeat_app_delivery() {
 }
 #[test]
 fn persistent_recovery_rejects_fresh_traffic_and_cancels_a_stalled_connack() {
+    const ID: &str = "lease-resume-6";
     use mqtt::MqttQos;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let (at_handshake, confirmed) = flume::bounded(1);
     let server = thread::spawn(move || {
-        let hello = b"\x10\x0e\0\x04MQTT\x04\x00\0\0\0\x02j1";
+        let hello = &lease_connect(ID, false);
         let (mut a, _) = listener.accept().unwrap();
         a.set_read_timeout(Some(WAIT)).unwrap();
         read_exact(&mut a, hello);
@@ -1146,7 +1150,7 @@ fn persistent_recovery_rejects_fresh_traffic_and_cancels_a_stalled_connack() {
         at_handshake.send(()).unwrap();
         assert_eq!(b.read(&mut [0; 1]).unwrap(), 0);
     });
-    let options = mqtt::Mqtt311Options::new("j1")
+    let options = mqtt::Mqtt311Options::new(ID)
         .unwrap()
         .with_clean_session(false)
         .with_in_process_recovery()
@@ -1163,6 +1167,19 @@ fn persistent_recovery_rejects_fresh_traffic_and_cancels_a_stalled_connack() {
         ))
         .unwrap();
     confirmed.recv_timeout(WAIT).unwrap();
+    let alternate = TcpListener::bind("127.0.0.1:0").unwrap();
+    let alternate_addr = alternate.local_addr().unwrap();
+    alternate.set_nonblocking(true).unwrap();
+    lease_denied(recovery_at(alternate_addr, ID));
+    lease_denied(mqtt::session(alternate_addr, ID, WAIT));
+    assert!(matches!(
+        mqtt::Mqtt311Client::connect(alternate_addr, ID, WAIT),
+        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse
+    ));
+    assert_eq!(
+        alternate.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     assert!(matches!(
         session.send(SendRequest::topic("a", [42])),
         Err(TransportError::NotOpen)
@@ -1179,16 +1196,26 @@ fn persistent_recovery_rejects_fresh_traffic_and_cancels_a_stalled_connack() {
     ));
     assert!(events.try_recv().is_err());
     server.join().unwrap();
+    // The original Session object remains alive; the logical worker released the ID.
+    alternate.set_nonblocking(false).unwrap();
+    let next = lease_broker(alternate, ID, false, CONNACK);
+    let mut reuse = recovery_at(alternate_addr, ID);
+    let events = reuse.take_events().unwrap();
+    reuse.open().unwrap();
+    opened(&events);
+    reuse.close().unwrap();
+    next.join().unwrap();
 }
 
 #[test]
 fn persistent_recovery_never_reconnects_when_filter_outcome_is_ambiguous() {
+    const ID: &str = "lease-resume-8";
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = thread::spawn(move || {
         let (mut a, _) = listener.accept().unwrap();
         a.set_read_timeout(Some(WAIT)).unwrap();
-        read_exact(&mut a, b"\x10\x0e\0\x04MQTT\x04\x00\0\0\0\x02j1");
+        read_exact(&mut a, &lease_connect(ID, false));
         a.write_all(CONNACK).unwrap();
         read_exact(&mut a, &[0x82, 6, 0, 1, 0, 1, b'a', 0]);
         drop(a);
@@ -1199,7 +1226,7 @@ fn persistent_recovery_never_reconnects_when_filter_outcome_is_ambiguous() {
             std::io::ErrorKind::WouldBlock
         );
     });
-    let options = mqtt::Mqtt311Options::new("j1")
+    let options = mqtt::Mqtt311Options::new(ID)
         .unwrap()
         .with_clean_session(false)
         .with_in_process_recovery()
@@ -1226,13 +1253,14 @@ fn persistent_recovery_never_reconnects_when_filter_outcome_is_ambiguous() {
 
 #[test]
 fn close_queued_before_resume_connack_forbids_replay_bytes() {
+    const ID: &str = "lease-resume-10";
     use mqtt::MqttQos;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let (armed, at_handshake) = flume::bounded(1);
     let (allow_ack, queued) = flume::bounded(1);
     let server = thread::spawn(move || {
-        let hello = b"\x10\x0e\0\x04MQTT\x04\x00\0\0\0\x02j1";
+        let hello = &lease_connect(ID, false);
         let (mut a, _) = listener.accept().unwrap();
         a.set_read_timeout(Some(WAIT)).unwrap();
         read_exact(&mut a, hello);
@@ -1255,7 +1283,7 @@ fn close_queued_before_resume_connack_forbids_replay_bytes() {
             other => panic!("received data after close: {other:?}"),
         }
     });
-    let options = mqtt::Mqtt311Options::new("j1")
+    let options = mqtt::Mqtt311Options::new(ID)
         .unwrap()
         .with_clean_session(false)
         .with_in_process_recovery()
@@ -1283,5 +1311,174 @@ fn close_queued_before_resume_connack_forbids_replay_bytes() {
         Event::Closed { .. }
     ));
     assert!(ready.snapshot().is_none());
+    server.join().unwrap();
+}
+fn lease_connect(id: &str, clean: bool) -> Vec<u8> {
+    assert!(id.len() < 116);
+    let mut bytes = vec![
+        0x10,
+        (12 + id.len()) as u8,
+        0,
+        4,
+        b'M',
+        b'Q',
+        b'T',
+        b'T',
+        4,
+        2 * u8::from(clean),
+        0,
+        0,
+        0,
+        id.len() as u8,
+    ];
+    bytes.extend_from_slice(id.as_bytes());
+    bytes
+}
+
+fn recovery_at(addr: SocketAddr, id: &str) -> janus_transports::session::Session {
+    let options = mqtt::Mqtt311Options::new(id)
+        .unwrap()
+        .with_clean_session(false)
+        .with_in_process_recovery()
+        .unwrap();
+    mqtt::tcp_session_with_options("127.0.0.1", addr.port(), options, WAIT)
+        .unwrap()
+        .0
+}
+
+fn lease_denied(mut session: janus_transports::session::Session) {
+    let events = session.take_events().unwrap();
+    session.open().unwrap();
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Opening);
+    let mut denied = false;
+    loop {
+        match events.recv_timeout(WAIT).unwrap() {
+            Event::Error(TransportError::Io(kind, _)) => {
+                assert_eq!(kind, std::io::ErrorKind::AddrInUse);
+                denied = true;
+            }
+            Event::Closed { .. } => break,
+            other => assert!(matches!(other, Event::Closing), "{other:?}"),
+        }
+    }
+    assert!(denied);
+}
+
+#[test]
+fn client_id_lease_blocks_recovery_while_ordinary_socket_is_active() {
+    const ID: &str = "lease-ordinary";
+    let original = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = original.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut s, _) = original.accept().unwrap();
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        read_exact(&mut s, &lease_connect(ID, true));
+        s.write_all(CONNACK).unwrap();
+        read_exact(&mut s, &[0xe0, 0]);
+    });
+    let mut ordinary = mqtt::session(addr, ID, WAIT);
+    let events = ordinary.take_events().unwrap();
+    ordinary.open().unwrap();
+    opened(&events);
+    let otherwise = TcpListener::bind("127.0.0.1:0").unwrap();
+    otherwise.set_nonblocking(true).unwrap();
+    lease_denied(recovery_at(otherwise.local_addr().unwrap(), ID));
+    assert_eq!(
+        otherwise.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    ordinary.close().unwrap();
+    server.join().unwrap();
+}
+
+fn lease_broker(
+    listener: TcpListener,
+    id: &'static str,
+    clean: bool,
+    reply: &'static [u8],
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(WAIT)).unwrap();
+        read_exact(&mut socket, &lease_connect(id, clean));
+        socket.write_all(reply).unwrap();
+        if reply == CONNACK {
+            read_exact(&mut socket, &[0xe0, 0]);
+        } else {
+            assert_eq!(socket.read(&mut [0; 1]).unwrap(), 0);
+        }
+    })
+}
+
+#[test]
+fn client_id_lease_preserves_ordinary_overlap_and_waits_for_last_owner() {
+    const ID: &str = "lease-mixed";
+    let a = TcpListener::bind("127.0.0.1:0").unwrap();
+    let b = TcpListener::bind("127.0.0.1:0").unwrap();
+    let blocked = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (addr_a, addr_b, blocked_addr) = (
+        a.local_addr().unwrap(),
+        b.local_addr().unwrap(),
+        blocked.local_addr().unwrap(),
+    );
+    let server_a = lease_broker(a, ID, true, CONNACK);
+    let server_b = lease_broker(b, ID, true, CONNACK);
+    let mut blocking = mqtt::Mqtt311Client::connect(addr_a, ID, WAIT).unwrap();
+    let mut live = mqtt::session(addr_b, ID, WAIT);
+    let events = live.take_events().unwrap();
+    live.open().unwrap();
+    opened(&events);
+    blocked.set_nonblocking(true).unwrap();
+    lease_denied(recovery_at(blocked_addr, ID));
+    live.close().unwrap();
+    while !matches!(events.recv_timeout(WAIT).unwrap(), Event::Closed { .. }) {}
+    lease_denied(recovery_at(blocked_addr, ID)); // Blocking owner survived.
+    assert_eq!(
+        blocked.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    blocking.disconnect().unwrap();
+    server_a.join().unwrap();
+    server_b.join().unwrap();
+
+    blocked.set_nonblocking(false).unwrap();
+    let server = lease_broker(blocked, ID, false, CONNACK);
+    let mut recovery = recovery_at(blocked_addr, ID);
+    let events = recovery.take_events().unwrap();
+    recovery.open().unwrap();
+    opened(&events);
+    recovery.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn client_id_lease_releases_after_failed_initial_connect() {
+    const ID: &str = "lease-refused";
+    let rejected = TcpListener::bind("127.0.0.1:0").unwrap();
+    let good = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (rejected_addr, good_addr) = (rejected.local_addr().unwrap(), good.local_addr().unwrap());
+    let failing = lease_broker(rejected, ID, false, &[0x20, 2, 0, 5]);
+    let mut failed = recovery_at(rejected_addr, ID);
+    let events = failed.take_events().unwrap();
+    failed.open().unwrap();
+    let mut refused = false;
+    loop {
+        match events.recv_timeout(WAIT).unwrap() {
+            Event::Error(TransportError::Io(std::io::ErrorKind::ConnectionRefused, _)) => {
+                refused = true
+            }
+            Event::Closed { .. } => break,
+            other => assert!(
+                matches!(other, Event::Opening | Event::Closing),
+                "{other:?}"
+            ),
+        }
+    }
+    assert!(refused);
+    failing.join().unwrap();
+
+    let server = lease_broker(good, ID, true, CONNACK);
+    let mut blocking = mqtt::Mqtt311Client::connect(good_addr, ID, WAIT).unwrap();
+    blocking.disconnect().unwrap();
     server.join().unwrap();
 }
