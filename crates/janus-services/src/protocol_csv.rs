@@ -6,6 +6,8 @@ pub use recovery::recover_complete_rows;
 mod tests;
 use crate::StreamBinding;
 use janus_protocols::{profile::Profile, session::StructuredEvent};
+#[cfg(test)]
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -15,7 +17,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 const MAX_ROWS: usize = 8192;
@@ -218,10 +220,8 @@ impl Sink {
             root: root.into(),
             headers,
             binding,
-            start: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(io::Error::other)?
-                .as_millis() as u64,
+            start: janus_core::time::try_unix_now_ms()
+                .ok_or_else(|| io::Error::other("CSV clock is outside the Unix epoch range"))?,
             state: state.clone(),
             open: BTreeMap::new(),
         };

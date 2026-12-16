@@ -18,52 +18,29 @@ fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason)
 }
 
-// Convert Unix milliseconds to the proleptic Gregorian UTC date in bounded
-// work (400-year cycles, then at most 399 years). No local-time/DST dependency.
+// Stable machine-readable UTC artifact name, independent of display settings.
 fn timestamp(ms: u64) -> io::Result<String> {
-    if ms >= 253_402_300_800_000 {
+    const FIRST_MS_OF_10000: u64 = 253_402_300_800_000;
+    const DAY_MS: u64 = 86_400_000;
+    if ms >= FIRST_MS_OF_10000 {
         return Err(invalid("CSV UTC year exceeds 9999"));
     }
-    let mut days = ms / 86_400_000;
-    let mut year = 1970 + days / 146_097 * 400;
-    days %= 146_097;
-    let leap = |y: u64| y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
-    loop {
-        let length = 365 + u64::from(leap(year));
-        if days < length {
-            break;
-        }
-        days -= length;
-        year += 1;
+    if let Some(at) = janus_core::time::utc_zoned_unix_ms(ms) {
+        return Ok(at.strftime("%Y%m%dT%H%M%S%3fZ").to_string());
     }
-    let mut month = 1;
-    for length in [
-        31,
-        28 + u64::from(leap(year)),
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ] {
-        if days < length {
-            break;
-        }
-        days -= length;
-        month += 1;
-    }
+    // Jiff reserves offset headroom through the last 26 hours of 9999.
+    // The UTC file contract still accepts both known calendar dates.
+    let day = match FIRST_MS_OF_10000 - ms {
+        1..=DAY_MS => 31,
+        remaining if remaining <= 2 * DAY_MS => 30,
+        _ => return Err(invalid("CSV UTC timestamp out of range")),
+    };
     Ok(format!(
-        "{year:04}{month:02}{:02}T{:02}{:02}{:02}{:03}Z",
-        days + 1,
+        "999912{day}T{:02}{:02}{:02}{:03}Z",
         ms / 3_600_000 % 24,
         ms / 60_000 % 60,
         ms / 1000 % 60,
-        ms % 1000
+        ms % 1000,
     ))
 }
 
@@ -467,6 +444,18 @@ mod tests {
         assert_eq!(timestamp(0).unwrap(), "19700101T000000000Z");
         assert_eq!(timestamp(951_782_400_123).unwrap(), "20000229T000000123Z");
         assert_eq!(timestamp(4_107_542_400_000).unwrap(), "21000301T000000000Z");
+        assert_eq!(
+            timestamp(253_402_207_200_999).unwrap(),
+            "99991230T220000999Z"
+        );
+        assert_eq!(
+            timestamp(253_402_207_201_000).unwrap(),
+            "99991230T220001000Z"
+        );
+        assert_eq!(
+            timestamp(253_402_214_400_000).unwrap(),
+            "99991231T000000000Z"
+        );
         assert_eq!(
             timestamp(253_402_300_799_999).unwrap(),
             "99991231T235959999Z"

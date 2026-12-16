@@ -201,9 +201,8 @@ impl Views {
                 };
                 let timestamp_ms = SystemTime::now()
                     .checked_sub(packet.timestamp.elapsed())
-                    .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                    .unwrap_or_default()
-                    .as_millis() as u64;
+                    .and_then(janus_core::time::wall_epoch_ms_at)
+                    .unwrap_or_default();
                 let m = Arc::new(MqttMessage {
                     sequence,
                     timestamp_ms,
