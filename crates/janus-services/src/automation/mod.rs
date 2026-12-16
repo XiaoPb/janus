@@ -15,6 +15,8 @@ use std::{
 mod devices;
 pub(crate) use devices::serial_identity;
 mod external;
+#[cfg(all(windows, feature = "mcp-local-dev"))]
+pub mod mcp_rehearsal;
 use external::Bridge;
 pub use external::ExternalHost;
 pub type RunId = u64;
@@ -49,6 +51,8 @@ impl AutomationSnapshot {
 }
 #[derive(Default)]
 pub(crate) struct Manager {
+    #[cfg(all(windows, feature = "mcp-local-dev"))]
+    rehearsal_owner: Option<Weak<()>>,
     next: u64,
     runs: HashMap<SessionKey, Run>,
 }
