@@ -265,13 +265,17 @@ fn popup(
         }
     }
     content = content.child(input(&draft.alias, l("本地别名", "Local alias"), false, t));
-    let mut palette = row().flex_wrap().gap(px(space::XS));
+    const SWATCH_COLUMNS: usize = 5;
+    let mut palettes = [row().justify_between(), row().justify_between()];
+    let has_custom = !value(&draft.rgb, cx).trim().is_empty();
     for (index, _) in SWATCHES.iter().enumerate() {
         let selection = Choice::Swatch(index);
         let rgb = selection.rgb(dark(t)).expect("indexed palette entry");
-        let active = draft.choice == Some(selection) && value(&draft.rgb, cx).trim().is_empty();
+        let active = draft.choice == Some(selection) && !has_custom;
         let target = edit.clone();
-        palette = palette.child(
+        let slot = index / SWATCH_COLUMNS;
+        let palette_row = std::mem::replace(&mut palettes[slot], row());
+        palettes[slot] = palette_row.child(
             Button::new(("mqtt-sub-color", index))
                 .ghost()
                 .size(px(control::TERMINAL))
@@ -311,9 +315,10 @@ fn popup(
                 || v.snapshot.subscriptions.contains(&filter)
                 || v.snapshot.pending.contains(&filter));
     content = content
-        .child(palette)
+        .child(stack().gap(px(space::XS)).children(palettes))
         .child(
             row()
+                .items_end()
                 .child(input(
                     &draft.rgb,
                     l("自定义颜色（HEX）", "Custom color (HEX)"),
@@ -322,6 +327,7 @@ fn popup(
                 ))
                 .child(
                     ColorPicker::new(&draft.picker)
+                        .with_size(px(control::FORM))
                         .accessibility_label(l("选择自定义颜色", "Pick custom color")),
                 ),
         )

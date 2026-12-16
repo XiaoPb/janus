@@ -45,6 +45,9 @@ impl Format {
     }
 
     pub(super) fn preview(self, bytes: &[u8], encoding: TerminalEncoding) -> String {
+        if self == Self::Json {
+            return full_json(bytes).unwrap_or_else(|| hex_preview(bytes));
+        }
         let shown = &bytes[..bytes.len().min(STRUCTURED_LIMIT)];
         // Never parse or imply validity of truncated structured messages.
         let value = match self {
@@ -53,7 +56,7 @@ impl Format {
                 .decode_without_bom_handling_and_without_replacement(shown)
                 .map(|s| s.into_owned()),
             Self::Base64 => Some(STANDARD.encode(shown)),
-            Self::Json | Self::Cbor | Self::MsgPack if shown.len() == bytes.len() => self
+            Self::Cbor | Self::MsgPack if shown.len() == bytes.len() => self
                 .structured(shown)
                 .and_then(|value| serde_json::to_string_pretty(&value).ok()),
             _ => None,
@@ -66,7 +69,6 @@ impl Format {
 
     fn structured(self, data: &[u8]) -> Option<Value> {
         match self {
-            Self::Json => serde_json::from_slice(data).ok(),
             Self::Cbor => {
                 let mut data = data;
                 let value =
@@ -83,6 +85,87 @@ impl Format {
             _ => None,
         }
     }
+}
+
+/// Format checked JSON without converting it to a map. Preserve field order,
+/// repeated keys, number spelling, escapes and every byte inside strings.
+pub(super) fn full_json(bytes: &[u8]) -> Option<String> {
+    let input = std::str::from_utf8(bytes).ok()?;
+    serde_json::from_str::<serde::de::IgnoredAny>(input).ok()?;
+    let mut out = String::with_capacity(input.len());
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut after_open = false;
+    // For very large messages omit indentation, not values or line breaks:
+    // a peer-controlled narrow array cannot multiply memory by nesting depth.
+    let stride = if input.len() <= 16 * 1024 { 2 } else { 0 };
+    let line = |out: &mut String, depth: usize| {
+        out.push('\n');
+        out.extend(std::iter::repeat_n(' ', depth.min(24) * stride));
+    };
+    for c in input.chars() {
+        if in_string {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if c.is_ascii_whitespace() {
+            continue;
+        }
+        if matches!(c, ']' | '}') {
+            depth -= 1; // Validated JSON has balanced containers.
+            if !after_open {
+                line(&mut out, depth);
+            }
+            after_open = false;
+            out.push(c);
+            continue;
+        }
+        if after_open {
+            line(&mut out, depth);
+            after_open = false;
+        }
+        out.push(c);
+        match c {
+            '"' => in_string = true,
+            '[' | '{' => {
+                depth += 1;
+                after_open = true;
+            }
+            ',' => line(&mut out, depth),
+            ':' => out.push(' '),
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+/// Soft-wrap enormous lines into short pieces without dropping characters.
+/// Empty lines receive their own row; the original formatted text is retained.
+pub(super) fn layout_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    const CHARS_PER_CHUNK: usize = 96;
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        let content = line.strip_suffix('\n').unwrap_or(line);
+        let mut piece = 0;
+        for (count, (offset, _)) in content.char_indices().enumerate() {
+            if count != 0 && count % CHARS_PER_CHUNK == 0 {
+                ranges.push(start + piece..start + offset);
+                piece = offset;
+            }
+        }
+        ranges.push(start + piece..start + content.len());
+        start += line.len();
+    }
+    ranges
 }
 
 fn truncate(value: &str, mut lost: bool) -> String {
@@ -128,6 +211,7 @@ mod tests {
         let expected = "{\n  \"ok\": true,\n  \"rx\": 42\n}";
         assert_eq!(Format::Plaintext.preview(data, text).as_bytes(), data);
         assert_eq!(Format::Json.preview(data, text), expected);
+        assert_eq!(full_json(data).as_deref(), Some(expected));
         assert_eq!(Format::Hex.preview(&[0xab, 0xcd], text), "AB CD");
         assert_eq!(Format::Base64.preview(b"test", text), "dGVzdA==");
         let value: Value = serde_json::from_slice(data).unwrap();
@@ -141,6 +225,34 @@ mod tests {
         let mut msg_extra = msg_pack;
         msg_extra.push(0xc0);
         assert!(Format::MsgPack.preview(&msg_extra, text).ends_with(" C0"));
+    }
+
+    #[test]
+    fn mqtt_json_keeps_complete_long_body_and_field_order() {
+        let long = "波形🚦".repeat(1500);
+        let wire = format!(
+            r#"{{"z":[0,1,2,3,4,5,6,7,8,9,10,11],"same":1,"same":2,"long":"{long}","tail":"received"}} "#
+        );
+        let shown = Format::Json.preview(wire.as_bytes(), TerminalEncoding::default());
+        assert!(shown.contains("\"tail\": \"received\""));
+        assert!(shown.contains(&long));
+        assert!(shown.starts_with("{\n  \"z\": ["));
+        assert_eq!(shown.matches("\"same\"").count(), 2);
+        assert!(shown.lines().count() > 12);
+        assert!(!shown.ends_with('…'));
+    }
+
+    #[test]
+    fn mqtt_large_json_layout_does_not_drop_unicode_or_tail() {
+        let huge = format!("{}\n\nEND", "界🚦".repeat(600));
+        let ranges = layout_ranges(&huge);
+        assert_eq!(&huge[ranges.last().unwrap().clone()], "END");
+        assert!(ranges.iter().any(|range| range.is_empty()));
+        assert!(ranges.iter().all(|r| huge[r.clone()].chars().count() <= 96));
+        assert_eq!(
+            ranges.iter().map(|r| &huge[r.clone()]).collect::<String>(),
+            huge.replace('\n', "")
+        );
     }
 
     #[test]

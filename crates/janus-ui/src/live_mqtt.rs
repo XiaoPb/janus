@@ -7,11 +7,12 @@ mod subscription_colors;
 #[path = "live_mqtt/subscriptions.rs"]
 mod subscriptions;
 use gpui_kit::{
-    ClipboardItem, PathPromptOptions,
+    Anchor, ClipboardItem, Focusable, PathPromptOptions,
     component::{
         bubble::{Bubble, BubbleContent, BubbleVariant},
         message::{Message, MessageAlignment, MessageContent, MessageHeader},
         message_scroller::{MessageScroller, MessageScrollerState},
+        popover::Popover,
     },
 };
 use janus_services::{
@@ -874,7 +875,7 @@ pub(in super::super) fn landing(
             cx,
         ));
         if eopts.will_enabled {
-            let mut will = row()
+            let will = stack()
                 .child(required(
                     &eopts.will_topic,
                     l("遗嘱主题", "Will topic"),
@@ -887,34 +888,40 @@ pub(in super::super) fn landing(
                     busy,
                     t,
                 ));
+            let mut will_controls = row().flex_wrap();
             if !busy {
-                will = will.child(crate::pages::choice::select(
-                    "mqtt-will-qos",
-                    "QoS",
-                    "QoS",
-                    Some(eopts.will_qos),
-                    (0..3).map(|v| (v, format!("QoS {v}"))).collect(),
-                    |app, v, _, cx| {
-                        if let Some(book) = app
-                            .devices_ui
-                            .network
-                            .as_mut()
-                            .and_then(|n| n.book.as_mut())
-                        {
-                            book.one_shot.will_qos = v;
-                            cx.notify();
-                        }
-                    },
-                    cx,
+                will_controls = will_controls.child(div().w(px(ENCODING_WIDTH)).child(
+                    crate::pages::choice::select(
+                        "mqtt-will-qos",
+                        "QoS",
+                        "QoS",
+                        Some(eopts.will_qos),
+                        (0..3).map(|v| (v, format!("QoS {v}"))).collect(),
+                        |app, v, _, cx| {
+                            if let Some(book) = app
+                                .devices_ui
+                                .network
+                                .as_mut()
+                                .and_then(|n| n.book.as_mut())
+                            {
+                                book.one_shot.will_qos = v;
+                                cx.notify();
+                            }
+                        },
+                        cx,
+                    ),
                 ));
+            } else {
+                will_controls =
+                    will_controls.child(text(format!("QoS {}", eopts.will_qos), t.ink_muted));
             }
-            advanced = advanced.child(will.child(toggle(
+            advanced = advanced.child(will.child(will_controls.child(toggle(
                 "mqtt-will-retain",
                 l("保留", "Retain"),
                 eopts.will_retain,
                 Edit::WillRetain,
                 cx,
-            )));
+            ))));
         }
         form = form.child(pane(t).flex_shrink_0().child(advanced));
     }
@@ -1010,7 +1017,99 @@ pub(super) struct View {
     subscription_ui: subscriptions::Ui,
     subscription_colors: std::cell::RefCell<SubscriptionColors>,
     receive_format: received_format::Format,
+    large_bodies: std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<LargeBody>>>,
 }
+#[derive(Clone, Debug)]
+struct LargeBody {
+    sequence: u64,
+    text: Arc<str>,
+    ranges: Arc<Vec<std::ops::Range<usize>>>,
+    state: gpui_kit::ListState,
+}
+
+fn message_body(
+    m: &MqttMessage,
+    tx: bool,
+    format: received_format::Format,
+    encoding: TerminalEncoding,
+    ink: u32,
+    cache: &std::cell::RefCell<std::collections::VecDeque<LargeBody>>,
+) -> AnyElement {
+    let json = tx || format == received_format::Format::Json;
+    if json {
+        let cached = {
+            let mut entries = cache.borrow_mut();
+            entries
+                .iter()
+                .position(|b| b.sequence == m.sequence)
+                .and_then(|i| entries.remove(i))
+        };
+        let full = if let Some(body) = cached {
+            Some(body)
+        } else if let Some(json) = received_format::full_json(&m.payload) {
+            // The enclosing scroller virtualizes messages, not lines. Small
+            // JSON renders inline; huge input gets its own scrollable line list.
+            if json.len() <= 8 * 1024
+                && json.lines().count() <= 128
+                && json.lines().all(|l| l.len() <= 512)
+            {
+                return text(json, ink)
+                    .min_w_0()
+                    .max_w_full()
+                    .whitespace_normal()
+                    .into_any_element();
+            }
+            let ranges = Arc::new(received_format::layout_ranges(&json));
+            Some(LargeBody {
+                sequence: m.sequence,
+                text: Arc::from(json),
+                state: gpui_kit::ListState::new(
+                    ranges.len(),
+                    gpui_kit::ListAlignment::Top,
+                    px(space::PAGE),
+                ),
+                ranges,
+            })
+        } else {
+            None
+        };
+        if let Some(body) = full {
+            let mut entries = cache.borrow_mut();
+            entries.push_back(body.clone());
+            while entries.len() > 4 {
+                entries.pop_front();
+            }
+            let LargeBody {
+                text: lines,
+                ranges,
+                state,
+                ..
+            } = body;
+            return gpui_kit::list(state, move |i, _, _| {
+                text(lines[ranges[i].clone()].to_string(), ink)
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .into_any_element()
+            })
+            .w_full()
+            .min_w_0()
+            .h(px(control::FORM * 8.0))
+            .into_any_element();
+        }
+    }
+    let shown = if tx {
+        short(&m.payload, encoding)
+    } else {
+        format.preview(&m.payload, encoding)
+    };
+    text(shown, ink)
+        .min_w_0()
+        .max_w_full()
+        .whitespace_normal()
+        .into_any_element()
+}
+
 fn payload(b: &[u8], encoding: TerminalEncoding) -> String {
     encoding
         .codec()
@@ -1358,11 +1457,59 @@ fn stream(
                 )),
         );
     }
+    let search_label = l("过滤主题或内容", "Filter topic or payload");
     header = header.child(
-        div().flex_1().min_w_0().child(
-            profile_form::terminal_input(&f.query)
-                .aria_label(l("过滤主题或内容", "Filter topic or payload")),
-        ),
+        Button::new("mqtt-order")
+            .small()
+            .h(px(control::TERMINAL))
+            .ghost()
+            .label(if v.reverse { "UTC ↓" } else { "UTC ↑" })
+            .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
+                if let Some(view) = subscriptions::view_mut(app, key, w) {
+                    view.reverse = !view.reverse;
+                    cx.notify();
+                }
+            })),
+    );
+    header = header.child(div().flex_1().min_w_0()).child(
+        Popover::new(format!("mqtt-search-{id}-{}", key.epoch))
+            .track_focus(&f.query.read(cx).focus_handle(cx))
+            .anchor(Anchor::TopRight)
+            .trigger(
+                Button::new("mqtt-search-trigger")
+                    .ghost()
+                    .size(px(control::TERMINAL))
+                    .tooltip(search_label)
+                    .accessibility_label(search_label)
+                    .toggled(!q.is_empty())
+                    .child(Icon::new(IconId::Search).size(px(control::INLINE_ICON))),
+            )
+            .child(
+                row()
+                    .w(px(control::COMFORTABLE * 6.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(profile_form::terminal_input(&f.query).aria_label(search_label)),
+                    )
+                    .children((!q.is_empty()).then(|| {
+                        Button::new("mqtt-search-clear")
+                            .ghost()
+                            .size(px(control::TERMINAL))
+                            .tooltip(l("清除", "Clear"))
+                            .accessibility_label(l("清除", "Clear"))
+                            .child(Icon::new(IconId::Close).size(px(control::INLINE_ICON)))
+                            .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
+                                if subscriptions::view_mut(app, key, w).is_some()
+                                    && let Some(fields) = app.devices_ui.fields.get(&id)
+                                {
+                                    set(&fields.query.clone(), "", w, cx);
+                                    cx.notify();
+                                }
+                            }))
+                    })),
+            ),
     );
     if !q.is_empty() || confirmed_filter(v).is_some() || v.dir != 0 {
         header = header.child(text(
@@ -1374,25 +1521,20 @@ fn stream(
     let ink = t.ink;
     let tokens = *t;
     let receive_format = v.receive_format;
+    let large_bodies = v.large_bodies.clone();
     let dark = subscriptions::dark(t);
     let stripes: Vec<_> = {
         let colors = v.subscription_colors.borrow();
         rows.iter()
-            .map(|m| colors.topic_color(&m.topic, m.direction, dark))
+            .map(|m| {
+                if m.direction == Direction::Tx {
+                    Some(t.accent)
+                } else {
+                    colors.topic_color(&m.topic, m.direction, dark)
+                }
+            })
             .collect()
     };
-    wrap = wrap.child(
-        row().child(
-            Button::new("mqtt-order")
-                .small()
-                .h(px(control::TERMINAL))
-                .ghost()
-                .label(if v.reverse { "UTC ↓" } else { "UTC ↑" })
-                .on_click(JanusApp::window_listener(cx, move |a, _, _, cx| {
-                    mutate(a, id, |v| v.reverse = !v.reverse, cx)
-                })),
-        ),
-    );
     let selected = v
         .selected
         .and_then(|seq| rows.iter().find(|m| m.sequence == seq).cloned());
@@ -1415,25 +1557,26 @@ fn stream(
                 m.payload.len()
             );
             let header = MessageHeader::new().child(text(meta, tokens.ink_muted).text_xs());
-            let (fill, text_ink, metadata) = if tx {
-                (tokens.accent, tokens.accent_ink, tokens.accent_ink)
-            } else {
-                (tokens.surface, tokens.ink, tokens.ink_muted)
-            };
+            let (fill, metadata) = (tokens.surface, tokens.ink_muted);
             let bubble = Bubble::new()
-                .with_variant(if tx {
-                    BubbleVariant::Tinted
-                } else {
-                    BubbleVariant::Secondary
-                })
+                .with_variant(BubbleVariant::Secondary)
                 .content(
                     BubbleContent::new()
+                        .relative()
                         .bg(rgb(fill))
                         .rounded(crate::ui::design::corner::LG)
                         .border_color(rgb(tokens.line))
-                        .when_some(stripes[index], |body, stripe| {
-                            body.border_l(px(space::XS)).border_color(rgb(stripe))
-                        })
+                        .children(stripes[index].map(|stripe| {
+                            div()
+                                .absolute()
+                                .top(px(space::XS))
+                                .bottom(px(space::XS))
+                                .w(px(space::XS))
+                                .rounded(crate::ui::design::corner::SM)
+                                .bg(rgb(stripe))
+                                .when(tx, |bar| bar.right(px(space::XXS)))
+                                .when(!tx, |bar| bar.left(px(space::XXS)))
+                        }))
                         .px(px(space::MD))
                         .py(px(space::SM))
                         .child(
@@ -1455,13 +1598,13 @@ fn stream(
                                                 .text_xs()
                                         })),
                                 )
-                                .child(text(
-                                    if tx {
-                                        short(&m.payload, encoding)
-                                    } else {
-                                        receive_format.preview(&m.payload, encoding)
-                                    },
-                                    text_ink,
+                                .child(message_body(
+                                    m,
+                                    tx,
+                                    receive_format,
+                                    encoding,
+                                    tokens.ink,
+                                    &large_bodies,
                                 )),
                         ),
                 );
