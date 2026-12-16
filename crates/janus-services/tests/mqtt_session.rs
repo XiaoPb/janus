@@ -272,6 +272,20 @@ fn live_mqtt_view_observes_ack_and_independent_publications() {
     });
     let mut app = AppService::new();
     let key = app.connect_mqtt(addr, "j1", WAIT).unwrap();
+    assert_eq!(app.mqtt_version(key), Some(MqttVersion::V311));
+    let advanced = Mqtt5SubscribeOptions::new(
+        MqttQos::AtMostOnce,
+        Some(10),
+        false,
+        false,
+        Mqtt5RetainHandling::Always,
+        vec![],
+    )
+    .unwrap();
+    assert!(
+        app.execute(key, Control::Mqtt5Subscribe("a".into(), advanced))
+            .is_err()
+    );
     app.execute(key, Control::Subscribe("a".into())).unwrap();
     // Neither rejection may enqueue a SUBSCRIBE: the broker expects PUBLISH next.
     assert!(app.execute(key, Control::Subscribe("a".into())).is_err());
@@ -485,7 +499,7 @@ fn live_recovery_refreshes_connack_without_replacing_the_app_session() {
     let broker = thread::spawn(move || {
         let (mut first, _) = listener.accept().unwrap();
         first.set_read_timeout(Some(WAIT)).unwrap();
-        expect(&mut first, b"\x10\x0e\0\x04MQTT\x04\0\0\0\0\x02j1");
+        expect(&mut first, b"\x10\x0e\0\x04MQTT\x04\0\0\0\0\x02r1");
         first.write_all(b"\x20\x02\0\0").unwrap();
         expect(&mut first, b"\x82\x06\0\x01\0\x01a\0");
         first.write_all(b"\x90\x03\0\x01\0").unwrap();
@@ -494,7 +508,7 @@ fn live_recovery_refreshes_connack_without_replacing_the_app_session() {
         drop(first);
         let (mut second, _) = listener.accept().unwrap();
         second.set_read_timeout(Some(WAIT)).unwrap();
-        expect(&mut second, b"\x10\x0e\0\x04MQTT\x04\0\0\0\0\x02j1");
+        expect(&mut second, b"\x10\x0e\0\x04MQTT\x04\0\0\0\0\x02r1");
         second_started.send(()).unwrap();
         allow_ack.recv_timeout(WAIT).unwrap();
         second.write_all(b"\x20\x02\x01\0").unwrap();
@@ -507,7 +521,7 @@ fn live_recovery_refreshes_connack_without_replacing_the_app_session() {
     let target = NetworkTarget::MqttTcpConfigured {
         host: "127.0.0.1".into(),
         port,
-        options: Mqtt311Options::new("j1")
+        options: Mqtt311Options::new("r1")
             .unwrap()
             .with_clean_session(false)
             .with_in_process_recovery()
@@ -567,5 +581,108 @@ fn live_recovery_refreshes_connack_without_replacing_the_app_session() {
     assert!(app.mqtt_connack(stale).is_none());
     app.disconnect(key.session_id).unwrap();
     assert!(app.mqtt_connack(key).is_none());
+    broker.join().unwrap();
+}
+
+#[test]
+fn mqtt5_service_tracks_exact_live_version_and_confirmed_suback() {
+    use janus_services::{AppService, Control, NetworkTarget, SessionKey};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (ack, gate) = mpsc::sync_channel(1);
+    let broker = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        expect(
+            &mut s,
+            b"\x10\x17\0\x04MQTT\x05\x02\0\0\x08\x21\0\x20\x27\0\x10\0\0\0\x02v5",
+        );
+        s.write_all(b"\x20\x03\0\0\0").unwrap();
+        expect(
+            &mut s,
+            b"\x82\x1a\0\x01\x11\x0b\xac\x02\x26\0\x01k\0\x01x\x26\0\x01k\0\x01y\0\x03a/+\x2d",
+        );
+        s.write_all(b"\x31\x07\0\x03a/x\0R").unwrap();
+        gate.recv_timeout(WAIT).unwrap();
+        s.write_all(b"\x90\x04\0\x01\0\0").unwrap();
+        expect(&mut s, b"\x82\x07\0\x02\0\0\x01b\0");
+        s.write_all(b"\x90\x04\0\x02\0\x87").unwrap();
+        expect(&mut s, b"\xe0\0");
+    });
+    let target = NetworkTarget::Mqtt5TcpConfigured {
+        host: "127.0.0.1".into(),
+        port,
+        options: Mqtt311Options::new("v5").unwrap(),
+    };
+    let mut app = AppService::new();
+    let key = app.attach_network(target.open().unwrap()).unwrap();
+    assert_eq!(app.mqtt_version(key), Some(MqttVersion::V5));
+    assert!(!app.mqtt_connack(key).unwrap().session_present);
+    let opts = || {
+        Mqtt5SubscribeOptions::new(
+            MqttQos::AtLeastOnce,
+            Some(300),
+            true,
+            true,
+            Mqtt5RetainHandling::Never,
+            vec![("k".into(), "x".into()), ("k".into(), "y".into())],
+        )
+        .unwrap()
+    };
+    let stale = SessionKey {
+        epoch: key.epoch + 1,
+        ..key
+    };
+    assert!(
+        app.execute(stale, Control::Mqtt5Subscribe("a/+".into(), opts()))
+            .is_err()
+    );
+    assert!(app.mqtt_version(stale).is_none());
+    app.execute(key, Control::Mqtt5Subscribe("a/+".into(), opts()))
+        .unwrap();
+    let pump_until = |app: &mut AppService,
+                      ready: &dyn Fn(&janus_services::MqttSnapshot) -> bool| {
+        let end = std::time::Instant::now() + WAIT;
+        loop {
+            app.pump();
+            if ready(&app.mqtt_snapshot(key).unwrap()) {
+                break;
+            }
+            assert!(std::time::Instant::now() < end);
+            thread::yield_now();
+        }
+    };
+    pump_until(&mut app, &|v| !v.messages.is_empty());
+    let before = app.mqtt_snapshot(key).unwrap();
+    assert_eq!(before.pending, ["a/+"]);
+    assert!(before.subscriptions.is_empty());
+    assert_eq!(before.messages[0].topic, "a/x");
+    assert_eq!(before.messages[0].payload.as_ref(), b"R");
+    assert!(before.messages[0].retain);
+    assert_eq!(before.messages[0].mqtt_qos, Some(MqttQos::AtMostOnce));
+    ack.send(()).unwrap();
+    pump_until(&mut app, &|v| {
+        v.granted_qos.get("a/+") == Some(&MqttQos::AtMostOnce)
+    });
+    app.execute(
+        key,
+        Control::Mqtt5Subscribe(
+            "b".into(),
+            Mqtt5SubscribeOptions::new(
+                MqttQos::AtMostOnce,
+                None,
+                false,
+                false,
+                Mqtt5RetainHandling::Always,
+                vec![],
+            )
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+    pump_until(&mut app, &|v| v.pending.is_empty());
+    assert_eq!(app.mqtt_snapshot(key).unwrap().subscriptions, ["a/+"]);
+    app.disconnect(key.session_id).unwrap();
+    assert!(app.mqtt_version(key).is_none());
     broker.join().unwrap();
 }

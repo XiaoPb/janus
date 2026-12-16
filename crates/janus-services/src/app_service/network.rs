@@ -1,7 +1,7 @@
 //! Prepare network sessions away from the GPUI event loop. No connection is
 //! made until the caller explicitly opens a target.
 use super::*;
-use crate::{SessionKey, device_manager::DeviceHandle};
+use crate::{SessionKey, device_manager::DeviceHandle, mqtt::MqttVersion};
 use janus_transports::{
     TcpTransport,
     mqtt::{Mqtt311Options, MqttReady},
@@ -47,6 +47,17 @@ pub enum NetworkTarget {
         ca: PathBuf,
         options: Mqtt311Options,
     },
+    Mqtt5TcpConfigured {
+        host: String,
+        port: u16,
+        options: Mqtt311Options,
+    },
+    Mqtt5TlsConfigured {
+        host: String,
+        port: u16,
+        ca: PathBuf,
+        options: Mqtt311Options,
+    },
 }
 
 pub struct PreparedNetwork {
@@ -57,6 +68,7 @@ pub struct PreparedNetwork {
     pub peer_endpoint: Option<SocketAddr>,
     identity: Option<crate::automation_plans::DeviceIdentity>,
     mqtt_ready: Option<MqttReady>,
+    mqtt_version: MqttVersion,
 }
 
 impl NetworkTarget {
@@ -64,6 +76,10 @@ impl NetworkTarget {
     pub fn open(self) -> io::Result<PreparedNetwork> {
         let started = Instant::now();
         use crate::automation_plans::DeviceIdentity;
+        let mqtt_version = match &self {
+            Self::Mqtt5TcpConfigured { .. } | Self::Mqtt5TlsConfigured { .. } => MqttVersion::V5,
+            _ => MqttVersion::V311,
+        };
         let mqtt = match &self {
             Self::MqttTcp {
                 host,
@@ -90,10 +106,24 @@ impl NetworkTarget {
                 port,
                 options,
                 ..
+            }
+            | Self::Mqtt5TcpConfigured {
+                host,
+                port,
+                options,
+            }
+            | Self::Mqtt5TlsConfigured {
+                host,
+                port,
+                options,
+                ..
             } => Some(DeviceIdentity::Mqtt {
                 endpoint: format!("{host}:{port}"),
                 client_id: options.client_id().to_owned(),
-                tls: matches!(&self, Self::MqttTlsConfigured { .. }),
+                tls: matches!(
+                    &self,
+                    Self::MqttTlsConfigured { .. } | Self::Mqtt5TlsConfigured { .. }
+                ),
             }),
             _ => None,
         };
@@ -153,6 +183,36 @@ impl NetworkTarget {
                 options,
             } => {
                 let (session, ready) = janus_transports::mqtt::tls_session_with_options(
+                    &host,
+                    port,
+                    &ca,
+                    options,
+                    Duration::from_secs(10),
+                )?;
+                mqtt_ready = Some(ready);
+                (session, TransportType::Mqtt, format!("{host}:{port}"))
+            }
+            Self::Mqtt5TcpConfigured {
+                host,
+                port,
+                options,
+            } => {
+                let (session, ready) = janus_transports::mqtt::tcp_session_v5(
+                    &host,
+                    port,
+                    options,
+                    Duration::from_secs(10),
+                )?;
+                mqtt_ready = Some(ready);
+                (session, TransportType::Mqtt, format!("{host}:{port}"))
+            }
+            Self::Mqtt5TlsConfigured {
+                host,
+                port,
+                ca,
+                options,
+            } => {
+                let (session, ready) = janus_transports::mqtt::tls_session_v5(
                     &host,
                     port,
                     &ca,
@@ -236,6 +296,7 @@ impl NetworkTarget {
             peer_endpoint,
             identity,
             mqtt_ready,
+            mqtt_version,
         })
     }
 }
@@ -263,7 +324,7 @@ impl AppService {
             self.automation_devices.insert(key.session_id, identity);
         }
         if let Some(metadata) = ready.mqtt_ready {
-            self.mqtt_views.connected(key, metadata);
+            self.mqtt_views.connected(key, metadata, ready.mqtt_version);
         }
         self.publish_connected(key.session_id, ready.kind);
         Ok(key)
@@ -486,6 +547,7 @@ impl AppService {
                 // Ephemeral remote ports cannot identify a durable automation target.
                 identity: None,
                 mqtt_ready: None,
+                mqtt_version: MqttVersion::V311,
             })?;
             let peer = TcpAcceptedPeer { session, endpoint };
             listener.status.peers.push(peer);

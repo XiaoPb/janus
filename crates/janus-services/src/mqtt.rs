@@ -4,9 +4,17 @@
 //! Only call blocking connect/stop/drop outside the UI event loop.
 pub use crate::app_service::mqtt_service::Event;
 use janus_transports::mqtt::Mqtt311Client;
+/// Negotiated protocol version of a live MQTT session.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MqttVersion {
+    #[default]
+    V311,
+    V5,
+}
+
 pub use janus_transports::mqtt::{
-    CleartextCredentials, Mqtt311Options, MqttConnAck, MqttQos, MqttTopicFilter, MqttWill,
-    MqttWillQos, Publication, valid_filter,
+    CleartextCredentials, Mqtt5RetainHandling, Mqtt5SubscribeOptions, Mqtt311Options, MqttConnAck,
+    MqttQos, MqttTopicFilter, MqttWill, MqttWillQos, Publication, valid_filter,
 };
 use std::{
     io::{self, ErrorKind},

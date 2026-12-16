@@ -1,4 +1,4 @@
-use crate::mqtt::MqttQos;
+use crate::mqtt::{MqttQos, MqttVersion};
 use crate::{AppService, Direction, Error, Route, SessionKey, TransportEvent};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
@@ -42,6 +42,7 @@ pub(crate) struct Views {
 #[derive(Default)]
 struct View {
     ready: Option<janus_transports::mqtt::MqttReady>,
+    version: MqttVersion,
     subscriptions: BTreeMap<Arc<str>, Option<MqttQos>>,
     pending_grants: BTreeMap<u64, MqttQos>,
     pending_removals: BTreeMap<u64, Arc<str>>,
@@ -158,8 +159,15 @@ impl Views {
             .insert(id, filter);
     }
 
-    pub(crate) fn connected(&mut self, key: SessionKey, ready: janus_transports::mqtt::MqttReady) {
-        self.sessions.entry(key).or_default().ready = Some(ready);
+    pub(crate) fn connected(
+        &mut self,
+        key: SessionKey,
+        ready: janus_transports::mqtt::MqttReady,
+        version: MqttVersion,
+    ) {
+        let view = self.sessions.entry(key).or_default();
+        view.ready = Some(ready);
+        view.version = version;
     }
 
     pub(crate) fn pending(&mut self, key: SessionKey, id: u64, topic: String) {
@@ -249,6 +257,20 @@ impl Views {
     }
 }
 impl AppService {
+    /// The negotiated protocol for this exact live MQTT session.
+    pub fn mqtt_version(&self, key: SessionKey) -> Option<MqttVersion> {
+        let live = self.live_session(key)?;
+        if live.state != crate::TransportState::Open || !live.capabilities.topics {
+            return None;
+        }
+        Some(
+            self.mqtt_views
+                .sessions
+                .get(&key)
+                .map_or(MqttVersion::V311, |v| v.version),
+        )
+    }
+
     /// The broker's actual current connection acknowledgement, not a local
     /// inference from Clean Session nor an entry reusable across epochs.
     pub fn mqtt_connack(&self, key: SessionKey) -> Option<janus_transports::mqtt::MqttConnAck> {

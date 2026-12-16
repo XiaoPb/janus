@@ -801,8 +801,17 @@ impl AppService {
         key: crate::SessionKey,
         control: crate::Control,
     ) -> Result<crate::RequestId, Error> {
+        if matches!(&control, crate::Control::Mqtt5Subscribe(..))
+            && self.mqtt_version(key) != Some(crate::mqtt::MqttVersion::V5)
+        {
+            return Err(Error::InvalidConfiguration(
+                "MQTT 5 subscription options require a live MQTT 5 session".into(),
+            ));
+        }
         match &control {
-            crate::Control::Subscribe(filter) | crate::Control::MqttSubscribe(filter, _) => {
+            crate::Control::Subscribe(filter)
+            | crate::Control::MqttSubscribe(filter, _)
+            | crate::Control::Mqtt5Subscribe(filter, _) => {
                 self.mqtt_views.validate(key, filter)?;
                 let filter = filter.clone();
                 let id = self.devices.execute(key, control)?;
