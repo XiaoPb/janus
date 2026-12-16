@@ -299,7 +299,7 @@ type SavedDraft = ([String; 7], bool, bool, MqttVersion);
 fn emqx_test_draft(version: MqttVersion) -> SavedDraft {
     (
         [
-            String::new(), // Unnamed and unsaved: never update the selected profile.
+            "EmqxBroker".into(), // Draft name; still independent of any saved profile.
             String::new(),
             "broker.emqx.io".into(),
             "1883".into(),
@@ -324,7 +324,7 @@ fn mqtt_emqx_preset_is_an_independent_insecure_public_draft_with_fresh_client() 
         let (fields, tls, clean, selected_version) = emqx_test_draft(version);
         assert_eq!(
             [fields[0].as_str(), fields[1].as_str(), fields[5].as_str()],
-            ["", "", ""]
+            ["EmqxBroker", "", ""]
         );
         assert_eq!(
             (fields[2].as_str(), fields[3].as_str(), fields[6].as_str()),
