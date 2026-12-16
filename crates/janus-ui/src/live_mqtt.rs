@@ -1186,15 +1186,100 @@ fn visible_messages(v: &View, q: &str, encoding: TerminalEncoding) -> Vec<Arc<Mq
     }
     rows
 }
-fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'_>) -> Div {
+fn stream_tools(
+    s: &Session,
+    v: &View,
+    f: &Fields,
+    en: bool,
+    export_rows: Arc<Vec<Arc<MqttMessage>>>,
+    cx: &mut Cx<'_>,
+) -> Div {
+    let l = move |zh, eng| tr2(en, zh, eng);
+    let id = s.id;
+    let epoch = s.epoch;
+    row()
+        .flex_shrink_0()
+        .child(
+            Button::new("mqtt-freeze")
+                .small()
+                .h(px(control::TERMINAL))
+                .ghost()
+                .label(if v.paused.is_some() {
+                    l("恢复显示", "Resume")
+                } else {
+                    l("暂停显示", "Pause")
+                })
+                .on_click(crate::JanusApp::window_listener(
+                    cx,
+                    move |app, _, _, cx| {
+                        mutate(
+                            app,
+                            id,
+                            |v| {
+                                v.paused = if v.paused.is_some() {
+                                    None
+                                } else {
+                                    Some(v.snapshot.messages.clone())
+                                }
+                            },
+                            cx,
+                        )
+                    },
+                )),
+        )
+        .child(
+            Button::new("mqtt-export")
+                .small()
+                .h(px(control::TERMINAL))
+                .ghost()
+                .label(l("导出", "Export"))
+                .disabled(export_rows.is_empty() || f.tools.export == export::State::Saving)
+                .on_click(crate::JanusApp::window_listener(
+                    cx,
+                    move |app, _, _, cx| {
+                        export::mqtt(app, id, epoch, export_rows.clone(), cx);
+                    },
+                )),
+        )
+        .child(
+            Button::new("mqtt-clear")
+                .small()
+                .h(px(control::TERMINAL))
+                .ghost()
+                .label(l("清屏", "Clear"))
+                .on_click(crate::JanusApp::window_listener(
+                    cx,
+                    move |app, _, _, cx| {
+                        mutate(
+                            app,
+                            id,
+                            |v| {
+                                v.clear =
+                                    v.snapshot.messages.last().map_or(v.clear, |m| m.sequence);
+                                v.selected = None
+                            },
+                            cx,
+                        )
+                    },
+                )),
+        )
+        .child(terminal_toolbar::encoding_menu(s, en, cx))
+}
+
+fn stream(
+    s: &Session,
+    v: &View,
+    t: &Tokens,
+    en: bool,
+    f: &Fields,
+    rows: Arc<Vec<Arc<MqttMessage>>>,
+    cx: &mut Cx<'_>,
+) -> Div {
     let l = move |zh, eng| tr2(en, zh, eng);
     let id = s.id;
     let key = s.network.as_ref().unwrap().key;
     let q = value(&f.query, cx);
     let encoding = s.effective_encoding();
-    let rows = Arc::new(visible_messages(v, &q, encoding));
-    let export_rows = rows.clone();
-    let epoch = s.epoch;
     let mut wrap = stack().flex_1().min_h_0().overflow_hidden();
     let mut header = row().flex_wrap();
     header = header.child(
@@ -1273,73 +1358,6 @@ fn stream(s: &Session, v: &View, t: &Tokens, en: bool, f: &Fields, cx: &mut Cx<'
                 )),
         );
     }
-    let bar = row()
-        .child(div().flex_1())
-        .child(
-            Button::new("mqtt-freeze")
-                .small()
-                .h(px(control::TERMINAL))
-                .ghost()
-                .label(if v.paused.is_some() {
-                    l("恢复显示", "Resume")
-                } else {
-                    l("暂停显示", "Pause")
-                })
-                .on_click(crate::JanusApp::window_listener(
-                    cx,
-                    move |app, _, _, cx| {
-                        mutate(
-                            app,
-                            id,
-                            |v| {
-                                v.paused = if v.paused.is_some() {
-                                    None
-                                } else {
-                                    Some(v.snapshot.messages.clone())
-                                }
-                            },
-                            cx,
-                        )
-                    },
-                )),
-        )
-        .child(
-            Button::new("mqtt-export")
-                .small()
-                .h(px(control::TERMINAL))
-                .ghost()
-                .label(l("导出", "Export"))
-                .disabled(rows.is_empty() || f.tools.export == export::State::Saving)
-                .on_click(crate::JanusApp::window_listener(
-                    cx,
-                    move |app, _, _, cx| {
-                        export::mqtt(app, id, epoch, export_rows.clone(), cx);
-                    },
-                )),
-        )
-        .child(
-            Button::new("mqtt-clear")
-                .small()
-                .h(px(control::TERMINAL))
-                .ghost()
-                .label(l("清屏", "Clear"))
-                .on_click(crate::JanusApp::window_listener(
-                    cx,
-                    move |app, _, _, cx| {
-                        mutate(
-                            app,
-                            id,
-                            |v| {
-                                v.clear =
-                                    v.snapshot.messages.last().map_or(v.clear, |m| m.sequence);
-                                v.selected = None
-                            },
-                            cx,
-                        )
-                    },
-                )),
-        );
-    wrap = wrap.child(bar.child(terminal_toolbar::encoding_menu(s, en, cx)));
     header = header.child(
         div().flex_1().min_w_0().child(
             profile_form::terminal_input(&f.query)
@@ -1540,6 +1558,11 @@ pub(in super::super) fn session(
     let hidden = v.collapsed.unwrap_or(!wide);
     let off = !s.can_send() || link.mqtt_recovering;
     v.subscription_ui.sync(v);
+    let rows = Arc::new(visible_messages(
+        v,
+        &value(&f.query, cx),
+        s.effective_encoding(),
+    ));
     let toolbar = row()
         .flex_wrap()
         .child(
@@ -1557,6 +1580,7 @@ pub(in super::super) fn session(
         )
         .child(div().flex_1())
         .children(hidden.then(|| subscriptions::new_button(s, v, t, en, off, owner, cx)))
+        .child(stream_tools(s, v, f, en, rows.clone(), cx))
         .children(
             f.capture
                 .as_ref()
@@ -1595,7 +1619,7 @@ pub(in super::super) fn session(
         );
         body = body.child(rail);
     }
-    body = body.child(stream(s, v, t, en, f, cx));
+    body = body.child(stream(s, v, t, en, f, rows, cx));
     let mode = if v.json { 2 } else { u8::from(s.send_hex) };
     let format = crate::pages::choice::select(
         format!("mqtt-encoding-{id}"),
