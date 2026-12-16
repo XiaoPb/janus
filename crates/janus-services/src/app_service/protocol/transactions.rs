@@ -69,6 +69,7 @@ struct Pending {
     session: SessionKey,
     route: String,
     started: Instant,
+    local_disconnect: Option<Instant>,
     sampling_change: Option<Option<u32>>,
     mode_change: Option<(u8, u32)>,
     factory_change: Option<bool>,
@@ -83,13 +84,19 @@ impl Pending {
             TypedPhase::Queued | TypedPhase::Transmitted
         )
     }
+    fn elapsed_at(&self, at: Instant) -> u64 {
+        at.saturating_duration_since(self.started).as_millis() as u64
+    }
     fn elapsed(&self) -> u64 {
-        self.started.elapsed().as_millis() as u64
+        self.elapsed_at(self.local_disconnect.unwrap_or_else(Instant::now))
     }
     fn status(&self) -> TypedStatus {
+        self.status_at(self.local_disconnect.unwrap_or_else(Instant::now))
+    }
+    fn status_at(&self, at: Instant) -> TypedStatus {
         let mut s = self.status.clone();
         if self.live() {
-            s.elapsed_ms = self.elapsed();
+            s.elapsed_ms = self.elapsed_at(at);
             if s.elapsed_ms >= self.request.timeout_ms {
                 s.phase = TypedPhase::TimedOut;
                 s.elapsed_ms = self.request.timeout_ms;
@@ -98,8 +105,11 @@ impl Pending {
         s
     }
     fn finish(&mut self, phase: TypedPhase) {
-        self.status.elapsed_ms = self.elapsed();
-        self.status.phase = phase
+        self.finish_at(phase, self.local_disconnect.unwrap_or_else(Instant::now));
+    }
+    fn finish_at(&mut self, phase: TypedPhase, at: Instant) {
+        self.status.elapsed_ms = self.elapsed_at(at);
+        self.status.phase = phase;
     }
 }
 #[derive(Default)]
@@ -135,6 +145,14 @@ impl Transactions {
         // loaded transfer. Require a fresh connection if it may still be open.
         self.rpc_config_uncertain |= self.rpc_config_count.take().is_some();
     }
+    pub(in crate::app_service) fn begin_local_disconnect(&mut self, requested_at: Instant) {
+        if let Some(p) = &mut self.pending
+            && p.live()
+        {
+            p.local_disconnect.get_or_insert(requested_at);
+        }
+    }
+
     pub(in crate::app_service) fn cancel(&mut self) {
         self.serial += 1;
         if let Some(p) = &mut self.pending
@@ -196,7 +214,7 @@ impl Transactions {
         if p.session != key || !p.live() {
             return;
         }
-        if p.status().phase == TypedPhase::TimedOut {
+        if p.local_disconnect.is_none() && p.status().phase == TypedPhase::TimedOut {
             self.blocked = true;
             self.rpc_config_uncertain |= p.rpc_config_change.is_some();
             p.finish(TypedPhase::TimedOut);
@@ -206,7 +224,13 @@ impl Transactions {
             TransportEvent::Data {
                 packet,
                 request_id: Some(id),
-            } if packet.direction == Direction::Tx && *id == p.status.request_id => {
+            } if packet.direction == Direction::Tx
+                && *id == p.status.request_id
+                && p.local_disconnect.is_none_or(|cutoff| {
+                    packet.timestamp <= cutoff
+                        && p.status_at(packet.timestamp).phase != TypedPhase::TimedOut
+                }) =>
+            {
                 if p.request.matcher.expects_reply() {
                     p.status.phase = TypedPhase::Transmitted;
                 } else {
@@ -216,7 +240,14 @@ impl Transactions {
             TransportEvent::SendFailed { request_id, .. } if *request_id == p.status.request_id => {
                 self.blocked = true;
                 self.rpc_config_uncertain |= p.rpc_config_change.is_some();
-                p.finish(TypedPhase::Failed);
+                // Session closing is emitted before synthetic cancel-on-close
+                // failures, so those never reach a live pending command here.
+                let phase = if p.status().phase == TypedPhase::TimedOut {
+                    TypedPhase::TimedOut
+                } else {
+                    TypedPhase::Failed
+                };
+                p.finish(phase);
             }
             TransportEvent::Closing | TransportEvent::Closed { .. } | TransportEvent::Error(_) => {
                 self.cancel()
@@ -240,16 +271,26 @@ impl Transactions {
         if !p.live() || p.route != route || received < p.started {
             return;
         }
-        if p.status().phase == TypedPhase::TimedOut {
+        // Tail packets stay observable, but only a timely reply received before
+        // local disconnect can complete a command after shutdown was requested.
+        let observed_at = if let Some(cutoff) = p.local_disconnect {
+            if received > cutoff {
+                return;
+            }
+            received
+        } else {
+            Instant::now()
+        };
+        if p.status_at(observed_at).phase == TypedPhase::TimedOut {
             self.blocked = true;
             self.rpc_config_uncertain |= p.rpc_config_change.is_some();
-            p.finish(TypedPhase::TimedOut);
+            p.finish_at(TypedPhase::TimedOut, observed_at);
             return;
         }
         if let Some(value) = p.request.matcher.rejection(message) {
             self.rpc_config_uncertain |= p.rpc_config_change.is_some();
             p.status.value = Some(value);
-            p.finish(TypedPhase::Rejected);
+            p.finish_at(TypedPhase::Rejected, observed_at);
             return;
         }
         if let Some(reply) = p.request.matcher.matches(message) {
@@ -281,7 +322,7 @@ impl Transactions {
                     );
                 }
             }
-            p.finish(phase);
+            p.finish_at(phase, observed_at);
         }
     }
 }
@@ -579,6 +620,7 @@ impl AppService {
             session: ticket.session,
             route: ticket.route,
             started,
+            local_disconnect: None,
             mode_change: match ticket.gh3220 {
                 Some(Gh3220Command::WorkMode { mode, mask }) => Some((mode, mask)),
                 _ => None,
@@ -928,6 +970,74 @@ mod protocol_transaction {
         app.cancel_typed(b).unwrap();
         assert!(app.gh_rpc_config_requires_reconnect(b));
         assert!(app.prepare_gh_rpc(b, &GhRpcCommand::DownloadEnd).is_err());
+    }
+
+    #[test]
+    fn local_disconnect_cancels_at_request_time_not_delayed_close_time() {
+        let (mut app, binding, _peer) = connect("gh-uprotocol");
+        let request = version(&mut app, binding);
+        app.submit_typed(request).unwrap();
+
+        // Model a close worker whose completion is handled only after the deadline.
+        let tx = &mut app.checked_stream(binding).unwrap().history.transactions;
+        let pending = tx.pending.as_mut().unwrap();
+        pending.started -= Duration::from_secs(3);
+        let requested_at = pending.started + Duration::from_millis(500);
+        assert_eq!(
+            app.typed_status(binding).unwrap().phase,
+            TypedPhase::TimedOut
+        );
+
+        app.disconnect_at(binding.device_id, requested_at).unwrap();
+        let cancelled = app.typed_status(binding).unwrap();
+        assert_eq!(cancelled.phase, TypedPhase::Cancelled);
+        assert_eq!(cancelled.elapsed_ms, 500);
+    }
+
+    #[test]
+    fn local_disconnect_preserves_only_timely_queued_acknowledgements() {
+        for (stop, reply, wanted) in [
+            (500, None, TypedPhase::Cancelled),
+            (2200, None, TypedPhase::TimedOut),
+            (500, Some(250), TypedPhase::Matched),
+            (2200, Some(1900), TypedPhase::Matched),
+            (500, Some(600), TypedPhase::Cancelled),
+            (2200, Some(2050), TypedPhase::TimedOut),
+        ] {
+            let (mut app, binding, _peer) = connect("gh-uprotocol");
+            let request = version(&mut app, binding);
+            let request_id = app.submit_typed(request).unwrap();
+            let key = app.session_key(binding.device_id).unwrap();
+            let tx = &mut app.checked_stream(binding).unwrap().history.transactions;
+            let pending = tx.pending.as_mut().unwrap();
+            pending.started -= Duration::from_secs(3);
+            let started = pending.started;
+            tx.begin_local_disconnect(started + Duration::from_millis(stop));
+            // The queue may still contain an unrelated transport event.
+            tx.transport(key, &TransportEvent::Opened);
+            let ack = BinaryMessage::UProtocol {
+                cmd: 0x19,
+                payload: vec![1, 1, 42],
+            };
+            if let Some(ms) = reply {
+                tx.reply("tcp/rx", started + Duration::from_millis(ms), &ack);
+            }
+            tx.transport(key, &TransportEvent::Closing);
+            tx.transport(
+                key,
+                &TransportEvent::SendFailed {
+                    request_id,
+                    error: janus_transports::TransportError::Operation("cancelled on close".into()),
+                },
+            );
+            // A final late notification cannot change the terminal state.
+            tx.reply("tcp/rx", started + Duration::from_millis(stop + 1), &ack);
+            let status = app.typed_status(binding).unwrap();
+            assert_eq!(status.phase, wanted, "request={stop}, reply={reply:?}");
+            if wanted == TypedPhase::Matched {
+                assert_eq!(status.elapsed_ms, reply.unwrap());
+            }
+        }
     }
 
     #[test]

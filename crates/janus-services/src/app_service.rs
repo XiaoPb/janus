@@ -593,6 +593,10 @@ impl AppService {
     }
 
     pub fn disconnect(&mut self, device_id: DeviceId) -> Result<(), Error> {
+        self.disconnect_at(device_id, Instant::now())
+    }
+
+    fn disconnect_at(&mut self, device_id: DeviceId, requested_at: Instant) -> Result<(), Error> {
         if self.mode == ServiceMode::Hardware {
             if let Some(a) = self.mqtt_sessions.get(&device_id) {
                 let key = a.key;
@@ -603,6 +607,15 @@ impl AppService {
             }
             if self.devices.request_stop(device_id) {
                 return Ok(());
+            }
+            // Preserve the transaction deadline decision at the user request.
+            // Transport shutdown can block while its ordered tail is collected.
+            if let Some(Connection::Hardware { stream, .. }) = self.connections.get_mut(&device_id)
+            {
+                stream
+                    .history
+                    .transactions
+                    .begin_local_disconnect(requested_at);
             }
             return self.close_hardware(device_id);
         }
