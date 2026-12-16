@@ -20,8 +20,7 @@ struct Format {
     hex: bool,
     ansi_dark: Option<bool>,
     encoding: Option<TerminalEncoding>,
-    clock: Option<(bool, bool, bool, bool)>,
-    hardware_clock: Option<janus_core::time::DisplayClock>,
+    display_clock: Option<janus_core::time::DisplayClock>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -406,8 +405,8 @@ impl DeviceWorkspace {
                 hex: s.display_hex,
                 encoding: (!s.display_hex).then(|| s.effective_encoding()),
                 ansi_dark: (s.ansi && !s.display_hex).then(|| cx.theme().is_dark()),
-                clock: s.stamp.then_some((p.utc, p.slash, p.twelve, p.millis)),
-                hardware_clock: (s.stamp && s.hardware)
+                display_clock: s
+                    .stamp
                     .then(|| janus_core::time::DisplayClock::new(p.utc, p.twelve, p.millis)),
             },
             first: current_row(s, 0).map(|r| r.seq),
@@ -449,18 +448,16 @@ impl DeviceWorkspace {
             english,
             key.format.ansi_dark.unwrap_or(false),
             |time| {
-                if s.hardware {
-                    return key
-                        .format
-                        .hardware_clock
-                        .as_ref()
-                        .map_or_else(String::new, |clock| clock.format(time));
-                }
-                let full = stamp(time, p.utc, p.slash, p.twelve, p.millis);
-                full.split_once(' ')
-                    .and_then(|(_, time)| time.rsplit_once(' '))
-                    .map(|(clock, _)| clock.to_string())
-                    .unwrap_or(full)
+                key.format
+                    .display_clock
+                    .as_ref()
+                    .map_or_else(String::new, |clock| {
+                        if s.hardware {
+                            clock.format(time)
+                        } else {
+                            fixture_clock(time, clock)
+                        }
+                    })
             },
         );
         if selected && projection.first != log.first {

@@ -1,6 +1,6 @@
 //! Native transport workspace. Every callback captures its own session identity.
 use super::device_mock::{Mock, Panel, Session, matches_query, should_send, targets};
-use super::presentation::{stamp, tr};
+use super::presentation::{fixture_clock, tr};
 use super::profiles::{OptionKey, Profile};
 use super::recording::Phase;
 use crate::components::app_icon::{Icon, IconId};

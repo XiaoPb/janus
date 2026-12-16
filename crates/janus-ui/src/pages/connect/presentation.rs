@@ -1,41 +1,11 @@
-//! Fixture time origin mirrors the Settings preview: 2026-12-13 13:25:18.427 UTC.
-//! Local means the example's UTC+8, not a lookup of machine settings.
-pub(super) fn stamp(elapsed: u64, utc: bool, slash: bool, twelve: bool, millis: bool) -> String {
-    let time = elapsed
-        .saturating_add(48_318_427)
-        .saturating_add(if utc { 0 } else { 28_800_000 });
-    // Gregorian conversion by civil day, so long-running sessions cross midnight correctly.
-    let z = 20_800 + time / 86_400_000 + 719468;
-    let era = z / 146097;
-    let d = z % 146097;
-    let y = (d - d / 1460 + d / 36524 - d / 146096) / 365;
-    let day_index = d - (365 * y + y / 4 - y / 100);
-    let mp = (5 * day_index + 2) / 153;
-    let day = day_index - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + era * 400 + u64::from(month <= 2);
-    let sep = if slash { '/' } else { '-' };
-    let h = time / 3_600_000 % 24;
-    let hour = if twelve { (h + 11) % 12 + 1 } else { h };
-    let period = if !twelve {
-        ""
-    } else if h < 12 {
-        " AM"
-    } else {
-        " PM"
-    };
-    let precision = if millis {
-        format!(".{:03}", time % 1000)
-    } else {
-        String::new()
-    };
-    format!(
-        "{year}{sep}{month:02}{sep}{day:02} {hour:02}:{:02}:{:02}{precision}{period} {}",
-        time / 60_000 % 60,
-        time / 1000 % 60,
-        if utc { "UTC" } else { "+08" }
-    )
+// A fixed UTC instant anchors the elapsed-only mock records. Presentation
+// uses the same local/UTC clock as live records without fabricating an offset.
+const MOCK_EPOCH_MS: u64 = 20_800 * 86_400_000 + 48_318_427;
+
+pub(super) fn fixture_clock(elapsed: u64, clock: &janus_core::time::DisplayClock) -> String {
+    clock.format(MOCK_EPOCH_MS.saturating_add(elapsed))
 }
+
 /// Convert the monotonic driver capture instant rather than timestamping the UI drain.
 pub(crate) fn wire_time(capture: std::time::Instant) -> u64 {
     janus_core::time::unix_ms_at_capture(capture).unwrap_or_default()
@@ -425,14 +395,15 @@ mod tests {
     }
     #[test]
     fn settings_clock_uses_one_instant() {
-        assert_eq!(
-            stamp(0, true, false, false, true),
-            "2026-12-13 13:25:18.427 UTC"
-        );
-        assert_eq!(
-            stamp(0, false, true, true, false),
-            "2026/12/13 09:25:18 PM +08"
-        );
-        assert!(stamp(10_000_000, false, false, false, true).starts_with("2026-12-14"));
+        use janus_core::time::DisplayClock;
+
+        let utc = DisplayClock::new(true, false, true);
+        let local = DisplayClock::new(false, false, true);
+        let west = DisplayClock::in_zone(jiff::tz::offset(-5).to_time_zone(), true, false);
+        assert_eq!(fixture_clock(0, &utc), "13:25:18.427");
+        assert_eq!(fixture_clock(43_200_000, &utc), "01:25:18.427");
+        assert_eq!(fixture_clock(0, &west), "08:25:18 AM");
+        assert_eq!(fixture_clock(0, &local), local.format(MOCK_EPOCH_MS));
+        assert!(fixture_clock(u64::MAX, &local).is_empty());
     }
 }
