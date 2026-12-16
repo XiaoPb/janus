@@ -38,7 +38,7 @@ cargo run -p janus-ui --locked
 | 自动化 | 保存命令和发送序列，设置定时发送与自动回复，或使用可选的 Lua 脚本运行器。 |
 | 设备工具 | 使用 SMP / MCUmgr 或 Goodix OTA 页面准备升级并核对结果；升级前请确认固件与设备匹配。 |
 
-MQTT 5 目前支持 Clean Start 和高级订阅选项，暂不支持持久会话恢复；MQTT over WebSocket（WS/WSS）尚未接入。
+MQTT 3.1.1 和 MQTT 5 均可显式选择 TCP、TLS、WS 或 WSS。MQTT 5 支持 Clean Start 和高级订阅选项，暂不支持持久会话恢复。
 
 ![Janus 绘图工作区](docs/readme/images/waveform.jpg)
 

@@ -58,6 +58,14 @@ pub enum NetworkTarget {
         ca: PathBuf,
         options: Mqtt311Options,
     },
+    MqttWebSocketConfigured {
+        host: String,
+        port: u16,
+        path: String,
+        ca: Option<PathBuf>,
+        options: Mqtt311Options,
+        version: MqttVersion,
+    },
 }
 
 pub struct PreparedNetwork {
@@ -78,6 +86,7 @@ impl NetworkTarget {
         use crate::automation_plans::DeviceIdentity;
         let mqtt_version = match &self {
             Self::Mqtt5TcpConfigured { .. } | Self::Mqtt5TlsConfigured { .. } => MqttVersion::V5,
+            Self::MqttWebSocketConfigured { version, .. } => *version,
             _ => MqttVersion::V311,
         };
         let mqtt = match &self {
@@ -124,6 +133,18 @@ impl NetworkTarget {
                     &self,
                     Self::MqttTlsConfigured { .. } | Self::Mqtt5TlsConfigured { .. }
                 ),
+            }),
+            Self::MqttWebSocketConfigured {
+                host,
+                port,
+                path,
+                ca,
+                options,
+                ..
+            } => Some(DeviceIdentity::Mqtt {
+                endpoint: crate::MqttProfile::websocket_endpoint(host, *port, path, ca.is_some()),
+                client_id: options.client_id().to_owned(),
+                tls: ca.is_some(),
             }),
             _ => None,
         };
@@ -221,6 +242,46 @@ impl NetworkTarget {
                 )?;
                 mqtt_ready = Some(ready);
                 (session, TransportType::Mqtt, format!("{host}:{port}"))
+            }
+            Self::MqttWebSocketConfigured {
+                host,
+                port,
+                path,
+                ca,
+                options,
+                version,
+            } => {
+                let endpoint =
+                    crate::MqttProfile::websocket_endpoint(&host, port, &path, ca.is_some());
+                if !crate::MqttProfile::valid_websocket_endpoint(&host, port, &path, ca.is_some()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid MQTT WebSocket endpoint",
+                    ));
+                }
+                let host = host
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(&host);
+                let timeout = Duration::from_secs(10);
+                let (session, ready) = match (version, ca.as_deref()) {
+                    (MqttVersion::V311, None) => janus_transports::mqtt::ws_session_with_options(
+                        host, port, &path, options, timeout,
+                    ),
+                    (MqttVersion::V311, Some(ca)) => {
+                        janus_transports::mqtt::wss_session_with_options(
+                            host, port, &path, ca, options, timeout,
+                        )
+                    }
+                    (MqttVersion::V5, None) => {
+                        janus_transports::mqtt::ws_session_v5(host, port, &path, options, timeout)
+                    }
+                    (MqttVersion::V5, Some(ca)) => janus_transports::mqtt::wss_session_v5(
+                        host, port, &path, ca, options, timeout,
+                    ),
+                }?;
+                mqtt_ready = Some(ready);
+                (session, TransportType::Mqtt, endpoint)
             }
             Self::Rfc2217 { host, port, serial } => {
                 use std::net::ToSocketAddrs;

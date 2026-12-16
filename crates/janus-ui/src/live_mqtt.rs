@@ -68,7 +68,38 @@ fn set(i: &Entity<InputState>, s: &str, w: &mut Window, cx: &mut Cx<'_>) {
     i.update(cx, |i, cx| i.set_value(s.to_owned(), w, cx));
 }
 fn path() -> Option<PathBuf> {
-    crate::platform_paths::config_dir().map(|dir| dir.join("mqtt-profiles-v1.json"))
+    crate::platform_paths::config_dir()
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BrokerWire {
+    Tcp,
+    Tls,
+    Ws,
+    Wss,
+}
+impl BrokerWire {
+    fn new(tls: bool, websocket: bool) -> Self {
+        match (tls, websocket) {
+            (false, false) => Self::Tcp,
+            (true, false) => Self::Tls,
+            (false, true) => Self::Ws,
+            (true, true) => Self::Wss,
+        }
+    }
+    fn tls(self) -> bool {
+        matches!(self, Self::Tls | Self::Wss)
+    }
+    fn websocket(self) -> bool {
+        matches!(self, Self::Ws | Self::Wss)
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Tcp => "TCP",
+            Self::Tls => "TLS",
+            Self::Ws => "WS",
+            Self::Wss => "WSS",
+        }
+    }
 }
 fn stack() -> Div {
     div().flex().flex_col().gap(px(space::SM)).min_w_0()
@@ -124,10 +155,11 @@ struct RecoveryTarget {
     client: String,
     tls: bool,
     ca: String,
+    websocket_path: Option<String>,
 }
 
 impl RecoveryTarget {
-    fn from_editor(e: &Editor, cx: &Cx<'_>) -> Self {
+    fn from_editor(e: &Editor, book: &Book, cx: &Cx<'_>) -> Self {
         let profile = e.snapshot(cx);
         Self {
             host: profile.host,
@@ -135,6 +167,7 @@ impl RecoveryTarget {
             client: profile.client,
             tls: profile.tls,
             ca: value(&e.values[3].1, cx),
+            websocket_path: book.ws_path(cx),
         }
     }
 }
@@ -149,6 +182,7 @@ struct OneShot {
     will_qos: usize,
     will_retain: bool,
     cleartext: bool,
+    consent_target: Option<RecoveryTarget>,
 }
 impl OneShot {
     fn new(w: &mut Window, cx: &mut Cx<'_>) -> Self {
@@ -161,6 +195,7 @@ impl OneShot {
             will_qos: 0,
             will_retain: false,
             cleartext: false,
+            consent_target: None,
             recovery: None,
         }
     }
@@ -198,6 +233,7 @@ fn mqtt_version_change_only_invalidates_protocol_specific_permissions() {
         client: "fixture".into(),
         tls: false,
         ca: "".into(),
+        websocket_path: None,
     });
     assert!(!switch_mqtt_version(
         &mut version,
@@ -241,12 +277,29 @@ pub(super) struct Book {
     clean_session: bool,
     protocol: MqttVersion,
     keep_alive: Entity<InputState>,
+    websocket: bool,
+    websocket_path: Entity<InputState>,
+    pending_ca_pick: Option<Arc<()>>,
     one_shot: OneShot,
 }
 impl Book {
     pub(super) fn new(w: &mut Window, cx: &mut Cx<'_>) -> Self {
-        let loaded = path().and_then(|p| janus_services::load_mqtt_profiles(&p).ok());
+        let loaded = path().and_then(|p| MqttProfile::load_book(&p).ok());
         let query = field(w, cx, "");
+        let websocket_path = field(w, cx, "/mqtt");
+        cx.subscribe(&websocket_path, |app, path, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                if let Some(net) = app.devices_ui.network.as_mut()
+                    && let Some(book) = net.book.as_mut()
+                    && book.websocket_path == path
+                {
+                    book.pending_ca_pick = None;
+                    net.ca_pick = None;
+                }
+                cx.notify();
+            }
+        })
+        .detach();
         cx.subscribe(&query, |_, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 cx.notify()
@@ -268,13 +321,19 @@ impl Book {
             clean_session: true,
             protocol: MqttVersion::V311,
             keep_alive: field(w, cx, "0"),
+            websocket: false,
+            websocket_path,
+            pending_ca_pick: None,
             one_shot: OneShot::new(w, cx),
         }
     }
     pub(super) fn name(&self, cx: &Cx<'_>) -> String {
         value(&self.name, cx).trim().to_owned()
     }
-    fn values(&self, e: &Editor, cx: &Cx<'_>) -> [String; 7] {
+    fn ws_path(&self, cx: &Cx<'_>) -> Option<String> {
+        self.websocket.then(|| value(&self.websocket_path, cx))
+    }
+    fn values(&self, e: &Editor, cx: &Cx<'_>) -> [String; 8] {
         [
             value(&self.name, cx),
             value(&self.group, cx),
@@ -283,18 +342,44 @@ impl Book {
             value(&e.values[2].1, cx),
             value(&e.values[3].1, cx),
             value(&self.keep_alive, cx),
+            value(&self.websocket_path, cx),
         ]
     }
-    fn assign(&self, e: &Editor, v: [String; 7], w: &mut Window, cx: &mut Cx<'_>) {
+    fn assign(&self, e: &Editor, v: [String; 8], w: &mut Window, cx: &mut Cx<'_>) {
         set(&self.name, &v[0], w, cx);
         set(&self.group, &v[1], w, cx);
         set(&self.keep_alive, &v[6], w, cx);
+        set(&self.websocket_path, &v[7], w, cx);
         for ((_, i), s) in e.values.iter().zip(v.iter().skip(2)) {
             set(i, s, w, cx)
         }
     }
 }
-type SavedDraft = ([String; 7], bool, bool, MqttVersion);
+fn consume_ca_pick(pending: &mut Option<Arc<()>>, nonce: &Arc<()>) -> bool {
+    if pending
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, nonce))
+    {
+        pending.take();
+        true
+    } else {
+        false
+    }
+}
+
+#[test]
+fn delayed_ca_result_cannot_replace_a_new_route_picker() {
+    let stale = Arc::new(());
+    let current = Arc::new(());
+    let mut pending = None;
+    assert!(!consume_ca_pick(&mut pending, &stale));
+    pending = Some(current.clone());
+    assert!(!consume_ca_pick(&mut pending, &stale));
+    assert!(consume_ca_pick(&mut pending, &current));
+    assert!(!consume_ca_pick(&mut pending, &current));
+}
+
+type SavedDraft = ([String; 8], BrokerWire, bool, MqttVersion);
 
 fn emqx_test_draft(version: MqttVersion) -> SavedDraft {
     (
@@ -306,8 +391,9 @@ fn emqx_test_draft(version: MqttVersion) -> SavedDraft {
             defaults("mqtt").client,
             String::new(), // No CA for intentional plaintext TCP.
             "0".into(),
+            "/mqtt".into(),
         ],
-        false,
+        BrokerWire::Tcp,
         true,
         version,
     )
@@ -330,7 +416,7 @@ fn mqtt_emqx_preset_is_an_independent_insecure_public_draft_with_fresh_client() 
             (fields[2].as_str(), fields[3].as_str(), fields[6].as_str()),
             ("broker.emqx.io", "1883", "0")
         );
-        assert!(!tls);
+        assert_eq!(tls, BrokerWire::Tcp);
         assert!(clean);
         assert_eq!(selected_version, version);
         assert!(!fields[4].is_empty());
@@ -343,7 +429,7 @@ fn mqtt_new_never_resumes_the_anonymous_draft() {
     let mut saved = HashMap::new();
     let prior = (
         std::array::from_fn(|i| format!("field{i}")),
-        false,
+        BrokerWire::Wss,
         false,
         MqttVersion::V5,
     );
@@ -363,7 +449,7 @@ enum Edit {
     Toggle,
     More,
     Refresh,
-    Transport(bool),
+    Transport(BrokerWire),
     Clean(bool),
     Version(MqttVersion),
     Recovery(bool),
@@ -373,13 +459,23 @@ enum Edit {
 }
 impl Book {
     pub(super) fn clear_stale_recovery(&mut self, editor: &Editor, cx: &Cx<'_>) {
+        let current = RecoveryTarget::from_editor(editor, self, cx);
         if self
             .one_shot
             .recovery
             .as_ref()
-            .is_some_and(|target| *target != RecoveryTarget::from_editor(editor, cx))
+            .is_some_and(|target| *target != current)
         {
             self.one_shot.recovery = None;
+        }
+        if self
+            .one_shot
+            .consent_target
+            .as_ref()
+            .is_some_and(|target| *target != current)
+        {
+            self.one_shot.cleartext = false;
+            self.one_shot.consent_target = None;
         }
     }
 }
@@ -415,7 +511,7 @@ impl JanusApp {
         let was_delete = std::mem::take(&mut book.deleting);
         cx.notify();
         match act {
-            Edit::Version(_) => {}
+            Edit::Version(_) => book.one_shot.consent_target = None,
             Edit::Clean(v) => {
                 if book.protocol == MqttVersion::V311 {
                     book.clean_session = v;
@@ -425,21 +521,36 @@ impl JanusApp {
             Edit::Recovery(v) => {
                 book.one_shot.recovery =
                     (v && book.protocol == MqttVersion::V311 && !book.clean_session)
-                        .then(|| RecoveryTarget::from_editor(e, cx));
+                        .then(|| RecoveryTarget::from_editor(e, book, cx));
             }
-            Edit::Consent(v) => book.one_shot.cleartext = v && !e.opts.tls,
+            Edit::Consent(v) => {
+                book.one_shot.cleartext = v && !e.opts.tls;
+                book.one_shot.consent_target = book
+                    .one_shot
+                    .cleartext
+                    .then(|| RecoveryTarget::from_editor(e, book, cx));
+            }
             Edit::Will(v) => book.one_shot.will_enabled = v,
             Edit::WillRetain(v) => book.one_shot.will_retain = v,
-            Edit::Transport(tls) => {
+            Edit::Transport(wire) => {
+                let tls = wire.tls();
+                let next_ws = wire.websocket();
+                book.pending_ca_pick = None;
+                net.ca_pick = None;
                 book.one_shot.cleartext = false;
+                book.one_shot.consent_target = None;
                 book.one_shot.recovery = None;
                 if e.opts.tls != tls {
                     let port = value(&e.values[1].1, cx);
-                    if (tls && port == "1883") || (!tls && port == "8883") {
+                    if !next_ws
+                        && !book.websocket
+                        && ((tls && port == "1883") || (!tls && port == "8883"))
+                    {
                         set(&e.values[1].1, if tls { "8883" } else { "1883" }, w, cx);
                     }
                     e.opts.tls = tls;
                 }
+                book.websocket = next_ws;
             }
             Edit::Toggle => book.open = Some(!book.open.unwrap_or(wide)),
             Edit::More => book.advanced = !book.advanced,
@@ -453,11 +564,18 @@ impl JanusApp {
                 if matches!(act, Edit::Copy) && book.selected.is_none() {
                     return;
                 }
+                book.pending_ca_pick = None;
+                net.ca_pick = None;
                 book.one_shot = OneShot::new(w, cx);
                 if let Some(key) = key {
                     book.drafts.insert(
                         key,
-                        (prior.clone(), e.opts.tls, book.clean_session, book.protocol),
+                        (
+                            prior.clone(),
+                            BrokerWire::new(e.opts.tls, book.websocket),
+                            book.clean_session,
+                            book.protocol,
+                        ),
                     );
                 }
                 let preset = matches!(act, Edit::EmqxPreset);
@@ -469,7 +587,12 @@ impl JanusApp {
                         v[4] = defaults("mqtt").client;
                         (
                             None,
-                            Some((v, e.opts.tls, book.clean_session, book.protocol)),
+                            Some((
+                                v,
+                                BrokerWire::new(e.opts.tls, book.websocket),
+                                book.clean_session,
+                                book.protocol,
+                            )),
                         )
                     }
                     Edit::Open(_) | Edit::New => {
@@ -492,8 +615,12 @@ impl JanusApp {
                                             p.client_id.clone(),
                                             p.ca_path.clone(),
                                             p.keep_alive.to_string(),
+                                            p.websocket_path
+                                                .as_deref()
+                                                .unwrap_or("/mqtt")
+                                                .to_owned(),
                                         ],
-                                        !p.plain_tcp,
+                                        BrokerWire::new(!p.plain_tcp, p.websocket_path.is_some()),
                                         p.clean_session,
                                         p.protocol,
                                     )
@@ -504,18 +631,19 @@ impl JanusApp {
                     _ => unreachable!(),
                 };
                 book.selected = id;
-                if let Some((v, tls, clean, protocol)) = v {
+                if let Some((v, wire, clean, protocol)) = v {
                     book.protocol = protocol;
                     book.clean_session = clean;
+                    book.websocket = wire.websocket();
                     if preset {
                         // Fresh editor identities reject any old async CA picker result.
                         net.ca_pick = None;
                         let mut fresh = editor("mqtt", w, cx);
-                        fresh.opts.tls = tls;
+                        fresh.opts.tls = wire.tls();
                         book.assign(&fresh, v, w, cx);
                         ui.editors.insert(("mqtt", 0), fresh);
                     } else {
-                        e.opts.tls = tls;
+                        e.opts.tls = wire.tls();
                         book.assign(e, v, w, cx);
                     }
                 } else {
@@ -523,6 +651,8 @@ impl JanusApp {
                     set(&book.name, "", w, cx);
                     set(&book.group, "", w, cx);
                     set(&book.keep_alive, "0", w, cx);
+                    set(&book.websocket_path, "/mqtt", w, cx);
+                    book.websocket = false;
                     book.clean_session = true;
                     book.protocol = MqttVersion::V311;
                 }
@@ -561,6 +691,7 @@ impl JanusApp {
                 } else {
                     let p = e.snapshot(cx);
                     let ca = value(&e.values[3].1, cx);
+                    let websocket_path = book.ws_path(cx);
                     let name = book.name(cx);
                     if name.is_empty() {
                         book.status =
@@ -569,6 +700,18 @@ impl JanusApp {
                     }
                     if let Err(err) = target("mqtt", &p, &ca, false) {
                         book.status = Some(err);
+                        return;
+                    }
+                    if websocket_path.as_deref().is_some_and(|path| {
+                        !MqttProfile::valid_websocket_endpoint(
+                            &p.host,
+                            p.port.trim().parse().unwrap_or_default(),
+                            path,
+                            p.tls,
+                        )
+                    }) {
+                        book.status =
+                            Some(tr2(en, "连接参数无效", "Invalid connection parameters").into());
                         return;
                     }
                     let Some(keep_alive) = value(&book.keep_alive, cx).trim().parse::<u16>().ok()
@@ -589,6 +732,7 @@ impl JanusApp {
                         port: p.port.trim().parse().unwrap_or_default(),
                         ca_path: ca.trim().to_owned(),
                         plain_tcp: !p.tls,
+                        websocket_path,
                         collapsed: false,
                         protocol: book.protocol,
                         clean_session: book.clean_session,
@@ -597,9 +741,7 @@ impl JanusApp {
                     profiles.retain(|p| p.id != id);
                     profiles.push(profile);
                 }
-                if !path()
-                    .is_some_and(|p| janus_services::save_mqtt_profiles(&p, &profiles).is_ok())
-                {
+                if !path().is_some_and(|p| MqttProfile::save_book(&p, &profiles).is_ok()) {
                     book.status = Some(
                         tr2(
                             en,
@@ -614,6 +756,10 @@ impl JanusApp {
                 book.drafts.remove(book.selected.as_deref().unwrap_or(""));
                 if matches!(act, Edit::Delete) {
                     book.one_shot = OneShot::new(w, cx);
+                }
+                if book.selected != selected {
+                    book.pending_ca_pick = None;
+                    net.ca_pick = None;
                 }
                 book.selected = selected;
                 book.status = Some(tr2(en, "已保存到本机", "Saved locally").into());
@@ -777,31 +923,46 @@ pub(in super::super) fn landing(
     let file = crate::ui::regular_button(Button::new("mqtt-pem"))
         .label(l("浏览…", "Browse…"))
         .disabled(busy)
-        .on_click(crate::JanusApp::window_listener(cx, move |_, _, _, cx| {
-            let result = cx.prompt_for_paths(PathPromptOptions {
-                files: true,
-                directories: false,
-                multiple: false,
-                prompt: None,
-            });
-            let ca = ca.clone();
-            cx.spawn(async move |this, cx| {
-                if let Ok(Ok(Some(paths))) = result.await
-                    && let Some(path) = paths.first()
-                {
-                    let _ = this.update(cx, |app, cx| {
-                        if let Some(ed) = app.devices_ui.editors.get_mut(&("mqtt", 0))
-                            && ed.values[3].1 == ca
-                        {
-                            let v = path.to_string_lossy().into_owned();
-                            app.devices_ui.network.as_mut().unwrap().ca_pick = Some(v);
-                            cx.notify();
-                        }
-                    });
-                }
-            })
-            .detach();
-        }));
+        .on_click(crate::JanusApp::window_listener(
+            cx,
+            move |app, _, _, cx| {
+                let Some(net) = app.devices_ui.network.as_mut() else {
+                    return;
+                };
+                let Some(book) = net.book.as_mut() else {
+                    return;
+                };
+                let nonce = Arc::new(());
+                book.pending_ca_pick = Some(nonce.clone());
+                net.ca_pick = None;
+                let result = cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: None,
+                });
+                let ca = ca.clone();
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Ok(Some(paths))) = result.await
+                        && let Some(path) = paths.first()
+                    {
+                        let _ = this.update(cx, |app, cx| {
+                            if let Some(ed) = app.devices_ui.editors.get(&("mqtt", 0))
+                                && ed.values[3].1 == ca
+                                && ed.opts.tls
+                                && let Some(net) = app.devices_ui.network.as_mut()
+                                && let Some(book) = net.book.as_mut()
+                                && consume_ca_pick(&mut book.pending_ca_pick, &nonce)
+                            {
+                                net.ca_pick = Some(path.to_string_lossy().into_owned());
+                                cx.notify();
+                            }
+                        });
+                    }
+                })
+                .detach();
+            },
+        ));
     let title = row()
         .flex_wrap()
         .child(
@@ -834,30 +995,35 @@ pub(in super::super) fn landing(
                 "Fills a public, unencrypted connection preset. Do not send sensitive data.",
             )),
         );
+    let wire = BrokerWire::new(e.opts.tls, b.websocket);
     let mut name = row()
         .child(input(&b.name, l("名称", "Name"), busy, t))
         .child(
             stack()
                 .flex_1()
-                .child(text(
-                    if e.opts.tls {
-                        l("传输", "Transport")
-                    } else {
-                        l("TCP 明文", "Plain TCP")
-                    },
-                    t.ink_muted,
-                ))
-                .child(
-                    Checkbox::new("mqtt-tls")
-                        .h(px(control::FORM))
-                        .checked(e.opts.tls)
-                        .disabled(busy)
-                        .label("TLS")
-                        .on_change(crate::JanusApp::window_listener(
-                            cx,
-                            |app, checked, w, cx| app.broker_edit(Edit::Transport(*checked), w, cx),
-                        )),
-                ),
+                .child(text(l("传输", "Transport"), t.ink_muted))
+                .child(if busy {
+                    text(wire.label(), t.ink).into_any_element()
+                } else {
+                    crate::pages::choice::select(
+                        "mqtt-transport",
+                        l("传输", "Transport"),
+                        "TLS",
+                        Some(wire),
+                        [
+                            BrokerWire::Tcp,
+                            BrokerWire::Tls,
+                            BrokerWire::Ws,
+                            BrokerWire::Wss,
+                        ]
+                        .into_iter()
+                        .map(|wire| (wire, wire.label().to_owned()))
+                        .collect(),
+                        |app, wire, w, cx| app.broker_edit(Edit::Transport(wire), w, cx),
+                        cx,
+                    )
+                    .into_any_element()
+                }),
         );
     if wide {
         name = name.child(input(&b.group, l("分组", "Group"), busy, t))
@@ -897,6 +1063,10 @@ pub(in super::super) fn landing(
                     busy,
                     t,
                 ))),
+        )
+        .children(
+            wire.websocket()
+                .then(|| required(&b.websocket_path, l("路径", "Path"), busy, t)),
         )
         .child(name);
     if !wide {
@@ -1001,7 +1171,7 @@ pub(in super::super) fn landing(
                     "mqtt-recovery",
                     l("进程内恢复", "Same-process recovery"),
                     eopts.recovery.as_ref().is_some_and(|target| {
-                        *target == RecoveryTarget::from_editor(e, cx)
+                        *target == RecoveryTarget::from_editor(e, b, cx)
                     }),
                     Edit::Recovery,
                     cx,
@@ -1019,7 +1189,11 @@ pub(in super::super) fn landing(
                     "允许明文发送凭据",
                     "Allow sending credentials without encryption",
                 ),
-                eopts.cleartext,
+                eopts.cleartext
+                    && eopts
+                        .consent_target
+                        .as_ref()
+                        .is_some_and(|s| *s == RecoveryTarget::from_editor(e, b, cx)),
                 Edit::Consent,
                 cx,
             ));
@@ -1118,11 +1292,20 @@ pub(in super::super) fn landing(
             )
     }
     let p = e.snapshot(cx);
+    let websocket_path = b.ws_path(cx);
     let other = ui
         .mock
         .sessions
         .iter()
-        .find(|(_, s)| s.kind == "mqtt" && s.online && same_mqtt_identity(&s.profile, &p))
+        .find(|(_, s)| {
+            s.kind == "mqtt"
+                && s.online
+                && same_mqtt_identity(&s.profile, &p)
+                && s.network
+                    .as_ref()
+                    .and_then(|l| l.mqtt_websocket_path.as_ref())
+                    == websocket_path.as_ref()
+        })
         .map(|(&id, _)| id);
     footer = footer
         .child(div().flex_1())
@@ -2136,6 +2319,7 @@ impl JanusApp {
                     client.into(),
                     ca,
                     "0".into(),
+                    "/mqtt".into(),
                 ],
                 w,
                 cx,
@@ -2360,6 +2544,8 @@ impl JanusApp {
             return;
         };
         let p = editor.snapshot(cx);
+        let websocket_path = book.ws_path(cx);
+        let target_identity = RecoveryTarget::from_editor(editor, book, cx);
         let ephemeral = std::mem::replace(&mut book.one_shot, OneShot::new(w, cx));
         let version = book.protocol;
         let clean = version == MqttVersion::V5 || book.clean_session;
@@ -2368,11 +2554,16 @@ impl JanusApp {
             && ephemeral
                 .recovery
                 .as_ref()
-                .is_some_and(|target| *target == RecoveryTarget::from_editor(editor, cx));
+                .is_some_and(|target| *target == target_identity);
+        let cleartext = ephemeral.cleartext
+            && ephemeral
+                .consent_target
+                .as_ref()
+                .is_some_and(|target| *target == target_identity);
         let username = value(&ephemeral.username, cx);
         let password = value(&ephemeral.password, cx);
         let options = (|| {
-            if !permit_credentials(p.tls, ephemeral.cleartext, &username, &password) {
+            if !permit_credentials(p.tls, cleartext, &username, &password) {
                 return None;
             }
             let seconds = value(&book.keep_alive, cx).trim().parse::<u16>().ok()?;
@@ -2389,7 +2580,7 @@ impl JanusApp {
                     .with_credentials(
                         username,
                         (!password.is_empty()).then_some(password),
-                        if !p.tls && ephemeral.cleartext {
+                        if !p.tls && cleartext {
                             CleartextCredentials::Allow
                         } else {
                             CleartextCredentials::Reject
@@ -2433,6 +2624,7 @@ impl JanusApp {
                 clean,
                 recovery,
                 version,
+                websocket_path,
             }),
             cx,
         );

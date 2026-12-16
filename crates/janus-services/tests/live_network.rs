@@ -431,3 +431,143 @@ fn mqtt_configured_connect_reports_actual_connack_for_the_exact_session() {
     assert!(app.mqtt_connack(key).is_none());
     client.join().unwrap();
 }
+
+#[test]
+fn mqtt_websocket_requires_path_and_does_not_downgrade_bad_wss_ca() {
+    use janus_services::mqtt::{Mqtt311Options, MqttVersion};
+    let target = |path: &str, ca| NetworkTarget::MqttWebSocketConfigured {
+        host: "[::1]".into(),
+        port: 1,
+        path: path.into(),
+        ca,
+        options: Mqtt311Options::new("fixture").unwrap(),
+        version: MqttVersion::V311,
+    };
+    for bad in ["", "mqtt", "//mqtt", "/mqtt?token=secret", "/mqtt#bad"] {
+        assert!(
+            matches!(target(bad,None).open(),Err(e) if e.kind()==std::io::ErrorKind::InvalidInput)
+        );
+    }
+    let ca = std::env::temp_dir().join(format!("janus-test-missing-ca-{}.pem", std::process::id()));
+    assert!(!ca.exists());
+    let too_long = NetworkTarget::MqttWebSocketConfigured {
+        host: format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61)
+        ),
+        port: 65535,
+        path: format!("/{}", "p".repeat(759)),
+        ca: Some(ca.clone()), // Cannot dial, even if the endpoint check regresses.
+        options: Mqtt311Options::new("fixture").unwrap(),
+        version: MqttVersion::V311,
+    };
+    assert!(matches!(too_long.open(), Err(e) if e.kind() == std::io::ErrorKind::InvalidInput));
+
+    assert!(
+        matches!(target("/mqtt",Some(ca)).open(),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+    );
+}
+
+#[test]
+#[ignore = "requires Python websockets; isolated localhost only"]
+fn websocket_target_routes_exact_version_endpoint_and_automation_identity() {
+    use janus_services::{
+        automation_plans::DeviceIdentity,
+        mqtt::{Mqtt311Options, MqttVersion},
+    };
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Child, Command, Stdio},
+    };
+    struct Fixture(Child);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let code = r#"
+import asyncio
+from websockets.asyncio.server import serve
+async def main():
+    seen=[]
+    done=asyncio.Event()
+    async def handle(ws):
+        assert ws.subprotocol=="mqtt"
+        msg=await asyncio.wait_for(ws.recv(),2)
+        version=msg[8]
+        assert (version,ws.request.path) in [(4,"/mqtt/a"),(5,"/mqtt/b")]
+        await ws.send(bytes.fromhex("20020000" if version==4 else "2003000000"))
+        assert await asyncio.wait_for(ws.recv(),2)==bytes.fromhex("e000")
+        await asyncio.wait_for(ws.wait_closed(),2)
+        assert ws.close_code in (1000,1005)
+        seen.append(version)
+        if seen==[4,5]:
+            print("both closed",flush=True)
+            done.set()
+    async with serve(handle,"127.0.0.1",0,subprotocols=["mqtt"]) as server:
+        print(server.sockets[0].getsockname()[1],flush=True)
+        await asyncio.wait_for(done.wait(),12)
+asyncio.run(main())
+"#;
+    let mut fixture = Fixture(
+        Command::new("python")
+            .args(["-B", "-c", code])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut out = BufReader::new(fixture.0.stdout.take().unwrap());
+    let mut line = String::new();
+    out.read_line(&mut line).unwrap();
+    let port = line.trim().parse().unwrap();
+    let mut app = AppService::new();
+    let mut keys = Vec::new();
+    for (version, path) in [(MqttVersion::V311, "/mqtt/a"), (MqttVersion::V5, "/mqtt/b")] {
+        let target = NetworkTarget::MqttWebSocketConfigured {
+            host: "127.0.0.1".into(),
+            port,
+            path: path.into(),
+            ca: None,
+            options: Mqtt311Options::new("fixture").unwrap(),
+            version,
+        };
+        let ready = target.open().unwrap();
+        let endpoint = format!("ws://127.0.0.1:{port}{path}");
+        assert_eq!(ready.endpoint, endpoint);
+        let key = app.attach_network(ready).unwrap();
+        assert_eq!(
+            app.live_device_identity(key),
+            Some(&DeviceIdentity::Mqtt {
+                endpoint,
+                client_id: "fixture".into(),
+                tls: false
+            })
+        );
+        assert_ne!(
+            app.live_device_identity(key),
+            Some(&DeviceIdentity::Mqtt {
+                endpoint: format!("127.0.0.1:{port}"),
+                client_id: "fixture".into(),
+                tls: false
+            })
+        );
+        assert_eq!(app.mqtt_version(key), Some(version));
+        keys.push(key);
+        assert!(app.request_disconnect(key).is_ok());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.is_connected(key.session_id) {
+            app.pump();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert_ne!(keys[0], keys[1]);
+    line.clear();
+    out.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "both closed");
+    assert!(fixture.0.wait().unwrap().success());
+}

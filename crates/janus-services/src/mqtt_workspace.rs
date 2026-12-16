@@ -315,6 +315,9 @@ pub struct MqttProfile {
     /// Missing in v1 profiles written before cleartext transport selection; always default to TLS.
     #[serde(default)]
     pub plain_tcp: bool,
+    /// An explicit WebSocket HTTP path. None preserves the original TCP/TLS choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub websocket_path: Option<String>,
     #[serde(default, skip_serializing_if = "is_mqtt311")]
     pub protocol: MqttVersion,
     #[serde(default = "default_clean_session")]
@@ -341,12 +344,60 @@ impl Default for MqttProfile {
             client_id: String::new(),
             ca_path: String::new(),
             plain_tcp: false,
+            websocket_path: None,
             protocol: MqttVersion::default(),
             clean_session: default_clean_session(),
             keep_alive: 0,
             port: 0,
             collapsed: false,
         }
+    }
+}
+
+impl MqttProfile {
+    /// Profiles accept an origin path, not a full URL or credential-bearing query.
+    pub fn valid_websocket_path(path: &str) -> bool {
+        path.starts_with('/')
+            && !path.starts_with("//")
+            && path.len() <= 768
+            && path
+                .bytes()
+                .all(|b| (0x21..=0x7e).contains(&b) && !matches!(b, b'?' | b'#' | b'\\'))
+    }
+
+    pub(crate) fn websocket_endpoint(host: &str, port: u16, path: &str, tls: bool) -> String {
+        let host = host.trim().trim_matches(['[', ']']);
+        let host = if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+            format!("[{ip}]")
+        } else {
+            host.trim_end_matches('.').to_ascii_lowercase()
+        };
+        format!("{}://{host}:{port}{path}", if tls { "wss" } else { "ws" })
+    }
+
+    /// A WebSocket route must also fit in the stable device/automation identity.
+    pub fn valid_websocket_endpoint(host: &str, port: u16, path: &str, tls: bool) -> bool {
+        Self::valid_websocket_path(path)
+            && Self::websocket_endpoint(host, port, path, tls).len() <= 1024
+    }
+
+    /// Prefer v2 if present, without replacing an unreadable v2 by older endpoints.
+    pub fn load_book(dir: &Path) -> io::Result<Vec<Self>> {
+        let current = dir.join("mqtt-profiles-v2.json");
+        match fs::symlink_metadata(&current) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                load_mqtt_profiles(&dir.join("mqtt-profiles-v1.json"))
+            }
+            Ok(meta) if meta.is_file() => read_profiles(&current, 2),
+            Ok(_) => Err(io::ErrorKind::InvalidData.into()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Write only after explicit Save/Delete, and preserve v1 for old executables.
+    pub fn save_book(dir: &Path, profiles: &[Self]) -> io::Result<()> {
+        Self::load_book(dir)?;
+        save_profiles(&dir.join("mqtt-profiles-v2.json"), 2, profiles)
     }
 }
 
@@ -358,8 +409,7 @@ struct Profiles {
 }
 fn validate(file: &Profiles) -> io::Result<()> {
     let mut ids = BTreeSet::new();
-    if file.version != 1
-        || file.profiles.len() > 256
+    if file.profiles.len() > 256
         || file.profiles.iter().any(|p| {
             p.id.trim().is_empty()
                 || !ids.insert(&p.id)
@@ -369,6 +419,15 @@ fn validate(file: &Profiles) -> io::Result<()> {
                 || p.client_id.trim().is_empty()
                 || p.client_id.len() > u16::MAX as usize
                 || p.ca_path.contains("-----BEGIN")
+                || p.websocket_path.as_deref().is_some_and(|path| {
+                    file.version != 2
+                        || !MqttProfile::valid_websocket_endpoint(
+                            &p.host,
+                            p.port,
+                            path,
+                            !p.plain_tcp,
+                        )
+                })
                 || [&p.id, &p.name, &p.group, &p.host, &p.client_id, &p.ca_path]
                     .iter()
                     .any(|s| s.chars().any(char::is_control))
@@ -380,23 +439,31 @@ fn validate(file: &Profiles) -> io::Result<()> {
 }
 const LIMIT: u64 = 1024 * 1024;
 pub fn load_mqtt_profiles(path: &Path) -> io::Result<Vec<MqttProfile>> {
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
-        Err(e) => return Err(e),
-    };
+    match read_profiles(path, 1) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec![]),
+        result => result,
+    }
+}
+fn read_profiles(path: &Path, version: u32) -> io::Result<Vec<MqttProfile>> {
+    let file = File::open(path)?;
     let mut bytes = vec![];
     file.take(LIMIT + 1).read_to_end(&mut bytes)?;
     if bytes.len() > LIMIT as usize {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let data: Profiles = serde_json::from_slice(&bytes).map_err(|_| io::ErrorKind::InvalidData)?;
+    if data.version != version {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     validate(&data)?;
     Ok(data.profiles)
 }
 pub fn save_mqtt_profiles(path: &Path, profiles: &[MqttProfile]) -> io::Result<()> {
+    save_profiles(path, 1, profiles)
+}
+fn save_profiles(path: &Path, version: u32, profiles: &[MqttProfile]) -> io::Result<()> {
     let data = Profiles {
-        version: 1,
+        version,
         profiles: profiles.to_vec(),
     };
     validate(&data)?;
@@ -404,7 +471,11 @@ pub fn save_mqtt_profiles(path: &Path, profiles: &[MqttProfile]) -> io::Result<(
     if bytes.len() > LIMIT as usize {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    load_mqtt_profiles(path)?;
+    match read_profiles(path, version) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -667,4 +738,99 @@ mod tests {
         }
         fs::remove_file(path).unwrap();
     }
+}
+
+#[test]
+fn websocket_profile_book_keeps_rollback_file_and_rejects_invalid_new_book() {
+    let path = std::env::temp_dir().join(format!("janus-mqtt-profile-v2-{}", std::process::id()));
+    fs::create_dir(&path).unwrap();
+    struct Fixture(std::path::PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            for name in ["mqtt-profiles-v1.json", "mqtt-profiles-v2.json"] {
+                let _ = fs::remove_file(self.0.join(name));
+            }
+            let _ = fs::remove_dir(&self.0);
+        }
+    }
+    let fixture = Fixture(path);
+    let dir = &fixture.0;
+    let legacy = dir.join("mqtt-profiles-v1.json");
+    let current = dir.join("mqtt-profiles-v2.json");
+    let mut raw = MqttProfile {
+        id: "raw".into(),
+        name: "raw".into(),
+        host: "localhost".into(),
+        client_id: "fixture".into(),
+        port: 1883,
+        plain_tcp: true,
+        ..Default::default()
+    };
+    save_mqtt_profiles(&legacy, std::slice::from_ref(&raw)).unwrap();
+    let original = fs::read(&legacy).unwrap();
+    assert_eq!(MqttProfile::load_book(dir).unwrap(), vec![raw.clone()]);
+    assert!(!current.exists(), "opening the book must not migrate it");
+    let mut websocket = MqttProfile {
+        id: "websocket".into(),
+        name: "ws".into(),
+        ..raw.clone()
+    };
+    websocket.websocket_path = Some("/gateway/mqtt".into());
+    assert!(save_mqtt_profiles(&legacy, std::slice::from_ref(&websocket)).is_err());
+    assert_eq!(fs::read(&legacy).unwrap(), original);
+    raw.name = "edited only in v2".into();
+    let all = vec![raw, websocket];
+    MqttProfile::save_book(dir, &all).unwrap();
+    assert_eq!(MqttProfile::load_book(dir).unwrap(), all);
+    assert_eq!(fs::read(&legacy).unwrap(), original);
+    assert_eq!(load_mqtt_profiles(&legacy).unwrap()[0].name, "raw");
+    assert!(
+        load_mqtt_profiles(&current).is_err(),
+        "v2 cannot be read as a v1 payload"
+    );
+    fs::write(&current, b"{invalid").unwrap();
+    assert_eq!(
+        MqttProfile::load_book(dir).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert!(MqttProfile::save_book(dir, &all).is_err());
+    assert_eq!(fs::read(&current).unwrap(), b"{invalid");
+    assert_eq!(fs::read(&legacy).unwrap(), original);
+}
+
+#[test]
+fn websocket_canonical_endpoint_bounds() {
+    let host = format!(
+        "{}.{}.{}.{}",
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(61)
+    );
+    let path = format!("/{}", "p".repeat(758));
+    assert_eq!(
+        MqttProfile::websocket_endpoint(&host, 65535, &path, true).len(),
+        1024
+    );
+    assert!(MqttProfile::valid_websocket_endpoint(
+        &host, 65535, &path, true
+    ));
+    assert!(MqttProfile::valid_websocket_endpoint(
+        &format!("{host}."),
+        65535,
+        &path,
+        true
+    ));
+    assert!(!MqttProfile::valid_websocket_endpoint(
+        &host,
+        65535,
+        &format!("{path}p"),
+        true
+    ));
+    assert!(MqttProfile::valid_websocket_endpoint(
+        &host,
+        65535,
+        &format!("{path}p"),
+        false
+    ));
 }

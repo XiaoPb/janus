@@ -37,10 +37,34 @@ struct MqttConnect {
     clean: bool,
     recovery: bool,
     version: MqttVersion,
+    websocket_path: Option<String>,
 }
 impl MqttConnect {
     fn target(self, base: NetworkTarget) -> Result<NetworkTarget, String> {
         let options = self.options;
+        if let Some(path) = self.websocket_path {
+            let (host, port, ca) = match base {
+                NetworkTarget::MqttTcp { host, port, .. } => (host, port, None),
+                NetworkTarget::MqttTls { host, port, ca, .. } => (host, port, Some(ca)),
+                _ => return Err("unexpected MQTT connection target".into()),
+            };
+            if !janus_services::MqttProfile::valid_websocket_endpoint(
+                &host,
+                port,
+                &path,
+                ca.is_some(),
+            ) {
+                return Err("Invalid connection parameters".into());
+            }
+            return Ok(NetworkTarget::MqttWebSocketConfigured {
+                host,
+                port,
+                path,
+                ca,
+                options,
+                version: self.version,
+            });
+        }
         Ok(match (self.version, base) {
             (MqttVersion::V311, NetworkTarget::MqttTcp { host, port, .. }) => {
                 NetworkTarget::MqttTcpConfigured {
@@ -86,6 +110,7 @@ pub(crate) struct Link {
     pub(super) tcp_tab_endpoint: Option<std::net::SocketAddr>,
     mqtt_clean_session: bool,
     mqtt_version: MqttVersion,
+    mqtt_websocket_path: Option<String>,
     mqtt_recovery_enabled: bool,
     mqtt_recovering: bool,
     pub(crate) label: String,
@@ -313,12 +338,20 @@ fn target(k: &str, p: &Profile, ca: &str, echo: bool) -> Result<NetworkTarget, S
     }
 }
 fn same_mqtt_identity(a: &Profile, b: &Profile) -> bool {
+    fn host_key(host: &str) -> String {
+        let host = host.trim();
+        let bare = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        bare.parse::<std::net::IpAddr>().map_or_else(
+            |_| host.trim_end_matches('.').to_ascii_lowercase(),
+            |ip| ip.to_string(),
+        )
+    }
     a.tls == b.tls
         && a.client == b.client
-        && a.host
-            .trim()
-            .trim_end_matches('.')
-            .eq_ignore_ascii_case(b.host.trim().trim_end_matches('.'))
+        && host_key(&a.host) == host_key(&b.host)
         && matches!((a.port.trim().parse::<u16>(),b.port.trim().parse::<u16>()),(Ok(x),Ok(y)) if x==y)
 }
 fn exact(topic: &str) -> bool {
@@ -393,6 +426,7 @@ impl Link {
             tcp_tab_endpoint: None,
             mqtt_clean_session: true,
             mqtt_version: MqttVersion::V311,
+            mqtt_websocket_path: None,
             mqtt_recovery_enabled: false,
             mqtt_recovering: false,
             label,
@@ -753,7 +787,26 @@ impl JanusApp {
                 String::new()
             },
             ble_footer(s, en),
-            status_config::summary(s, en),
+            s.network
+                .as_ref()
+                .and_then(|link| link.mqtt_websocket_path.as_ref())
+                .map_or_else(
+                    || status_config::summary(s, en),
+                    |path| {
+                        let host = s.profile.host.trim_matches(['[', ']']);
+                        let host = if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+                            format!("[{ip}]")
+                        } else {
+                            host.to_owned()
+                        };
+                        let scheme = if s.profile.tls { "wss" } else { "ws" };
+                        let publish = if en { "Pub" } else { "发布" };
+                        format!(
+                            " · {publish} QoS {} · {scheme}://{host}:{}{path}",
+                            s.publish_qos, s.profile.port
+                        )
+                    }
+                ),
             if k == "mqtt" {
                 mqtt_footer(s, en)
             } else {
@@ -1308,12 +1361,17 @@ impl JanusApp {
         p.port = p.port.trim().to_owned();
         let ca = e.values.last().unwrap().1.read(cx).value().to_string();
         net.errors.remove(&route);
+        let mqtt_websocket_path = mqtt_options.as_ref().and_then(|c| c.websocket_path.clone());
         if k == "mqtt"
-            && ui
-                .mock
-                .sessions
-                .values()
-                .any(|s| s.kind == k && s.online && same_mqtt_identity(&s.profile, &p))
+            && ui.mock.sessions.values().any(|s| {
+                s.kind == k
+                    && s.online
+                    && same_mqtt_identity(&s.profile, &p)
+                    && s.network
+                        .as_ref()
+                        .and_then(|l| l.mqtt_websocket_path.as_ref())
+                        == mqtt_websocket_path.as_ref()
+            })
         {
             net.errors
                 .insert(route, "Client ID already in use / 客户端 ID 已使用".into());
@@ -1422,6 +1480,7 @@ impl JanusApp {
                             link.mqtt_version = version;
                         }
                         link.mqtt_recovery_enabled = mqtt_recovery_enabled;
+                        link.mqtt_websocket_path = mqtt_websocket_path;
                         if !echo || !crate::workspace_probe_enabled() {
                             link.tcp_tab_endpoint = peer_endpoint;
                         }
@@ -2246,6 +2305,7 @@ mod tests {
             clean: true,
             recovery: false,
             version,
+            websocket_path: None,
         };
         let tcp = || NetworkTarget::MqttTcp {
             host: "localhost".into(),
@@ -2278,6 +2338,44 @@ mod tests {
                 .target(NetworkTarget::LocalEcho)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn mqtt_websocket_path_and_tls_are_explicit_without_raw_fallback() {
+        let config = |path: &str| MqttConnect {
+            options: Mqtt311Options::new("fixture").unwrap(),
+            clean: true,
+            recovery: false,
+            version: MqttVersion::V5,
+            websocket_path: Some(path.into()),
+        };
+        let raw = || NetworkTarget::MqttTcp {
+            host: "[::1]".into(),
+            port: 9001,
+            client_id: "fixture".into(),
+        };
+        assert!(matches!(
+            config("/mqtt").target(raw()),
+            Ok(NetworkTarget::MqttWebSocketConfigured { port:9001, path, ca:None, version:MqttVersion::V5, .. })
+            if path=="/mqtt"
+        ));
+        assert!(config("").target(raw()).is_err());
+        assert!(config("/mqtt?token=secret").target(raw()).is_err());
+        let ca = std::path::PathBuf::from("fixture.pem");
+        let tls = NetworkTarget::MqttTls {
+            host: "[::1]".into(),
+            port: 9002,
+            client_id: "fixture".into(),
+            ca: ca.clone(),
+        };
+        assert!(matches!(config("/edge").target(tls),
+            Ok(NetworkTarget::MqttWebSocketConfigured { port:9002, path, ca:Some(saved), .. })
+            if path=="/edge" && saved==ca));
+        let mut a = defaults("mqtt");
+        let mut b = a.clone();
+        a.host = "[::1]".into();
+        b.host = "0:0:0:0:0:0:0:1".into();
+        assert!(same_mqtt_identity(&a, &b));
     }
 
     #[test]

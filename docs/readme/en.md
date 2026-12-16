@@ -38,7 +38,7 @@ Open the UART, BLE, TCP, or MQTT page to connect. To view waveforms without a de
 | Automation | Save commands and send sequences, schedule sends, set up automatic replies, or use the optional Lua script runner. |
 | Device tools | Prepare updates and check the result in the SMP / MCUmgr or Goodix OTA workspace. Verify firmware and device compatibility before upgrading. |
 
-MQTT 5 supports Clean Start and advanced subscriptions. Persistent session recovery and MQTT over WebSocket (WS/WSS) are not yet supported.
+MQTT 3.1.1 and MQTT 5 can explicitly select TCP, TLS, WS, or WSS. MQTT 5 supports Clean Start and advanced subscriptions, but not persistent session recovery.
 
 ![Janus waveform workspace](images/waveform.jpg)
 
