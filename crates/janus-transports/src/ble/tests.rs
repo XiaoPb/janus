@@ -301,7 +301,12 @@ fn slow_write_keeps_draining_bounded_notifications_and_close_cancels() {
     assert_eq!(ack.try_recv(), Err(mpsc::TryRecvError::Empty));
     burst.release.notify_one();
     assert_eq!(ack.recv_timeout(wait).unwrap(), Ok(()));
-    assert_eq!(ack.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    // The receiver can wake before the worker drops its final Sender.
+    // A bounded wait distinguishes that race from a duplicate completion.
+    assert_eq!(
+        ack.recv_timeout(wait),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
     assert_eq!(packets.recv_timeout(wait).unwrap().direction, Direction::Tx);
     let pending = t.begin_send(&[1, 2]).unwrap();
     start.recv_timeout(wait).unwrap();
@@ -312,7 +317,10 @@ fn slow_write_keeps_draining_bounded_notifications_and_close_cancels() {
     assert!(now.elapsed() < wait);
     for reply in [pending, queued] {
         assert_eq!(reply.recv_timeout(wait).unwrap(), Err(Error::NotOpen));
-        assert_eq!(reply.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        assert_eq!(
+            reply.recv_timeout(wait),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
     }
     assert!(packets.try_recv().is_err());
     assert_eq!(
