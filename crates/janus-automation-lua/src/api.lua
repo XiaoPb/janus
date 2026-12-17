@@ -196,6 +196,22 @@ local function wrap(g,index,alias)
         if not ok then return nil,"encoding_error" end
         return publish(topic,b,opts)
     end
+    function dev:configure_serial(params)
+        if d.closed then return nil,"closed" end
+        if g.transport~="uart" then return nil,"unsupported" end
+        if not alias or not g.write then return nil,"permission_denied" end
+        if type(params)~="table" or type(params.baud_rate)~="number" or
+           type(params.data_bits)~="number" or type(params.parity)~="string" or
+           type(params.stop_bits)~="number" then
+            return nil,"invalid_argument"
+        end
+        for k in pairs(params) do
+            if k~="baud_rate" and k~="data_bits" and k~="parity" and k~="stop_bits" then
+                return nil,"invalid_argument"
+            end
+        end
+        return call(g.id,"serial_configure",params)
+    end
     function dev:next_message(opts) return packet("next_message",opts) end
     function dev:next_notification(opts) return packet("next_notification",opts) end
     function dev:next_frame(opts)

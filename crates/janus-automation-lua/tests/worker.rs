@@ -753,3 +753,85 @@ assert(#janus.device.list()==6)
         ["dev5", "dev6", "dev4", "dev3", "dev2", "dev1"]
     );
 }
+
+#[test]
+fn serial_configuration_is_typed_and_restricted_to_writable_owned_uart() {
+    #[derive(Default)]
+    struct SerialHost {
+        operations: Vec<serde_json::Value>,
+    }
+    impl Host for SerialHost {
+        fn set_deadline(&mut self, _: Instant) {}
+        fn send(&mut self, _: &[u8]) -> Result<u64, String> {
+            panic!("unexpected write")
+        }
+        fn read(&mut self, _: usize, _: u64) -> Result<Vec<u8>, String> {
+            panic!("unexpected read")
+        }
+        fn connect(&mut self, alias: &str, _: u64) -> Result<Device, String> {
+            let (kind, _) = alias.split_once(':').unwrap();
+            Ok(Device {
+                id: alias.into(),
+                name: alias.into(),
+                transport: kind.into(),
+                read: true,
+                write: alias != "uart:read_only",
+            })
+        }
+        fn close_device(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn transport(
+            &mut self,
+            id: &str,
+            op: &str,
+            params: serde_json::Value,
+        ) -> Result<serde_json::Value, String> {
+            assert_eq!(id, "uart:editable");
+            assert_eq!(op, "serial_configure");
+            self.operations.push(params.clone());
+            Ok(params)
+        }
+    }
+    let options = Options {
+        transport: "uart".into(),
+        write: true,
+        connect_aliases: ["uart:editable", "uart:read_only", "tcp:other"]
+            .map(String::from)
+            .to_vec(),
+        ..Options::default()
+    };
+    let mut host = SerialHost::default();
+    run(
+        Path::new(env!("CARGO_BIN_EXE_janus-automation-lua")),
+        r#"
+local settings={baud_rate=57600,data_bits=7,parity="even",stop_bits=2}
+local readout, e=janus.device.current():configure_serial(settings)
+assert(not readout and e=="permission_denied")
+local ro=assert(janus.serial.open("uart:read_only"))
+local _,denied=ro:configure_serial(settings)
+assert(denied=="permission_denied")
+local tcp=assert(janus.tcp.connect("tcp:other"))
+local _,unsupported=tcp:configure_serial(settings)
+assert(unsupported=="unsupported")
+local serial=assert(janus.serial.open("uart:editable"))
+local applied=assert(serial:configure_serial(settings))
+assert(applied.baud_rate==57600 and applied.data_bits==7 and applied.parity=="even" and applied.stop_bits==2)
+settings.dtr=true
+local _,extra=serial:configure_serial(settings)
+assert(extra=="invalid_argument")
+settings.dtr=nil
+settings.parity="mark"
+local _,bad=serial:configure_serial(settings)
+assert(bad=="invalid_argument")
+"#,
+        &options,
+        &AtomicBool::new(false),
+        &mut host,
+    )
+    .unwrap();
+    assert_eq!(
+        host.operations,
+        [serde_json::json!({"baud_rate":57600,"data_bits":7,"parity":"even","stop_bits":2})]
+    );
+}

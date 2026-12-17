@@ -300,7 +300,7 @@ fn execute(source: &str, opt: Options, seq: Rc<Cell<u64>>) -> Result<Report> {
             } else {
                 let body = to_json(params, 0, &mut 4096, &mut (256 * 1024))?;
                 match op.as_str() {
-                    "next_message" | "next_notification" | "mqtt_publish" => {
+                    "next_message" | "next_notification" | "mqtt_publish" | "serial_configure" => {
                         Request::Transport(id, op, body)
                     }
                     _ => Request::Protocol(id, op, body),

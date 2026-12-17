@@ -269,6 +269,19 @@ fn grant<'a>(devices: &'a [Device], id: &str) -> Result<&'a Device, String> {
         .find(|d| d.id == id)
         .ok_or_else(|| "unknown device".into())
 }
+fn valid_serial_config(params: &Value) -> bool {
+    let Some(params) = params.as_object().filter(|obj| obj.len() == 4) else {
+        return false;
+    };
+    let n = |key| params.get(key).and_then(Value::as_u64);
+    n("baud_rate").is_some_and(|v| (1..=u32::MAX as u64).contains(&v))
+        && matches!(n("data_bits"), Some(5..=8))
+        && matches!(n("stop_bits"), Some(1..=2))
+        && matches!(
+            params.get("parity").and_then(Value::as_str),
+            Some("none" | "odd" | "even")
+        )
+}
 fn check_deadline_and_stop(deadline: Instant, cancel: &AtomicBool) -> Result<(), String> {
     // A blocking bridge may set the stop flag to wake itself at the deadline.
     // Classify that wake as a timeout, not as an explicit user stop.
@@ -452,11 +465,26 @@ fn run_inner(
                 let allowed = match (op.as_str(), d.transport.as_str()) {
                     ("next_notification", "ble") | ("next_message", "mqtt") => Some(d.read),
                     ("mqtt_publish", "mqtt") => Some(d.write),
+                    ("serial_configure", "uart") => Some(d.write && owned.contains(&id)),
                     _ => None,
                 };
                 match allowed {
                     None => Err("unsupported".into()),
                     Some(false) => Err("permission_denied".into()),
+                    Some(true) if op == "serial_configure" => {
+                        if !valid_serial_config(&params) {
+                            Err("invalid_argument".into())
+                        } else {
+                            let applied = host.transport(&id, &op, params);
+                            applied.and_then(|applied| {
+                                if valid_serial_config(&applied) {
+                                    Ok(Response::Value(applied))
+                                } else {
+                                    Err("invalid_response".into())
+                                }
+                            })
+                        }
+                    }
                     Some(true) => host.transport(&id, &op, params).map(Response::Value),
                 }
             }
