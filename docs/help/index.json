@@ -16,103 +16,112 @@
         "zh-CN": "自动化",
         "en": "Automation"
       },
-      "sections": [
+      "modules": [
         {
-          "id": "lua.guide",
+          "id": "lua",
           "titles": {
-            "zh-CN": "Lua 使用指南",
-            "en": "Lua user guide"
+            "zh-CN": "Lua",
+            "en": "Lua"
           },
-          "zh-CN": "guides/lua/zh-CN/README.md",
-          "en": "guides/lua/en/README.md",
-          "anchors": [
+          "sections": [
             {
-              "id": "start",
-              "headings": {
-                "zh-CN": "从离线验证到实机",
-                "en": "Run a script"
-              }
+              "id": "lua.guide",
+              "titles": {
+                "zh-CN": "Lua 使用指南",
+                "en": "Lua user guide"
+              },
+              "zh-CN": "guides/lua/zh-CN/README.md",
+              "en": "guides/lua/en/README.md",
+              "anchors": [
+                {
+                  "id": "start",
+                  "headings": {
+                    "zh-CN": "从离线验证到实机",
+                    "en": "Run a script"
+                  }
+                },
+                {
+                  "id": "rules",
+                  "headings": {
+                    "zh-CN": "脚本规则",
+                    "en": "Working rules"
+                  }
+                },
+                {
+                  "id": "parameters",
+                  "headings": {
+                    "zh-CN": "参数、命令与版本",
+                    "en": "Parameters, versions and files"
+                  }
+                },
+                {
+                  "id": "offline",
+                  "headings": {
+                    "zh-CN": "离线示例",
+                    "en": "Offline example"
+                  }
+                },
+                {
+                  "id": "multi-device",
+                  "headings": {
+                    "zh-CN": "双设备示例",
+                    "en": "Multi-device example"
+                  }
+                },
+                {
+                  "id": "limits",
+                  "headings": {
+                    "zh-CN": "资源边界与安装",
+                    "en": "Availability and limits"
+                  }
+                }
+              ]
             },
             {
-              "id": "rules",
-              "headings": {
-                "zh-CN": "脚本规则",
-                "en": "Working rules"
-              }
-            },
-            {
-              "id": "parameters",
-              "headings": {
-                "zh-CN": "参数、命令与版本",
-                "en": "Parameters, versions and files"
-              }
-            },
-            {
-              "id": "offline",
-              "headings": {
-                "zh-CN": "离线示例",
-                "en": "Offline example"
-              }
-            },
-            {
-              "id": "multi-device",
-              "headings": {
-                "zh-CN": "双设备示例",
-                "en": "Multi-device example"
-              }
-            },
-            {
-              "id": "limits",
-              "headings": {
-                "zh-CN": "资源边界与安装",
-                "en": "Availability and limits"
-              }
-            }
-          ]
-        },
-        {
-          "id": "lua.api",
-          "titles": {
-            "zh-CN": "Lua API 参考",
-            "en": "Lua API reference"
-          },
-          "zh-CN": "guides/lua/zh-CN/api.md",
-          "en": "guides/lua/en/api.md",
-          "anchors": [
-            {
-              "id": "runtime",
-              "headings": {
-                "zh-CN": "兼容 API（1.0 脚本）",
-                "en": "Runtime and data"
-              }
-            },
-            {
-              "id": "devices",
-              "headings": {
-                "zh-CN": "设备与权限",
-                "en": "Devices and ownership"
-              }
-            },
-            {
-              "id": "io",
-              "headings": {
-                "zh-CN": "公共收发、编码与匹配",
-                "en": "Common I/O and matching"
-              }
-            },
-            {
-              "id": "transports",
-              "headings": {
-                "zh-CN": "串口、BLE、TCP 和 MQTT",
-                "en": "Serial, BLE, TCP, and MQTT"
-              }
-            },
-            {
-              "id": "protocols",
-              "headings": {
-                "zh-CN": "协议",
-                "en": "Protocols"
-              }
+              "id": "lua.api",
+              "titles": {
+                "zh-CN": "Lua API 参考",
+                "en": "Lua API reference"
+              },
+              "zh-CN": "guides/lua/zh-CN/api.md",
+              "en": "guides/lua/en/api.md",
+              "anchors": [
+                {
+                  "id": "runtime",
+                  "headings": {
+                    "zh-CN": "兼容 API（1.0 脚本）",
+                    "en": "Runtime and data"
+                  }
+                },
+                {
+                  "id": "devices",
+                  "headings": {
+                    "zh-CN": "设备与权限",
+                    "en": "Devices and ownership"
+                  }
+                },
+                {
+                  "id": "io",
+                  "headings": {
+                    "zh-CN": "公共收发、编码与匹配",
+                    "en": "Common I/O and matching"
+                  }
+                },
+                {
+                  "id": "transports",
+                  "headings": {
+                    "zh-CN": "串口、BLE、TCP 和 MQTT",
+                    "en": "Serial, BLE, TCP, and MQTT"
+                  }
+                },
+                {
+                  "id": "protocols",
+                  "headings": {
+                    "zh-CN": "协议",
+                    "en": "Protocols"
+                  }
+                }
+              ]
             }
           ]
         }

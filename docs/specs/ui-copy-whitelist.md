@@ -96,5 +96,5 @@
 
 - 关于与更新：帮助 / Help、打开帮助 / Open help。
 - 自动化入口：Lua API 文档 / Lua API reference（无 Worker 时仍可打开说明）。
-- 帮助窗口：Janus 帮助 / Janus Help、搜索帮助 / Search help、返回 / Back、前进 / Forward、复制代码 / Copy code。
+- 帮助窗口：Janus 帮助 / Janus Help、搜索帮助 / Search help、返回 / Back、前进 / Forward、复制代码 / Copy code、导航 / Navigation、目录 / On this page（仅帮助窗口的页内目录）。
 - 模块、页面标题、锚点和正文仅载入 `docs/help/index.json` 注册的双语帮助内容；文档正文属于用户明确要求打开的帮助资料，不转入工作区或状态栏。

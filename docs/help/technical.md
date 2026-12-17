@@ -11,6 +11,6 @@
 
 ## 索引和链接
 
-`modules`、`sections`、`anchors` 按数组位置保持顺序。窗口导航键以 `page_id` 或 `page_id#anchor_id` 表示，例如 `lua.api#protocols`。锚点表的 `headings` 精确匹配各自 Markdown 的一条标题，不依赖翻译产生的 slug。公开 Markdown 保持相对链接，以便 GitHub 和本地编辑器可读；应用将索引中两个语言都已注册的相对文档目标转换为页面键，不扫描目录、不访问外部路径。不确定或未映射的链接不得触发应用动作。
+`modules`、`sections`、`anchors` 按数组位置保持顺序。每个模块可以包含 `sections`（真实页面）和嵌套 `modules`（子目录）；至少有其一，最多八级模块，ID 在总索引内唯一。左侧导航递归呈现真实页面，例如自动化 → Lua → Lua 使用指南 / Lua API 参考。窗口导航键以 `page_id` 或 `page_id#anchor_id` 表示，例如 `lua.api#protocols`。锚点表的 `headings` 精确匹配各自 Markdown 的一条标题，不依赖翻译产生的 slug。公开 Markdown 保持相对链接，以便 GitHub 和本地编辑器可读；应用将索引中两个语言都已注册的相对文档目标转换为页面键，不扫描目录、不访问外部路径。不确定或未映射的链接不得触发应用动作。
 
 「关于与更新」帮助入口以 `home` 打开，Lua 页 API 文档按钮以 `lua.api` 打开；共用一个独立原生帮助窗口。页面和窗口实现安排在文档提交、应用编译通过之后。

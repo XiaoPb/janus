@@ -1,16 +1,21 @@
 //! Offline help, shared by About and the Lua editor without docking a workspace tab.
 mod catalog;
 
+use std::collections::HashMap;
+
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle,
+    Anchor, AnyWindowHandle, AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle,
     Focusable as _, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
-    ScrollHandle, StatefulInteractiveElement as _, Styled as _, Subscription, TitlebarOptions,
-    WeakEntity, Window, WindowBounds, WindowOptions,
+    ScrollHandle, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions,
     component::{
         Disableable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
+        list::ListItem,
+        popover::Popover,
         text::{MarkdownExtensions, TextView, TextViewState},
+        tree::{Tree, TreeEvent, TreeItem, TreeState},
     },
     div,
     prelude::FluentBuilder as _,
@@ -19,9 +24,11 @@ use gpui_kit::{
 
 use crate::{
     JanusApp,
+    components::app_icon::{Icon, IconId},
     ui::{
         Tokens,
         design::{control, space},
+        grid::{Columns, Grid},
         regular_button,
     },
 };
@@ -31,8 +38,63 @@ const WIDTH: f32 = control::FORM * 32.;
 const HEIGHT: f32 = control::FORM * 21.;
 const MIN_WIDTH: f32 = control::FORM * 15.;
 const MIN_HEIGHT: f32 = control::FORM * 10.;
-const SIDEBAR_WIDTH: f32 = control::FORM * 7.;
-const WIDE_BREAKPOINT: f32 = control::FORM * 24.;
+const POPUP_HEIGHT: f32 = control::FORM * 6.;
+const POPUP_WIDTH: f32 = control::FORM * 8.;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HelpLayout {
+    Three,
+    Two,
+    Reader,
+}
+
+fn help_layout(width: f32, page_has_anchors: bool) -> (HelpLayout, Grid) {
+    let grid = Grid::new(width - space::LG * 2., Columns::Twelve);
+    let form = control::FORM;
+    let layout =
+        if page_has_anchors && grid.fits(&[(3, form * 6.), (7, form * 15.), (2, form * 4.)]) {
+            HelpLayout::Three
+        } else if grid.fits(&[(3, form * 5.), (9, form * 14.)]) {
+            HelpLayout::Two
+        } else {
+            HelpLayout::Reader
+        };
+    (layout, grid)
+}
+
+fn tree_items(
+    book: &catalog::Catalog,
+    en: bool,
+    expanded: &HashMap<String, bool>,
+) -> Vec<TreeItem> {
+    fn group(
+        module: &catalog::Module,
+        en: bool,
+        expanded: &HashMap<String, bool>,
+        depth: usize,
+    ) -> TreeItem {
+        TreeItem::new(module.id.clone(), module.titles.get(en).to_owned())
+            .children(
+                module
+                    .sections
+                    .iter()
+                    .map(|p| TreeItem::new(p.id.clone(), p.titles.get(en).to_owned()))
+                    .chain(
+                        module
+                            .modules
+                            .iter()
+                            .map(|m| group(m, en, expanded, depth + 1)),
+                    ),
+            )
+            .expanded(expanded.get(&module.id).copied().unwrap_or(depth < 2))
+    }
+    std::iter::once(TreeItem::new(
+        book.home.id.clone(),
+        book.home.titles.get(en).to_owned(),
+    ))
+    .chain(book.modules.iter().map(|m| group(m, en, expanded, 0)))
+    .collect()
+}
 
 #[derive(Default)]
 pub(crate) struct HelpWindow {
@@ -52,6 +114,9 @@ impl JanusApp {
                 .update(cx, |_, window, cx| {
                     view.update(cx, |view, cx| {
                         view.clear_query(window, cx);
+                        view.nav_open = false;
+                        view.contents_open = false;
+                        cx.notify();
                         view.go(dest.clone(), cx);
                         window.activate_window();
                     })
@@ -133,6 +198,10 @@ struct HelpView {
     article_scroll: ScrollHandle,
     current_result: usize,
     focus: FocusHandle,
+    tree: Entity<TreeState>,
+    expanded: HashMap<String, bool>,
+    nav_open: bool,
+    contents_open: bool,
     _subscriptions: Vec<Subscription>,
     body_watch: Option<Subscription>,
 }
@@ -179,6 +248,23 @@ impl HelpView {
                 window.remove_window();
             }));
         }
+        subscriptions.push(cx.observe_window_bounds(window, |this, _, cx| {
+            if this.nav_open || this.contents_open {
+                this.nav_open = false;
+                this.contents_open = false;
+                cx.notify();
+            }
+        }));
+        let expanded = HashMap::new();
+        let items = catalog().map_or_else(Vec::new, |book| tree_items(book, en, &expanded));
+        let tree = cx.new(|cx| TreeState::new(cx).items(items));
+        subscriptions.push(cx.subscribe(&tree, |this, _, event, _| {
+            let (id, expanded) = match event {
+                TreeEvent::Expanded(id) => (id, true),
+                TreeEvent::Collapsed(id) => (id, false),
+            };
+            this.expanded.insert(id.to_string(), expanded);
+        }));
         let body = cx.new(|cx| TextViewState::markdown("", cx));
         let mut view = Self {
             en,
@@ -193,10 +279,15 @@ impl HelpView {
             article_scroll: ScrollHandle::new(),
             current_result: 0,
             focus: cx.focus_handle(),
+            tree,
+            expanded,
+            nav_open: false,
+            contents_open: false,
             _subscriptions: subscriptions,
             body_watch: None,
         };
         view.reload(cx);
+        view.select_tree(cx);
         window.focus(&view.focus, cx);
         view
     }
@@ -211,7 +302,18 @@ impl HelpView {
         });
         self.current_result = 0;
         window.set_window_title(word(en, "Janus 帮助", "Janus Help"));
+        let items = catalog().map_or_else(Vec::new, |book| tree_items(book, en, &self.expanded));
+        self.tree.update(cx, |tree, cx| tree.set_items(items, cx));
+        self.select_tree(cx);
         self.reload(cx);
+    }
+
+    fn select_tree(&self, cx: &mut Context<Self>) {
+        let id = SharedString::from(self.nav.page.clone());
+        self.tree.update(cx, |tree, cx| {
+            tree.reveal_item(&id, ScrollStrategy::Nearest, cx);
+            tree.set_selected_index(tree.index_of(&id), cx);
+        });
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
@@ -250,11 +352,15 @@ impl HelpView {
         if self.nav == to {
             return;
         }
+        let page_changed = self.nav.page != to.page;
         self.back.push(std::mem::replace(&mut self.nav, to));
         if self.back.len() > 64 {
             self.back.remove(0);
         }
         self.forward.clear();
+        if page_changed {
+            self.select_tree(cx);
+        }
         self.reload(cx);
     }
 
@@ -266,6 +372,7 @@ impl HelpView {
         };
         if let Some(dest) = from.pop() {
             to.push(std::mem::replace(&mut self.nav, dest));
+            self.select_tree(cx);
             self.reload(cx);
         }
     }
@@ -278,6 +385,194 @@ impl HelpView {
     fn results(&self, cx: &mut Context<Self>) -> Vec<Destination> {
         let query = self.input.read(cx).value();
         catalog().map_or_else(Vec::new, |c| c.results(&query, self.en))
+    }
+
+    fn result_rows(
+        &self,
+        book: &catalog::Catalog,
+        horizontal: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let list = div()
+            .id("help-search-results")
+            .flex()
+            .min_h_0()
+            .w_full()
+            .gap(px(space::XS))
+            .when(horizontal, |d| d.overflow_x_scroll())
+            .when(!horizontal, |d| d.h_full().flex_col().overflow_y_scroll());
+        self.results(cx)
+            .into_iter()
+            .enumerate()
+            .fold(list, |rows, (i, dest)| {
+                let title = book
+                    .page(&dest.page)
+                    .map(|p| {
+                        dest.anchor
+                            .as_ref()
+                            .and_then(|a| p.heading(a, self.en))
+                            .unwrap_or_else(|| p.titles.get(self.en))
+                    })
+                    .unwrap_or_default();
+                rows.child(
+                    nav_button(
+                        format!("help-result-{i}"),
+                        title.into(),
+                        i == self.current_result,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.go(dest.clone(), cx);
+                        this.clear_query(window, cx);
+                    })),
+                )
+            })
+    }
+
+    fn tree_rows(
+        tree: &Entity<TreeState>,
+        current: String,
+        owner: WeakEntity<Self>,
+        popup: bool,
+    ) -> impl IntoElement {
+        let keyboard = owner.clone();
+        let tree_for_key = tree.clone();
+        div()
+            .id("help-tree-container")
+            .size_full()
+            .capture_key_down(move |event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key != "enter" {
+                    return;
+                }
+                let Some(id) = tree_for_key
+                    .read(cx)
+                    .selected_item()
+                    .map(|item| item.id.clone())
+                else {
+                    return;
+                };
+                if catalog().is_some_and(|book| book.page(&id).is_some()) {
+                    let _ = keyboard.update(cx, |this, cx| this.open_tree_page(&id, popup, cx));
+                    cx.stop_propagation();
+                }
+            })
+            .child(Tree::new(tree, move |_, entry, _, _, _| {
+                let item = entry.item();
+                let id = item.id.clone();
+                let is_folder = entry.is_folder();
+                let icon = if entry.is_expanded() {
+                    IconId::Expand
+                } else {
+                    IconId::Right
+                };
+                let label = if !is_folder && id.starts_with("lua.") {
+                    item.label
+                        .strip_prefix("Lua ")
+                        .unwrap_or(item.label.as_ref())
+                } else {
+                    item.label.as_ref()
+                };
+                let indent = space::SM * entry.depth() as f32;
+                let weak = owner.clone();
+                let active = !is_folder && id.as_ref() == current;
+                let row = ListItem::new(id.clone())
+                    .accessibility_label(item.label.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .w_full()
+                            .min_w_0()
+                            .pl(px(indent))
+                            .gap(px(space::XS))
+                            .child(
+                                div()
+                                    .w(px(control::INLINE_ICON))
+                                    .flex_none()
+                                    .when(is_folder, |d| {
+                                        d.child(Icon::new(icon).size(px(control::INLINE_ICON)))
+                                    }),
+                            )
+                            .child(div().min_w_0().flex_1().truncate().child(label.to_owned()))
+                            .when(active, |row| {
+                                row.font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            }),
+                    );
+                if is_folder {
+                    row
+                } else {
+                    row.on_click(move |_, _, cx| {
+                        let _ = weak.update(cx, |this, cx| this.open_tree_page(&id, popup, cx));
+                    })
+                }
+            }))
+    }
+
+    fn open_tree_page(&mut self, id: &str, popup: bool, cx: &mut Context<Self>) {
+        self.go(Destination::page(id), cx);
+        if popup {
+            self.nav_open = false;
+            cx.notify();
+        }
+    }
+
+    fn change_anchor(&mut self, target: &Destination, cx: &mut Context<Self>) {
+        self.contents_open = false;
+        if self.nav == *target {
+            self.pending = catalog()
+                .and_then(|c| c.page(&target.page))
+                .and_then(|p| p.heading(target.anchor.as_deref().unwrap_or_default(), self.en))
+                .map(str::to_owned);
+            self.reveal(cx);
+            cx.notify();
+        } else {
+            self.go(target.clone(), cx);
+        }
+    }
+
+    fn contents(
+        page: &catalog::Page,
+        en: bool,
+        selected: &Destination,
+        tokens: Tokens,
+        owner: WeakEntity<Self>,
+    ) -> impl IntoElement {
+        let mut rows = div()
+            .id("help-contents")
+            .h_full()
+            .min_h_0()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(space::XS))
+            .overflow_y_scroll();
+        for anchor in &page.anchors {
+            let target = Destination {
+                page: page.id.clone(),
+                anchor: Some(anchor.id.clone()),
+            };
+            let heading = anchor.headings.get(en).to_owned();
+            let active = target == *selected;
+            let weak = owner.clone();
+            rows = rows.child(
+                ListItem::new(format!("heading-{}", anchor.id))
+                    .selected(active)
+                    .accessibility_label(heading.clone())
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_sm()
+                            .whitespace_normal()
+                            .text_color(rgb(if active { tokens.accent } else { tokens.ink }))
+                            .child(heading),
+                    )
+                    .on_click(move |_, _, cx| {
+                        let _ = weak.update(cx, |this, cx| this.change_anchor(&target, cx));
+                    }),
+            );
+        }
+        rows
     }
 
     fn keys(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -345,12 +640,15 @@ impl Render for HelpView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let en = self.en;
         let tokens = self.tokens;
-        let wide = f32::from(window.viewport_size().width) >= WIDE_BREAKPOINT;
         let Some(book) = catalog() else {
             return div().id("janus-help-window");
         };
         let page = book.page(&self.nav.page).unwrap_or(&book.home);
         let current = page.id.clone();
+        let (layout, grid) = help_layout(
+            f32::from(window.viewport_size().width),
+            !page.anchors.is_empty(),
+        );
         let back = regular_button(Button::new("help-back"))
             .label(word(en, "返回", "Back"))
             .ghost()
@@ -361,113 +659,135 @@ impl Render for HelpView {
             .ghost()
             .disabled(self.forward.is_empty())
             .on_click(cx.listener(|this, _, _, cx| this.history(false, cx)));
-        let toolbar = div()
+        let owner = cx.weak_entity();
+        let show_nav = layout != HelpLayout::Reader;
+        let show_contents = layout == HelpLayout::Three;
+        let search_open = !self.input.read(cx).value().trim().is_empty();
+        let mut toolbar = div()
             .flex()
             .items_center()
             .gap(px(space::SM))
             .child(back)
             .child(forward)
             .child(div().flex_1().min_w_0().child(Input::new(&self.input)));
-        let query = self.input.read(cx).value();
-        let mut nav = div()
-            .id("help-navigation")
-            .flex()
-            .gap(px(space::XS))
-            .when(wide, |d| {
-                d.flex_col()
-                    .w(px(SIDEBAR_WIDTH))
-                    .flex_shrink_0()
-                    .min_h_0()
-                    .overflow_y_scroll()
-            })
-            .when(!wide, |d| d.flex_row().w_full().overflow_x_scroll());
-        let results = self.results(cx);
-        if !query.trim().is_empty() {
-            for (i, dest) in results.into_iter().enumerate() {
-                let title = book
-                    .page(&dest.page)
-                    .map(|p| {
-                        dest.anchor
-                            .as_ref()
-                            .and_then(|a| p.heading(a, en))
-                            .unwrap_or_else(|| p.titles.get(en))
+        if !show_nav {
+            let tree = self.tree.clone();
+            let popup_owner = owner.clone();
+            let nav_target = current.clone();
+            let state_owner = owner.clone();
+            toolbar = toolbar.child(
+                Popover::new("help-navigation-popup")
+                    .anchor(Anchor::TopRight)
+                    .open(self.nav_open)
+                    .on_open_change(move |open, window, cx| {
+                        let _ = state_owner.update(cx, |this, cx| {
+                            this.nav_open = *open;
+                            if *open {
+                                this.contents_open = false;
+                                let state = this.tree.clone();
+                                window.defer(cx, move |window, cx| {
+                                    state.update(cx, |tree, cx| tree.focus(window, cx));
+                                });
+                            }
+                            cx.notify();
+                        });
                     })
-                    .unwrap_or_default();
-                nav = nav.child(
-                    nav_button(
-                        format!("help-result-{i}"),
-                        title.into(),
-                        i == self.current_result,
+                    .trigger(
+                        regular_button(Button::new("help-navigation-trigger"))
+                            .label(word(en, "导航", "Navigation"))
+                            .ghost(),
                     )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.go(dest.clone(), cx);
-                        this.clear_query(window, cx);
-                    })),
-                );
-            }
-        } else {
-            let home = book.home.titles.get(en);
-            nav = nav.child(
-                nav_button("help-home".into(), home.into(), current == book.home.id)
-                    .on_click(cx.listener(|this, _, _, cx| this.go(Destination::page("home"), cx))),
-            );
-            for module in &book.modules {
-                if wide {
-                    nav = nav.child(
+                    .content(move |_, _, _| {
                         div()
-                            .text_sm()
-                            .text_color(rgb(tokens.ink_muted))
-                            .px(px(space::SM))
-                            .child(module.titles.get(en).to_owned()),
-                    );
-                }
-                for page in &module.sections {
-                    let id = page.id.clone();
-                    nav = nav.child(
-                        nav_button(
-                            format!("help-{id}"),
-                            page.titles.get(en).to_owned(),
-                            current == id,
-                        )
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.go(Destination::page(&id), cx)),
-                        ),
-                    );
-                }
-            }
-        }
-        let mut headings = div()
-            .id("help-headings")
-            .flex()
-            .flex_wrap()
-            .flex_shrink_0()
-            .gap(px(space::XS));
-        for anchor in &page.anchors {
-            let target = Destination {
-                page: current.clone(),
-                anchor: Some(anchor.id.clone()),
-            };
-            headings = headings.child(
-                nav_button(
-                    format!("heading-{}", anchor.id),
-                    anchor.headings.get(en).to_owned(),
-                    target == self.nav,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.nav == target {
-                        this.pending = catalog()
-                            .and_then(|c| c.page(&target.page))
-                            .and_then(|p| {
-                                p.heading(target.anchor.as_deref().unwrap_or_default(), this.en)
-                            })
-                            .map(str::to_owned);
-                        this.reveal(cx);
-                    } else {
-                        this.go(target.clone(), cx);
-                    }
-                })),
+                            .w(px(POPUP_WIDTH))
+                            .h(px(POPUP_HEIGHT))
+                            .child(Self::tree_rows(
+                                &tree,
+                                nav_target.clone(),
+                                popup_owner.clone(),
+                                true,
+                            ))
+                    }),
             );
         }
+        if !show_contents && !page.anchors.is_empty() {
+            let popup_owner = owner.clone();
+            let state_owner = owner.clone();
+            let selected = self.nav.clone();
+            toolbar = toolbar.child(
+                Popover::new("help-contents-popup")
+                    .anchor(Anchor::TopRight)
+                    .open(self.contents_open)
+                    .on_open_change(move |open, _, cx| {
+                        let _ = state_owner.update(cx, |this, cx| {
+                            this.contents_open = *open;
+                            if *open {
+                                this.nav_open = false;
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .trigger(
+                        regular_button(Button::new("help-contents-trigger"))
+                            .label(word(en, "目录", "On this page"))
+                            .ghost(),
+                    )
+                    .content(move |_, _, _| {
+                        div()
+                            .w(px(POPUP_WIDTH))
+                            .h(px(POPUP_HEIGHT))
+                            .child(Self::contents(
+                                page,
+                                en,
+                                &selected,
+                                tokens,
+                                popup_owner.clone(),
+                            ))
+                    }),
+            );
+        }
+        let sidebar = show_nav.then(|| {
+            div()
+                .id("help-navigation")
+                .w(px(grid.span(3)))
+                .flex_none()
+                .h_full()
+                .min_h_0()
+                .child(if search_open {
+                    self.result_rows(book, false, cx).into_any_element()
+                } else {
+                    Self::tree_rows(&self.tree, current.clone(), owner.clone(), false)
+                        .into_any_element()
+                })
+        });
+        let narrow_results =
+            (!show_nav && search_open).then(|| self.result_rows(book, true, cx).into_any_element());
+        let contents = show_contents.then(|| {
+            div()
+                .id("help-right-toc")
+                .w(px(grid.span(2)))
+                .flex_none()
+                .h_full()
+                .min_h_0()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(space::SM))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(rgb(tokens.ink_muted))
+                        .child(word(en, "目录", "On this page")),
+                )
+                .child(div().flex_1().min_h_0().child(Self::contents(
+                    page,
+                    en,
+                    &self.nav,
+                    tokens,
+                    owner.clone(),
+                )))
+        });
         let classifier = current.clone();
         let weak = cx.weak_entity();
         let scroll = self.article_scroll.clone();
@@ -525,14 +845,14 @@ impl Render for HelpView {
             .bg(rgb(tokens.background))
             .text_color(rgb(tokens.ink))
             .child(toolbar)
+            .children(narrow_results)
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .gap(px(space::SM))
-                    .when(!wide, |d| d.flex_col())
-                    .child(nav)
+                    .gap(px(grid.gutter()))
+                    .children(sidebar)
                     .child(
                         div()
                             .id("help-article")
@@ -541,10 +861,8 @@ impl Render for HelpView {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(space::SM))
                             .p(px(space::MD))
                             .bg(rgb(tokens.surface))
-                            .child(headings)
                             .child(
                                 div()
                                     .id("help-reader")
@@ -555,7 +873,8 @@ impl Render for HelpView {
                                     .track_scroll(&self.article_scroll)
                                     .child(reader),
                             ),
-                    ),
+                    )
+                    .children(contents),
             )
     }
 }
@@ -563,6 +882,39 @@ impl Render for HelpView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn help_uses_three_two_or_reader_only_and_retains_reading_space() {
+        let (wide, grid) = help_layout(1024., true);
+        assert_eq!(wide, HelpLayout::Three);
+        assert!(
+            (grid.span(3) + grid.span(7) + grid.span(2) + grid.gutter() * 2. - grid.width()).abs()
+                < 0.001
+        );
+        assert_eq!(help_layout(1024., false).0, HelpLayout::Two);
+        assert_eq!(help_layout(800., true).0, HelpLayout::Two);
+        assert_eq!(help_layout(680., true).0, HelpLayout::Reader);
+        assert_eq!(help_layout(MIN_WIDTH, true).0, HelpLayout::Reader);
+    }
+
+    #[test]
+    fn tree_has_real_lua_pages_in_stable_nested_order_and_can_hide_a_group() {
+        let book = catalog().unwrap();
+        let expanded = HashMap::from([("lua".to_owned(), false)]);
+        let items = tree_items(book, true, &expanded);
+        assert_eq!(items[0].id.as_ref(), "home");
+        assert_eq!(items[1].id.as_ref(), "automation");
+        let lua = &items[1].children[0];
+        assert_eq!(lua.id.as_ref(), "lua");
+        assert!(!lua.is_expanded());
+        assert_eq!(
+            lua.children
+                .iter()
+                .map(|page| page.id.as_ref())
+                .collect::<Vec<_>>(),
+            ["lua.guide", "lua.api"],
+        );
+    }
+
     #[test]
     fn deep_heading_scrolls_to_top_not_just_into_view() {
         assert_eq!(

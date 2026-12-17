@@ -81,9 +81,12 @@ impl Page {
 
 #[derive(Deserialize)]
 pub(super) struct Module {
-    id: String,
+    pub id: String,
     pub titles: Words,
+    #[serde(default)]
     pub sections: Vec<Page>,
+    #[serde(default)]
+    pub modules: Vec<Module>,
 }
 
 #[derive(Deserialize)]
@@ -118,6 +121,19 @@ fn prefer<'a>(
     }
 }
 
+fn valid_modules<'a>(modules: &'a [Module], depth: usize, ids: &mut HashSet<&'a str>) -> bool {
+    const MAX_MODULE_DEPTH: usize = 8;
+    modules.iter().all(|m| {
+        depth <= MAX_MODULE_DEPTH
+            && valid_id(&m.id)
+            && ids.insert(&m.id)
+            && (!m.sections.is_empty() || !m.modules.is_empty())
+            && [false, true]
+                .into_iter()
+                .all(|en| !m.titles.get(en).trim().is_empty())
+            && valid_modules(&m.modules, depth + 1, ids)
+    })
+}
 impl Catalog {
     fn parse(json: &str) -> Option<Self> {
         let this: Self = serde_json::from_str(json).ok()?;
@@ -126,16 +142,8 @@ impl Catalog {
         }
         let mut ids = HashSet::new();
         let mut paths = HashSet::new();
-        for m in &this.modules {
-            if !valid_id(&m.id)
-                || !ids.insert(&m.id)
-                || m.sections.is_empty()
-                || [false, true]
-                    .into_iter()
-                    .any(|en| m.titles.get(en).trim().is_empty())
-            {
-                return None;
-            }
+        if !valid_modules(&this.modules, 1, &mut ids) {
+            return None;
         }
         for p in this.pages() {
             if !valid_id(&p.id) || !ids.insert(&p.id) {
@@ -180,9 +188,16 @@ impl Catalog {
     }
 
     pub fn pages(&self) -> impl Iterator<Item = &Page> {
-        std::iter::once(&self.home).chain(self.modules.iter().flat_map(|m| &m.sections))
+        fn visit<'a>(modules: &'a [Module], output: &mut Vec<&'a Page>) {
+            for module in modules {
+                output.extend(&module.sections);
+                visit(&module.modules, output);
+            }
+        }
+        let mut output = vec![&self.home];
+        visit(&self.modules, &mut output);
+        output.into_iter()
     }
-
     pub fn page(&self, id: &str) -> Option<&Page> {
         self.pages().find(|p| p.id == id)
     }
@@ -309,6 +324,47 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn accepts_legacy_flat_and_recursive_catalogs_without_changing_page_keys() {
+        let mut json: serde_json::Value = serde_json::from_str(INDEX).unwrap();
+        let module = json["modules"][0].as_object_mut().unwrap();
+        let mut lua = module
+            .remove("modules")
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        let sections = lua.as_object_mut().unwrap().remove("sections").unwrap();
+        module.insert("sections".into(), sections.clone());
+        let flat = Catalog::parse(&json.to_string()).unwrap();
+        assert!(flat.page("lua.api").is_some());
+
+        let mut three = json.clone();
+        let module = three["modules"][0].as_object_mut().unwrap();
+        module.remove("sections");
+        lua["modules"] = serde_json::json!([{
+            "id":"lua.scripting", "titles":{"zh-CN":"脚本","en":"Scripting"}, "sections":sections
+        }]);
+        module.insert("modules".into(), serde_json::json!([lua]));
+        let nested = Catalog::parse(&three.to_string()).unwrap();
+        assert_eq!(nested.modules[0].modules[0].modules[0].id, "lua.scripting");
+        assert_eq!(nested.pages().count(), 3);
+        let api = nested.page("lua.api").unwrap();
+        assert_eq!(
+            nested.link(api, true, "README.md"),
+            Some((Destination::page("lua.guide"), true))
+        );
+        let mut duplicate = three.clone();
+        duplicate["modules"][0]["modules"][0]["modules"][0]["id"] = "lua.api".into();
+        assert!(Catalog::parse(&duplicate.to_string()).is_none());
+        let mut empty = three;
+        empty["modules"][0]["modules"][0]["modules"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("sections");
+        assert!(Catalog::parse(&empty.to_string()).is_none());
+    }
+
     #[test]
     fn bilingual_help_catalog_registers_compile_time_sources() {
         let c = catalog().unwrap();
