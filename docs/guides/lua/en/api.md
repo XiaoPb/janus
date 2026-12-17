@@ -59,10 +59,10 @@ Compatibility functions `janus.send`, `janus.send_hex`, `janus.send_command`, `j
 
 | API | Contract |
 |---|---|
-| `janus.protocol.list([filter])`, `janus.protocol.current([dev])`, `janus.protocol.bind(dev, id[, opts])` | List available protocols, get the actual binding, or create a private parser. Binding does not change the device tab. |
+| `janus.protocol.list([filter])`, `janus.protocol.current([dev])`, `janus.protocol.bind(dev, id[, opts])` | List protocols, get the actual binding, or open a private parser. An explicit `bind(dev, "gh-uprotocol")` can activate the live GH3220 decoder only for a newly script-owned BLE connection with an approved read grant. It uses the original RX/TX and does not send commands, resubscribe, start recording, or save settings. The first switch drops unread Lua notifications from before the binding. Repeating it preserves the binding; an existing different protocol is not replaced. Borrowed and manually connected sessions retain their private parser behavior. |
 | `proto:schema()`, `proto:commands([filter])`, `proto:configure(opts)` | Inspect the schema, enumerate callable supported commands, and adjust a private parser. Use these results instead of assuming commands or fields across firmware versions. |
 | `proto:send(id[, args[, opts]])`, `proto:request(id[, args[, opts]])` | Send a supported command or wait for its protocol response. Routes, command IDs and arguments must pass host schema and run authorization. Use `request` if success depends on device acknowledgement. |
 | `proto:send_frame(frame[, opts])`, `proto:next_frame([opts])`, `dev:next_frame([opts])` | Write frames only where an encoder is available; read structured payloads and a Frame ID when provided by the actual protocol. The device method uses the existing binding. |
-| `proto:close()` | Release the script's protocol reference. |
+| `proto:close()` | Release the script's protocol reference. To end a script-owned BLE connection and its live binding, call `dev:close()` or let the run end. |
 
 The installed protocol-frame example shows how to inspect the current binding, wait for a frame, and report a bounded result. There are no `on_rx` or `on_stop` callbacks or direct plotting calls.
