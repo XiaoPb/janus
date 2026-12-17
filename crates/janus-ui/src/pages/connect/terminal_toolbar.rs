@@ -19,6 +19,7 @@ fn format_icon(hex: bool) -> IconId {
 
 pub(super) fn send_mode(
     s: &Session,
+    t: &Tokens,
     height: f32,
     en: bool,
     named: bool,
@@ -39,10 +40,12 @@ pub(super) fn send_mode(
         "文本"
     };
     let b = toolbar_icon_button(s, action, tooltip);
+    let glyph =
+        Icon::new(format_icon(s.send_hex)).text_color(rgb(toggle_ink(t, s.send_hex, false)));
     let b = if named {
-        named_contents(b, Icon::new(format_icon(s.send_hex)), caption)
+        named_contents(b, glyph, caption)
     } else {
-        compact_contents(b, Icon::new(format_icon(s.send_hex)))
+        compact_contents(b, glyph)
     };
     attach_terminal_action(b, s, action, false, cx)
         .h(px(height))
@@ -74,6 +77,30 @@ fn row() -> Div {
         .items_center()
         .gap_x(px(space::SM))
         .flex_shrink_0()
+}
+
+fn ansi_label(en: bool) -> &'static str {
+    if en {
+        "ANSI/VT100 Escape Sequence Support"
+    } else {
+        "ANSI/VT100 转义序列支持"
+    }
+}
+
+fn ansi_help(en: bool) -> &'static str {
+    if en {
+        "ANSI/VT100 Escape Sequence Support (SGR colors only)"
+    } else {
+        "ANSI/VT100 转义序列支持（仅 SGR 颜色）"
+    }
+}
+
+fn toggle_ink(t: &Tokens, active: bool, disabled: bool) -> u32 {
+    match (active, disabled) {
+        (_, true) => t.ink_muted,
+        (true, false) => t.accent,
+        (false, false) => t.ink,
+    }
 }
 
 fn toolbar_icon_button(s: &Session, action: Action, label: &str) -> Button {
@@ -122,11 +149,10 @@ fn icon(
     s: &Session,
     action: Action,
     label: &str,
-    glyph: IconId,
+    glyph: Icon,
     disabled: bool,
     cx: &mut Cx<'_>,
 ) -> Button {
-    let glyph = Icon::new(glyph);
     let b = toolbar_icon_button(s, action, label);
     attach_terminal_action(compact_contents(b, glyph), s, action, disabled, cx)
 }
@@ -228,7 +254,24 @@ fn controls(
 ) -> Controls {
     let probe = ui.toolbar_probe.as_ref();
     let l = |zh, english| if en { english } else { zh };
-    let b = |action, label, glyph, disabled, cx: &mut Cx<'_>| {
+    let b = |action, label, glyph, disabled: bool, cx: &mut Cx<'_>| {
+        let active = match action {
+            Action::Pause => s.paused.is_some(),
+            Action::Find => f.tools.finding,
+            Action::Display(_) => s.display_hex,
+            Action::Stamp => s.stamp,
+            Action::Scope => s.rx_only,
+            Action::Wrap => s.wrap,
+            Action::Follow => s.scroll,
+            _ => false,
+        };
+        let glyph = Icon::new(glyph);
+        // Recording and disconnect have their own success/danger styles.
+        let glyph = if !disabled && matches!(action, Action::Recorder | Action::Connection) {
+            glyph
+        } else {
+            glyph.text_color(rgb(toggle_ink(t, active, disabled)))
+        };
         if !named {
             return icon(s, action, label, glyph, disabled, cx);
         }
@@ -251,7 +294,8 @@ fn controls(
             Action::Recorder => l("记录", "Record"),
             _ => label,
         };
-        sidebar_action(s, action, label, caption, glyph, disabled, cx)
+        let b = named_contents(toolbar_icon_button(s, action, label), glyph, caption);
+        attach_terminal_action(b, s, action, disabled, cx)
     };
     let paused = s.paused.is_some();
     let searching = f.tools.finding;
@@ -385,15 +429,10 @@ fn controls(
     } else {
         timestamp
     };
-    let ansi_ink = if s.display_hex {
-        t.ink_muted
-    } else if s.ansi {
-        t.accent
-    } else {
-        t.ink
-    };
-    let ansi_label = l("ANSI 颜色", "ANSI colors");
-    let ansi = toolbar_icon_button(s, Action::Ansi, ansi_label);
+    let ansi_ink = toggle_ink(t, s.ansi, s.display_hex);
+    // The renderer handles SGR color sequences, not full terminal emulation.
+    let ansi_label = ansi_label(en);
+    let ansi = toolbar_icon_button(s, Action::Ansi, ansi_help(en));
     let glyph = Icon::new(IconId::Palette).text_color(rgb(ansi_ink));
     let ansi = if named {
         named_contents(ansi, glyph, ansi_label)
@@ -711,6 +750,33 @@ pub(super) fn sidebar_groups(
     SidebarGroups {
         connection: col().w_full().child(connection),
         receive,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn terminal_glyphs_resolve_semantic_theme_states() {
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        let t = Tokens::for_theme(mode);
+        assert_eq!(toggle_ink(&t, false, false), t.ink);
+        assert_eq!(toggle_ink(&t, true, false), t.accent);
+        assert_eq!(toggle_ink(&t, false, true), t.ink_muted);
+        assert_eq!(toggle_ink(&t, true, true), t.ink_muted);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ansi_label_is_exact_and_whitelisted() {
+    assert_eq!(ansi_label(false), "ANSI/VT100 转义序列支持");
+    assert_eq!(ansi_label(true), "ANSI/VT100 Escape Sequence Support");
+    for label in [
+        ansi_label(false),
+        ansi_label(true),
+        ansi_help(false),
+        ansi_help(true),
+    ] {
+        assert!(include_str!("../../../../../docs/specs/ui-copy-whitelist.md").contains(label));
     }
 }
 

@@ -180,8 +180,12 @@ impl ActionGrid {
         };
         Self { grid, per_row }
     }
+    pub(super) fn item_width(self) -> f32 {
+        self.grid.span(12 / self.per_row)
+    }
+
     pub(super) fn render(self, items: impl IntoIterator<Item = AnyElement>) -> Div {
-        let item_width = self.grid.span(12 / self.per_row);
+        let item_width = self.item_width();
         let mut grid = col().gap(px(space::XS)).w_full().min_w_0();
         let mut items = items.into_iter().peekable();
         while items.peek().is_some() {
@@ -624,7 +628,7 @@ mod tests {
         ] {
             let grid = ActionGrid::new(width, en);
             assert_eq!(grid.per_row, expected);
-            let span = grid.grid.span(12 / expected);
+            let span = grid.item_width();
             let rendered = span * expected as f32 + grid.grid.gutter() * (expected - 1) as f32;
             assert!((rendered - grid.grid.width()).abs() < 0.01);
         }
