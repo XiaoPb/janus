@@ -439,8 +439,9 @@ impl Render for HelpView {
         let mut headings = div()
             .id("help-headings")
             .flex()
-            .gap(px(space::XS))
-            .overflow_x_scroll();
+            .flex_wrap()
+            .flex_shrink_0()
+            .gap(px(space::XS));
         for anchor in &page.anchors {
             let target = Destination {
                 page: current.clone(),
