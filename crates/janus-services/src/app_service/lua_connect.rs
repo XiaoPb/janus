@@ -225,6 +225,71 @@ impl AppService {
             })
     }
 
+    #[cfg(feature = "ble-native")]
+    fn lua_ble_routes_owned(&self, key: SessionKey, tx: &Route, rx: &Route) -> bool {
+        self.lua_leases.owned.get(&key).is_some_and(Lease::active)
+            && self.session_key(key.session_id) == Some(key)
+            && self.devices.ble_session(key).is_some()
+            && self.live_session(key).is_some_and(|session| {
+                session.state == TransportState::Open
+                    && &session.capabilities.tx == tx
+                    && &session.capabilities.rx == rx
+            })
+    }
+
+    /// A script connection starts RAW. Explicitly bind its live decoder on
+    /// its original, authorized routes only; never reinitialize a binding.
+    #[cfg(feature = "ble-native")]
+    pub(crate) fn bind_lua_ble_gh3220(
+        &mut self,
+        key: SessionKey,
+        previous: Option<crate::StreamBinding>,
+        tx: &Route,
+        rx: Option<&Route>,
+    ) -> Result<(crate::StreamBinding, Option<Instant>), String> {
+        let rx = rx.ok_or("route_mismatch")?;
+        if !self.lua_ble_routes_owned(key, tx, rx) {
+            return Err("permission_denied".into());
+        }
+        if !self.automation_ready(key) {
+            return Err("busy".into());
+        }
+        let b = previous
+            .filter(|b| b.device_id == key.session_id && b.transport == TransportType::BleNative)
+            .filter(|b| self.stream_binding(key.session_id).ok() == Some(*b))
+            .ok_or("not_bound")?;
+        let [receive, send] = self.protocol_ble_paths(b).ok_or("route_mismatch")?;
+        if *tx != send.into() || *rx != receive.into() {
+            return Err("route_mismatch".into());
+        }
+        if b.protocol.id == "gh-uprotocol" {
+            return Ok((b, None));
+        }
+        if b.protocol.id != "raw" {
+            return Err("binding_conflict".into());
+        }
+        let next = self
+            .bind_ble_protocol(
+                b,
+                [receive, send],
+                crate::ProtocolConfig {
+                    id: "gh-uprotocol".into(),
+                    version: 1,
+                    line: None,
+                },
+                None,
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        // Same cutoff as L2 so an undelivered L0 notification belongs to
+        // both new decoders or to neither. No other event is processed here.
+        let boundary = self
+            .checked_stream(next)
+            .map_err(|e| e.to_string())?
+            .boundary;
+        Ok((next, Some(boundary)))
+    }
+
     /// Resolve the immutable endpoint only for an exact live Lua-owned UART.
     pub(crate) fn lua_serial_port(&self, key: SessionKey) -> Option<&str> {
         let lease = self.lua_leases.owned.get(&key)?;
@@ -429,6 +494,27 @@ impl LuaConnections {
             return Err(INVALID);
         }
         app.grant_lua_serial_config(key, host)
+    }
+
+    /// Allow this exact worker bridge to bind its run-owned BLE session's
+    /// GH3220 protocol. Does not change connection parameters or read/write grants.
+    #[cfg(feature = "ble-native")]
+    pub fn authorize_ble_protocol(
+        &self,
+        app: &mut AppService,
+        alias: &str,
+        host: &crate::automation::ExternalHost,
+    ) -> Outcome<()> {
+        let (tx, rx) = self.routes(app, alias)?;
+        let State::Live(key) = self.grants.get(alias).ok_or(INVALID)?.state else {
+            return Err(UNAVAILABLE);
+        };
+        if self.transport(alias) != Some(TransportType::BleNative)
+            || !app.lua_ble_routes_owned(key, &tx, &rx)
+        {
+            return Err("permission_denied");
+        }
+        app.grant_lua_ble_protocol(key, &tx, &rx, host)
     }
 
     /// Approve a read only on the actually readable RX characteristic of a
@@ -916,6 +1002,7 @@ mod tests {
         #[derive(Clone)]
         struct Fixture {
             subscribed: flume::Sender<Path>,
+            notifications: Option<flume::Receiver<Vec<u8>>>,
             close_gate: Option<(flume::Sender<()>, flume::Receiver<()>)>,
             #[cfg(windows)]
             read_gate: Option<(flume::Sender<Path>, flume::Receiver<()>)>,
@@ -945,7 +1032,17 @@ mod tests {
             }
             async fn subscribe(&self, rx: Path) -> Res<impl Stream<Item = Res<Vec<u8>>> + '_> {
                 self.subscribed.send(rx).unwrap();
-                Ok(stream::pending())
+                Ok(stream::unfold(
+                    self.notifications.clone(),
+                    |rx| async move {
+                        let packet = if let Some(rx) = &rx {
+                            rx.recv_async().await.ok()?
+                        } else {
+                            std::future::pending().await
+                        };
+                        Some((Ok(packet), rx))
+                    },
+                ))
             }
             async fn write(&self, _: Path, _: &[u8], _: bool) -> Res<()> {
                 panic!("unsolicited write")
@@ -978,6 +1075,7 @@ mod tests {
                 LuaProfile::ble(
                     Fixture {
                         subscribed: tx,
+                        notifications: None,
                         close_gate: None,
                         #[cfg(windows)]
                         read_gate: None,
@@ -1001,6 +1099,235 @@ mod tests {
             closed(&mut app, key);
         }
 
+        fn with_worker<T: Send>(
+            app: &mut AppService,
+            host: &mut crate::automation::ExternalHost,
+            call: impl FnOnce(&mut crate::automation::ExternalHost) -> T + Send,
+        ) -> T {
+            let (reply, result) = flume::bounded(1);
+            let cancel = host.cancellation();
+            thread::scope(|scope| {
+                scope.spawn(move || {
+                    let _ = reply.send(call(host));
+                });
+                let until = Instant::now() + Duration::from_secs(2);
+                loop {
+                    if let Ok(answer) = result.try_recv() {
+                        return answer;
+                    }
+                    if Instant::now() >= until {
+                        cancel.store(true, Ordering::Release);
+                        panic!("protocol callback stalled");
+                    }
+                    app.pump();
+                    app.automation_tick_non_timers(Instant::now());
+                    thread::sleep(Duration::from_millis(1));
+                }
+            })
+        }
+
+        fn protocol_call(
+            app: &mut AppService,
+            host: &mut crate::automation::ExternalHost,
+            op: &str,
+            params: serde_json::Value,
+        ) -> Result<serde_json::Value, String> {
+            with_worker(app, host, |host| host.protocol(op, params))
+        }
+
+        fn observe_rx(app: &mut AppService, key: SessionKey, count: u64) {
+            let until = Instant::now() + Duration::from_secs(2);
+            while app.live_session(key).unwrap().rx_bytes < count {
+                assert!(Instant::now() < until, "BLE fixture RX stalled");
+                app.pump();
+                thread::sleep(Duration::from_millis(1));
+            }
+            app.pump();
+        }
+
+        fn owned_ble_fixture(
+            app: &mut AppService,
+        ) -> (LuaConnections, SessionKey, flume::Sender<Vec<u8>>) {
+            let (subscribed, sub) = flume::bounded(1);
+            let (feed, notifications) = flume::bounded(2);
+            let mut run = roster(
+                LuaProfile::ble(
+                    Fixture {
+                        subscribed,
+                        notifications: Some(notifications),
+                        close_gate: None,
+                        #[cfg(windows)]
+                        read_gate: None,
+                    },
+                    BleConfig {
+                        id: 3,
+                        rx: RX,
+                        tx: TX,
+                        without_response: false,
+                    },
+                )
+                .unwrap(),
+            );
+            run.begin(app, "aux").unwrap();
+            let key = opened(&mut run, app);
+            assert_eq!(sub.try_recv(), Ok(RX));
+            (run, key, feed)
+        }
+
+        #[test]
+        fn lua_owned_ble_explicit_gh3220_bind_reaches_the_live_session_without_writing() {
+            use serde_json::json;
+
+            let mut app = AppService::new();
+            let (mut run, key, feed) = owned_ble_fixture(&mut app);
+            let raw = app.stream_binding(key.session_id).unwrap();
+            assert_eq!(raw.protocol.id, "raw");
+            let (tx, rx) = run.routes(&app, "aux").unwrap();
+            let mut send = SendRequest::bytes(Vec::new());
+            send.route = tx.clone();
+            let mut host = app
+                .automation_external_batch(vec![(key, send, rx.clone())], Instant::now())
+                .unwrap()
+                .remove(0);
+
+            let gh = json!({"protocol_id":"gh-uprotocol"});
+            // L2 checks active lease and unchanged generation and both
+            // frozen routes, independently of what the worker requests.
+            assert_eq!(
+                app.bind_lua_ble_gh3220(key, Some(raw), &tx, Some(&OTHER.into())),
+                Err("permission_denied".into())
+            );
+            assert_eq!(
+                app.bind_lua_ble_gh3220(
+                    SessionKey {
+                        epoch: key.epoch + 1,
+                        ..key
+                    },
+                    Some(raw),
+                    &tx,
+                    Some(&rx),
+                ),
+                Err("permission_denied".into())
+            );
+
+            let exclusive = app.devices.ble_session(key).unwrap().lease_gatt().unwrap();
+            assert_eq!(
+                app.bind_lua_ble_gh3220(key, Some(raw), &tx, Some(&rx)),
+                Err("busy".into())
+            );
+            drop(exclusive);
+
+            assert!(host.protocol("bind", gh.clone()).is_ok());
+            assert_eq!(app.stream_binding(key.session_id).unwrap(), raw);
+            assert!(
+                run.authorize_ble_protocol(&mut app, "wrong", &host)
+                    .is_err()
+            );
+            run.authorize_ble_protocol(&mut app, "aux", &host).unwrap();
+            assert!(
+                host.protocol("bind", json!({"protocol_id":"plain-text"}))
+                    .is_ok()
+            );
+            assert_eq!(app.stream_binding(key.session_id).unwrap(), raw);
+
+            // A complete old notification and an incomplete GH prefix are
+            // already queued at the raw side of the transition.
+            feed.send(vec![3, 2, 1]).unwrap();
+            feed.send(vec![0xaa, 0x11]).unwrap();
+            observe_rx(&mut app, key, 5);
+            let first = protocol_call(&mut app, &mut host, "bind", gh.clone()).unwrap();
+            let bound = app.stream_binding(key.session_id).unwrap();
+            assert_eq!(bound.protocol.id, "gh-uprotocol");
+            assert_eq!(bound.generation, raw.generation + 1);
+            assert_eq!(app.protocol_ble_paths(bound), Some([RX, TX]));
+            assert_eq!(app.live_session(key).unwrap().tx_bytes, 0);
+            assert!(
+                with_worker(&mut app, &mut host, |host| host.next_notification(0))
+                    .unwrap()
+                    .is_none()
+            );
+            feed.send(vec![0x19, 0x01, 0x01, 0xec]).unwrap();
+            observe_rx(&mut app, key, 9);
+
+            let second = protocol_call(&mut app, &mut host, "bind", gh).unwrap();
+            assert_ne!(first["handle"], second["handle"]);
+            assert_eq!(app.stream_binding(key.session_id).unwrap(), bound);
+            assert_eq!(
+                protocol_call(&mut app, &mut host, "current", json!({})).unwrap()["protocol_id"],
+                "gh-uprotocol",
+            );
+            // An idempotent bind must not flush a notification that belongs
+            // to the already active generation; the stale prefix is gone.
+            let retained = with_worker(&mut app, &mut host, |host| host.next_notification(100))
+                .unwrap()
+                .unwrap();
+            assert_eq!(retained.payload.as_ref(), [0x19, 0x01, 0x01, 0xec]);
+            assert_eq!(app.live_session(key).unwrap().tx_bytes, 0);
+            assert!(app.protocol_csv_status(bound).is_none());
+            run.shutdown(&mut app);
+            assert!(run.authorize_ble_protocol(&mut app, "aux", &host).is_err());
+            closed(&mut app, key);
+        }
+
+        #[test]
+        fn abandoned_lua_live_bind_and_wrong_owner_leave_binding_alone() {
+            let mut app = AppService::new();
+            let (mut run, key, _feed) = owned_ble_fixture(&mut app);
+            let (mut foreign, other, _other_feed) = owned_ble_fixture(&mut app);
+            let (tx, rx) = run.routes(&app, "aux").unwrap();
+
+            let command = crate::ProtocolConfig {
+                id: "gh-rpc".into(),
+                version: 1,
+                line: None,
+            };
+            let previous = app.stream_binding(other.session_id).unwrap();
+            let other_binding = app
+                .bind_ble_protocol(previous, [RX, TX], command, None, None)
+                .unwrap();
+            assert_eq!(
+                app.bind_lua_ble_gh3220(other, Some(other_binding), &tx, Some(&rx)),
+                Err("binding_conflict".into())
+            );
+            let mut send = SendRequest::bytes(Vec::new());
+            send.route = tx;
+            let mut hosts = app
+                .automation_external_batch(
+                    vec![(key, send.clone(), rx.clone()), (other, send, rx)],
+                    Instant::now(),
+                )
+                .unwrap();
+            let wrong = hosts.pop().unwrap();
+            let mut host = hosts.pop().unwrap();
+            assert!(run.authorize_ble_protocol(&mut app, "aux", &wrong).is_err());
+            assert!(
+                foreign
+                    .authorize_ble_protocol(&mut app, "aux", &host)
+                    .is_err()
+            );
+            run.authorize_ble_protocol(&mut app, "aux", &host).unwrap();
+
+            let raw = app.stream_binding(key.session_id).unwrap();
+            // The worker queues its call but the deadline has already passed.
+            // No L2 tick occurs between enqueue and reply receiver drop.
+            host.set_deadline(Instant::now());
+            assert_eq!(
+                host.protocol("bind", serde_json::json!({"protocol_id":"gh-uprotocol"})),
+                Err("script timeout".into())
+            );
+            for _ in 0..3 {
+                app.pump();
+                app.automation_tick_non_timers(Instant::now());
+            }
+            assert_eq!(app.stream_binding(key.session_id).unwrap(), raw);
+            assert_eq!(app.stream_binding(other.session_id).unwrap(), other_binding);
+            assert_eq!(app.live_session(key).unwrap().tx_bytes, 0);
+            run.shutdown(&mut app);
+            foreign.shutdown(&mut app);
+            closed(&mut app, key);
+            closed(&mut app, other);
+        }
+
         #[test]
         fn closing_pending_guarded_gatt_keeps_reservation_through_driver_shutdown() {
             let (subscribed, sub) = flume::bounded(1);
@@ -1011,6 +1338,7 @@ mod tests {
                 LuaProfile::ble(
                     Fixture {
                         subscribed,
+                        notifications: None,
                         close_gate: Some((closing, wait)),
                         #[cfg(windows)]
                         read_gate: None,
@@ -1067,6 +1395,7 @@ mod tests {
                 LuaProfile::ble(
                     Fixture {
                         subscribed,
+                        notifications: None,
                         close_gate: None,
                         read_gate: Some((started, wait)),
                     },

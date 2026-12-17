@@ -300,6 +300,8 @@ commands! {
 // The worker can name capabilities but never supply wire bytes, route, session,
 // profile revision or correlation IDs. This object stays inside the service process.
 pub(crate) enum Operation {
+    #[cfg(feature = "ble-native")]
+    BindGh3220,
     Current,
     Frame {
         after: u64,
@@ -356,6 +358,10 @@ impl Invocation {
             return Err("route_mismatch".into());
         }
         match &self.op {
+            // Only Bridge can resolve this operation using its live lease
+            // and the run's mutable generation.
+            #[cfg(feature = "ble-native")]
+            Operation::BindGh3220 => Err("permission_denied".into()),
             Operation::Current => {
                 let cursor = service
                     .protocol_summary(b)
@@ -457,6 +463,20 @@ enum Handle {
 }
 
 impl State {
+    fn activate(&mut self, serial: u64, handle: Handle, live_rotation: Option<bool>) {
+        self.serial = serial;
+        if live_rotation == Some(true) {
+            self.current = None;
+            self.current_cursor = None;
+        }
+        if live_rotation != Some(false)
+            || !matches!((&self.active, &handle),
+                (Some(Handle::Private((prior, _))), Handle::Private((new, _))) if prior == new)
+        {
+            self.active = Some(handle);
+        }
+    }
+
     pub(crate) fn clear_mqtt_rx(&mut self) {
         // A private decoder can contain a partial frame and completed frames
         // not yet delivered to Lua. Retain its validated configuration and
@@ -530,12 +550,25 @@ impl ExternalHost {
                     .id;
                     (id, Handle::Private((id, local(id, opts)?)))
                 };
-                self.protocol_state.serial = self
+                let serial = self
                     .protocol_state
                     .serial
                     .checked_add(1)
                     .ok_or("handle_exhausted")?;
-                self.protocol_state.active = Some(handle);
+                #[cfg(feature = "ble-native")]
+                let live_rotation =
+                    if op == "bind" && id == "gh-uprotocol" && self.may_bind_live_ble_protocol() {
+                        Some(
+                            self.invoke_protocol(Operation::BindGh3220)?
+                                .as_bool()
+                                .ok_or("invalid_host_response")?,
+                        )
+                    } else {
+                        None
+                    };
+                #[cfg(not(feature = "ble-native"))]
+                let live_rotation = None;
+                self.protocol_state.activate(serial, handle, live_rotation);
                 return Ok(json!({"handle":self.protocol_state.serial,"protocol_id":id}));
             }
             _ => {}
@@ -650,6 +683,36 @@ mod tests {
         net::TcpListener,
         thread,
     };
+
+    #[test]
+    fn repeated_live_bind_keeps_pending_frames_but_rotating_binding_does_not() {
+        let new = || Handle::Private(("gh-uprotocol", local("gh-uprotocol", &json!({})).unwrap()));
+        let mut state = State::default();
+        state.activate(1, new(), Some(true));
+        state
+            .stream(false)
+            .unwrap()
+            .1
+            .queue
+            .push_back(json!({"frame_id": 4}));
+        state.current_cursor = Some(11);
+        state.activate(2, new(), Some(false));
+        assert_eq!(state.serial, 2);
+        assert_eq!(state.current_cursor, Some(11));
+        assert_eq!(
+            state.stream(false).unwrap().1.next(None).unwrap(),
+            Some(json!({"frame_id": 4}))
+        );
+        state
+            .stream(false)
+            .unwrap()
+            .1
+            .queue
+            .push_back(json!({"frame_id": 5}));
+        state.activate(3, new(), Some(true));
+        assert_eq!(state.current_cursor, None);
+        assert!(state.stream(false).unwrap().1.next(None).unwrap().is_none());
+    }
 
     #[test]
     fn declared_commands_reference_real_executable_capabilities() {

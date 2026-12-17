@@ -682,6 +682,28 @@ impl AppService {
         bridge.grant_serial_config(host)
     }
 
+    #[cfg(feature = "ble-native")]
+    pub(crate) fn grant_lua_ble_protocol(
+        &self,
+        key: SessionKey,
+        tx: &Route,
+        rx: &Route,
+        host: &ExternalHost,
+    ) -> Result<(), &'static str> {
+        let run = self
+            .automation
+            .runs
+            .get(&key)
+            .filter(|r| {
+                r.snap.state == Running && &r.request.route == tx && r.rx.as_ref() == Some(rx)
+            })
+            .ok_or("permission_denied")?;
+        let Plan::External(bridge) = &run.plan else {
+            return Err("permission_denied");
+        };
+        bridge.grant_ble_protocol(host)
+    }
+
     #[cfg(all(windows, feature = "ble-native"))]
     pub(crate) fn grant_lua_ble_read(
         &mut self,
@@ -884,7 +906,7 @@ impl AppService {
                     && let Plan::External(b) = &mut r.plan
                 {
                     let progress = b
-                        .poll_protocol(self, r.binding, &r.request.route, r.rx.as_ref())
+                        .poll_protocol(self, *key, &mut r.binding, &r.request.route, r.rx.as_ref())
                         .and_then(|()| b.poll_serial(self, *key))
                         .and_then(|()| b.poll_mqtt(self, *key, now));
                     #[cfg(all(windows, feature = "ble-native"))]

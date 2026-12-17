@@ -711,6 +711,17 @@ pub(super) fn start(
                                     }
                                 };
                                 let mut host = hosts.remove(0);
+                                if grant.read
+                                    && matches!(grant.candidate, Candidate::Ble(..))
+                                    && let Err(error) = connections.authorize_ble_protocol(
+                                        &mut app.service,
+                                        &alias,
+                                        &host,
+                                    )
+                                {
+                                    let _ = connections.close(&mut app.service, &alias);
+                                    return Err(error.into());
+                                }
                                 #[cfg(windows)]
                                 if grant.read
                                     && matches!(grant.candidate, Candidate::Ble(..))

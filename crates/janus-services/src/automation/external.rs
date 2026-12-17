@@ -27,6 +27,8 @@ type PacketReply = Sender<Result<Option<Packet>, &'static str>>;
 
 pub struct ExternalHost {
     pub(crate) protocol_state: State,
+    #[cfg(feature = "ble-native")]
+    ble_protocol_grant: Arc<AtomicBool>,
     serial_grant: Arc<AtomicBool>,
     deadline: Arc<std::sync::OnceLock<Instant>>,
     requests: Sender<Request>,
@@ -40,6 +42,8 @@ pub struct ExternalHost {
 }
 pub(super) struct Bridge {
     pub(super) protocol: Option<Invocation>,
+    #[cfg(feature = "ble-native")]
+    ble_protocol_grant: Arc<AtomicBool>,
     serial_grant: Arc<AtomicBool>,
     serial: Option<SerialCall>,
     mqtt: Option<MqttControl>,
@@ -97,6 +101,10 @@ impl ExternalHost {
             }
         }
         Err("cancelled".into())
+    }
+    #[cfg(feature = "ble-native")]
+    pub(crate) fn may_bind_live_ble_protocol(&self) -> bool {
+        self.ble_protocol_grant.load(Ordering::Acquire)
     }
     pub(crate) fn invoke_protocol(&mut self, op: Operation) -> Result<Value, String> {
         let (tx, rx) = flume::bounded(1);
@@ -310,6 +318,8 @@ impl Bridge {
         #[cfg(all(windows, feature = "ble-native"))]
         let ble_read_path = Arc::new(std::sync::OnceLock::new());
         let serial_grant = Arc::new(AtomicBool::new(false));
+        #[cfg(feature = "ble-native")]
+        let ble_protocol_grant = Arc::new(AtomicBool::new(false));
         let deadline = Arc::new(std::sync::OnceLock::new());
         let cancel = Arc::new(AtomicBool::new(false));
         (
@@ -318,6 +328,8 @@ impl Bridge {
                 requests: rx,
                 cancel: cancel.clone(),
                 protocol: None,
+                #[cfg(feature = "ble-native")]
+                ble_protocol_grant: ble_protocol_grant.clone(),
                 serial_grant: serial_grant.clone(),
                 serial: None,
                 mqtt: None,
@@ -335,6 +347,8 @@ impl Bridge {
             ExternalHost {
                 deadline,
                 protocol_state: State::default(),
+                #[cfg(feature = "ble-native")]
+                ble_protocol_grant,
                 serial_grant,
                 requests: tx,
                 cancel,
@@ -426,10 +440,21 @@ impl Bridge {
                     })
             })
     }
+    #[cfg(feature = "ble-native")]
+    pub(super) fn grant_ble_protocol(&self, host: &ExternalHost) -> Result<(), &'static str> {
+        if !Arc::ptr_eq(&self.ble_protocol_grant, &host.ble_protocol_grant) || self.check().is_err()
+        {
+            return Err("permission_denied");
+        }
+        self.ble_protocol_grant.store(true, Ordering::Release);
+        Ok(())
+    }
+
     pub(super) fn poll_protocol(
         &mut self,
         service: &mut AppService,
-        b: Option<crate::StreamBinding>,
+        _key: SessionKey,
+        binding: &mut Option<crate::StreamBinding>,
         tx: &Route,
         rx: Option<&Route>,
     ) -> Result<(), String> {
@@ -447,6 +472,30 @@ impl Bridge {
                 call.cancel(service);
                 return Err("cancelled".into());
             }
+            #[cfg(feature = "ble-native")]
+            if matches!(call.op, Operation::BindGh3220) {
+                let answer = (|| {
+                    self.check()?;
+                    if call.tx.is_disconnected() || !self.ble_protocol_grant.load(Ordering::Acquire)
+                    {
+                        return Err("permission_denied".into());
+                    }
+                    let (next, cutoff) = service.bind_lua_ble_gh3220(_key, *binding, tx, rx)?;
+                    if let Some(cutoff) = cutoff {
+                        self.bytes.clear();
+                        // The service just validated that RX is the original
+                        // exact GATT path. Use its cutoff, not a later clock.
+                        self.packets =
+                            rx.and_then(|r| PacketQueue::new(_key, r.clone(), cutoff).ok());
+                        // Only a verified replacement on this exact run changes the
+                        // generation used by the next automation tick.
+                        *binding = Some(next);
+                    }
+                    Ok(Value::Bool(cutoff.is_some()))
+                })();
+                let _ = call.tx.try_send(answer);
+                return Ok(());
+            }
             // Reading the already configured parser consumes RX rather than
             // retaining a second copy of the same stream in the raw FIFO.
             if matches!(call.op, Operation::Frame { .. }) {
@@ -455,7 +504,7 @@ impl Bridge {
                     let _ = packets.read_bytes(WINDOW);
                 }
             }
-            match call.poll(service, b, tx, rx) {
+            match call.poll(service, *binding, tx, rx) {
                 Ok(None) => self.protocol = Some(call),
                 Ok(Some(value)) => {
                     if let Operation::Wait {
