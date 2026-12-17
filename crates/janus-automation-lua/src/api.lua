@@ -216,6 +216,30 @@ local function wrap(g,index,alias,owned_peer)
         if not g.read then return nil,"permission_denied" end
         return call(g.id,"ble_services",{})
     end
+    function dev:read_char(path,opts)
+        if d.closed then return nil,"closed" end
+        if g.transport~="ble" then return nil,"unsupported" end
+        if not alias or not g.read then return nil,"permission_denied" end
+        if opts==nil then opts={} end
+        if type(opts)~="table" or type(path)~="table" or
+           not uuid(path.service_uuid) or not uuid(path.characteristic_uuid) then
+            return nil,"invalid_argument"
+        end
+        for k in pairs(opts) do
+            if k~="timeout_ms" then return nil,"invalid_argument" end
+        end
+        for k in pairs(path) do
+            if k~="service_uuid" and k~="characteristic_uuid" then return nil,"invalid_argument" end
+        end
+        local timeout=opts.timeout_ms
+        if timeout==nil then timeout=1000 end
+        if math.type(timeout)~="integer" or timeout<1 or timeout>600000 then
+            return nil,"invalid_argument"
+        end
+        local value,why=call(g.id,"ble_read",{path=path,opts={timeout_ms=timeout}})
+        if not value then return nil,why end
+        return from_hex(value.value_hex)
+    end
     function dev:write_char(path,bytes,opts)
         if d.closed then return nil,"closed" end
         if g.transport~="ble" then return nil,"unsupported" end

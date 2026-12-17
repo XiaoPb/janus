@@ -1142,3 +1142,122 @@ assert(peer:close())
     .unwrap();
     assert_eq!(host.calls, ["mqtt_unsubscribe", "mqtt_subscribe"]);
 }
+
+#[test]
+fn active_ble_read_requires_owned_rx_and_preserves_binary_bytes() {
+    const SERVICE: &str = "0000180f00001000800000805f9b34fb";
+    const RX: &str = "00002a19-0000-1000-8000-00805f9b34fb";
+    const OTHER: &str = "00002a1a00001000800000805f9b34fb";
+    #[derive(Default)]
+    struct BleReadHost {
+        authorized: usize,
+        denied_routes: usize,
+        closed: Vec<String>,
+    }
+    impl Host for BleReadHost {
+        fn set_deadline(&mut self, _: Instant) {}
+        fn send(&mut self, _: &[u8]) -> Result<u64, String> {
+            panic!("active read must never send")
+        }
+        fn read(&mut self, _: usize, _: u64) -> Result<Vec<u8>, String> {
+            panic!("active read must never consume passive RX")
+        }
+        fn connect(&mut self, alias: &str, _: u64) -> Result<Device, String> {
+            assert!(["ble:owned", "ble:no_read", "ble:unsupported"].contains(&alias));
+            Ok(Device {
+                id: alias.into(),
+                name: alias.into(),
+                transport: "ble".into(),
+                read: alias != "ble:no_read",
+                write: false,
+            })
+        }
+        fn close_device(&mut self, id: &str) -> Result<(), String> {
+            self.closed.push(id.into());
+            Ok(())
+        }
+        fn transport(
+            &mut self,
+            id: &str,
+            op: &str,
+            params: serde_json::Value,
+        ) -> Result<serde_json::Value, String> {
+            use serde_json::json;
+            assert_eq!(op, "ble_read");
+            assert_eq!(params["path"]["service_uuid"], SERVICE);
+            if id == "ble:unsupported" {
+                return Err("unsupported".into());
+            }
+            assert_eq!(id, "ble:owned");
+            match params["path"]["characteristic_uuid"].as_str().unwrap() {
+                OTHER => {
+                    self.denied_routes += 1;
+                    return Err("permission_denied".into());
+                }
+                RX => {}
+                _ => panic!("wrong route reached host"),
+            }
+            self.authorized += 1;
+            match params["opts"]["timeout_ms"].as_u64().unwrap() {
+                1000 => Ok(json!({"value_hex":"00FFFEC381"})),
+                100 => Ok(json!({"value_hex":""})),
+                50 => Ok(json!({"value_hex":"0X"})),
+                _ => panic!("invalid timeout or options reached host"),
+            }
+        }
+    }
+    let options = Options {
+        transport: "ble".into(),
+        read: true,
+        connect_aliases: ["ble:owned", "ble:no_read", "ble:unsupported"]
+            .map(String::from)
+            .to_vec(),
+        ..Options::default()
+    };
+    let mut host = BleReadHost::default();
+    run(
+        Path::new(env!("CARGO_BIN_EXE_janus-automation-lua")),
+        r#"
+local path = {
+    service_uuid="0000180f00001000800000805f9b34fb",
+    characteristic_uuid="00002a19-0000-1000-8000-00805f9b34fb"
+}
+local value, why=janus.device.current():read_char(path)
+assert(not value and why=="permission_denied")
+local no_read=assert(janus.ble.connect("ble:no_read"))
+local _, denied=no_read:read_char(path)
+assert(denied=="permission_denied")
+local ble=assert(janus.ble.connect("ble:owned"))
+assert(ble:set_encoding("GBK"))
+assert(ble:read_char(path)==string.char(0,255,254,195,129))
+assert(ble:read_char(path,{timeout_ms=100})=="")
+local _, malformed=ble:read_char(path,{timeout_ms=50})
+assert(malformed=="invalid_response")
+for _,invalid in ipairs({{timeout_ms=0},{timeout_ms=1.5},{timeout_ms="100"},{timeout_ms=600001},{retry=true}}) do
+    local _,bad=ble:read_char(path,invalid)
+    assert(bad=="invalid_argument")
+end
+local _, wrong_path=ble:read_char({service_uuid=path.service_uuid,characteristic_uuid="invalid-uuid"})
+assert(wrong_path=="invalid_argument")
+local _, missing_path=ble:read_char()
+assert(missing_path=="invalid_argument")
+local _, denied_route=ble:read_char({
+    service_uuid=path.service_uuid,characteristic_uuid="00002a1a00001000800000805f9b34fb"
+})
+assert(denied_route=="permission_denied")
+local unsupported=assert(janus.ble.connect("ble:unsupported"))
+local _, platform=unsupported:read_char(path)
+assert(platform=="unsupported")
+assert(ble:close())
+local _,closed=ble:read_char(path)
+assert(closed=="closed")
+"#,
+        &options,
+        &AtomicBool::new(false),
+        &mut host,
+    )
+    .unwrap();
+    assert_eq!(host.authorized, 3);
+    assert_eq!(host.denied_routes, 1);
+    assert_eq!(host.closed, ["ble:owned", "ble:unsupported", "ble:no_read"]);
+}

@@ -363,6 +363,81 @@ fn valid_serial_config(params: &Value) -> bool {
             Some("none" | "odd" | "even")
         )
 }
+fn ble_read_timeout(params: &Value) -> Result<u64, String> {
+    fn full_uuid(value: &Value) -> bool {
+        let Some(value) = value.as_str() else {
+            return false;
+        };
+        match value.len() {
+            32 => value.bytes().all(|b| b.is_ascii_hexdigit()),
+            36 => value.bytes().enumerate().all(|(i, b)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_hexdigit()
+                }
+            }),
+            _ => false,
+        }
+    }
+
+    let invalid = || "invalid_argument".to_owned();
+    let params = params
+        .as_object()
+        .filter(|p| p.len() == 2)
+        .ok_or_else(invalid)?;
+    let path = params
+        .get("path")
+        .and_then(Value::as_object)
+        .filter(|p| p.len() == 2)
+        .ok_or_else(invalid)?;
+    if !["service_uuid", "characteristic_uuid"]
+        .iter()
+        .all(|field| path.get(*field).is_some_and(full_uuid))
+    {
+        return Err(invalid());
+    }
+    params
+        .get("opts")
+        .and_then(Value::as_object)
+        .filter(|o| o.len() == 1)
+        .and_then(|opts| opts.get("timeout_ms"))
+        .and_then(Value::as_u64)
+        .filter(|timeout| (1..=600_000).contains(timeout))
+        .ok_or_else(invalid)
+}
+
+fn read_ble_char(
+    host: &mut dyn Host,
+    id: &str,
+    mut params: Value,
+    deadline: Instant,
+) -> Result<Response, String> {
+    let timeout = ble_read_timeout(&params)?;
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis() as u64;
+    if remaining == 0 {
+        return Err("timeout".into());
+    }
+    params["opts"]["timeout_ms"] = Value::from(timeout.min(remaining));
+    let result = host.transport(id, "ble_read", params)?;
+    if !result
+        .as_object()
+        .filter(|v| v.len() == 1)
+        .and_then(|v| v.get("value_hex"))
+        .and_then(Value::as_str)
+        .is_some_and(|hex| {
+            hex.len() <= 2 * 65_536
+                && hex.len().is_multiple_of(2)
+                && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+    {
+        return Err("invalid_response".into());
+    }
+    Ok(Response::Value(result))
+}
+
 fn check_deadline_and_stop(deadline: Instant, cancel: &AtomicBool) -> Result<(), String> {
     // A blocking bridge may set the stop flag to wake itself at the deadline.
     // Classify that wake as a timeout, not as an explicit user stop.
@@ -615,6 +690,7 @@ fn run_inner(
                         Some(d.read)
                     }
                     ("ble_write", "ble") => Some(d.write),
+                    ("ble_read", "ble") => Some(d.read && owned.devices.contains(&id)),
                     ("mqtt_publish", "mqtt") => Some(d.write),
                     ("mqtt_subscribe" | "mqtt_unsubscribe", "mqtt") => {
                         Some(d.read && owned.devices.contains(&id))
@@ -625,6 +701,7 @@ fn run_inner(
                 match allowed {
                     None => Err("unsupported".into()),
                     Some(false) => Err("permission_denied".into()),
+                    Some(true) if op == "ble_read" => read_ble_char(host, &id, params, deadline),
                     Some(true) if op == "serial_configure" => {
                         if !valid_serial_config(&params) {
                             Err("invalid_argument".into())

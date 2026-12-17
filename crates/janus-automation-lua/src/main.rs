@@ -332,9 +332,8 @@ fn execute(source: &str, opt: Options, seq: Rc<Cell<u64>>) -> Result<Report> {
                 let body = to_json(params, 0, &mut 4096, &mut (256 * 1024))?;
                 match op.as_str() {
                     "next_message" | "next_notification" | "mqtt_publish" | "serial_configure"
-                    | "ble_services" | "ble_write" | "mqtt_subscribe" | "mqtt_unsubscribe" => {
-                        Request::Transport(id, op, body)
-                    }
+                    | "ble_services" | "ble_write" | "ble_read" | "mqtt_subscribe"
+                    | "mqtt_unsubscribe" => Request::Transport(id, op, body),
                     _ => Request::Protocol(id, op, body),
                 }
             };
