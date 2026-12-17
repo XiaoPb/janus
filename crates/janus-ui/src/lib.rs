@@ -2275,6 +2275,26 @@ pub fn run() {
                     assert!(resized.1 < zoomed.1);
                     assert_eq!(history_resized, history_zoomed + 1);
                     eprintln!("JANUS_PLOT_ZOOM_OK ordinary_scroll=true modifier_zoom=true preview_only=true edge_commits_once=true");
+                    let show_analysis = |cx: &mut App, enabled| {
+                        app.update(cx, |model, cx| {
+                            model.plot_workspace.smoke_set_analysis(zoom_tab, enabled);
+                            cx.notify();
+                        });
+                    };
+                    let offset_value = |cx: &mut App| app.read(cx).plot_workspace.smoke_offset_value(zoom_tab);
+                    cx.update(|cx| show_analysis(cx, true));
+                    let original = cx.update(offset_value);
+                    let viewport = cx.update(zoom_state);
+                    for delta in [-1., 1.] {
+                        cx.update(|cx| zoom_window.update(cx, |_, win, cx| {
+                            plot_smoke::offset_scroll(win, cx, delta);
+                        }).expect("native offset wheel"));
+                        assert_eq!(cx.update(zoom_state), viewport, "offset wheel must not zoom");
+                        let value = cx.update(offset_value);
+                        if delta < 0. { assert!(value < original); } else { assert_eq!(value, original); }
+                    }
+                    cx.update(|cx| show_analysis(cx, false));
+                    eprintln!("JANUS_PLOT_OFFSET_WHEEL_OK scoped=true wheel_down_decreases=true wheel_up_increases=true");
                     use plot_smoke::Control;
                     let state = |model: &JanusApp| [0usize, 1].map(|i| model.plot_workspace.smoke_plot_state(detached[i].0));
                     let mut expected = cx.update(|cx| state(app.read(cx)));

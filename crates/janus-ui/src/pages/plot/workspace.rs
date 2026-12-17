@@ -1178,6 +1178,14 @@ impl PlotWorkspace {
             doc.charts[0].history.len(),
         )
     }
+    pub(crate) fn smoke_set_analysis(&mut self, tab: usize, enabled: bool) {
+        let (_, doc) = self.csv.documents.get_mut(&tab).expect("smoke CSV");
+        doc.charts[0].tools = enabled;
+    }
+    pub(crate) fn smoke_offset_value(&self, tab: usize) -> i64 {
+        let doc = self.document(tab).expect("smoke document");
+        doc.ordered_lines(&doc.charts[0])[0].delta
+    }
     fn current(&self) -> Option<&Document> {
         self.document(self.pane.active)
     }
@@ -1837,27 +1845,70 @@ impl PlotWorkspace {
         let Some(doc) = self.current_mut() else {
             return;
         };
-        let Some(line) = doc.charts[id].lines.iter().find(|line| line.col == col) else {
+        let Some(line) = doc
+            .charts
+            .get_mut(id)
+            .and_then(|chart| chart.lines.iter_mut().find(|line| line.col == col))
+        else {
             return;
         };
-        let Some(delta) = line.delta.checked_add(doc.data.axis.step() * n) else {
-            self.pane.error = Some("偏移量超出范围".into());
-            return;
+        let span = doc
+            .data
+            .x
+            .first()
+            .zip(doc.data.x.last())
+            .map_or(0, |(&a, &b)| i128::from(b) - i128::from(a));
+        let quantum = match doc.data.axis {
+            Axis::Time { quantum, .. } => quantum,
+            _ => 1,
         };
-        let s = doc.data.axis.amount(delta);
-        self.pane.error = Self::apply_offset(doc, id, col, &s).err();
-        if self.pane.error.is_none()
-            && self
-                .pane
-                .editor
-                .is_some_and(|e| e.chart == id && e.col == col)
+        let delta = stepped_offset(line.delta, doc.data.axis.step(), quantum, span, n);
+        if delta == line.delta {
+            return;
+        }
+        line.set_delta(delta);
+        doc.output = None;
+        let value = doc.data.axis.amount(delta);
+        self.pane.error = None;
+        if self
+            .pane
+            .editor
+            .is_some_and(|e| e.chart == id && e.col == col)
         {
             self.pane
                 .offset
-                .update(cx, |input, cx| input.set_value(s, win, cx));
+                .update(cx, |input, cx| input.set_value(value, win, cx));
         }
     }
 }
+fn stepped_offset(current: i64, step: i64, quantum: i64, span: i128, n: i64) -> i64 {
+    let quantum = i128::from(quantum.max(1));
+    let span = span.clamp(0, i128::from(i64::MAX)) / quantum * quantum;
+    let step = (i128::from(step.max(1)) / quantum).max(1) * quantum;
+    (i128::from(current) + step * i128::from(n)).clamp(-span, span) as i64
+}
+
+fn offset_wheel(
+    id: usize,
+    col: usize,
+    cx: &mut Cx<'_>,
+) -> impl Fn(&gpui_kit::ScrollEvent, &mut Window, &mut gpui_kit::App) + 'static {
+    pane::listen(cx, move |app, e: &gpui_kit::ScrollEvent, win, cx| {
+        let d = e.delta.pixel_delta(px(space::MD));
+        let y = f32::from(d.y);
+        if y == 0. || f32::from(d.x).abs() > y.abs() {
+            return;
+        }
+        let n = if y > 0. { 1 } else { -1 };
+        app.plot_workspace
+            .bump(id, col, n * if e.modifiers.shift { 10 } else { 1 }, win, cx);
+        // The offset field still owns vertical input at its min/max. Never pan
+        // the enclosing view or fall through to chart zoom for this event.
+        cx.stop_propagation();
+        cx.notify();
+    })
+}
+
 fn label(text: impl Into<SharedString>) -> SharedString {
     text.into()
 }
@@ -1916,7 +1967,7 @@ const LEGEND_STAT_ALLOWANCE: f32 = 26.;
 
 const TOOLBAR_HEIGHT: f32 = control::PLOT;
 const PLOT_ACTION_WIDTH: f32 = space::XXL * 3.;
-const PLOT_TITLE_MIN_WIDTH: f32 = PLOT_ACTION_WIDTH + space::XL * 2.;
+const PLOT_TITLE_MIN_WIDTH: f32 = PLOT_ACTION_WIDTH + TOOLBAR_HEIGHT + space::XL * 2.;
 
 // The title and its primary action form one flex item. No wrap can strand
 // the first row without an action; remaining items wrap at their own edges.
@@ -1935,7 +1986,6 @@ fn plot_toolbar() -> gpui_kit::Div {
 }
 const OVERVIEW_HEIGHT: f32 = 16.;
 const CSV_ROW_HEIGHT: f32 = 26.;
-const METRIC_LINE_HEIGHT: f32 = 18.;
 const METRIC_TEXT_SIZE: f32 = 11.;
 const AXIS_TEXT_SIZE: f32 = 10.;
 const AXIS_LINE_HEIGHT: f32 = 16.;
@@ -1971,46 +2021,35 @@ fn chart_header_control(id: &str) -> bool {
             .any(|suffix| id.ends_with(suffix))
 }
 
-fn toolbar_switch(
-    id: &'static str,
-    label: &'static str,
-    checked: bool,
-    apply: fn(&mut Document, bool),
-    cx: &mut Cx<'_>,
-) -> AnyElement {
-    // Kit styles the switch wrapper, not the inner hit area. Extend the
-    // target into the padding using the same captured value, not a second toggle.
-    let switch = Switch::new(id)
+fn plot_icon_button(id: &str, glyph: IconId, name: &'static str) -> Button {
+    Button::new(SharedString::from(format!("analysis-{id}")))
         .with_size(Size::Medium)
-        .checked(checked)
-        .label(label)
-        .accessibility_label(label)
-        .on_change(pane::listen(cx, move |app, v: &bool, _, cx| {
-            cx.stop_propagation();
-            if let Some(doc) = app.plot_workspace.current_mut() {
-                apply(doc, *v);
-                cx.notify();
-            }
-        }));
-    let root = if id == "plot-link" {
-        crate::plot_smoke::probe(div(), crate::plot_smoke::Control::Link, 0)
-    } else {
-        div()
-    };
-    root.id(SharedString::from(format!("{id}-target")))
+        .ghost()
+        .w(px(TOOLBAR_HEIGHT))
         .h(px(TOOLBAR_HEIGHT))
-        .flex_none()
-        .flex()
-        .items_center()
-        .cursor_pointer()
-        .child(switch)
-        .on_click(pane::listen(cx, move |app, _, _, cx| {
-            if let Some(doc) = app.plot_workspace.current_mut() {
-                apply(doc, !checked);
-                cx.notify();
-            }
-        }))
-        .into_any_element()
+        .p_0()
+        .tooltip(name)
+        .accessibility_label(name)
+        .child(Icon::new(glyph).size(px(control::INLINE_ICON)))
+}
+
+fn plot_icon(
+    id: &str,
+    glyph: IconId,
+    name: &'static str,
+    state: Option<bool>,
+    cx: &mut Cx<'_>,
+    f: impl Fn(&mut PlotWorkspace, &mut Window, &mut Cx<'_>) + 'static,
+) -> Button {
+    let btn =
+        plot_icon_button(id, glyph, name).on_click(pane::listen(cx, move |app, _, win, cx| {
+            f(&mut app.plot_workspace, win, cx);
+            cx.notify();
+        }));
+    match state {
+        Some(value) => btn.selected(value).toggled(value),
+        None => btn,
+    }
 }
 
 fn button(
@@ -3634,17 +3673,6 @@ impl MetricGrid {
             + self.0[i].saturating_sub(9) as f32 * 6.6
     }
 }
-fn metric_row() -> gpui_kit::Div {
-    div()
-        .min_h(px(METRIC_LINE_HEIGHT))
-        .flex()
-        .items_center()
-        .flex_wrap()
-        .gap(px(space::SM))
-        .w_full()
-        .min_w_0()
-        .flex_none()
-}
 // Project the actual integral tick, not the nominal subdivision: 133 samples
 // on [100, 300) is at 16.5%, not 1/6. Offsets apply to traces only.
 fn x_ticks(axis: &Axis, (lo, hi): (i64, i64)) -> Vec<(i64, f32)> {
@@ -3962,6 +3990,42 @@ fn offset_description(number: usize, name: &str, axis: &Axis, delta: i64, en: bo
     description
 }
 
+const ANALYSIS_TRACE_WIDTH: f32 = space::XXL * 3. + space::SM;
+const ANALYSIS_AXIS_WIDTH: f32 = space::XL * 2.;
+const ANALYSIS_OFFSET_WIDTH: f32 = space::XXL * 2. + space::SM;
+const ANALYSIS_STAT_WIDTH: f32 = space::XXL * 2. + space::XS;
+const ANALYSIS_READ_WIDTH: f32 = TOOLBAR_HEIGHT;
+const ANALYSIS_INPUT_HEIGHT: f32 = control::ICON_COMPACT;
+const ANALYSIS_MIN_WIDTH: f32 = ANALYSIS_TRACE_WIDTH
+    + ANALYSIS_AXIS_WIDTH
+    + ANALYSIS_OFFSET_WIDTH
+    + ANALYSIS_STAT_WIDTH * 4.
+    + TOOLBAR_HEIGHT
+    + ANALYSIS_READ_WIDTH
+    + space::SM * 8.;
+
+fn analysis_stats_cells(stats: Stats, en: bool) -> [(&'static str, String); 4] {
+    let [_, min, max, avg, diff] = metric_cells(stats, en);
+    [max, min, avg, diff]
+}
+fn analysis_row() -> gpui_kit::Div {
+    div()
+        .flex()
+        .items_center()
+        .w_full()
+        .flex_none()
+        .gap(px(space::SM))
+}
+fn analysis_cell(width: f32, right: bool, body: impl IntoElement) -> gpui_kit::Div {
+    let cell = div()
+        .w(px(width))
+        .flex_none()
+        .px(px(space::XS))
+        .truncate()
+        .child(body);
+    if right { cell.text_right() } else { cell }
+}
+
 fn render_chart(
     id: usize,
     d: &Document,
@@ -4014,43 +4078,47 @@ fn render_chart(
         .pb(px(space::SM))
         .border_b_1()
         .border_color(rgb(t.line))
-        .child(pinned_plot_heading(title).child(div().flex_none().child(chart_channels)))
-        .child(choices::height(
-            c,
-            w.pane.active,
-            choices::HeightTarget::Chart(c.number),
-            en,
-            cx,
-        ))
         .child(
-            button(
-                &format!("{prefix}-more"),
-                if en { "Analysis" } else { "分析" },
-                cx,
-                move |w, _, _| {
-                    w.pane.editor = None;
-                    w.pane.fixed_editor = None;
-                    w.pane.error = None;
-                    if let Some(d) = w.current_mut()
-                        && let Some(chart) = d.charts.get_mut(id)
-                    {
-                        chart.tools = !chart.tools;
-                        chart.offsets = false;
-                        chart.configure = false;
-                    }
-                },
-            )
-            .selected(c.tools),
-        );
+            pinned_plot_heading(title)
+                .child(choices::height(
+                    c,
+                    w.pane.active,
+                    choices::HeightTarget::Chart(c.number),
+                    en,
+                    cx,
+                ))
+                .child(div().flex_none().child(chart_channels)),
+        )
+        .child(plot_icon(
+            &format!("{prefix}-more"),
+            IconId::Pulse,
+            if en { "Analysis" } else { "分析" },
+            Some(c.tools),
+            cx,
+            move |w, _, _| {
+                w.pane.editor = None;
+                w.pane.fixed_editor = None;
+                w.pane.error = None;
+                if let Some(d) = w.current_mut()
+                    && let Some(chart) = d.charts.get_mut(id)
+                {
+                    chart.tools = !chart.tools;
+                    chart.offsets = false;
+                    chart.configure = false;
+                }
+            },
+        ));
     if d.charts.len() > 1 || matches!(axis, Axis::Frames { .. }) {
         header = header.child(
             action_group()
                 .pl(px(space::XS))
                 .border_l_1()
                 .border_color(rgb(t.line))
-                .child(button(
+                .child(plot_icon(
                     &format!("{prefix}-remove"),
+                    IconId::Clear,
                     if en { "Remove" } else { "移除" },
+                    None,
                     cx,
                     move |w, _, _| {
                         w.pane.editor = None;
@@ -4211,55 +4279,51 @@ fn render_chart(
             axes.push((key, line.col));
         }
     }
-    let mut legend = if analysis {
-        div().flex().flex_col().gap(px(space::XS))
-    } else {
-        row().gap(px(space::XS))
+    let mut legend = div()
+        .flex()
+        .flex_col()
+        .gap(px(space::XS))
+        .w_full()
+        .text_size(px(METRIC_TEXT_SIZE));
+    let mut table = div()
+        .flex()
+        .flex_col()
+        .gap(px(space::XXS))
+        .min_w(px(ANALYSIS_MIN_WIDTH));
+    let mut inline_legend = div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w_full()
+        .min_w_0()
+        .gap(px(space::XS));
+    if analysis {
+        let headers = analysis_stats_cells(Stats::default(), en);
+        let mut columns = analysis_row()
+            .text_color(rgb(t.ink_muted))
+            .child(analysis_cell(
+                ANALYSIS_READ_WIDTH,
+                false,
+                if en { "Read" } else { "读" },
+            ))
+            .child(analysis_cell(
+                ANALYSIS_TRACE_WIDTH,
+                false,
+                if en { "Trace" } else { "曲线" },
+            ))
+            .child(analysis_cell(ANALYSIS_AXIS_WIDTH, false, "Y"))
+            .child(analysis_cell(ANALYSIS_OFFSET_WIDTH, false, "X"));
+        for (caption, _) in headers {
+            columns = columns.child(analysis_cell(ANALYSIS_STAT_WIDTH, true, caption));
+        }
+        table = table.child(columns.child(div().w(px(TOOLBAR_HEIGHT)).flex_none()));
     }
-    .w_full()
-    .text_size(px(METRIC_TEXT_SIZE));
-    let readable: Vec<_> = axes
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &(key, _))| {
-            lines
-                .iter()
-                .find(|line| line.visible && group_key(line.col) == key)
-                .map(|line| (i + 1, key, line.col))
-        })
-        .collect();
-    if analysis && !readable.is_empty() {
-        let selected = c
-            .read_y_col
-            .and_then(|col| {
-                readable
-                    .iter()
-                    .position(|&(_, key, _)| key == group_key(col))
-            })
-            .or(Some(0));
-        let representatives: Vec<_> = readable.iter().map(|&(_, _, col)| col).collect();
-        let controls =
-            gpui_kit::component::radio::RadioGroup::horizontal(format!("{prefix}-reading-axis"))
-                .selected_index(selected)
-                .children(readable.iter().map(|&(idx, _, _)| format!("Y{idx}")))
-                .on_change(pane::listen(cx, move |app, found: &usize, _, cx| {
-                    if let Some(ch) = app
-                        .plot_workspace
-                        .current_mut()
-                        .and_then(|doc| doc.charts.get_mut(id))
-                        && let Some(col) = representatives.get(*found)
-                        && ch.lines.iter().any(|line| line.col == *col)
-                    {
-                        ch.read_y_col = Some(*col);
-                        cx.notify();
-                    }
-                }));
-        legend = legend.child(
-            row()
-                .child(if en { "Reading axis" } else { "读数轴" })
-                .child(controls),
-        );
-    }
+    // The choice belongs to one trace, not every member of its group.
+    // Projection looks up the chosen trace's actual axis after grouping.
+    let reading_col = c
+        .read_y_col
+        .filter(|&col| lines.iter().any(|line| line.visible && line.col == col))
+        .or_else(|| lines.iter().find(|line| line.visible).map(|line| line.col));
     if let Some(range) = c.selection {
         legend = legend.child(
             div()
@@ -4267,7 +4331,7 @@ fn render_chart(
                 .child(selection_caption(axis, range, en)),
         );
     }
-    for line in lines {
+    for (series, line) in lines.into_iter().enumerate() {
         let col = line.col;
         let tag = format!("{prefix}-{col}");
         let key = group_key(col);
@@ -4285,9 +4349,6 @@ fn render_chart(
             .accessibility_label(name.clone())
             .tooltip(functions::column_hint(&d.data, col, en))
             .text_color(rgb(if line.visible { color } else { t.ink_muted }))
-            .w(px(PLOT_ACTION_WIDTH + space::SM))
-            .truncate()
-            .label(display_name)
             .on_click(pane::listen(cx, move |app, _, _, cx| {
                 if let Some(doc) = app.plot_workspace.current_mut()
                     && let Some(l) = doc
@@ -4299,14 +4360,64 @@ fn render_chart(
                     cx.notify();
                 }
             }));
-        let mut metric = if analysis {
-            metric_row()
-        } else {
-            row().flex_none().min_w_0()
+        if !analysis {
+            inline_legend = inline_legend.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .max_w(px(ANALYSIS_TRACE_WIDTH))
+                    .child(
+                        trace
+                            .w_full()
+                            .px(px(space::XS))
+                            .child(div().min_w_0().truncate().child(display_name)),
+                    ),
+            );
+            continue;
         }
-        .child(trace);
+        let read_name = if en {
+            format!("Read Y: {name}")
+        } else {
+            format!("读数：{name}")
+        };
+        let read = gpui_kit::component::radio::Radio::new(format!("{tag}-read"))
+            .accessibility_label(read_name.clone())
+            .tooltip(read_name)
+            .checked(reading_col == Some(col))
+            .disabled(!line.visible)
+            .on_change(pane::listen(cx, move |app, checked: &bool, _, cx| {
+                if *checked
+                    && let Some(chart) = app
+                        .plot_workspace
+                        .current_mut()
+                        .and_then(|doc| doc.charts.get_mut(id))
+                    && chart
+                        .lines
+                        .iter()
+                        .any(|line| line.visible && line.col == col)
+                {
+                    chart.read_y_col = Some(col);
+                    cx.notify();
+                }
+            }));
+        let mut metric = analysis_row()
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(ANALYSIS_READ_WIDTH))
+                    .flex()
+                    .justify_center()
+                    .child(read),
+            )
+            .child(
+                trace
+                    .w(px(ANALYSIS_TRACE_WIDTH))
+                    .justify_start()
+                    .px(px(space::XS))
+                    .child(div().min_w_0().truncate().child(display_name)),
+            );
         if analysis {
-            let independent = if en { "Own axis" } else { "独立轴" };
+            let independent = if en { "Own" } else { "独立" };
             let mut options = vec![(independent.to_string(), c.y_group(col).is_none(), false)];
             options.extend(
                 axes.iter()
@@ -4317,9 +4428,9 @@ fn render_chart(
             let group = choices::single(
                 Button::new(format!("{tag}-y-group"))
                     .ghost()
-                    .with_size(Size::Small)
-                    .w(px(space::XXL * 2.))
-                    .h(px(TOOLBAR_HEIGHT))
+                    .with_size(Size::XSmall)
+                    .w(px(ANALYSIS_AXIS_WIDTH))
+                    .h(px(ANALYSIS_INPUT_HEIGHT))
                     .label(format!("Y{}", group_index + 1))
                     .tooltip(if en { "Y axis group" } else { "Y 轴组" }),
                 options,
@@ -4350,7 +4461,7 @@ fn render_chart(
             let description = offset_description(c.number, &name, axis, line.delta, en);
             let offset = if w.pane.editor.is_some_and(|e| e.chart == id && e.col == col) {
                 div()
-                    .w(px(PLOT_ACTION_WIDTH))
+                    .w(px(ANALYSIS_OFFSET_WIDTH))
                     .flex_none()
                     .capture_key_down(pane::listen(cx, move |app, e: &KeyDownEvent, win, cx| {
                         let w = &mut app.plot_workspace;
@@ -4385,40 +4496,41 @@ fn render_chart(
                     .child(Styled::h(
                         Input::new(&w.pane.offset)
                             .aria_label(description.clone())
-                            .with_size(Size::Small),
-                        px(TOOLBAR_HEIGHT),
+                            .with_size(Size::XSmall),
+                        px(ANALYSIS_INPUT_HEIGHT),
                     ))
                     .into_any_element()
             } else {
                 button(
                     &format!("{tag}-edit"),
-                    format!("X {}", axis.amount(line.delta)),
+                    axis.amount(line.delta),
                     cx,
                     move |w, win, cx| {
                         w.begin_edit(id, col, win, cx);
                     },
                 )
-                .w(px(PLOT_ACTION_WIDTH))
-                .h(px(TOOLBAR_HEIGHT))
+                .w(px(ANALYSIS_OFFSET_WIDTH))
+                .h(px(ANALYSIS_INPUT_HEIGHT))
                 .accessibility_label(description.clone())
                 .tooltip(description)
                 .into_any_element()
             };
-            metric = metric.child(group).child(offset);
-            if line.visible {
-                let stats = d
-                    .data
+            let offset = div().flex_none().w(px(ANALYSIS_OFFSET_WIDTH)).child(offset);
+            let offset = crate::plot_smoke::offset_probe(offset, id, series);
+            metric = metric.child(group).child(
+                offset
+                    .id(format!("{tag}-offset-wheel"))
+                    .on_scroll(offset_wheel(id, col, cx)),
+            );
+            let stats = if line.visible {
+                d.data
                     .window(line.col, c.selection.unwrap_or(c.range), line.delta)
-                    .stats;
-                for (caption, value) in metric_cells(stats, en).into_iter().skip(1) {
-                    metric = metric.child(
-                        div()
-                            .w(px(PLOT_ACTION_WIDTH))
-                            .flex_none()
-                            .text_right()
-                            .child(format!("{caption} {value}")),
-                    );
-                }
+                    .stats
+            } else {
+                Stats::default()
+            };
+            for (_, value) in analysis_stats_cells(stats, en) {
+                metric = metric.child(analysis_cell(ANALYSIS_STAT_WIDTH, true, value));
             }
         }
         if analysis {
@@ -4426,7 +4538,10 @@ fn render_chart(
                 Button::new(format!("{tag}-actions"))
                     .ghost()
                     .xsmall()
-                    .label(if en { "More" } else { "更多" }),
+                    .w(px(TOOLBAR_HEIGHT))
+                    .accessibility_label(if en { "More" } else { "更多" })
+                    .tooltip(if en { "More" } else { "更多" })
+                    .child(Icon::new(IconId::More).size(px(COMPACT_GLYPH))),
                 vec![
                     (
                         (if en { "Solo" } else { "单显" }).into(),
@@ -4476,14 +4591,26 @@ fn render_chart(
                 },
             ));
         }
+        table = table.child(metric);
         if let Some(range) = c.selection.filter(|_| line.visible) {
-            metric = metric.child(
+            table = table.child(
                 div()
                     .text_color(rgb(t.accent))
                     .child(measurement(d, c, line, range)),
             );
         }
-        legend = legend.child(metric);
+    }
+    if analysis {
+        legend = legend.child(
+            div()
+                .id(format!("{prefix}-analysis-grid"))
+                .w_full()
+                .min_w_0()
+                .overflow_x_scroll()
+                .child(table),
+        );
+    } else {
+        legend = legend.child(inline_legend);
     }
     body.child(legend)
         .child(plot_frame(d, id, w, style, en, cx))
@@ -4548,20 +4675,13 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
         zone: &zone,
     };
     let function = w.functions.get(&w.pane.active);
-    let source_actions = action_group().child(csv_file_button(en, false, cx));
-    let source_actions = if function.is_some() {
-        source_actions.child(hardware::manage(en, cx))
-    } else if w.pane.active == LIVE_TAB
-        && let Some(u) = &w.uart
+    let source_picker = if w.pane.active == LIVE_TAB
+        && function.is_none()
+        && let Some(binding) = &w.uart
     {
-        source_actions.child(hardware::selector(u, en, cx))
+        hardware::selector(binding, en, cx)
     } else {
-        source_actions.child(button(
-            "switch-source",
-            if en { "Sources" } else { "数据源" },
-            cx,
-            |w, _, _| w.show_sources(),
-        ))
+        None
     };
     let identity = w
         .toolbar_identity(d, en)
@@ -4576,9 +4696,11 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
         .tooltip(move |window, cx| {
             gpui_kit::component::tooltip::Tooltip::new(identity.clone()).build(window, cx)
         });
-    let add = button(
+    let add = plot_icon(
         "add-chart",
+        IconId::Add,
         if en { "Add chart" } else { "加图" },
+        None,
         cx,
         |w, _, _| {
             w.pane.editor = None;
@@ -4588,8 +4710,7 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
                 add_chart::append_empty(doc);
             }
         },
-    )
-    .w(px(PLOT_ACTION_WIDTH));
+    );
     let add = crate::plot_smoke::probe(
         div().flex_none().child(add),
         crate::plot_smoke::Control::Add,
@@ -4599,9 +4720,31 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
         .pb(px(space::SM))
         .border_b_1()
         .border_color(rgb(t.line))
-        .child(pinned_plot_heading(title).child(add))
-        .child(source_actions.flex_wrap().max_w_full());
-    header = header.child(choices::frequency(d, w, en, cx));
+        .child(
+            pinned_plot_heading(title)
+                .child(choices::frequency(d, w, en, cx))
+                .child(add),
+        );
+    if let Some(picker) = source_picker {
+        header = header.child(picker);
+    }
+    header = header
+        .child(plot_icon(
+            "open-file",
+            IconId::OpenFolder,
+            if en { "Open CSV" } else { "打开 CSV" },
+            None,
+            cx,
+            move |w, win, cx| w.choose_csv(en, win, cx),
+        ))
+        .child(plot_icon(
+            "switch-source",
+            IconId::Protocols,
+            if en { "Sources" } else { "数据源" },
+            None,
+            cx,
+            |w, _, _| w.show_sources(),
+        ));
     if let Some(source) = &d.source {
         header = header.child(choices::binding_details(source, en));
     }
@@ -4618,11 +4761,8 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
             (false, false) => "查看绑定",
         };
         header = header.child(
-            Button::new("plot-live-review-source")
-                .h(px(TOOLBAR_HEIGHT))
-                .link()
-                .label(action)
-                .on_click(pane::listen(cx, move |app, _, _, cx| {
+            plot_icon_button("plot-live-review-source", IconId::Info, action).on_click(
+                pane::listen(cx, move |app, _, _, cx| {
                     let workspace = &app.plot_workspace;
                     if workspace.pane.active == LIVE_TAB
                         && workspace.current().and_then(|doc| doc.source.as_ref())
@@ -4635,7 +4775,8 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
                         }
                         cx.notify();
                     }
-                })),
+                }),
+            ),
         );
     }
     if !d.stale
@@ -4649,8 +4790,17 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
             (false, true) => ("Pause", "Freeze the view while buffering incoming samples"),
             (false, false) => ("暂停", "冻结当前视图，继续缓存新样本"),
         };
-        let mut transport = action_group().child(
-            button("pause", action, cx, |w, _, _| {
+        let pause = plot_icon(
+            "pause",
+            if d.paused {
+                IconId::Resume
+            } else {
+                IconId::Pause
+            },
+            action,
+            Some(d.paused),
+            cx,
+            |w, _, _| {
                 let tab = w.pane.active;
                 if let Some(wave) = w.device_waves.get_mut(&tab) {
                     if let Some((_, doc)) = w.csv.documents.get_mut(&tab) {
@@ -4659,13 +4809,20 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
                 } else if let Some(doc) = w.current_mut() {
                     doc.toggle_live_pause();
                 }
-            })
-            .tooltip(hint),
-        );
+            },
+        )
+        .tooltip(hint);
+        header = header.child(crate::plot_smoke::probe(
+            div().flex_none().child(pause),
+            crate::plot_smoke::Control::Pause,
+            0,
+        ));
         if !d.follow && !d.paused {
-            transport = transport.child(button(
+            header = header.child(plot_icon(
                 "follow",
+                IconId::Latest,
                 if en { "Follow latest" } else { "跟随最新" },
+                None,
                 cx,
                 |w, _, _| {
                     if let Some(doc) = w.current_mut() {
@@ -4674,25 +4831,24 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
                 },
             ));
         }
-        header = header.child(crate::plot_smoke::probe(
-            transport,
-            crate::plot_smoke::Control::Pause,
-            0,
-        ));
     }
     if d.import.is_some() {
-        header = header.child(button(
+        header = header.child(plot_icon(
             "edit-csv-options",
+            IconId::Settings,
             if en { "CSV settings" } else { "导入设置" },
+            None,
             cx,
             |w, win, cx| w.edit_draft(1, win, cx),
         ));
     }
-    let mut playback = toolbar();
+    let mut playback = plot_toolbar();
     if w.csv.documents.contains_key(&w.pane.active) && d.time_base().is_some() {
-        header = header.child(button(
+        header = header.child(plot_icon(
             "playback-toggle",
+            IconId::Resume,
             if en { "Playback" } else { "回放" },
+            Some(d.playback_tools),
             cx,
             |w, _, _| {
                 if let Some(doc) = w.current_mut() {
@@ -4701,86 +4857,99 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
             },
         ));
         playback = playback
-            .child(
-                action_group()
-                    .child(button("seek-back", "−1 s", cx, |w, _, _| {
-                        if let Some(d) = w.current_mut() {
-                            d.seek(d.elapsed - 1.)
-                        }
-                    }))
-                    .child(label(format!("{:.2} s", d.elapsed)))
-                    .child(button("seek-forward", "+1 s", cx, |w, _, _| {
-                        if let Some(d) = w.current_mut() {
-                            d.seek(d.elapsed + 1.)
-                        }
-                    })),
-            )
-            .child(
-                action_group()
-                    .child(button(
-                        "play",
-                        if d.running {
-                            if en { "Pause" } else { "暂停" }
-                        } else {
-                            if en { "Play" } else { "回放" }
-                        },
-                        cx,
-                        |w, _, cx| w.play(cx),
-                    ))
-                    .child(button(
-                        "stop",
-                        if en { "Stop" } else { "停止" },
-                        cx,
-                        |w, _, _| {
-                            if let Some(doc) = w.current_mut() {
-                                doc.stop()
-                            }
-                        },
-                    )),
-            )
-            .child(
-                action_group()
-                    .child(choices::speed(d.speed, w.pane.active, en, cx))
-                    .child(button(
-                        "loop",
-                        if d.repeat {
-                            if en { "Loop on" } else { "循环 · 开" }
-                        } else {
-                            if en { "Loop off" } else { "循环 · 关" }
-                        },
-                        cx,
-                        |w, _, _| {
-                            if let Some(doc) = w.current_mut() {
-                                doc.repeat = !doc.repeat
-                            }
-                        },
-                    )),
-            );
+            .child(choices::speed(d.speed, w.pane.active, en, cx))
+            .child(label(format!("{:.2} s", d.elapsed)))
+            .child(plot_icon(
+                "seek-back",
+                IconId::History,
+                if en { "Back 1 s" } else { "后退 1 秒" },
+                None,
+                cx,
+                |w, _, _| {
+                    if let Some(d) = w.current_mut() {
+                        d.seek(d.elapsed - 1.);
+                    }
+                },
+            ))
+            .child(plot_icon(
+                "seek-forward",
+                IconId::Right,
+                if en { "Forward 1 s" } else { "前进 1 秒" },
+                None,
+                cx,
+                |w, _, _| {
+                    if let Some(d) = w.current_mut() {
+                        d.seek(d.elapsed + 1.);
+                    }
+                },
+            ))
+            .child(plot_icon(
+                "play",
+                if d.running {
+                    IconId::Pause
+                } else {
+                    IconId::Resume
+                },
+                match (d.running, en) {
+                    (true, true) => "Pause",
+                    (true, false) => "暂停",
+                    (false, true) => "Play",
+                    (false, false) => "回放",
+                },
+                Some(d.running),
+                cx,
+                |w, _, cx| w.play(cx),
+            ))
+            .child(plot_icon(
+                "stop",
+                IconId::RecordStop,
+                if en { "Stop" } else { "停止" },
+                None,
+                cx,
+                |w, _, _| {
+                    if let Some(doc) = w.current_mut() {
+                        doc.stop();
+                    }
+                },
+            ))
+            .child(plot_icon(
+                "loop",
+                IconId::Loopback,
+                if en { "Loop" } else { "循环" },
+                Some(d.repeat),
+                cx,
+                |w, _, _| {
+                    if let Some(doc) = w.current_mut() {
+                        doc.repeat = !doc.repeat;
+                    }
+                },
+            ));
     }
     let zooming = !d.charts.is_empty() && d.charts.iter().all(|chart| chart.box_zoom);
     if !d.charts.is_empty() {
         let target = zoom_target(w, d);
         let show = d.charts.iter().any(|chart| chart.overview_visible);
         header = header
-            .child(
-                button(
-                    "workspace-zoom",
-                    if en { "Box zoom" } else { "框选" },
-                    cx,
-                    move |w, _, _| {
-                        if let Some(doc) = w.current_mut() {
-                            for chart in &mut doc.charts {
-                                chart.box_zoom = !zooming;
-                            }
+            .child(plot_icon(
+                "workspace-zoom",
+                IconId::Zoom,
+                if en { "Box zoom" } else { "框选" },
+                Some(zooming),
+                cx,
+                move |w, _, _| {
+                    if let Some(doc) = w.current_mut() {
+                        for chart in &mut doc.charts {
+                            chart.box_zoom = !zooming;
                         }
-                    },
-                )
-                .selected(zooming),
-            )
+                    }
+                },
+            ))
             .child(
-                button(
+                plot_icon(
                     "workspace-undo",
+                    IconId::History,
                     if en { "Undo zoom" } else { "撤销缩放" },
+                    None,
                     cx,
                     |w, _, _| {
                         let Some(chart) = w
@@ -4797,9 +4966,11 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
                 )
                 .disabled(d.charts[target].history.is_empty()),
             )
-            .child(button(
+            .child(plot_icon(
                 "workspace-reset",
+                IconId::WindowMaximize,
                 if en { "Full range" } else { "全范围" },
+                None,
                 cx,
                 |w, _, _| {
                     let Some(chart) = w
@@ -4815,29 +4986,42 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
                     }
                 },
             ))
-            .child(
-                button(
-                    "workspace-overview",
-                    if en { "Overview" } else { "缩略轴" },
-                    cx,
-                    move |w, _, _| {
-                        if let Some(doc) = w.current_mut() {
-                            for chart in &mut doc.charts {
-                                chart.overview_visible = !show;
-                            }
+            .child(plot_icon(
+                "workspace-overview",
+                IconId::Density,
+                if en { "Overview" } else { "缩略轴" },
+                Some(show),
+                cx,
+                move |w, _, _| {
+                    if let Some(doc) = w.current_mut() {
+                        for chart in &mut doc.charts {
+                            chart.overview_visible = !show;
                         }
-                    },
-                )
-                .selected(show),
-            );
+                    }
+                },
+            ));
     }
-    let link_name = if en { "Link X" } else { "联动 X 轴" };
-    header = header.child(toolbar_switch(
+    let link = plot_icon(
         "plot-link",
-        link_name,
-        d.linked,
-        Document::set_linked,
+        if d.linked {
+            IconId::Connection
+        } else {
+            IconId::Disconnect
+        },
+        if en { "Link X" } else { "联动 X 轴" },
+        Some(d.linked),
         cx,
+        move |w, _, _| {
+            if let Some(doc) = w.current_mut() {
+                let next = !doc.linked;
+                doc.set_linked(next);
+            }
+        },
+    );
+    header = header.child(crate::plot_smoke::probe(
+        div().flex_none().child(link),
+        crate::plot_smoke::Control::Link,
+        0,
     ));
     for (id, value, name) in [
         (
@@ -4851,8 +5035,17 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
             if en { "Close all" } else { "全关分析" },
         ),
     ] {
-        header = header.child(
-            button(id, name, cx, move |w, _, _| {
+        header = header.child(plot_icon(
+            id,
+            if value {
+                IconId::Pulse
+            } else {
+                IconId::WindowMinimize
+            },
+            name,
+            Some(!d.charts.is_empty() && d.charts.iter().all(|c| c.tools == value)),
+            cx,
+            move |w, _, _| {
                 w.pane.editor = None;
                 if let Some(doc) = w.current_mut() {
                     for chart in &mut doc.charts {
@@ -4860,10 +5053,8 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
                         chart.offsets = false;
                     }
                 }
-            })
-            .h(px(TOOLBAR_HEIGHT))
-            .w(px(PLOT_ACTION_WIDTH)),
-        );
+            },
+        ));
     }
     root = root.child(header.w_full().min_w_0());
     if d.playback_tools || d.running {
@@ -5024,6 +5215,42 @@ mod csv_tab_tests {
         assert!(toolbar_control("workspace-overview"));
         assert!(chart_header_control("chart-2-remove"));
         assert!(!chart_header_control("chart-2-apply-swap"));
+    }
+
+    #[test]
+    fn offset_wheel_steps_both_ways_and_saturates_at_source_precision() {
+        assert_eq!(stepped_offset(0, 1, 1, 12, 1), 1);
+        assert_eq!(stepped_offset(0, 1, 1, 12, -1), -1);
+        assert_eq!(stepped_offset(8, 1, 1, 12, 10), 12);
+        assert_eq!(stepped_offset(-12, 1, 1, 12, -1), -12);
+        assert_eq!(stepped_offset(0, 1_000_000, 10_000, 500_001, 1), 500_000);
+        assert_eq!(
+            stepped_offset(i64::MAX, i64::MAX, 1, i128::MAX, 10),
+            i64::MAX
+        );
+        assert_eq!(stepped_offset(0, 2, 1, 0, 1), 0);
+    }
+
+    #[test]
+    fn compact_analysis_grid_accounts_for_every_cell_and_gutter() {
+        let widths = [
+            ANALYSIS_READ_WIDTH,
+            ANALYSIS_TRACE_WIDTH,
+            ANALYSIS_AXIS_WIDTH,
+            ANALYSIS_OFFSET_WIDTH,
+            ANALYSIS_STAT_WIDTH,
+            ANALYSIS_STAT_WIDTH,
+            ANALYSIS_STAT_WIDTH,
+            ANALYSIS_STAT_WIDTH,
+            TOOLBAR_HEIGHT,
+        ];
+        assert_eq!(
+            ANALYSIS_MIN_WIDTH,
+            widths.iter().sum::<f32>() + (widths.len() - 1) as f32 * space::SM
+        );
+        assert!((ANALYSIS_STAT_WIDTH - 2. * space::XS) >= 9. * 6.6); // e.g. -1.0e-324
+        let captions = analysis_stats_cells(Stats::default(), true).map(|(k, _)| k);
+        assert_eq!(captions, ["Max", "Min", "Avg", "Diff"]);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use gpui_kit::{
     App, Bounds, Div, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, Window, point, px,
+    PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, Window, point,
 };
 use std::cell::Cell;
 
@@ -28,11 +28,7 @@ pub(crate) fn probe(row: Div, control: Control, from_end: usize) -> Div {
             children.len() - from_end
         };
         let bounds = children[index];
-        let pos = if control == Control::Link {
-            point(bounds.left() + px(8.), bounds.center().y)
-        } else {
-            bounds.center()
-        };
+        let pos = bounds.center();
         HIT.set(Some(pos));
     })
 }
@@ -178,5 +174,65 @@ pub(crate) fn zoom_release(window: &mut Window, cx: &mut App, position: Point<Pi
             click_count: 1,
         }),
         cx,
+    );
+}
+
+thread_local! {
+    static OFFSET_TARGET: Cell<bool> = const { Cell::new(false) };
+    static OFFSET_HIT: Cell<Option<Point<Pixels>>> = const { Cell::new(None) };
+}
+
+pub(crate) fn offset_probe(field: Div, chart: usize, series: usize) -> Div {
+    if !OFFSET_TARGET.get() || chart != 0 || series != 0 {
+        return field;
+    }
+    field.on_children_prepainted(|children, _, _| {
+        if let Some(bounds) = children.first() {
+            OFFSET_HIT.set(Some(bounds.center()));
+        }
+    })
+}
+
+fn offset_center(window: &mut Window, cx: &mut App) -> Point<Pixels> {
+    OFFSET_HIT.set(None);
+    OFFSET_TARGET.set(true);
+    window.refresh();
+    window.draw(cx).clear(cx);
+    OFFSET_TARGET.set(false);
+    OFFSET_HIT
+        .take()
+        .expect("native offset field did not paint")
+}
+
+pub(crate) fn offset_scroll(window: &mut Window, cx: &mut App, lines: f32) {
+    let position = offset_center(window, cx);
+    // Existing window focus stays on the chart; the hit field alone owns wheel.
+    window.dispatch_event(
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers: Modifiers::default(),
+        }),
+        cx,
+    );
+    window.refresh();
+    window.draw(cx).clear(cx);
+    window.dispatch_event(
+        PlatformInput::Scroll(ScrollEvent {
+            position,
+            delta: ScrollDelta::Lines(point(0., lines)),
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        }),
+        cx,
+    );
+    assert_eq!(
+        offset_center(window, cx),
+        position,
+        "offset wheel must not scroll its workspace"
     );
 }

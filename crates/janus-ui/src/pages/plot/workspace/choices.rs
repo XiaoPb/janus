@@ -559,16 +559,27 @@ pub(super) fn channels(
         .map(|l| functions::column_label(&d.data, l.col))
         .collect::<Vec<_>>()
         .join(", ");
+    let channels_trigger = if id.is_some() {
+        let hint = format!("{title}: {summary}");
+        Button::new(key.clone())
+            .with_size(Size::Medium)
+            .ghost()
+            .w(px(TOOLBAR_HEIGHT))
+            .h(px(TOOLBAR_HEIGHT))
+            .p_0()
+            .accessibility_label(hint.clone())
+            .tooltip(hint)
+            .child(Icon::new(IconId::Channels).size(px(control::INLINE_ICON)))
+    } else {
+        trigger(
+            key.clone(),
+            format!("{}/{} {title}", c.lines.len(), c.trace_limit),
+            &format!("{title}: {summary}"),
+        )
+    };
     let mut popup = Popover::new(format!("choose-{key}"))
         .anchor(Anchor::TopLeft)
-        .trigger(chart_choice_button(
-            trigger(
-                key.clone(),
-                format!("{}/{} {title}", c.lines.len(), c.trace_limit),
-                &format!("{title}: {summary}"),
-            ),
-            id.is_some(),
-        ))
+        .trigger(channels_trigger)
         .open(c.channel_draft.is_some())
         .on_open_change(pane::listen(cx, move |app, open: &bool, _, cx| {
             if let Some(c) = target(&mut app.plot_workspace, id) {
@@ -715,11 +726,12 @@ pub(super) fn binding_details(source: &Source, en: bool) -> AnyElement {
     }
     Popover::new("plot-live-binding-details")
         .anchor(Anchor::TopLeft)
-        .trigger(trigger(
-            "plot-live-binding-trigger".into(),
-            caption.into(),
-            &source.caption(protocol_source::endpoint_label(source)),
-        ))
+        .trigger(
+            plot_icon_button("plot-live-binding-trigger", IconId::Info, caption).tooltip(format!(
+                "{caption}: {}",
+                source.caption(protocol_source::endpoint_label(source))
+            )),
+        )
         .child(body)
         .into_any_element()
 }

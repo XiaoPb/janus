@@ -938,22 +938,9 @@ impl JanusApp {
     }
 }
 
-pub(super) fn manage(en: bool, cx: &mut Cx<'_>) -> Button {
-    Button::new("live-manage-source")
-        .h(px(super::TOOLBAR_HEIGHT))
-        .label(if en {
-            "Select protocol source"
-        } else {
-            "选择协议数据源"
-        })
-        .on_click(pane::listen(cx, |app, _, _, cx| {
-            app.plot_workspace.show_sources();
-            cx.notify();
-        }))
-}
-pub(super) fn selector(b: &Binding, en: bool, cx: &mut Cx<'_>) -> AnyElement {
+pub(super) fn selector(b: &Binding, en: bool, cx: &mut Cx<'_>) -> Option<AnyElement> {
     if b.feed.is_some() {
-        return manage(en, cx).into_any_element();
+        return None;
     }
     let device = b.device;
     let generation = b.generation;
@@ -962,7 +949,7 @@ pub(super) fn selector(b: &Binding, en: bool, cx: &mut Cx<'_>) -> AnyElement {
         .iter()
         .map(|n| (n.clone(), *n == b.name, false))
         .collect();
-    choices::single_in(
+    Some(choices::single_in(
         Button::new("uart-plot-channel")
             .small()
             .h(px(super::TOOLBAR_HEIGHT))
@@ -1019,7 +1006,7 @@ pub(super) fn selector(b: &Binding, en: bool, cx: &mut Cx<'_>) -> AnyElement {
             b.seen = series.samples();
             app.plot_workspace.live = Some(doc);
         },
-    )
+    ))
 }
 
 #[cfg(test)]
