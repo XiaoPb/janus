@@ -5,6 +5,7 @@ import struct
 import tarfile
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -105,6 +106,24 @@ class Packaging(unittest.TestCase):
         self.assertNotRegex(uninstall, r'(?im)^\s*(?:!insertmacro LuaExamples|Delete.*\.lua|RMDir.*\\scripts)')
         self.assertNotRegex(uninstall, r'(?im)^\s*RMDir\s+/r')
 
+    def test_windows_icon_source_keeps_the_product_dots_on_black(self):
+        ns = {"svg": "http://www.w3.org/2000/svg"}
+        shared = ET.parse(build.ICON / "app_icon.svg")
+        windows = ET.parse(build.ICON / "app_icon_windows.svg")
+        self.assertEqual(windows.getroot().attrib, shared.getroot().attrib)
+        self.assertIsNone(shared.find("svg:rect", ns))
+        plate = windows.find("svg:rect", ns)
+        self.assertIsNotNone(plate)
+        self.assertEqual(plate.attrib, {
+            "width": "1024", "height": "1024", "rx": "184", "fill": "#000000",
+        })
+        self.assertEqual(
+            [(group.attrib, [dot.attrib for dot in group.findall("svg:circle", ns)])
+             for group in windows.findall("svg:g", ns)],
+            [(group.attrib, [dot.attrib for dot in group.findall("svg:circle", ns)])
+             for group in shared.findall("svg:g", ns)],
+        )
+
     def test_product_icon_dimensions_and_windows_frame_formats(self):
         for size in (32, 64, 128, 1024):
             with self.subTest(png_size=size):
@@ -123,6 +142,7 @@ class Packaging(unittest.TestCase):
                 self.assertEqual((w or 256, h or 256, colors, zero, planes, bpp),
                                  (size, size, 0, 0, 1, 32))
                 self.assertEqual(offset, next_offset)
+                next_offset += length
                 frame = ico[offset:offset + length]
                 self.assertEqual(len(frame), length)
                 if size == 256:
@@ -130,7 +150,21 @@ class Packaging(unittest.TestCase):
                     self.assertEqual(struct.unpack_from("!II", frame, 16), (size, size))
                 else:
                     self.assertEqual(struct.unpack_from("<IiiHH", frame), (40, size, size * 2, 1, 32))
-                next_offset += length
+                    # DIB pixels are bottom-up BGRA. A clear rounded corner, a
+                    # solid black area away from the dots, and original pink
+                    # at a matrix-dot center distinguish the Windows design.
+                    corner = 40 + 4 * size * (size - 1)
+                    background = 40 + 4 * (size * (size // 2) + size // 8)
+                    # At 16 px the first pixel grazes the corner curve.
+                    if size == 16:
+                        self.assertLess(frame[corner + 3], 32)
+                    else:
+                        self.assertEqual(frame[corner + 3], 0)
+                    self.assertEqual(frame[background:background + 4], b"\x00\x00\x00\xff")
+                    if size >= 24:
+                        x, y = 382 * size // 1024, 264 * size // 1024
+                        dot = 40 + 4 * (size * (size - 1 - y) + x)
+                        self.assertEqual(frame[dot:dot + 4], b"\x73\x4d\xff\xff")
         self.assertEqual(next_offset, len(ico))
 
     def test_native_payload_staging_and_portable_examples(self):

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>Janus for Windows</title>
+  <rect width="1024" height="1024" rx="184" fill="#000000"/>
+  <g id="status-dots">
+    <circle cx="218" cy="212" r="30" fill="#51565C"/>
+    <circle cx="218" cy="288" r="30" fill="#00B4E5"/>
+    <circle cx="218" cy="364" r="30" fill="#FF4D73"/>
+  </g>
+  <g id="main-matrix">
+    <circle cx="382" cy="264" r="80" fill="#FF4D73"/>
+    <circle cx="572" cy="264" r="80" fill="#00B4E5"/>
+    <circle cx="762" cy="264" r="80" fill="#FFFFFF"/>
+    <circle cx="382" cy="454" r="80" fill="#FF4D73"/>
+    <circle cx="572" cy="454" r="80" fill="#00B4E5"/>
+    <circle cx="762" cy="454" r="80" fill="#FFFFFF"/>
+    <circle cx="382" cy="644" r="80" fill="#00B4E5"/>
+    <circle cx="572" cy="644" r="80" fill="#FF4D73"/>
+    <circle cx="762" cy="644" r="80" fill="#FFFFFF"/>
+    <circle cx="382" cy="834" r="80" fill="#00B4E5"/>
+    <circle cx="572" cy="834" r="80" fill="#FFFFFF"/>
+    <circle cx="762" cy="834" r="80" fill="#ADB9BC"/>
+  </g>
+</svg>
