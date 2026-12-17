@@ -239,40 +239,67 @@ impl JanusApp {
         w.dock.windows.insert(tab, None);
         let weak: WeakEntity<JanusApp> = cx.weak_entity();
         let visible = self.layout_probe.is_none();
-        let drop = point(
-            window.bounds().origin.x + drop.x,
-            window.bounds().origin.y + drop.y,
-        );
+        // The device callbacks pass the invoking Window, and temporarily
+        // scope the route for detached device pages. Never use the main dock
+        // window (or the narrower work pane) as the source of this limit.
+        let source = window.bounds();
+        let device_beside = beside && self.route.is_device();
+        let drop = point(source.origin.x + drop.x, source.origin.y + drop.y);
         let requested = size(px(760.), px(500.));
-        let bounds = cx
-            .displays()
-            .into_iter()
-            .find(|screen| screen.bounds().contains(&drop))
-            .or_else(|| window.display(cx))
-            .map_or_else(
-                || Bounds::centered(None, requested, cx),
-                |screen| {
-                    let area = screen.visible_bounds();
-                    let fitted = requested.min(&area.size);
-                    if beside {
-                        return beside_bounds(window.bounds(), area, fitted);
-                    }
-                    Bounds::new(
-                        point(
-                            (drop.x - px(space::PAGE))
-                                .clamp(area.left(), area.right() - fitted.width),
-                            (drop.y - px(space::PAGE))
-                                .clamp(area.top(), area.bottom() - fitted.height),
-                        ),
-                        fitted,
-                    )
-                },
-            );
+        let at_drop = || {
+            cx.displays()
+                .into_iter()
+                .find(|screen| screen.bounds().contains(&drop))
+        };
+        let screen = if device_beside {
+            // Source bounds and the work area must share the display's
+            // logical coordinate space. The platform also needs this ID
+            // when converting child bounds on a mixed-DPI desktop.
+            window
+                .display(cx)
+                .or_else(at_drop)
+                .or_else(|| cx.primary_display())
+        } else {
+            at_drop().or_else(|| window.display(cx))
+        };
+        let display_id = if device_beside {
+            screen.as_ref().map(|screen| screen.id())
+        } else {
+            None
+        };
+        let bounds = screen.map_or_else(
+            || {
+                let fitted = if device_beside {
+                    requested.min(&source.size)
+                } else {
+                    requested
+                };
+                Bounds::centered(None, fitted, cx)
+            },
+            |screen| {
+                let area = screen.visible_bounds();
+                if device_beside {
+                    return beside_bounds(source, area, requested);
+                }
+                let fitted = requested.min(&area.size);
+                if beside {
+                    return place_beside(source, area, fitted);
+                }
+                Bounds::new(
+                    point(
+                        (drop.x - px(space::PAGE)).clamp(area.left(), area.right() - fitted.width),
+                        (drop.y - px(space::PAGE)).clamp(area.top(), area.bottom() - fitted.height),
+                    ),
+                    fitted,
+                )
+            },
+        );
         let options = WindowOptions {
             show: visible,
             focus: visible,
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(480.), px(320.))),
+            window_min_size: Some(native_minimum(device_beside.then_some(bounds.size))),
+            display_id,
             titlebar: Some(TitlebarOptions {
                 title: Some(title.into()),
                 ..Default::default()
@@ -327,6 +354,20 @@ impl JanusApp {
 }
 
 fn beside_bounds(
+    source: Bounds<Pixels>,
+    area: Bounds<Pixels>,
+    requested: gpui_kit::Size<Pixels>,
+) -> Bounds<Pixels> {
+    let fitted = requested.min(&source.size).min(&area.size);
+    place_beside(source, area, fitted)
+}
+
+fn native_minimum(cap: Option<gpui_kit::Size<Pixels>>) -> gpui_kit::Size<Pixels> {
+    let minimum = size(px(480.), px(320.));
+    cap.map_or(minimum, |limit| minimum.min(&limit))
+}
+
+fn place_beside(
     parent: Bounds<Pixels>,
     area: Bounds<Pixels>,
     fitted: gpui_kit::Size<Pixels>,
@@ -334,22 +375,19 @@ fn beside_bounds(
     let gap = px(space::PAGE);
     let right = parent.right() + gap;
     let left = parent.left() - fitted.width - gap;
-    let x = if right + fitted.width <= area.right() {
+    // Subtract lengths before adding the origin. Fractional monitor origins
+    // must not produce max < min when the waveform fits the whole work area.
+    let max_x = area.left() + (area.size.width - fitted.width);
+    let max_y = area.top() + (area.size.height - fitted.height);
+    let fits = area.left()..=max_x;
+    let x = if fits.contains(&right) {
         right
-    } else if left >= area.left() {
+    } else if fits.contains(&left) {
         left
     } else {
-        right.clamp(area.left(), area.right() - fitted.width)
+        right.clamp(area.left(), max_x)
     };
-    Bounds::new(
-        point(
-            x,
-            parent
-                .top()
-                .clamp(area.top(), area.bottom() - fitted.height),
-        ),
-        fitted,
-    )
+    Bounds::new(point(x, parent.top().clamp(area.top(), max_y)), fitted)
 }
 
 #[cfg(test)]
@@ -365,10 +403,57 @@ mod tests {
             (-450., 1400., 600.),
         ] {
             let parent = Bounds::new(point(px(x), px(620.)), size(px(w), px(180.)));
-            let result = beside_bounds(parent, area, child);
+            let result = place_beside(parent, area, child);
             assert_eq!(result.origin, point(px(expected), px(500.)));
         }
     }
+    #[test]
+    fn device_wave_caps_each_axis_to_the_current_source_and_work_area() {
+        let area = Bounds::new(point(px(-1024.), px(32.)), size(px(1024.), px(700.)));
+        let requested = size(px(760.), px(500.));
+        for (width, height, expected_width, expected_height) in [
+            (520., 670., 520., 500.),
+            (880., 352., 760., 352.),
+            (360., 260., 360., 260.),
+            (1120., 820., 760., 500.),
+        ] {
+            let source = Bounds::new(point(px(-110.), px(680.)), size(px(width), px(height)));
+            let result = beside_bounds(source, area, requested);
+            assert_eq!(result.size, size(px(expected_width), px(expected_height)));
+            assert!(result.left() >= area.left() && result.right() <= area.right());
+            assert!(result.top() >= area.top() && result.bottom() <= area.bottom());
+        }
+
+        let area = Bounds::new(point(px(-312.), px(20.)), size(px(312.), px(260.)));
+        let source = Bounds::new(point(px(-300.), px(24.)), size(px(600.), px(400.)));
+        assert_eq!(beside_bounds(source, area, requested), area);
+
+        // Work areas can have fractional logical bounds on a scaled monitor;
+        // a source straddling monitors may not originate inside the work area.
+        let area = Bounds::new(point(px(-1034.67), px(22.95)), size(px(565.5), px(340.66)));
+        for x in [-1930., -200.] {
+            let source = Bounds::new(point(px(x), px(-4.)), size(px(680.), px(420.)));
+            assert_eq!(beside_bounds(source, area, requested), area);
+        }
+    }
+
+    #[test]
+    fn only_device_wave_may_lower_the_native_minimum() {
+        assert_eq!(native_minimum(None), size(px(480.), px(320.)));
+        assert_eq!(
+            native_minimum(Some(size(px(360.), px(500.)))),
+            size(px(360.), px(320.))
+        );
+        assert_eq!(
+            native_minimum(Some(size(px(760.), px(260.)))),
+            size(px(480.), px(260.))
+        );
+        assert_eq!(
+            native_minimum(Some(size(px(312.), px(260.)))),
+            size(px(312.), px(260.))
+        );
+    }
+
     #[test]
     fn only_vertical_exit_or_desktop_exit_detaches() {
         let viewport = size(px(1024.), px(768.));
