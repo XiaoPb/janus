@@ -4287,7 +4287,7 @@ fn session_with_panel(
     en: bool,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
-    let mut root = div()
+    let mut root = log_filter_ui::drag_surface(div(), s, f)
         .relative()
         .size_full()
         .child(terminal)

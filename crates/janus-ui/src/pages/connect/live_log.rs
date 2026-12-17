@@ -886,7 +886,66 @@ impl DeviceWorkspace {
         draw(window, cx);
         assert!(editor.read(cx).value().ends_with("FILTER_OK"));
         assert_eq!(app.read(cx).devices_ui.fields[&id].log.matches, 1);
-        use gpui_kit::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, point};
+        use gpui_kit::{
+            MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point,
+        };
+        let panel_bounds = |cx: &gpui_kit::App| {
+            app.read(cx).devices_ui.fields[&id]
+                .log_filter
+                .smoke_panel_bounds()
+                .expect("rendered filter panel")
+        };
+        let (surface, original) = panel_bounds(cx);
+        let grip = original.origin
+            + point(
+                px(3. * space::SM),
+                px(2. * space::SM + control::TERMINAL / 2.),
+            );
+        let focus_before = window.focused(cx);
+        let click = |down: bool, position, window: &mut Window, cx: &mut gpui_kit::App| {
+            let event = if down {
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                })
+            } else {
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                })
+            };
+            window.dispatch_event(event, cx);
+            draw(window, cx);
+        };
+        let move_pointer = |position, window: &mut Window, cx: &mut gpui_kit::App| {
+            window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position,
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Default::default(),
+                }),
+                cx,
+            );
+            draw(window, cx);
+        };
+        click(true, grip, window, cx);
+        move_pointer(grip + point(px(-20.), px(20.)), window, cx);
+        // Continue after leaving both the original grip and the workspace edge.
+        move_pointer(surface.origin - point(px(20.), px(20.)), window, cx);
+        let (_, bounded) = panel_bounds(cx);
+        assert_eq!(bounded.origin, surface.origin);
+        let middle = surface.origin + point(px(90.), px(130.));
+        move_pointer(middle, window, cx);
+        click(false, middle, window, cx);
+        let (_, moved) = panel_bounds(cx);
+        assert_ne!(moved.origin, original.origin);
+        assert_ne!(moved.origin, bounded.origin);
+        assert_eq!(window.focused(cx), focus_before);
         let bounds = editor.read(cx).input_bounds();
         let position = point(bounds.origin.x + px(space::XS), bounds.center().y);
         window.dispatch_event(
@@ -922,6 +981,8 @@ impl DeviceWorkspace {
         draw(window, cx);
         assert!(app.read(cx).devices_ui.fields[&id].log_filter.open(epoch));
         assert_eq!(app.read(cx).devices_ui.fields[&id].log.matches, 1);
+        assert_eq!(panel_bounds(cx).1.origin, moved.origin);
+        eprintln!("JANUS_LOG_FILTER_DRAG_OK bounds=true focus=true restore=true");
         app.update(cx, |m, cx| {
             m.devices_ui
                 .fields

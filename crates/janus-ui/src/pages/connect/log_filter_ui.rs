@@ -9,16 +9,64 @@ use crate::{
     },
 };
 use gpui_kit::{
-    AnyElement, AppContext, Entity, Focusable, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, AnyWindowHandle, AppContext, Bounds, Div, DragMoveEvent, Entity, Focusable,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point, Render,
     StatefulInteractiveElement, Styled, Window,
     base::input::{InputEvent, InputState},
     component::button::{Button, ButtonVariant, ButtonVariants},
     component::{Disableable, Sizable},
-    div, px, relative, rgb,
+    div, point, px, relative, rgb,
 };
 
 const MAX_RULES: usize = 8;
 const PANEL_WIDTH: f32 = 480.;
+
+use std::{cell::Cell, rc::Rc};
+
+#[derive(Clone, Copy, PartialEq)]
+struct DragGeometry {
+    viewport: Bounds<Pixels>,
+    panel: Bounds<Pixels>,
+}
+impl DragGeometry {
+    fn clamp(self, position: Point<Pixels>) -> Point<Pixels> {
+        let x_max = (self.viewport.size.width - self.panel.size.width).max(px(0.));
+        let y_max = (self.viewport.size.height - self.panel.size.height).max(px(0.));
+        point(
+            position.x.clamp(px(0.), x_max),
+            position.y.clamp(px(0.), y_max),
+        )
+    }
+
+    fn grab(self, pointer: Point<Pixels>) -> Point<Pixels> {
+        pointer - self.panel.origin
+    }
+
+    fn at_pointer(self, pointer: Point<Pixels>, anchor: Point<Pixels>) -> Point<Pixels> {
+        self.clamp(pointer - self.viewport.origin - anchor)
+    }
+}
+
+type GripAnchor = Rc<Cell<Option<(AnyWindowHandle, Point<Pixels>)>>>;
+#[derive(Default)]
+struct Placement {
+    position: Option<Point<Pixels>>,
+    geometry: Rc<Cell<Option<DragGeometry>>>,
+    anchor: GripAnchor,
+}
+
+// GPUI owns capture/release. This private drag never offers an OS payload or
+// covers any controls with a ghost, and cannot be consumed by other drag targets.
+struct Grip {
+    owner: Owner,
+    anchor: GripAnchor,
+}
+struct GripPreview;
+impl Render for GripPreview {
+    fn render(&mut self, _: &mut Window, _: &mut gpui_kit::Context<Self>) -> impl IntoElement {
+        div().size_0()
+    }
+}
 
 struct Draft {
     input: Entity<InputState>,
@@ -34,6 +82,7 @@ pub(super) struct State {
     applied: Option<(u64, Matcher)>,
     revision: u64,
     error: Option<usize>,
+    placement: Placement,
 }
 impl Default for State {
     fn default() -> Self {
@@ -45,6 +94,7 @@ impl Default for State {
             applied: None,
             revision: 0,
             error: None,
+            placement: Placement::default(),
         }
     }
 }
@@ -138,6 +188,13 @@ impl State {
         self.apply(epoch, super::TerminalEncoding::Utf8, cx);
         assert!(self.open(epoch));
     }
+    pub(super) fn smoke_panel_bounds(&self) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
+        self.placement
+            .geometry
+            .get()
+            .map(|geo| (geo.viewport, geo.panel))
+    }
+
     pub(super) fn smoke_clear(&mut self, epoch: u64) {
         assert!(self.applied(epoch).is_some());
         self.clear();
@@ -173,6 +230,7 @@ pub(super) fn shortcut(key: &gpui_kit::Keystroke) -> bool {
 
 // The listener already scopes the native detached window. An inline TCP peer
 // additionally needs the captured selection stamp because both peers share a window.
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Owner {
     id: u64,
     epoch: u64,
@@ -284,6 +342,89 @@ fn control_button(
     }))
 }
 
+// Relative workspace layer: its first child is the terminal and second child
+// (when visible) the absolute filter panel. No outside click is consumed.
+pub(super) fn drag_surface(root: Div, s: &Session, f: &Fields) -> Div {
+    let state = &f.log_filter;
+    if !state.open(s.epoch) || s.screen_visible() || s.panel.is_some() {
+        return root;
+    }
+    let geometry = state.placement.geometry.clone();
+    let position = state.placement.position;
+    root.on_children_prepainted(move |bounds, window, _| {
+        let (Some(&viewport), Some(&panel)) = (bounds.first(), bounds.get(1)) else {
+            return;
+        };
+        let next = DragGeometry { viewport, panel };
+        let old = geometry.replace(Some(next));
+        // After a resize or panel content height change the previous paint can
+        // differ from these bounds. Refresh only until the clamp converges.
+        if position.is_some_and(|p| old.map(|old| old.clamp(p)) != Some(next.clamp(p))) {
+            window.on_next_frame(|w, _| w.refresh());
+        }
+    })
+}
+
+fn grasp(
+    label: &'static str,
+    session: &Session,
+    state: &State,
+    tokens: &Tokens,
+    cx: &mut Cx<'_>,
+) -> impl IntoElement {
+    let owner = Owner::new(session);
+    let geometry = state.placement.geometry.clone();
+    let anchor = state.placement.anchor.clone();
+    let pressed = anchor.clone();
+    div()
+        .id(("log-filter-grip", session.id))
+        .flex_1()
+        .min_w_0()
+        .cursor_move()
+        .h(px(control::TERMINAL))
+        .flex()
+        .items_center()
+        .child(text(label, tokens.ink))
+        .on_mouse_down(MouseButton::Left, move |event, window, _| {
+            pressed.set(
+                geometry
+                    .get()
+                    .map(|frame| (window.window_handle(), frame.grab(event.position))),
+            );
+        })
+        .on_drag(Grip { owner, anchor }, |_: &Grip, _, _, cx| {
+            cx.new(|_| GripPreview)
+        })
+        .on_drag_move(JanusApp::window_listener(
+            cx,
+            move |app, event: &DragMoveEvent<Grip>, window, cx| {
+                let Some(grip) = event.dragged_item().downcast_ref::<Grip>() else {
+                    return;
+                };
+                let Some((origin_window, anchor)) = grip.anchor.get() else {
+                    return;
+                };
+                if grip.owner != owner || origin_window != window.window_handle() {
+                    return;
+                }
+                if !owner.current(app, window) {
+                    return;
+                }
+                if let Some(f) = app.devices_ui.fields.get_mut(&owner.id)
+                    && f.log_filter.open(owner.epoch)
+                    && let Some(geometry) = f.log_filter.placement.geometry.get()
+                {
+                    let next = geometry.at_pointer(event.event.position, anchor);
+                    if f.log_filter.placement.position != Some(next) {
+                        f.log_filter.placement.position = Some(next);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }
+            },
+        ))
+}
+
 pub(super) fn panel(
     s: &Session,
     f: &Fields,
@@ -389,11 +530,19 @@ pub(super) fn panel(
             }
         }));
 
+    let floating = div().absolute();
+    let floating = if let Some(position) = state.placement.position {
+        let position = state
+            .placement
+            .geometry
+            .get()
+            .map_or(position, |geometry| geometry.clamp(position));
+        floating.left(position.x).top(position.y)
+    } else {
+        floating.top(px(space::XL)).right_0()
+    };
     Some(
-        div()
-            .absolute()
-            .top(px(space::XL))
-            .right_0()
+        floating
             .w(px(PANEL_WIDTH))
             .max_w(relative(1.))
             .max_h(relative(0.85))
@@ -416,8 +565,7 @@ pub(super) fn panel(
                         div()
                             .flex()
                             .items_center()
-                            .child(text(l("查找", "Find"), t.ink))
-                            .child(div().flex_1())
+                            .child(grasp(l("查找", "Find"), s, state, t, cx))
                             .child(close_button),
                     )
                     .child(rows)
@@ -482,6 +630,31 @@ pub(super) fn panel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn find_panel_drag_is_workspace_local_and_clamped_even_when_resized() {
+        use gpui_kit::{Bounds, point, px, size};
+        let viewport = Bounds::new(point(px(120.), px(80.)), size(px(800.), px(540.)));
+        let panel = Bounds::new(point(px(440.), px(120.)), size(px(480.), px(280.)));
+        let geometry = DragGeometry { viewport, panel };
+        let anchor = geometry.grab(point(px(500.), px(160.)));
+        assert_eq!(
+            geometry.at_pointer(point(px(250.), px(230.)), anchor),
+            point(px(70.), px(110.))
+        );
+        assert_eq!(
+            geometry.at_pointer(point(px(0.), px(1500.)), anchor),
+            point(px(0.), px(260.))
+        );
+        let small = DragGeometry {
+            viewport: Bounds::new(point(px(6.), px(10.)), size(px(390.), px(200.))),
+            ..geometry
+        };
+        assert_eq!(
+            small.clamp(point(px(300.), px(200.))),
+            point(px(0.), px(0.))
+        );
+    }
+
     #[test]
     fn find_shortcut_does_not_capture_global_search_or_text() {
         let key = gpui_kit::Keystroke::parse;
