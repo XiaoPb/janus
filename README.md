@@ -29,6 +29,8 @@ cargo run -p janus-ui --locked
 
 [查看发布页](https://github.com/XiaoPb/janus/releases) · [构建与打包说明](packaging/README.md)
 
+Windows x64：ZIP / EXE / MSI；macOS Apple Silicon：ZIP / PKG / DMG；Ubuntu 24.04 x64：tar.gz / DEB / AppImage（从 v0.2.0 起）。
+
 ## 功能
 
 | 工作流 | 能做什么 |

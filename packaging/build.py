@@ -1,4 +1,5 @@
 """Package only the release executable and explicit public assets, never user data."""
+import filecmp
 import hashlib
 import os
 import platform
@@ -51,6 +52,13 @@ def with_lua():
     return flag == "true"
 
 
+def expanded_formats():
+    flag = os.getenv("JANUS_EXPANDED_PACKAGES", "false")
+    if flag not in {"true", "false"}:
+        raise ValueError("JANUS_EXPANDED_PACKAGES must be true or false")
+    return flag == "true"
+
+
 def stage_executables(dst, sign=None):
     sources = [BINARY]
     if with_lua():
@@ -95,12 +103,12 @@ def licenses(dst):
 
 
 def unsigned_windows_tag_allowed():
-    """The approved first release only; never apply to manual or later tags."""
+    """Only the two exact releases with explicit approval."""
     return (
-        VERSION == "0.1.0"
+        VERSION in {"0.1.0", "0.2.0"}
         and os.getenv("GITHUB_EVENT_NAME") == "push"
         and os.getenv("GITHUB_REF_TYPE") == "tag"
-        and os.getenv("GITHUB_REF_NAME") == "v0.1.0"
+        and os.getenv("GITHUB_REF_NAME") == f"v{VERSION}"
     )
 
 
@@ -110,7 +118,7 @@ def windows_signing():
         raise ValueError("Invalid JANUS_WINDOWS_SIGNING")
     if os.getenv("GITHUB_REF_TYPE") == "tag" and mode != "release":
         allowed = (mode == "unsigned"
-                   and os.getenv("JANUS_UNSIGNED_WINDOWS_V010") == "true"
+                   and os.getenv("JANUS_APPROVED_UNSIGNED_WINDOWS") == "true"
                    and unsigned_windows_tag_allowed())
         if not allowed:
             raise ValueError("Windows version-tag packages require trusted release signing")
@@ -146,7 +154,35 @@ def windows(tmp):
                     f"/DICONFILE={ICON / 'app_icon.ico'}", ROOT / "packaging/windows.nsi"], check=True)
     if sign:
         sign(installer)
-    return archive, installer
+    artifacts = [archive, installer]
+    if expanded_formats():
+        from windows_msi import build_msi
+        msi = OUT / f"{STEM}.msi"
+        build_msi(source, msi, VERSION, with_lua())
+        if sign:
+            sign(msi)
+        artifacts.append(msi)
+    return tuple(artifacts)
+
+
+def macos_dmg(tmp, app):
+    source = tmp / "dmg-source"
+    source.mkdir()
+    run("ditto", app, source / app.name)
+    (source / "Applications").symlink_to("/Applications")
+    image = OUT / f"{STEM}.dmg"
+    run("hdiutil", "create", "-ov", "-format", "UDZO", "-volname", "Janus", "-srcfolder", source, image)
+    run("hdiutil", "verify", image)
+    mount = tmp / "dmg-mount"
+    mount.mkdir()
+    run("hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mount, image)
+    try:
+        run("codesign", "--verify", "--strict", mount / app.name)
+        if (mount / "Applications").readlink() != Path("/Applications"):
+            raise ValueError("Missing Applications shortcut in Janus disk image")
+    finally:
+        run("hdiutil", "detach", mount)
+    return image
 
 
 def macos(tmp):
@@ -188,7 +224,42 @@ def macos(tmp):
     payload = run("pkgutil", "--payload-files", installer)
     if any(path.relative_to(tmp).as_posix() not in payload for path in [*staged, *examples]):
         raise ValueError("Missing executable or Lua source example in PKG")
-    return archive, installer
+    return (archive, installer, macos_dmg(tmp, app)) if expanded_formats() else (archive, installer)
+
+
+def linux_appimage(tmp, portable, files, desktop):
+    if ARCH != "x86_64":
+        raise ValueError("The pinned AppImage tools currently support only Linux x64")
+    appdir = tmp / "Janus.AppDir"
+    appdir.mkdir()
+    for path in portable.rglob("*"):
+        if path.is_file():
+            put(path, appdir / "usr/bin" / path.relative_to(portable))
+    put(desktop, appdir / "janus-ui.desktop")
+    put(ICON / "app_icon_128.png", appdir / "janus-ui.png")
+    launch = appdir / "AppRun"
+    launch.write_text(
+        '#!/bin/sh\nroot="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)" || exit 1\n'
+        'exec "$root/usr/bin/janus-ui" "$@"\n', encoding="utf8", newline="\n")
+    launch.chmod(0o755)
+    tool = Path(os.environ["JANUS_APPIMAGETOOL"]).resolve(strict=True)
+    runtime = Path(os.environ["JANUS_APPIMAGE_RUNTIME"]).resolve(strict=True)
+    image = OUT / f"{STEM}.AppImage"
+    run("env", f"ARCH={ARCH}", tool, "--appimage-extract-and-run", "--runtime-file", runtime,
+        appdir, image)
+    run(image, "--appimage-extract", cwd=tmp)
+    extracted = tmp / "squashfs-root"
+    for name in ("AppRun", "janus-ui.desktop", "janus-ui.png"):
+        copy = extracted / name
+        if not copy.is_file() or not filecmp.cmp(appdir / name, copy, shallow=False):
+            raise ValueError(f"Missing or changed AppImage metadata: {name}")
+    if not (extracted / "AppRun").stat().st_mode & 0o111:
+        raise ValueError("AppImage launcher is not executable")
+    for path in files:
+        copy = extracted / "usr/bin" / path.relative_to(portable)
+        if not copy.is_file() or not filecmp.cmp(path, copy, shallow=False):
+            raise ValueError(f"Missing or changed AppImage payload: {path.name}")
+    return image
 
 
 def linux(tmp):
@@ -227,6 +298,8 @@ def linux(tmp):
     payload = run("dpkg-deb", "--contents", installer)
     if any(f"./{path.relative_to(root).as_posix()}" not in payload for path in [*staged, *examples]):
         raise ValueError("Missing executable or Lua source example in DEB")
+    if expanded_formats():
+        return archive, installer, linux_appimage(tmp, portable, files, desktop)
     return archive, installer
 
 

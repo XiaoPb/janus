@@ -15,9 +15,9 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 # GitHub artifact names depend on runner.os and runner.arch; release stems use
 # Python platform.machine() normalization from build.py.
 PLATFORMS = (
-    ("Windows-X64", "windows-x86_64", "Windows x64", "-portable.zip", "-setup.exe"),
-    ("macOS-ARM64", "macos-aarch64", "macOS Apple Silicon", "-portable.zip", ".pkg"),
-    ("Linux-X64", "linux-x86_64", "Ubuntu 24.04 x64", "-portable.tar.gz", ".deb"),
+    ("Windows-X64", "windows-x86_64", "Windows x64", "-portable.zip", "-setup.exe", ".msi"),
+    ("macOS-ARM64", "macos-aarch64", "macOS Apple Silicon", "-portable.zip", ".pkg", ".dmg"),
+    ("Linux-X64", "linux-x86_64", "Ubuntu 24.04 x64", "-portable.tar.gz", ".deb", ".AppImage"),
 )
 
 
@@ -37,17 +37,17 @@ def file_asset(path):
 
 
 def packages(root, version, attempt):
-    """Require the exact three CI groups and all nine expected regular files."""
+    """Require the exact three CI groups and all twelve expected regular files."""
     directories = {f"janus-{runner}-{attempt}" for runner, *_ in PLATFORMS}
     if {p.name for p in root.iterdir()} != directories:
         raise ValueError("Expected exactly three platform artifacts from this workflow attempt")
     groups = []
-    for runner, platform, label, portable, installer in PLATFORMS:
+    for runner, platform, label, *suffixes in PLATFORMS:
         folder = root / f"janus-{runner}-{attempt}"
         if not folder.is_dir() or folder.is_symlink():
             raise ValueError(f"Invalid artifact group: {folder.name}")
         stem = f"janus-{version}-{platform}"
-        names = [stem + portable, stem + installer, stem + "-SHA256SUMS"]
+        names = [*(stem + suffix for suffix in suffixes), stem + "-SHA256SUMS"]
         if {p.name for p in folder.iterdir()} != set(names):
             raise ValueError(f"Missing or unexpected release files: {platform}")
         items = [file_asset(folder / name) for name in names]
@@ -55,7 +55,7 @@ def packages(root, version, attempt):
         if checksums.stat().st_size > 1024:
             raise ValueError(f"Oversized checksum manifest: {checksums.name}")
         actual = checksums.read_text("ascii").splitlines()
-        expected = [f"{asset.digest}  {asset.path.name}" for asset in items[:2]]
+        expected = [f"{asset.digest}  {asset.path.name}" for asset in items[:-1]]
         if sorted(actual) != sorted(expected):
             raise ValueError(f"Checksum mismatch: {checksums.name}")
         groups.append((label, items))
@@ -154,7 +154,7 @@ def release_body(repository, tag, sha, run_id, highlights, groups):
     ]
     link = lambda name: f"[{name}]({web}/releases/download/{tag}/{name})"
     for label, items in groups:
-        for asset in items[:2]:
+        for asset in items[:-1]:
             lines.append(f"| {label} | {link(asset.path.name)} | `{asset.digest}` |")
     manifests = " · ".join(link(items[-1].path.name) for _, items in groups)
     lines.extend([

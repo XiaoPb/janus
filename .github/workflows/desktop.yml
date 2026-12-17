@@ -100,6 +100,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
+      JANUS_EXPANDED_PACKAGES: 'true'
       JANUS_WITH_LUA: ${{ inputs.with_lua && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@v6
@@ -112,7 +113,23 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y dpkg-dev build-essential clang libclang-dev pkg-config libdbus-1-dev libudev-dev libfontconfig1-dev libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libegl1-mesa-dev libvulkan-dev
+          sudo apt-get install -y dpkg-dev desktop-file-utils squashfs-tools build-essential clang libclang-dev pkg-config libdbus-1-dev libudev-dev libfontconfig1-dev libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libegl1-mesa-dev libvulkan-dev
+      - name: Verify pinned AppImage tools
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          tools="$(mktemp -d "${RUNNER_TEMP}/janus-appimage.XXXXXX")"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 -o "$tools/appimagetool" https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 -o "$tools/runtime" https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+          (
+            cd "$tools"
+            sha256sum --check --strict <<'SUMS'
+          ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  appimagetool
+          2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  runtime
+          SUMS
+          )
+          chmod +x "$tools/appimagetool" "$tools/runtime"
+          printf 'JANUS_APPIMAGETOOL=%s/appimagetool\nJANUS_APPIMAGE_RUNTIME=%s/runtime\n' "$tools" "$tools" >> "$GITHUB_ENV"
       - name: Locate or install NSIS
         if: runner.os == 'Windows'
         run: |
@@ -129,7 +146,7 @@ jobs:
       - run: python packaging/build.py
         env:
           JANUS_WINDOWS_SIGNING: unsigned
-          JANUS_UNSIGNED_WINDOWS_V010: ${{ needs.release_preflight.outputs.unsigned_windows }}
+          JANUS_APPROVED_UNSIGNED_WINDOWS: ${{ needs.release_preflight.outputs.unsigned_windows }}
       - uses: actions/upload-artifact@v4
         with:
           name: janus-${{ runner.os }}-${{ runner.arch }}-${{ github.run_attempt }}
@@ -147,6 +164,7 @@ jobs:
     environment: windows-release-signing
     timeout-minutes: 90
     env:
+      JANUS_EXPANDED_PACKAGES: 'true'
       JANUS_WITH_LUA: 'false'
     steps:
       - uses: actions/checkout@v6
@@ -175,6 +193,11 @@ jobs:
           $nsis = "${env:ProgramFiles(x86)}\NSIS"
           if (!(Test-Path "$nsis\makensis.exe")) { throw 'Install NSIS on the dedicated signing host.' }
           $nsis >> $env:GITHUB_PATH
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\WiX Toolset v3.14\bin\light.exe") -and
+              -not (Get-Command light.exe -ErrorAction SilentlyContinue) -and
+              (-not $env:WIX -or -not (Test-Path "$env:WIX\bin\light.exe"))) {
+            throw 'Install WiX 3.14 on the dedicated signing host.'
+          }
           if (Test-Path target/packages) { throw 'Signing job requires a clean package output directory.' }
       - run: rustup show
       - run: cargo build --locked --release -p janus-ui --bin janus-ui
@@ -198,7 +221,7 @@ jobs:
       ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
       needs.desktop.result == 'success' && needs.release_preflight.result == 'success' &&
       needs.package.result == 'success' &&
-      ((github.ref_name == 'v0.1.0' && needs.release_preflight.outputs.unsigned_windows == 'true' &&
+      ((needs.release_preflight.outputs.unsigned_windows == 'true' &&
         needs.windows_release_package.result == 'skipped') ||
        (needs.release_preflight.outputs.unsigned_windows == 'false' &&
         needs.windows_release_package.result == 'success')) }}

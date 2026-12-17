@@ -7,7 +7,7 @@ from pathlib import Path
 from publish_release import PLATFORMS, check_uploads, file_asset, packages, publish, release_body
 
 
-TAG = "v0.1.0"
+TAG = "v0.2.0"
 SHA = "1" * 40
 TITLE = f"Janus {TAG}"
 BODY = "reviewed notes\n<!-- exact attempt marker -->"
@@ -61,12 +61,12 @@ class ReleaseTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        for runner, platform, _, portable, installer in PLATFORMS:
+        for runner, platform, _, *suffixes in PLATFORMS:
             group = self.root / f"janus-{runner}-1"
             group.mkdir()
-            stem = f"janus-0.1.0-{platform}"
+            stem = f"janus-0.2.0-{platform}"
             assets = []
-            for ext in (portable, installer):
+            for ext in suffixes:
                 package = group / (stem + ext)
                 package.write_text(f"fixture package {platform}{ext}")
                 assets.append(file_asset(package))
@@ -80,7 +80,7 @@ class ReleaseTests(unittest.TestCase):
         publish(api, TAG, SHA, TITLE, BODY, self.expected)
 
     def test_exact_files_checksums_and_body(self):
-        self.assertEqual(len(self.expected), 9)
+        self.assertEqual(len(self.expected), 12)
         body = release_body("test/janus", TAG, SHA, "77", "curated notes", self.groups)
         self.assertIn("curated notes", body)
         self.assertIn("actions/runs/77", body)
@@ -95,11 +95,23 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Checksum mismatch"):
             packages(self.root, TAG[1:], "1")
 
+    def test_each_additional_format_is_required(self):
+        for suffix in (".msi", ".dmg", ".AppImage"):
+            with self.subTest(suffix=suffix):
+                asset = next(item for name, item in self.expected.items() if name.endswith(suffix))
+                payload = asset.path.read_bytes()
+                asset.path.unlink()
+                try:
+                    with self.assertRaisesRegex(ValueError, "Missing or unexpected release files"):
+                        packages(self.root, TAG[1:], "1")
+                finally:
+                    asset.path.write_bytes(payload)
+
     def test_draft_assets_tag_then_publish(self):
         api = FakeGitHub()
         self.run_publish(api)
         self.assertFalse(api.release["draft"])
-        self.assertEqual(len(api.assets), 9)
+        self.assertEqual(len(api.assets), 12)
         self.assertEqual(api.calls[2], ("POST", "releases"))
         self.assertEqual(api.calls[-3:], [
             ("tag", TAG, SHA), ("GET", "releases/123"), ("PATCH", "releases/123")
@@ -122,8 +134,8 @@ class ReleaseTests(unittest.TestCase):
         first = upload(next(iter(self.expected.values())))
         api = FakeGitHub(prior=current.copy(), assets=[first])
         self.run_publish(api)
-        self.assertEqual(len(api.assets), 9)
-        self.assertEqual(api.calls.count(("POST", "releases/123/assets")), 8)
+        self.assertEqual(len(api.assets), 12)
+        self.assertEqual(api.calls.count(("POST", "releases/123/assets")), 11)
         for bad in [{**first, "digest": None}, {**first, "digest": "sha256:invalid"}]:
             with self.subTest(asset=bad):
                 api = FakeGitHub(prior=current.copy(), assets=[bad])
@@ -142,7 +154,7 @@ class ReleaseTests(unittest.TestCase):
         api = Retagged()
         with self.assertRaisesRegex(ValueError, "tag moved"):
             self.run_publish(api)
-        self.assertEqual(len(api.assets), 9)
+        self.assertEqual(len(api.assets), 12)
         self.assertTrue(api.release["draft"])
         self.assertNotIn(("PATCH", "releases/123"), api.calls)
 

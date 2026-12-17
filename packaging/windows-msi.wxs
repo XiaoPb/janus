@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="$(var.ProductCode)" Name="Janus (MSI)" Language="1033"
+           Version="$(var.Version)" Manufacturer="XiaoPb"
+           UpgradeCode="{3AEFB0CA-CF5D-40DB-AD8B-6A737C4BA37C}">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser"
+             InstallPrivileges="limited" Platform="x64" />
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of Janus (MSI) is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="JanusIcon.ico" SourceFile="$(var.Icon)" />
+    <Property Id="ARPPRODUCTICON" Value="JanusIcon.ico" />
+    <Condition Message="Janus (MSI) must be installed for the current user only.">
+      Installed OR NOT ALLUSERS
+    </Condition>
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <!-- Isolated from the NSIS installation and writable without elevation. -->
+        <Directory Id="JANUSFOLDER" Name="Janus MSI">
+          <Directory Id="ScriptsFolder" Name="scripts">
+            <Directory Id="LuaFolder" Name="lua" />
+          </Directory>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Component Id="JanusShortcut" Guid="{74995059-1F96-466C-A728-A9CF942C81C9}" Win64="yes">
+          <Shortcut Id="JanusStartMenu" Name="Janus (MSI)" Target="[JANUSFOLDER]janus-ui.exe"
+                    WorkingDirectory="JANUSFOLDER" Icon="JanusIcon.ico" />
+          <RegistryValue Root="HKCU" Key="Software\XiaoPb\JanusMsi\Components"
+                         Name="Shortcut" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </Directory>
+
+    <Feature Id="Janus" Title="Janus" Level="1">
+      <ComponentGroupRef Id="StagedPayload" />
+      <ComponentRef Id="JanusShortcut" />
+    </Feature>
+  </Product>
+  <?include $(var.Payload) ?>
+</Wix>

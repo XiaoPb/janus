@@ -55,10 +55,10 @@ class Packaging(unittest.TestCase):
                         self.assertEqual(files.read(f"Janus/scripts/lua/{name}"),
                                          source.read_bytes())
 
-    def test_windows_unsigned_first_release_only(self):
+    def test_windows_unsigned_exact_release_only(self):
         tag = dict(
             GITHUB_EVENT_NAME="push", GITHUB_REF_TYPE="tag", GITHUB_REF_NAME="v0.1.0",
-            JANUS_WINDOWS_SIGNING="unsigned", JANUS_UNSIGNED_WINDOWS_V010="true",
+            JANUS_WINDOWS_SIGNING="unsigned", JANUS_APPROVED_UNSIGNED_WINDOWS="true",
             JANUS_WITH_LUA="false",
         )
         with patch.object(build, "VERSION", "0.1.0"), patch.dict(os.environ, tag):
@@ -70,12 +70,20 @@ class Packaging(unittest.TestCase):
             with zipfile.ZipFile(archive) as files:
                 self.assertEqual(files.read("Janus/janus-ui.exe"), b"ui")
 
+        with patch.object(build, "VERSION", "0.2.0"), patch.dict(os.environ, {
+            **tag, "GITHUB_REF_NAME": "v0.2.0",
+        }):
+            self.assertIsNone(build.windows_signing())
+
         for version, changes in [
+            ("0.2.1", {"GITHUB_REF_NAME": "v0.2.1"}),
+            ("0.2.0", {"GITHUB_REF_NAME": "v0.2.0-rc.1"}),
+
             ("0.1.1", {"GITHUB_REF_NAME": "v0.1.1"}),
             ("0.1.1", {}),
             ("0.1.0", {"GITHUB_REF_NAME": "v0.1.1"}),
             ("0.1.0", {"GITHUB_EVENT_NAME": "workflow_dispatch"}),
-            ("0.1.0", {"JANUS_UNSIGNED_WINDOWS_V010": "false"}),
+            ("0.1.0", {"JANUS_APPROVED_UNSIGNED_WINDOWS": "false"}),
             ("0.1.0", {"JANUS_WINDOWS_SIGNING": "development"}),
         ]:
             with self.subTest(version=version, changes=changes), \

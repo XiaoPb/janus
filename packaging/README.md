@@ -9,10 +9,10 @@ All three platform test jobs must pass before packaging starts.
 
 ### Publish a version tag
 
-`v0.1.0` is a one-time exception: its unsigned Windows packages build on the
-hosted Windows runner without a signing identity. The three-platform tests,
-tag ancestry and draft/asset verification gates still apply. Only this exact
-tag uses the exception. The signing provisions below are required for later tags.
+The exact tags `v0.1.0` and `v0.2.0` have individually approved exceptions
+for unsigned Windows packages on hosted Windows. This does not authorize
+unsigned release candidates or later tags. CI still requires tag ancestry,
+successful tests, and verified assets before publishing.
 
 1. Set the workspace version and write the public highlights in
    `docs/releases/v<version>.md`. Merge the reviewed commit to `master`.
@@ -21,7 +21,7 @@ tag uses the exception. The signing provisions below are required for later tags
 2. Provision a **dedicated isolated, ephemeral Windows x64 signing runner**,
    limited by a GitHub runner group or equivalent controls to this trusted
    release workflow/ref. Register its label `janus-release-signing`, install
-   NSIS, the pinned Rust toolchain prerequisites and PowerShell, and provision
+   NSIS and WiX 3.14, the pinned Rust toolchain prerequisites and PowerShell, and provision
    the real private key for the signing account. Never register an unrestricted
    always-on or personal workstation runner on a public repo. If a sufficiently
    restricted runner cannot be provisioned, keep releases blocked or use a
@@ -47,27 +47,38 @@ tag uses the exception. The signing provisions below are required for later tags
    exists, stop and review the draft manually. The workflow does not replace
    existing public Releases or overwrite draft assets.
 
-No release is created when a manual package build succeeds. Except for the
-unsigned `v0.1.0` opt-out, tag packaging fails closed without trusted Windows signing. macOS still uses ad hoc signing
-for the app and an unsigned PKG; it is not notarized.
+A manual package build never publishes a release. Except for the two exact
+approved tags above, Windows tag packaging fails closed without trusted signing.
+macOS uses an ad hoc app signature; the installers are not Developer ID-signed
+or notarized.
 
-| Runner | Portable | Installer |
+| Platform | Portable | Installation |
 | --- | --- | --- |
-| windows-latest (x86_64) | ZIP with Janus/janus-ui.exe | NSIS per-user setup.exe |
-| macos-15 (Apple Silicon) | ZIP containing Janus.app | PKG installing to /Applications |
-| ubuntu-24.04 (x86_64) | tar.gz with Janus/janus-ui | Debian package with desktop entry |
+| Windows x64 | ZIP | Per-user NSIS Setup EXE; per-user MSI (separate install directory) |
+| macOS Apple Silicon | ZIP containing Janus.app | PKG or DMG (drag Janus.app to Applications) |
+| Ubuntu 24.04 x64 | tar.gz or AppImage | DEB with desktop entry |
 
-Each Actions artifact contains both formats plus SHA256SUMS. After extracting the
-Actions wrapper, verify with sha256sum -c *-SHA256SUMS (macOS: shasum -a 256 -c)
-or compare Get-FileHash -Algorithm SHA256 on Windows. Hashes detect corruption,
-not publisher identity. PKG installers are unsigned; macOS .app uses ad hoc
-signing only, not Developer ID or notarization. No auto-install authorization.
+Each platform packages one release executable into three formats and publishes
+one SHA256SUMS file. The in-app updater keeps its existing canonical asset names;
+MSI, DMG and AppImage are alternate GitHub downloads. AppImage uses the same
+Ubuntu 24.04 build as the tarball and needs compatible host desktop libraries;
+it is not a promise of compatibility with older or arbitrary Linux distributions.
+MSI and NSIS are alternative installations, not in-place upgrades of each other.
+
+Verify with `sha256sum -c *-SHA256SUMS` (macOS: `shasum -a 256 -c`) or compare
+`Get-FileHash -Algorithm SHA256` on Windows. Hashes detect corruption, not
+publisher identity.
 
 ## Local reproduction
 
 Use the host platform's pinned rustup toolchain, Python 3.11+ and native tools
 (NSIS 3 makensis on PATH; macOS command-line tools; or Ubuntu desktop libraries
-and dpkg-dev as listed in .github/workflows/desktop.yml). From the repository root:
+and dpkg-dev as listed in .github/workflows/desktop.yml).
+Local builds default to the base pair. Set `JANUS_EXPANDED_PACKAGES=true` to
+produce the same three formats per platform as CI; Windows also needs WiX 3.14,
+and Linux needs the pinned, SHA-256-verified appimagetool and runtime from the
+workflow exposed through `JANUS_APPIMAGETOOL` and `JANUS_APPIMAGE_RUNTIME`.
+From the repository root:
 
     cargo build --locked --release -p janus-ui --bin janus-ui
     python packaging/build.py
@@ -153,7 +164,7 @@ On that signing host set `JANUS_WINDOWS_SIGNING=release`,
 `JANUS_WINDOWS_SIGNING_THUMBPRINT`, and `JANUS_WINDOWS_TIMESTAMP_URL` to the
 HTTPS URL supplied by the timestamp authority. The packager aborts if the
 signer is missing, untrusted, self-signed, expired, or either executable lacks a
-verifiable timestamped signature. Signed files are hashed after signing. Except for unsigned `v0.1.0`, Windows
+verifiable timestamped signature. Signed files are hashed after signing. Except for the approved unsigned `v0.1.0` and `v0.2.0` tags, Windows
 version-tag builds enforce the same policy. No version-tag build can use development mode.
 The protected release signing host needs the real signing identity before a
 version tag is pushed; a thumbprint alone cannot provision a private key. The generated
