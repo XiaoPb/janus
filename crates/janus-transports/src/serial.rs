@@ -12,7 +12,7 @@ use std::{
         mpsc,
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use janus_core::{Direction, Parity};
@@ -26,7 +26,11 @@ use crate::{
     session::{Boundary, Capabilities, Route, Session},
 };
 
-/// Read timeout used so the reader thread notices shutdown promptly.
+#[cfg(any(not(windows), feature = "mcp-serial-configured-handoff"))]
+use std::time::Duration;
+
+/// Read timeout used by the unchanged synchronous paths.
+#[cfg(any(not(windows), feature = "mcp-serial-configured-handoff"))]
 const READ_TIMEOUT: Duration = Duration::from_millis(50);
 const READ_BUFFER_SIZE: usize = 8192;
 
@@ -158,11 +162,34 @@ pub fn list_serial_ports() -> Result<Vec<SerialPortInfo>, SerialError> {
     Ok(infos)
 }
 
+#[cfg(windows)]
+#[path = "serial_windows_io.rs"]
+mod windows_io;
 use crate::Subscribers;
 
+impl SerialHandle {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        #[cfg(windows)]
+        if let Some(io) = &mut self.overlapped {
+            return io.read(buffer);
+        }
+        self.port.read(buffer)
+    }
+    fn write_complete(&mut self, data: &[u8]) -> std::io::Result<()> {
+        #[cfg(windows)]
+        if let Some(io) = &mut self.overlapped {
+            // Completed write, not a physical drain. Avoid Win32 FlushFileBuffers
+            // serializing each small packet with the pending read.
+            return io.write_all(data);
+        }
+        self.port.write_all(data).and_then(|()| self.port.flush())
+    }
+}
 // Declare the handle first so its OS close precedes signal release.
 struct SerialHandle {
     port: Box<dyn SerialPort>,
+    #[cfg(windows)]
+    overlapped: Option<windows_io::Operation>,
     #[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
     _marker: Option<Arc<()>>,
 }
@@ -280,6 +307,8 @@ pub struct SerialTransport {
     #[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
     open_source: OpenSource,
     stop: Arc<AtomicBool>,
+    #[cfg(windows)]
+    native_stop: Option<Arc<windows_io::Stop>>,
     reader: Option<JoinHandle<()>>,
     rx_bytes: Arc<AtomicU64>,
     tx_bytes: Arc<AtomicU64>,
@@ -309,6 +338,8 @@ impl SerialTransport {
             #[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
             open_source: OpenSource::Ordinary,
             stop: Arc::new(AtomicBool::new(false)),
+            #[cfg(windows)]
+            native_stop: None,
             reader: None,
             rx_bytes: Arc::new(AtomicU64::new(0)),
             tx_bytes: Arc::new(AtomicU64::new(0)),
@@ -341,10 +372,12 @@ impl SerialTransport {
             Some((
                 SerialHandle {
                     port: writer,
+                    overlapped: None,
                     _marker: Some(marker.clone()),
                 },
                 SerialHandle {
                     port: reader,
+                    overlapped: None,
                     _marker: Some(marker),
                 },
             )),
@@ -387,6 +420,7 @@ impl SerialTransport {
         }
     }
 
+    #[cfg(not(windows))]
     fn open_port(&self) -> Result<Box<dyn SerialPort>, SerialError> {
         serialport::new(&self.config.port_name, self.config.baud_rate)
             .data_bits(match self.config.data_bits {
@@ -508,17 +542,31 @@ impl Transport for SerialTransport {
             None => {
                 // Ordinary path only: verified sources deliver an already
                 // prepared non-inheritable pair and cannot reach this branch.
-                let writer = self.open_port()?;
-                let reader = writer.try_clone().map_err(|error| SerialError::Open {
-                    port: self.config.port_name.clone(),
-                    message: error.to_string(),
-                })?;
-                let wrap = |port| SerialHandle {
-                    port,
-                    #[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
-                    _marker: None,
-                };
-                (wrap(writer), wrap(reader))
+                #[cfg(windows)]
+                {
+                    let pair =
+                        windows_io::open(&self.config).map_err(|error| SerialError::Open {
+                            port: self.config.port_name.clone(),
+                            message: error.to_string(),
+                        })?;
+                    self.native_stop = Some(pair.stop);
+                    let wrap = |(port, io): (serialport::COMPort, _)| SerialHandle {
+                        port: Box::new(port),
+                        overlapped: Some(io),
+                        #[cfg(feature = "mcp-serial-configured-handoff")]
+                        _marker: None,
+                    };
+                    (wrap(pair.write), wrap(pair.read))
+                }
+                #[cfg(not(windows))]
+                {
+                    let writer = self.open_port()?;
+                    let reader = writer.try_clone().map_err(|error| SerialError::Open {
+                        port: self.config.port_name.clone(),
+                        message: error.to_string(),
+                    })?;
+                    (SerialHandle { port: writer }, SerialHandle { port: reader })
+                }
             }
         };
         #[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
@@ -561,7 +609,7 @@ impl Transport for SerialTransport {
                 }
                 let mut buffer = [0_u8; READ_BUFFER_SIZE];
                 while !stop.load(Ordering::Acquire) {
-                    match port.port.read(&mut buffer) {
+                    match port.read(&mut buffer) {
                         Ok(0) => {}
                         Ok(count) => {
                             rx_bytes.fetch_add(count as u64, Ordering::Relaxed);
@@ -619,12 +667,10 @@ impl Transport for SerialTransport {
         self.require_adopted()?;
         {
             let mut guard = self.write_port.lock();
-            let port = guard.as_mut().ok_or(TransportError::NotOpen)?.port.as_mut();
-            port.write_all(data)
-                .and_then(|()| port.flush())
-                .map_err(|error| {
-                    TransportError::Operation(format!("serial write failed: {error}"))
-                })?;
+            let port = guard.as_mut().ok_or(TransportError::NotOpen)?;
+            port.write_complete(data).map_err(|error| {
+                TransportError::Operation(format!("serial write failed: {error}"))
+            })?;
         }
         self.tx_bytes
             .fetch_add(data.len() as u64, Ordering::Relaxed);
@@ -640,6 +686,10 @@ impl Transport for SerialTransport {
         #[cfg(all(windows, feature = "mcp-serial-configured-handoff"))]
         self.open_source.retire_unused();
         self.stop.store(true, Ordering::Release);
+        #[cfg(windows)]
+        if let Some(stop) = self.native_stop.take() {
+            stop.signal();
+        }
         let was_open = self.release_port().is_some();
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
@@ -681,6 +731,10 @@ impl SerialTransport {
 impl Drop for SerialTransport {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        #[cfg(windows)]
+        if let Some(stop) = self.native_stop.take() {
+            stop.signal();
+        }
         let _ = self.release_port();
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
