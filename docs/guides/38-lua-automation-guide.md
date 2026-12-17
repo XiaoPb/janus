@@ -145,7 +145,9 @@ Windows 本地签名构建可给 `scripts/build-windows-signed.ps1` 加 `-WithLu
 
 ## 内置脚本
 
-在编辑器卡片的「脚本文件」选择已安装的 PING/PONG、参数或二进制示例文件，源码立即载入编辑框。切回「原草稿」可找回原先未保存内容。选择不会运行脚本或修改已保存版本。保存用户脚本后，可绑定选定设备；切换设备不会转移绑定。真实运行仍须明确授权当前会话和路由。Windows、Linux 和 macOS 的脚本导入过滤 .lua。
+「脚本文件」默认包含七个示例：PING/PONG、参数、二进制、五种编码、多设备等待、协议帧解析、TCP 监听接入。选择后只载入源码，不执行。后三个实机示例默认不连接、不发送；阅读注释后，明确设置 `run_live:bool=true` 并授予对应别名的权限，才会执行获准操作。仓库原始测试夹具和测试环境变量不随包分发。
+
+Windows 安装版及便携版在应用目录的 `examples/lua/`；macOS 在 `Janus.app/Contents/Resources/examples/lua/`；Linux DEB 在 `/usr/share/janus/examples/lua/`，便携版在应用目录的 `examples/lua/`。未包含可选 Worker 的包也保留源码供查看，运行需要同版本 Worker。编辑器从工作区的 `scripts/lua/` 加载可编辑副本，升级不覆盖同名个人脚本。切回「原草稿」可找回原先未保存内容。选择不会运行脚本或修改已保存版本。保存用户脚本后，可绑定选定设备；切换设备不会转移绑定。真实运行仍须明确授权当前会话和路由。Windows、Linux 和 macOS 的脚本导入过滤 .lua。
 
 ## 项目目录
 
