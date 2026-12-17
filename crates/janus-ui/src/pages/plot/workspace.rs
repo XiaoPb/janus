@@ -545,7 +545,47 @@ struct Pane {
     legend_columns: Rc<Cell<usize>>,
     handles: [gpui_kit::FocusHandle; 6],
 }
+#[derive(PartialEq, Eq)]
+pub(crate) struct FrozenDeviceProjection {
+    tab: usize,
+    binding: janus_services::StreamBinding,
+    source_order: Vec<String>,
+}
+
 impl PlotWorkspace {
+    /// Exact, unchanged frozen projections alone may skip a sample-triggered redraw.
+    pub(crate) fn frozen_device_windows(
+        &self,
+    ) -> BTreeMap<gpui_kit::WindowId, FrozenDeviceProjection> {
+        self.device_waves
+            .iter()
+            .filter_map(|(&tab, wave)| {
+                let id = self.dock.handle(tab)?.window_id();
+                let pane = &self.dock.panes.get(&id)?.pane;
+                let (_, doc) = self.csv.documents.get(&tab)?;
+                (pane.active == tab
+                    && pane.entry != SourcePage::Csv
+                    && pane.import_owner.is_none()
+                    && pane.editor.is_none()
+                    && pane.fixed_editor.is_none()
+                    && doc.paused
+                    && !doc.stale
+                    && !doc.running
+                    && !doc.data.x.is_empty())
+                .then(|| {
+                    (
+                        id,
+                        FrozenDeviceProjection {
+                            tab,
+                            binding: wave.binding,
+                            source_order: doc.source_order.clone(),
+                        },
+                    )
+                })
+            })
+            .collect()
+    }
+
     fn options_fields(file: &Import, window: &mut Window, cx: &mut Cx<'_>) -> [Field; 4] {
         let field = |value: String, w: &mut Window, c: &mut Cx<'_>| {
             c.new(|cx| InputState::new(w, cx).default_value(value))

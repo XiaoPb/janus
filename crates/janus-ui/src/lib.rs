@@ -74,6 +74,68 @@ pub struct DeviceView {
 mod help;
 mod session_windows;
 
+fn unchanged_frozen_windows<T: Ord + Copy, S: PartialEq>(
+    before: &std::collections::BTreeMap<T, S>,
+    after: &std::collections::BTreeMap<T, S>,
+) -> Vec<T> {
+    before
+        .iter()
+        .filter_map(|(id, stamp)| (after.get(id) == Some(stamp)).then_some(*id))
+        .collect()
+}
+
+enum EventRefresh {
+    None,
+    General,
+    SamplesExcept(Vec<gpui_kit::WindowId>),
+}
+
+impl EventRefresh {
+    fn publish(self, cx: &mut Context<JanusApp>) {
+        match self {
+            Self::None => {}
+            Self::General => cx.notify(),
+            Self::SamplesExcept(frozen) => {
+                // The owner is a render dependency of every detached plot. An owner
+                // notification would dirty all of them, even without their observers.
+                let owner = cx.entity_id();
+                cx.defer(move |cx| {
+                    for handle in cx.windows() {
+                        if frozen.binary_search(&handle.window_id()).is_ok() {
+                            continue;
+                        }
+                        let _ = handle.update(cx, |root, window, cx| {
+                            // GPUI Kit wraps each application's content in a
+                            // distinct base::Root. Notify the actual window's
+                            // wrapper, not the shared content/state entity.
+                            if root.entity_id() == owner {
+                                // Also support an unwrapped primary without
+                                // notifying a dependency of the frozen child.
+                                window.refresh();
+                            } else {
+                                cx.notify(root.entity_id());
+                            }
+                        });
+                    }
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod sample_refresh_tests {
+    use super::unchanged_frozen_windows;
+
+    #[test]
+    fn sample_refresh_skips_only_the_same_unchanged_frozen_window() {
+        use std::collections::BTreeMap;
+        let before = BTreeMap::from([(1, (42, 0)), (2, (43, 0)), (3, (44, 0)), (4, (45, 0))]);
+        let after = BTreeMap::from([(1, (42, 0)), (2, (43, 1)), (4, (46, 0)), (5, (48, 0))]);
+        assert_eq!(unchanged_frozen_windows(&before, &after), vec![1]);
+    }
+}
+
 pub struct JanusApp {
     help_window: help::HelpWindow,
     session_windows: session_windows::Dock,
@@ -257,9 +319,7 @@ impl JanusApp {
                     if this
                         .update(cx, |view, cx| {
                             view.service.dispatch_ready();
-                            if view.drain_events() {
-                                cx.notify();
-                            }
+                            view.drain_events().publish(cx);
                         })
                         .is_err()
                     {
@@ -283,10 +343,13 @@ impl JanusApp {
                 loop {
                     let Ok(next) = this.update(cx, |view, cx| {
                         view.service.dispatch_ready();
-                        let changed = view.drain_events() | view.validate_live_repeats(cx);
+                        let events = view.drain_events();
+                        let changed = view.validate_live_repeats(cx);
                         let timer_changed = view.service.automation_tick_timers(Instant::now());
                         if changed || timer_changed {
                             cx.notify();
+                        } else {
+                            events.publish(cx);
                         }
                         view.service.automation_timer_next_wake()
                     }) else {
@@ -335,14 +398,16 @@ impl JanusApp {
                         pages::settings::check_if_due(view, cx);
                     }
                     view.status_second = second;
-                    if view.drain_events()
-                        | (!view.is_mock()
-                            && (view.validate_live_repeats(cx)
-                                | view.service.automation_tick_non_timers(Instant::now())))
+                    let events = view.drain_events();
+                    if (!view.is_mock()
+                        && (view.validate_live_repeats(cx)
+                            | view.service.automation_tick_non_timers(Instant::now())))
                         | (view.is_mock() && view.devices_ui.tick(cx))
                         | show_clock
                     {
                         cx.notify();
+                    } else {
+                        events.publish(cx);
                     }
                 }) {
                     Ok(()) => {}
@@ -905,8 +970,9 @@ impl JanusApp {
         cx.notify();
     }
 
-    fn drain_events(&mut self) -> bool {
+    fn drain_events(&mut self) -> EventRefresh {
         let hardware = !self.is_mock();
+        let mut samples = false;
         let mut changed = hardware
             && (self.poll_tcp_listener_tabs() | self.poll_captures() | self.poll_mqtt_recovery());
         let log_failed = runtime_log::failed();
@@ -986,7 +1052,7 @@ impl JanusApp {
                     if self.terminal_auto_scroll {
                         self.terminal_scroll.scroll_to_bottom();
                     }
-                    changed = true;
+                    samples = true;
                 }
                 AppEvent::PlotPoint {
                     device_id,
@@ -1023,11 +1089,11 @@ impl JanusApp {
                             PlotSample { ts, value },
                         );
                     }
-                    changed = true;
+                    samples = true;
                 }
                 AppEvent::FrameReceived { device_id, frame } => {
                     if self.live_configs.contains_key(&device_id) && frame.device_id == device_id {
-                        changed |= self.devices_ui.accept_wire(
+                        samples |= self.devices_ui.accept_wire(
                             device_id,
                             frame.direction == Direction::Tx,
                             frame.raw,
@@ -1038,19 +1104,40 @@ impl JanusApp {
                 AppEvent::Transport { session, event, .. } => {
                     changed |= self.observe_serial_settings(session, &event);
                     changed |= self.devices_ui.observe_repeat(session, &event);
-                    changed |= self.devices_ui.observe_network(session, event);
+                    let is_data = matches!(&event, janus_services::TransportEvent::Data { .. });
+                    let network_changed = self.devices_ui.observe_network(session, event);
+                    if is_data {
+                        samples |= network_changed;
+                    } else {
+                        changed |= network_changed;
+                    }
                 }
                 AppEvent::Status { .. } => {}
             }
         }
-        if changed && hardware {
+        let frozen_before =
+            (hardware && samples && !changed).then(|| self.plot_workspace.frozen_device_windows());
+        if (changed || samples) && hardware {
             self.sync_uart_plot();
         }
         #[cfg(all(windows, feature = "mcp-local-dev"))]
         {
             changed |= self.poll_local_mcp();
         }
-        changed
+        if changed {
+            return EventRefresh::General;
+        }
+        if !samples {
+            return EventRefresh::None;
+        }
+        if let Some(before) = frozen_before.filter(|before| !before.is_empty()) {
+            let after = self.plot_workspace.frozen_device_windows();
+            let frozen = unchanged_frozen_windows(&before, &after);
+            if !frozen.is_empty() {
+                return EventRefresh::SamplesExcept(frozen);
+            }
+        }
+        EventRefresh::General
     }
 
     pub(crate) fn ui_tokens(&self) -> ui::Tokens {
