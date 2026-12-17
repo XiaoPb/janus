@@ -25,4 +25,5 @@
 - [Janus 设备自动化执行计划](37-automation-execution-plan.md)
 - [多设备自动化与设备快捷操作方案](40-multi-device-automation-plan.md)
 - [41 - Janus future implementation and verification roadmap](41-unreleased-features-roadmap.md)
+- [42 · Lua 独立 API 文档窗口实施计划](42-lua-help-window.md)
 - [Janus 正式 UI 文案白名单](ui-copy-whitelist.md)
