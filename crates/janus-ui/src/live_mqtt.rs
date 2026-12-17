@@ -22,6 +22,26 @@ use janus_services::{
 use std::{path::PathBuf, sync::Arc};
 use subscription_colors::SubscriptionColors;
 
+// The shared terminal stores a static reason; render it in the locale of this window.
+pub(super) const SESSION_DUPLICATE_SUB: &str = "Already subscribed or pending";
+const SESSION_INVALID_SUB: &str = "Invalid subscription filter";
+pub(super) const SESSION_EXACT_TOPIC: &str = "Exact topic required";
+pub(super) const SESSION_INVALID_JSON: &str = "Invalid JSON";
+pub(super) const SESSION_CONFIRM_RETAIN: &str = "Confirm clearing retained message";
+pub(super) const SESSION_CONFIRM_EMPTY: &str = "Confirm empty payload";
+
+fn session_error(reason: &str, en: bool) -> &str {
+    match reason {
+        SESSION_DUPLICATE_SUB => tr2(en, "已订阅或等待确认", SESSION_DUPLICATE_SUB),
+        SESSION_INVALID_SUB => tr2(en, "订阅筛选器无效", SESSION_INVALID_SUB),
+        SESSION_EXACT_TOPIC => tr2(en, "请输入非空精确主题", SESSION_EXACT_TOPIC),
+        SESSION_INVALID_JSON => tr2(en, "无效 JSON", SESSION_INVALID_JSON),
+        SESSION_CONFIRM_RETAIN => tr2(en, "确认清除保留消息", SESSION_CONFIRM_RETAIN),
+        SESSION_CONFIRM_EMPTY => tr2(en, "再次点击确认空消息", SESSION_CONFIRM_EMPTY),
+        _ => reason,
+    }
+}
+
 fn has_rail(grid: Grid) -> bool {
     grid.fits(&[(6, 170.), (18, 450.)])
 }
@@ -275,7 +295,7 @@ pub(super) struct Book {
     open: Option<bool>,
     advanced: bool,
     blocked: bool,
-    status: Option<String>,
+    status: Option<UiNotice>,
     deleting: bool,
     drafts: HashMap<String, SavedDraft>,
     clean_session: bool,
@@ -660,7 +680,6 @@ impl JanusApp {
         }
         net.errors.remove(&Route::Mqtt);
         book.status = None;
-        let en = self.language == Language::English;
         let was_delete = std::mem::take(&mut book.deleting);
         cx.notify();
         match act {
@@ -833,14 +852,7 @@ impl JanusApp {
                         s.kind == "mqtt"
                             && s.network.as_ref().and_then(|l| l.profile_id.as_ref()) == Some(id)
                     }) {
-                        book.status = Some(
-                            tr2(
-                                en,
-                                "请先关闭对应会话标签",
-                                "Close this profile’s session tab first",
-                            )
-                            .into(),
-                        );
+                        book.status = Some(UiNotice::CloseProfileTab);
                         return;
                     }
                     if !was_delete {
@@ -855,8 +867,7 @@ impl JanusApp {
                     let websocket_path = book.ws_path(cx);
                     let name = book.name(cx);
                     if name.is_empty() {
-                        book.status =
-                            Some(tr2(en, "请输入连接名称", "Enter a connection name").into());
+                        book.status = Some(UiNotice::ProfileNameRequired);
                         return;
                     }
                     if let Err(err) = target("mqtt", &p, &ca, false) {
@@ -871,26 +882,17 @@ impl JanusApp {
                             p.tls,
                         )
                     }) {
-                        book.status =
-                            Some(tr2(en, "连接参数无效", "Invalid connection parameters").into());
+                        book.status = Some(UiNotice::InvalidConnection);
                         return;
                     }
                     let Some(keep_alive) = value(&book.keep_alive, cx).trim().parse::<u16>().ok()
                     else {
-                        book.status =
-                            Some(tr2(en, "连接参数无效", "Invalid connection parameters").into());
+                        book.status = Some(UiNotice::InvalidConnection);
                         return;
                     };
                     let mqtt5_session_expiry = if book.protocol == MqttVersion::V5 {
                         let Some(expiry) = book.mqtt5_expiry(cx) else {
-                            book.status = Some(
-                                tr2(
-                                    en,
-                                    "\u{8fde}\u{63a5}\u{53c2}\u{6570}\u{65e0}\u{6548}",
-                                    "Invalid connection parameters",
-                                )
-                                .into(),
-                            );
+                            book.status = Some(UiNotice::InvalidConnection);
                             return;
                         };
                         expiry
@@ -922,14 +924,7 @@ impl JanusApp {
                     profiles.push(profile);
                 }
                 if !path().is_some_and(|p| MqttProfile::save_book(&p, &profiles).is_ok()) {
-                    book.status = Some(
-                        tr2(
-                            en,
-                            "保存失败，原配置未更改。请检查输入或目录。",
-                            "Save failed; check values and directory.",
-                        )
-                        .into(),
-                    );
+                    book.status = Some(UiNotice::ProfileSaveFailed);
                     return;
                 }
                 book.profiles = profiles;
@@ -942,7 +937,7 @@ impl JanusApp {
                     net.ca_pick = None;
                 }
                 book.selected = selected;
-                book.status = Some(tr2(en, "已保存到本机", "Saved locally").into());
+                book.status = Some(UiNotice::ProfileSaved);
             }
         }
     }
@@ -1505,7 +1500,7 @@ pub(in super::super) fn landing(
         ))
     }
     if let Some(msg) = net.errors.get(&Route::Mqtt).or(b.status.as_ref()) {
-        main = main.child(text(msg.clone(), t.ink).truncate())
+        main = main.child(text(msg.localized(en).to_owned(), t.ink).truncate())
     }
     let mut footer = line()
         .flex_shrink_0()
@@ -2491,7 +2486,7 @@ pub(in super::super) fn session(
     if let Some(err) = link
         .error
         .as_deref()
-        .or_else(|| (!s.error.is_empty()).then_some(s.error))
+        .or_else(|| (!s.error.is_empty()).then(|| session_error(s.error, en)))
     {
         page = page.child(text(err, t.danger).truncate())
     }
@@ -2548,7 +2543,7 @@ impl JanusApp {
         }
         let Some(net) = &ui.network else { return false };
         if let Some(err) = net.errors.get(&Route::Mqtt) {
-            eprintln!("JANUS_MQTT_LOCAL_FAILED {err}");
+            eprintln!("JANUS_MQTT_LOCAL_FAILED {}", err.localized(true));
             return true;
         }
         if net.busy.contains(&Route::Mqtt) {
@@ -2647,6 +2642,29 @@ impl JanusApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retained_mqtt_feedback_follows_the_current_language() {
+        let retained = UiNotice::ProfileSaved;
+        assert_eq!(retained.localized(false), "已保存到本机");
+        assert_eq!(retained.localized(true), "Saved locally");
+        assert_eq!(retained.localized(false), "已保存到本机");
+        let retained = UiNotice::ProfileNameRequired;
+        assert_eq!(retained.localized(false), "请输入连接名称");
+        assert_eq!(retained.localized(true), "Enter a connection name");
+        for (reason, zh) in [
+            (SESSION_DUPLICATE_SUB, "已订阅或等待确认"),
+            (SESSION_INVALID_SUB, "订阅筛选器无效"),
+            (SESSION_EXACT_TOPIC, "请输入非空精确主题"),
+            (SESSION_INVALID_JSON, "无效 JSON"),
+            (SESSION_CONFIRM_RETAIN, "确认清除保留消息"),
+            (SESSION_CONFIRM_EMPTY, "再次点击确认空消息"),
+        ] {
+            assert_eq!(session_error(reason, false), zh);
+            assert_eq!(session_error(reason, true), reason);
+            assert_eq!(session_error(reason, false), zh);
+        }
+        assert_eq!(session_error("driver: raw", false), "driver: raw");
+    }
     #[test]
     fn mqtt_timestamp_uses_event_zone_and_wraps_midnight() {
         let east = DisplayClock::in_zone(jiff::tz::offset(8).to_time_zone(), false, true);
@@ -2947,11 +2965,7 @@ impl JanusApp {
             Some(options)
         })();
         let Some(options) = options else {
-            let en = self.language == Language::English;
-            net.errors.insert(
-                Route::Mqtt,
-                tr2(en, "连接参数无效", "Invalid connection parameters").into(),
-            );
+            net.errors.insert(Route::Mqtt, UiNotice::InvalidConnection);
             cx.notify();
             return;
         };
@@ -3159,9 +3173,9 @@ impl JanusApp {
             }),
         ) else {
             s.error = if janus_services::mqtt::valid_filter(&filter) {
-                "Already subscribed or pending / 已订阅或等待确认"
+                SESSION_DUPLICATE_SUB
             } else {
-                "Invalid subscription filter / 订阅筛选器无效"
+                SESSION_INVALID_SUB
             };
             cx.notify();
             return false;

@@ -18,6 +18,66 @@ use std::sync::Arc;
 pub(super) use tcp_server::entry_grid as tcp_entry_grid;
 
 const BLE_SCAN_INPUT_WIDTH: f32 = 92.;
+// Store the reason, never a label formatted in the locale of the triggering event.
+#[derive(Debug)]
+enum UiNotice {
+    PortRange,
+    HostRequired,
+    CaRequired,
+    MqttIdentityRequired,
+    ClientIdInUse,
+    DeviceConnected,
+    InvalidConnection,
+    CloseProfileTab,
+    ProfileNameRequired,
+    ProfileSaveFailed,
+    ProfileSaved,
+    Raw(String),
+}
+impl UiNotice {
+    // Non-UI clients keep the diagnostic contract instead of inheriting the UI locale.
+    fn diagnostic(&self) -> &str {
+        match self {
+            Self::HostRequired => "请输入主机名或 IP 地址 / Enter a host name or IP address",
+            Self::CaRequired => "TLS: 请选择 CA 证书 / Select a CA certificate",
+            _ => self.localized(true),
+        }
+    }
+
+    fn localized(&self, en: bool) -> &str {
+        let (zh, english) = match self {
+            Self::PortRange => ("端口：1–65535", "Port: 1–65535"),
+            Self::HostRequired => ("请输入主机名或 IP 地址", "Enter a host name or IP address"),
+            Self::CaRequired => ("TLS：请选择 CA 证书", "TLS: Select a CA certificate"),
+            Self::MqttIdentityRequired => (
+                "MQTT：主机和客户端 ID（1–65535 个 UTF-8 字节）",
+                "MQTT: host and Client ID (1–65535 UTF-8 bytes)",
+            ),
+            Self::ClientIdInUse => ("客户端 ID 已使用", "Client ID already in use"),
+            Self::DeviceConnected => ("设备已连接", "Device already connected"),
+            Self::InvalidConnection => ("连接参数无效", "Invalid connection parameters"),
+            Self::CloseProfileTab => (
+                "请先关闭对应会话标签",
+                "Close this profile’s session tab first",
+            ),
+            Self::ProfileNameRequired => ("请输入连接名称", "Enter a connection name"),
+            Self::ProfileSaveFailed => (
+                "保存失败，原配置未更改。请检查输入或目录。",
+                "Save failed; check values and directory.",
+            ),
+            Self::ProfileSaved => ("已保存到本机", "Saved locally"),
+            Self::Raw(value) => return value,
+        };
+        if en { english } else { zh }
+    }
+}
+
+impl From<UiNotice> for String {
+    fn from(notice: UiNotice) -> Self {
+        notice.diagnostic().to_owned()
+    }
+}
+
 static BLE_SCAN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn scan_rows(devices: &[ScanDevice]) -> Vec<(String, String, String)> {
@@ -45,13 +105,13 @@ struct MqttConnect {
     websocket_path: Option<String>,
 }
 impl MqttConnect {
-    fn target(self, base: NetworkTarget) -> Result<NetworkTarget, String> {
+    fn target(self, base: NetworkTarget) -> Result<NetworkTarget, UiNotice> {
         let options = self.options;
         if let Some(path) = self.websocket_path {
             let (host, port, ca) = match base {
                 NetworkTarget::MqttTcp { host, port, .. } => (host, port, None),
                 NetworkTarget::MqttTls { host, port, ca, .. } => (host, port, Some(ca)),
-                _ => return Err("unexpected MQTT connection target".into()),
+                _ => return Err(UiNotice::Raw("unexpected MQTT connection target".into())),
             };
             if !janus_services::MqttProfile::valid_websocket_endpoint(
                 &host,
@@ -59,7 +119,7 @@ impl MqttConnect {
                 &path,
                 ca.is_some(),
             ) {
-                return Err("Invalid connection parameters".into());
+                return Err(UiNotice::InvalidConnection);
             }
             return Ok(NetworkTarget::MqttWebSocketConfigured {
                 host,
@@ -101,7 +161,7 @@ impl MqttConnect {
                     options,
                 }
             }
-            _ => return Err("unexpected MQTT connection target".into()),
+            _ => return Err(UiNotice::Raw("unexpected MQTT connection target".into())),
         })
     }
 }
@@ -147,6 +207,7 @@ impl DeviceWorkspace {
             websocket_path: profile.websocket_path.clone(),
         }
         .target(base)
+        .map_err(Into::into)
     }
 }
 
@@ -297,7 +358,7 @@ pub(super) struct Network {
     gatt_drafts: Vec<(ScanDevice, GattDraft)>,
     lua_ble_reservations: Vec<(ScanDevice, std::sync::Weak<()>)>,
     busy: HashSet<Route>,
-    errors: HashMap<Route, String>,
+    errors: HashMap<Route, UiNotice>,
     book: Option<mqtt::Book>,
     ca_pick: Option<String>,
     scan: Scan,
@@ -414,7 +475,7 @@ fn editor(k: &'static str, w: &mut Window, cx: &mut Cx<'_>) -> Editor {
     }
     e
 }
-fn target(k: &str, p: &Profile, ca: &str, echo: bool) -> Result<NetworkTarget, String> {
+fn target(k: &str, p: &Profile, ca: &str, echo: bool) -> Result<NetworkTarget, UiNotice> {
     if echo && k == "tcp" {
         return Ok(NetworkTarget::LocalEcho);
     }
@@ -424,12 +485,12 @@ fn target(k: &str, p: &Profile, ca: &str, echo: bool) -> Result<NetworkTarget, S
         .parse::<u16>()
         .ok()
         .filter(|p| *p != 0)
-        .ok_or("Port: 1–65535")?;
+        .ok_or(UiNotice::PortRange)?;
     let host = p.host.trim();
     match k {
         "tcp" => {
             if host.is_empty() {
-                return Err("请输入主机名或 IP 地址 / Enter a host name or IP address".into());
+                return Err(UiNotice::HostRequired);
             }
             Ok(NetworkTarget::TcpHost {
                 host: host.into(),
@@ -451,7 +512,7 @@ fn target(k: &str, p: &Profile, ca: &str, echo: bool) -> Result<NetworkTarget, S
                 });
             }
             if ca.trim().is_empty() {
-                return Err("TLS: 请选择 CA 证书 / Select a CA certificate".into());
+                return Err(UiNotice::CaRequired);
             }
             Ok(NetworkTarget::MqttTls {
                 host: host.into(),
@@ -460,7 +521,7 @@ fn target(k: &str, p: &Profile, ca: &str, echo: bool) -> Result<NetworkTarget, S
                 ca: ca.trim().into(),
             })
         }
-        _ => Err("MQTT: host and Client ID (1–65535 UTF-8 bytes)".into()),
+        _ => Err(UiNotice::MqttIdentityRequired),
     }
 }
 fn same_mqtt_identity(a: &Profile, b: &Profile) -> bool {
@@ -1533,15 +1594,7 @@ impl JanusApp {
                 .any(|(peer, hold)| peer.same_device(&device) && hold.strong_count() != 0)
             {
                 net.busy.remove(&route);
-                net.errors.insert(
-                    route,
-                    if self.language == Language::English {
-                        "Device already connected"
-                    } else {
-                        "设备已连接"
-                    }
-                    .into(),
-                );
+                net.errors.insert(route, UiNotice::DeviceConnected);
                 cx.notify();
                 return;
             }
@@ -1554,15 +1607,7 @@ impl JanusApp {
                         .and_then(|l| l.ble_peer.as_ref())
                         .is_some_and(|p| p.same_device(&device))
             }) {
-                net.errors.insert(
-                    route,
-                    if self.language == Language::English {
-                        "Device already connected"
-                    } else {
-                        "设备已连接"
-                    }
-                    .into(),
-                );
+                net.errors.insert(route, UiNotice::DeviceConnected);
                 net.busy.remove(&route);
                 cx.notify();
                 return;
@@ -1640,7 +1685,7 @@ impl JanusApp {
                             crate::runtime_log::emit(crate::runtime_log::Event::TransportError(
                                 crate::runtime_log::Transport::Ble,
                             ));
-                            net.errors.insert(route, e);
+                            net.errors.insert(route, UiNotice::Raw(e));
                         }
                     }
                     cx.notify();
@@ -1687,13 +1732,12 @@ impl JanusApp {
                         == mqtt_websocket_path.as_ref()
             })
         {
-            net.errors
-                .insert(route, "Client ID already in use / 客户端 ID 已使用".into());
+            net.errors.insert(route, UiNotice::ClientIdInUse);
             cx.notify();
             return;
         }
         let chosen = if rfc {
-            rfc2217::target(&p)
+            rfc2217::target(&p).map_err(UiNotice::Raw)
         } else {
             target(k, &p, &ca, echo)
         };
@@ -1885,7 +1929,7 @@ impl JanusApp {
                                 };
                             }
                         } else {
-                            net.errors.insert(route, e);
+                            net.errors.insert(route, UiNotice::Raw(e));
                         }
                     }
                 }
@@ -1954,7 +1998,7 @@ impl JanusApp {
                 .value()
                 .to_string();
                 if k == "mqtt" && !exact(&topic) {
-                    s.error = "Exact topic required / 请输入非空精确主题";
+                    s.error = mqtt::SESSION_EXACT_TOPIC;
                     return;
                 }
                 if matches!(a, Action::Subscribe) {
@@ -1965,7 +2009,7 @@ impl JanusApp {
                     if link.view.snapshot.subscriptions.contains(&topic)
                         || link.pending.values().any(|v| v == &topic)
                     {
-                        s.error = "Already subscribed or pending / 已订阅或等待确认";
+                        s.error = mqtt::SESSION_DUPLICATE_SUB;
                         return;
                     }
                     match self.service.execute(key, Control::Subscribe(topic.clone())) {
@@ -1990,16 +2034,16 @@ impl JanusApp {
                     && view.json
                     && serde_json::from_str::<serde_json::Value>(&value).is_err()
                 {
-                    s.error = "无效 JSON / Invalid JSON";
+                    s.error = mqtt::SESSION_INVALID_JSON;
                     return;
                 }
                 let empty = k == "mqtt" && value.is_empty();
                 if empty && view.confirm_empty.as_deref() != Some(&topic) {
                     view.confirm_empty = Some(topic.clone());
                     s.error = if view.retain {
-                        "确认清除保留消息 / Confirm clearing retained message"
+                        mqtt::SESSION_CONFIRM_RETAIN
                     } else {
-                        "再次点击确认空消息 / Confirm empty payload"
+                        mqtt::SESSION_CONFIRM_EMPTY
                     };
                     return;
                 }
@@ -2084,7 +2128,7 @@ impl JanusApp {
         let current = ui.active_tab("ble");
         let net = ui.network.as_mut().unwrap();
         if let Some(e) = net.errors.get(&Route::Ble) {
-            let reason = match e.as_str() {
+            let reason = match e.localized(true) {
                 "target busy" => "busy",
                 "occupancy unavailable" => "unverified",
                 _ => "failed",
@@ -2296,7 +2340,10 @@ impl Network {
             .pt(px(space::SM))
             .border_t_1()
             .border_color(rgb(t.line));
-        let mut notice = self.errors.get(&route).map(|e| text(e.clone(), t.danger));
+        let mut notice = self
+            .errors
+            .get(&route)
+            .map(|e| text(e.localized(en).to_owned(), t.danger));
         let count;
         if k == "ble" {
             if let Some(Err(e)) = &self.scan.result {
@@ -3034,6 +3081,36 @@ mod tests {
             }
         ));
         assert!(!ui.mock.sessions.contains_key(&2));
+    }
+    #[test]
+    fn connection_notice_follows_the_display_language_without_changing_target() {
+        let mut draft = defaults_with_route("tcp", || None);
+        draft.port = "0".into();
+        let notice = target("tcp", &draft, "", false)
+            .err()
+            .expect("invalid connection target");
+        assert_eq!(notice.localized(false), "端口：1–65535");
+        assert_eq!(notice.localized(true), "Port: 1–65535");
+        assert_eq!(notice.localized(false), "端口：1–65535");
+        draft.port = "9000".into();
+        draft.host.clear();
+        let notice = target("tcp", &draft, "", false)
+            .err()
+            .expect("invalid connection target");
+        assert_eq!(notice.localized(false), "请输入主机名或 IP 地址");
+        assert_eq!(notice.localized(true), "Enter a host name or IP address");
+        let mut draft = defaults("mqtt");
+        draft.tls = true;
+        let notice = target("mqtt", &draft, "", false)
+            .err()
+            .expect("invalid connection target");
+        assert_eq!(notice.localized(false), "TLS：请选择 CA 证书");
+        assert_eq!(notice.localized(true), "TLS: Select a CA certificate");
+        let retained = UiNotice::DeviceConnected;
+        assert_eq!(retained.localized(false), "设备已连接");
+        assert_eq!(retained.localized(true), "Device already connected");
+        let diagnostic = UiNotice::Raw("adapter / 原始 COM6".into());
+        assert_eq!(diagnostic.localized(false), diagnostic.localized(true));
     }
     #[test]
     fn tcp_initial_and_reset_target_is_editable_route_address() {

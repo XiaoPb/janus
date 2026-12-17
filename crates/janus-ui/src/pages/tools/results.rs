@@ -16,7 +16,10 @@ fn rows(op: Operation, input: &str, en: bool) -> Result<Vec<(&'static str, Strin
                 input.len()
             };
             rows.push((w("转换结果", "Result"), result));
-            rows.push((w("字节数", "Length"), format!("{bytes} bytes")));
+            rows.push((
+                w("字节数", "Length"),
+                format!("{bytes} {}", w("字节", "bytes")),
+            ));
             rows.push((w("反向转换", "Reverse"), input.to_owned()));
         }
         Base64 | FromBase64 => {
@@ -86,6 +89,12 @@ pub(super) fn view(op: Operation, input: &str, t: Tokens, en: bool) -> Div {
 #[cfg(test)]
 mod tests {
     use super::{Operation::*, rows};
+    #[test]
+    fn hex_result_length_follows_current_language() {
+        assert_eq!(rows(TextToHex, "Hi", false).unwrap()[1].1, "2 字节");
+        assert_eq!(rows(TextToHex, "Hi", true).unwrap()[1].1, "2 bytes");
+        assert_eq!(rows(HexToText, "48 69", false).unwrap()[1].1, "2 字节");
+    }
     #[test]
     fn rows_follow_edited_input() {
         let values = rows(FromBase64, "SGk=", false).unwrap();
