@@ -7,12 +7,11 @@ mod subscription_colors;
 #[path = "live_mqtt/subscriptions.rs"]
 mod subscriptions;
 use gpui_kit::{
-    Anchor, ClipboardItem, Focusable, PathPromptOptions,
+    ClipboardItem, PathPromptOptions,
     component::{
         bubble::{Bubble, BubbleContent, BubbleVariant},
         message::{Message, MessageAlignment, MessageContent, MessageHeader},
         message_scroller::{MessageScroller, MessageScrollerState},
-        popover::Popover,
     },
 };
 use janus_core::time::DisplayClock;
@@ -1813,16 +1812,24 @@ fn mqtt_shared_filters_match_actual_topic_levels_and_keep_system_rules() {
     assert!(!filter_matches_topic("$share/g\0/plant/#", "plant/1"));
 }
 
-fn matches(m: &MqttMessage, v: &View, q: &str, encoding: TerminalEncoding) -> bool {
+fn matches(
+    m: &MqttMessage,
+    v: &View,
+    matcher: Option<&log_filter::Matcher>,
+    encoding: TerminalEncoding,
+) -> bool {
     m.sequence > v.clear
         && (v.dir == 0 || (v.dir == 1) == (m.direction == Direction::Rx))
         && confirmed_filter(v).is_none_or(|t| filter_matches_topic(t, &m.topic))
-        && (q.is_empty()
-            || m.topic.contains(q)
-            || encoding
+        && matcher.is_none_or(|matcher| {
+            let payload = encoding
                 .codec()
-                .decode_without_bom_handling_and_without_replacement(&m.payload)
-                .is_some_and(|s| s.contains(q)))
+                .decode_without_bom_handling_and_without_replacement(&m.payload);
+            matcher.matches_fields(&[
+                (Some(m.topic.as_str()), m.topic.as_bytes()),
+                (payload.as_deref(), &m.payload),
+            ])
+        })
 }
 #[derive(Debug)]
 struct Transcript {
@@ -1903,13 +1910,17 @@ fn scroller(v: &View, rows: &[Arc<MqttMessage>], cx: &mut Cx<'_>) -> Entity<Mess
     }
     transcript.state.clone()
 }
-fn visible_messages(v: &View, q: &str, encoding: TerminalEncoding) -> Vec<Arc<MqttMessage>> {
+fn visible_messages(
+    v: &View,
+    matcher: Option<&log_filter::Matcher>,
+    encoding: TerminalEncoding,
+) -> Vec<Arc<MqttMessage>> {
     let mut rows = v
         .paused
         .as_ref()
         .unwrap_or(&v.snapshot.messages)
         .iter()
-        .filter(|m| matches(m, v, q, encoding))
+        .filter(|m| matches(m, v, matcher, encoding))
         .cloned()
         .collect::<Vec<_>>();
     if v.reverse {
@@ -2009,7 +2020,6 @@ fn stream(
     let l = move |zh, eng| tr2(en, zh, eng);
     let id = s.id;
     let key = s.network.as_ref().unwrap().key;
-    let q = value(&f.query, cx);
     let encoding = s.effective_encoding();
     let mut wrap = stack().flex_1().min_h_0().overflow_hidden();
     let mut header = row().flex_wrap();
@@ -2089,7 +2099,6 @@ fn stream(
                 )),
         );
     }
-    let search_label = l("过滤主题或内容", "Filter topic or payload");
     header = header.child(
         Button::new("mqtt-order")
             .small()
@@ -2107,47 +2116,10 @@ fn stream(
                 }
             })),
     );
-    header = header.child(div().flex_1().min_w_0()).child(
-        Popover::new(format!("mqtt-search-{id}-{}", key.epoch))
-            .track_focus(&f.query.read(cx).focus_handle(cx))
-            .anchor(Anchor::TopRight)
-            .trigger(
-                Button::new("mqtt-search-trigger")
-                    .ghost()
-                    .size(px(control::TERMINAL))
-                    .tooltip(search_label)
-                    .accessibility_label(search_label)
-                    .toggled(!q.is_empty())
-                    .child(Icon::new(IconId::Search).size(px(control::INLINE_ICON))),
-            )
-            .child(
-                row()
-                    .w(px(control::COMFORTABLE * 6.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(profile_form::terminal_input(&f.query).aria_label(search_label)),
-                    )
-                    .children((!q.is_empty()).then(|| {
-                        Button::new("mqtt-search-clear")
-                            .ghost()
-                            .size(px(control::TERMINAL))
-                            .tooltip(l("清除", "Clear"))
-                            .accessibility_label(l("清除", "Clear"))
-                            .child(Icon::new(IconId::Close).size(px(control::INLINE_ICON)))
-                            .on_click(JanusApp::window_listener(cx, move |app, _, w, cx| {
-                                if subscriptions::view_mut(app, key, w).is_some()
-                                    && let Some(fields) = app.devices_ui.fields.get(&id)
-                                {
-                                    set(&fields.query.clone(), "", w, cx);
-                                    cx.notify();
-                                }
-                            }))
-                    })),
-            ),
-    );
-    if !q.is_empty() || confirmed_filter(v).is_some() || v.dir != 0 {
+    header = header
+        .child(div().flex_1().min_w_0())
+        .child(log_filter_ui::trigger(s, f, en, cx));
+    if f.log_filter.applied(s.epoch).is_some() || confirmed_filter(v).is_some() || v.dir != 0 {
         header = header.child(text(
             format!("{} {}", l("匹配", "Matches"), rows.len()),
             t.ink_muted,
@@ -2332,7 +2304,7 @@ pub(in super::super) fn session(
     v.subscription_ui.sync(v);
     let rows = Arc::new(visible_messages(
         v,
-        &value(&f.query, cx),
+        f.log_filter.applied(s.epoch),
         s.effective_encoding(),
     ));
     let toolbar = row()
@@ -2727,17 +2699,32 @@ mod tests {
         };
         v.snapshot.subscriptions.push("a".into());
         v.snapshot.messages.push(message(6, Direction::Rx, "a"));
-        let snap = visible_messages(&v, "val", TerminalEncoding::Utf8);
+        let snap = visible_messages(&v, Some(&test_matcher("val")), TerminalEncoding::Utf8);
         assert_eq!(snap.iter().map(|m| m.sequence).collect::<Vec<_>>(), [2, 5]);
-        assert!(visible_messages(&v, "missing", TerminalEncoding::Utf8).is_empty());
+        assert!(
+            visible_messages(&v, Some(&test_matcher("missing")), TerminalEncoding::Utf8).is_empty()
+        );
         assert_eq!(v.paused.as_ref().unwrap()[0].sequence, 1);
         assert_eq!(v.snapshot.messages[0].sequence, 6);
         v.reverse = true;
         assert_eq!(
-            visible_messages(&v, "", TerminalEncoding::Utf8)[0].sequence,
+            visible_messages(&v, None, TerminalEncoding::Utf8)[0].sequence,
             5
         );
         assert_eq!(snap[0].sequence, 2);
+    }
+
+    fn test_matcher(pattern: &str) -> log_filter::Matcher {
+        log_filter::Matcher::compile(
+            &[log_filter::Rule {
+                pattern: pattern.into(),
+                mode: log_filter::Mode::Plain,
+                case_sensitive: true,
+            }],
+            log_filter::Logic::All,
+            |s| Ok(s.as_bytes().to_vec()),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -2752,18 +2739,79 @@ mod tests {
             mqtt_qos: None,
             payload: Arc::from(&b"sample"[..]),
         };
-        assert!(matches(&m, &v, "amp", TerminalEncoding::Utf8));
-        assert!(!matches(&m, &v, "absent", TerminalEncoding::Utf8));
+        assert!(matches(
+            &m,
+            &v,
+            Some(&test_matcher("amp")),
+            TerminalEncoding::Utf8
+        ));
+        assert!(!matches(
+            &m,
+            &v,
+            Some(&test_matcher("absent")),
+            TerminalEncoding::Utf8
+        ));
         v.dir = 2;
-        assert!(!matches(&m, &v, "", TerminalEncoding::Utf8));
+        assert!(!matches(&m, &v, None, TerminalEncoding::Utf8));
         v.dir = 1;
         v.snapshot.subscriptions.push("a".into());
         v.topic = Some("a".into());
-        assert!(!matches(&m, &v, "", TerminalEncoding::Utf8));
+        assert!(!matches(&m, &v, None, TerminalEncoding::Utf8));
         v.topic = None;
         v.clear = 9;
-        assert!(!matches(&m, &v, "", TerminalEncoding::Utf8));
+        assert!(!matches(&m, &v, None, TerminalEncoding::Utf8));
     }
+    #[test]
+    fn mqttx_filter_rules_apply_per_field_without_cross_field_regex() {
+        use log_filter::{Logic, Matcher, Mode, Rule};
+        let mut message = MqttMessage {
+            sequence: 1,
+            topic: "sensor/temp".into(),
+            timestamp_ms: 0,
+            direction: Direction::Rx,
+            retain: false,
+            mqtt_qos: None,
+            payload: Arc::from(&b"sample"[..]),
+        };
+        let rule = |mode, pattern: &str| Rule {
+            pattern: pattern.into(),
+            mode,
+            case_sensitive: true,
+        };
+        let compile = |rules: &[Rule], logic| {
+            Matcher::compile(rules, logic, |text| Ok(text.as_bytes().to_vec())).unwrap()
+        };
+        let view = View::default();
+        let accepts = |message: &MqttMessage, matcher: &Matcher| {
+            matches(message, &view, Some(matcher), TerminalEncoding::Utf8)
+        };
+        let topic = rule(Mode::Plain, "sensor");
+        let payload = rule(Mode::Plain, "sample");
+        let missing = rule(Mode::Plain, "absent");
+        assert!(accepts(
+            &message,
+            &compile(&[topic.clone(), payload], Logic::All)
+        ));
+        assert!(!accepts(
+            &message,
+            &compile(&[topic.clone(), missing.clone()], Logic::All)
+        ));
+        assert!(accepts(&message, &compile(&[topic, missing], Logic::Any)));
+        assert!(!accepts(
+            &message,
+            &compile(&[rule(Mode::Regex, "temp\\s*sample")], Logic::All)
+        ));
+        message.payload = Arc::from(&b"\xff\0"[..]);
+        assert!(!accepts(
+            &message,
+            &compile(&[rule(Mode::Regex, "^$")], Logic::All)
+        ));
+        assert!(accepts(
+            &message,
+            &compile(&[rule(Mode::Extended, r"\xFF\0")], Logic::All)
+        ));
+    }
+
     #[test]
     fn mqttx_preview_preserves_binary() {
         assert_eq!(payload(&[255, 128], TerminalEncoding::Utf8), "FF 80 ");

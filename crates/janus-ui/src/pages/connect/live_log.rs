@@ -14,7 +14,7 @@ const VIEW_BYTES: usize = 1024 * 1024;
 #[derive(PartialEq, Eq)]
 struct Format {
     english: bool,
-    query: String,
+    filter_revision: Option<(u64, u64)>,
     rx_paths: Vec<janus_services::ble::Path>,
     rx_only: bool,
     hex: bool,
@@ -47,7 +47,7 @@ pub(super) fn log_text(
     english: bool,
     clock: impl Fn(u64) -> String,
 ) -> Projection {
-    project(s, query, english, false, clock)
+    project(s, log_filter(s, query), english, false, clock)
 }
 
 type LogStreamKey<'a> = (bool, Option<janus_services::ble::Path>, &'a str);
@@ -78,14 +78,96 @@ impl<'a> LogDecoder<'a> {
     }
 }
 
+fn logical_text(content: &str) -> std::borrow::Cow<'_, str> {
+    let content = content
+        .strip_suffix("\r\n")
+        .or_else(|| content.strip_suffix(['\r', '\n']))
+        .unwrap_or(content);
+    if content.contains('\r') {
+        content.replace("\r\n", "\n").replace('\r', "\n").into()
+    } else {
+        content.into()
+    }
+}
+
+/// Evaluate exactly one captured row at a time. Stateful text/ANSI decoding
+/// must run even on an excluded row, as later records can complete its bytes.
+pub(super) fn filtered_rows(
+    s: &Session,
+    matcher: Option<&log_filter::Matcher>,
+) -> Option<Vec<usize>> {
+    let gatt = s
+        .network
+        .as_ref()
+        .map(network::Link::gatt_filter)
+        .unwrap_or_default();
+    if matcher.is_none() && !s.rx_only && gatt.is_empty() {
+        return None;
+    }
+    let count = s.paused.as_ref().map_or(s.lines.len(), Vec::len);
+    let mut decoder = LogDecoder::default();
+    let mut ansi: std::collections::HashMap<LogStreamKey<'_>, terminal_ansi::Stream> =
+        std::collections::HashMap::new();
+    let mut visible = String::new();
+    let mut colors = Vec::new();
+    Some(
+        (0..count)
+            .filter(|&index| {
+                let Some(row) = current_row(s, index) else {
+                    return false;
+                };
+                let eligible = !(s.rx_only && row.tx)
+                    && (row.tx
+                        || gatt.is_empty()
+                        || row.gatt.is_some_and(|path| gatt.contains(&path)));
+                let Some(matcher) = matcher else {
+                    return eligible;
+                };
+                let raw = &row.data[..row.data.len().min(VIEW_BYTES)];
+                // Mixed Extended and text rules still share this single logical row.
+                let normalized;
+                let value = if s.display_hex {
+                    if !eligible {
+                        return false;
+                    }
+                    visible.clear();
+                    for (i, byte) in raw.iter().take(VIEW_BYTES / 3).enumerate() {
+                        if i != 0 {
+                            visible.push(' ');
+                        }
+                        let _ = write!(visible, "{byte:02X}");
+                    }
+                    visible.as_str()
+                } else {
+                    normalized = logical_text(decoder.decode(s, row));
+                    if s.ansi {
+                        let key = (row.tx, row.gatt, row.route.as_str());
+                        visible.clear();
+                        colors.clear();
+                        ansi.entry(key).or_default().append(
+                            &normalized,
+                            false,
+                            &mut visible,
+                            &mut colors,
+                        );
+                        visible.as_str()
+                    } else {
+                        normalized.as_ref()
+                    }
+                };
+                eligible && matcher.matches(value, raw)
+            })
+            .collect(),
+    )
+}
+
 fn project(
     s: &Session,
-    query: &str,
+    rows: Option<Vec<usize>>,
     english: bool,
     dark: bool,
     clock: impl Fn(u64) -> String,
 ) -> Projection {
-    let rows = log_filter(s, query);
     let matches = rows.as_ref().map_or_else(
         || s.paused.as_ref().map_or(s.lines.len(), Vec::len),
         Vec::len,
@@ -166,7 +248,7 @@ fn project(
     result.text.reserve(used.min(VIEW_BYTES));
     let mut streams = std::collections::HashMap::new();
     let mut decoder = LogDecoder::default();
-    let searching = !query.trim().is_empty() && !s.display_hex;
+    let searching = rows.is_some() && !s.display_hex;
     let mut cursor = 0;
     let mut scratch = String::new();
     let mut scratch_colors = Vec::new();
@@ -174,7 +256,7 @@ fn project(
         if searching {
             for j in cursor..idx {
                 if let Some(hidden) = current_row(s, j) {
-                    let content = decoder.decode(s, hidden);
+                    let content = logical_text(decoder.decode(s, hidden));
                     if s.ansi {
                         let key = (hidden.tx, hidden.gatt, hidden.route.as_str());
                         scratch.clear();
@@ -182,7 +264,7 @@ fn project(
                         streams
                             .entry(key)
                             .or_insert_with(terminal_ansi::Stream::default)
-                            .append(content, dark, &mut scratch, &mut scratch_colors);
+                            .append(&content, dark, &mut scratch, &mut scratch_colors);
                     }
                 }
             }
@@ -197,25 +279,14 @@ fn project(
         }
         result.text.push_str(&line[..header]);
         let key = (row.tx, row.gatt, row.route.as_str());
-        let content = decoder.decode(s, row);
-        let content = content
-            .strip_suffix("\r\n")
-            .or_else(|| content.strip_suffix(['\r', '\n']))
-            .unwrap_or(content);
-        let normalized;
-        let content = if content.contains('\r') {
-            normalized = content.replace("\r\n", "\n").replace('\r', "\n");
-            &normalized
-        } else {
-            content
-        };
+        let content = logical_text(decoder.decode(s, row));
         if s.ansi {
             streams
                 .entry(key)
                 .or_insert_with(terminal_ansi::Stream::default)
-                .append(content, dark, &mut result.text, &mut result.colors);
+                .append(&content, dark, &mut result.text, &mut result.colors);
         } else {
-            result.text.push_str(content);
+            result.text.push_str(&content);
         }
         if result.text.len() > VIEW_BYTES || row.data.len() > VIEW_BYTES {
             let end = result
@@ -384,17 +455,12 @@ impl DeviceWorkspace {
         let p = prefs.applied();
         // Match the shell locale, including screenshot overrides and live changes.
         let english = self.search_language == Some(Language::English);
-        let query = if f.tools.finding {
-            f.query.read(cx).value().trim().to_owned()
-        } else {
-            String::new()
-        };
         let n = s.paused.as_ref().map_or(s.lines.len(), Vec::len);
         use gpui_kit::component::theme::ActiveTheme;
         let key = Key {
             format: Format {
                 english,
-                query,
+                filter_revision: f.log_filter.revision(s.epoch),
                 rx_paths: s
                     .network
                     .as_ref()
@@ -444,7 +510,7 @@ impl DeviceWorkspace {
         }
         let projection = project(
             s,
-            &key.format.query,
+            filtered_rows(s, f.log_filter.applied(s.epoch)),
             english,
             key.format.ansi_dark.unwrap_or(false),
             |time| {
@@ -795,6 +861,81 @@ impl DeviceWorkspace {
         window.dispatch_keystroke(gpui_kit::Keystroke::parse(redo).unwrap(), cx);
         draw(window, cx);
         assert_eq!(draft.read(cx).value().as_ref(), "22");
+        // Native Ctrl/Cmd+F from the ordinary focused composer opens the panel,
+        // but neither applying nor clicking outside should close it.
+        window.dispatch_keystroke(
+            gpui_kit::Keystroke::parse(if cfg!(target_os = "macos") {
+                "cmd-f"
+            } else {
+                "ctrl-f"
+            })
+            .unwrap(),
+            cx,
+        );
+        draw(window, cx);
+        let epoch = app.update(cx, |m, cx| {
+            let s = m.devices_ui.mock.sessions.get_mut(&id).unwrap();
+            s.max_lines = 100;
+            s.ingest(s.epoch, false, b"FILTER_OK\r\n".to_vec(), 90, String::new());
+            let f = m.devices_ui.fields.get_mut(&id).unwrap();
+            // Verify Ctrl/Cmd+F reached this exact active session.
+            f.log_filter.smoke_apply(s.epoch, window, cx);
+            cx.notify();
+            s.epoch
+        });
+        draw(window, cx);
+        assert!(editor.read(cx).value().ends_with("FILTER_OK"));
+        assert_eq!(app.read(cx).devices_ui.fields[&id].log.matches, 1);
+        use gpui_kit::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, point};
+        let bounds = editor.read(cx).input_bounds();
+        let position = point(bounds.origin.x + px(space::XS), bounds.center().y);
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Default::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Default::default(),
+                click_count: 1,
+            }),
+            cx,
+        );
+        draw(window, cx);
+        assert!(app.read(cx).devices_ui.fields[&id].log_filter.open(epoch));
+        app.update(cx, |m, cx| {
+            m.goto(crate::Route::Home);
+            cx.notify();
+        });
+        draw(window, cx);
+        app.update(cx, |m, cx| {
+            m.goto(crate::Route::Uart);
+            cx.notify();
+        });
+        draw(window, cx);
+        assert!(app.read(cx).devices_ui.fields[&id].log_filter.open(epoch));
+        assert_eq!(app.read(cx).devices_ui.fields[&id].log.matches, 1);
+        app.update(cx, |m, cx| {
+            m.devices_ui
+                .fields
+                .get_mut(&id)
+                .unwrap()
+                .log_filter
+                .smoke_clear(epoch);
+            cx.notify();
+        });
+        draw(window, cx);
+        assert!(app.read(cx).devices_ui.fields[&id].log.matches > 1);
+        eprintln!(
+            "JANUS_LOG_FILTER_OK hotkey=true applied=true outside=true tab_restore=true clear=true"
+        );
         eprintln!(
             "JANUS_LIVE_LOG append=ok viewport=ok resume=ok quiet=ok disabled=ok pause=ok history=ok rollover=ok select_all=ok readonly=ok composer_undo=ok"
         );
@@ -804,6 +945,51 @@ impl DeviceWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn applied_filter_matches_logical_rows_and_keeps_hidden_stream_prefix() {
+        use log_filter::{Logic, Matcher, Mode, Rule};
+        let mut s = Session::new(1, "uart", 0);
+        s.stamp = false;
+        s.rx_only = true;
+        s.ansi = true;
+        s.encoding = TerminalEncoding::Gbk;
+        for (i, (tx, bytes)) in [
+            (false, b"\x1b[31m\xd6".as_slice()),
+            (true, b"\xd0ERR42\r\n"),
+            (false, b"\xd0ERR42\r\n"),
+            (false, b"NO MATCH\r\n"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            s.ingest(s.epoch, tx, bytes.to_vec(), i as u64, String::new());
+        }
+        let matcher = |mode, pattern: &str| {
+            Matcher::compile(
+                &[Rule {
+                    pattern: pattern.into(),
+                    mode,
+                    case_sensitive: true,
+                }],
+                Logic::All,
+                |text| s.encoding.encode(text),
+            )
+            .unwrap()
+        };
+        let anchored = matcher(Mode::Regex, "^\u{4e2d}ERR42$");
+        let rows = filtered_rows(&s, Some(&anchored));
+        assert_eq!(rows, Some(vec![2]));
+        let result = project(&s, rows, false, false, |_| unreachable!());
+        assert_eq!(result.text, "\u{4e2d}ERR42");
+        assert_eq!(result.colors.len(), 1);
+        assert_eq!(result.colors[0].range, 0..result.text.len());
+        let extended = matcher(Mode::Extended, r"ERR42\r\n");
+        assert_eq!(filtered_rows(&s, Some(&extended)), Some(vec![2]));
+        assert_eq!(filtered_rows(&s, None), Some(vec![0, 2, 3]));
+        assert_eq!(s.lines.len(), 4);
+        assert_eq!(&s.lines[2].data, b"\xd0ERR42\r\n");
+    }
 
     #[test]
     fn log_leading_tracks_small_fonts_without_changing_large_rows() {

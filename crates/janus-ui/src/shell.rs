@@ -514,6 +514,9 @@ impl JanusApp {
                 }
             }))
             .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                if this.device_log_filter_key(e, window, cx) {
+                    return;
+                }
                 if e.keystroke.key == "escape" {
                     this.cancel_session_tab_drag();
                     this.cancel_plot_tab_drag();

@@ -310,7 +310,7 @@ fn controls(
                 ));
         let active = match action {
             Action::Pause => s.paused.is_some(),
-            Action::Find => f.tools.finding,
+            Action::Find => f.log_filter.open(s.epoch) || f.log_filter.applied(s.epoch).is_some(),
             Action::Display(_) => s.display_hex,
             Action::Stamp => s.stamp,
             Action::Scope => s.rx_only,
@@ -351,7 +351,7 @@ fn controls(
         attach_terminal_action(b, s, action, disabled, cx)
     };
     let paused = s.paused.is_some();
-    let searching = f.tools.finding;
+    let searching = f.log_filter.open(s.epoch) || f.log_filter.applied(s.epoch).is_some();
     let recording = f
         .capture
         .as_ref()
@@ -423,22 +423,7 @@ fn controls(
             false,
             cx,
         ),
-        b(
-            Action::Find,
-            if searching {
-                l("收起查找", "Close find")
-            } else {
-                l("查找", "Find")
-            },
-            if searching {
-                IconId::SearchOff
-            } else {
-                IconId::Search
-            },
-            false,
-            cx,
-        )
-        .toggled(searching),
+        b(Action::Find, l("查找", "Find"), IconId::Search, false, cx).toggled(searching),
         b(
             Action::Preview,
             l("导出", "Export"),

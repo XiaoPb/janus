@@ -4305,6 +4305,7 @@ dependencies = [
  "objc2-uniform-type-identifiers",
  "png",
  "raw-window-handle",
+ "regex",
  "rfd",
  "rmp-serde",
  "rust-i18n",

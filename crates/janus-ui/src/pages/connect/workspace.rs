@@ -44,6 +44,10 @@ mod capture;
 mod export;
 #[path = "hardware.rs"]
 mod hardware;
+#[path = "log_filter.rs"]
+pub(crate) mod log_filter;
+#[path = "log_filter_ui.rs"]
+mod log_filter_ui;
 #[path = "../../live_network.rs"]
 pub(super) mod network;
 #[path = "profile_form.rs"]
@@ -213,7 +217,6 @@ struct LogTools {
     command: bool,
     indicate: bool,
     history: bool,
-    finding: bool,
     snapshot: Option<(usize, String)>,
 }
 struct Fields {
@@ -225,7 +228,7 @@ struct Fields {
     repeat: Option<repeat::Run>,
     log: live_log::LiveLog,
     tools: LogTools,
-    query: Entity<InputState>,
+    log_filter: log_filter_ui::State,
     modal_focus: FocusHandle,
     screen_focus: FocusHandle,
     input_mode_revision: u64,
@@ -872,13 +875,6 @@ impl DeviceWorkspace {
             });
         })
         .detach();
-        let query = cx.new(|cx| InputState::new(w, cx));
-        cx.subscribe(&query, |_, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify()
-            }
-        })
-        .detach();
         let interval = cx.new(|cx| InputState::new(w, cx).default_value("1000"));
         cx.subscribe(&interval, |_, _, e: &InputEvent, cx| {
             if matches!(e, InputEvent::Change) {
@@ -896,7 +892,7 @@ impl DeviceWorkspace {
                 repeat_open: false,
                 interval,
                 repeat: None,
-                query,
+                log_filter: Default::default(),
                 tools: LogTools::default(),
                 log: live_log::LiveLog::new(id, w, cx),
                 modal_focus: cx.focus_handle(),
@@ -1023,7 +1019,9 @@ impl DeviceWorkspace {
             }
             Action::Latest => f.log.latest = true,
             Action::Find => {
-                f.tools.finding = !f.tools.finding;
+                if !s.screen_visible() && s.panel.is_none() {
+                    f.log_filter.show(s.epoch, w, cx);
+                }
                 f.tools.snapshot = None;
             }
             Action::ClosePreview => f.tools.snapshot = None,
@@ -1031,14 +1029,9 @@ impl DeviceWorkspace {
                 f.tools.snapshot = if f.tools.snapshot.is_some() {
                     None
                 } else {
-                    let query = f.query.read(cx).value();
-                    Some(export_sample(
+                    Some(export_sample_rows(
                         s,
-                        if f.tools.finding && !s.screen_visible() {
-                            query.as_ref()
-                        } else {
-                            ""
-                        },
+                        live_log::filtered_rows(s, f.log_filter.applied(s.epoch)),
                     ))
                 };
             }
@@ -2472,6 +2465,10 @@ fn attach_terminal_action(
                 {
                     return;
                 }
+                if matches!(a, Action::Find) {
+                    log_filter_ui::open_captured(app, id, epoch, w, cx);
+                    return;
+                }
                 if matches!(a, Action::Preview) && !app.is_mock() {
                     export::terminal(app, id, epoch, origin, cx);
                     return;
@@ -3184,6 +3181,7 @@ fn current_row(s: &Session, i: usize) -> Option<&super::device_mock::Line> {
     }
     .map(std::sync::Arc::as_ref)
 }
+#[cfg(test)]
 fn log_filter(s: &Session, query: &str) -> Option<Vec<usize>> {
     let q = query.trim().to_ascii_lowercase();
     let gatt = s
@@ -3238,8 +3236,11 @@ fn log_filter(s: &Session, query: &str) -> Option<Vec<usize>> {
     )
 }
 // Only a bounded preview is retained: no file picker, disk writes or clipboard.
+#[cfg(test)]
 fn export_sample(s: &Session, query: &str) -> (usize, String) {
-    let rows = log_filter(s, query);
+    export_sample_rows(s, log_filter(s, query))
+}
+fn export_sample_rows(s: &Session, rows: Option<Vec<usize>>) -> (usize, String) {
     let count = rows.as_ref().map_or_else(
         || s.paused.as_ref().map_or(s.lines.len(), Vec::len),
         Vec::len,
@@ -3637,27 +3638,6 @@ fn terminal(
     // Budget the composer before the log. A zero flex basis keeps intrinsic
     // Textarea measurements from forcing the send row outside the shell.
     let mut page = card().flex_1().min_h_0().child(bar);
-    if f.tools.finding && !s.screen_visible() {
-        let count = f.log.matches;
-        page = page.child(
-            terminal_row()
-                .child(
-                    div().flex_1().child(
-                        profile_form::terminal_input(&f.query)
-                            .aria_label("查找收发记录")
-                            .cleanable(true),
-                    ),
-                )
-                .child(text(
-                    if en {
-                        result_count(count)
-                    } else {
-                        format!("{count} 条匹配")
-                    },
-                    t.ink_muted,
-                )),
-        );
-    }
     if let Some((n, sample)) = &f.tools.snapshot {
         page = page.child(
             terminal_row()
@@ -4270,7 +4250,11 @@ fn session_with_panel(
     en: bool,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
-    let mut root = div().relative().size_full().child(terminal);
+    let mut root = div()
+        .relative()
+        .size_full()
+        .child(terminal)
+        .children(log_filter_ui::panel(s, f, t, en, cx));
     if let Some(active_panel) = s.panel {
         let viewport = div().id("device-panel").size_full().p(px(space::MD));
         let dialog = panel(s, f, t, en, cx);
@@ -4467,6 +4451,23 @@ impl Action {
 }
 
 impl JanusApp {
+    pub(crate) fn device_log_filter_key(
+        &mut self,
+        event: &KeyDownEvent,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
+    ) -> bool {
+        if self.route.is_device()
+            && log_filter_ui::shortcut(&event.keystroke)
+            && log_filter_ui::open_for_session(self, w, cx)
+        {
+            cx.stop_propagation();
+            true
+        } else {
+            false
+        }
+    }
+
     fn screen_key(
         &mut self,
         id: u64,

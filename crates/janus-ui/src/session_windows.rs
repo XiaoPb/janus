@@ -1038,6 +1038,12 @@ impl Render for SessionView {
                         .text_color(rgb(t.ink))
                         .font_family(app.preferences.interface_family(tab.0).to_owned())
                         .text_size(px(app.visual_font_size() as f32))
+                        .capture_key_down(JanusApp::window_listener(
+                            cx,
+                            |app, e: &KeyDownEvent, window, cx| {
+                                app.device_log_filter_key(e, window, cx);
+                            },
+                        ))
                         .on_key_down(JanusApp::window_listener(
                             cx,
                             |app, e: &KeyDownEvent, window, cx| {

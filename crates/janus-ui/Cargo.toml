@@ -14,6 +14,7 @@ mcp-local-dev = ["janus-services/mcp-local-dev"]
 fixture-driver = ["gpui-kit/driver"]
 
 [dependencies]
+regex = "1"
 janus-automation-lua = { path = "../janus-automation-lua" }
 janus-core.workspace = true
 janus-services = { workspace = true, features = ["ble-native"] }
