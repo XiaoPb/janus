@@ -1956,9 +1956,9 @@ fn card(t: Tokens) -> gpui_kit::Div {
 const CSV_PREVIEW_KEY_WIDTH: f32 = 113.;
 const CSV_ROW_NUMBER_WIDTH: f32 = 48.;
 const CSV_ROW_ROLE_WIDTH: f32 = 65.;
-const Y_TICK_WIDTH: f32 = space::SM;
-const Y_LABEL_INSET: f32 = space::XS;
-const Y_LANE_WIDTH: f32 = control::FORM * 2.;
+const Y_TICK_WIDTH: f32 = space::XS + space::XXS;
+const Y_LABEL_INSET: f32 = space::XXS;
+const Y_LANE_WIDTH: f32 = control::FORM + space::XXL;
 const OVERVIEW_TRACE_STROKE: f32 = space::HAIRLINE;
 const CHART_TRACE_STROKE: f32 = 1.7;
 const OVERVIEW_SAMPLE_RADIUS: f32 = space::XXS;
@@ -4029,12 +4029,12 @@ fn y_ticks_are_compact_signed_and_fit_four_lanes() {
         y_scale_coefficient(-f64::MAX, Some(308)),
     ] {
         assert!(label.bytes().filter(u8::is_ascii_digit).count() <= 5);
-        assert!(label.len() as f32 * 6. + Y_TICK_WIDTH + 2. * Y_LABEL_INSET <= Y_LANE_WIDTH);
+        assert!(label.len() as f32 * 6.5 + Y_TICK_WIDTH + 2. * Y_LABEL_INSET <= Y_LANE_WIDTH);
     }
     assert_eq!(y_scale_coefficient(-0.012346, None), "-0.0123");
     assert_eq!(y_gutters(1), (Y_LANE_WIDTH, 0.));
-    assert_eq!(y_gutters(4), (128., 128.));
-    assert_eq!(y_gutters(5), (192., 128.));
+    assert_eq!(y_gutters(4), (112., 112.));
+    assert_eq!(y_gutters(5), (168., 112.));
 }
 
 #[test]
@@ -4416,7 +4416,7 @@ fn render_chart(
                 )),
         );
     }
-    let mut body = card(t).px(px(space::MD)).py(px(space::SM)).child(header);
+    let mut body = card(t).px(px(space::SM)).py(px(space::SM)).child(header);
     if let Some(draft) = w
         .pane
         .fixed_editor
@@ -4918,7 +4918,11 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
         .flex()
         .flex_col()
         .gap(px(space::SM))
-        .px(px(space::MD))
+        .px(px(if w.current().is_some() {
+            space::SM
+        } else {
+            space::MD
+        }))
         .py(px(space::SM))
         .text_color(rgb(t.ink));
     let Some(d) = w.current() else {
