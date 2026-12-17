@@ -1,4 +1,4 @@
-//! The GPUI Kit 0.13 Textarea is backed by gpui-base and supports readonly
+//! The GPUI Kit Textarea is backed by gpui-base and supports readonly
 //! selection. Only this bounded presentation is transformed; the transport,
 //! recording sinks and paused source own their original bytes.
 use super::*;
@@ -761,7 +761,17 @@ impl DeviceWorkspace {
         editor.update(cx, |state, cx| state.set_selected_range(0..0, cx));
         draw(window, cx);
         assert_eq!(editor.read(cx).value().as_ref(), "RX  append");
-        for key in ["ctrl-a", "backspace"] {
+        let undo = if cfg!(target_os = "macos") {
+            "cmd-z"
+        } else {
+            "ctrl-z"
+        };
+        let redo = if cfg!(target_os = "macos") {
+            "cmd-shift-z"
+        } else {
+            "ctrl-y"
+        };
+        for key in ["ctrl-a", "backspace", undo, redo] {
             window.dispatch_keystroke(gpui_kit::Keystroke::parse(key).unwrap(), cx);
             draw(window, cx);
             assert_eq!(editor.read(cx).value().as_ref(), "RX  append");
@@ -769,8 +779,24 @@ impl DeviceWorkspace {
                 assert_eq!(editor.read(cx).selected_value().as_ref(), "RX  append");
             }
         }
+        // Incoming history is a read-only projection, but the separate
+        // writable composer must keep the toolkit's editing history.
+        let draft = app.read(cx).devices_ui.fields[&id].draft.clone();
+        draft.update(cx, |state, cx| {
+            state.set_value("11", window, cx);
+            state.focus(window, cx);
+            state.replace_all("22", window, cx);
+        });
+        draw(window, cx);
+        assert_eq!(draft.read(cx).value().as_ref(), "22");
+        window.dispatch_keystroke(gpui_kit::Keystroke::parse(undo).unwrap(), cx);
+        draw(window, cx);
+        assert_eq!(draft.read(cx).value().as_ref(), "11");
+        window.dispatch_keystroke(gpui_kit::Keystroke::parse(redo).unwrap(), cx);
+        draw(window, cx);
+        assert_eq!(draft.read(cx).value().as_ref(), "22");
         eprintln!(
-            "JANUS_LIVE_LOG append=ok viewport=ok resume=ok quiet=ok disabled=ok pause=ok history=ok rollover=ok select_all=ok readonly=ok"
+            "JANUS_LIVE_LOG append=ok viewport=ok resume=ok quiet=ok disabled=ok pause=ok history=ok rollover=ok select_all=ok readonly=ok composer_undo=ok"
         );
     }
 }
