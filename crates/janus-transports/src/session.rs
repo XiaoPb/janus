@@ -112,6 +112,10 @@ pub enum Control {
     MqttPublish(SendRequest, crate::mqtt::MqttQos),
     Unsubscribe(String),
     ConfigureSerial(janus_core::ConnectParams),
+    /// Exact GATT path and mode. Success is normal TX completion; it is never
+    /// proof of a device's application-level response.
+    #[cfg(feature = "ble-native")]
+    GattWrite(SendRequest, crate::ble::WriteMode),
 }
 
 #[derive(Debug)]
@@ -130,6 +134,8 @@ pub(crate) enum Command {
     MqttPublish(RequestId, SendRequest, crate::mqtt::MqttQos),
     Unsubscribe(RequestId, crate::mqtt::MqttTopicFilter),
     ConfigureSerial(RequestId, janus_core::ConnectParams),
+    #[cfg(feature = "ble-native")]
+    GattWrite(RequestId, SendRequest, crate::ble::WriteMode),
     Close,
 }
 
@@ -584,6 +590,24 @@ impl Transport for Session {
 
     fn execute(&self, command: Control) -> Result<RequestId> {
         match command {
+            #[cfg(feature = "ble-native")]
+            Control::GattWrite(request, mode) => {
+                let path = crate::ble::Path::from_route(&request.route)
+                    .filter(|_| {
+                        !request.retain && self.capabilities.boundary == Boundary::Notification
+                    })
+                    .ok_or(TransportError::Unsupported)?;
+                if !self.gatt.as_ref().is_some_and(|catalog| {
+                    catalog
+                        .lock()
+                        .channels
+                        .iter()
+                        .any(|channel| channel.path == path && mode.supports(channel))
+                }) {
+                    return Err(TransportError::Unsupported);
+                }
+                self.submit(Operation::Write, |id| Command::GattWrite(id, request, mode))
+            }
             Control::ConfigureSerial(params) if self.capabilities.boundary == Boundary::Stream => {
                 self.submit(Operation::Control, |id| {
                     Command::ConfigureSerial(id, params)

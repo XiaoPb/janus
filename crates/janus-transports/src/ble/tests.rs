@@ -28,6 +28,8 @@ const FAIL: Path = Path {
 #[derive(Default, Clone)]
 struct Fake {
     multi: bool,
+    dual_mode: bool,
+    writes: Arc<Mutex<Vec<(Path, bool)>>>,
     calls: Arc<Mutex<Vec<&'static str>>>,
     ends: bool,
     burst: Option<Arc<Burst>>,
@@ -84,7 +86,7 @@ impl Gatt for Fake {
             Channel {
                 path: TX,
                 notify: false,
-                write: false,
+                write: self.dual_mode,
                 write_without_response: true,
             },
         ];
@@ -133,6 +135,7 @@ impl Gatt for Fake {
             .right_stream())
     }
     async fn write(&self, path: Path, data: &[u8], without: bool) -> Result<()> {
+        self.writes.lock().unwrap().push((path, without));
         if self.multi && path == EXTRA {
             assert!(!without);
             assert_eq!(data, [4]);
@@ -141,7 +144,7 @@ impl Gatt for Fake {
         }
         assert_eq!(path, TX);
         assert_eq!(data, [1, 2]);
-        assert!(without);
+        assert!(without || self.dual_mode);
         self.log("write");
         if let Some(burst) = &self.burst {
             burst.started.send(()).unwrap();
@@ -439,6 +442,134 @@ fn multiple_notifications_keep_full_paths_and_address_writes_independently() {
             .count(),
         2
     );
+}
+
+#[test]
+fn addressed_ble_write_mode_checks_capability_and_preserves_exact_tx_event() {
+    use crate::session::{Control, Event, Transport as _};
+    let fake = Fake {
+        multi: true,
+        dual_mode: true,
+        ..Default::default()
+    };
+    let mut session = Session::from(BleTransport::new(fake.clone(), config()));
+    let events = session.take_events().unwrap();
+    let next = || events.recv_timeout(Duration::from_secs(2)).unwrap();
+    let send = |path: Path, bytes: &[u8]| SendRequest {
+        route: path.into(),
+        ..SendRequest::bytes(bytes)
+    };
+    session.open().unwrap();
+    assert_eq!(next(), Event::Opening);
+    assert_eq!(next(), Event::Opened);
+    for _ in 0..2 {
+        assert!(
+            matches!(next(),Event::Data{packet,request_id:None} if packet.direction==Direction::Rx)
+        );
+    }
+
+    for request in [
+        SendRequest::bytes([4]),
+        send(EXTRA, &[4]),
+        send(RX, &[4]),
+        send(Path { service: 99, ..TX }, &[4]),
+    ] {
+        assert_eq!(
+            session.execute(Control::GattWrite(request, WriteMode::WithoutResponse)),
+            Err(Error::Unsupported)
+        );
+    }
+    let mut retained = send(TX, &[1, 2]);
+    retained.retain = true;
+    assert_eq!(
+        session.execute(Control::GattWrite(retained, WriteMode::WithResponse)),
+        Err(Error::Unsupported)
+    );
+    assert!(fake.writes.lock().unwrap().is_empty());
+    assert!(events.try_recv().is_err());
+
+    // TX defaults to no-response but an explicit request overrides it, even
+    // when both modes are supported. EXTRA has the same UUID, different service.
+    for (request, mode, path, payload) in [
+        (send(TX, &[1, 2]), WriteMode::WithResponse, TX, &[1, 2][..]),
+        (send(EXTRA, &[4]), WriteMode::WithResponse, EXTRA, &[4][..]),
+        (
+            send(TX, &[1, 2]),
+            WriteMode::WithoutResponse,
+            TX,
+            &[1, 2][..],
+        ),
+    ] {
+        let id = session.execute(Control::GattWrite(request, mode)).unwrap();
+        assert!(matches!(next(),Event::Data{packet,request_id:Some(req)}
+            if req==id && packet.route==path.into() && packet.direction==Direction::Tx
+              && packet.boundary==Boundary::Notification && packet.payload.as_ref()==payload));
+    }
+    let id = session.send(SendRequest::bytes([1, 2])).unwrap();
+    assert!(
+        matches!(next(),Event::Data{packet,request_id:Some(req)} if req==id && packet.route==TX.into())
+    );
+    assert_eq!(
+        *fake.writes.lock().unwrap(),
+        vec![(TX, false), (EXTRA, false), (TX, true), (TX, true)]
+    );
+    session.close().unwrap();
+    assert_eq!(next(), Event::Closing);
+    assert!(matches!(next(), Event::Closed { .. }));
+    assert!(events.try_recv().is_err());
+}
+#[test]
+fn addressed_write_waits_for_backend_and_cancels_without_success() {
+    use crate::session::{Control, Event, Transport as _};
+    let (tx, rx) = channel::channel(16);
+    let (started, start) = mpsc::channel();
+    let burst = Arc::new(Burst {
+        notifications: Mutex::new(Some(rx)),
+        started,
+        release: tokio::sync::Notify::new(),
+    });
+    let fake = Fake {
+        dual_mode: true,
+        burst: Some(burst.clone()),
+        ..Default::default()
+    };
+    let mut session = Session::from(BleTransport::new(fake, config()));
+    let events = session.take_events().unwrap();
+    let wait = Duration::from_secs(2);
+    let next = || events.recv_timeout(wait).unwrap();
+    session.open().unwrap();
+    assert_eq!(next(), Event::Opening);
+    assert_eq!(next(), Event::Opened);
+    let write = || {
+        Control::GattWrite(
+            SendRequest {
+                route: TX.into(),
+                ..SendRequest::bytes([1, 2])
+            },
+            WriteMode::WithResponse,
+        )
+    };
+    let id = session.execute(write()).unwrap();
+    start.recv_timeout(wait).unwrap();
+    tx.try_send(7).unwrap();
+    assert!(
+        matches!(next(),Event::Data{packet,request_id:None} if packet.direction==Direction::Rx && packet.route==RX.into() && packet.payload.as_ref()==[7])
+    );
+    assert!(
+        events.try_recv().is_err(),
+        "must not complete before backend success"
+    );
+    burst.release.notify_one();
+    assert!(
+        matches!(next(),Event::Data{packet,request_id:Some(request)} if request==id && packet.direction==Direction::Tx && packet.route==TX.into())
+    );
+    let pending = session.execute(write()).unwrap();
+    start.recv_timeout(wait).unwrap();
+    session.close().unwrap();
+    assert!(matches!(next(),Event::SendFailed{request_id,..} if request_id==pending));
+    assert_eq!(next(), Event::Closing);
+    assert!(matches!(next(), Event::Closed { .. }));
+    assert!(events.try_recv().is_err());
 }
 
 #[test]

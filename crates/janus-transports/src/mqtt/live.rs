@@ -483,6 +483,10 @@ async fn run_session(target: &Target<'_>, hello: Connect, mut cycle: Cycle<'_>) 
             Command::Send(id, request) | Command::MqttPublish(id, request, _) => {
                 out.sent(id, request, Err(failure))
             }
+            #[cfg(feature = "ble-native")]
+            Command::GattWrite(id, request, _) => {
+                out.sent(id, request, Err(TransportError::Unsupported))
+            }
             Command::Subscribe(id, ..)
             | Command::Mqtt5Subscribe(id, ..)
             | Command::Unsubscribe(id, ..)
@@ -1147,6 +1151,10 @@ async fn exchange(
                 }
                 Ok(Command::ConfigureSerial(id, _)) => {
                     out.completed(id, Err(TransportError::Unsupported))
+                }
+                #[cfg(feature = "ble-native")]
+                Ok(Command::GattWrite(id, request, _)) => {
+                    out.sent(id, request, Err(TransportError::Unsupported))
                 }
                 Ok(Command::MqttPublish(id, request, qos)) => {
                     if limits

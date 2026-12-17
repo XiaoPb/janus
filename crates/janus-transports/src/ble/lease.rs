@@ -171,6 +171,7 @@ impl GattLease {
                     deadline: Instant::now() + LIMIT,
                 }),
                 session: None,
+                session_mode: None,
                 bytes: data.to_vec(),
                 ack: Some(ack),
             })

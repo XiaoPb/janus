@@ -20,6 +20,13 @@ pub(crate) fn notice_channel() -> (Sender<Notice>, Receiver<Notice>) {
     flume::bounded(128)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum WriteIntent {
+    Default,
+    #[cfg(feature = "ble-native")]
+    Gatt(crate::ble::WriteMode),
+}
+
 enum Selected {
     Command(std::result::Result<Command, flume::RecvError>),
     Notice(std::result::Result<Notice, flume::RecvError>),
@@ -52,7 +59,11 @@ pub(crate) fn run<T: Transport + Send>(
         notices,
         out,
         route,
-        |t, id, request, out| {
+        |t, id, request, out, intent| {
+            if !matches!(intent, WriteIntent::Default) {
+                out.sent(id, request, Err(TransportError::Unsupported));
+                return Ok(());
+            }
             let result = t.send(&request.payload);
             out.sent(id, request, result.clone());
             result
@@ -66,7 +77,7 @@ pub(crate) fn run_with<T: Transport + Send>(
     notices: Receiver<Notice>,
     out: Output,
     route: Route,
-    write: impl Fn(&mut T, RequestId, SendRequest, &Output) -> Result,
+    write: impl Fn(&mut T, RequestId, SendRequest, &Output, WriteIntent) -> Result,
 ) -> Result {
     let result = loop {
         match flume::Selector::new()
@@ -75,7 +86,13 @@ pub(crate) fn run_with<T: Transport + Send>(
             .wait()
         {
             Selected::Command(Ok(Command::Send(id, request))) => {
-                if let Err(e) = write(transport, id, request, &out) {
+                if let Err(e) = write(transport, id, request, &out, WriteIntent::Default) {
+                    break Err(e);
+                }
+            }
+            #[cfg(feature = "ble-native")]
+            Selected::Command(Ok(Command::GattWrite(id, request, mode))) => {
+                if let Err(e) = write(transport, id, request, &out, WriteIntent::Gatt(mode)) {
                     break Err(e);
                 }
             }

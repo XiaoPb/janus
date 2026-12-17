@@ -66,6 +66,22 @@ pub struct Channel {
     pub write: bool,
     pub write_without_response: bool,
 }
+/// Explicit per-write mode on a discovered, exact GATT path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteMode {
+    /// Request an ATT write response. Does not imply device command execution.
+    WithResponse,
+    /// Submit without an ATT response; remote receipt is not confirmed.
+    WithoutResponse,
+}
+impl WriteMode {
+    pub(crate) fn supports(self, c: &Channel) -> bool {
+        match self {
+            Self::WithResponse => c.write,
+            Self::WithoutResponse => c.write_without_response,
+        }
+    }
+}
 #[derive(Default, Clone)]
 pub(crate) struct Catalog {
     pub channels: Vec<Channel>,
@@ -200,6 +216,7 @@ impl ExplicitWrite {
 }
 struct Write {
     explicit: Option<ExplicitWrite>,
+    session_mode: Option<WriteMode>,
     session: Option<(flume::Sender<driver::Notice>, RequestId, SendRequest)>,
     bytes: Vec<u8>,
     ack: Option<mpsc::Sender<Result<()>>>,
@@ -366,7 +383,21 @@ async fn serve<C: Gatt, I>(
                     .as_ref()
                     .and_then(|(_, _, r)| Path::from_route(&r.route))
                     .unwrap_or(cfg.tx);
-                let without_response = if path == cfg.tx {
+                let without_response = if let Some(mode) = req.session_mode {
+                    let exact = req
+                        .session
+                        .as_ref()
+                        .and_then(|(_, _, r)| Path::from_route(&r.route));
+                    let mut matches = discovered.iter().filter(|c| c.path == path);
+                    if exact != Some(path)
+                        || !matches.next().is_some_and(|c| mode.supports(c))
+                        || matches.next().is_some()
+                    {
+                        req.complete(Err(Error::Unsupported));
+                        continue;
+                    }
+                    mode == WriteMode::WithoutResponse
+                } else if path == cfg.tx {
                     cfg.without_response
                 } else if let Some(c) = discovered
                     .iter()
@@ -466,6 +497,7 @@ impl<B: BleBackend> BleTransport<B> {
         w.commands
             .try_send(Write {
                 explicit: None,
+                session_mode: None,
                 bytes: data.to_vec(),
                 ack: Some(tx),
                 session: None,
@@ -607,7 +639,7 @@ impl<B: BleBackend> From<BleTransport<B>> for Session {
                     notice_rx,
                     out,
                     rx.clone(),
-                    |t, id, request, out| {
+                    |t, id, request, out, intent| {
                         let worker = t.worker.as_ref().ok_or(Error::NotOpen)?;
                         if t.out
                             .catalog
@@ -621,6 +653,10 @@ impl<B: BleBackend> From<BleTransport<B>> for Session {
                         }
                         let write = Write {
                             explicit: None,
+                            session_mode: match intent {
+                                driver::WriteIntent::Default => None,
+                                driver::WriteIntent::Gatt(mode) => Some(mode),
+                            },
                             bytes: request.payload.to_vec(),
                             ack: None,
                             session: Some((t.out.session.as_ref().unwrap().clone(), id, request)),
