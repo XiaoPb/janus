@@ -270,21 +270,18 @@ impl DeviceWorkspace {
 fn sample_defaults(k: &str, target: usize, profile: Profile) -> MockDefaults {
     MockDefaults {
         profile: Some(profile),
-        scroll: true,
-        wrap: false,
-        lines: 2000,
-        mib: 64,
+        terminal: TerminalStartup {
+            wrap: false,
+            uart_ending: match (k, target) {
+                ("ble", 3) => 3,
+                ("ble" | "mqtt", _) => 0,
+                _ => 1,
+            },
+            ..TerminalStartup::from(&crate::pages::settings::Values::default())
+        },
         folder: r"D:\Janus\Fixture".into(),
         raw: true,
         text: false,
-        stamp: true,
-        rx_only: false,
-        hex: false,
-        eol: match (k, target) {
-            ("ble", 3) => 3,
-            ("ble" | "mqtt", _) => 0,
-            _ => 1,
-        },
     }
 }
 

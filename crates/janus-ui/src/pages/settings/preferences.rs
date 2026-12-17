@@ -11,7 +11,7 @@ pub enum Section {
     Shortcuts,
     About,
 }
-use crate::ui::ListDensity;
+use crate::{pages::connect::TerminalEncoding, ui::ListDensity};
 use Section::*;
 
 // The original picker labelled compact=false "Comfortable".
@@ -63,6 +63,32 @@ pub enum Tint {
     Custom,
 }
 
+/// "Transport default" preserves the prior native BLE HEX behavior and
+/// pre-existing v1 reception preferences on transports that used them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TerminalFormat {
+    #[default]
+    TransportDefault,
+    Text,
+    Hex,
+}
+impl TerminalFormat {
+    pub(crate) const ALL: [Self; 3] = [Self::TransportDefault, Self::Text, Self::Hex];
+
+    pub(crate) const fn is_default(&self) -> bool {
+        matches!(self, Self::TransportDefault)
+    }
+
+    pub(crate) fn select(self, default_hex: bool) -> bool {
+        match self {
+            Self::TransportDefault => default_hex,
+            Self::Text => false,
+            Self::Hex => true,
+        }
+    }
+}
+
 fn ignore_legacy_bubbles<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
     <serde::de::IgnoredAny as serde::Deserialize>::deserialize(d).map(|_| ())
 }
@@ -110,6 +136,10 @@ pub struct Values {
     #[serde(default)]
     pub dark_gray: bool,
     pub contrast: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) main_sidebar_expanded: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) device_sidebar_expanded: bool,
     pub english: bool,
     pub utc: bool,
     pub slash: bool,
@@ -117,7 +147,16 @@ pub struct Values {
     pub millis: bool,
     pub font: usize,
     pub terminal_size: u8,
+    // Historical RX preference was honored outside native BLE.
     pub hex: bool,
+    #[serde(default, skip_serializing_if = "TerminalFormat::is_default")]
+    pub(crate) receive_format: TerminalFormat,
+    #[serde(default, skip_serializing_if = "TerminalFormat::is_default")]
+    pub(crate) send_format: TerminalFormat,
+    #[serde(default, skip_serializing_if = "default_encoding")]
+    pub(crate) terminal_encoding: TerminalEncoding,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) ansi_colors: bool,
     pub ending: usize,
     pub timestamp: bool,
     #[serde(default)]
@@ -155,6 +194,9 @@ pub struct Values {
     pub raw: bool,
     pub text: bool,
 }
+fn default_encoding(encoding: &TerminalEncoding) -> bool {
+    *encoding == TerminalEncoding::default()
+}
 fn default_bits() -> u8 {
     8
 }
@@ -186,6 +228,8 @@ impl Default for Values {
             reduce: false,
             dark_gray: false,
             contrast: false,
+            main_sidebar_expanded: false,
+            device_sidebar_expanded: false,
             english: false,
             utc: false,
             slash: false,
@@ -194,6 +238,10 @@ impl Default for Values {
             font: 0,
             terminal_size: 14,
             hex: false,
+            receive_format: TerminalFormat::default(),
+            send_format: TerminalFormat::default(),
+            terminal_encoding: TerminalEncoding::default(),
+            ansi_colors: false,
             ending: 0,
             timestamp: true,
             rx_only: false,
@@ -230,6 +278,19 @@ impl Default for Values {
 pub(super) const TERMINAL_ENDINGS: [usize; 4] = [1, 3, 0, 2];
 
 impl Values {
+    pub(super) fn receive_format_choice(&self) -> TerminalFormat {
+        if self.receive_format.is_default() && self.hex {
+            TerminalFormat::Hex
+        } else {
+            self.receive_format
+        }
+    }
+
+    pub(super) fn set_receive_format(&mut self, format: TerminalFormat) {
+        self.hex = format == TerminalFormat::Hex;
+        self.receive_format = format;
+    }
+
     pub(super) fn displayed_folder(&self) -> String {
         if self.path.trim().is_empty() || self.path == janus_services::SettingsStore::DATA_ALIAS {
             self.storage_root()
@@ -280,13 +341,19 @@ impl Values {
                 opacity,
                 reduce,
                 dark_gray,
-                contrast
+                contrast,
+                main_sidebar_expanded,
+                device_sidebar_expanded
             ),
             Language => copy!(english, utc, slash, twelve, millis),
             Terminal => copy!(
                 font,
                 terminal_size,
                 hex,
+                receive_format,
+                send_format,
+                terminal_encoding,
+                ansi_colors,
                 ending,
                 timestamp,
                 rx_only,

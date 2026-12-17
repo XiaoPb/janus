@@ -1628,16 +1628,8 @@ impl JanusApp {
                             s.network = Some(link);
                             s.route = 1;
                             s.notify = true;
-                            s.display_hex = true;
-                            s.send_hex = true;
                             s.eol = 0;
-                            let prefs = app.preferences.applied();
-                            s.scroll = prefs.scroll;
-                            s.wrap = prefs.wrap;
-                            s.stamp = prefs.timestamp;
-                            s.rx_only = prefs.rx_only;
-                            s.max_lines = prefs.lines.max(1) as usize;
-                            s.max_bytes = (prefs.mib.max(1) as usize).saturating_mul(1024 * 1024);
+                            TerminalStartup::from(app.preferences.applied()).apply(&mut s);
                             ui.mock.sessions.insert(id, s);
                             ui.select_tab("ble", Some(id));
                             crate::runtime_log::emit(crate::runtime_log::Event::TransportOpened(
@@ -1861,15 +1853,8 @@ impl JanusApp {
                         }
                         s.network = Some(link);
                         s.configure(p);
-                        let prefs = app.preferences.applied();
-                        s.scroll = prefs.scroll;
-                        s.wrap = prefs.wrap;
-                        s.stamp = prefs.timestamp;
-                        s.rx_only = prefs.rx_only;
-                        s.display_hex = prefs.hex;
                         s.eol = 0;
-                        s.max_lines = prefs.lines.max(1) as usize;
-                        s.max_bytes = (prefs.mib.max(1) as usize).saturating_mul(1024 * 1024);
+                        TerminalStartup::from(app.preferences.applied()).apply(&mut s);
                         ui.mock.sessions.insert(id, s);
                         if ui.active_tab(k).is_none()
                             || (app.route == route

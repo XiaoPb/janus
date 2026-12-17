@@ -29,15 +29,19 @@ pub(super) struct Sidebar {
 
 impl Default for Sidebar {
     fn default() -> Self {
-        Self {
-            open: false,
-            width: DEFAULT_WIDTH,
-            drag: None,
-        }
+        Self::initial(false)
     }
 }
 
 impl Sidebar {
+    pub(super) fn initial(open: bool) -> Self {
+        Self {
+            open,
+            width: DEFAULT_WIDTH,
+            drag: None,
+        }
+    }
+
     fn max_width(workspace: f32) -> f32 {
         (workspace - KEEP_TERMINAL - DIVIDER - 2. * space::SM).min(MAX_WIDTH)
     }
@@ -636,9 +640,14 @@ mod tests {
 
     #[test]
     fn narrow_window_preserves_editor_width_and_does_not_forget_sidebar() {
-        let mut pane = Sidebar::default();
-        pane.begin(0., 900.);
-        pane.finish(64., 900.);
+        let prefs = crate::pages::settings::Values::default();
+        let mut original = Sidebar::initial(prefs.device_sidebar_expanded);
+        original.begin(0., 900.);
+        original.finish(64., 900.);
+        assert!(!prefs.device_sidebar_expanded);
+        assert!(original.visible_width(900.).is_some());
+
+        let pane = Sidebar::initial(true);
         assert_eq!(pane.visible_width(430.), None);
         assert_eq!(pane.visible_width(455.), None);
         assert_eq!(pane.visible_width(462.), Some(198.));

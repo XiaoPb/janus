@@ -228,14 +228,7 @@ impl JanusApp {
         let mut s = Session::new(id, "uart", 0);
         s.hardware = true;
         s.configure(p);
-        s.scroll = prefs.scroll;
-        s.wrap = prefs.wrap;
-        s.stamp = prefs.timestamp;
-        s.rx_only = prefs.rx_only;
-        s.display_hex = prefs.hex;
-        s.eol = prefs.session_ending();
-        s.max_lines = prefs.lines.max(1) as usize;
-        s.max_bytes = (prefs.mib.max(1) as usize).saturating_mul(1024 * 1024);
+        TerminalStartup::from(prefs).apply(&mut s);
         self.devices_ui.create_fields(&s, w, cx);
         if let Some(f) = self.devices_ui.fields.get_mut(&id) {
             f.applied_serial = self.live_configs.get(&id).cloned();

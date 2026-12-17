@@ -67,9 +67,8 @@ use gpui_kit::{
     *,
 };
 use janus_services::{Language as AppLanguage, ThemeMode};
-use preferences::{
-    Drafts, Feedback, MemoryOnly, SECTIONS, Section, Section::*, Values, diagnostic,
-};
+use preferences::{Drafts, Feedback, MemoryOnly, SECTIONS, Section, Section::*, diagnostic};
+pub(crate) use preferences::{TerminalFormat, Values};
 
 fn format_about_version(version: &str, revision: Option<&str>) -> String {
     match revision
@@ -506,6 +505,7 @@ fn apply(this: &mut JanusApp, cx: &mut Context<JanusApp>, persist: bool) {
         p.cancel_storage_picker();
     }
     let dirty = p.state.dirty(p.state.section);
+    let previous_main_sidebar = p.state.applied.main_sidebar_expanded;
     if p.commit(persist.then(storage::location)).is_err() {
         crate::runtime_log::emit(crate::runtime_log::Event::PreferencesFailed);
         cx.notify();
@@ -522,6 +522,8 @@ fn apply(this: &mut JanusApp, cx: &mut Context<JanusApp>, persist: bool) {
     let v = s.applied.clone();
     match s.section {
         Appearance => {
+            this.rail
+                .apply_default(previous_main_sidebar, v.main_sidebar_expanded);
             this.service.settings_mut().set_font_size(v.size);
             this.set_theme_mode(
                 [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark][v.theme],
@@ -855,17 +857,63 @@ pub fn render(
             );
             let font = body;
             body = Vec::new();
-            pair!(
-                hex,
-                Code,
-                l("prefs_display_format"),
-                w(
-                    "按文本或十六进制显示数据。",
-                    "Display bytes as text or hexadecimal."
+            let formats = [l("prefs_transport_default"), l("prefs_text"), "HEX"];
+            let format_index = |value| {
+                TerminalFormat::ALL
+                    .iter()
+                    .position(|format| *format == value)
+                    .unwrap_or(0)
+            };
+            let rx_format = l("prefs_display_format");
+            body.push(visual::field(
+                t,
+                IconId::Code,
+                rx_format,
+                "",
+                choice(
+                    "terminal-receive-format",
+                    rx_format,
+                    &formats,
+                    format_index(v.receive_format_choice()),
+                    cx,
+                    |p, i| p.state.draft.set_receive_format(TerminalFormat::ALL[i]),
                 ),
-                "HEX",
-                l("prefs_text")
-            );
+            ));
+            let tx_format = l("prefs_default_send_format");
+            body.push(visual::field(
+                t,
+                IconId::Send,
+                tx_format,
+                "",
+                choice(
+                    "terminal-send-format",
+                    tx_format,
+                    &formats,
+                    format_index(v.send_format),
+                    cx,
+                    |p, i| p.state.draft.send_format = TerminalFormat::ALL[i],
+                ),
+            ));
+            let encoding = l("prefs_terminal_encoding");
+            let encoding_names = super::connect::TerminalEncoding::ALL;
+            body.push(visual::field(
+                t,
+                IconId::Code,
+                encoding,
+                "",
+                choice(
+                    "terminal-default-encoding",
+                    encoding,
+                    &encoding_names.map(|value| value.label()),
+                    encoding_names
+                        .iter()
+                        .position(|value| *value == v.terminal_encoding)
+                        .unwrap_or(0),
+                    cx,
+                    move |p, i| p.state.draft.terminal_encoding = encoding_names[i],
+                ),
+            ));
+            toggle!(Switch, ansi_colors, Palette, l("prefs_ansi_colors"), "");
             options!(
                 ending,
                 Send,
@@ -1726,6 +1774,79 @@ mod localization_tests {
 mod recovery_tests {
     use super::{Appearance, Preferences, Terminal, Values, localized_feedback, storage};
     use std::fs;
+
+    #[test]
+    fn layout_defaults_roundtrip_and_restart_without_committing_other_sections() {
+        use super::TerminalFormat;
+        use crate::pages::connect::TerminalEncoding;
+
+        let dir = std::env::temp_dir().join(format!(
+            "janus-layout-defaults-{}-{}",
+            std::process::id(),
+            janus_core::time::wall_now().as_nanosecond(),
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("preferences-v1.json");
+        let restart = || Preferences::restore(storage::read(&path));
+        let mut p = restart();
+
+        p.commit(Some(Ok(path.clone()))).unwrap();
+        let old = fs::read_to_string(&path).unwrap();
+        for field in [
+            "main_sidebar_expanded",
+            "device_sidebar_expanded",
+            "receive_format",
+            "send_format",
+            "terminal_encoding",
+            "ansi_colors",
+        ] {
+            assert!(!old.contains(field));
+        }
+        assert!(!restart().applied().main_sidebar_expanded);
+        assert!(!restart().applied().device_sidebar_expanded);
+        let mut old_values = serde_json::to_value(Values::default()).unwrap();
+        old_values["hex"] = true.into();
+        let legacy: Values = serde_json::from_value(old_values.clone()).unwrap();
+        assert_eq!(legacy.receive_format_choice(), TerminalFormat::Hex);
+        assert!(legacy.receive_format.is_default());
+        old_values["unrelated_future_field"] = true.into();
+        assert!(serde_json::from_value::<Values>(old_values).is_err());
+
+        p.state.section = Appearance;
+        p.state.draft.main_sidebar_expanded = true;
+        p.state.draft.device_sidebar_expanded = true;
+        p.state.draft.set_receive_format(TerminalFormat::Text);
+        p.state.draft.send_format = TerminalFormat::Hex;
+        p.state.draft.terminal_encoding = TerminalEncoding::Gbk;
+        p.state.draft.ansi_colors = true;
+        p.commit(None).unwrap();
+        assert!(!restart().applied().main_sidebar_expanded);
+        assert!(p.applied().main_sidebar_expanded);
+        p.commit(Some(Ok(path.clone()))).unwrap();
+        assert!(restart().applied().device_sidebar_expanded);
+        assert!(restart().applied().receive_format.is_default());
+
+        p.state.section = Terminal;
+        p.commit(Some(Ok(path.clone()))).unwrap();
+        let mut next = restart();
+        assert!(next.applied().main_sidebar_expanded && next.applied().device_sidebar_expanded);
+        assert_eq!(next.applied().receive_format, TerminalFormat::Text);
+        assert_eq!(next.applied().send_format, TerminalFormat::Hex);
+        assert_eq!(next.applied().terminal_encoding, TerminalEncoding::Gbk);
+        assert!(next.applied().ansi_colors);
+
+        next.state.section = Terminal;
+        next.state.reset();
+        next.commit(Some(Ok(path.clone()))).unwrap();
+        assert_eq!(
+            restart().applied().terminal_encoding,
+            TerminalEncoding::Utf8
+        );
+        assert!(restart().applied().device_sidebar_expanded);
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(path.with_extension("lock")).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn toolbox_order_reloads_without_committing_unrelated_settings_draft() {

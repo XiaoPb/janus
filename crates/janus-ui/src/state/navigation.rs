@@ -65,16 +65,19 @@ pub struct Rail {
 }
 impl Default for Rail {
     fn default() -> Self {
+        Self::initial(false)
+    }
+}
+impl Rail {
+    pub fn initial(expanded: bool) -> Self {
         Self {
-            compact: true,
+            compact: !expanded,
             drag: None,
             fitted: fitted_width(shell::RAIL_LABEL_WIDTH_FALLBACK),
             manual: None,
             measured: None,
         }
     }
-}
-impl Rail {
     pub fn measure(&mut self, language: Language, size: f32, family: &str, window: &Window) {
         let mut style = window.text_style();
         style.font_family = family.to_owned().into();
@@ -132,6 +135,13 @@ impl Rail {
     pub fn toggle(&mut self) {
         self.compact = !self.compact;
         self.end_resize();
+    }
+    /// Preview a newly applied default without reapplying an unchanged one
+    /// over the operator's manual layout or losing their preferred width.
+    pub fn apply_default(&mut self, previous: bool, expanded: bool) {
+        if previous != expanded && self.compact == expanded {
+            self.toggle();
+        }
     }
     pub fn resizing(&self) -> bool {
         self.drag.is_some()
@@ -217,6 +227,29 @@ mod tests {
         assert_eq!(rail.width(), COMPACT_WIDTH);
         rail.toggle();
         assert_eq!(rail.width(), rail.intrinsic_width());
+
+        let mut configured = Rail::initial(true);
+        assert!(!configured.compact);
+        assert_eq!(configured.width(), configured.intrinsic_width());
+        configured.toggle();
+        assert!(configured.compact);
+        assert!(!Rail::initial(true).compact);
+    }
+    #[test]
+    fn applying_an_unchanged_sidebar_default_keeps_manual_layout_and_width() {
+        let mut rail = Rail::initial(true);
+        rail.resize(200.);
+        assert_eq!(rail.width(), 200.);
+        rail.toggle();
+        rail.apply_default(true, true);
+        assert!(rail.compact);
+        rail.apply_default(true, false);
+        assert!(rail.compact);
+        rail.apply_default(false, true);
+        assert!(!rail.compact);
+        assert_eq!(rail.width(), 200.);
+        rail.apply_default(true, false);
+        assert!(rail.compact);
     }
     #[test]
     fn rail_recovers_width_and_maintains_alignment() {

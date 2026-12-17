@@ -25,7 +25,7 @@
 
 ## 本轮确认的操作名
 
-- Settings: 保存并应用 / Save and apply; 仅本次应用 / Apply for this run; 可读性与动效 / Readability and motion.
+- Settings: 保存并应用 / Save and apply; 仅本次应用 / Apply for this run; 可读性与动效 / Readability and motion。侧栏默认值 / Sidebar defaults、启动时主侧栏 / Main sidebar on startup、新设备会话侧栏 / Sidebar in new device sessions、收起 / Collapsed、展开 / Expanded；收发默认值可用按设备 / Transport default、发送格式 / Send format、字符编码 / Character encoding、对应的五种编码、ANSI/VT100 颜色 / ANSI/VT100 colors。
 - Plot: 打开 CSV / Open CSV; 查看当前图 / Show current plot.
 - Toolbox: 选择记录会话 / Choose a recording session; 返回工具箱 / Back to tools.
 - BLE 扫描：扫描时长 / Scan duration；停止扫描 / Stop scan；当前时长及发现设备的实际数量。

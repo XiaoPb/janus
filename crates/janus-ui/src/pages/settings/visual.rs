@@ -981,6 +981,38 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
             "",
             size,
         ));
+    let sidebar_modes = [l("prefs_sidebar_collapsed"), l("prefs_sidebar_expanded")];
+    let main_sidebar = l("prefs_main_sidebar_startup");
+    let device_sidebar = l("prefs_device_sidebar_startup");
+    let sidebars = group(&t)
+        .child(field(
+            &t,
+            IconId::ToggleSidebar,
+            main_sidebar,
+            "",
+            choice(
+                "main-sidebar-startup",
+                main_sidebar,
+                &sidebar_modes,
+                usize::from(v.main_sidebar_expanded),
+                cx,
+                |p, i| p.state.draft.main_sidebar_expanded = i == 1,
+            ),
+        ))
+        .child(field(
+            &t,
+            IconId::ExpandSidebar,
+            device_sidebar,
+            "",
+            choice(
+                "device-sidebar-startup",
+                device_sidebar,
+                &sidebar_modes,
+                usize::from(v.device_sidebar_expanded),
+                cx,
+                |p, i| p.state.draft.device_sidebar_expanded = i == 1,
+            ),
+        ));
     let readability = group(&t)
         .child(toggle_field!(
             Switch,
@@ -1019,6 +1051,8 @@ pub(super) fn appearance(p: &Preferences, t: Tokens, locale: &'static str, cx: &
         .child(custom_colors(p, en, t, cx))
         .child(caption(w("字体与大小", "Font and size")))
         .child(font)
+        .child(caption(l("prefs_sidebar_defaults")))
+        .child(sidebars)
         .child(caption(w("可读性与动效", "Readability and motion")))
         .child(readability)
 }

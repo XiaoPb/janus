@@ -417,7 +417,7 @@ impl JanusApp {
             plot_y_error: None,
             layout_probe: None,
             material_report_pending: false,
-            rail: Default::default(),
+            rail: state::navigation::Rail::initial(preferences.applied().main_sidebar_expanded),
             input: state::shell_input::ShellInput::new(window, cx),
             preferences,
             toolbox: pages::tools::Toolbox::with_automation_root(automation_root),

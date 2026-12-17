@@ -64,7 +64,7 @@ mod session_params;
 mod session_sidebar;
 #[path = "terminal_encoding.rs"]
 mod terminal_encoding;
-pub(super) use terminal_encoding::TerminalEncoding;
+pub(crate) use terminal_encoding::TerminalEncoding;
 #[path = "terminal_screen.rs"]
 pub(super) mod terminal_screen;
 #[path = "terminal_toolbar.rs"]
@@ -240,19 +240,77 @@ struct Fields {
     config: Entity<InputState>,
     folder: Entity<InputState>,
 }
-struct MockDefaults {
-    profile: Option<Profile>,
+/// Applied defaults are captured once when a session is created. Lazy field
+/// creation, detaching, and rendering must never consult the current settings.
+#[derive(Clone, Copy)]
+struct TerminalStartup {
+    sidebar_open: bool,
     scroll: bool,
     wrap: bool,
+    stamp: bool,
+    rx_only: bool,
+    legacy_hex: bool,
+    receive_format: crate::pages::settings::TerminalFormat,
+    send_format: crate::pages::settings::TerminalFormat,
+    encoding: TerminalEncoding,
+    ansi: bool,
+    uart_ending: usize,
     lines: u32,
     mib: u32,
+}
+
+impl From<&crate::pages::settings::Values> for TerminalStartup {
+    fn from(prefs: &crate::pages::settings::Values) -> Self {
+        Self {
+            sidebar_open: prefs.device_sidebar_expanded,
+            scroll: prefs.scroll,
+            wrap: prefs.wrap,
+            stamp: prefs.timestamp,
+            rx_only: prefs.rx_only,
+            legacy_hex: prefs.hex,
+            receive_format: prefs.receive_format,
+            send_format: prefs.send_format,
+            encoding: prefs.terminal_encoding,
+            ansi: prefs.ansi_colors,
+            uart_ending: prefs.session_ending(),
+            lines: prefs.lines,
+            mib: prefs.mib,
+        }
+    }
+}
+
+impl TerminalStartup {
+    fn apply(self, session: &mut Session) {
+        session.scroll = self.scroll;
+        session.wrap = self.wrap;
+        session.stamp = self.stamp;
+        session.rx_only = self.rx_only;
+        session.max_lines = self.lines.max(1) as usize;
+        session.max_bytes = (self.mib.max(1) as usize).saturating_mul(1024 * 1024);
+        session.display_hex = self.legacy_hex;
+        // MQTTX has independent message format, topic panel and publishing UI.
+        if session.hardware && session.kind == "mqtt" {
+            return;
+        }
+        let native_ble = session.hardware && session.kind == "ble";
+        session.initial_sidebar_open =
+            self.sidebar_open && session_sidebar::supported(session.kind);
+        session.display_hex = self.receive_format.select(self.legacy_hex || native_ble);
+        session.send_hex = self.send_format.select(native_ble);
+        session.encoding = self.encoding;
+        session.ansi = self.ansi;
+        if session.kind == "uart" || !session.hardware {
+            session.eol = self.uart_ending;
+        }
+    }
+}
+
+struct MockDefaults {
+    profile: Option<Profile>,
+    terminal: TerminalStartup,
     folder: String,
     raw: bool,
     text: bool,
-    stamp: bool,
-    rx_only: bool,
-    hex: bool,
-    eol: usize,
 }
 impl MockDefaults {
     fn apply(&self, session: &mut Session) {
@@ -263,14 +321,7 @@ impl MockDefaults {
         }
         session.recording.sinks[0].selected = self.raw;
         session.recording.sinks[1].selected = self.text;
-        session.stamp = self.stamp;
-        session.rx_only = self.rx_only;
-        session.display_hex = self.hex;
-        session.eol = self.eol;
-        session.scroll = self.scroll;
-        session.wrap = self.wrap;
-        session.max_lines = self.lines.max(1) as usize;
-        session.max_bytes = (self.mib.max(1) as usize).saturating_mul(1024 * 1024);
+        self.terminal.apply(session);
         if let Some(p) = &self.profile {
             session.configure(p.clone())
         }
@@ -609,17 +660,10 @@ impl DeviceWorkspace {
                 kind,
                 MockDefaults {
                     profile: None,
-                    scroll: true,
-                    wrap: true,
-                    lines: 2000,
-                    mib: 64,
+                    terminal: TerminalStartup::from(&crate::pages::settings::Values::default()),
                     folder: r"D:\Janus\Fixture".into(),
                     raw: true,
                     text: false,
-                    stamp: true,
-                    rx_only: false,
-                    hex: false,
-                    eol: 1,
                 },
                 window,
                 cx,
@@ -887,7 +931,7 @@ impl DeviceWorkspace {
             Fields {
                 tcp_next: (fixture.hardware && k == "tcp" && !fixture.hidden_tcp_peer)
                     .then(|| Editor::new(k, idx, fixture.profile.clone(), w, cx)),
-                sidebar: Default::default(),
+                sidebar: session_sidebar::Sidebar::initial(fixture.initial_sidebar_open),
                 capture: None,
                 repeat_open: false,
                 interval,
@@ -1517,17 +1561,10 @@ fn pick(k: &'static str, n: usize, label: &str, disabled: bool, cx: &mut Cx<'_>)
                 let profile = configured_profile(k, selected, &app.preferences);
                 let defaults = MockDefaults {
                     profile: Some(profile),
-                    scroll: prefs.scroll,
-                    wrap: prefs.wrap,
-                    lines: prefs.lines,
-                    mib: prefs.mib,
+                    terminal: TerminalStartup::from(prefs),
                     folder: prefs.path.clone(),
                     raw: prefs.raw,
                     text: prefs.text,
-                    stamp: prefs.timestamp,
-                    rx_only: prefs.rx_only,
-                    hex: prefs.hex,
-                    eol: prefs.session_ending(),
                 };
                 let ui = &mut app.devices_ui;
                 let land = ui.mock.land.entry(k.into()).or_default();
@@ -5053,22 +5090,93 @@ mod defaults_tests {
         assert!(ui.requests.is_empty());
     }
     #[test]
+    fn terminal_startup_preserves_legacy_native_transports_and_explicitly_overrides_ble() {
+        use crate::pages::settings::{TerminalFormat, Values};
+        let mut legacy = Values::default();
+        legacy.ending = 1; // A saved UART CRLF must not leak to network clients.
+        let native = |kind, id, eol| {
+            let mut s = Session::new(id, kind, 0);
+            s.hardware = true;
+            s.eol = eol;
+            s.route = 1;
+            TerminalStartup::from(&legacy).apply(&mut s);
+            s
+        };
+
+        let serial = native("uart", 1, 0);
+        let mut ble = native("ble", 2, 0);
+        let tcp = native("tcp", 3, 0);
+        let accepted = native("tcp", 4, 1);
+        assert_eq!(
+            serial.validated_payload(serial.epoch, "中").unwrap(),
+            b"\xe4\xb8\xad\r\n"
+        );
+        assert!(ble.display_hex && ble.send_hex);
+        assert_eq!(
+            ble.validated_payload(ble.epoch, "ABC").unwrap(),
+            b"\x0a\xbc"
+        );
+        assert_eq!(tcp.validated_payload(tcp.epoch, "ping").unwrap(), b"ping");
+        assert_eq!(
+            accepted.validated_payload(accepted.epoch, "ping").unwrap(),
+            b"ping\n"
+        );
+
+        // New explicit settings replace BLE's device default; controls never send data.
+        legacy.receive_format = TerminalFormat::Text;
+        legacy.send_format = TerminalFormat::Text;
+        legacy.terminal_encoding = TerminalEncoding::Gbk;
+        legacy.ansi_colors = true;
+        legacy.device_sidebar_expanded = true;
+        TerminalStartup::from(&legacy).apply(&mut ble);
+        assert!(ble.initial_sidebar_open && ble.ansi);
+        assert!(!ble.display_hex && !ble.send_hex && ble.screen.is_none());
+        assert_eq!(ble.tx, 0);
+        assert_eq!(ble.validated_payload(ble.epoch, "中").unwrap(), b"\xd6\xd0");
+        let row = super::super::device_mock::Line {
+            seq: 1,
+            tx: false,
+            data: vec![0xd6, 0xd0],
+            route: "rx".into(),
+            gatt: None,
+            time: 0,
+        };
+        assert_eq!(live_log::LogDecoder::default().decode(&ble, &row), "中");
+
+        legacy.receive_format = TerminalFormat::Hex;
+        legacy.send_format = TerminalFormat::Hex;
+        let mut fresh = Session::new(5, "uart", 0);
+        fresh.hardware = true;
+        TerminalStartup::from(&legacy).apply(&mut fresh);
+        assert!(fresh.display_hex && fresh.send_hex);
+        assert_eq!(
+            fresh.validated_payload(fresh.epoch, "ABC").unwrap(),
+            b"\x0a\xbc"
+        );
+        assert!(!serial.display_hex && !serial.send_hex && !serial.initial_sidebar_open);
+
+        let mut mqtt = Session::new(6, "mqtt", 0);
+        mqtt.hardware = true;
+        TerminalStartup::from(&legacy).apply(&mut mqtt);
+        assert!(!mqtt.send_hex && !mqtt.ansi && !mqtt.initial_sidebar_open);
+        assert_eq!(mqtt.effective_encoding(), TerminalEncoding::Utf8);
+    }
+
+    #[test]
     fn new_mock_session_copies_recording_and_display_defaults_without_touching_other_sessions() {
         let existing = Session::new(1, "uart", 0);
         let mut next = Session::new(2, "uart", 1);
+        let mut values = crate::pages::settings::Values::default();
+        values.timestamp = false;
+        values.rx_only = true;
+        values.hex = true;
+        values.ending = 1;
         MockDefaults {
             profile: None,
-            scroll: true,
-            wrap: true,
-            lines: 2000,
-            mib: 64,
+            terminal: TerminalStartup::from(&values),
             folder: r"E:\Janus\Fixtures".into(),
             raw: false,
             text: true,
-            stamp: false,
-            rx_only: true,
-            hex: true,
-            eol: 3,
         }
         .apply(&mut next);
         assert!(existing.recording.sinks[0].selected);

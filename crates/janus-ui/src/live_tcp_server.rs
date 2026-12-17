@@ -212,7 +212,7 @@ impl ServerUi {
         &mut self,
         service: &mut janus_services::AppService,
         ui: &mut DeviceWorkspace,
-        prefs: &crate::pages::settings::Preferences,
+        prefs: &crate::pages::settings::Values,
     ) -> bool {
         let mut changed = false;
         for (&id, row) in &mut self.rows {
@@ -392,7 +392,7 @@ impl ListenerRow {
         &mut self,
         service: &mut janus_services::AppService,
         ui: &mut DeviceWorkspace,
-        prefs: &crate::pages::settings::Preferences,
+        prefs: &crate::pages::settings::Values,
         id: u64,
     ) -> bool {
         if self.stopped {
@@ -435,14 +435,7 @@ impl ListenerRow {
             profile.host = endpoint.ip().to_string();
             profile.port = endpoint.port().to_string();
             session.configure(profile);
-            let prefs = prefs.applied();
-            session.scroll = prefs.scroll;
-            session.wrap = prefs.wrap;
-            session.stamp = prefs.timestamp;
-            session.rx_only = prefs.rx_only;
-            session.display_hex = prefs.hex;
-            session.max_lines = prefs.lines.max(1) as usize;
-            session.max_bytes = (prefs.mib.max(1) as usize).saturating_mul(1024 * 1024);
+            TerminalStartup::from(prefs).apply(&mut session);
             slot.insert(session);
         }
         if self
@@ -465,7 +458,7 @@ impl JanusApp {
         };
         let mut tcp = std::mem::take(&mut net.tcp_server);
         let changed = net.rfc_server.poll(&self.service)
-            | tcp.poll_listeners(&mut self.service, ui, &self.preferences);
+            | tcp.poll_listeners(&mut self.service, ui, self.preferences.applied());
         ui.network.as_mut().expect("TCP registry owner").tcp_server = tcp;
         changed
     }
@@ -1591,7 +1584,10 @@ fn raw_tcp_uses_one_server_tab_and_selects_the_exact_peer_inline() {
     let mut service = AppService::with_mode(ServiceMode::Hardware);
     let mut ui = DeviceWorkspace::default();
     let mut servers = ServerUi::default();
-    let prefs = crate::pages::settings::Preferences::default();
+    let mut prefs = crate::pages::settings::Values::default();
+    prefs.device_sidebar_expanded = true;
+    prefs.terminal_encoding = TerminalEncoding::Gbk;
+    prefs.ending = 1; // The independent legacy UART CRLF is not a TCP setting.
     let external = TcpListener::bind("127.0.0.1:0").unwrap();
     let outbound_id = service.connect_tcp(external.local_addr().unwrap()).unwrap();
     let (outbound_peer, _) = external.accept().unwrap();
@@ -1629,6 +1625,23 @@ fn raw_tcp_uses_one_server_tab_and_selects_the_exact_peer_inline() {
     assert!(servers.poll_listeners(&mut service, &mut ui, &prefs));
     let (peer, endpoint) = servers.rows[&id].peers[0];
     assert_eq!(endpoint, inbound.local_addr().unwrap());
+    let accepted = &ui.mock.sessions[&peer.session_id];
+    assert!(!ui.fields.contains_key(&peer.session_id));
+    assert!(accepted.initial_sidebar_open);
+    assert_eq!(
+        accepted.validated_payload(peer.epoch, "中").unwrap(),
+        b"\xd6\xd0\n"
+    );
+    // Another applied settings snapshot affects only newly accepted peers,
+    // not an existing hidden peer whose GPUI fields have not been created.
+    prefs.device_sidebar_expanded = false;
+    prefs.terminal_encoding = TerminalEncoding::Utf8;
+    assert!(!servers.poll_listeners(&mut service, &mut ui, &prefs));
+    assert!(ui.mock.sessions[&peer.session_id].initial_sidebar_open);
+    assert_eq!(
+        ui.mock.sessions[&peer.session_id].effective_encoding(),
+        TerminalEncoding::Gbk
+    );
     for mode in [0, 2, 3, 1] {
         servers.select_mode(mode);
         assert_eq!(servers.rows[&id].endpoint, addr);
@@ -1665,6 +1678,10 @@ fn raw_tcp_uses_one_server_tab_and_selects_the_exact_peer_inline() {
     let second_peer = TcpStream::connect_timeout(&second_addr, Duration::from_secs(2)).unwrap();
     assert!(servers.poll_listeners(&mut service, &mut ui, &prefs));
     assert_eq!(servers.rows[&second_id].peers.len(), 1);
+    let (fresh, _) = servers.rows[&second_id].peers[0];
+    let fresh = &ui.mock.sessions[&fresh.session_id];
+    assert!(!fresh.initial_sidebar_open);
+    assert_eq!(fresh.effective_encoding(), TerminalEncoding::Utf8);
     assert!(!servers.rows[&second_id].stopped);
     assert!(
         service
@@ -1805,7 +1822,7 @@ fn inline_tcp_selection_routes_real_loopback_both_ways_and_rejects_stale_targets
 
     let mut service = AppService::new();
     let events = service.subscribe(EventFilter::all().event_kind(AppEventKind::Transport));
-    let prefs = crate::pages::settings::Preferences::default();
+    let prefs = crate::pages::settings::Values::default();
     let mut ui = DeviceWorkspace::default();
     let mut server = ServerUi::default();
     let listener = service
