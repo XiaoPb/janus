@@ -39,6 +39,16 @@ pub(super) fn key_bytes(
     }))
 }
 
+pub(super) fn is_copy(key: &gpui_kit::Keystroke) -> bool {
+    let m = key.modifiers;
+    let modifier = if cfg!(target_os = "macos") {
+        m.platform && !m.control
+    } else {
+        m.control && !m.platform
+    };
+    key.key == "c" && modifier && !m.alt && !m.shift && !m.function
+}
+
 pub(super) fn screen_label(en: bool) -> &'static str {
     if en { "VT100 screen" } else { "VT100 屏幕" }
 }
@@ -84,6 +94,35 @@ struct Cell {
     ink: Option<u8>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Selection {
+    range: Option<(usize, usize)>,
+    anchor: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TerminalViewport {
+    pub(super) bounds: gpui_kit::Bounds<Pixels>,
+    pub(super) column: Pixels,
+    pub(super) row_height: Pixels,
+}
+
+impl TerminalViewport {
+    fn cell(self, point: gpui_kit::Point<Pixels>, size: GridSize) -> usize {
+        let local = point - self.bounds.origin;
+        let column = ((f32::from(local.x) / f32::from(self.column)) as usize).min(size.columns - 1);
+        let row = ((f32::from(local.y) / f32::from(self.row_height)) as usize).min(size.rows - 1);
+        row * size.columns + column
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum SelectGesture {
+    Begin(usize),
+    Extend,
+    End,
+}
+
 struct Screen {
     size: GridSize,
     cells: Vec<Cell>,
@@ -91,6 +130,8 @@ struct Screen {
     row: usize,
     col: usize,
     ink: Option<u8>,
+    selection_watch: Option<(usize, usize)>,
+    selection_overwritten: bool,
 }
 
 impl Default for Screen {
@@ -108,6 +149,8 @@ impl Screen {
             row: 0,
             col: 0,
             ink: None,
+            selection_watch: None,
+            selection_overwritten: false,
         }
     }
 
@@ -158,18 +201,32 @@ impl Screen {
         if self.row + 1 < self.size.rows {
             self.row += 1;
         } else {
+            self.selection_overwritten |= self.selection_watch.is_some();
             let clear = self.first_row * self.size.columns;
             self.cells[clear..clear + self.size.columns].fill(Cell::default());
             self.first_row = (self.first_row + 1) % self.size.rows;
         }
     }
 
+    fn mark_selection_write(&mut self, index: usize) {
+        if let Some((start, end)) = self.selection_watch {
+            let cols = self.size.columns;
+            let row = (index / cols + self.size.rows - self.first_row) % self.size.rows;
+            self.selection_overwritten |= (start..=end).contains(&(row * cols + index % cols));
+        }
+    }
+
     fn erase(&mut self, index: usize) {
         if self.cells[index].continuation && !index.is_multiple_of(self.size.columns) {
+            self.mark_selection_write(index - 1);
             self.cells[index - 1] = Cell::default();
         }
         if self.cells[index].width == 2 && index % self.size.columns + 1 < self.size.columns {
+            self.mark_selection_write(index + 1);
             self.cells[index + 1] = Cell::default();
+        }
+        if self.cells[index].width != 0 || self.cells[index].continuation {
+            self.mark_selection_write(index);
         }
         self.cells[index] = Cell::default();
     }
@@ -184,9 +241,10 @@ impl vte::Perform for Screen {
                 if self.cells[index].continuation && self.col > 1 {
                     index -= 1;
                 }
-                let cell = &mut self.cells[index];
-                if cell.width > 0 && cell.text.len() + ch.len_utf8() <= 16 {
-                    cell.text.push(ch);
+                if self.cells[index].width > 0 && self.cells[index].text.len() + ch.len_utf8() <= 16
+                {
+                    self.mark_selection_write(index);
+                    self.cells[index].text.push(ch);
                 }
             }
             return;
@@ -196,8 +254,10 @@ impl vte::Perform for Screen {
             self.newline();
         }
         let index = self.index(self.row, self.col);
+        self.mark_selection_write(index);
         self.erase(index);
         if width == 2 {
+            self.mark_selection_write(index + 1);
             self.erase(index + 1);
             self.cells[index + 1].continuation = true;
         }
@@ -322,6 +382,7 @@ pub(in crate::pages::connect) struct TerminalScreen {
     encoding: TerminalEncoding,
     epoch: u64,
     screen: Screen,
+    selection: Selection,
     pub(super) observation: ViewportObservation,
 }
 
@@ -342,6 +403,7 @@ impl TerminalScreen {
             encoding,
             epoch,
             screen: Screen::default(),
+            selection: Selection::default(),
             observation: Default::default(),
         }
     }
@@ -355,6 +417,11 @@ impl TerminalScreen {
         if self.epoch != epoch || self.encoding != encoding {
             self.reset(epoch, encoding);
         }
+        self.screen.selection_watch = self.selection.range.or_else(|| {
+            self.selection
+                .anchor
+                .map(|anchor| self.range(anchor, anchor))
+        });
         let mut text = String::new();
         for chunk in data.chunks(INGRESS) {
             text.clear();
@@ -362,10 +429,19 @@ impl TerminalScreen {
             let _ = self.decoder.decode_to_string(chunk, &mut text, false);
             self.parser.advance(&mut self.screen, text.as_bytes());
         }
+        self.screen.selection_watch = None;
+        if std::mem::take(&mut self.screen.selection_overwritten) {
+            self.selection = Selection::default();
+        }
     }
 
     pub(super) fn resize_grid(&mut self, columns: usize, rows: usize) -> bool {
-        self.screen.resize(GridSize::new(columns, rows))
+        if self.screen.resize(GridSize::new(columns, rows)) {
+            self.selection = Selection::default();
+            true
+        } else {
+            false
+        }
     }
 
     pub(super) fn grid_size(&self) -> GridSize {
@@ -378,6 +454,131 @@ impl TerminalScreen {
         self.decoder = encoding.codec().new_decoder_without_bom_handling();
         self.parser = vte::Parser::new();
         self.screen = Screen::new(self.screen.size);
+        self.selection = Selection::default();
+    }
+
+    fn logical_cell(&self, index: usize) -> &Cell {
+        let cols = self.screen.size.columns;
+        &self.screen.line(index / cols)[index % cols]
+    }
+
+    fn lead_cell(&self, index: usize) -> usize {
+        index - usize::from(self.logical_cell(index).continuation)
+    }
+
+    fn range(&self, a: usize, b: usize) -> (usize, usize) {
+        let start = self.lead_cell(a.min(b));
+        let end = self.lead_cell(a.max(b));
+        (start, end + self.logical_cell(end).width.saturating_sub(1))
+    }
+
+    fn copied_cells(&self, start: usize, end: usize) -> String {
+        let (start, end) = self.range(start, end);
+        let cols = self.screen.size.columns;
+        let mut text = String::new();
+        for row in start / cols..=end / cols {
+            if row != start / cols {
+                text.push('\n');
+            }
+            let begin = start.max(row * cols);
+            let finish = end.min((row + 1) * cols - 1);
+            // Drop only the implicit unused cells to the right; literal spaces
+            // written by the device are selectable contents.
+            let Some(last) = (begin..=finish).rev().find(|&index| {
+                let cell = self.logical_cell(index);
+                cell.width > 0 || cell.continuation
+            }) else {
+                continue;
+            };
+            for index in begin..=last {
+                let cell = self.logical_cell(index);
+                if !cell.continuation {
+                    if cell.text.is_empty() {
+                        text.push(' ');
+                    } else {
+                        text.push_str(&cell.text);
+                    }
+                }
+            }
+        }
+        text
+    }
+
+    pub(super) fn copy_selection(&self) -> Option<String> {
+        let (start, end) = self.selection.range?;
+        let text = self.copied_cells(start, end);
+        (!text.trim().is_empty()).then_some(text)
+    }
+
+    fn word_range(&self, index: usize) -> Option<(usize, usize)> {
+        let index = self.lead_cell(index);
+        let ch = self.logical_cell(index).text.chars().next()?;
+        if ch.is_whitespace() {
+            return None;
+        }
+        let word = |index| {
+            self.logical_cell(index)
+                .text
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+        };
+        if !word(index) {
+            return Some(self.range(index, index));
+        }
+        let cols = self.screen.size.columns;
+        let row_start = index / cols * cols;
+        let mut start = index;
+        while start > row_start {
+            let previous = self.lead_cell(start - 1);
+            if !word(previous) {
+                break;
+            }
+            start = previous;
+        }
+        let mut end = index;
+        loop {
+            let next = end + self.logical_cell(end).width.max(1);
+            if next >= row_start + cols || !word(next) {
+                break;
+            }
+            end = next;
+        }
+        Some(self.range(start, end))
+    }
+
+    pub(super) fn select(
+        &mut self,
+        viewport: TerminalViewport,
+        point: gpui_kit::Point<Pixels>,
+        gesture: SelectGesture,
+    ) -> bool {
+        let index = viewport.cell(point, self.screen.size);
+        let old = self.selection;
+        match gesture {
+            SelectGesture::Begin(clicks) if clicks >= 2 => {
+                self.selection = Selection {
+                    range: self.word_range(index),
+                    anchor: None,
+                };
+            }
+            SelectGesture::Begin(_) => {
+                self.selection = Selection {
+                    range: None,
+                    anchor: Some(index),
+                };
+            }
+            SelectGesture::Extend | SelectGesture::End => {
+                if let Some(anchor) = self.selection.anchor {
+                    self.selection.range = (index != anchor || self.selection.range.is_some())
+                        .then(|| self.range(anchor, index));
+                }
+                if matches!(gesture, SelectGesture::End) {
+                    self.selection.anchor = None;
+                }
+            }
+        }
+        self.selection != old
     }
 
     pub(super) fn smoke_starts_with(&self, prefix: &str) -> bool {
@@ -392,22 +593,28 @@ impl TerminalScreen {
     // Only paint occupied runs; blank cells and unused canvas space are one
     // continuous target. Anchor runs by grid column so Unicode fallback fonts
     // cannot displace following text.
-    pub(super) fn view(
+    pub(super) fn render_viewport(
         &self,
         family: gpui_kit::SharedString,
         font: f32,
         column: Pixels,
         line_height: Pixels,
         focus: FocusHandle,
+        probe: Option<super::terminal_toolbar::Probe>,
     ) -> Div {
         let screen = &self.screen;
         let focused_cursor = focus.clone();
         let cursor = canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
-                if focused_cursor.is_focused(window) {
+                let focused = focused_cursor.is_focused(window) && window.is_window_active();
+                if focused {
                     window.paint_quad(fill(bounds, rgb(palette::CURSOR)));
                 }
+                super::terminal_toolbar::probe_terminal_cursor(
+                    probe.as_ref(),
+                    focused.then_some(bounds),
+                );
             },
         )
         .absolute()
@@ -425,7 +632,19 @@ impl TerminalScreen {
             .line_height(line_height)
             .children((0..screen.size.rows).filter_map(|index| {
                 let line = screen.line(index);
-                if line.iter().all(|cell| cell.width == 0) {
+                let row_start = index * screen.size.columns;
+                let row_end = row_start + screen.size.columns - 1;
+                let selected = self
+                    .selection
+                    .range
+                    .filter(|&(start, end)| start <= row_end && end >= row_start)
+                    .map(|(start, end)| {
+                        (
+                            start.max(row_start) - row_start,
+                            end.min(row_end) - row_start,
+                        )
+                    });
+                if selected.is_none() && line.iter().all(|cell| cell.width == 0) {
                     return None;
                 }
                 let mut row = div()
@@ -433,7 +652,16 @@ impl TerminalScreen {
                     .top(line_height * index as f32)
                     .left_0()
                     .w_full()
-                    .h(line_height);
+                    .h(line_height)
+                    .children(selected.map(|(start, end)| {
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left(column * start as f32)
+                            .w(column * (end - start + 1) as f32)
+                            .h_full()
+                            .bg(rgb(palette::SELECTION))
+                    }));
                 let mut run = String::new();
                 let mut ink = None;
                 let mut start = 0;
@@ -495,6 +723,68 @@ impl TerminalScreen {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn screen_selection_copies_wide_cells_once_across_rows() {
+        let mut screen = TerminalScreen::new(1, TerminalEncoding::Utf8);
+        screen.resize_grid(8, 3);
+        screen.feed(1, TerminalEncoding::Utf8, b"A\xe4\xb8\xadB\r\nNEXT");
+        assert_eq!(screen.copied_cells(2, 9), "\u{4e2d}B\nNE");
+        assert_eq!(screen.copied_cells(9, 2), "\u{4e2d}B\nNE");
+    }
+
+    #[test]
+    fn selection_drag_and_word_select_invalidate_after_grid_changes() {
+        use gpui_kit::{Bounds, point, size};
+        let mut screen = TerminalScreen::new(1, TerminalEncoding::Utf8);
+        screen.resize_grid(8, 3);
+        screen.feed(1, TerminalEncoding::Utf8, b"A\xe4\xb8\xadB\r\nNEXT");
+        let view = TerminalViewport {
+            bounds: Bounds::new(point(px(100.), px(200.)), size(px(64.), px(48.))),
+            column: px(8.),
+            row_height: px(16.),
+        };
+        let a = point(px(119.), px(201.));
+        let b = point(px(110.), px(217.));
+        assert!(screen.select(view, a, SelectGesture::Begin(1)));
+        assert!(screen.copy_selection().is_none());
+        assert!(screen.select(view, b, SelectGesture::Extend));
+        assert!(screen.select(view, b, SelectGesture::End));
+        assert_eq!(screen.copy_selection().as_deref(), Some("\u{4e2d}B\nNE"));
+        screen.feed(1, TerminalEncoding::Utf8, b"\x1b[31m");
+        assert!(
+            screen.copy_selection().is_some(),
+            "style-only SGR changes no cells"
+        );
+        assert!(screen.select(view, a, SelectGesture::Begin(2)));
+        assert_eq!(screen.copy_selection().as_deref(), Some("A\u{4e2d}B"));
+        screen.feed(1, TerminalEncoding::Utf8, b"X\x1b[6n\x1b]52;c;ignored\x07");
+        assert_eq!(screen.copy_selection().as_deref(), Some("A\u{4e2d}B"));
+        screen.feed(1, TerminalEncoding::Utf8, b"\x1b[1;2H!");
+        assert!(
+            screen.copy_selection().is_none(),
+            "no copying stale cells after RX"
+        );
+        assert!(screen.select(view, point(px(101.), px(201.)), SelectGesture::Begin(2)));
+        assert!(screen.resize_grid(9, 3));
+        assert!(
+            screen.copy_selection().is_none(),
+            "no copying coordinates from the prior grid"
+        );
+    }
+
+    #[test]
+    fn copy_modifier_is_local_and_does_not_become_terminal_bytes() {
+        let key = gpui_kit::Keystroke::parse(if cfg!(target_os = "macos") {
+            "cmd-c"
+        } else {
+            "ctrl-c"
+        })
+        .unwrap();
+        assert!(is_copy(&key));
+        assert!(key_bytes(&key, TerminalEncoding::Utf8).is_none());
+        assert!(!is_copy(&gpui_kit::Keystroke::parse("c").unwrap()));
+        assert!(!is_copy(&gpui_kit::Keystroke::parse("ctrl-v").unwrap()));
+    }
     #[test]
     fn resize_keeps_partial_parser_and_decoding_and_uses_new_columns() {
         let mut view = TerminalScreen::new(1, TerminalEncoding::Utf8);

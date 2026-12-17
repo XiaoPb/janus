@@ -3985,13 +3985,60 @@ fn terminal(
                 }
             },
         ));
+        let pointer_geometry = std::rc::Rc::new(std::cell::Cell::new(None));
+        let measured_geometry = pointer_geometry.clone();
+        let pointer_owner = observation.clone();
+        let pointer = std::rc::Rc::new(JanusApp::window_listener(
+            cx,
+            move |app,
+                  (gesture, position): &(
+                terminal_screen::SelectGesture,
+                gpui_kit::Point<gpui_kit::Pixels>,
+            ),
+                  w,
+                  cx| {
+                if !app.screen_owner(id, epoch, w)
+                    || !app.devices_ui.mock.sessions[&id]
+                        .screen
+                        .as_ref()
+                        .is_some_and(|screen| {
+                            std::rc::Rc::ptr_eq(&screen.observation, &pointer_owner)
+                        })
+                {
+                    return;
+                }
+                let Some(viewport) = pointer_geometry.get() else {
+                    return;
+                };
+                let focus = &app.devices_ui.fields[&id].screen_focus;
+                if matches!(gesture, terminal_screen::SelectGesture::Begin(_)) {
+                    focus.focus(w, cx);
+                } else if !focus.is_focused(w) {
+                    return;
+                }
+                if let Some(screen) = app
+                    .devices_ui
+                    .mock
+                    .sessions
+                    .get_mut(&id)
+                    .and_then(|s| s.screen.as_mut())
+                    && screen.select(viewport, *position, *gesture)
+                {
+                    cx.notify();
+                }
+            },
+        ));
+        let pointer_move = pointer.clone();
+        let pointer_up = pointer.clone();
+        let pointer_out = pointer.clone();
         let body = screen
-            .view(
+            .render_viewport(
                 typography.family.clone(),
                 typography.size,
                 column,
                 row_height,
                 f.screen_focus.clone(),
+                native_probe.clone(),
             )
             .on_children_prepainted(move |bounds, window, cx| {
                 let Some(content) = bounds.first() else {
@@ -4000,8 +4047,14 @@ fn terminal(
                 let Some(grid) = terminal_screen::GridSize::fit(content.size, column, row_height)
                 else {
                     observation.set(None);
+                    measured_geometry.set(None);
                     return;
                 };
+                measured_geometry.set(Some(terminal_screen::TerminalViewport {
+                    bounds: *content,
+                    column,
+                    row_height,
+                }));
                 terminal_toolbar::probe_terminal_viewport(native_probe.as_ref(), *content);
                 let handle = window.window_handle();
                 observation.set(Some((handle, grid)));
@@ -4013,14 +4066,43 @@ fn terminal(
                     });
                 }
             });
-        let click_focus = f.screen_focus.clone();
         page = page.child(
             body.id(("uart-terminal-input", id))
                 .aria_label(terminal_screen::screen_label(en))
                 .track_focus(&f.screen_focus)
                 .focus(|style| style.border_color(rgb(terminal_surface::FOCUS_EDGE)))
-                .on_mouse_down(gpui_kit::MouseButton::Left, move |_, w, cx| {
-                    click_focus.focus(w, cx)
+                .on_mouse_down(gpui_kit::MouseButton::Left, move |event, w, cx| {
+                    pointer(
+                        &(
+                            terminal_screen::SelectGesture::Begin(event.click_count),
+                            event.position,
+                        ),
+                        w,
+                        cx,
+                    )
+                })
+                .on_mouse_move(move |event, w, cx| {
+                    if event.pressed_button == Some(gpui_kit::MouseButton::Left) {
+                        pointer_move(
+                            &(terminal_screen::SelectGesture::Extend, event.position),
+                            w,
+                            cx,
+                        );
+                    }
+                })
+                .on_mouse_up(gpui_kit::MouseButton::Left, move |event, w, cx| {
+                    pointer_up(
+                        &(terminal_screen::SelectGesture::End, event.position),
+                        w,
+                        cx,
+                    )
+                })
+                .on_mouse_up_out(gpui_kit::MouseButton::Left, move |event, w, cx| {
+                    pointer_out(
+                        &(terminal_screen::SelectGesture::End, event.position),
+                        w,
+                        cx,
+                    )
                 })
                 .capture_key_down(cx.listener(move |app, event: &KeyDownEvent, w, cx| {
                     app.with_session_window(w, cx, |app, w, cx| {
@@ -4579,6 +4661,16 @@ impl JanusApp {
         }
     }
 
+    fn screen_owner(&self, id: u64, epoch: u64, w: &Window) -> bool {
+        self.route == crate::Route::Uart
+            && !self.searching
+            && self.devices_ui.active_terminal_id("uart") == Some(id)
+            && self.terminal_input_window(crate::Route::Uart, id) == Some((w.window_handle(), None))
+            && self.devices_ui.mock.sessions.get(&id).is_some_and(|s| {
+                s.kind == "uart" && s.epoch == epoch && s.screen_visible() && s.panel.is_none()
+            })
+    }
+
     fn screen_key(
         &mut self,
         id: u64,
@@ -4587,9 +4679,7 @@ impl JanusApp {
         w: &Window,
         cx: &mut Cx<'_>,
     ) {
-        if self.route != crate::Route::Uart
-            || self.searching
-            || self.devices_ui.active_tab("uart") != Some(id)
+        if !self.screen_owner(id, epoch, w)
             || !self
                 .devices_ui
                 .fields
@@ -4598,13 +4688,17 @@ impl JanusApp {
         {
             return;
         }
-        let Some(s) =
-            self.devices_ui.mock.sessions.get_mut(&id).filter(|s| {
-                s.kind == "uart" && s.epoch == epoch && s.screen_visible() && s.can_send()
-            })
-        else {
+        let s = self.devices_ui.mock.sessions.get_mut(&id).unwrap();
+        if terminal_screen::is_copy(key) {
+            if let Some(text) = s.screen.as_ref().and_then(|screen| screen.copy_selection()) {
+                cx.stop_propagation();
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+            }
             return;
-        };
+        }
+        if !s.can_send() {
+            return;
+        }
         let Some(bytes) = terminal_screen::key_bytes(key, s.effective_encoding()) else {
             return;
         };

@@ -59,12 +59,19 @@ pub(super) struct ToolbarMeasurement {
     timestamp: Option<FocusHandle>,
     title_switch: Option<NativeBox>,
     terminal_viewport: Option<NativeBox>,
+    terminal_cursor: Option<NativeBox>,
 }
 pub(super) type Probe = std::rc::Rc<std::cell::RefCell<ToolbarMeasurement>>;
 
 pub(super) fn probe_terminal_viewport(probe: Option<&Probe>, viewport: NativeBox) {
     if let Some(probe) = probe {
         probe.borrow_mut().terminal_viewport = Some(viewport);
+    }
+}
+
+pub(super) fn probe_terminal_cursor(probe: Option<&Probe>, cursor: Option<NativeBox>) {
+    if let Some(probe) = probe {
+        probe.borrow_mut().terminal_cursor = cursor;
     }
 }
 
@@ -1157,6 +1164,9 @@ impl DeviceWorkspace {
                     let screen_focus = app.read(cx).devices_ui.fields[&id].screen_focus.clone();
                     focus.focus(window, cx);
                     assert!(!screen_focus.is_focused(window));
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    assert!(probe.borrow().terminal_cursor.is_none());
                     let viewport = probe
                         .borrow()
                         .terminal_viewport
@@ -1171,6 +1181,11 @@ impl DeviceWorkspace {
                         cx,
                     );
                     assert!(screen_focus.is_focused(window));
+                    assert_eq!(
+                        probe.borrow().terminal_cursor.is_some(),
+                        window.is_window_active(),
+                        "inactive OS windows must not paint an input caret",
+                    );
                     assert_eq!(app.read(cx).devices_ui.mock.sessions[&id].tx, before);
                     app.update(cx, |app, cx| {
                         let epoch = app.devices_ui.mock.sessions[&id].epoch;
@@ -1217,6 +1232,37 @@ impl DeviceWorkspace {
                     });
                     window.refresh();
                     window.draw(cx).clear(cx);
+                    let point =
+                        viewport.origin + gpui_kit::point(px(space::HAIRLINE), px(space::HAIRLINE));
+                    let before_select = app.read(cx).devices_ui.mock.sessions[&id].tx;
+                    window.dispatch_event(
+                        PlatformInput::MouseDown(MouseDownEvent {
+                            button: MouseButton::Left,
+                            position: point,
+                            modifiers: Default::default(),
+                            click_count: 2,
+                            first_mouse: false,
+                        }),
+                        cx,
+                    );
+                    window.dispatch_event(
+                        PlatformInput::MouseUp(MouseUpEvent {
+                            button: MouseButton::Left,
+                            position: point,
+                            modifiers: Default::default(),
+                            click_count: 2,
+                        }),
+                        cx,
+                    );
+                    let s = &app.read(cx).devices_ui.mock.sessions[&id];
+                    assert_eq!(s.tx, before_select);
+                    assert_eq!(
+                        s.screen.as_ref().unwrap().copy_selection().as_deref(),
+                        Some("VT100")
+                    );
+                    eprintln!(
+                        "JANUS_VT100_SELECTION_OK {lang:?} double_click=true no_tx=true caret_gate=true"
+                    );
                     let leave = probe
                         .borrow()
                         .title_switch

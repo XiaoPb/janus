@@ -59,6 +59,7 @@ pub(crate) mod terminal_surface {
     pub const EDGE: u32 = 0x657084;
     pub const FOCUS_EDGE: u32 = 0x98a9c5;
     pub const CURSOR: u32 = 0xe0e8f8;
+    pub const SELECTION: u32 = 0x25354b;
     pub const INSET: f32 = space::SM + space::HAIRLINE;
     pub const CURSOR_HEIGHT: f32 = space::XXS;
 }
