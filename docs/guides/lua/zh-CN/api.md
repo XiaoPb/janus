@@ -1,0 +1,63 @@
+# Lua API 参考
+
+[English](../en/api.md) · [Janus 帮助](../../../help/README.md) · [使用指南](README.md)
+
+## 兼容 API（1.0 脚本）
+
+以下函数均在 `janus` 命名空间。方括号表示可选参数。
+
+| 函数 | 用法与返回 |
+|---|---|
+| `api_version()`、`context()` | API 字符串与当前运行上下文（读/写权限、编码、传输种类）。修改返回对象不会改变会话或权限。 |
+| `param(name)`、`now_ms()`、`sleep(ms)` | 已提供的参数；未配置返回 nil；单调相对毫秒；暂停指定时长。 |
+| `send(bytes)`、`send_hex(hex)` | 发送原始字符串或成对的十六进制字节，返回请求编号。两者不自动加行尾。 |
+| `send_text(text[,eol])` | 使用有效的 Lua 文本编码，默认为 UTF-8；附加实际行尾字节。可用 Lua 字面量 `"\r\n"`；不要用 `"CRLF"`。 |
+| `read(n[,ms])`、`read_line([ms])` | 精确读取 n 字节或读到 LF（返回含 LF）。等待默认 1000 ms，超时返回 nil 和原因。 |
+| `read_available()`、`clear_rx()` | 不阻塞地取当前可用字节；清空脚本自己的缓冲，不清屏或清除设备收发记录。 |
+| `expect(mode,pattern[,ms])` | `text` 为精确字节串，`hex` 将模式转换为字节。命中返回结果表，含 `bytes`（从缓冲开头到匹配结束）、`index` 和 `captures`；超时返回 nil。 |
+| `expect_any(patterns[,ms])` | 比较一组原始字节串，按最早命中结束处决胜；同终点先列表项。返回 `index` 从 1 开始；当前无正则捕获。 |
+| `encode(text,encoding)`、`decode(bytes,encoding)` | 支持 UTF-8、GBK、GB18030、Big5、Shift-JIS；不能转换则报错，不替换为问号。 |
+| `to_hex(bytes)`、`from_hex(text)` | 原始字节和十六进制字符串互转；半字节输入不自动补零。 |
+| `checksum(kind,bytes)`、`verify_checksum(kind,bytes,value)` | SUM8、XOR、CRC16/MODBUS 数值校验及比较。根据设备协议决定线上端序。 |
+| `result(key,value)`、`log(level,text)` | 输出结构化标量结果及限定长度日志。结果支持 UTF-8 文本、整数、有限小数及布尔值；二进制数据请先转 HEX。 |
+| `finish(ok[,code])` | 写入结果并结束脚本。 |
+
+`send_command("selected")` 仅在界面明确选定命令时可用，不代表设备已经应答。实时协议帧使用 1.1 的设备/协议句柄；仍不提供 `on_rx`、`on_stop` 或直接绘图。
+
+## API 1.1：多设备、编码和协议
+
+### 设备与权限
+
+| 接口 | 用途 |
+|---|---|
+| `janus.device.current()` | 启动时选中的设备，旧的 `janus.send/read` 等只作用于这台设备。 |
+| `janus.device.list([filter])`、`janus.device.find(selector)` | 查找本轮已经获准的在线会话，支持按实际类型筛选、按名字或 ID 精确查找；名字不唯一时报错。不自动扫描。 |
+| `janus.device.attach(ref)`、`janus.device.aliases()` | 使用已授权在线会话；列出可主动连接的已授权别名。 |
+| `janus.device.connect(alias[, opts])`、`dev:close()` | 使用冻结配置连接，`opts.timeout_ms` 可限制等待，默认 5000 ms。关闭已有会话句柄不会断开用户原有连接；脚本新开的会话由脚本关闭或退出后回收。连接被关闭或失败后，同轮不自动重开。 |
+| `dev:info()`、`dev:status()`、`dev:get_encoding()`、`dev:set_encoding(name)` | 查看当前句柄和授权状态；指定句柄的文本编码，不改设备页。 |
+
+每次运行最多八台设备，并保留一台启动设备。额外已连接设备在「联动设备」逐项选读写；多个 RX 路由时明确选择一条。主动连接只使用串口页配置、已保存的 TCP 客户端、蓝牙已有扫描结果、已保存的 MQTT 配置。BLE 和 MQTT 的主动连接需要读权限来启动所选 RX 路由，写权限另外授权。主动 BLE 当前仅 Windows：检查目标空闲，仍以操作系统实际占用为准。其他平台可附加通过 Janus 已建立的 BLE 会话。MQTT 必须显式填入精确 TX/RX 主题；订阅收到有效 SUBACK 才交付句柄。Lua 新开的 MQTT 连接使用独立临时 Client ID，不接管正常会话，不恢复旧会话/凭据。订阅完成之前抵达的消息不会从历史补读。打开新会话不会自动发送脚本以外的设备命令。
+
+专用连接入口为 `janus.serial.open(alias[,opts])`、`janus.ble.connect(alias[,opts])`、`janus.tcp.connect(alias[,opts])` 和 `janus.mqtt.connect(alias[,opts])`；调用仍须命中界面本轮授权的别名，不接受脚本自填的网络地址或串口路径。 `janus.serial.list()` 仅返回已为本轮授权的串口会话，不触发扫描。通用入口 `janus.device.connect` 同样可用。
+
+### 公共收发、编码与匹配
+
+- `dev:send`、`dev:send_hex`、`dev:send_text(text[, eol[, encoding]])`、`dev:read`、`dev:read_available`、`dev:read_line`、`dev:expect`、`dev:expect_any`、`dev:clear_rx` 提供与旧公共接口对应的句柄操作。冻结的 `dev:send_command("selected")` 只可用于启动设备。
+- `dev:read_until(delimiter[, opts])` 与 `dev:read_text([opts])` 支持 `timeout_ms`、`max_bytes`、`include_delimiter`。后者还可指定 `delimiter` 和 `encoding`；未指定分隔符按 LF 读取。TX/RX 均默认 UTF-8，单次指定 > 句柄指定 > 默认值，支持前文五种编码。HEX、原始字节和校验均不转码。
+- `dev:rx_cursor()` 和 `janus.wait_any(cases[, timeout_ms])` 可等待多个设备的精确回包。每个条件为 `{device=dev, mode="text", pattern="ACK", after=cursor}`，返回命中条件的 `index`、`device` 和 `bytes`；只消费胜出设备的匹配。匹配窗口按字节计，不等同协议级自动应答。
+
+### 串口、BLE、TCP 和 MQTT
+
+- 串口：`dev:configure_serial({baud_rate=115200, data_bits=8, parity="none", stop_bits=1})` 仅适用于本轮主动建立并授予写权限的串口，参数以驱动读回确认才算成功。校验支持 `none`、`odd`、`even`，不可更换串口或改写用户配置。
+- BLE：`dev:services()` 返回当前会话已发现的服务、特征和通知/写入能力。发现列表不等同权限；`dev:write_char({service_uuid=...,characteristic_uuid=...}, bytes)` 只允许写入已授权 TX，读取服务需要读权限。默认或指定 `opts.mode="auto"` 使用会话已配置的响应模式，也可选 `with_response` 或 `without_response`。目标不支持指定模式时直接失败，不静默切换。`dev:next_notification({timeout_ms=...})` 读取授权 RX 的一条原始通知，返回 `bytes`、服务和特征 UUID、接收时间。
+- TCP 服务端：`janus.tcp.listen_aliases()` 列出本轮获准的保存监听配置。用 `janus.tcp.listen(alias[, opts])` 打开实际监听（默认等待 5000 ms），`listener:local_addr()` 返回绑定地址，`listener:accept({timeout_ms=...})` 默认等待 1000 ms，返回一个独立的 TCP 对端句柄，可用常规收发接口。调用 `listener:close()` 关闭监听只回收其对端；不会关闭操作员手动打开的服务。授权前核对监听 IP，能访问该地址的对端可能接入；它不是用户身份认证。
+- MQTT：`dev:next_message({timeout_ms=...})` 读取授权主题的一条原始消息，保留空负载、主题、QoS、Retain 和接收时间。用 `dev:publish(topic, bytes[, opts])` 或 `dev:publish_text(topic, text[, opts])` 向授权 TX 主题发布。选项支持 `qos`、`retain`，文本还支持 `encoding`。QoS 1/2 等待正确的 broker 阶段完成，不代表设备业务应答。停止不会撤回已被传输层接受的发送。BLE/MQTT 如已通过原始接口读掉一条消息的一部分，不会把剩余字节误报为完整消息。
+- MQTT 动态订阅：本轮主动建立、读权限已授权且不保留 Broker 会话状态的连接，可以用 `dev:unsubscribe(rx_topic[, opts])` 暂停原先已授权主题的接收，再用 `dev:subscribe(rx_topic[, opts])` 恢复。只允许冻结的精确 RX 主题，不允许通配符、共享订阅或更改借用会话。退订收到有效 UNSUBACK 才返回 `true`，并丢弃退订前尚未读出的 Lua RX、缓存帧和未拼完的协议帧，保留私有解析器配置；订阅收到有效 SUBACK 后返回实际授予的 QoS。订阅选项 `qos` 默认 0；两者的 `timeout_ms` 默认 1000，宿主单次等待最多 5000 ms 且不超过本轮剩余时间。Broker 拒绝不会改变已有订阅；已提交操作结果不明时关闭该运行自有连接，不把迟到的回执算成功。
+### 协议
+
+- `janus.protocol.list([filter])`、`janus.protocol.current([dev])`、`janus.protocol.bind(dev, id[, opts])` 用于协议发现、查看当前绑定或创建本轮私有解析器。后者不改设备 TAB 的协议配置。授权和设备代际均按本次运行固定；无编码器的协议不能发送帧。用 `proto:schema()`、`proto:commands([filter])` 查看参数与已可执行命令；`proto:configure(opts)` 只调整本轮私有解析器。
+- `proto:send(command_id[, args[, opts]])`、`proto:request(command_id[, args[, opts]])` 复用当前已绑定的 GH 命令执行器与实际收发路由。只允许 schema 和宿主实际支持的命令；需要回包的用 `request`，不能把异步写入当作应答。协议超时、拒绝和不支持应分别处理。
+- `proto:send_frame(frame[, opts])` 仅用于具备编码能力的协议；`proto:next_frame([opts])` 和 `dev:next_frame([opts])` 读取结构化上报、字段和存在时的 Frame ID；后者使用实际已绑定的解析器。用 `proto:close()` 释放 Lua 侧引用。
+- Lua 不在本轮提供串口 DTR/RTS/流控、BLE 主动读取或运行中切换通知等接口。使用设备页配置后可附加已支持的会话。协议命令与帧处理可能受传输、固件和实际协议限制。
+
+代码内可调用 `janus.api_version()` 确认可用接口。1.1 应用与 1.1 Worker 必须成对更新；启动时先校验版本，再发送脚本与授权。旧的 Lua 源码仍可使用，旧 Worker 二进制不能与新宿主混装。

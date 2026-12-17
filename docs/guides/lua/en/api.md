@@ -1,0 +1,67 @@
+# Lua API Reference
+
+[简体中文](../zh-CN/api.md) · [Janus Help](../../../help/en.md) · [User guide and runnable examples](README.md)
+
+Signatures below use brackets for optional arguments. Timeouts are in milliseconds unless otherwise noted. Lua lists are 1-based. A `dev`, `listener`, or `proto` is an opaque run-scoped handle, not an address or reusable authorization. Handle methods return a value on success or typically `nil, reason` on an operational failure; invalid values can raise errors. Legacy top-level methods raise on denied capabilities. Defaults may be further bounded by the remaining run deadline.
+
+## Runtime and data
+
+| API | Contract |
+|---|---|
+| `janus.api_version()`, `janus.context()` | API version string and a snapshot of the starting device; modifying the returned table does not change the session or its grants. |
+| `janus.param(name)`, `janus.now_ms()`, `janus.sleep(ms)` | Configured parameter (or nil), monotonic elapsed milliseconds, and a bounded pause. |
+| `janus.encode(text, encoding)`, `janus.decode(bytes, encoding)` | Convert between UTF-8 Lua text and UTF-8, GBK, GB18030, Big5 or Shift-JIS bytes. Invalid text raises an error. |
+| `janus.to_hex(bytes)`, `janus.from_hex(text)` | Convert bytes to HEX and back. Incomplete byte pairs are rejected, not zero-padded. |
+| `janus.checksum(kind, bytes)`, `janus.verify_checksum(kind, bytes, value)` | Numeric SUM8, XOR or CRC16/MODBUS and comparison. Choose wire byte order from your protocol. |
+| `janus.log(level, text)`, `janus.result(key, value)`, `janus.finish(ok[, code])` | Bounded logs, scalar report fields (UTF-8 text, integer, finite number, or boolean), and terminal status. Use HEX for binary report fields. |
+
+## Devices and ownership
+
+| API | Contract |
+|---|---|
+| `janus.device.current()` | Get the device chosen when the run started. Top-level send/read calls keep this target throughout the run. |
+| `janus.device.list([filter])`, `janus.device.find(selector)` | List or look up authorized sessions, not scan hardware. Use an exact name, ID, opened alias or a filter table. A name matching multiple sessions yields `ambiguous`. Transport keys are `uart`, `ble`, `tcp`, `mqtt`; `type` is an alias for `transport` in filters. |
+| `janus.device.attach(ref)`, `janus.device.aliases()` | Attach to a granted session (for example a descriptor from `find`); list pre-authorized active-connect alias strings. |
+| `janus.device.connect(alias[, opts])` | Open a granted target with frozen configuration. `opts.timeout_ms` defaults to 5000 and bounds the wait. It does not take addresses or transport configuration from the script. |
+| `dev:info()`, `dev:status()`, `dev:close()` | View metadata and live status, or release a handle. Closing a borrowed handle does not disconnect the user's session. The worker cleans up owned connections at exit. |
+| `dev:get_encoding()`, `dev:set_encoding(name)` | Read or set the handle's text encoding without changing its device tab. Default UTF-8; explicit call encoding takes priority. |
+
+## Common I/O and matching
+
+| API | Contract |
+|---|---|
+| `dev:send(bytes)`, `dev:send_hex(hex)`, `dev:send_text(text[, eol[, encoding]])` | Write raw bytes, parsed HEX or encoded text with literal optional trailing bytes such as `"\r\n"`. Write grant required. A request ID is not a device ACK. |
+| `dev:send_command("selected")` | Send the command frozen in the UI for the starting device only. |
+| `dev:read(n[, ms])`, `dev:read_available()`, `dev:clear_rx()` | Consume exactly n bytes, the currently available bytes without blocking, or clear the script's buffer. Clearing does not clear the UI log. Read grant required for input. |
+| `dev:read_line([ms])`, `dev:read_until(delimiter[, opts])`, `dev:read_text([opts])` | LF read including LF; exact delimiter read with optional `timeout_ms`, `max_bytes`, `include_delimiter` (default false); decoded read with optional `delimiter` (default LF) and `encoding`. Read waits default to 1000 ms. |
+| `dev:expect(mode, pattern[, ms])`, `dev:expect_any(patterns[, ms])` | Exact `text` bytes or parsed `hex`; wait for one exact pattern or a list of byte strings. Hit table contains `bytes`, `index` and `captures` (no regex captures). Earliest end wins; at the same end, the first pattern wins. |
+| `dev:rx_cursor()`, `janus.wait_any(cases[, timeout_ms])` | Get an RX byte cursor and wait across authorized handles. Conditions: `{device=dev, mode="text", pattern="ACK", after=cursor}`. Return `index`, `device` and `bytes` for the first selected hit, consuming only that device. |
+
+Compatibility functions `janus.send`, `janus.send_hex`, `janus.send_command`, `janus.send_text`, `janus.read`, `janus.read_line`, `janus.read_available`, `janus.clear_rx`, `janus.expect`, and `janus.expect_any` forward to the starting device.
+
+## Serial, BLE, TCP, and MQTT
+
+| API | Contract |
+|---|---|
+| `janus.serial.list()`, `janus.serial.open(alias[, opts])` | List authorized UART sessions or open a granted alias using the saved serial configuration. |
+| `dev:configure_serial(params)` | Requires an owned UART and write grant. Supply `baud_rate`, `data_bits`, `parity` (`none`, `odd`, `even`), and `stop_bits`. Success requires driver readback. No DTR/RTS or flow-control API, and this does not edit the saved profile. |
+| `janus.ble.connect(alias[, opts])`, `dev:services()` | Open an authorized BLE target from prior scan results (currently Windows only for active connection), or inspect discovered services and characteristics with read permission. Other platforms can attach to supported BLE sessions already opened in Janus. |
+| `dev:write_char(path, bytes[, opts])`, `dev:next_notification([opts])` | Grant and exact UUID pair `{service_uuid=..., characteristic_uuid=...}` are required for BLE write. `opts.mode` is `auto`, `with_response`, or `without_response`; explicit modes do not silently fall back. Read a full notification from the granted RX route (bytes, UUIDs, receive time) with optional `timeout_ms`. |
+| `janus.tcp.connect(alias[, opts])`, `janus.tcp.listen_aliases()`, `janus.tcp.listen(alias[, opts])` | Open a saved client alias, list approved listener aliases, or open an approved listener. Listener open defaults to 5000 ms. Choose a safe bind address before granting listen access. |
+| `listener:local_addr()`, `listener:accept([opts])`, `listener:close()` | Bound address, one independent TCP peer handle, or close the listener and its peers. `accept` defaults to 1000 ms. Accepted peers inherit the grants chosen for that listener; binding does not authenticate remote peers. |
+| `janus.mqtt.connect(alias[, opts])` | Open a granted MQTT alias using a separate temporary Client ID and exact authorized routes. The broker must grant the RX subscription before the handle is returned. |
+| `dev:next_message([opts])` | Read a complete authorized MQTT message. Returns bytes (possibly empty), topic, QoS, retain flag and receive time. `opts.timeout_ms` is optional. |
+| `dev:publish(topic, bytes[, opts])`, `dev:publish_text(topic, text[, opts])` | Publish to the exact granted TX topic. Default `qos=0`, `retain=false`. Text can override `encoding`. QoS 1/2 broker completion is not a device-level ACK. |
+| `dev:subscribe(topic[, opts])`, `dev:unsubscribe(topic[, opts])` | Only an owned nonpersistent MQTT connection with read permission can change its exact granted RX topic; no wildcard, shared-subscription, or borrowed-session changes. Subscribe (`opts.qos=0\|1\|2`, default 0) returns the QoS granted by SUBACK; unsubscribe returns true on successful UNSUBACK and clears unread script RX/frames and partial parsing state. Both default to 1000 ms, capped at 5000 ms and the remaining run budget. An ambiguous outcome closes the owned connection. |
+
+## Protocols
+
+| API | Contract |
+|---|---|
+| `janus.protocol.list([filter])`, `janus.protocol.current([dev])`, `janus.protocol.bind(dev, id[, opts])` | List available protocols, get the actual binding, or create a private parser. Binding does not change the device tab. |
+| `proto:schema()`, `proto:commands([filter])`, `proto:configure(opts)` | Inspect the schema, enumerate callable supported commands, and adjust a private parser. Use these results instead of assuming commands or fields across firmware versions. |
+| `proto:send(id[, args[, opts]])`, `proto:request(id[, args[, opts]])` | Send a supported command or wait for its protocol response. Routes, command IDs and arguments must pass host schema and run authorization. Use `request` if success depends on device acknowledgement. |
+| `proto:send_frame(frame[, opts])`, `proto:next_frame([opts])`, `dev:next_frame([opts])` | Write frames only where an encoder is available; read structured payloads and a Frame ID when provided by the actual protocol. The device method uses the existing binding. |
+| `proto:close()` | Release the script's protocol reference. |
+
+The installed protocol-frame example shows how to inspect the current binding, wait for a frame, and report a bounded result. There are no `on_rx` or `on_stop` callbacks or direct plotting calls.
