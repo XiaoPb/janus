@@ -190,6 +190,10 @@ fn execute(source: &str, opt: Options, seq: Rc<Cell<u64>>) -> Result<Report> {
         devices.raw_set(i + 1, descriptor(&lua, d)?)?;
     }
     api.set("_aliases", lua.create_sequence_from(opt.connect_aliases)?)?;
+    api.set(
+        "_listen_aliases",
+        lua.create_sequence_from(opt.listen_aliases)?,
+    )?;
     let s = seq.clone();
     let clock = cpu.clone();
     api.set(
@@ -200,6 +204,33 @@ fn execute(source: &str, opt: Options, seq: Rc<Cell<u64>>) -> Result<Report> {
             match response {
                 Response::Connected(d) => Ok((Some(descriptor(lua, &d)?), None)),
                 Response::Error(code) => Ok((None, Some(code))),
+                _ => Err(fail("invalid response")),
+            }
+        })?,
+    )?;
+    let s = seq.clone();
+    let clock = cpu.clone();
+    api.set(
+        "_listener",
+        lua.create_function(move |lua, (op, id, ms): (String, String, u64)| {
+            let request = match op.as_str() {
+                "listen" => Request::Listen(id, ms),
+                "accept" => Request::Accept(id, ms),
+                "close" => Request::CloseListener(id),
+                _ => return Err(fail("unknown listener operation")),
+            };
+            let response = rpc(&s, request)?;
+            clock.set(Instant::now());
+            match response {
+                Response::Listening(listener) => {
+                    let info = lua.create_table()?;
+                    info.raw_set("id", listener.id)?;
+                    info.raw_set("local_addr", listener.local_addr)?;
+                    Ok((Value::Table(info), None))
+                }
+                Response::Connected(d) => Ok((Value::Table(descriptor(lua, &d)?), None)),
+                Response::Value(value) => Ok((from_json(lua, value, 0)?, None)),
+                Response::Error(code) => Ok((Value::Nil, Some(code))),
                 _ => Err(fail("invalid response")),
             }
         })?,

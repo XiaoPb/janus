@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -23,6 +23,22 @@ pub struct Device {
     pub write: bool,
 }
 
+/// A run-owned TCP listener, never a device ID or a caller-supplied endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Listener {
+    pub id: String,
+    pub local_addr: String,
+}
+impl Listener {
+    fn valid(&self) -> bool {
+        !self.id.is_empty()
+            && self.id.len() <= 128
+            && self
+                .local_addr
+                .parse::<std::net::SocketAddr>()
+                .is_ok_and(|addr| addr.port() != 0)
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Options {
@@ -38,6 +54,7 @@ pub struct Options {
     pub devices: Vec<Device>,
     /// Stable aliases alone authorize an attempt; credentials and addresses stay in the host.
     pub connect_aliases: Vec<String>,
+    pub listen_aliases: Vec<String>,
     pub commands: BTreeMap<String, Vec<u8>>,
 }
 impl Default for Options {
@@ -53,10 +70,12 @@ impl Default for Options {
             commands: BTreeMap::new(),
             devices: vec![],
             connect_aliases: vec![],
+            listen_aliases: vec![],
         }
     }
 }
 const MAX_DEVICES: usize = 8;
+const MAX_LISTENERS: usize = 4;
 const MAX_PROVISIONED_IDS: usize = 64;
 impl Device {
     fn valid(&self) -> bool {
@@ -76,6 +95,19 @@ impl Options {
                 .any(|a| a.trim().is_empty() || a.len() > 128 || !aliases.insert(a))
         {
             return Err("invalid connection aliases".into());
+        }
+        let mut listeners = BTreeSet::new();
+        if self.listen_aliases.len() > MAX_PROVISIONED_IDS
+            || self.listen_aliases.iter().any(|alias| {
+                alias.trim() != alias
+                    || alias.len() > 128
+                    || alias.chars().any(char::is_control)
+                    || !alias.strip_prefix("listen:").is_some_and(|a| !a.is_empty())
+                    || aliases.contains(alias)
+                    || !listeners.insert(alias)
+            })
+        {
+            return Err("invalid listener aliases".into());
         }
         if self.devices.is_empty() {
             return Ok(vec![Device {
@@ -132,6 +164,18 @@ pub trait Host {
     fn close_device(&mut self, _id: &str) -> Result<(), String> {
         Err("permission_denied".into())
     }
+    /// Bind a previously authorized, exact local profile; never accept an address from the script.
+    fn listen(&mut self, _alias: &str, _timeout_ms: u64) -> Result<Listener, String> {
+        Err("permission_denied".into())
+    }
+    /// Accept one peer from this run's listener, and release any rejected handoff.
+    fn accept(&mut self, _listener_id: &str, _timeout_ms: u64) -> Result<Device, String> {
+        Err("permission_denied".into())
+    }
+    /// Close this listener and retire only its accepted peers.
+    fn close_listener(&mut self, _listener_id: &str) -> Result<(), String> {
+        Err("permission_denied".into())
+    }
     fn transport(&mut self, _id: &str, _op: &str, _params: Value) -> Result<Value, String> {
         Err("unsupported".into())
     }
@@ -173,6 +217,9 @@ pub enum Request {
     Status(String),
     Connect(String, u64),
     CloseDevice(String),
+    Listen(String, u64),
+    Accept(String, u64),
+    CloseListener(String),
     Protocol(String, String, Value),
     Transport(String, String, Value),
     Done(Result<Report, String>),
@@ -181,6 +228,7 @@ pub enum Request {
 pub enum Response {
     Sent(u64),
     Connected(Device),
+    Listening(Listener),
     Data(Vec<u8>),
     Value(Value),
     Error(String),
@@ -253,15 +301,48 @@ pub fn run(
     }
     // This scope includes worker crashes, cancellation and protocol errors. A released
     // grant is never observable by a subsequent operation on its former local ID.
-    let mut owned = Vec::new();
+    let mut owned = Leases::default();
     let result = run_inner(worker, script, options, cancel, host, &mut owned);
     let mut cleanup = Ok(());
-    for id in owned.iter().rev() {
+    for id in owned.devices.iter().rev() {
         if let Err(e) = host.close_device(id) {
             cleanup = Err(e);
         }
     }
+    for id in owned.listeners.keys() {
+        if let Err(e) = host.close_listener(id)
+            && cleanup.is_ok()
+        {
+            cleanup = Err(e);
+        }
+    }
     result.and_then(|r| cleanup.map(|()| r))
+}
+#[derive(Default)]
+struct Leases {
+    devices: Vec<String>,
+    listeners: BTreeMap<String, Vec<String>>,
+}
+fn register_device(
+    devices: &mut Vec<Device>,
+    seen: &mut BTreeSet<String>,
+    owned: &mut Vec<String>,
+    dev: Device,
+    tcp_only: bool,
+) -> Result<Response, String> {
+    if !seen.insert(dev.id.clone()) {
+        // Do not close a borrowed or still-owned live ID on a buggy allocation.
+        if !devices.iter().any(|d| d.id == dev.id) && !owned.contains(&dev.id) {
+            owned.push(dev.id);
+        }
+        return Err("device_id_collision".into());
+    }
+    owned.push(dev.id.clone());
+    if !dev.valid() || tcp_only && dev.transport != "tcp" {
+        return Err("invalid_device".into());
+    }
+    devices.push(dev.clone());
+    Ok(Response::Connected(dev))
 }
 fn grant<'a>(devices: &'a [Device], id: &str) -> Result<&'a Device, String> {
     devices
@@ -300,11 +381,13 @@ fn run_inner(
     options: &Options,
     cancel: &AtomicBool,
     host: &mut dyn Host,
-    owned: &mut Vec<String>,
+    owned: &mut Leases,
 ) -> Result<Report, String> {
     let mut devices = options.checked_devices()?;
     let mut seen: std::collections::BTreeSet<_> = devices.iter().map(|d| d.id.clone()).collect();
     let initial = devices.len();
+    let mut seen_listeners = BTreeSet::new();
+    let mut active_listeners = BTreeSet::new();
     let deadline = Instant::now() + Duration::from_millis(options.timeout_ms);
     host.set_deadline(deadline);
     let mut cmd = Command::new(worker);
@@ -422,32 +505,97 @@ fn run_inner(
                     Err("invalid_argument".into())
                 } else if remaining == 0 {
                     Err("timeout".into())
-                } else if devices.len() >= MAX_DEVICES
+                } else if initial + owned.devices.len() >= MAX_DEVICES
                     || seen.len() - initial >= MAX_PROVISIONED_IDS
                 {
                     Err("device_limit".into())
                 } else {
                     host.connect(&alias, ms.min(remaining)).and_then(|dev| {
-                        if !seen.insert(dev.id.clone()) {
-                            // Do not close a borrowed live ID, even if the allocator is buggy.
-                            if !devices.iter().any(|d| d.id == dev.id) {
-                                owned.push(dev.id);
-                            }
-                            return Err("device_id_collision".into());
+                        register_device(&mut devices, &mut seen, &mut owned.devices, dev, false)
+                    })
+                }
+            }
+            Request::Listen(alias, ms) if !options.check_only => {
+                let remaining = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u64;
+                if !options.listen_aliases.contains(&alias) {
+                    Err("permission_denied".into())
+                } else if !(1..=600000).contains(&ms) {
+                    Err("invalid_argument".into())
+                } else if remaining == 0 {
+                    Err("timeout".into())
+                } else if owned.listeners.len() >= MAX_LISTENERS
+                    || seen_listeners.len() >= MAX_PROVISIONED_IDS
+                {
+                    Err("listener_limit".into())
+                } else {
+                    host.listen(&alias, ms.min(remaining)).and_then(|listener| {
+                        if !seen_listeners.insert(listener.id.clone()) {
+                            owned.listeners.entry(listener.id).or_default();
+                            return Err("listener_id_collision".into());
                         }
-                        owned.push(dev.id.clone());
-                        if !dev.valid() {
-                            return Err("invalid_device".into());
+                        owned.listeners.insert(listener.id.clone(), vec![]);
+                        if !listener.valid() {
+                            return Err("invalid_listener".into());
                         }
-                        devices.push(dev.clone());
-                        Ok(Response::Connected(dev))
+                        active_listeners.insert(listener.id.clone());
+                        Ok(Response::Listening(listener))
+                    })
+                }
+            }
+            Request::Accept(id, ms) if !options.check_only => {
+                let remaining = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u64;
+                if !active_listeners.contains(&id) {
+                    Err("permission_denied".into())
+                } else if !(1..=600000).contains(&ms) {
+                    Err("invalid_argument".into())
+                } else if remaining == 0 {
+                    Err("timeout".into())
+                } else if initial + owned.devices.len() >= MAX_DEVICES
+                    || seen.len() - initial >= MAX_PROVISIONED_IDS
+                {
+                    Err("device_limit".into())
+                } else {
+                    host.accept(&id, ms.min(remaining)).and_then(|dev| {
+                        let dev_id = dev.id.clone();
+                        let fresh = !seen.contains(&dev_id);
+                        let response =
+                            register_device(&mut devices, &mut seen, &mut owned.devices, dev, true);
+                        if fresh {
+                            // Even an invalid grant still requires retirement by its owner.
+                            owned
+                                .listeners
+                                .get_mut(&id)
+                                .expect("active listener")
+                                .push(dev_id);
+                        }
+                        response
+                    })
+                }
+            }
+            Request::CloseListener(id) if !options.check_only => {
+                if !active_listeners.contains(&id) {
+                    Err("permission_denied".into())
+                } else {
+                    host.close_listener(&id).map(|()| {
+                        let peers = owned.listeners.remove(&id).expect("active listener");
+                        active_listeners.remove(&id);
+                        owned.devices.retain(|peer| !peers.contains(peer));
+                        devices.retain(|d| !peers.contains(&d.id));
+                        Response::Value(Value::Bool(true))
                     })
                 }
             }
             Request::CloseDevice(id) if !options.check_only => {
-                if let Some(i) = owned.iter().position(|active| active == &id) {
+                if let Some(i) = owned.devices.iter().position(|active| active == &id) {
                     host.close_device(&id).map(|()| {
-                        owned.remove(i);
+                        owned.devices.remove(i);
+                        for peers in owned.listeners.values_mut() {
+                            peers.retain(|peer| peer != &id);
+                        }
                         devices.retain(|d| d.id != id);
                         Response::Value(Value::Bool(true))
                     })
@@ -465,7 +613,7 @@ fn run_inner(
                 let allowed = match (op.as_str(), d.transport.as_str()) {
                     ("next_notification", "ble") | ("next_message", "mqtt") => Some(d.read),
                     ("mqtt_publish", "mqtt") => Some(d.write),
-                    ("serial_configure", "uart") => Some(d.write && owned.contains(&id)),
+                    ("serial_configure", "uart") => Some(d.write && owned.devices.contains(&id)),
                     _ => None,
                 };
                 match allowed {

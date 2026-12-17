@@ -835,3 +835,113 @@ assert(bad=="invalid_argument")
         [serde_json::json!({"baud_rate":57600,"data_bits":7,"parity":"even","stop_bits":2})]
     );
 }
+
+#[test]
+fn tcp_listener_grants_bound_accept_and_cleanup() {
+    use janus_automation_lua::Listener;
+    #[derive(Default)]
+    struct Server {
+        opened: Vec<String>,
+        accepted: Vec<String>,
+        teardown: Vec<String>,
+        wrote: Vec<String>,
+    }
+    impl Host for Server {
+        fn set_deadline(&mut self, _: Instant) {}
+        fn send(&mut self, _: &[u8]) -> Result<u64, String> {
+            panic!("not a peer")
+        }
+        fn read(&mut self, _: usize, _: u64) -> Result<Vec<u8>, String> {
+            panic!("not a peer")
+        }
+        fn send_to(&mut self, id: &str, b: &[u8]) -> Result<u64, String> {
+            assert_eq!(b, b"hello");
+            self.wrote.push(id.into());
+            Ok(7)
+        }
+        fn listen(&mut self, alias: &str, timeout_ms: u64) -> Result<Listener, String> {
+            assert!(["listen:alpha", "listen:beta"].contains(&alias));
+            assert!((1..=5000).contains(&timeout_ms));
+            self.opened.push(alias.into());
+            Ok(Listener {
+                id: format!("L{}", self.opened.len()),
+                local_addr: "127.0.0.1:6500".into(),
+            })
+        }
+        fn accept(&mut self, id: &str, timeout_ms: u64) -> Result<Device, String> {
+            assert!(["L1", "L2"].contains(&id));
+            if timeout_ms == 10 {
+                return Err("timeout".into());
+            }
+            self.accepted.push(id.into());
+            Ok(Device {
+                id: format!("P{}", self.accepted.len()),
+                name: "remote peer".into(),
+                transport: "tcp".into(),
+                read: true,
+                write: true,
+            })
+        }
+        fn close_listener(&mut self, id: &str) -> Result<(), String> {
+            self.teardown.push(id.into());
+            if id == "L2" {
+                Err("cleanup failure".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn close_device(&mut self, id: &str) -> Result<(), String> {
+            self.teardown.push(id.into());
+            Ok(())
+        }
+    }
+
+    let options = Options {
+        listen_aliases: ["listen:alpha", "listen:beta"].map(String::from).to_vec(),
+        ..Options::default()
+    };
+    let mut server = Server::default();
+    let e = run(
+        Path::new(env!("CARGO_BIN_EXE_janus-automation-lua")),
+        r#"
+local aliases=janus.tcp.listen_aliases()
+assert(#aliases==2 and aliases[1]=="listen:alpha")
+aliases[1]="listen:ungranted"
+assert(janus.tcp.listen_aliases()[1]=="listen:alpha")
+local _, no_client=janus.device.connect("listen:alpha")
+assert(no_client=="permission_denied")
+local _, no=janus.tcp.listen("listen:ungranted")
+assert(no=="permission_denied")
+local _, bad=janus.tcp.listen("listen:alpha",{port=5})
+assert(bad=="invalid_argument")
+local a=assert(janus.tcp.listen("listen:alpha"))
+assert(a==janus.tcp.listen("listen:alpha"))
+assert(a:local_addr()=="127.0.0.1:6500")
+local _, expired=a:accept({timeout_ms=10})
+assert(expired=="timeout")
+local peer=assert(a:accept())
+assert(peer:info().id=="P1" and peer:send("hello")==7)
+assert(a:close())
+local _, closed=peer:send("hello")
+assert(closed=="closed" and #janus.device.list()==1)
+local _, bad_accept=a:accept()
+assert(bad_accept=="closed")
+local b=assert(janus.tcp.listen("listen:beta"))
+local p=assert(b:accept({timeout_ms=2000}))
+assert(p:info().id=="P2")
+error("prior failure")
+"#,
+        &options,
+        &AtomicBool::new(false),
+        &mut server,
+    )
+    .unwrap_err();
+    assert!(
+        e.contains("prior failure") && !e.contains("cleanup failure"),
+        "{e}"
+    );
+    assert_eq!(server.opened, ["listen:alpha", "listen:beta"]);
+    assert_eq!(server.accepted, ["L1", "L2"]);
+    assert_eq!(server.wrote, ["P1"]);
+    assert_eq!(server.teardown, ["L1", "P2", "L2"]);
+}

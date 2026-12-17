@@ -1,7 +1,8 @@
 -- One sealed host grant and one receive buffer per device for the entire run.
 local j = janus
 local connect, aliases, opened = j._connect, j._aliases, {}
-j._connect, j._aliases = nil,nil
+local tcp_listener, tcp_aliases = j._listener, j._listen_aliases
+j._connect, j._aliases, j._listener, j._listen_aliases = nil,nil,nil,nil
 local grants, default_encoding, canonical = j._devices, j._encoding, j._canonical
 local send, read, command, call, safe = j._send, j._read, j._command, j._call, j._safe
 j._devices, j._encoding, j._canonical = nil, nil, nil
@@ -61,7 +62,7 @@ local function matching(d, patterns, ms, maximum)
         if not ok then return nil,code end
     end
 end
-local function wrap(g,index,alias)
+local function wrap(g,index,alias,owned_peer)
     local dev = {}
     local d = {grant=g, encoding=default_encoding, buffer="", base=0, closed=false}
     states[dev] = d
@@ -74,10 +75,10 @@ local function wrap(g,index,alias)
     end
     function dev:close()
         if d.closed then return nil,"closed" end
-        if alias then
+        if alias or owned_peer then
             local ok,code=call(g.id,"close_device",{})
             if not ok then return nil,code end
-            opened[alias]=nil
+            if alias then opened[alias]=nil end
         end
         d.closed = true
         d.buffer = ""
@@ -229,6 +230,14 @@ function j.device.aliases()
     for i,alias in ipairs(aliases) do copy[i]=alias end
     return copy
 end
+local function register_device(grant,alias,owned_peer)
+    local index=#grants+1
+    grants[index]=grant
+    local dev=wrap(grant,index,alias,owned_peer)
+    devices[index]=dev
+    if alias then opened[alias]=dev end
+    return dev
+end
 local function connect_device(alias,opts,transport)
     opts=opts or {}
     if type(alias)~="string" or #alias>128 or type(opts)~="table" then return nil,"invalid_argument" end
@@ -252,12 +261,7 @@ local function connect_device(alias,opts,transport)
         call(grant.id,"close_device",{})
         return nil,"transport_mismatch"
     end
-    local index=#grants+1
-    grants[index]=grant
-    local dev=wrap(grant,index,alias)
-    devices[index]=dev
-    opened[alias]=dev
-    return dev
+    return register_device(grant,alias)
 end
 function j.device.connect(alias,opts) return connect_device(alias,opts) end
 function j.context() return snapshot(states[primary]) end
@@ -311,6 +315,62 @@ local list_devices = j.device.list
 j.serial={list=function() return list_devices({transport="uart"}) end, open=typed_connect("uart")}
 j.ble={connect=typed_connect("ble")}
 j.tcp={connect=typed_connect("tcp")}
+-- Listener handles own a distinct scope, and accepted peers are ordinary TCP
+-- devices whose authorizations were selected with the listener profile.
+local listeners={}
+function j.tcp.listen_aliases()
+    local copy={}
+    for i,alias in ipairs(tcp_aliases) do copy[i]=alias end
+    return copy
+end
+local function listener_timeout(opts,default)
+    if opts==nil then return default end
+    if type(opts)~="table" then return nil end
+    for k in pairs(opts) do if k~="timeout_ms" then return nil end end
+    local ms=opts.timeout_ms
+    if ms==nil then return default end
+    if type(ms)~="number" or ms<1 or ms>600000 or ms%1~=0 then return nil end
+    return ms
+end
+function j.tcp.listen(alias,opts)
+    local ms=listener_timeout(opts,5000)
+    if type(alias)~="string" or #alias>128 or #alias<8 or alias:sub(1,7)~="listen:" or not ms then
+        return nil,"invalid_argument"
+    end
+    if listeners[alias] then return listeners[alias] end
+    local grant,err=tcp_listener("listen",alias,ms)
+    if not grant then return nil,err end
+    local handle,peers,closed={},{},false
+    function handle:local_addr()
+        if closed then return nil,"closed" end
+        return grant.local_addr
+    end
+    function handle:accept(opts)
+        if closed then return nil,"closed" end
+        local wait=listener_timeout(opts,1000)
+        if not wait then return nil,"invalid_argument" end
+        local device,why=tcp_listener("accept",grant.id,wait)
+        if not device then return nil,why end
+        local dev=register_device(device,nil,true)
+        peers[#peers+1]=dev
+        return dev
+    end
+    function handle:close()
+        if closed then return nil,"closed" end
+        local ok,why=tcp_listener("close",grant.id,0)
+        if not ok then return nil,why end
+        for _,dev in ipairs(peers) do
+            local d=states[dev]
+            d.closed=true
+            d.buffer=""
+        end
+        closed=true
+        listeners[alias]=nil
+        return true
+    end
+    listeners[alias]=handle
+    return handle
+end
 j.mqtt={connect=typed_connect("mqtt")}
 
 -- All receive windows persist independently. A non-winning case may have pending bytes
