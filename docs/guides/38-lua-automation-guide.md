@@ -87,10 +87,11 @@ header:hex=00 FF
 - BLE：`dev:services()` 返回当前会话已发现的服务、特征和通知/写入能力。发现列表不等同权限；`dev:write_char({service_uuid=...,characteristic_uuid=...}, bytes)` 只允许写入已授权 TX，默认使用会话已配置的响应模式，也可显式设 `opts.mode` 为 `with_response` 或 `without_response`。目标不支持指定模式时直接失败，不静默切换。`dev:next_notification({timeout_ms=...})` 读取授权 RX 的一条原始通知，返回 `bytes`、服务和特征 UUID、接收时间。
 - TCP 服务端：`janus.tcp.listen_aliases()` 列出本轮获准的保存监听配置。用 `janus.tcp.listen(alias[, opts])` 打开实际监听，`listener:local_addr()` 返回绑定地址，`listener:accept({timeout_ms=...})` 返回一个独立的 TCP 对端句柄，可用常规收发接口。关闭监听只回收其对端；不会关闭操作员手动打开的服务。授权前核对监听 IP，能访问该地址的对端可能接入；它不是用户身份认证。
 - MQTT：`dev:next_message({timeout_ms=...})` 读取授权主题的一条原始消息，保留空负载、主题、QoS、Retain 和接收时间。用 `dev:publish(topic, bytes[, opts])` 或 `dev:publish_text(topic, text[, opts])` 向授权 TX 主题发布。选项支持 `qos`、`retain`，文本还支持 `encoding`。QoS 1/2 等待正确的 broker 阶段完成，不代表设备业务应答。停止不会撤回已被传输层接受的发送。BLE/MQTT 如已通过原始接口读掉一条消息的一部分，不会把剩余字节误报为完整消息。
+- MQTT 动态订阅：本轮主动建立、读权限已授权且不保留 Broker 会话状态的连接，可以用 `dev:unsubscribe(rx_topic[, opts])` 暂停原先已授权主题的接收，再用 `dev:subscribe(rx_topic[, opts])` 恢复。只允许冻结的精确 RX 主题，不允许通配符、共享订阅或更改借用会话。退订收到有效 UNSUBACK 才返回 `true`，并丢弃退订前尚未读出的 Lua RX、缓存帧和未拼完的协议帧，保留私有解析器配置；订阅收到有效 SUBACK 后返回实际授予的 QoS。订阅选项 `qos` 默认 0；两者的 `timeout_ms` 默认 1000，宿主单次等待最多 5000 ms 且不超过本轮剩余时间。Broker 拒绝不会改变已有订阅；已提交操作结果不明时关闭该运行自有连接，不把迟到的回执算成功。
 - `janus.protocol.list([filter])`、`janus.protocol.current([dev])`、`janus.protocol.bind(dev, id[, opts])` 用于协议发现、查看当前绑定或创建本轮私有解析器。后者不改设备 TAB 的协议配置。用 `proto:schema()`、`proto:commands([filter])` 查看参数与已可执行命令；`proto:configure(opts)` 只调整本轮私有解析器。
 - `proto:send(command_id[, args[, opts]])`、`proto:request(command_id[, args[, opts]])` 复用当前已绑定的 GH 命令执行器与实际收发路由。只允许 schema 和宿主实际支持的命令；需要回包的用 `request`，不能把异步写入当作应答。协议超时、拒绝和不支持应分别处理。
 - `proto:send_frame(frame[, opts])` 仅用于具备编码能力的协议；`proto:next_frame([opts])` 和 `dev:next_frame([opts])` 读取结构化上报、字段和存在时的 Frame ID；后者使用实际已绑定的解析器。用 `proto:close()` 释放 Lua 侧引用。
-- Lua 不在本轮提供串口 DTR/RTS/流控、BLE 主动读取/运行中切换通知、MQTT 动态订阅和退订等接口。使用设备页配置后可附加已支持的会话。协议命令与帧处理可能受传输、固件和实际协议限制。
+- Lua 不在本轮提供串口 DTR/RTS/流控、BLE 主动读取或运行中切换通知等接口。使用设备页配置后可附加已支持的会话。协议命令与帧处理可能受传输、固件和实际协议限制。
 
 代码内可调用 `janus.api_version()` 确认可用接口。1.1 应用与 1.1 Worker 必须成对更新；启动时先校验版本，再发送脚本与授权。旧的 Lua 源码仍可使用，旧 Worker 二进制不能与新宿主混装。独立帮助窗口的布局见[实施计划](../specs/42-lua-help-window.md)。
 
