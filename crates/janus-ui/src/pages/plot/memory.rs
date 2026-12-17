@@ -187,6 +187,7 @@ fn numeric_x_display(value: i64) -> String {
 #[derive(Clone, Debug)]
 pub(super) struct Dataset {
     pub axis: Axis,
+    pub source_x: Option<(String, std::sync::Arc<[String]>)>,
     pub blank_cells: usize,
     pub na_cells: usize,
     pub x: Vec<i64>,
@@ -293,6 +294,7 @@ impl Dataset {
                 Some(10.),
                 Some(100.),
             ]],
+            source_x: None,
             blank_cells: 0,
             na_cells: 0,
         };
@@ -316,7 +318,17 @@ impl Dataset {
             Some(i)
         }
     }
-    pub fn slice_csv(&self, column: usize, (lo, hi): (i64, i64), delta: i64) -> String {
+    #[cfg(test)]
+    pub fn slice_csv(&self, column: usize, range: (i64, i64), delta: i64) -> String {
+        self.slice_csv_channels(&[(column, delta)], range, false)
+    }
+
+    pub fn slice_csv_channels(
+        &self,
+        channels: &[(usize, i64)],
+        (lo, hi): (i64, i64),
+        include_stats: bool,
+    ) -> String {
         let axis = match self.axis {
             Axis::Time { unix: true, .. } => "Timestamp",
             Axis::Time { .. } => "Time",
@@ -325,39 +337,83 @@ impl Dataset {
             Axis::Regular { .. } => "Time",
             Axis::Numeric { ref name } => name,
         };
-        let mut s = if matches!(self.axis, Axis::Numeric { .. }) {
-            format!(
-                "\"{}\",\"{}\"\n",
-                axis.replace('"', "\"\""),
-                self.names[column].replace('"', "\"\"")
-            )
-        } else {
-            format!("{axis},\"{}\"\n", self.names[column].replace('"', "\"\""))
+        let name = self.source_x.as_ref().map_or(axis, |(name, _)| name);
+        let mut s = String::new();
+        csv_field(&mut s, name, matches!(self.axis, Axis::Numeric { .. }));
+        for &(column, _) in channels {
+            s.push(',');
+            csv_field(&mut s, &self.names[column], true);
+        }
+        s.push('\n');
+        let includes = |x: i64, delta: i64| {
+            let shifted = i128::from(x) + i128::from(delta);
+            i128::from(lo) <= shifted && shifted < i128::from(hi)
         };
         for (i, &x) in self.x.iter().enumerate() {
-            let dx = x as i128 + delta as i128;
-            if dx < lo as i128 || dx >= hi as i128 {
+            if !channels.iter().any(|&(_, delta)| includes(x, delta)) {
                 continue;
             }
-            let key = match self.axis {
-                Axis::Index | Axis::Frames { .. } => x.to_string(),
-                Axis::Regular { hz } => (x as f64 / hz).to_string(),
-                Axis::Numeric { .. } => numeric_x_display(x),
-                Axis::Time { .. } => format!(
-                    "{}{}.{:09}",
-                    if x < 0 { "-" } else { "" },
-                    x.unsigned_abs() / NS as u64,
-                    x.unsigned_abs() % NS as u64
-                ),
-            };
-            s.push_str(&format!(
-                "{key},{}\n",
-                self.values[column][i]
-                    .map(|n| n.to_string())
-                    .unwrap_or_default()
-            ));
+            if let Some((_, cells)) = &self.source_x {
+                csv_field(&mut s, &cells[i], false);
+            } else {
+                let key = match self.axis {
+                    Axis::Index | Axis::Frames { .. } => x.to_string(),
+                    Axis::Regular { hz } => (x as f64 / hz).to_string(),
+                    Axis::Numeric { .. } => numeric_x_display(x),
+                    Axis::Time { .. } => format!(
+                        "{}{}.{:09}",
+                        if x < 0 { "-" } else { "" },
+                        x.unsigned_abs() / NS as u64,
+                        x.unsigned_abs() % NS as u64
+                    ),
+                };
+                s.push_str(&key);
+            }
+            for &(column, delta) in channels {
+                s.push(',');
+                if includes(x, delta)
+                    && let Some(value) = self.values[column][i]
+                {
+                    s.push_str(&value.to_string());
+                }
+            }
+            s.push('\n');
+        }
+        if include_stats {
+            let stats: Vec<_> = channels
+                .iter()
+                .map(|&(col, delta)| self.window(col, (lo, hi), delta).stats)
+                .collect();
+            for (metric, label) in ["# Count", "# Min", "# Max", "# Mean", "# Diff"]
+                .iter()
+                .enumerate()
+            {
+                s.push_str(label);
+                for stat in &stats {
+                    s.push(',');
+                    if metric == 0 {
+                        s.push_str(&stat.n.to_string());
+                    } else if stat.n != 0 {
+                        s.push_str(
+                            &[stat.min, stat.max, stat.mean, stat.max - stat.min][metric - 1]
+                                .to_string(),
+                        );
+                    }
+                }
+                s.push('\n');
+            }
         }
         s
+    }
+}
+
+fn csv_field(output: &mut String, value: &str, quote: bool) {
+    if quote || value.contains([',', '"', '\r', '\n']) {
+        output.push('"');
+        output.push_str(&value.replace('"', "\"\""));
+        output.push('"');
+    } else {
+        output.push_str(value);
     }
 }
 
@@ -570,6 +626,8 @@ impl Import {
         if let Some(i) = time {
             use_col[i] = false;
         }
+        let source_name = self.time_column.map(|i| names[i].clone());
+        let mut source_cells = Vec::new();
         names = names
             .into_iter()
             .zip(&use_col)
@@ -595,6 +653,9 @@ impl Import {
                 let s = cell.trim();
                 let err = || CsvIssue::InvalidNumber(line, i + 1);
                 if time == Some(i) {
+                    if source_name.is_some() {
+                        source_cells.push(cell.clone());
+                    }
                     ts = if self.numeric_x {
                         numeric_x(s).ok_or(CsvIssue::NumericValue(line, i + 1))?
                     } else {
@@ -640,6 +701,7 @@ impl Import {
         }
         let data = Dataset {
             axis,
+            source_x: source_name.map(|name| (name, source_cells.into())),
             blank_cells,
             na_cells,
             x,
@@ -663,24 +725,18 @@ impl Import {
 #[derive(Debug)]
 pub(super) struct CsvSnapshot {
     pub text: String,
-    pub header: [String; 2],
-    pub rows: std::sync::Arc<[[String; 2]]>,
+    pub header: Vec<String>,
+    pub rows: std::sync::Arc<[Vec<String>]>,
 }
 
 impl CsvSnapshot {
     pub fn new(text: String) -> Self {
-        // Snapshot output is one trace (two cells per row), plus a header and five
+        // Snapshot output uses X and the selected traces, plus a header and five
         // optional statistics records. Its data remains bounded by the plot limit.
         let mut records = records_with_row_limit(&text, 1, MAX_PLOT_ROWS + 6)
             .unwrap_or_default()
             .into_iter()
-            .map(|(_, cells)| {
-                let mut cells = cells.into_iter();
-                [
-                    cells.next().unwrap_or_default(),
-                    cells.next().unwrap_or_default(),
-                ]
-            });
+            .map(|(_, cells)| cells);
         let header = records.next().unwrap_or_default();
         Self {
             text,
@@ -1430,6 +1486,7 @@ impl Document {
     pub fn live_for(source: Source) -> Option<Self> {
         let names = source.projection()?.columns();
         let mut d = Self::build(Dataset {
+            source_x: None,
             blank_cells: 0,
             na_cells: 0,
             axis: Axis::Regular { hz: 10. },
@@ -1688,7 +1745,7 @@ mod tests {
         assert_eq!(Axis::Index.offset("2500").unwrap(), 2500);
         assert_eq!(
             data.slice_csv(0, data.extent(), 0),
-            "\"time\",\"signal\"\n-0.125,7\n0.25,8\n0.25,9\n300,10\n"
+            "\"time\",\"signal\"\n-0.125,7\n.25,8\n2.5e-1,9\n3e+2,10\n"
         );
     }
 
@@ -2196,6 +2253,7 @@ mod tests {
             x: vec![-1, 125_000_000],
             names: vec!["example".into()],
             values: vec![vec![Some(3.), Some(4.)]],
+            source_x: None,
             blank_cells: 0,
             na_cells: 0,
         };

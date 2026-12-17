@@ -246,6 +246,7 @@ pub(crate) mod mcp_view {
             x: (0..6).collect(),
             names: vec!["channel".into()],
             values: vec![(0..6).map(|x| Some(f64::from(x) * 2.)).collect()],
+            source_x: None,
             blank_cells: 0,
             na_cells: 0,
         });
@@ -262,6 +263,7 @@ pub(crate) mod mcp_view {
             x: (0..10).collect(),
             names: vec!["channel".into()],
             values: vec![(0..10).map(|x| Some(f64::from(x))).collect()],
+            source_x: None,
             blank_cells: 0,
             na_cells: 0,
         });
@@ -311,6 +313,7 @@ pub(crate) mod mcp_view {
             x: vec![0],
             names: vec!["channel".into()],
             values: vec![vec![Some(42.)]],
+            source_x: None,
             blank_cells: 0,
             na_cells: 0,
         });
@@ -4251,6 +4254,19 @@ fn render_chart(
         } else {
             "CSV 导出包含统计"
         };
+        actions = actions.child(
+            button(
+                &format!("{prefix}-preview-csv"),
+                if en {
+                    "Chart CSV preview"
+                } else {
+                    "整图 CSV 预览"
+                },
+                cx,
+                move |w, window, cx| w.preview_snapshot(id, None, window, cx),
+            )
+            .disabled(!c.lines.iter().any(|line| line.visible)),
+        );
         body = body.child(
             actions.child(choices::axis(d, c, Some(id), en, cx)).child(
                 gpui_kit::component::checkbox::Checkbox::new(format!("{prefix}-csv-stats"))
@@ -4570,30 +4586,7 @@ fn render_chart(
                         chart.solo(col);
                         return;
                     }
-                    let Some(line) = chart.lines.iter().find(|l| l.col == col) else {
-                        return;
-                    };
-                    let range = chart.selection.unwrap_or(chart.range);
-                    let stats = doc.data.window(col, range, line.delta).stats;
-                    if stats.n == 0 {
-                        doc.output = None;
-                        doc.notice = Some("选区没有有效原始样本".into());
-                        return;
-                    }
-                    let mut txt = doc.data.slice_csv(col, range, line.delta);
-                    if doc.include_stats {
-                        txt.push_str(&format!(
-                            "# Count,{}\n# Min,{}\n# Max,{}\n# Mean,{}\n# Diff,{}\n",
-                            stats.n,
-                            stats.min,
-                            stats.max,
-                            stats.mean,
-                            stats.max - stats.min,
-                        ));
-                    }
-                    doc.notice = None;
-                    doc.output = Some(CsvSnapshot::new(txt));
-                    csv_snapshot::focus_after_menu(w.pane.active, window, cx);
+                    w.preview_snapshot(id, Some(col), window, cx);
                 },
             ));
         }

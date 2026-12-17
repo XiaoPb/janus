@@ -175,6 +175,7 @@ pub(super) fn wave_data(table: &janus_services::WaveTable) -> Dataset {
         x,
         names: table.names.clone(),
         values,
+        source_x: None,
         blank_cells,
         na_cells: 0,
     }
@@ -306,6 +307,7 @@ fn snapshot(name: &str, series: &ChannelSeries) -> Dataset {
         x,
         names: vec![name.into()],
         values: vec![values],
+        source_x: None,
         blank_cells: 0,
         na_cells: 0,
     }

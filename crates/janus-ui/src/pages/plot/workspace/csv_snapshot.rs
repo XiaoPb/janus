@@ -7,6 +7,43 @@ const DIALOG_WIDTH: f32 = 640.;
 const DIALOG_HEIGHT: f32 = 400.;
 
 impl PlotWorkspace {
+    pub(super) fn preview_snapshot(
+        &mut self,
+        id: usize,
+        column: Option<usize>,
+        window: &mut Window,
+        cx: &mut Cx<'_>,
+    ) {
+        let Some(doc) = self.current_mut() else {
+            return;
+        };
+        let Some(chart) = doc.charts.get(id) else {
+            return;
+        };
+        let channels: Vec<_> = doc
+            .ordered_lines(chart)
+            .into_iter()
+            .filter(|line| column.map_or(line.visible, |col| line.col == col))
+            .map(|line| (line.col, line.delta))
+            .collect();
+        let range = chart.selection.unwrap_or(chart.range);
+        if !channels
+            .iter()
+            .any(|&(col, delta)| doc.data.window(col, range, delta).stats.n != 0)
+        {
+            doc.output = None;
+            doc.notice = Some("选区没有有效原始数据".into());
+            return;
+        }
+        doc.notice = None;
+        doc.output = Some(CsvSnapshot::new(doc.data.slice_csv_channels(
+            &channels,
+            range,
+            doc.include_stats,
+        )));
+        focus_after_menu(self.pane.active, window, cx);
+    }
+
     fn close_snapshot(&mut self, tab: usize) -> bool {
         if self.pane.active != tab {
             return false;
@@ -34,7 +71,7 @@ pub(super) fn focus_after_menu(tab: usize, window: &mut Window, cx: &mut Cx<'_>)
     });
 }
 
-fn record(cells: &[String; 2], t: Tokens, header: bool) -> gpui_kit::Div {
+fn record(cells: &[String], t: Tokens, header: bool) -> gpui_kit::Div {
     let mut line = div()
         .flex()
         .h(px(control::FORM))
@@ -201,4 +238,24 @@ fn preview_is_stable_while_csv_playback_advances() {
     doc.running = true;
     doc.tick(0.1);
     assert_eq!(doc.output.take().unwrap().text, text);
+}
+
+#[test]
+fn chart_snapshot_preserves_explicit_seconds_and_aligns_offsets_by_source_row() {
+    let mut file = Import::picked(
+        "Seconds,A,B\n 000001.040000000 ,2,9\n000001.080000000,3,\n000001.120000000,4,7".into(),
+    );
+    file.time_column = Some(0);
+    let data = file.parse().unwrap();
+    let raw = data.slice_csv_channels(
+        &[(1, 40_000_000), (0, 0)],
+        (1_040_000_000, 1_120_000_000),
+        true,
+    );
+    let preview = CsvSnapshot::new(raw.clone());
+    assert_eq!(preview.header, ["Seconds", "B", "A"]);
+    assert_eq!(preview.rows[0], [" 000001.040000000 ", "9", "2"]);
+    assert_eq!(preview.rows[1], ["000001.080000000", "", "3"]);
+    assert_eq!(preview.rows[2], ["# Count", "1", "2"]);
+    assert_eq!(preview.text, raw);
 }

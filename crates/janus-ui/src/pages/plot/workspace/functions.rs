@@ -46,6 +46,7 @@ fn empty(g: &GhGroup) -> Dataset {
         x: vec![],
         values: vec![vec![]; names.len()],
         names,
+        source_x: None,
         blank_cells: 0,
         na_cells: 0,
     }
