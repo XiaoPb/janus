@@ -2052,6 +2052,16 @@ pub(super) fn view(ctx: &PageContext<'_>, area: f32, t: Tokens, en: bool, cx: &m
     } else {
         buttons
     };
+    let buttons = if ws.section == 3 || !lua::available() {
+        buttons.child(
+            regular_button(Button::new("lua-api-help"))
+                .label(tr(en, "Lua API 文档", "Lua API reference"))
+                .outline()
+                .on_click(cx.listener(|app, _, window, cx| app.open_help("lua.api", window, cx))),
+        )
+    } else {
+        buttons
+    };
     let mode_row = line().justify_between().child(nav).child(buttons);
     let page = col()
         .size_full()

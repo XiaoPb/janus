@@ -71,9 +71,11 @@ pub struct DeviceView {
     pub y_range: YRange,
 }
 
+mod help;
 mod session_windows;
 
 pub struct JanusApp {
+    help_window: help::HelpWindow,
     session_windows: session_windows::Dock,
     service: AppService,
 
@@ -424,6 +426,7 @@ impl JanusApp {
             plot_workspace: pages::plot::PlotWorkspace::new(window, cx, offline),
             searching: false,
             search,
+            help_window: help::HelpWindow::default(),
             session_windows: session_windows::Dock::new(window),
         }
     }

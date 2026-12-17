@@ -1294,6 +1294,16 @@ pub(super) fn about(
     let info = info
         .child(field(
             &t,
+            IconId::Info,
+            w("帮助", "Help"),
+            "",
+            regular_button(Button::new("open-janus-help"))
+                .label(w("打开帮助", "Open help"))
+                .outline()
+                .on_click(cx.listener(|app, _, window, cx| app.open_help("home", window, cx))),
+        ))
+        .child(field(
+            &t,
             IconId::Home,
             w("欢迎页", "Welcome"),
             w(
