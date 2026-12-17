@@ -62,6 +62,19 @@ local function matching(d, patterns, ms, maximum)
         if not ok then return nil,code end
     end
 end
+local byte=string.byte
+local function uuid(value)
+    if type(value)~="string" or (#value~=32 and #value~=36) then return false end
+    for i=1,#value do
+        local n=byte(value,i)
+        if #value==36 and (i==9 or i==14 or i==19 or i==24) then
+            if n~=45 then return false end
+        elseif not ((n>=48 and n<=57) or (n>=65 and n<=70) or (n>=97 and n<=102)) then
+            return false
+        end
+    end
+    return true
+end
 local function wrap(g,index,alias,owned_peer)
     local dev = {}
     local d = {grant=g, encoding=default_encoding, buffer="", base=0, closed=false}
@@ -196,6 +209,29 @@ local function wrap(g,index,alias,owned_peer)
         local ok,b=safe(encode,text,opts.encoding or d.encoding)
         if not ok then return nil,"encoding_error" end
         return publish(topic,b,opts)
+    end
+    function dev:services()
+        if d.closed then return nil,"closed" end
+        if g.transport~="ble" then return nil,"unsupported" end
+        if not g.read then return nil,"permission_denied" end
+        return call(g.id,"ble_services",{})
+    end
+    function dev:write_char(path,bytes,opts)
+        if d.closed then return nil,"closed" end
+        if g.transport~="ble" then return nil,"unsupported" end
+        if not g.write then return nil,"permission_denied" end
+        if opts==nil then opts={} end
+        if type(opts)~="table" or type(path)~="table" or
+           not uuid(path.service_uuid) or not uuid(path.characteristic_uuid) or
+           type(bytes)~="string" or #bytes==0 or #bytes>limit then
+            return nil,"invalid_argument"
+        end
+        for k in pairs(opts) do if k~="mode" then return nil,"unsupported" end end
+        for k in pairs(path) do
+            if k~="service_uuid" and k~="characteristic_uuid" then return nil,"invalid_argument" end
+        end
+        if opts.mode~=nil and opts.mode~="auto" then return nil,"unsupported" end
+        return call(g.id,"ble_write",{path=path,body_hex=to_hex(bytes)})
     end
     function dev:configure_serial(params)
         if d.closed then return nil,"closed" end

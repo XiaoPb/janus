@@ -611,7 +611,10 @@ fn run_inner(
             Request::Transport(id, op, params) if !options.check_only && params.is_object() => {
                 let d = grant(&devices, &id)?;
                 let allowed = match (op.as_str(), d.transport.as_str()) {
-                    ("next_notification", "ble") | ("next_message", "mqtt") => Some(d.read),
+                    ("next_notification" | "ble_services", "ble") | ("next_message", "mqtt") => {
+                        Some(d.read)
+                    }
+                    ("ble_write", "ble") => Some(d.write),
                     ("mqtt_publish", "mqtt") => Some(d.write),
                     ("serial_configure", "uart") => Some(d.write && owned.devices.contains(&id)),
                     _ => None,

@@ -945,3 +945,84 @@ error("prior failure")
     assert_eq!(server.wrote, ["P1"]);
     assert_eq!(server.teardown, ["L1", "P2", "L2"]);
 }
+
+#[test]
+fn ble_discovery_and_write_use_typed_transport_and_exact_paths() {
+    const SERVICE: &str = "0000180f00001000800000805f9b34fb";
+    const CHARACTERISTIC: &str = "00002a19-0000-1000-8000-00805f9b34fb";
+    #[derive(Default)]
+    struct BleHost {
+        ops: Vec<String>,
+    }
+    impl Host for BleHost {
+        fn set_deadline(&mut self, _: Instant) {}
+        fn send(&mut self, _: &[u8]) -> Result<u64, String> {
+            panic!("must not fall back to raw send")
+        }
+        fn read(&mut self, _: usize, _: u64) -> Result<Vec<u8>, String> {
+            panic!("must not fall back to raw read")
+        }
+        fn transport(
+            &mut self,
+            id: &str,
+            op: &str,
+            params: serde_json::Value,
+        ) -> Result<serde_json::Value, String> {
+            assert_eq!(id, "ble");
+            self.ops.push(op.into());
+            match op {
+                "ble_services" => {
+                    assert_eq!(params, serde_json::json!({}));
+                    Ok(
+                        serde_json::json!([{"service_uuid":SERVICE,"characteristics":[{"characteristic_uuid":CHARACTERISTIC,"write":true}]}]),
+                    )
+                }
+                "ble_write" => {
+                    assert_eq!(params["path"]["service_uuid"], SERVICE);
+                    assert_eq!(params["path"]["characteristic_uuid"], CHARACTERISTIC);
+                    assert_eq!(params["body_hex"], "0081FF");
+                    Ok(serde_json::json!(71))
+                }
+                _ => panic!("unexpected operation"),
+            }
+        }
+    }
+    let device = |id: &str, transport: &str, read, write| Device {
+        id: id.into(),
+        name: id.into(),
+        transport: transport.into(),
+        read,
+        write,
+    };
+    let options = Options {
+        write: true,
+        devices: vec![
+            device("primary", "tcp", false, true),
+            device("ble", "ble", true, true),
+            device("denied", "ble", false, false),
+        ],
+        ..Options::default()
+    };
+    let mut host = BleHost::default();
+    run(
+        Path::new(env!("CARGO_BIN_EXE_janus-automation-lua")),
+        r#"
+local ble=assert(janus.device.attach("ble"))
+local description=assert(ble:services())[1]
+local selected={service_uuid=description.service_uuid,characteristic_uuid=description.characteristics[1].characteristic_uuid}
+assert(ble:write_char(selected,"\000\129\255",{mode="auto"})==71)
+local _,bad=ble:write_char(selected,"x",{mode="without_response"})
+assert(bad=="unsupported")
+local _,bad_path=ble:write_char({service_uuid="garbage",characteristic_uuid=selected.characteristic_uuid},"x")
+assert(bad_path=="invalid_argument")
+local _,denied=janus.device.attach("denied"):services()
+assert(denied=="permission_denied")
+local _,unsupported=janus.device.current():write_char(selected,"x")
+assert(unsupported=="unsupported")
+"#,
+        &options,
+        &AtomicBool::new(false),
+        &mut host,
+    ).unwrap();
+    assert_eq!(host.ops, ["ble_services", "ble_write"]);
+}
