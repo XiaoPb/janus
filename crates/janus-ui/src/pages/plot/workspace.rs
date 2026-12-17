@@ -3993,7 +3993,7 @@ fn offset_description(number: usize, name: &str, axis: &Axis, delta: i64, en: bo
 const ANALYSIS_TRACE_WIDTH: f32 = space::XXL * 3. + space::SM;
 const ANALYSIS_AXIS_WIDTH: f32 = space::XL * 2.;
 const ANALYSIS_OFFSET_WIDTH: f32 = space::XXL * 2. + space::SM;
-const ANALYSIS_STAT_WIDTH: f32 = space::XXL * 2. + space::XS;
+const ANALYSIS_STAT_WIDTH: f32 = control::FORM * 2. + space::XS;
 const ANALYSIS_READ_WIDTH: f32 = TOOLBAR_HEIGHT;
 const ANALYSIS_INPUT_HEIGHT: f32 = control::ICON_COMPACT;
 const ANALYSIS_MIN_WIDTH: f32 = ANALYSIS_TRACE_WIDTH
