@@ -337,6 +337,20 @@ mod tests {
 
     #[test]
     fn help_links_cannot_launch_repository_files_or_external_targets() {
+        let book = catalog().unwrap();
+        assert_eq!(
+            book.link(&book.home, false, "en.md"),
+            Some((Destination::page("home"), true))
+        );
+        assert_eq!(
+            book.link(&book.home, true, "README.md"),
+            Some((Destination::page("home"), false))
+        );
+        let reference = book.page("lua.api").unwrap();
+        assert_eq!(
+            book.link(reference, false, "../en/api.md"),
+            Some((Destination::page("lua.api"), true))
+        );
         let c = catalog().unwrap();
         let source = c.page("lua.api").unwrap();
         assert_eq!(

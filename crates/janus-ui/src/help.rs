@@ -4,8 +4,8 @@ mod catalog;
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle,
     Focusable as _, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TitlebarOptions, WeakEntity,
-    Window, WindowBounds, WindowOptions,
+    ScrollHandle, StatefulInteractiveElement as _, Styled as _, Subscription, TitlebarOptions,
+    WeakEntity, Window, WindowBounds, WindowOptions,
     component::{
         Disableable as _,
         button::{Button, ButtonVariants as _},
@@ -130,6 +130,7 @@ struct HelpView {
     input: Entity<InputState>,
     body: Entity<TextViewState>,
     pending: Option<String>,
+    article_scroll: ScrollHandle,
     current_result: usize,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -178,7 +179,7 @@ impl HelpView {
                 window.remove_window();
             }));
         }
-        let body = cx.new(|cx| TextViewState::markdown("", cx).scrollable(true));
+        let body = cx.new(|cx| TextViewState::markdown("", cx));
         let mut view = Self {
             en,
             app_en: en,
@@ -189,6 +190,7 @@ impl HelpView {
             input,
             body,
             pending: None,
+            article_scroll: ScrollHandle::new(),
             current_result: 0,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
@@ -224,7 +226,8 @@ impl HelpView {
             .map(str::to_owned);
         let text = page.text(self.en);
         // Fresh entities keep late parses from previous pages/languages from scrolling this page.
-        self.body = cx.new(|cx| TextViewState::markdown(text, cx).scrollable(true));
+        self.article_scroll = ScrollHandle::new();
+        self.body = cx.new(|cx| TextViewState::markdown(text, cx));
         self.body_watch = Some(cx.observe(&self.body, |this, _, cx| this.reveal(cx)));
         self.reveal(cx);
         cx.notify();
@@ -314,6 +317,14 @@ impl HelpView {
     }
 }
 
+fn heading_scroll_offset(
+    current: gpui_kit::Pixels,
+    heading: gpui_kit::Pixels,
+    top: gpui_kit::Pixels,
+    max: gpui_kit::Pixels,
+) -> gpui_kit::Pixels {
+    (current + top - heading).clamp(-max, px(0.))
+}
 fn heading_offset(text: &str, heading: &str) -> Option<usize> {
     let mut offset = 0;
     for line in text.split_inclusive('\n') {
@@ -458,8 +469,24 @@ impl Render for HelpView {
         }
         let classifier = current.clone();
         let weak = cx.weak_entity();
+        let scroll = self.article_scroll.clone();
         let reader = TextView::new(&self.body)
-            .scrollable(true)
+            // The Kit's internal scroller uses nearest-edge reveal. Have the outer
+            // GPUI scroll container align off-screen headings at the top instead.
+            .on_reveal(move |line, window, _| {
+                let mut offset = scroll.offset();
+                let aligned = heading_scroll_offset(
+                    offset.y,
+                    line.top(),
+                    scroll.bounds().top(),
+                    scroll.max_offset().y,
+                );
+                if aligned != offset.y {
+                    offset.y = aligned;
+                    scroll.set_offset(offset);
+                    window.refresh();
+                }
+            })
             .markdown_extensions(MarkdownExtensions::default().raw_html(false))
             .link(move |link, _| {
                 book.page(&classifier)
@@ -517,7 +544,16 @@ impl Render for HelpView {
                             .p(px(space::MD))
                             .bg(rgb(tokens.surface))
                             .child(headings)
-                            .child(div().flex_1().min_h_0().min_w_0().child(reader)),
+                            .child(
+                                div()
+                                    .id("help-reader")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .min_w_0()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.article_scroll)
+                                    .child(reader),
+                            ),
                     ),
             )
     }
@@ -526,6 +562,17 @@ impl Render for HelpView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deep_heading_scrolls_to_top_not_just_into_view() {
+        assert_eq!(
+            heading_scroll_offset(px(-100.), px(540.), px(100.), px(1000.)),
+            px(-540.),
+        );
+        assert_eq!(
+            heading_scroll_offset(px(-320.), px(520.), px(100.), px(450.)),
+            px(-450.),
+        );
+    }
     #[test]
     fn reveals_rendered_heading_not_source_syntax_or_partial_match() {
         assert_eq!(
