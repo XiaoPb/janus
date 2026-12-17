@@ -269,6 +269,18 @@ fn grant<'a>(devices: &'a [Device], id: &str) -> Result<&'a Device, String> {
         .find(|d| d.id == id)
         .ok_or_else(|| "unknown device".into())
 }
+fn check_deadline_and_stop(deadline: Instant, cancel: &AtomicBool) -> Result<(), String> {
+    // A blocking bridge may set the stop flag to wake itself at the deadline.
+    // Classify that wake as a timeout, not as an explicit user stop.
+    let stopped = cancel.load(Ordering::Acquire);
+    if Instant::now() >= deadline {
+        Err("timeout".into())
+    } else if stopped {
+        Err("cancelled".into())
+    } else {
+        Ok(())
+    }
+}
 fn run_inner(
     worker: &Path,
     script: &str,
@@ -333,12 +345,7 @@ fn run_inner(
         .map_err(|_| "worker reader unavailable")?;
     let mut seq = 0;
     loop {
-        if cancel.load(Ordering::Acquire) {
-            return Err("cancelled".into());
-        }
-        if Instant::now() >= deadline {
-            return Err("timeout".into());
-        }
+        check_deadline_and_stop(deadline, cancel)?;
         let (id, request) = match rx.recv_timeout(Duration::from_millis(10)) {
             Ok(v) => v?,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -348,9 +355,7 @@ fn run_inner(
         if id != seq || seq > 10001 {
             return Err("invalid worker sequence".into());
         }
-        if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
-            return Err("cancelled or timed out".into());
-        }
+        check_deadline_and_stop(deadline, cancel)?;
         let request = match request {
             Request::Send(bytes) => Request::SendTo(devices[0].id.clone(), bytes),
             Request::Read(n, ms) => Request::ReadFrom(devices[0].id.clone(), n, ms),
@@ -473,12 +478,7 @@ fn run_inner(
             _ => return Err("capability or payload denied".into()),
         }
         .unwrap_or_else(Response::Error);
-        if cancel.load(Ordering::Acquire) {
-            return Err("cancelled".into());
-        }
-        if Instant::now() >= deadline {
-            return Err("timeout".into());
-        }
+        check_deadline_and_stop(deadline, cancel)?;
         responses
             .try_send((id, response))
             .map_err(|_| "worker disconnected")?;

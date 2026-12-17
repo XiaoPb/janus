@@ -119,6 +119,64 @@ fn cancel_and_deadline() {
 }
 
 #[test]
+fn deadline_takes_precedence_over_host_stop_during_blocking_io() {
+    struct DeadlineHost<'a> {
+        cancel: &'a AtomicBool,
+        deadline: Option<Instant>,
+        expire: bool,
+        called: bool,
+    }
+    impl Host for DeadlineHost<'_> {
+        fn set_deadline(&mut self, deadline: Instant) {
+            self.deadline = Some(deadline);
+        }
+        fn send(&mut self, _: &[u8]) -> Result<u64, String> {
+            panic!("unexpected write");
+        }
+        fn read(&mut self, _: usize, _: u64) -> Result<Vec<u8>, String> {
+            self.called = true;
+            if self.expire {
+                // Match an external bridge that wakes the worker by setting its
+                // cancellation signal once the absolute deadline has elapsed.
+                let deadline = self.deadline.unwrap();
+                while Instant::now() < deadline {
+                    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                }
+                self.cancel.store(true, Ordering::Release);
+                Err("script timeout".into())
+            } else {
+                self.cancel.store(true, Ordering::Release);
+                Err("cancelled".into())
+            }
+        }
+    }
+
+    for (expire, expected) in [(true, "timeout"), (false, "cancelled")] {
+        let cancel = AtomicBool::new(false);
+        let mut host = DeadlineHost {
+            cancel: &cancel,
+            deadline: None,
+            expire,
+            called: false,
+        };
+        let error = run(
+            Path::new(env!("CARGO_BIN_EXE_janus-automation-lua")),
+            "janus.read(1)",
+            &Options {
+                read: true,
+                timeout_ms: 1000,
+                ..Options::default()
+            },
+            &cancel,
+            &mut host,
+        )
+        .unwrap_err();
+        assert!(host.called);
+        assert_eq!(error, expected);
+    }
+}
+
+#[test]
 fn selected_command_parameters_and_negative_result() {
     let mut host = Preview::default();
     let options = Options {
