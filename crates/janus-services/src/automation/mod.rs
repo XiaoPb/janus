@@ -76,7 +76,7 @@ enum Plan {
     Timer { every: Duration, count: Option<u64> },
     Sequence(Vec<Op>),
     Reply(Responder),
-    External(Bridge),
+    External(Box<Bridge>),
 }
 enum Op {
     Send(Arc<[u8]>),
@@ -224,10 +224,11 @@ impl Manager {
                     if packet.direction == Direction::Rx
                         && r.rx.as_ref() == Some(&packet.route)
                         && packet.timestamp >= r.watermark
-                        && !packet.retain =>
+                        && (!packet.retain
+                            || matches!(&r.plan, Plan::External(b) if b.accepts_retained_packets())) =>
                 {
-                    if let Err(e) = r.receive(packet) {
-                        r.fail(&e)
+                    if let Err(e) = r.receive(key, packet) {
+                        r.fail_after_write(&e)
                     }
                 }
                 TransportEvent::SendFailed { request_id, .. }
@@ -289,13 +290,13 @@ impl Run {
             }
         }
     }
-    fn receive(&mut self, p: &Packet) -> Result<(), String> {
+    fn receive(&mut self, key: SessionKey, p: &Packet) -> Result<(), String> {
         if self.snap.state != Running {
             return Ok(());
         }
         match &mut self.plan {
             Plan::Once | Plan::Timer { .. } | Plan::Finished => {}
-            Plan::External(b) => b.receive(&p.payload)?,
+            Plan::External(b) => b.receive(key, p)?,
             Plan::Reply(r) => self.snap.matched += r.receive(p)?,
             Plan::Sequence(_) => {
                 if self.expect_until.is_some_and(|until| p.timestamp >= until) {
@@ -448,6 +449,19 @@ impl AppService {
         let m = &mut self.automation;
         m.next = m.next.checked_add(1).ok_or("run counter exhausted")?;
         let id = m.next;
+        self.install_reserved(key, request, rx, plan, now, id);
+        Ok(id)
+    }
+
+    fn install_reserved(
+        &mut self,
+        key: SessionKey,
+        request: SendRequest,
+        rx: Option<Route>,
+        plan: Plan,
+        now: Instant,
+        id: RunId,
+    ) {
         let binding = self.stream_binding(key.session_id).ok();
         self.automation.runs.insert(
             key,
@@ -477,7 +491,6 @@ impl AppService {
                 binding,
             },
         );
-        Ok(id)
     }
     /// Queue exactly one write on the explicit TX route of this live session.
     /// Completion records the matching transport TX event, not a remote ACK.
@@ -574,6 +587,47 @@ impl AppService {
         let responder = Responder::new(rules)?;
         self.install(key, request, Some(rx), Plan::Reply(responder), now)
     }
+    /// Reserve all routes for a script as a single operation, in caller order.
+    /// Nothing can fail after preflight and no transport is opened or written.
+    pub fn automation_external_batch(
+        &mut self,
+        batch: Vec<(SessionKey, SendRequest, Route)>,
+        now: Instant,
+    ) -> Result<Vec<ExternalHost>, String> {
+        if !(1..=8).contains(&batch.len()) {
+            return Err("invalid device count".into());
+        }
+        self.automation
+            .next
+            .checked_add(batch.len() as u64)
+            .ok_or("run counter exhausted")?;
+        for (i, (key, request, rx)) in batch.iter().enumerate() {
+            if batch[..i].iter().any(|(other, _, _)| other == key) {
+                return Err("duplicate device".into());
+            }
+            if !self.automation_ready(*key) || self.automation.active(*key) {
+                return Err("session closed or busy".into());
+            }
+            self.automation_check_routes(*key, &request.route, Some(rx))?;
+        }
+        let mut hosts = Vec::with_capacity(batch.len());
+        for (key, request, rx) in batch {
+            let (bridge, mut host) = Bridge::for_route(key, &request.route, &rx, now);
+            host.protocol_state.current_cursor = self.automation_protocol_cursor(key);
+            self.automation.next += 1;
+            self.install_reserved(
+                key,
+                request,
+                Some(rx),
+                Plan::External(Box::new(bridge)),
+                now,
+                self.automation.next,
+            );
+            hosts.push(host);
+        }
+        Ok(hosts)
+    }
+
     pub fn automation_external(
         &mut self,
         key: SessionKey,
@@ -581,9 +635,16 @@ impl AppService {
         rx: Route,
         now: Instant,
     ) -> Result<(RunId, ExternalHost), String> {
-        let (b, host) = Bridge::new();
-        let id = self.install(key, request, Some(rx), Plan::External(b), now)?;
+        let (b, mut host) = Bridge::new();
+        host.protocol_state.current_cursor = self.automation_protocol_cursor(key);
+        let id = self.install(key, request, Some(rx), Plan::External(Box::new(b)), now)?;
         Ok((id, host))
+    }
+    // Capture before the first pump, so dev:next_frame() cannot miss frames
+    // arriving between script admission and its first call.
+    fn automation_protocol_cursor(&self, key: SessionKey) -> Option<u64> {
+        let binding = self.stream_binding(key.session_id).ok()?;
+        Some(self.protocol_summary(binding).ok()?.records)
     }
     pub fn automation_snapshot(&self, key: SessionKey) -> Option<AutomationSnapshot> {
         self.automation.runs.get(&key).map(|r| r.snap.clone())
@@ -638,9 +699,12 @@ impl AppService {
             return false;
         };
         let timer = r.is_timer();
-        if let Plan::External(b) = &r.plan {
-            b.cancel.store(true, Ordering::Release)
-        }
+        let protocol = if let Plan::External(b) = &mut r.plan {
+            b.cancel.store(true, Ordering::Release);
+            b.protocol.take()
+        } else {
+            None
+        };
         if r.snap.pending.is_some() {
             r.snap.state = Stopping
         } else {
@@ -648,6 +712,9 @@ impl AppService {
         }
         if timer {
             self.automation.timer_changed();
+        }
+        if let Some(call) = protocol {
+            call.cancel(self);
         }
         true
     }
@@ -696,7 +763,11 @@ impl AppService {
                 r.fail("session changed");
             } else {
                 if r.snap.state != Stopping {
-                    if !self.automation_ready(*key)
+                    // Only an invocation from this exact session, route and request may
+                    // progress its own pending command or multi-step factory transaction.
+                    let owns_protocol =
+                        matches!(&r.plan,Plan::External(b) if b.owns_protocol(self,r.binding));
+                    if (!self.automation_ready(*key) && !owns_protocol)
                         || r.binding != self.stream_binding(key.session_id).ok()
                     {
                         r.fail_after_write("session changed");
@@ -706,21 +777,39 @@ impl AppService {
                         r.fail_after_write(&e);
                     }
                 }
+                if r.snap.state == Running
+                    && let Plan::External(b) = &mut r.plan
+                    && let Err(e) =
+                        b.poll_protocol(self, r.binding, &r.request.route, r.rx.as_ref())
+                {
+                    r.fail(&e);
+                }
                 match r.poll(now) {
                     Ok(true) => {
-                        if let Plan::External(b) = &r.plan
-                            && let Err(reason) = b.check()
-                        {
-                            r.fail(&reason);
-                        } else {
-                            match self.send_request(*key, r.request.clone()) {
-                                Ok(id) => {
-                                    r.snap.pending = Some((id, now + TIMEOUT));
-                                    r.last_sent = Some(now);
-                                    r.snap.submitted += 1
-                                }
-                                Err(e) => r.fail(&e.to_string()),
+                        let options = match &mut r.plan {
+                            Plan::External(bridge) => {
+                                bridge.check().map(|()| bridge.take_mqtt_options())
                             }
+                            _ => Ok(None),
+                        };
+                        let sent = options.and_then(|options| {
+                            let mut request = r.request.clone();
+                            match options {
+                                Some((qos, retain)) => {
+                                    request.retain = retain;
+                                    self.execute(*key, crate::Control::MqttPublish(request, qos))
+                                }
+                                None => self.send_request(*key, request),
+                            }
+                            .map_err(|e| e.to_string())
+                        });
+                        match sent {
+                            Ok(id) => {
+                                r.snap.pending = Some((id, now + TIMEOUT));
+                                r.last_sent = Some(now);
+                                r.snap.submitted += 1
+                            }
+                            Err(e) => r.fail(&e),
                         }
                     }
                     Ok(false) => {}
@@ -1214,5 +1303,128 @@ mod periodic_tests {
         app.automation.observe(pending, 1, &tx(at(start, 450), 9));
         assert_eq!(app.automation.runs[&pending].snap.state, Stopped);
         assert_eq!(app.automation.runs[&pending].snap.written, 1);
+    }
+}
+
+#[cfg(test)]
+mod external_batch_tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn packet_overflow_keeps_write_owner_until_exact_tx_settles() {
+        let mut service = AppService::new();
+        let now = Instant::now();
+        let key = SessionKey {
+            session_id: 42,
+            epoch: 2,
+        };
+        let request_id = 303;
+        let route = Route::Topic("janus/packets".into());
+        let (bridge, host) = Bridge::for_route(key, &route, &route, now);
+        service.install_reserved(
+            key,
+            SendRequest::topic("janus/packets", Vec::new()),
+            Some(route.clone()),
+            Plan::External(Box::new(bridge)),
+            now,
+            1,
+        );
+        let deadline = now + TIMEOUT;
+        let run = service.automation.runs.get_mut(&key).unwrap();
+        run.snap.pending = Some((request_id, deadline));
+        run.snap.submitted = 1;
+        let packet = Packet {
+            timestamp: now,
+            direction: Direction::Rx,
+            boundary: Boundary::Message,
+            route,
+            payload: vec![0; WINDOW + 1].into(),
+            retain: false,
+            mqtt_qos: None,
+        };
+        service.automation.observe(
+            key,
+            1,
+            &TransportEvent::Data {
+                packet: packet.clone(),
+                request_id: None,
+            },
+        );
+
+        let snapshot = service.automation_snapshot(key).unwrap();
+        assert_eq!(snapshot.state, Stopping);
+        assert_eq!(snapshot.pending, Some((request_id, deadline)));
+        assert!(service.automation.exclusive(key));
+        assert!(host.cancellation().load(Ordering::Acquire));
+
+        let tx = |req| TransportEvent::Data {
+            packet: Packet {
+                direction: Direction::Tx,
+                payload: Arc::from(b"ok".as_slice()),
+                ..packet.clone()
+            },
+            request_id: Some(req),
+        };
+        service.automation.observe(key, 2, &tx(request_id + 1));
+        assert!(service.automation.exclusive(key));
+        service.automation.observe(key, 3, &tx(request_id));
+        let snapshot = service.automation_snapshot(key).unwrap();
+        assert_eq!(snapshot.state, Failed);
+        assert_eq!(snapshot.pending, None);
+        assert_eq!(snapshot.written, 1);
+        assert!(!service.automation.exclusive(key));
+    }
+
+    #[test]
+    fn external_batch_is_all_or_nothing_and_preserves_order() {
+        let mut service = AppService::new();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut open = || {
+            let id = service.connect_tcp(listener.local_addr().unwrap()).unwrap();
+            (
+                service.session_key(id).unwrap(),
+                listener.accept().unwrap().0,
+            )
+        };
+        let (a, _peer_a) = open();
+        let (b, _peer_b) = open();
+        let route = |key| (key, SendRequest::bytes(vec![]), Route::Default);
+        let now = Instant::now();
+        let mut invalid = route(b);
+        invalid.2 = Route::Topic("wrong".into());
+        for batch in [
+            vec![],
+            vec![route(a), route(a)],
+            vec![route(a), invalid],
+            vec![route(a); 9],
+        ] {
+            assert!(service.automation_external_batch(batch, now).is_err());
+            assert!(service.automation_snapshot(a).is_none());
+            assert!(service.automation_snapshot(b).is_none());
+        }
+        service.automation.next = u64::MAX - 1;
+        assert!(
+            service
+                .automation_external_batch(vec![route(a), route(b)], now)
+                .is_err()
+        );
+        assert!(service.automation_snapshot(a).is_none());
+        service.automation.next = 0;
+        let mut handles = service
+            .automation_external_batch(vec![route(b), route(a)], now)
+            .unwrap();
+        assert_eq!(handles.len(), 2);
+        assert_eq!(service.automation_snapshot(b).unwrap().id, 1);
+        handles[0].finish(Ok(()));
+        service.automation_tick(now);
+        assert!(!service.automation_snapshot(b).unwrap().active());
+        assert!(service.automation_snapshot(a).unwrap().active());
+        assert!(
+            service
+                .automation_external_batch(vec![route(b), route(a)], now)
+                .is_err()
+        );
+        assert_eq!(service.automation_snapshot(b).unwrap().id, 1);
     }
 }

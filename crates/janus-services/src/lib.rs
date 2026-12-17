@@ -3,7 +3,9 @@
 //! [`AppService`] owns live state. [`AppFacade`] exposes isolated protocol previews.
 
 mod app_service;
+pub use app_service::{LuaConnections, LuaProfile};
 pub mod automation;
+pub mod lua_protocol;
 pub use janus_tools::automation as automation_plans;
 pub use janus_tools::factory;
 #[cfg(feature = "ble-native")]
@@ -11,6 +13,8 @@ mod ble_scan;
 mod device_manager;
 mod event_bus;
 mod facade;
+mod lua_transport;
+pub use lua_transport::LuaMqttRxSubscription;
 pub mod factory_files;
 pub mod mqtt;
 mod plot_pipeline;

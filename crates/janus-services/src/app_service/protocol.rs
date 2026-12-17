@@ -372,6 +372,25 @@ impl AppService {
     pub fn protocol_summary(&self, expected: StreamBinding) -> Result<ProtocolSummary, Error> {
         Ok(self.protocol_history(expected)?.summary())
     }
+    /// One immutable row at a time; an evicted cursor must never silently jump
+    /// to a newer sample. The existing L2 decoder owns all UI field mappings.
+    pub(crate) fn lua_next_record(
+        &self,
+        expected: StreamBinding,
+        after: u64,
+    ) -> Result<Option<Arc<ProtocolRecord>>, Error> {
+        let history = self.protocol_history(expected)?;
+        if after == history.stats.records {
+            return Ok(None);
+        }
+        history
+            .rows
+            .iter()
+            .find(|row| after.checked_add(1) == Some(row.seq))
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| Error::Operation("protocol cursor lost".into()))
+    }
     pub fn protocol_snapshot(
         &self,
         expected: StreamBinding,

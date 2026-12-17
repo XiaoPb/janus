@@ -33,6 +33,8 @@ use crate::{
 };
 use janus_protocols::{DecodeEvent, TextCodec, session::Session};
 mod binding;
+mod lua_connect;
+pub use lua_connect::{LuaConnections, LuaProfile};
 #[cfg(all(windows, feature = "mcp-local-dev"))]
 mod mcp_uart_open;
 #[cfg(all(windows, feature = "mcp-local-dev"))]
@@ -382,6 +384,7 @@ pub use network::{
 pub struct AppService {
     pub(crate) automation: crate::automation::Manager,
     pub(crate) automation_devices: HashMap<DeviceId, crate::automation_plans::DeviceIdentity>,
+    lua_leases: lua_connect::Leases,
     mode: ServiceMode,
     event_bus: EventBus,
     settings: SettingsStore,
@@ -421,6 +424,7 @@ impl AppService {
     pub fn with_mode(mode: ServiceMode) -> Self {
         Self {
             mode,
+            lua_leases: Default::default(),
             automation: Default::default(),
             automation_devices: HashMap::new(),
             event_bus: EventBus::default(),
@@ -918,6 +922,7 @@ impl AppService {
 
     /// Dispatch one fair, bounded batch after a readiness notification.
     pub fn dispatch_ready(&mut self) {
+        self.reap_lua_connections();
         if self.mode != ServiceMode::Hardware {
             return;
         }

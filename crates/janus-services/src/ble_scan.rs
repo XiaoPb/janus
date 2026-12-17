@@ -317,7 +317,7 @@ fn resolve_selected(
     Ok(pair)
 }
 
-fn parse_characteristic(input: &str) -> Result<Option<u128>, String> {
+pub(crate) fn parse_characteristic(input: &str) -> Result<Option<u128>, String> {
     let raw = input.trim();
     if raw.is_empty() {
         return Ok(None);
@@ -557,6 +557,27 @@ impl ScanDevice {
         gh_only: bool,
         requested: Option<(Option<u128>, Option<u128>)>,
     ) -> Result<(crate::PreparedBle, u128, u128, bool), String> {
+        self.open_scoped(smoke, gh_only, requested, None)
+    }
+
+    /// The script receives neither the native identifier nor the unselected
+    /// notifications. Re-check the grant between discovery and actual open.
+    pub(crate) fn prepare_lua(
+        self,
+        requested: (Option<u128>, Option<u128>),
+        active: &dyn Fn() -> bool,
+    ) -> Result<crate::PreparedBle, String> {
+        self.open_scoped(false, false, Some(requested), Some(active))
+            .map(|(ready, _, _, _)| ready)
+    }
+
+    fn open_scoped(
+        self,
+        smoke: bool,
+        gh_only: bool,
+        requested: Option<(Option<u128>, Option<u128>)>,
+        lua_active: Option<&dyn Fn() -> bool>,
+    ) -> Result<(crate::PreparedBle, u128, u128, bool), String> {
         if smoke && self.name.as_deref() != Some(TARGET) {
             return Err("Not GH3220_Nordic".into());
         }
@@ -568,22 +589,28 @@ impl ScanDevice {
             let b = crate::ble::NativeBle::new()
                 .await
                 .map_err(|e| e.to_string())?;
-            if smoke {
+            if smoke || lua_active.is_some() {
                 #[cfg(windows)]
                 require_idle(b.has_connection(&self.native_id).await)?;
                 #[cfg(not(windows))]
                 return Err("occupancy unavailable".into());
+            }
+            if lua_active.is_some_and(|active| !active()) {
+                return Err("expired".into());
             }
             let ch = crate::ble::discover(&b, &self.native_id)
                 .await
                 .map_err(|e| e.to_string())?;
             Ok::<_, String>((b, ch))
         })?;
+        if lua_active.is_some_and(|active| !active()) {
+            return Err("expired".into());
+        }
         let (rx, tx, without_response) = if gh_only {
             resolve(&ch)?
         } else {
             match requested {
-                Some((None, None)) => terminal_default(&ch)?,
+                Some((None, None)) if lua_active.is_none() => terminal_default(&ch)?,
                 Some(explicit) => configured_pair(&ch, explicit)?,
                 None => resolve_selected(&ch)?,
             }
@@ -596,7 +623,7 @@ impl ScanDevice {
                 tx,
                 without_response,
             },
-            gh_only,
+            gh_only || lua_active.is_some(),
         )
         .map(|ready| {
             (
