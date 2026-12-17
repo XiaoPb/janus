@@ -98,10 +98,11 @@ header:hex=00 FF
 
 ## GH3220 BLE 固件版本查询
 
-先给本轮授权一个 BLE 连接别名，选定设备、通知 RX 与写入 TX，并同时授予读写权限。绑定本身不发命令，下一行才发送单次固件版本查询；超时或者未收到匹配响应不能当作成功。
+先在「可主动连接」选择设备、通知 RX 与写入 TX，同时授予读写权限。把界面显示的准确别名（也可通过 `janus.device.aliases()` 查询）填入脚本参数 `gh_device`，例如 `ble:<设备 MAC>`。绑定本身不发命令；`request` 才发送单次固件版本查询。
 
 ```lua
-local dev = assert(janus.ble.connect("ble:gh3220"))
+local alias = assert(janus.param("gh_device"), "missing gh_device")
+local dev = assert(janus.ble.connect(alias))
 local proto = assert(janus.protocol.bind(dev, "gh-uprotocol"))
 local result, err = proto:request("gh3220.version", {kind=1}, {timeout_ms=2000})
 assert(dev:close())
