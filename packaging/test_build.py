@@ -1,6 +1,7 @@
 """Offline tests for package staging. No native installers or keys required."""
 import os
 import re
+import struct
 import tarfile
 import tempfile
 import unittest
@@ -34,6 +35,7 @@ class Packaging(unittest.TestCase):
                         patch.object(build.subprocess, "run") as nsis:
                     archive, installer = build.windows(tmp)
                 self.assertEqual("/DWITH_LUA" in nsis.call_args.args[0], enabled)
+                self.assertIn(f"/DICONFILE={build.ICON / 'app_icon.ico'}", nsis.call_args.args[0])
                 expected = [tmp / "Janus" / self.exe.name]
                 if enabled:
                     expected.append(tmp / "Janus" / self.worker.name)
@@ -103,6 +105,34 @@ class Packaging(unittest.TestCase):
         self.assertNotRegex(uninstall, r'(?im)^\s*(?:!insertmacro LuaExamples|Delete.*\.lua|RMDir.*\\scripts)')
         self.assertNotRegex(uninstall, r'(?im)^\s*RMDir\s+/r')
 
+    def test_product_icon_dimensions_and_windows_frame_formats(self):
+        for size in (32, 64, 128, 1024):
+            with self.subTest(png_size=size):
+                data = (build.ICON / f"app_icon_{size}.png").read_bytes()
+                self.assertEqual(data[:16], b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+                # 8-bit RGBA; the normalized master retains the supplied alpha.
+                self.assertEqual(struct.unpack_from("!IIBB", data, 16), (size, size, 8, 6))
+        ico = (build.ICON / "app_icon.ico").read_bytes()
+        sizes = (16, 24, 32, 48, 64, 72, 96, 128, 256)
+        self.assertEqual(struct.unpack_from("<HHH", ico), (0, 1, len(sizes)))
+        next_offset = 6 + 16 * len(sizes)
+        for i, size in enumerate(sizes):
+            with self.subTest(ico_size=size):
+                w, h, colors, zero, planes, bpp, length, offset = struct.unpack_from(
+                    "<BBBBHHII", ico, 6 + 16 * i)
+                self.assertEqual((w or 256, h or 256, colors, zero, planes, bpp),
+                                 (size, size, 0, 0, 1, 32))
+                self.assertEqual(offset, next_offset)
+                frame = ico[offset:offset + length]
+                self.assertEqual(len(frame), length)
+                if size == 256:
+                    self.assertEqual(frame[:8], b"\x89PNG\r\n\x1a\n")
+                    self.assertEqual(struct.unpack_from("!II", frame, 16), (size, size))
+                else:
+                    self.assertEqual(struct.unpack_from("<IiiHH", frame), (40, size, size * 2, 1, 32))
+                next_offset += length
+        self.assertEqual(next_offset, len(ico))
+
     def test_native_payload_staging_and_portable_examples(self):
         binary = self.root / "janus-ui"
         binary.write_bytes(b"ui")
@@ -112,8 +142,14 @@ class Packaging(unittest.TestCase):
         def names(path):
             return {item.name for item in path.glob("*.lua")}
 
+        mac_icon_inputs = []
+
         def native_tool(*cmd, cwd=None):
             match cmd:
+                case ["sips", "-Z", pixels, source, "--out", destination]:
+                    mac_icon_inputs.append((pixels, source, destination.name))
+                case ["iconutil", "-c", "icns", _, "-o", destination]:
+                    destination.write_bytes(b"fake-icns")
                 case ["ditto", "-c", "-k", "--keepParent", app, archive]:
                     with zipfile.ZipFile(archive, "w") as out:
                         for item in app.rglob("*"):
@@ -142,15 +178,28 @@ class Packaging(unittest.TestCase):
                 os.environ["JANUS_WITH_LUA"] = str(enabled).lower()
                 with patch.object(build, "BINARY", binary), patch.object(build, "run", side_effect=native_tool):
                     stage = self.root / f"macos-{enabled}"
+                    mac_icon_inputs.clear()
                     archive, _ = build.macos(stage)
                     examples = stage / "Janus.app/Contents/Resources/scripts/lua"
                     self.assertEqual(names(examples), expected)
+                    self.assertEqual(mac_icon_inputs, [
+                        (str(size * scale), build.ICON / "app_icon_1024.png",
+                         f"icon_{size}x{size}{'@2x' if scale == 2 else ''}.png")
+                        for size in (16, 32, 128, 256, 512)
+                        for scale in (1, 2)
+                    ])
                     with zipfile.ZipFile(archive) as payload:
+                        self.assertIn("Janus.app/Contents/Resources/Janus.icns", payload.namelist())
                         self.assertTrue(all(f"Janus.app/Contents/Resources/scripts/lua/{name}"
                                             in payload.namelist() for name in expected))
 
                     stage = self.root / f"linux-{enabled}"
                     archive, _ = build.linux(stage)
+                    icons = stage / "pkg/usr/share/icons/hicolor/128x128/apps"
+                    self.assertEqual((icons / "janus-ui.png").read_bytes(),
+                                     (build.ICON / "app_icon_128.png").read_bytes())
+                    self.assertIn("\nIcon=janus-ui\n", (stage / "pkg/usr/share/applications/janus-ui.desktop")
+                                  .read_text(encoding="utf8"))
                     self.assertEqual(names(stage / "pkg/usr/share/janus/scripts/lua"), expected)
                     with tarfile.open(archive, "r:gz") as payload:
                         self.assertTrue(all(f"Janus/scripts/lua/{name}" in payload.getnames()

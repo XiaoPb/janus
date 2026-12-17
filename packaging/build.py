@@ -158,10 +158,12 @@ def macos(tmp):
     examples = stage_lua_examples(resources)
     iconset = tmp / "Janus.iconset"
     iconset.mkdir()
-    for size in (16, 32, 64, 128, 256, 512):
+    # Let iconutil consume the standard iconset names. Start at the actual
+    # maximum resolution so 512px and Retina icons are not enlarged from 128px.
+    for size in (16, 32, 128, 256, 512):
         for scale in (1, 2):
             suffix = "@2x" if scale == 2 else ""
-            run("sips", "-Z", str(size * scale), ICON / "app_icon_128.png", "--out",
+            run("sips", "-Z", str(size * scale), ICON / "app_icon_1024.png", "--out",
                 iconset / f"icon_{size}x{size}{suffix}.png")
     run("iconutil", "-c", "icns", iconset, "-o", resources / "Janus.icns")
     bundle_id = "io.github.xiaopb.janus"
