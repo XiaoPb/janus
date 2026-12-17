@@ -17,7 +17,7 @@
 
 ## Quick start
 
-There are no public installers yet. You can run Janus from source. Windows is the primary desktop test environment; see the [cross-platform checklist](../upgrade/34-cross-platform-desktop.md) for macOS and Linux coverage.
+The steps below run Janus from source. Windows is the primary desktop test environment; see the [cross-platform checklist](../upgrade/34-cross-platform-desktop.md) for macOS and Linux coverage.
 
 On Windows, install the [Rust toolchain](../../rust-toolchain.toml) and Visual Studio 2022 with the **Desktop development with C++** workload (including the Windows SDK). Run this from Developer PowerShell at the repository root:
 
@@ -25,7 +25,7 @@ On Windows, install the [Rust toolchain](../../rust-toolchain.toml) and Visual S
 cargo run -p janus-ui --locked
 ```
 
-Open the UART, BLE, TCP, or MQTT page to connect. To view waveforms without a device, open a local CSV file in the Plot workspace.
+Open the UART, BLE, TCP, or MQTT page to connect. To view waveforms without a device, open a local file containing CSV data in the Plot workspace. The native picker defaults to CSV and offers TXT and All files filters.
 
 [Releases](https://github.com/XiaoPb/janus/releases) · [Build and packaging guide](../../packaging/README.md)
 
@@ -34,11 +34,13 @@ Open the UART, BLE, TCP, or MQTT page to connect. To view waveforms without a de
 | Workflow | What you can do |
 | --- | --- |
 | Connect and debug | Send, receive, inspect, and record data over UART, BLE GATT, TCP client or server, RFC 2217, or MQTT 3.1.1 / 5.0. |
-| Protocols and waveforms | Bind a decoder to a device, plot parsed data live, and record CSV files. Open local CSV files for comparison. |
+| Protocols and waveforms | Bind a decoder to a device, plot parsed data live, and record CSV files. Import local UTF-8 files containing CSV data for comparison. |
 | Automation | Save commands and send sequences, schedule sends, set up automatic replies, or use the optional Lua script runner. |
 | Device tools | Prepare updates and check the result in the SMP / MCUmgr or Goodix OTA workspace. Verify firmware and device compatibility before upgrading. |
 
-MQTT 3.1.1 and MQTT 5 can explicitly select TCP, TLS, WS, or WSS. MQTT 5 supports Clean Start and advanced subscriptions, but not persistent session recovery.
+MQTT 3.1.1 and MQTT 5 can explicitly select TCP, TLS, WS, or WSS. MQTT 5 supports Clean Start, session expiry, and advanced subscriptions. It can recover a session within the same process, but not across an app restart.
+
+UART also has a [VT100 screen](../screens/uart/README.md): a passive, fixed 80×24 display that leaves the traffic log and HEX mode intact. The desktop uses GPUI Kit 1.0. See [About](../screens/settings/README.md) for the component versions in your build.
 
 ![Janus waveform workspace](images/waveform.jpg)
 

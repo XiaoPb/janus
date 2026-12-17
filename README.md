@@ -13,11 +13,11 @@
 
 ![Janus 桌面应用工作区](docs/readme/images/overview.jpg)
 
-*串口终端：收发记录、编码切换与发送。*
+*串口会话：收发记录、编码切换与发送。*
 
 ## 快速开始
 
-目前尚无公开安装包，可从源码运行。Windows 是主要桌面验证环境；macOS 和 Linux 的支持范围见[跨平台检查清单](docs/upgrade/34-cross-platform-desktop.md)。
+以下步骤从源码运行 Janus。Windows 是主要桌面验证环境；macOS 和 Linux 的支持范围见[跨平台检查清单](docs/upgrade/34-cross-platform-desktop.md)。
 
 在 Windows 上安装 [Rust 工具链](rust-toolchain.toml)及 Visual Studio 2022 的「使用 C++ 的桌面开发」工作负载（含 Windows SDK），然后在仓库根目录的 Developer PowerShell 运行：
 
@@ -25,7 +25,7 @@
 cargo run -p janus-ui --locked
 ```
 
-打开串口、BLE、TCP 或 MQTT 页面建立连接。只想看波形时，直接在绘图页打开本地 CSV，不用连接设备。
+打开串口、BLE、TCP 或 MQTT 页面建立连接。只想看波形时，直接在绘图页打开本地 CSV 内容文件，不用连接设备。系统选档器默认筛选 CSV，也可选 TXT 或所有文件。
 
 [查看发布页](https://github.com/XiaoPb/janus/releases) · [构建与打包说明](packaging/README.md)
 
@@ -34,11 +34,13 @@ cargo run -p janus-ui --locked
 | 工作流 | 能做什么 |
 | --- | --- |
 | 连接与调试 | 串口、BLE GATT、TCP 客户端与服务端、RFC 2217、MQTT 3.1.1 / 5.0；支持收发、查看和记录数据。 |
-| 协议与波形 | 将协议绑定到设备，查看解析后的实时曲线并记录 CSV；也可打开本地 CSV 进行比较。 |
+| 协议与波形 | 将协议绑定到设备，查看解析后的实时曲线并记录 CSV；也可按 CSV 内容导入本地 UTF-8 文件进行比较。 |
 | 自动化 | 保存命令和发送序列，设置定时发送与自动回复，或使用可选的 Lua 脚本运行器。 |
 | 设备工具 | 使用 SMP / MCUmgr 或 Goodix OTA 页面准备升级并核对结果；升级前请确认固件与设备匹配。 |
 
-MQTT 3.1.1 和 MQTT 5 均可显式选择 TCP、TLS、WS 或 WSS。MQTT 5 支持 Clean Start 和高级订阅选项，暂不支持持久会话恢复。
+MQTT 3.1.1 和 MQTT 5 均可显式选择 TCP、TLS、WS 或 WSS。MQTT 5 支持 Clean Start、会话过期和高级订阅选项。支持在同一进程内恢复会话，不支持应用重启后接续。
+
+串口另有 [VT100 屏幕](docs/screens/uart/README.md)：被动显示固定 80×24，不替代原收发记录或 HEX 模式。桌面界面使用 GPUI Kit 1.0，运行中的核心组件版本可在[关于页](docs/screens/settings/README.md)查看。
 
 ![Janus 绘图工作区](docs/readme/images/waveform.jpg)
 

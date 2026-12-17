@@ -5,7 +5,10 @@
 从仓库根运行。只改某个 crate 时先用 `cargo test --locked -p janus-protocols` 这样的定向命令，再执行完整检查。
 
 ```sh
-cargo fmt --all -- --check
+pwsh -NoProfile -File scripts/check-format.ps1
+python -B tests/check_tabler_icons.py
+python -B -m unittest discover -s tests -p 'test_*.py'
+python -B -m unittest discover -s packaging -p 'test_*.py'
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 git diff --check
