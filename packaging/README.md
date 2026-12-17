@@ -72,14 +72,14 @@ and dpkg-dev as listed in .github/workflows/desktop.yml). From the repository ro
     cargo build --locked --release -p janus-ui --bin janus-ui
     python packaging/build.py
 
-Outputs: target/packages. Only the executable, bundle metadata, icons and license
-files are packaged, never the entire build directory. Portable means unpack and
+Outputs: target/packages. Only public executables, bundle metadata, icons, licenses
+and the explicit set of Lua source examples are packaged, never the entire build directory. Portable means unpack and
 run, not a fully static build: Linux needs compatible desktop libraries, a working
 graphics driver and Bluetooth stack for BLE. On installed builds use a writable
 user storage location, not /usr/bin or the signed macOS app bundle.
 
-NSIS updates only the application executable, licenses, shortcut and uninstall
-metadata. Close Janus before upgrading. Uninstall uses explicit filenames and
+NSIS updates only application executables, licenses, the shipped source examples,
+shortcut and uninstall metadata. Close Janus before upgrading. Uninstall uses explicit filenames and
 removes the program directory only when empty; recordings, logs and preferences
 remain. The Linux and macOS packages contain no cleanup scripts.
 
@@ -100,6 +100,27 @@ receives the same Windows signing policy as the UI; macOS signs the helper
 before signing the bundle. Extract portable builds into a fresh directory so
 a previously extracted worker cannot persist. Packaging does not run scripts
 or grant a device capability. Test staging with `python packaging/test_build.py`.
+
+### Curated Lua source examples
+
+Both normal and Lua-enabled packages include the same seven readable Lua files.
+Their presence does not install the worker, grant device access, or execute any
+script. To run them in Janus, use a build with the optional worker. The automated
+app bootstrap installs the examples in the configured storage root's
+`scripts/lua/` once without replacing user files; that working copy is separate
+from the package reference copy.
+
+| Platform | Portable and installed reference copies |
+| --- | --- |
+| Windows | `Janus/examples/lua/` in ZIP; `examples/lua/` under the install directory |
+| macOS | `Janus.app/Contents/Resources/examples/lua/` in both ZIP and PKG |
+| Linux | `Janus/examples/lua/` in tar.gz; `/usr/share/janus/examples/lua/` in the DEB |
+
+The four `preview-*.lua` files demonstrate offline byte handling, parameters,
+or sample input. The three `device-*.lua` files require deliberate opt-in with
+`run_live:bool=true` and an approved device or listener; none transmits data.
+The TCP example opens and closes only the listener explicitly approved for that
+run. See comments at the top of each script for its parameter names.
 
 ## Windows Authenticode
 

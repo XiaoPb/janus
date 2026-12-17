@@ -1,5 +1,7 @@
 """Offline tests for package staging. No native installers or keys required."""
 import os
+import re
+import tarfile
 import tempfile
 import unittest
 import zipfile
@@ -39,6 +41,14 @@ class Packaging(unittest.TestCase):
                 with zipfile.ZipFile(archive) as files:
                     self.assertEqual("Janus/Lua-LICENSE" in files.namelist(), enabled)
                     self.assertEqual("Janus/" + self.worker.name in files.namelist(), enabled)
+                    examples = {name for name in files.namelist()
+                                if name.startswith("Janus/examples/lua/") and name.endswith(".lua")}
+                    self.assertEqual(examples,
+                                     {f"Janus/examples/lua/{name}" for name in build.LUA_EXAMPLES})
+                    for name in build.LUA_EXAMPLES:
+                        source = build.ROOT / "crates/janus-tools/assets/automation" / name
+                        self.assertEqual(files.read(f"Janus/examples/lua/{name}"),
+                                         source.read_bytes())
 
     def test_windows_unsigned_first_release_only(self):
         tag = dict(
@@ -78,6 +88,68 @@ class Packaging(unittest.TestCase):
                 folder = self.root / relative
                 self.assertEqual(build.stage_executables(folder),
                                  [folder / binary.name, folder / "janus-automation-lua"])
+
+    def test_nsis_contains_only_explicit_repo_examples(self):
+        installer = (build.ROOT / "packaging/windows.nsi").read_text(encoding="utf8")
+        self.assertEqual(re.findall(r'!insertmacro \$\{Action\} "([^"]+\.lua)"', installer),
+                         list(build.LUA_EXAMPLES))
+        self.assertIn("!insertmacro LuaExamples InstallLuaSource", installer)
+        self.assertIn("!insertmacro LuaExamples RemoveLuaSource", installer)
+        self.assertNotIn("RMDir /r", installer)
+        self.assertNotIn("RMDir /R", installer)
+
+    def test_native_payload_staging_and_portable_examples(self):
+        binary = self.root / "janus-ui"
+        binary.write_bytes(b"ui")
+        binary.with_name("janus-automation-lua").write_bytes(b"worker")
+        expected = set(build.LUA_EXAMPLES)
+
+        def names(path):
+            return {item.name for item in path.glob("*.lua")}
+
+        def native_tool(*cmd, cwd=None):
+            match cmd:
+                case ["ditto", "-c", "-k", "--keepParent", app, archive]:
+                    with zipfile.ZipFile(archive, "w") as out:
+                        for item in app.rglob("*"):
+                            if item.is_file():
+                                out.write(item, item.relative_to(app.parent).as_posix())
+                case ["pkgutil", "--payload-files", _]:
+                    return "\n".join(x.relative_to(stage).as_posix()
+                                     for x in (stage / "Janus.app").rglob("*") if x.is_file())
+                case ["tar", "-czf", archive, "-C", cwd, "Janus"]:
+                    with tarfile.open(archive, "w:gz") as out:
+                        out.add(cwd / "Janus", arcname="Janus")
+                case ["tar", "-tzf", archive]:
+                    with tarfile.open(archive, "r:gz") as src:
+                        return "\n".join(src.getnames())
+                case ["dpkg-shlibdeps", "-O", *_]:
+                    return "shlibs:Depends=libc6"
+                case ["dpkg", "--print-architecture"]:
+                    return "amd64"
+                case ["dpkg-deb", "--contents", _]:
+                    return "\n".join("./" + x.relative_to(stage / "pkg").as_posix()
+                                     for x in (stage / "pkg").rglob("*") if x.is_file())
+            return ""
+
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                os.environ["JANUS_WITH_LUA"] = str(enabled).lower()
+                with patch.object(build, "BINARY", binary), patch.object(build, "run", side_effect=native_tool):
+                    stage = self.root / f"macos-{enabled}"
+                    archive, _ = build.macos(stage)
+                    examples = stage / "Janus.app/Contents/Resources/examples/lua"
+                    self.assertEqual(names(examples), expected)
+                    with zipfile.ZipFile(archive) as payload:
+                        self.assertTrue(all(f"Janus.app/Contents/Resources/examples/lua/{name}"
+                                            in payload.namelist() for name in expected))
+
+                    stage = self.root / f"linux-{enabled}"
+                    archive, _ = build.linux(stage)
+                    self.assertEqual(names(stage / "pkg/usr/share/janus/examples/lua"), expected)
+                    with tarfile.open(archive, "r:gz") as payload:
+                        self.assertTrue(all(f"Janus/examples/lua/{name}" in payload.getnames()
+                                            for name in expected))
 
     def test_missing_worker_fails_before_signing(self):
         self.worker.unlink()

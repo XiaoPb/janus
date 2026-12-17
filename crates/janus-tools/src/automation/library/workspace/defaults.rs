@@ -27,6 +27,25 @@ const ASSETS: &[(&str, &[u8])] = &[
     ),
 ];
 
+const LUA_EXAMPLES: &[(&str, &[u8])] = &[
+    (
+        "lua/preview-encoding.lua",
+        include_bytes!("../../../../assets/automation/preview-encoding.lua"),
+    ),
+    (
+        "lua/device-wait-any.lua",
+        include_bytes!("../../../../assets/automation/device-wait-any.lua"),
+    ),
+    (
+        "lua/device-protocol-frame.lua",
+        include_bytes!("../../../../assets/automation/device-protocol-frame.lua"),
+    ),
+    (
+        "lua/device-tcp-accept.lua",
+        include_bytes!("../../../../assets/automation/device-tcp-accept.lua"),
+    ),
+];
+
 macro_rules! at_assets {
     ($($stem:literal),+ $(,)?) => {
         &[
@@ -60,7 +79,8 @@ impl Library {
     pub fn install_workspace_defaults(root: &Path) -> Result<(), String> {
         let workspace = Workspace::new(root)?;
         install(&workspace, ".defaults-v1", ASSETS)?;
-        install(&workspace, ".at-defaults-v1", AT_ASSETS)
+        install(&workspace, ".at-defaults-v1", AT_ASSETS)?;
+        install(&workspace, ".lua-examples-v1", LUA_EXAMPLES)
     }
 }
 
@@ -99,7 +119,7 @@ mod tests {
             (WorkspaceMode::Timer, 1),
             (WorkspaceMode::Commands, 7),
             (WorkspaceMode::Rules, 7),
-            (WorkspaceMode::Lua, 3),
+            (WorkspaceMode::Lua, 7),
         ] {
             let catalog = Library::catalog_workspace(root, mode).unwrap();
             assert_eq!(catalog.len(), count, "{mode:?}");
@@ -170,6 +190,35 @@ mod tests {
         Library::install_workspace_defaults(root).unwrap();
         assert!(!removed.exists());
         assert_eq!(fs::read(edited).unwrap(), b"my edits");
+    }
+
+    #[test]
+    fn lua_examples_upgrade_preserves_existing_user_sources_and_deletions() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let workspace = Workspace::new(root).unwrap();
+        install(&workspace, ".defaults-v1", ASSETS).unwrap();
+        let old = workspace.dir.join("lua/preview-parameters.lua");
+        fs::remove_file(&old).unwrap();
+        let user = workspace.dir.join(LUA_EXAMPLES[0].0);
+        fs::write(&user, b"-- user script\n").unwrap();
+
+        Library::install_workspace_defaults(root).unwrap();
+        assert!(!old.exists());
+        assert_eq!(fs::read(&user).unwrap(), b"-- user script\n");
+        for &(path, bytes) in &LUA_EXAMPLES[1..] {
+            assert_eq!(fs::read(workspace.dir.join(path)).unwrap(), bytes);
+        }
+
+        let removed = workspace.dir.join(LUA_EXAMPLES[1].0);
+        fs::remove_file(&removed).unwrap();
+        Library::install_workspace_defaults(root).unwrap();
+        assert!(!removed.exists());
+        assert_eq!(fs::read(user).unwrap(), b"-- user script\n");
+        assert_eq!(
+            Library::load_workspace(root, None).unwrap(),
+            Library::default()
+        );
     }
 
     #[test]

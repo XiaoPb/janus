@@ -21,6 +21,19 @@ ARCH = {"amd64": "x86_64", "arm64": "aarch64"}.get(platform.machine().lower(), p
 STEM = f"janus-{VERSION}-{SYSTEM.lower().replace('darwin', 'macos')}-{ARCH}"
 BINARY = ROOT / "target/release" / ("janus-ui.exe" if SYSTEM == "Windows" else "janus-ui")
 
+# Public source files only. Include them even in core-only packages, where they
+# are readable but cannot execute without a separately installed Lua worker.
+LUA_EXAMPLES = (
+    "preview-ping.lua",
+    "preview-parameters.lua",
+    "preview-binary.lua",
+    "preview-encoding.lua",
+    "device-wait-any.lua",
+    "device-protocol-frame.lua",
+    "device-tcp-accept.lua",
+)
+
+
 
 def run(*cmd, cwd=None):
     return subprocess.run(cmd, cwd=cwd, check=True, text=True, stdout=subprocess.PIPE).stdout
@@ -53,6 +66,25 @@ def stage_executables(dst, sign=None):
             sign(exe)
         staged.append(exe)
     return staged
+
+
+def stage_lua_examples(dst):
+    source = ROOT / "crates/janus-tools/assets/automation"
+    staged = []
+    for name in LUA_EXAMPLES:
+        src = source / name
+        if src.is_symlink() or not src.is_file() or not src.stat().st_size:
+            raise ValueError(f"Missing or invalid Lua source example: {name}")
+        dest = dst / "examples/lua" / name
+        put(src, dest)
+        staged.append(dest)
+    return staged
+
+
+def expect_zip_files(archive, expected):
+    with zipfile.ZipFile(archive) as z:
+        if z.testzip() or not set(expected).issubset(z.namelist()):
+            raise ValueError("Invalid portable ZIP")
 
 
 def licenses(dst):
@@ -104,11 +136,10 @@ def windows(tmp):
     source = tmp / "Janus"
     staged = stage_executables(source, sign)
     licenses(source)
+    examples = stage_lua_examples(source)
     archive = OUT / f"{STEM}-portable.zip"
     shutil.make_archive(str(archive.with_suffix("")), "zip", tmp, "Janus")
-    with zipfile.ZipFile(archive) as z:
-        if z.testzip() or any(f"Janus/{exe.name}" not in z.namelist() for exe in staged):
-            raise ValueError("Invalid portable ZIP")
+    expect_zip_files(archive, [path.relative_to(tmp).as_posix() for path in [*staged, *examples]])
     installer = OUT / f"{STEM}-setup.exe"
     subprocess.run(["makensis", "/V2", f"/DSOURCE={source}", f"/DOUTPUT={installer}",
                     *(["/DWITH_LUA"] if with_lua() else []), f"/DVERSION={VERSION}", f"/DNUMERIC={NUMERIC}",
@@ -124,6 +155,7 @@ def macos(tmp):
     resources = contents / "Resources"
     staged = stage_executables(contents / "MacOS")
     licenses(resources)
+    examples = stage_lua_examples(resources)
     iconset = tmp / "Janus.iconset"
     iconset.mkdir()
     for size in (16, 32, 64, 128, 256, 512):
@@ -148,25 +180,29 @@ def macos(tmp):
     archive = OUT / f"{STEM}-portable.zip"
     installer = OUT / f"{STEM}.pkg"
     run("ditto", "-c", "-k", "--keepParent", app, archive)
-    run("unzip", "-tq", archive)
+    expect_zip_files(archive, [path.relative_to(tmp).as_posix() for path in [*staged, *examples]])
     run("pkgbuild", "--component", app, "--identifier", bundle_id, "--version", NUMERIC,
         "--install-location", "/Applications", installer)
     payload = run("pkgutil", "--payload-files", installer)
-    if any(f"Janus.app/Contents/MacOS/{exe.name}" not in payload for exe in staged):
-        raise ValueError("Missing executable in PKG")
+    if any(path.relative_to(tmp).as_posix() not in payload for path in [*staged, *examples]):
+        raise ValueError("Missing executable or Lua source example in PKG")
     return archive, installer
 
 
 def linux(tmp):
     portable = tmp / "Janus"
-    stage_executables(portable)
+    files = stage_executables(portable)
     licenses(portable)
+    files.extend(stage_lua_examples(portable))
     archive = OUT / f"{STEM}-portable.tar.gz"
     run("tar", "-czf", archive, "-C", tmp, "Janus")
-    run("tar", "-tzf", archive)
+    members = run("tar", "-tzf", archive).splitlines()
+    if any(path.relative_to(tmp).as_posix() not in members for path in files):
+        raise ValueError("Missing executable or Lua source example in portable archive")
     root = tmp / "pkg"
     staged = stage_executables(root / "usr/bin")
     licenses(root / "usr/share/doc/janus-ui")
+    examples = stage_lua_examples(root / "usr/share/janus")
     put(ICON / "app_icon_128.png", root / "usr/share/icons/hicolor/128x128/apps/janus-ui.png")
     desktop = root / "usr/share/applications/janus-ui.desktop"
     desktop.parent.mkdir(parents=True)
@@ -187,8 +223,8 @@ def linux(tmp):
     installer = OUT / f"{STEM}.deb"
     run("dpkg-deb", "--root-owner-group", "--build", root, installer)
     payload = run("dpkg-deb", "--contents", installer)
-    if any(f"./usr/bin/{exe.name}" not in payload for exe in staged):
-        raise ValueError("Missing executable in DEB")
+    if any(f"./{path.relative_to(root).as_posix()}" not in payload for path in [*staged, *examples]):
+        raise ValueError("Missing executable or Lua source example in DEB")
     return archive, installer
 
 
