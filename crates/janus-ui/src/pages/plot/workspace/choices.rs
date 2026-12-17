@@ -18,7 +18,8 @@ const CHANNEL_LIST_MAX_HEIGHT: f32 = 196.;
 const CHANNEL_POPUP_WIDTH: f32 = 252.;
 const BINDING_WIDTH: f32 = 288.;
 const BINDING_LABEL_WIDTH: f32 = 72.;
-const NUMERIC_FIELD_WIDTH: f32 = PLOT_ACTION_WIDTH;
+// Keep editable digits visible beside the native unit and preset chevron.
+const NUMERIC_FIELD_WIDTH: f32 = control::FORM * 3.;
 
 // The toolkit clamps a legacy corner anchor rather than flipping it. Remember
 // the last painted trigger position without invalidating a frame on scroll.
@@ -366,6 +367,19 @@ fn numeric_presets_and_free_values_use_one_validation() {
     assert_eq!(parse_number("237.5", (80., 1200.), true), None);
     assert_eq!(parse_number("37.5", (0.001, 1_000_000.), false), Some(37.5));
     assert_eq!(parse_number("NaN", (0.001, 1_000_000.), false), None);
+}
+
+#[test]
+fn numeric_field_leaves_room_for_the_largest_chart_height_and_unit() {
+    // Reserve 48px for the native unit/chevron and 16px for input insets.
+    // The four digits of the maximum chart height need 32px at 8px each.
+    assert!(std::hint::black_box(NUMERIC_FIELD_WIDTH) - 48. - 16. >= 32.);
+    assert_eq!(parse_number("1200", (80., 1200.), true), Some(1200.));
+    assert_eq!(parse_number("1201", (80., 1200.), true), None);
+    assert_eq!(
+        parse_number("1000", (0.001, 1_000_000.), false),
+        Some(1000.)
+    );
 }
 
 pub(super) fn speed(value: f64, tab: usize, en: bool, cx: &mut Cx<'_>) -> AnyElement {
