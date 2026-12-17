@@ -45,5 +45,24 @@ windows = { version = "=0.62.2", features = ["UI_ViewManagement", "Win32_Foundat
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rfd = "=0.16.0"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "=0.11.1", default-features = false, features = ["async-std"] }
+futures-channel = "0.3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "=0.6.2"
+futures-channel = "0.3"
+objc2 = "=0.6.5"
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
+    "std", "block2", "objc2-uniform-type-identifiers", "NSApplication", "NSResponder",
+    "NSView", "NSControl", "NSButton", "NSPopUpButton", "NSWindow", "NSPanel",
+    "NSSavePanel", "NSOpenPanel"
+] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = [
+    "std", "NSArray", "NSGeometry", "NSObjCRuntime", "NSObject", "NSString", "NSURL"
+] }
+objc2-uniform-type-identifiers = { version = "=0.3.2", default-features = false, features = ["std", "UTType"] }
+raw-window-handle = "=0.6.2"
+
 [dev-dependencies]
 tempfile = "3"

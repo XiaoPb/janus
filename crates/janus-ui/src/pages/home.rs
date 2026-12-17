@@ -191,7 +191,7 @@ pub fn render(app: &JanusApp, window: &Window, cx: &mut Context<JanusApp>) -> An
                     this.goto(route);
                     this.select_tab(None);
                     if route == Route::Plot && this.is_mock() {
-                        this.plot_workspace.choose_csv(window, cx);
+                        this.plot_workspace.choose_csv(en, window, cx);
                     }
                     cx.notify();
                 };

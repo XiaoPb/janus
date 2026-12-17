@@ -30,6 +30,10 @@ mod add_chart;
 mod choices;
 mod csv_dialog;
 mod csv_open;
+#[cfg(target_os = "linux")]
+mod csv_picker_linux;
+#[cfg(target_os = "macos")]
+mod csv_picker_macos;
 #[cfg(windows)]
 use crate::pages::file_picker::{Filter, pick};
 mod detached;
@@ -1169,41 +1173,49 @@ impl PlotWorkspace {
         }
     }
 
-    pub(crate) fn choose_csv(&mut self, window: &Window, cx: &mut Cx<'_>) {
-        self.choose_source(false, window, cx)
-    }
-    fn choose_source(&mut self, text: bool, window: &Window, cx: &mut Cx<'_>) {
+    pub(crate) fn choose_csv(&mut self, en: bool, window: &Window, cx: &mut Cx<'_>) {
         if self.pane.pending {
             return;
         }
         let token = self.pane.preview.revision;
         let anchor = (self.pane.active, self.pane.entry);
         #[cfg(windows)]
-        let picker = pick(window, if text { Filter::Text } else { Filter::Csv });
-        #[cfg(not(windows))]
-        let picker = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: None,
-        });
+        let picker = {
+            let receiver = pick(window, Filter::Csv { en });
+            async move {
+                receiver
+                    .await
+                    .map_err(|_| ())?
+                    .map(|paths| paths.and_then(|paths| paths.into_iter().next()))
+                    .map_err(|_| ())
+            }
+        };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let all = if en { "All files" } else { "所有文件" };
+        #[cfg(target_os = "linux")]
+        let picker = async move { csv_picker_linux::pick(all).await.map_err(|_| ()) };
+        #[cfg(target_os = "macos")]
+        let picker = csv_picker_macos::pick(window, all);
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        let picker = {
+            let _ = en;
+            let receiver = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: None,
+            });
+            async move {
+                receiver
+                    .await
+                    .map_err(|_| ())?
+                    .map(|paths| paths.and_then(|paths| paths.into_iter().next()))
+                    .map_err(|_| ())
+            }
+        };
         self.pane.pending = true;
         cx.spawn_in(window, async move |this, cx| {
             let selection = picker.await;
-            let wave = if text
-                && let Ok(Ok(Some(paths))) = &selection
-                && let Some(path) = paths.first().cloned()
-            {
-                Some(
-                    cx.background_spawn(async move {
-                        janus_services::read_wave_text(&path)
-                            .map(|table| hardware::wave_data(&table))
-                    })
-                    .await,
-                )
-            } else {
-                None
-            };
             let _ = this.update_in(cx, |app, window, cx| {
                 pane::apply(app, window, cx, |app, window, cx| {
                     let w = &mut app.plot_workspace;
@@ -1217,40 +1229,9 @@ impl PlotWorkspace {
                         return;
                     }
                     match selection {
-                        Ok(Ok(Some(paths))) => {
-                            if let Some(path) = paths.into_iter().next() {
-                                if let Some(result) = wave {
-                                    if let Some(id) = w.open_csv_tab(&path) {
-                                        w.navigate_to(id);
-                                    } else {
-                                        let title = path
-                                            .file_name()
-                                            .unwrap_or_default()
-                                            .to_string_lossy()
-                                            .into_owned();
-                                        match result.and_then(|data| {
-                                            w.csv.insert(title, data).map_err(str::to_owned)
-                                        }) {
-                                            Ok(id) => {
-                                                if let Some((_, doc)) = w.csv.documents.get_mut(&id)
-                                                {
-                                                    w.defaults.apply(doc);
-                                                }
-                                                w.origins.insert(id, path);
-                                                w.select_tab(id);
-                                            }
-                                            Err(err) => {
-                                                w.pane.preview.error = Some(CsvIssue::Message(err));
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    w.reopen(path, window, cx);
-                                }
-                            }
-                        }
-                        Ok(Ok(None)) => {}
-                        _ => {
+                        Ok(Some(path)) => w.reopen(path, window, cx),
+                        Ok(None) => {}
+                        Err(()) => {
                             if !w.pane.detached {
                                 w.select_tab(0);
                             }
@@ -1395,13 +1376,13 @@ impl PlotWorkspace {
         cx.spawn_in(window, async move |this, cx| {
             let task = cx.background_spawn(async move {
                 let (loaded, result) = if let Some(path) = recent {
-                    request.raw = janus_services::read_plot_csv(&path)?;
+                    request.raw = janus_services::read_plot_csv_content(&path)?;
                     let path = std::fs::canonicalize(&path).unwrap_or(path);
                     let result = csv_open::prepare(&mut request);
                     (Some(path), (result, None))
                 } else {
                     let parsed = if let Some(path) = reload_path {
-                        request.raw = janus_services::read_plot_csv(&path)?;
+                        request.raw = janus_services::read_plot_csv_content(&path)?;
                         (csv_open::parse_selected(&mut request), None)
                     } else {
                         parse_preview(&request)
@@ -2368,21 +2349,18 @@ fn csv_file_button(en: bool, reselect: bool, cx: &mut Cx<'_>) -> Button {
         (true, true) => ("picker", "Choose CSV…"),
         (true, false) => ("picker", "选择 CSV…"),
     };
-    let button = button(id, title, cx, |w, window, cx| w.choose_csv(window, cx));
+    let button = button(id, title, cx, move |w, window, cx| {
+        w.choose_csv(en, window, cx)
+    });
     if reselect { button } else { button.outline() }
 }
 
 fn csv_source_card(t: Tokens, en: bool, cx: &mut Cx<'_>) -> gpui_kit::Div {
     card(t).child(
-        row().child(csv_file_button(en, false, cx).primary()).child(
-            button(
-                "open-txt",
-                if en { "Open TXT" } else { "打开 TXT" },
-                cx,
-                |w, window, cx| w.choose_source(true, window, cx),
-            )
-            .outline(),
-        ),
+        row()
+            .w_full()
+            .justify_end()
+            .child(csv_file_button(en, false, cx).primary()),
     )
 }
 
