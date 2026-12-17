@@ -37,6 +37,7 @@ mod csv_open;
 mod csv_picker_linux;
 #[cfg(target_os = "macos")]
 mod csv_picker_macos;
+mod csv_snapshot;
 #[cfg(windows)]
 use crate::pages::file_picker::{Filter, pick};
 mod detached;
@@ -607,6 +608,7 @@ struct Pane {
     confirming_csv: bool,
     import_owner: Option<usize>,
     import_focus: gpui_kit::FocusHandle,
+    snapshot_focus: gpui_kit::FocusHandle,
     source_target: usize,
     form_width: Rc<Cell<f32>>,
     sources_width: Rc<Cell<f32>>,
@@ -764,6 +766,7 @@ impl PlotWorkspace {
             confirming_csv: false,
             import_owner: None,
             import_focus: cx.focus_handle(),
+            snapshot_focus: cx.focus_handle(),
             source_target: 0,
             form_width: Rc::new(Cell::new(0.)),
             sources_width: Rc::new(Cell::new(0.)),
@@ -4058,8 +4061,6 @@ fn render_chart(
     let c = &d.charts[id];
     let prefix = format!("chart-{id}");
     let axis = &d.data.axis;
-    let (a, b) = c.range;
-    let span = b - a;
     let algo_waiting = if let Axis::Frames { function_id, .. } = d.data.axis {
         let key_prefix = format!("f{function_id}.algo[");
         let mut visible = c.lines.iter().filter(|line| line.visible).peekable();
@@ -4215,27 +4216,7 @@ fn render_chart(
             body = body.child(div().text_color(rgb(t.danger)).child(label(status(e, en))))
         }
     }
-    let mut actions = plot_toolbar().child(button(
-        &format!("{prefix}-select"),
-        match (c.selection.is_some(), en) {
-            (true, true) => "Clear span",
-            (true, false) => "清除选区",
-            (false, true) => "Measure",
-            (false, false) => "测量",
-        },
-        cx,
-        move |w, _, _| {
-            if let Some(doc) = w.current_mut()
-                && let Some(chart) = doc.charts.get_mut(id)
-            {
-                chart.selection = if chart.selection.is_some() {
-                    None
-                } else {
-                    Some((a + span / 4, b - span / 4))
-                };
-            }
-        },
-    ));
+    let mut actions = plot_toolbar();
     let visibility = match (c.lines.iter().any(|l| !l.visible), en) {
         (true, true) => "Show all",
         (true, false) => "全显",
@@ -4558,7 +4539,7 @@ fn render_chart(
             }
         }
         if analysis {
-            metric = metric.child(choices::single(
+            metric = metric.child(choices::single_in(
                 Button::new(format!("{tag}-actions"))
                     .ghost()
                     .xsmall()
@@ -4579,7 +4560,8 @@ fn render_chart(
                     ),
                 ],
                 cx,
-                move |w, action| {
+                move |app, action, window, cx| {
+                    let w = &mut app.plot_workspace;
                     let Some(doc) = w.current_mut() else { return };
                     let Some(chart) = doc.charts.get_mut(id) else {
                         return;
@@ -4610,8 +4592,8 @@ fn render_chart(
                         ));
                     }
                     doc.notice = None;
-                    doc.output = Some(txt);
-                    doc.chart_scroll.scroll_to_item(0);
+                    doc.output = Some(CsvSnapshot::new(txt));
+                    csv_snapshot::focus_after_menu(w.pane.active, window, cx);
                 },
             ));
         }
@@ -4650,23 +4632,28 @@ fn render_chart(
 }
 pub fn render(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>) -> AnyElement {
     let content = render_content(context, w, cx);
-    if !w.pane.confirming_csv
-        && w.pane.import_owner != Some(w.pane.active)
-        && !(w.pane.active != 0 && w.pane.entry == SourcePage::Csv)
-    {
-        return content;
+    let importing = w.pane.confirming_csv
+        || w.pane.import_owner == Some(w.pane.active)
+        || (w.pane.active != 0 && w.pane.entry == SourcePage::Csv);
+    let t = context.tokens;
+    let en = context.language == janus_services::Language::English;
+    if importing {
+        div()
+            .relative()
+            .size_full()
+            .child(content)
+            .child(csv_dialog::dialog(w, t, en, cx))
+            .into_any_element()
+    } else if let Some(snapshot) = w.current().and_then(|doc| doc.output.as_ref()) {
+        div()
+            .relative()
+            .size_full()
+            .child(content)
+            .child(csv_snapshot::dialog(w, snapshot, t, en, cx))
+            .into_any_element()
+    } else {
+        content
     }
-    div()
-        .relative()
-        .size_full()
-        .child(content)
-        .child(csv_dialog::dialog(
-            w,
-            context.tokens,
-            context.language == janus_services::Language::English,
-            cx,
-        ))
-        .into_any_element()
 }
 
 fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>) -> AnyElement {
@@ -5130,54 +5117,13 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
             .child(functions::available(f, t, en, cx))
             .into_any_element();
     }
-    if let Some(output) = &d.output {
-        root = root.child(
-            card(t)
-                .child(label(format!(
-                    "{} · {} {}",
-                    if en { "CSV snapshot" } else { "CSV 快照" },
-                    output.len(),
-                    if en { "bytes" } else { "字节" }
-                )))
-                .child(
-                    row()
-                        .child(button(
-                            "save-csv",
-                            if en {
-                                "Save CSV as…"
-                            } else {
-                                "另存 CSV…"
-                            },
-                            cx,
-                            |w, _, cx| {
-                                if let Some(text) = w.current().and_then(|d| d.output.clone()) {
-                                    w.save(Export::Csv(text), cx);
-                                }
-                            },
-                        ))
-                        .child(button(
-                            "close-preview",
-                            if en { "Close snapshot" } else { "关闭快照" },
-                            cx,
-                            |w, _, _| {
-                                if let Some(d) = w.current_mut() {
-                                    d.output = None;
-                                }
-                            },
-                        )),
-                )
-                .child(label(output.lines().take(6).collect::<Vec<_>>().join("\n"))),
-        );
-    }
-    // Separate the draft scroll from the per-document chart viewport. Reveal once
-    // on commit, accounting for optional rows and an open CSV snapshot above it.
+    // Reveal a new chart once, after the ordinary optional toolbar rows.
     root = root.track_scroll(&d.chart_scroll);
     if let Some(index) = d.reveal_chart.take() {
         let prior = 2
             + usize::from(d.playback_tools || d.running)
             + usize::from(d.notice.is_some())
-            + usize::from(w.pane.error.is_some())
-            + usize::from(d.output.is_some());
+            + usize::from(w.pane.error.is_some());
         d.chart_scroll.scroll_to_item(prior + index);
     }
     for id in 0..d.charts.len() {

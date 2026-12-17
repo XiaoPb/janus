@@ -659,12 +659,51 @@ impl Import {
     }
 }
 
+/// Structured presentation of an exported snapshot; saving uses the exact original bytes.
+#[derive(Debug)]
+pub(super) struct CsvSnapshot {
+    pub text: String,
+    pub header: [String; 2],
+    pub rows: std::sync::Arc<[[String; 2]]>,
+}
+
+impl CsvSnapshot {
+    pub fn new(text: String) -> Self {
+        // Snapshot output is one trace (two cells per row), plus a header and five
+        // optional statistics records. Its data remains bounded by the plot limit.
+        let mut records = records_with_row_limit(&text, 1, MAX_PLOT_ROWS + 6)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(_, cells)| {
+                let mut cells = cells.into_iter();
+                [
+                    cells.next().unwrap_or_default(),
+                    cells.next().unwrap_or_default(),
+                ]
+            });
+        let header = records.next().unwrap_or_default();
+        Self {
+            text,
+            header,
+            rows: records.collect(),
+        }
+    }
+}
+
 const MAX_PLOT_ROWS: usize = 100_000;
 const MAX_PLOT_COLUMNS: usize = 256;
 const MAX_PLOT_CELLS: usize = 2_000_000;
 
 // Skip physical metadata lines first, then parse quoted CSV records. Keep source locations.
 pub(super) fn records(src: &str, start: usize) -> Result<Vec<(usize, Vec<String>)>, CsvIssue> {
+    records_with_row_limit(src, start, MAX_PLOT_ROWS)
+}
+
+fn records_with_row_limit(
+    src: &str,
+    start: usize,
+    row_limit: usize,
+) -> Result<Vec<(usize, Vec<String>)>, CsvIssue> {
     let mut rows = Vec::new();
     let mut row = Vec::new();
     let mut field = String::new();
@@ -710,7 +749,7 @@ pub(super) fn records(src: &str, start: usize) -> Result<Vec<(usize, Vec<String>
                 rows.push((origin, std::mem::take(&mut row)));
                 line += 1;
                 origin = line;
-                if rows.len() > MAX_PLOT_ROWS + 1 {
+                if rows.len() > row_limit + 1 {
                     return Err("预览最多 100000 个样本".into());
                 }
             }
@@ -727,7 +766,7 @@ pub(super) fn records(src: &str, start: usize) -> Result<Vec<(usize, Vec<String>
     }
     if !field.is_empty() || !row.is_empty() || closed {
         push_field(&mut row, field)?;
-        if rows.len() > MAX_PLOT_ROWS {
+        if rows.len() > row_limit {
             return Err("预览最多 100000 个样本".into());
         }
         rows.push((origin, row))
@@ -1123,7 +1162,7 @@ pub(super) struct Document {
     pub seconds: u32,
     pub uart: bool,
     pub(super) queued: Option<Dataset>,
-    pub output: Option<String>,
+    pub output: Option<CsvSnapshot>,
     pub saving: bool,
     pub notice: Option<String>,
     pub include_stats: bool,
@@ -1382,7 +1421,7 @@ impl Document {
             chart.range = (lo, hi);
             chart.selection = None;
         }
-        self.output = None;
+        // A preview is a frozen export, not part of the moving playback viewport.
     }
     #[cfg(test)]
     pub fn live() -> Self {
