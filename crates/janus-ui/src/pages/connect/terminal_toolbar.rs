@@ -96,6 +96,33 @@ fn ansi_help(en: bool) -> &'static str {
     }
 }
 
+fn title_switch_icon(session: &Session) -> IconId {
+    if session.kind == "uart" && !session.screen_visible() {
+        IconId::Code
+    } else {
+        IconId::Terminal
+    }
+}
+
+#[test]
+fn title_icon_shows_actual_uart_mode_without_changing_other_transports() {
+    let mut uart = Session::new(1, "uart", 0);
+    assert_eq!(title_switch_icon(&uart), IconId::Code);
+    uart.screen = Some(Box::new(terminal_screen::TerminalScreen::new(
+        uart.epoch,
+        uart.effective_encoding(),
+    )));
+    assert_eq!(title_switch_icon(&uart), IconId::Terminal);
+    uart.display_hex = true;
+    assert_eq!(title_switch_icon(&uart), IconId::Code);
+    for kind in ["ble", "tcp", "mqtt"] {
+        assert_eq!(
+            title_switch_icon(&Session::new(2, kind, 0)),
+            IconId::Terminal
+        );
+    }
+}
+
 pub(super) fn title_switch(
     s: &Session,
     t: &Tokens,
@@ -103,7 +130,7 @@ pub(super) fn title_switch(
     ui: &DeviceWorkspace,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
-    let glyph = Icon::new(IconId::Terminal)
+    let glyph = Icon::new(title_switch_icon(s))
         .size(px(control::INLINE_ICON))
         .text_color(rgb(if s.kind == "uart" && s.display_hex {
             t.ink_muted
