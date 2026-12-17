@@ -22,17 +22,6 @@ impl Call {
         }
     }
 
-    pub(super) fn owns_busy(
-        &self,
-        switch: Option<&Path>,
-        app: &AppService,
-        key: SessionKey,
-    ) -> bool {
-        self.pending.is_some()
-            && switch == Some(&self.path)
-            && app.lua_ble_read_ready(key, self.path)
-    }
-
     /// False = retain pending for the next application tick. Never block or
     /// drain the subscription events to retrieve a direct read result.
     pub(super) fn poll(

@@ -245,7 +245,8 @@ impl ExternalHost {
         if !(1..=600_000).contains(&timeout_ms) {
             return Err("invalid_timeout".into());
         }
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let deadline =
+            Instant::now() + Duration::from_millis(timeout_ms).min(crate::ble::GATT_READ_TIMEOUT);
         let deadline = self
             .deadline
             .get()
@@ -614,13 +615,6 @@ impl Bridge {
         self.ble_read_path
             .set(path)
             .map_err(|_| "permission_denied")
-    }
-
-    #[cfg(all(windows, feature = "ble-native"))]
-    pub(super) fn owns_ble_read(&self, app: &AppService, key: SessionKey) -> bool {
-        self.ble_read
-            .as_ref()
-            .is_some_and(|read| read.owns_busy(self.ble_read_path.get(), app, key))
     }
 
     #[cfg(all(windows, feature = "ble-native"))]

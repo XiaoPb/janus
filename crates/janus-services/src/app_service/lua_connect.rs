@@ -1048,6 +1048,17 @@ mod tests {
         #[cfg(windows)]
         #[test]
         fn private_ble_read_requires_exact_opened_rx_and_keeps_notifications_unchanged() {
+            private_ble_read_fixture(false);
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn private_ble_read_does_not_bypass_a_concurrent_gatt_lease() {
+            private_ble_read_fixture(true);
+        }
+
+        #[cfg(windows)]
+        fn private_ble_read_fixture(ota_claims_after_read: bool) {
             let (subscribed, sub) = flume::bounded(1);
             let (started, seen) = flume::bounded(1);
             let (complete, wait) = flume::bounded(1);
@@ -1098,7 +1109,11 @@ mod tests {
             let (result, read) = flume::bounded(1);
             thread::scope(|s| {
                 s.spawn(move || {
-                    result.send(host.read_ble_characteristic(RX, 2000)).unwrap();
+                    // A timeout above the native budget should be clamped, not
+                    // rejected as "read_unavailable" by the driver.
+                    result
+                        .send(host.read_ble_characteristic(RX, 60_000))
+                        .unwrap();
                 });
                 let until = Instant::now() + Duration::from_secs(2);
                 loop {
@@ -1116,12 +1131,32 @@ mod tests {
                 app.automation_tick_non_timers(Instant::now());
                 assert!(read.is_empty());
                 complete.send(()).unwrap();
+                // Deliberately do not pump L2 here. Once L0 releases its
+                // private read slot, an exclusive GATT owner can win while
+                // the old reply is still queued for the Lua runner.
+                let _exclusive = ota_claims_after_read.then(|| {
+                    loop {
+                        assert!(Instant::now() < until);
+                        if let Ok(lease) = app.devices.ble_session(key).unwrap().lease_gatt() {
+                            break lease;
+                        }
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                });
                 loop {
                     assert!(Instant::now() < until);
                     app.pump();
                     app.automation_tick_non_timers(Instant::now());
                     if let Ok(value) = read.try_recv() {
-                        assert_eq!(value, Ok(vec![0, 255, 17]));
+                        if ota_claims_after_read {
+                            assert_eq!(value, Err("cancelled".into()));
+                            assert_eq!(
+                                app.automation_snapshot(key).unwrap().error.as_deref(),
+                                Some("session changed")
+                            );
+                        } else {
+                            assert_eq!(value, Ok(vec![0, 255, 17]));
+                        }
                         break;
                     }
                     thread::sleep(Duration::from_millis(1));

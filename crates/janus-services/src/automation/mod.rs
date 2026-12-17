@@ -860,9 +860,8 @@ impl AppService {
                     // progress its own pending command or multi-step factory transaction.
                     let owns_protocol =
                         matches!(&r.plan,Plan::External(b) if b.owns_protocol(self,r.binding));
-                    #[cfg(all(windows, feature = "ble-native"))]
-                    let owns_protocol = owns_protocol
-                        || matches!(&r.plan,Plan::External(b) if b.owns_ble_read(self,*key));
+                    // A private BLE read reserves its own L0 slot; it never
+                    // authorizes an unrelated exclusive GATT/OTA lease.
                     if (!self.automation_ready(*key) && !owns_protocol)
                         || r.binding != self.stream_binding(key.session_id).ok()
                     {
