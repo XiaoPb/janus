@@ -57,6 +57,7 @@ pub(super) fn send_mode(
 pub(super) struct ToolbarMeasurement {
     bounds: Vec<NativeBox>,
     timestamp: Option<FocusHandle>,
+    title_switch: Option<NativeBox>,
 }
 pub(super) type Probe = std::rc::Rc<std::cell::RefCell<ToolbarMeasurement>>;
 
@@ -95,21 +96,27 @@ fn ansi_help(en: bool) -> &'static str {
     }
 }
 
-fn screen_button(
+pub(super) fn title_switch(
     s: &Session,
     t: &Tokens,
     en: bool,
-    named: bool,
+    ui: &DeviceWorkspace,
     cx: &mut Cx<'_>,
-) -> Option<Button> {
+) -> AnyElement {
+    let glyph = Icon::new(IconId::Terminal)
+        .size(px(control::INLINE_ICON))
+        .text_color(rgb(if s.kind == "uart" && s.display_hex {
+            t.ink_muted
+        } else {
+            t.accent
+        }));
     if s.kind != "uart" {
-        return None;
+        return glyph.into_any_element();
     }
     let action = Action::TerminalScreen;
     let label = terminal_screen::screen_label(en);
     let active = s.screen_visible();
-    let glyph = Icon::new(IconId::Code).text_color(rgb(toggle_ink(t, active, s.display_hex)));
-    let other = if active {
+    let tooltip = if active {
         if en {
             "Receive and transmit log"
         } else {
@@ -118,19 +125,22 @@ fn screen_button(
     } else {
         label
     };
-    let button = toolbar_icon_button(s, action, other).accessibility_label(label);
-    let button = if named {
-        named_contents(button, glyph, label)
-    } else {
-        compact_contents(button, glyph)
-    };
-    Some(attach_terminal_action(
-        button.toggled(active),
+
+    let button = toolbar_icon_button(s, action, tooltip).accessibility_label(label);
+    let button = attach_terminal_action(
+        compact_contents(button, glyph).toggled(active),
         s,
         action,
         s.display_hex,
         cx,
-    ))
+    );
+    let mut title = div().flex_shrink_0().child(button);
+    if let Some(probe) = ui.toolbar_probe.clone() {
+        title = title.on_children_prepainted(move |bounds, _, _| {
+            probe.borrow_mut().title_switch = bounds.first().copied();
+        });
+    }
+    title.into_any_element()
 }
 
 fn toggle_ink(t: &Tokens, active: bool, disabled: bool) -> u32 {
@@ -660,7 +670,6 @@ pub(super) fn render(
     if s.screen_visible() {
         let [record, _, clear, _, _, _, connection] = actions;
         return tracked_row(probe)
-            .children(screen_button(s, t, en, false, cx))
             .child(encoding)
             .child(clear)
             .child(record)
@@ -676,8 +685,7 @@ pub(super) fn render(
     // The splitter is the sole entry to inline connection parameters.
     // MQTT retains its existing protocol-specific workspace controls.
     let has_legacy_dialog = !session_sidebar::supported(s.kind);
-    let mut screen = screen_button(s, t, en, false, cx).map(IntoElement::into_any_element);
-    let count = TRACKS + OPTIONS + usize::from(screen.is_some());
+    let count = TRACKS + OPTIONS;
     let waveform = || {
         let label = if en { "Waveform" } else { "波形" };
         let trigger = Button::new(("terminal-waveform", s.id))
@@ -712,13 +720,9 @@ pub(super) fn render(
                             .map(IntoElement::into_any_element)
                             .enumerate()
                             .flat_map(|(i, item)| {
-                                [
-                                    if i == 3 { screen.take() } else { None },
-                                    if i == 3 { encoding.take() } else { None },
-                                    Some(item),
-                                ]
-                                .into_iter()
-                                .flatten()
+                                [if i == 3 { encoding.take() } else { None }, Some(item)]
+                                    .into_iter()
+                                    .flatten()
                             }),
                     )
                     .children(actions.into_iter().enumerate().map(|(index, button)| {
@@ -784,16 +788,11 @@ pub(super) fn sidebar_groups(
         encoding,
     } = controls(s, f, t, en, ui, true, cx);
     if s.screen_visible() {
-        let receive = grid.render(
-            screen_button(s, t, en, true, cx)
-                .map(IntoElement::into_any_element)
-                .into_iter()
-                .chain([
-                    encoding,
-                    clear.into_any_element(),
-                    record.into_any_element(),
-                ]),
-        );
+        let receive = grid.render([
+            encoding,
+            clear.into_any_element(),
+            record.into_any_element(),
+        ]);
         return SidebarGroups {
             connection: col().w_full().child(connection),
             receive,
@@ -803,7 +802,6 @@ pub(super) fn sidebar_groups(
     let actions = [display, ansi]
         .into_iter()
         .map(IntoElement::into_any_element)
-        .chain(screen_button(s, t, en, true, cx).map(IntoElement::into_any_element))
         .chain(std::iter::once(encoding))
         .chain(
             [
@@ -923,7 +921,11 @@ impl DeviceWorkspace {
                 {
                     let m = probe.borrow();
                     let bounds = &m.bounds;
-                    assert_eq!(bounds.len(), TRACKS + OPTIONS + 1);
+                    assert_eq!(bounds.len(), TRACKS + OPTIONS);
+                    let title = m
+                        .title_switch
+                        .expect("existing title icon is the sole VT100 switch");
+                    assert!(!bounds.contains(&title));
                     for b in bounds {
                         assert!((f32::from(b.size.width) - TRACK).abs() <= 1.);
                         assert!(b.top() == bounds[0].top());
@@ -987,7 +989,11 @@ impl DeviceWorkspace {
                     use gpui_kit::{
                         MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
                     };
-                    let target = probe.borrow().bounds[3].center();
+                    let target = probe
+                        .borrow()
+                        .title_switch
+                        .expect("UART VT100 title control")
+                        .center();
                     let click = |target, window: &mut Window, cx: &mut gpui_kit::App| {
                         for e in [
                             PlatformInput::MouseMove(MouseMoveEvent {
@@ -1014,6 +1020,23 @@ impl DeviceWorkspace {
                         window.refresh();
                         window.draw(cx).clear(cx);
                     };
+                    let display = |hex, window: &mut Window, cx: &mut gpui_kit::App| {
+                        app.update(cx, |m, cx| {
+                            let epoch = m.devices_ui.mock.sessions[&id].epoch;
+                            m.devices_ui
+                                .action(id, epoch, Action::Display(hex), window, cx);
+                            cx.notify();
+                        });
+                        window.refresh();
+                        window.draw(cx).clear(cx);
+                    };
+                    display(true, window, cx);
+                    click(target, window, cx);
+                    assert!(
+                        !app.read(cx).devices_ui.mock.sessions[&id].screen_visible(),
+                        "HEX mode must not activate the VT100 title switch"
+                    );
+                    display(false, window, cx);
                     let draft = app.read(cx).devices_ui.fields[&id].draft.clone();
                     let preserved = draft.read(cx).value().to_string();
                     draft.update(cx, |d, cx| d.set_value("VT100 draft", window, cx));
@@ -1030,8 +1053,8 @@ impl DeviceWorkspace {
                     assert!(composer.get().is_none(), "hidden draft must not render");
                     assert_eq!(
                         probe.borrow().bounds.len(),
-                        5,
-                        "raw-log controls must not render in VT100"
+                        4,
+                        "raw-log controls and duplicate VT100 toggle must not render in VT100"
                     );
                     let push = |name: &str,
                                 text: Option<&str>,
@@ -1096,7 +1119,11 @@ impl DeviceWorkspace {
                     });
                     window.refresh();
                     window.draw(cx).clear(cx);
-                    let leave = probe.borrow().bounds[0].center();
+                    let leave = probe
+                        .borrow()
+                        .title_switch
+                        .expect("VT100 title control remains available")
+                        .center();
                     click(leave, window, cx);
                     assert!(
                         composer.get().is_some(),

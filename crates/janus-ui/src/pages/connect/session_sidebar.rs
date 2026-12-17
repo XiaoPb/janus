@@ -420,10 +420,18 @@ struct Probe {
     side: Option<NativeBox>,
     recv: Option<NativeBox>,
     send: Option<NativeBox>,
+    eol_prefix: Option<NativeBox>,
 }
 
 thread_local! {
     static PROBE: std::cell::Cell<Option<Probe>> = const { std::cell::Cell::new(None) };
+    static EOL_FOCUS: std::cell::RefCell<Option<FocusHandle>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn record_eol_focus(focus: impl FnOnce() -> FocusHandle) {
+    if PROBE.get().is_some() {
+        EOL_FOCUS.with(|target| *target.borrow_mut() = Some(focus()));
+    }
 }
 
 fn observe_layout(div: Div, expanded: bool) -> Div {
@@ -442,6 +450,18 @@ fn observe_layout(div: Div, expanded: bool) -> Div {
         }
     })
 }
+pub(super) fn observe_eol_prefix(element: Div, prefix: usize) -> Div {
+    if PROBE.get().is_none() {
+        return element;
+    }
+    element.on_children_prepainted(move |bounds, _, _| {
+        if let Some(mut probe) = PROBE.get() {
+            probe.eol_prefix = bounds.get(prefix).copied();
+            PROBE.set(Some(probe));
+        }
+    })
+}
+
 pub(super) fn observe_terminal(div: Div) -> Div {
     if PROBE.get().is_none() {
         return div;
@@ -453,6 +473,14 @@ pub(super) fn observe_terminal(div: Div) -> Div {
             PROBE.set(Some(probe));
         }
     })
+}
+
+fn draw_probe(window: &mut Window, cx: &mut gpui_kit::App) -> Probe {
+    EOL_FOCUS.with(|target| target.borrow_mut().take());
+    PROBE.set(Some(Probe::default()));
+    window.refresh();
+    window.draw(cx).clear(cx);
+    PROBE.take().unwrap()
 }
 
 impl DeviceWorkspace {
@@ -496,12 +524,7 @@ impl DeviceWorkspace {
         cx: &mut gpui_kit::App,
     ) {
         use gpui_kit::{PlatformInput, point};
-        let draw = |window: &mut Window, cx: &mut gpui_kit::App| {
-            PROBE.set(Some(Probe::default()));
-            window.refresh();
-            window.draw(cx).clear(cx);
-            PROBE.take().unwrap()
-        };
+        let draw = draw_probe;
         let gesture = |window: &mut Window,
                        cx: &mut gpui_kit::App,
                        start: gpui_kit::Point<gpui_kit::Pixels>,
@@ -577,13 +600,37 @@ impl DeviceWorkspace {
                     });
                     profile_form::smoke_inline_columns(window, cx);
                 }
+                let en = app.read(cx).language == Language::English;
+                let width = if en {
+                    DEFAULT_WIDTH + space::XXL + space::LG
+                } else {
+                    DEFAULT_WIDTH
+                };
+                app.update(cx, |app, cx| {
+                    app.devices_ui.fields.get_mut(&id).unwrap().sidebar.width = width;
+                    cx.notify();
+                });
+                let themed = draw(window, cx);
+                let side = themed.side.expect("expanded send settings");
+                let prefix = themed.eol_prefix.expect("line-ending prefix");
+                let grid = ActionGrid::new(width, en);
+                assert_eq!(grid.per_row, 2);
+                let second_column = side.left()
+                    + px(space::MD + space::HAIRLINE)
+                    + px(grid.item_width() + grid.grid.gutter());
+                assert!(
+                    (f32::from(prefix.left() - second_column) - space::SM).abs() <= 1.,
+                    "line-ending icon must share the neighboring buttons' leading inset, got {}",
+                    f32::from(prefix.left() - second_column)
+                );
                 app.update(cx, |app, cx| {
                     app.devices_ui.mock.sessions.get_mut(&id).unwrap().hardware = false;
+                    app.devices_ui.fields.get_mut(&id).unwrap().sidebar.width = DEFAULT_WIDTH;
                     cx.notify();
                 });
                 eprintln!("JANUS_UART_INLINE_TWO_COLUMNS_OK default and minimum widths");
             }
-            let sash = opened.sash.expect("device sidebar drag divider");
+            let sash = draw(window, cx).sash.expect("device sidebar drag divider");
             let resized = point(sash.x + px(32.), sash.y);
             gesture(window, cx, sash, resized, true);
             let after = draw(window, cx).sash.expect("divider after resize");
@@ -595,6 +642,81 @@ impl DeviceWorkspace {
             assert!(!app.read(cx).devices_ui.fields[&id].sidebar.open);
         }
         eprintln!("JANUS_DEVICE_SIDEBAR_OK UART BLE TCP");
+    }
+
+    /// The native Select commits through a deferred event. Its result can
+    /// only be asserted in a later application update, not in the driver
+    /// callback that dispatched Enter.
+    pub(crate) fn smoke_sidebar_ending(
+        app: &Entity<JanusApp>,
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+        phase: usize,
+    ) {
+        if phase == 0 {
+            app.update(cx, |app, cx| {
+                app.goto(crate::Route::Uart);
+                let ui = &mut app.devices_ui;
+                let id = ui
+                    .active_tab("uart")
+                    .expect("existing UART sidebar fixture");
+                ui.fields.get_mut(&id).unwrap().sidebar.open = true;
+                let s = ui.mock.sessions.get_mut(&id).unwrap();
+                s.eol = 1;
+                s.send_hex = false;
+                cx.notify();
+            });
+        }
+        let id = app.read(cx).devices_ui.active_tab("uart").unwrap();
+        if phase != 0 {
+            assert_eq!(
+                app.read(cx).devices_ui.mock.sessions[&id].eol,
+                2,
+                "line-ending Select phase {phase}"
+            );
+        }
+        if phase == 2 {
+            app.update(cx, |app, cx| {
+                let ui = &mut app.devices_ui;
+                let s = ui.mock.sessions.get_mut(&id).unwrap();
+                s.send_hex = false;
+                s.eol = 1;
+                ui.fields.get_mut(&id).unwrap().sidebar.open = false;
+                app.goto(crate::Route::Tcp);
+                cx.notify();
+            });
+            eprintln!(
+                "JANUS_SIDEBAR_SEND_GRID_OK leading_inset=true keyboard=true hex_unchanged=true"
+            );
+            return;
+        }
+        let hex = phase == 1;
+        if hex {
+            app.update(cx, |app, cx| {
+                app.devices_ui.mock.sessions.get_mut(&id).unwrap().send_hex = true;
+                cx.notify();
+            });
+        }
+
+        draw_probe(window, cx);
+        let trigger = EOL_FOCUS
+            .with(|target| target.borrow_mut().take())
+            .expect("visible line-ending Select focus");
+        trigger.focus(window, cx);
+        window.refresh();
+        window.draw(cx).clear(cx);
+        for (step, key) in ["enter", "down", "enter"].into_iter().enumerate() {
+            window.dispatch_keystroke(gpui_kit::Keystroke::parse(key).unwrap(), cx);
+            window.refresh();
+            window.draw(cx).clear(cx);
+            if step == 0 {
+                assert_eq!(
+                    trigger.is_focused(window),
+                    hex,
+                    "popup focus is only taken in text mode"
+                );
+            }
+        }
     }
 }
 

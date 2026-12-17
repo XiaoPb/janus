@@ -2338,12 +2338,14 @@ fn automation_button(s: &Session, expanded: bool, en: bool, cx: &mut Cx<'_>) -> 
     let b = crate::ui::regular_button(Button::new(format!("automation-open-{id}-{epoch}")))
         .ghost()
         .disabled(!s.online)
-        .accessibility_label(label)
-        .child(Icon::new(IconId::Queue).size(px(control::INLINE_ICON)));
+        .accessibility_label(label);
+    let glyph = Icon::new(IconId::Queue);
     let b = if expanded {
-        b.child(label)
+        terminal_toolbar::named_contents(b, glyph, label)
     } else {
-        b.w(px(control::FORM)).tooltip(label)
+        b.w(px(control::FORM))
+            .tooltip(label)
+            .child(glyph.size(px(control::INLINE_ICON)))
     };
     b.dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, w, cx| {
         let Some(model) = app.upgrade() else {
@@ -3492,8 +3494,21 @@ fn session_choice(
                 )
             }
         };
-    let compact = selector_dimensions(panel, field);
-    profile_form::session_select(s, panel, key, label, value, options, blocked, compact, cx)
+    let presentation = selector_dimensions(panel, field)
+        .map_or(profile_form::SelectPresentation::Form, |(width, height)| {
+            profile_form::SelectPresentation::Compact { width, height }
+        });
+    profile_form::session_select(
+        s,
+        panel,
+        key,
+        label,
+        value,
+        options,
+        blocked,
+        presentation,
+        cx,
+    )
 }
 
 // Stacked fields let the form own width; the subscription dialog keeps its
@@ -3507,7 +3522,12 @@ fn selector_dimensions(panel: Option<Panel>, field: Field) -> Option<(f32, f32)>
     }
 }
 
-fn send_ending(s: &Session, size: (f32, f32), en: bool, cx: &mut Cx<'_>) -> AnyElement {
+fn send_ending(
+    s: &Session,
+    presentation: profile_form::SelectPresentation,
+    en: bool,
+    cx: &mut Cx<'_>,
+) -> AnyElement {
     let values = [if en { "None" } else { "无" }, "LF", "CR", "CRLF"];
     let label = if en {
         "Send line ending"
@@ -3528,7 +3548,7 @@ fn send_ending(s: &Session, size: (f32, f32), en: bool, cx: &mut Cx<'_>) -> AnyE
         shown,
         options,
         s.send_hex,
-        Some(size),
+        presentation,
         cx,
     )
 }
@@ -3629,11 +3649,7 @@ fn terminal(
         .child(
             control_group()
                 .min_h(px(control::TERMINAL))
-                .child(
-                    Icon::new(IconId::Terminal)
-                        .size(px(control::INLINE_ICON))
-                        .text_color(rgb(t.accent)),
-                )
+                .child(terminal_toolbar::title_switch(s, t, en, ui, cx))
                 .child(
                     text(
                         if s.screen_visible() {
@@ -4077,39 +4093,28 @@ fn terminal(
     let send_grid = width
         .filter(|_| supported)
         .map(|w| session_sidebar::ActionGrid::new(w, en));
-    let control_size = send_grid.map_or((EOL_SELECT_WIDTH, composer_height(lh, 1)), |g| {
-        (g.item_width(), control::TERMINAL)
-    });
-    let format =
-        terminal_toolbar::send_mode(s, t, control_size.1, en, expanded, cx).into_any_element();
-    let ending = if expanded {
-        use gpui_kit::component::tooltip::Tooltip;
-        let name = if en { "Line ending" } else { "结束符" };
-        div()
-            .flex()
-            .id(("send-ending", s.id))
-            .items_center()
-            .gap(px(space::XS))
-            .tooltip(move |w, cx| Tooltip::new(name).build(w, cx))
-            .child(
-                Icon::new(IconId::WrapText)
-                    .size(px(control::INLINE_ICON))
-                    .text_color(rgb(if s.send_hex { t.ink_muted } else { t.ink }))
-                    .flex_shrink_0(),
-            )
-            .child(send_ending(
-                s,
-                (
-                    control_size.0 - control::INLINE_ICON - space::XS,
-                    control_size.1,
-                ),
-                en,
-                cx,
-            ))
-            .into_any_element()
+    use profile_form::SelectPresentation;
+    let (ending_presentation, format_height) = if let Some(grid) = send_grid {
+        (
+            SelectPresentation::SidebarEnding {
+                width: grid.item_width(),
+                tokens: *t,
+            },
+            control::TERMINAL,
+        )
     } else {
-        send_ending(s, control_size, en, cx)
+        let height = composer_height(lh, 1);
+        (
+            SelectPresentation::Compact {
+                width: EOL_SELECT_WIDTH,
+                height,
+            },
+            height,
+        )
     };
+    let format =
+        terminal_toolbar::send_mode(s, t, format_height, en, expanded, cx).into_any_element();
+    let ending = send_ending(s, ending_presentation, en, cx);
     let mut after_draft = Vec::new();
     if !expanded
         && let Some(tx) = s

@@ -446,7 +446,7 @@ impl Form {
             session: self
                 .session
                 .map(|(id, epoch)| (id, epoch, (!self.inline).then_some(Panel::Config))),
-            compact: None,
+            presentation: SelectPresentation::Form,
             placeholder: None,
             busy: self.busy,
             confirm: Box::new(move |i, app, w, cx| form.apply(key, i, app, w, cx)),
@@ -457,6 +457,12 @@ impl Form {
         }
         .into_any_element()
     }
+}
+
+pub(super) enum SelectPresentation {
+    Form,
+    Compact { width: f32, height: f32 },
+    SidebarEnding { width: f32, tokens: Tokens },
 }
 
 /// Typed, single-value actions only. Never route a command, a subscription
@@ -470,7 +476,7 @@ pub(super) fn session_select(
     value: String,
     options: Vec<(String, Action)>,
     blocked: bool,
-    compact: Option<(f32, f32)>,
+    presentation: SelectPresentation,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
     let (id, epoch, kind) = (s.id, s.epoch, s.kind);
@@ -483,7 +489,7 @@ pub(super) fn session_select(
     ParameterSelect {
         id: element_id,
         session: Some((id, epoch, panel)),
-        compact,
+        presentation,
         placeholder: Some(value.clone()),
         busy: blocked
             || s.panel != panel
@@ -555,7 +561,7 @@ type Confirm = Box<dyn Fn(usize, &mut JanusApp, &mut Window, &mut Cx<'_>)>;
 #[derive(IntoElement)]
 struct ParameterSelect {
     id: String,
-    compact: Option<(f32, f32)>,
+    presentation: SelectPresentation,
     placeholder: Option<String>,
     session: Option<(u64, u64, Option<Panel>)>,
     busy: bool,
@@ -570,7 +576,7 @@ impl RenderOnce for ParameterSelect {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let Self {
             id,
-            compact,
+            presentation,
             placeholder,
             session,
             busy,
@@ -625,20 +631,74 @@ impl RenderOnce for ParameterSelect {
             .search_placeholder("")
             .empty(|_, _| div())
             .menu_max_h(px(MENU_MAX_HEIGHT));
-        if let Some((width, height)) = compact {
-            wrapper = wrapper.w(px(width)).h(px(height));
-            select = select
-                .h(px(height))
-                .menu_width(px(width.max(MENU_MIN_WIDTH)));
-            if height < control::FORM {
-                select = select.small();
+        let compact = !matches!(presentation, SelectPresentation::Form);
+        match presentation {
+            SelectPresentation::Compact { width, height } => {
+                wrapper = wrapper.w(px(width)).h(px(height));
+                select = select
+                    .h(px(height))
+                    .menu_width(px(width.max(MENU_MIN_WIDTH)));
+                if height < control::FORM {
+                    select = select.small();
+                }
             }
-        } else {
-            wrapper = wrapper.w_full().h(px(control::FORM));
-            select = select.h(px(control::FORM));
+            SelectPresentation::Form => {
+                wrapper = wrapper.w_full().h(px(control::FORM));
+                select = select.h(px(control::FORM));
+            }
+            SelectPresentation::SidebarEnding { width, tokens } => {
+                let font_color = if busy { tokens.ink_muted } else { tokens.ink };
+                let corner = crate::ui::design::corner::SM;
+                // Keep the real Select and its focused/open outline; only the
+                // resting trigger appearance matches the ghost action cells.
+                select = select
+                    .h(px(control::TERMINAL))
+                    .menu_width(px(width.max(MENU_MIN_WIDTH)))
+                    .bg(gpui_kit::transparent_black())
+                    .border_color(gpui_kit::transparent_black())
+                    .rounded(corner)
+                    .text_xs()
+                    .pl(px(
+                        space::SM + control::INLINE_ICON + space::XS - space::HAIRLINE
+                    ))
+                    .pr(px(space::SM - space::HAIRLINE));
+                let prefix = div()
+                    .absolute()
+                    .left(px(space::SM))
+                    .top_0()
+                    .bottom_0()
+                    .w(px(control::INLINE_ICON))
+                    .flex()
+                    .items_center()
+                    .child(
+                        Icon::new(IconId::WrapText)
+                            .size(px(control::INLINE_ICON))
+                            .text_color(rgb(font_color)),
+                    );
+                let cell = div()
+                    .relative()
+                    .w_full()
+                    .h(px(control::TERMINAL))
+                    .rounded(corner)
+                    .when(!busy, |el| {
+                        el.hover(|style| style.bg(tokens.shell_item_hover()))
+                    })
+                    .child(select)
+                    .child(prefix);
+                session_sidebar::record_eol_focus(|| {
+                    gpui_kit::Focusable::focus_handle(state.read(cx), cx)
+                });
+                wrapper = session_sidebar::observe_eol_prefix(cell, 1);
+                return wrapper
+                    .id(format!("{id}-wrapper"))
+                    .tooltip(move |w, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(w, cx)
+                    })
+                    .into_any_element();
+            }
         }
         let wrapper = wrapper.child(select);
-        if compact.is_some() || busy {
+        if compact || busy {
             return wrapper
                 .id(format!("{id}-wrapper"))
                 .tooltip(move |w, cx| {

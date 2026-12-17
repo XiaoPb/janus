@@ -1966,6 +1966,11 @@ pub fn run() {
                     cx.update(|cx| handle.update(cx, |_, window, cx| {
                         pages::connect::DeviceWorkspace::smoke_device_sidebar(&app, window, cx);
                     }).expect("real window device sidebar test"));
+                    for phase in 0..=2 {
+                        cx.update(|cx| handle.update(cx, |_, window, cx| {
+                            pages::connect::DeviceWorkspace::smoke_sidebar_ending(&app, window, cx, phase);
+                        }).expect("real window sidebar ending Select test"));
+                    }
                     Box::pin(session_windows::smoke(&app, handle, cx)).await;
                     // Open two native plot windows without touching devices or external files.
                     let mut detached = Vec::new();
