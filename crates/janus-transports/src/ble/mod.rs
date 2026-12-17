@@ -27,6 +27,9 @@ pub use native::NativeBle;
 
 type Result<T> = std::result::Result<T, Error>;
 const LIMIT: Duration = Duration::from_secs(15);
+/// Maximum deadline accepted by a private Windows GATT characteristic read.
+#[cfg(windows)]
+pub const GATT_READ_TIMEOUT: Duration = LIMIT;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Advertisement<I> {
