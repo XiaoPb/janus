@@ -2022,6 +2022,21 @@ fn chart_header_control(id: &str) -> bool {
 }
 
 fn plot_icon_button(id: &str, glyph: IconId, name: &'static str) -> Button {
+    tinted_plot_icon_button(id, glyph, name, None)
+}
+
+fn tinted_plot_icon_button(
+    id: &str,
+    glyph: IconId,
+    name: &'static str,
+    tint: Option<u32>,
+) -> Button {
+    let icon = Icon::new(glyph).size(px(control::INLINE_ICON));
+    let icon = if let Some(tint) = tint {
+        icon.text_color(rgb(tint))
+    } else {
+        icon
+    };
     Button::new(SharedString::from(format!("analysis-{id}")))
         .with_size(Size::Medium)
         .ghost()
@@ -2030,7 +2045,7 @@ fn plot_icon_button(id: &str, glyph: IconId, name: &'static str) -> Button {
         .p_0()
         .tooltip(name)
         .accessibility_label(name)
-        .child(Icon::new(glyph).size(px(control::INLINE_ICON)))
+        .child(icon)
 }
 
 fn plot_icon(
@@ -2038,11 +2053,12 @@ fn plot_icon(
     glyph: IconId,
     name: &'static str,
     state: Option<bool>,
+    accent: u32,
     cx: &mut Cx<'_>,
     f: impl Fn(&mut PlotWorkspace, &mut Window, &mut Cx<'_>) + 'static,
 ) -> Button {
-    let btn =
-        plot_icon_button(id, glyph, name).on_click(pane::listen(cx, move |app, _, win, cx| {
+    let btn = tinted_plot_icon_button(id, glyph, name, (state == Some(true)).then_some(accent))
+        .on_click(pane::listen(cx, move |app, _, win, cx| {
             f(&mut app.plot_workspace, win, cx);
             cx.notify();
         }));
@@ -4023,7 +4039,11 @@ fn analysis_cell(width: f32, right: bool, body: impl IntoElement) -> gpui_kit::D
         .px(px(space::XS))
         .truncate()
         .child(body);
-    if right { cell.text_right() } else { cell }
+    if right {
+        cell.text_right()
+    } else {
+        cell.text_center()
+    }
 }
 
 fn render_chart(
@@ -4094,6 +4114,7 @@ fn render_chart(
             IconId::Pulse,
             if en { "Analysis" } else { "分析" },
             Some(c.tools),
+            t.accent,
             cx,
             move |w, _, _| {
                 w.pane.editor = None;
@@ -4119,6 +4140,7 @@ fn render_chart(
                     IconId::Clear,
                     if en { "Remove" } else { "移除" },
                     None,
+                    t.accent,
                     cx,
                     move |w, _, _| {
                         w.pane.editor = None;
@@ -4289,7 +4311,8 @@ fn render_chart(
         .flex()
         .flex_col()
         .gap(px(space::XXS))
-        .min_w(px(ANALYSIS_MIN_WIDTH));
+        .flex_none()
+        .w(px(ANALYSIS_MIN_WIDTH));
     let mut inline_legend = div()
         .flex()
         .items_center()
@@ -4412,7 +4435,7 @@ fn render_chart(
             .child(
                 trace
                     .w(px(ANALYSIS_TRACE_WIDTH))
-                    .justify_start()
+                    .justify_center()
                     .px(px(space::XS))
                     .child(div().min_w_0().truncate().child(display_name)),
             );
@@ -4496,7 +4519,8 @@ fn render_chart(
                     .child(Styled::h(
                         Input::new(&w.pane.offset)
                             .aria_label(description.clone())
-                            .with_size(Size::XSmall),
+                            .with_size(Size::XSmall)
+                            .text_center(),
                         px(ANALYSIS_INPUT_HEIGHT),
                     ))
                     .into_any_element()
@@ -4607,7 +4631,15 @@ fn render_chart(
                 .w_full()
                 .min_w_0()
                 .overflow_x_scroll()
-                .child(table),
+                .child(
+                    // Equal spacers collapse instead of hiding the left edge on narrow screens.
+                    div()
+                        .flex()
+                        .w_full()
+                        .child(div().flex_1().min_w_0())
+                        .child(table)
+                        .child(div().flex_1().min_w_0()),
+                ),
         );
     } else {
         legend = legend.child(inline_legend);
@@ -4701,6 +4733,7 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
         IconId::Add,
         if en { "Add chart" } else { "加图" },
         None,
+        t.accent,
         cx,
         |w, _, _| {
             w.pane.editor = None;
@@ -4734,6 +4767,7 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
             IconId::OpenFolder,
             if en { "Open CSV" } else { "打开 CSV" },
             None,
+            t.accent,
             cx,
             move |w, win, cx| w.choose_csv(en, win, cx),
         ))
@@ -4742,6 +4776,7 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
             IconId::Protocols,
             if en { "Sources" } else { "数据源" },
             None,
+            t.accent,
             cx,
             |w, _, _| w.show_sources(),
         ));
@@ -4799,6 +4834,7 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
             },
             action,
             Some(d.paused),
+            t.accent,
             cx,
             |w, _, _| {
                 let tab = w.pane.active;
@@ -4823,6 +4859,7 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
                 IconId::Latest,
                 if en { "Follow latest" } else { "跟随最新" },
                 None,
+                t.accent,
                 cx,
                 |w, _, _| {
                     if let Some(doc) = w.current_mut() {
@@ -4838,6 +4875,7 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
             IconId::Settings,
             if en { "CSV settings" } else { "导入设置" },
             None,
+            t.accent,
             cx,
             |w, win, cx| w.edit_draft(1, win, cx),
         ));
@@ -4849,6 +4887,7 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
             IconId::Resume,
             if en { "Playback" } else { "回放" },
             Some(d.playback_tools),
+            t.accent,
             cx,
             |w, _, _| {
                 if let Some(doc) = w.current_mut() {
@@ -4864,6 +4903,7 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
                 IconId::History,
                 if en { "Back 1 s" } else { "后退 1 秒" },
                 None,
+                t.accent,
                 cx,
                 |w, _, _| {
                     if let Some(d) = w.current_mut() {
@@ -4876,6 +4916,7 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
                 IconId::Right,
                 if en { "Forward 1 s" } else { "前进 1 秒" },
                 None,
+                t.accent,
                 cx,
                 |w, _, _| {
                     if let Some(d) = w.current_mut() {
@@ -4897,6 +4938,7 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
                     (false, false) => "回放",
                 },
                 Some(d.running),
+                t.accent,
                 cx,
                 |w, _, cx| w.play(cx),
             ))
@@ -4905,6 +4947,7 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
                 IconId::RecordStop,
                 if en { "Stop" } else { "停止" },
                 None,
+                t.accent,
                 cx,
                 |w, _, _| {
                     if let Some(doc) = w.current_mut() {
@@ -4917,6 +4960,7 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
                 IconId::Loopback,
                 if en { "Loop" } else { "循环" },
                 Some(d.repeat),
+                t.accent,
                 cx,
                 |w, _, _| {
                     if let Some(doc) = w.current_mut() {
@@ -4935,6 +4979,7 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
                 IconId::Zoom,
                 if en { "Box zoom" } else { "框选" },
                 Some(zooming),
+                t.accent,
                 cx,
                 move |w, _, _| {
                     if let Some(doc) = w.current_mut() {
@@ -4950,6 +4995,7 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
                     IconId::History,
                     if en { "Undo zoom" } else { "撤销缩放" },
                     None,
+                    t.accent,
                     cx,
                     |w, _, _| {
                         let Some(chart) = w
@@ -4971,6 +5017,7 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
                 IconId::WindowMaximize,
                 if en { "Full range" } else { "全范围" },
                 None,
+                t.accent,
                 cx,
                 |w, _, _| {
                     let Some(chart) = w
@@ -4991,6 +5038,7 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
                 IconId::Density,
                 if en { "Overview" } else { "缩略轴" },
                 Some(show),
+                t.accent,
                 cx,
                 move |w, _, _| {
                     if let Some(doc) = w.current_mut() {
@@ -5010,6 +5058,7 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
         },
         if en { "Link X" } else { "联动 X 轴" },
         Some(d.linked),
+        t.accent,
         cx,
         move |w, _, _| {
             if let Some(doc) = w.current_mut() {
@@ -5044,6 +5093,7 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
             },
             name,
             Some(!d.charts.is_empty() && d.charts.iter().all(|c| c.tools == value)),
+            t.accent,
             cx,
             move |w, _, _| {
                 w.pane.editor = None;
