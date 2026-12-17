@@ -40,3 +40,10 @@ python tests/gpui_driver_smoke.py
 ```
 
 脚本由独立进程的 stdin 发送固定命令并验证 stdout JSON，验证 About 核心组件面板展开、折叠时的无障碍状态；不打开外链。GPUI Kit 驱动在 Windows 上不提供截图。
+
+## UART VT100 屏幕（第一阶段）
+
+UART 会话可切换独立只读屏幕，固定 80×24，不保留滚动历史。覆盖 CR/LF、退格、
+Tab、常用 CSI 光标移动和清除，以及基础／高亮前景 SGR 颜色与复位；不承诺完整 VT100
+仿真。屏幕不发送自动回复，不接入 PTY、系统终端或剪贴板。发送仍使用原发送框，原始
+收发记录和 HEX、ANSI 日志显示不会被解析器改写。

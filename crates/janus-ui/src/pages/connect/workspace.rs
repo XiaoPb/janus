@@ -61,6 +61,8 @@ mod session_sidebar;
 #[path = "terminal_encoding.rs"]
 mod terminal_encoding;
 pub(super) use terminal_encoding::TerminalEncoding;
+#[path = "terminal_screen.rs"]
+pub(super) mod terminal_screen;
 #[path = "terminal_toolbar.rs"]
 mod terminal_toolbar;
 #[path = "uart_picker.rs"]
@@ -966,11 +968,24 @@ impl DeviceWorkspace {
             field.update(cx, |input, cx| input.set_value(text, w, cx));
         };
         match act {
-            Action::Pause => s.pause(),
+            Action::Pause if !s.screen_visible() => s.pause(),
+            Action::Pause => {}
             Action::Clear => s.clear(),
             Action::Display(hex) => s.display_hex = hex,
+            Action::TerminalScreen => {
+                if s.kind == "uart" && !s.display_hex {
+                    if s.screen.is_some() {
+                        s.screen = None;
+                    } else {
+                        s.screen = Some(Box::new(terminal_screen::TerminalScreen::new(
+                            s.epoch,
+                            s.effective_encoding(),
+                        )));
+                    }
+                }
+            }
             Action::Ansi => {
-                if !s.display_hex {
+                if !s.display_hex && !s.screen_visible() {
                     s.ansi = !s.ansi;
                 }
             }
@@ -999,7 +1014,11 @@ impl DeviceWorkspace {
                     let query = f.query.read(cx).value();
                     Some(export_sample(
                         s,
-                        if f.tools.finding { query.as_ref() } else { "" },
+                        if f.tools.finding && !s.screen_visible() {
+                            query.as_ref()
+                        } else {
+                            ""
+                        },
                     ))
                 };
             }
@@ -1340,6 +1359,7 @@ enum Action {
     Display(bool),
     Stamp,
     Ansi,
+    TerminalScreen,
     Scope,
     Wrap,
     Follow,
@@ -3595,7 +3615,7 @@ fn terminal(
     // Budget the composer before the log. A zero flex basis keeps intrinsic
     // Textarea measurements from forcing the send row outside the shell.
     let mut page = card().flex_1().min_h_0().child(bar);
-    if f.tools.finding {
+    if f.tools.finding && !s.screen_visible() {
         let count = f.log.matches;
         page = page.child(
             terminal_row()
@@ -3854,13 +3874,22 @@ fn terminal(
             cx.notify();
         });
 
-    page = page.child(f.log.view(s.id, &typography, en, cx).min_h(px(
-        if f.composer_limit.get() == 1 {
-            LOG_VIEWPORT_MIN + LOG_EXTRA_INSET
-        } else {
-            LOG_REFLOW_MIN
-        },
-    )));
+    let receive = if let Some(screen) = s.screen.as_ref().filter(|_| !s.display_hex) {
+        use gpui_kit::component::theme::ActiveTheme;
+        screen.view(
+            t,
+            typography.family.clone(),
+            typography.size,
+            cx.theme().is_dark(),
+        )
+    } else {
+        f.log.view(s.id, &typography, en, cx)
+    };
+    page = page.child(receive.min_h(px(if f.composer_limit.get() == 1 {
+        LOG_VIEWPORT_MIN + LOG_EXTRA_INSET
+    } else {
+        LOG_REFLOW_MIN
+    })));
     if let Some(reason) = s.uart_open_failure() {
         page = page.child(
             terminal_row()

@@ -407,6 +407,7 @@ impl JanusApp {
             | Action::Display(_)
             | Action::Stamp
             | Action::Ansi
+            | Action::TerminalScreen
             | Action::Scope
             | Action::Wrap
             | Action::Follow

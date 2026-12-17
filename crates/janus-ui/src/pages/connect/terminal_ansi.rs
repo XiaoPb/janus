@@ -19,7 +19,7 @@ pub(super) struct Stream {
     background: Option<u32>,
 }
 
-fn indexed(i: u8, dark: bool) -> u32 {
+pub(in crate::pages::connect::workspace) fn indexed(i: u8, dark: bool) -> u32 {
     match i {
         0..=15 => {
             if dark {

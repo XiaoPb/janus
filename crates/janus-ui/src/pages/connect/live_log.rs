@@ -5,7 +5,7 @@ use super::*;
 use gpui_kit::base::input::TextDecoration;
 use std::fmt::Write as _;
 #[path = "terminal_ansi.rs"]
-mod terminal_ansi;
+pub(super) mod terminal_ansi;
 
 // Avoid turning a large binary ring into an unbounded, 3x-expanded editable
 // document. Keep complete newest records.

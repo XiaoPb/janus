@@ -95,6 +95,44 @@ fn ansi_help(en: bool) -> &'static str {
     }
 }
 
+fn screen_button(
+    s: &Session,
+    t: &Tokens,
+    en: bool,
+    named: bool,
+    cx: &mut Cx<'_>,
+) -> Option<Button> {
+    if s.kind != "uart" {
+        return None;
+    }
+    let action = Action::TerminalScreen;
+    let label = if en { "VT100 screen" } else { "VT100 屏幕" };
+    let active = s.screen_visible();
+    let glyph = Icon::new(IconId::Code).text_color(rgb(toggle_ink(t, active, s.display_hex)));
+    let other = if active {
+        if en {
+            "Receive and transmit log"
+        } else {
+            "收发记录"
+        }
+    } else {
+        label
+    };
+    let button = toolbar_icon_button(s, action, other).accessibility_label(label);
+    let button = if named {
+        named_contents(button, glyph, label)
+    } else {
+        compact_contents(button, glyph)
+    };
+    Some(attach_terminal_action(
+        button.toggled(active),
+        s,
+        action,
+        s.display_hex,
+        cx,
+    ))
+}
+
 fn toggle_ink(t: &Tokens, active: bool, disabled: bool) -> u32 {
     match (active, disabled) {
         (_, true) => t.ink_muted,
@@ -224,7 +262,10 @@ fn encoding_control(s: &Session, en: bool, named: bool, cx: &mut Cx<'_>) -> AnyE
                                     .get_mut(&id)
                                     .filter(|s| s.epoch == epoch)
                                 {
-                                    s.encoding = encoding;
+                                    if s.encoding != encoding {
+                                        s.encoding = encoding;
+                                        s.reset_screen();
+                                    }
                                     s.error = "";
                                     cx.notify();
                                 }
@@ -255,6 +296,18 @@ fn controls(
     let probe = ui.toolbar_probe.as_ref();
     let l = |zh, english| if en { english } else { zh };
     let b = |action, label, glyph, disabled: bool, cx: &mut Cx<'_>| {
+        let disabled = disabled
+            || (s.screen_visible()
+                && matches!(
+                    action,
+                    Action::Pause
+                        | Action::Find
+                        | Action::Latest
+                        | Action::Scope
+                        | Action::Wrap
+                        | Action::Follow
+                        | Action::Stamp
+                ));
         let active = match action {
             Action::Pause => s.paused.is_some(),
             Action::Find => f.tools.finding,
@@ -429,7 +482,8 @@ fn controls(
     } else {
         timestamp
     };
-    let ansi_ink = toggle_ink(t, s.ansi, s.display_hex);
+    let ansi_disabled = s.display_hex || s.screen_visible();
+    let ansi_ink = toggle_ink(t, s.ansi, ansi_disabled);
     // The renderer handles SGR color sequences, not full terminal emulation.
     let ansi_label = ansi_label(en);
     let ansi = toolbar_icon_button(s, Action::Ansi, ansi_help(en));
@@ -440,10 +494,10 @@ fn controls(
         compact_contents(ansi, glyph)
     };
     let ansi = attach_terminal_action(
-        ansi.toggled(s.ansi && !s.display_hex),
+        ansi.toggled(s.ansi && !ansi_disabled),
         s,
         Action::Ansi,
-        s.display_hex,
+        ansi_disabled,
         cx,
     );
     let options = [
@@ -628,7 +682,8 @@ pub(super) fn render(
     // The splitter is the sole entry to inline connection parameters.
     // MQTT retains its existing protocol-specific workspace controls.
     let has_legacy_dialog = !session_sidebar::supported(s.kind);
-    let count = TRACKS + OPTIONS;
+    let mut screen = screen_button(s, t, en, false, cx).map(IntoElement::into_any_element);
+    let count = TRACKS + OPTIONS + usize::from(screen.is_some());
     let waveform = || {
         let label = if en { "Waveform" } else { "波形" };
         let trigger = Button::new(("terminal-waveform", s.id))
@@ -663,9 +718,13 @@ pub(super) fn render(
                             .map(IntoElement::into_any_element)
                             .enumerate()
                             .flat_map(|(i, item)| {
-                                [if i == 3 { encoding.take() } else { None }, Some(item)]
-                                    .into_iter()
-                                    .flatten()
+                                [
+                                    if i == 3 { screen.take() } else { None },
+                                    if i == 3 { encoding.take() } else { None },
+                                    Some(item),
+                                ]
+                                .into_iter()
+                                .flatten()
                             }),
                     )
                     .children(actions.into_iter().enumerate().map(|(index, button)| {
@@ -734,6 +793,7 @@ pub(super) fn sidebar_groups(
     let actions = [display, ansi]
         .into_iter()
         .map(IntoElement::into_any_element)
+        .chain(screen_button(s, t, en, true, cx).map(IntoElement::into_any_element))
         .chain(std::iter::once(encoding))
         .chain(
             [
@@ -853,7 +913,7 @@ impl DeviceWorkspace {
                 {
                     let m = probe.borrow();
                     let bounds = &m.bounds;
-                    assert_eq!(bounds.len(), TRACKS + OPTIONS);
+                    assert_eq!(bounds.len(), TRACKS + OPTIONS + 1);
                     for b in bounds {
                         assert!((f32::from(b.size.width) - TRACK).abs() <= 1.);
                         assert!(b.top() == bounds[0].top());
@@ -912,6 +972,62 @@ impl DeviceWorkspace {
                         assert!(state.decorations().is_empty());
                         assert!(text.contains("\x1b[31mANSI-RED\x1b[0m"));
                     }
+                }
+                if wide {
+                    use gpui_kit::{
+                        MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
+                    };
+                    let target = probe.borrow().bounds[3].center();
+                    let click = |window: &mut Window, cx: &mut gpui_kit::App| {
+                        for e in [
+                            PlatformInput::MouseMove(MouseMoveEvent {
+                                position: target,
+                                pressed_button: None,
+                                modifiers: Default::default(),
+                            }),
+                            PlatformInput::MouseDown(MouseDownEvent {
+                                button: MouseButton::Left,
+                                position: target,
+                                modifiers: Default::default(),
+                                click_count: 1,
+                                first_mouse: false,
+                            }),
+                            PlatformInput::MouseUp(MouseUpEvent {
+                                button: MouseButton::Left,
+                                position: target,
+                                modifiers: Default::default(),
+                                click_count: 1,
+                            }),
+                        ] {
+                            window.dispatch_event(e, cx);
+                        }
+                        window.refresh();
+                        window.draw(cx).clear(cx);
+                    };
+                    click(window, cx);
+                    app.update(cx, |model, cx| {
+                        let s = model.devices_ui.mock.sessions.get_mut(&id).unwrap();
+                        assert!(s.screen_visible());
+                        let before = s.tx;
+                        s.receive_chunk(
+                            s.epoch,
+                            b"before\r\x1b[2K\x1b[31mVT100-SENTINEL\x1b[0m\x1b[6n",
+                            0,
+                        );
+                        assert_eq!(s.tx, before);
+                        assert!(
+                            s.screen
+                                .as_ref()
+                                .unwrap()
+                                .smoke_starts_with("VT100-SENTINEL")
+                        );
+                        cx.notify();
+                    });
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    click(window, cx);
+                    assert!(!app.read(cx).devices_ui.mock.sessions[&id].screen_visible());
+                    eprintln!("JANUS_VT100_SCREEN_OK {lang:?} no_reply=true");
                 }
                 eprintln!("JANUS_TOOLBAR_GRID_OK {lang:?} wide={wide} single=true keyboard=ok");
             }

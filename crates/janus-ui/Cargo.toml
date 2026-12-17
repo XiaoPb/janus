@@ -18,6 +18,8 @@ janus-automation-lua = { path = "../janus-automation-lua" }
 janus-core.workspace = true
 janus-services = { workspace = true, features = ["ble-native"] }
 gpui-kit.workspace = true
+vte = { version = "=0.15.0", default-features = false }
+unicode-width = "=0.2.3"
 encoding_rs = "0.8"
 base64 = "0.22"
 ciborium = "0.2"

@@ -123,6 +123,7 @@ pub(super) struct Session {
     pub eol: usize,
     pub stamp: bool,
     pub ansi: bool,
+    pub(super) screen: Option<Box<super::workspace::terminal_screen::TerminalScreen>>,
     pub(super) encoding: super::workspace::TerminalEncoding,
     pub rx_only: bool,
     pub panel: Option<Panel>,
@@ -219,6 +220,7 @@ impl Session {
             },
             stamp: true,
             ansi: false,
+            screen: None,
             encoding: Default::default(),
             rx_only: false,
             panel: None,
@@ -398,6 +400,7 @@ impl Session {
         if tx {
             self.tx += data.len() as u64
         } else {
+            self.ingest_screen(epoch, &data);
             self.rx_messages = self.rx_messages.saturating_add(1);
             self.rx += data.len() as u64
         }
@@ -407,6 +410,27 @@ impl Session {
             String::from_utf8_lossy(&data).len() + 24,
         );
         self.push_line(tx, data, time, route);
+    }
+    fn ingest_screen(&mut self, epoch: u64, bytes: &[u8]) {
+        let encoding = self.effective_encoding();
+        if let Some(screen) = &mut self.screen {
+            screen.feed(epoch, encoding, bytes);
+        }
+    }
+
+    pub(super) fn screen_visible(&self) -> bool {
+        self.screen.is_some() && !self.display_hex
+    }
+
+    pub(super) fn reset_screen(&mut self) {
+        if self.screen.is_some() {
+            self.screen = Some(Box::new(
+                super::workspace::terminal_screen::TerminalScreen::new(
+                    self.epoch,
+                    self.effective_encoding(),
+                ),
+            ));
+        }
     }
     // Count and record wire bytes before optional display framing. Keep the LF
     // in the stored payload, flush at 4096 B, and never join different epochs.
@@ -419,6 +443,7 @@ impl Session {
             self.ingest(epoch, false, bytes.to_vec(), time, route);
             return;
         }
+        self.ingest_screen(epoch, bytes);
         self.rx += bytes.len() as u64;
         self.recording.accept(
             self.seq + 1,
@@ -489,6 +514,7 @@ impl Session {
         }
     }
     pub fn clear(&mut self) {
+        self.reset_screen();
         self.rx_tail.clear();
         self.lines.clear();
         self.retained_rx = 0;
@@ -671,6 +697,7 @@ impl Session {
                 self.connected_peers.fill(true);
             }
             self.epoch += 1;
+            self.reset_screen();
             self.error = "";
             self.recording.resume_same_target()
         }
