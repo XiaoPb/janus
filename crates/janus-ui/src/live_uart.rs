@@ -81,7 +81,7 @@ impl JanusApp {
 
     pub(super) fn live_tabs(&self, route: Route) -> Tabs {
         match route {
-            Route::Protocols => self.protocol_panel.protocol_tabs(),
+            Route::Protocols => self.protocol_panel.protocol_tabs(self.language),
             Route::Uart => session_tabs(&self.devices, self.live_tab),
             _ => Tabs::default(),
         }

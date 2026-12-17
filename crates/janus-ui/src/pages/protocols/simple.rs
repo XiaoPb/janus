@@ -4,7 +4,7 @@ pub(super) struct Draft {
     pattern: Entity<InputState>,
     mapping: Entity<InputState>,
     sample: Entity<InputState>,
-    result: Vec<String>,
+    result: Option<Result<Vec<String>, Notice>>,
     field: Option<(String, String)>,
 }
 pub(super) fn initialize(
@@ -34,7 +34,7 @@ pub(super) fn initialize(
                     .filter(|tab| tab.lease.binding == b)
                     .and_then(|tab| tab.simple.as_mut())
             {
-                d.result.clear();
+                d.result = None;
                 cx.notify();
             }
         })
@@ -45,7 +45,7 @@ pub(super) fn initialize(
         pattern: input(p),
         mapping: input(m),
         sample: input(String::new()),
-        result: vec![],
+        result: None,
         field: None,
     });
 }
@@ -101,9 +101,9 @@ fn apply(
     let p = d.pattern.read(cx).value().to_string();
     let m = d.mapping.read(cx).value().to_string();
     match bind_simple(&mut app.service, b, b.protocol.id, &p, &m) {
-        Err(err) => {
+        Err(_) => {
             if let Some(d) = draft(app, id, b) {
-                d.result = vec![err]
+                d.result = Some(Err(Notice::Apply));
             }
         }
         Ok(next) => {
@@ -168,14 +168,15 @@ pub(super) fn render(
                     cx,
                     move |app, _, _, cx| {
                         if let Some(d) = draft(app, id, b) {
-                            d.result = preview_line(
-                                b.protocol.id,
-                                &d.pattern.read(cx).value(),
-                                &d.mapping.read(cx).value(),
-                                &d.sample.read(cx).value(),
-                            )
-                            .map(|s| preview_lines(&s, lang))
-                            .unwrap_or_else(|e| vec![e]);
+                            d.result = Some(
+                                preview_line(
+                                    b.protocol.id,
+                                    &d.pattern.read(cx).value(),
+                                    &d.mapping.read(cx).value(),
+                                    &d.sample.read(cx).value(),
+                                )
+                                .map(|s| preview_lines(&s, lang)),
+                            );
                             cx.notify();
                         }
                     },
@@ -197,10 +198,7 @@ pub(super) fn render(
                 )),
         );
     }
-    card = card.child(actions);
-    for line in &d.result {
-        card = card.child(plain(line.clone()));
-    }
+    card = render_preview(card.child(actions), d.result.as_ref(), lang);
     if let Ok(s) = app.service.protocol_snapshot(b, 0) {
         let fields = route_fields(&s);
         let selected = d.field.clone().filter(|f| fields.contains(f)).or_else(|| {
@@ -210,7 +208,7 @@ pub(super) fn render(
                 None
             }
         });
-        let name = tab.title.clone();
+        let name = tab.title(lang);
         if !fields.is_empty() {
             let chooser = select(
                 "simple-field",
@@ -276,6 +274,23 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn preview_notice_follows_locale_without_translating_data() {
+        let failed = preview_line("line-regex", "(", "1:reading", "42").unwrap_err();
+        assert_eq!(failed, Notice::InvalidRule);
+        assert_eq!(failed.label(Language::English), "Invalid parsing rule");
+        assert_eq!(failed.label(Language::SimplifiedChinese), "解析规则无效");
+        assert_eq!(Notice::Submitted.label(Language::English), "Send submitted");
+        assert_eq!(
+            Notice::Submitted.label(Language::SimplifiedChinese),
+            "已提交发送"
+        );
+        let packet = preview_line("plain-text", "", "", "串口 · COM6").unwrap();
+        for lang in [Language::English, Language::SimplifiedChinese] {
+            assert_eq!(preview_lines(&packet, lang), ["text = 串口 · COM6"]);
+        }
+    }
+
     #[test]
     fn pointer_and_channel_are_applied() {
         let snap = preview_line(

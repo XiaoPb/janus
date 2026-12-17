@@ -61,6 +61,9 @@ impl JanusApp {
     ) -> usize {
         use gpui_kit::{MouseMoveEvent, PlatformInput};
         let (tab, start) = app.update(cx, |app, cx| {
+            if index == 0 && app.is_mock() {
+                hardware::smoke_device_wave_locale(window, cx);
+            }
             app.goto(crate::Route::Plot);
             let ids = app.plot_workspace.smoke_documents();
             let tab = ids[index];

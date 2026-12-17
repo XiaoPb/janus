@@ -137,11 +137,20 @@ impl Lease {
 pub(super) struct Tab {
     id: u64,
     lease: Lease,
-    title: String,
+    caption: Option<TargetCaption>,
     queries: commands::Queries,
     capture: Capture,
     simple: Option<simple::Draft>,
 }
+impl Tab {
+    pub(super) fn title(&self, language: Language) -> String {
+        self.caption.as_ref().map_or_else(
+            || protocol_display_name(self.lease.binding.protocol, language).to_owned(),
+            |caption| caption.render(language),
+        )
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Desk {
     next: u64,
@@ -150,6 +159,15 @@ pub(super) struct Desk {
     tabs: Vec<Tab>,
 }
 impl Desk {
+    fn navigation(&self, language: Language) -> Tabs {
+        Tabs::from_items(
+            self.tabs
+                .iter()
+                .map(|tab| (tab.id, tab.title(language)))
+                .collect(),
+            self.active,
+        )
+    }
     pub(super) fn current(&self) -> Option<&Tab> {
         self.tabs.iter().find(|tab| Some(tab.id) == self.active)
     }
@@ -166,7 +184,7 @@ impl Desk {
             }
         }
     }
-    pub(super) fn open(&mut self, lease: Lease, title: String) {
+    pub(super) fn open(&mut self, lease: Lease, caption: Option<TargetCaption>) {
         self.clear_tickets();
         if let Some(tab) = self.tabs.iter().find(|tab| tab.lease == lease) {
             self.active = Some(tab.id);
@@ -177,7 +195,7 @@ impl Desk {
         self.tabs.push(Tab {
             id: self.next,
             lease,
-            title,
+            caption,
             queries: Default::default(),
             capture: Capture::default(),
             simple: None,
@@ -185,7 +203,7 @@ impl Desk {
     }
     /// An explicit rebind replaces this session's old view, not another device
     /// or route. Its old preview, fields and output cannot cross generations.
-    fn rebound(&mut self, lease: Lease, title: String) {
+    fn rebound(&mut self, lease: Lease, caption: Option<TargetCaption>) {
         self.clear_tickets();
         if let Some(tab) = self
             .tabs
@@ -194,14 +212,14 @@ impl Desk {
         {
             if tab.lease != lease {
                 tab.lease = lease;
-                tab.title = title;
+                tab.caption = caption;
                 tab.queries = Default::default();
                 tab.capture = Capture::default();
                 tab.simple = None;
             }
             self.active = Some(tab.id);
         } else {
-            self.open(lease, title);
+            self.open(lease, caption);
         }
     }
 
@@ -248,7 +266,11 @@ impl ProtocolPanel {
                 && Lease::read(app, binding).is_some()
                 && let Ok(stats) = app.service.protocol_summary(binding)
             {
-                return protocol_status(binding.protocol.name.to_string(), &stats, en);
+                return protocol_status(
+                    protocol_display_name(binding.protocol, app.language).to_owned(),
+                    &stats,
+                    en,
+                );
             }
             return if en {
                 format!("Bound devices · {n}")
@@ -270,7 +292,13 @@ impl ProtocolPanel {
                 .unwrap_or(if en { "Bound" } else { "已绑定" })
         };
         let b = tab.lease.binding;
-        let mut label = format!("{} · {} · {state}", tab.title, b.protocol.name);
+        let title = tab.title(app.language);
+        let protocol = protocol_display_name(b.protocol, app.language);
+        let mut label = if tab.caption.is_some() {
+            format!("{title} · {protocol} · {state}")
+        } else {
+            format!("{protocol} · {state}")
+        };
         if let Some(failure) = tab.capture.feedback {
             label.push_str(" · CSV · ");
             label.push_str(failure.label(app.language));
@@ -283,15 +311,8 @@ impl ProtocolPanel {
         }
         label
     }
-    pub(crate) fn protocol_tabs(&self) -> Tabs {
-        let desk = &self.live.desk;
-        Tabs::from_items(
-            desk.tabs
-                .iter()
-                .map(|tab| (tab.id, tab.title.clone()))
-                .collect(),
-            desk.active,
-        )
+    pub(crate) fn protocol_tabs(&self, language: Language) -> Tabs {
+        self.live.desk.navigation(language)
     }
     pub(crate) fn scoped_protocol(&mut self, id: Option<u64>) -> Option<u64> {
         std::mem::replace(&mut self.live.desk.active, id)
@@ -319,7 +340,7 @@ impl JanusApp {
         assert!(self.is_workspace_fixture(binding.device_id));
         let lease = Lease::read(self, binding).expect("bound local fixture");
         let desk = &mut self.protocol_panel.live.desk;
-        desk.open(lease, binding.protocol.name.to_owned());
+        desk.open(lease, None);
         let tab = desk
             .active
             .and_then(|id| desk.lookup(id))
@@ -337,10 +358,9 @@ pub(super) fn open_after_binding(
     let Some(lease) = Lease::read(app, binding) else {
         return;
     };
-    let title = targets(app)
+    let caption = target_captions(app)
         .into_iter()
-        .find_map(|(b, name)| (b == binding).then_some(name))
-        .unwrap_or_else(|| binding.protocol.name.to_string());
+        .find_map(|(b, caption)| (b == binding).then_some(caption));
     let applied = app
         .protocol_panel
         .live
@@ -354,7 +374,7 @@ pub(super) fn open_after_binding(
         app.devices_ui.recording_name(lease.session),
     );
     let desk = &mut app.protocol_panel.live.desk;
-    desk.rebound(lease, title);
+    desk.rebound(lease, caption);
     if let Some(tab) = desk.active.and_then(|id| desk.lookup(id)) {
         tab.capture = capture;
         commands::initialize(tab, window, cx);
@@ -367,17 +387,20 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
     let mut card = panel(t)
         .gap(px(space::SM))
         .child(heading(w("已绑定设备", "Bound devices")));
-    let names = targets(app);
+    let names = target_captions(app);
     for b in app.service.protocol_bindings() {
         let Some(lease) = Lease::read(app, b) else {
             continue;
         };
-        let name = names
+        let caption = names
             .iter()
             .find(|(k, _)| *k == b)
-            .map(|(_, name)| name.clone())
-            .unwrap_or_else(|| b.protocol.name.to_string());
-        let display = name.clone();
+            .map(|(_, caption)| caption.clone());
+        let protocol = protocol_display_name(b.protocol, app.language);
+        let name = caption.as_ref().map_or_else(
+            || protocol.to_owned(),
+            |caption| caption.render(app.language),
+        );
         let id = b.device_id;
         let csv = app.service.protocol_csv_status(b);
         let blocked = csv.as_ref().is_some_and(|s| !s.finished);
@@ -408,7 +431,7 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
                                 app.protocol_panel
                                     .live
                                     .desk
-                                    .open(lease.clone(), display.clone());
+                                    .open(lease.clone(), caption.clone());
                                 let applied =
                                     app.protocol_panel.live.applied.get(&b.device_id).cloned();
                                 let desk = &mut app.protocol_panel.live.desk;
@@ -424,7 +447,7 @@ pub(super) fn list(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>) -> Div
                         },
                     )),
             )
-            .child(hint(b.protocol.name.to_string(), t))
+            .child(hint(protocol, t))
             .child(div().flex_1())
             .child(
                 regular_button(Button::new(format!("locate-bound-{id}")))
@@ -988,6 +1011,72 @@ mod tests {
         assert!(capture_root("Documents/Next", None, None).is_none());
     }
     #[test]
+    fn protocol_tab_caption_follows_locale_without_rebinding() {
+        let descriptor = janus_services::AppService::default().protocol_catalog()[0];
+        let lease = Lease {
+            binding: StreamBinding {
+                device_id: 6,
+                transport: janus_services::TransportType::Serial,
+                generation: 1,
+                protocol: descriptor,
+            },
+            session: SessionKey {
+                session_id: 6,
+                epoch: 12,
+            },
+            route: "serial/rx".into(),
+        };
+        let mut desk = Desk::default();
+        desk.open(
+            lease.clone(),
+            Some(TargetCaption::new(Route::Uart, "COM6".into())),
+        );
+        let id = desk.active.unwrap();
+        for (language, caption) in [
+            (Language::SimplifiedChinese, "串口 · COM6"),
+            (Language::English, "Serial · COM6"),
+            (Language::SimplifiedChinese, "串口 · COM6"),
+        ] {
+            let tabs = desk.navigation(language);
+            assert_eq!(tabs.items, [(id, caption.into())]);
+            assert_eq!(tabs.selected, Some(id));
+            assert_eq!(desk.current().unwrap().lease, lease);
+        }
+    }
+
+    #[test]
+    fn only_protocol_presentation_is_localized() {
+        let service = janus_services::AppService::default();
+        let descriptor = service
+            .protocol_catalog()
+            .iter()
+            .find(|d| d.id == "line-regex")
+            .copied()
+            .unwrap();
+        assert_eq!(
+            protocol_display_name(descriptor, Language::English),
+            "Regular expression"
+        );
+        assert_eq!(
+            protocol_display_name(descriptor, Language::SimplifiedChinese),
+            "正则表达式"
+        );
+        assert_eq!(descriptor.name, "Regex lines");
+
+        let endpoint = "串口 · 用户设备";
+        let caption = TargetCaption::new(Route::Uart, endpoint.into());
+        assert_eq!(caption.endpoint(), endpoint);
+        assert_eq!(
+            caption.render(Language::English),
+            format!("Serial · {endpoint}")
+        );
+        assert_eq!(
+            caption.render(Language::SimplifiedChinese),
+            format!("串口 · {endpoint}")
+        );
+    }
+
+    #[test]
     fn successful_rebind_updates_one_tab_without_inheriting_device_drafts() {
         let mut desk = Desk::default();
         let service = janus_services::AppService::default();
@@ -1004,15 +1093,24 @@ mod tests {
             },
             route: "serial/rx".into(),
         };
-        desk.rebound(lease.clone(), "COM1".into());
+        desk.rebound(
+            lease.clone(),
+            Some(TargetCaption::new(Route::Uart, "COM1".into())),
+        );
         let first = desk.active.unwrap();
         desk.tabs[0].capture.functions.insert(4);
-        desk.rebound(lease.clone(), "COM1".into());
+        desk.rebound(
+            lease.clone(),
+            Some(TargetCaption::new(Route::Uart, "COM1".into())),
+        );
         assert_eq!(desk.active, Some(first));
         assert!(desk.current().unwrap().capture.functions.contains(&4));
         lease.binding.generation += 1;
         lease.binding.protocol = service.protocol_catalog()[1];
-        desk.rebound(lease.clone(), "COM1".into());
+        desk.rebound(
+            lease.clone(),
+            Some(TargetCaption::new(Route::Uart, "COM1".into())),
+        );
         assert_eq!(desk.tabs.len(), 1);
         assert_eq!(desk.active, Some(first));
         assert_eq!(desk.current().unwrap().lease, lease);
@@ -1020,7 +1118,7 @@ mod tests {
 
         let mut other = lease;
         other.session.epoch += 1;
-        desk.rebound(other, "COM1".into());
+        desk.rebound(other, Some(TargetCaption::new(Route::Uart, "COM1".into())));
         assert_eq!(desk.tabs.len(), 2);
         assert_ne!(desk.active, Some(first));
     }
@@ -1042,24 +1140,30 @@ mod tests {
             },
             route: "a".into(),
         };
-        d.open(l.clone(), "same".into());
-        d.open(l.clone(), "renamed".into());
+        d.open(
+            l.clone(),
+            Some(TargetCaption::new(Route::Uart, "same".into())),
+        );
+        d.open(
+            l.clone(),
+            Some(TargetCaption::new(Route::Uart, "renamed".into())),
+        );
         assert_eq!(d.tabs.len(), 1);
         let mut next = l.clone();
         next.session.epoch += 1;
-        d.open(next, "same".into());
+        d.open(next, Some(TargetCaption::new(Route::Uart, "same".into())));
         let mut next = l.clone();
         next.binding.generation += 1;
-        d.open(next, "same".into());
+        d.open(next, Some(TargetCaption::new(Route::Uart, "same".into())));
         let mut next = l.clone();
         next.route = "b".into();
-        d.open(next, "same".into());
+        d.open(next, Some(TargetCaption::new(Route::Uart, "same".into())));
         assert_eq!(d.tabs.len(), 4);
         d.close(2);
         assert_eq!(d.active, Some(4));
         d.close(4);
         assert!(d.current().is_none());
-        d.open(l, "same".into());
+        d.open(l, Some(TargetCaption::new(Route::Uart, "same".into())));
         assert_eq!(d.active, Some(1));
     }
 }

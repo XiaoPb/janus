@@ -3,8 +3,8 @@ use super::parity::{heading, hint, panel, row, stack};
 use super::*;
 use crate::{Route, pages::choice::select};
 use janus_services::{
-    CommandPreview, ProtocolCommand, ProtocolConfig, ProtocolSnapshot, StreamBinding,
-    TransportState,
+    CommandPreview, ProtocolCommand, ProtocolConfig, ProtocolDescriptor, ProtocolSnapshot,
+    StreamBinding, TransportState,
     line_rules::{LineKind, LineRule, LineSource},
     simple_schema::{self, Rule},
 };
@@ -61,19 +61,55 @@ fn bind_simple(
     }
     .map_err(|err| err.to_string())
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Notice {
+    SampleSize,
+    HexBytes,
+    InvalidRule,
+    Decode,
+    Apply,
+    CommandSize,
+    Encode,
+    Send,
+    Submitted,
+}
+
+impl Notice {
+    fn label(self, language: Language) -> &'static str {
+        let (zh, en) = match self {
+            Self::SampleSize => ("1–4096 B", "1–4096 B"),
+            Self::HexBytes => (
+                "请输入完整的十六进制字节",
+                "Enter complete hexadecimal bytes",
+            ),
+            Self::InvalidRule => ("解析规则无效", "Invalid parsing rule"),
+            Self::Decode => ("试解失败", "Decode failed"),
+            Self::Apply => (
+                "无法应用规则，请检查配置和连接",
+                "Cannot apply the rule; check settings and connection",
+            ),
+            Self::CommandSize => ("4096 B", "4096 B"),
+            Self::Encode => ("无法编码，请检查命令", "Cannot encode; check the command"),
+            Self::Send => ("发送失败，请检查连接", "Send failed; check the connection"),
+            Self::Submitted => ("已提交发送", "Send submitted"),
+        };
+        wf(language, zh, en)
+    }
+}
+
 fn preview_line(
     id: &str,
     pattern: &str,
     mapping: &str,
     sample: &str,
-) -> Result<ProtocolSnapshot, String> {
+) -> Result<ProtocolSnapshot, Notice> {
     if sample.is_empty() || sample.len() > MAX_PREVIEW_TEXT {
-        return Err("1–4096 B".into());
+        return Err(Notice::SampleSize);
     }
+    let config = || config(id, pattern, mapping).map_err(|_| Notice::InvalidRule);
     if matches!(id, "justfloat" | "wave-binary") {
-        let bytes = decode_hex(sample).map_err(|e| e.to_string())?;
-        return janus_services::preview_protocol(config(id, pattern, mapping)?, &bytes)
-            .map_err(|err| err.to_string());
+        let bytes = decode_hex(sample).map_err(|_| Notice::HexBytes)?;
+        return janus_services::preview_protocol(config()?, &bytes).map_err(|_| Notice::Decode);
     }
     let mut bytes = if id == "json-lines" {
         sample.as_bytes().to_vec()
@@ -85,15 +121,13 @@ fn preview_line(
     }
     if id == "json-lines" {
         let Rule::Json { pointer, channel } =
-            simple_schema::parse(id, pattern, mapping).map_err(|err| err.to_string())?
+            simple_schema::parse(id, pattern, mapping).map_err(|_| Notice::InvalidRule)?
         else {
-            return Err("Invalid JSON mapping".into());
+            return Err(Notice::InvalidRule);
         };
-        janus_services::preview_json_lines(&pointer, &channel, &bytes)
-            .map_err(|err| err.to_string())
+        janus_services::preview_json_lines(&pointer, &channel, &bytes).map_err(|_| Notice::Decode)
     } else {
-        janus_services::preview_protocol(config(id, pattern, mapping)?, &bytes)
-            .map_err(|err| err.to_string())
+        janus_services::preview_protocol(config()?, &bytes).map_err(|_| Notice::Decode)
     }
 }
 fn config(id: &str, pattern: &str, mapping: &str) -> Result<ProtocolConfig, String> {
@@ -153,8 +187,8 @@ pub(super) struct Editor {
     preview: Option<CommandPreview>,
     field: Option<(String, String)>,
     feedback: Option<String>,
-    result: Vec<String>,
-    message: Option<String>,
+    result: Option<Result<Vec<String>, Notice>>,
+    message: Option<Notice>,
     applied: std::collections::HashMap<u64, (StreamBinding, String, String)>,
 }
 impl Editor {
@@ -190,7 +224,7 @@ impl Editor {
             preview: None,
             field: None,
             feedback: None,
-            result: vec![],
+            result: None,
             message: None,
             applied: Default::default(),
         }
@@ -199,7 +233,7 @@ impl Editor {
         self.revision = self.revision.wrapping_add(1);
         self.preview = None;
         self.feedback = None;
-        self.result.clear();
+        self.result = None;
         self.message = None;
     }
     fn draft(&self, cx: &Context<JanusApp>) -> Result<ProtocolConfig, String> {
@@ -233,14 +267,15 @@ impl Editor {
             field.update(cx, |f, cx| f.set_value(value, w, cx));
         }
     }
-    fn decode(&self, cx: &Context<JanusApp>, lang: Language) -> Result<Vec<String>, String> {
+    fn decode(&self, cx: &Context<JanusApp>, lang: Language) -> Result<Vec<String>, Notice> {
         let input = self.sample.read(cx).value();
         if input.is_empty() || input.len() > MAX_PREVIEW_TEXT {
-            return Err("1–4096 B".into());
+            return Err(Notice::SampleSize);
         }
         let snap = if binary(self.id) {
-            let data = decode_hex(&input).map_err(|e| e.to_string())?;
-            janus_services::preview_protocol(self.draft(cx)?, &data).map_err(|e| e.to_string())?
+            let data = decode_hex(&input).map_err(|_| Notice::HexBytes)?;
+            let draft = self.draft(cx).map_err(|_| Notice::InvalidRule)?;
+            janus_services::preview_protocol(draft, &data).map_err(|_| Notice::Decode)?
         } else {
             preview_line(
                 self.id,
@@ -251,11 +286,11 @@ impl Editor {
         };
         Ok(preview_lines(&snap, lang))
     }
-    fn command(&self, cx: &Context<JanusApp>) -> Result<ProtocolCommand, String> {
+    fn command(&self, cx: &Context<JanusApp>) -> Result<ProtocolCommand, Notice> {
         let key = self.command.read(cx).value().to_string();
         let params = self.params.read(cx).value();
         if key.len() > MAX_PREVIEW_TEXT || params.len() > MAX_PREVIEW_TEXT {
-            return Err("4096 B".into());
+            return Err(Notice::CommandSize);
         }
         Ok(match self.id {
             "gh-uprotocol" => ProtocolCommand::Version,
@@ -264,7 +299,7 @@ impl Editor {
                 params: if params.trim().is_empty() {
                     vec![]
                 } else {
-                    decode_hex(&params).map_err(|e| e.to_string())?
+                    decode_hex(&params).map_err(|_| Notice::HexBytes)?
                 },
             },
             _ => ProtocolCommand::Line(key),
@@ -456,7 +491,29 @@ impl BindingRequest<'_> {
         }
     }
 }
-pub(crate) fn targets(app: &JanusApp) -> Vec<(StreamBinding, String)> {
+/// Stable device text and an untranslated UI transport kind. Never parse or
+/// rewrite device names: they may legitimately start with a transport label.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TargetCaption {
+    route: Route,
+    name: String,
+}
+
+impl TargetCaption {
+    pub(crate) fn new(route: Route, name: String) -> Self {
+        Self { route, name }
+    }
+
+    pub(crate) fn endpoint(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn render(&self, language: Language) -> String {
+        format!("{} · {}", self.route.title(language), self.endpoint())
+    }
+}
+
+pub(crate) fn target_captions(app: &JanusApp) -> Vec<(StreamBinding, TargetCaption)> {
     let mut out = vec![];
     for route in [Route::Uart, Route::Ble, Route::Tcp] {
         let tabs = if route == Route::Uart {
@@ -471,13 +528,20 @@ pub(crate) fn targets(app: &JanusApp) -> Vec<(StreamBinding, String)> {
             if let Ok(b) = app.service.stream_binding(id)
                 && app.binding_open(b)
             {
-                out.push((b, format!("{} · {label}", route.title(app.language))));
+                out.push((b, TargetCaption::new(route, label)));
             }
         }
     }
     out.sort_by_key(|(b, _)| b.device_id);
     out
 }
+pub(crate) fn targets(app: &JanusApp) -> Vec<(StreamBinding, String)> {
+    target_captions(app)
+        .into_iter()
+        .map(|(binding, caption)| (binding, caption.render(app.language)))
+        .collect()
+}
+
 fn labeled(label: &'static str, control: impl gpui_kit::IntoElement, t: Tokens) -> Div {
     stack()
         .flex_1()
@@ -487,27 +551,45 @@ fn labeled(label: &'static str, control: impl gpui_kit::IntoElement, t: Tokens) 
         .child(control)
 }
 
+pub(crate) fn protocol_display_name(
+    descriptor: ProtocolDescriptor,
+    language: Language,
+) -> &'static str {
+    if let Some(form) =
+        simple_schema::builtin(descriptor.id).filter(|form| form.version == descriptor.version)
+    {
+        return wf(language, &form.title, &form.title_en);
+    }
+    match descriptor.id {
+        "gh-uprotocol" => "GH µProtocol",
+        "gh-rpc" => "GH RPC",
+        "rpc" => "RPC",
+        _ => descriptor.name,
+    }
+}
+
 fn protocol_choices(app: &JanusApp) -> Vec<(&'static str, &'static str)> {
-    let w = |zh, en| wf(app.language, zh, en);
     [
-        ("plain-text", w("纯文本", "Plain text")),
-        ("line-delimited", w("分隔符", "Delimited")),
-        ("line-regex", w("正则表达式", "Regular expression")),
-        ("json-lines", "JSON Lines"),
-        ("wave-text", w("波形文本", "Wave Text")),
-        ("wave-regex", w("波形正则", "Wave Regex")),
-        ("justfloat", "JustFloat"),
-        ("wave-binary", w("二进制波形", "Wave Binary")),
-        ("gh-uprotocol", "GH µProtocol"),
-        ("gh-rpc", "GH RPC"),
-        ("rpc", "RPC"),
+        "plain-text",
+        "line-delimited",
+        "line-regex",
+        "json-lines",
+        "wave-text",
+        "wave-regex",
+        "justfloat",
+        "wave-binary",
+        "gh-uprotocol",
+        "gh-rpc",
+        "rpc",
     ]
     .into_iter()
-    .filter(|(id, _)| {
-        app.service
+    .filter_map(|id| {
+        let descriptor = app
+            .service
             .protocol_catalog()
             .iter()
-            .any(|d| d.id == *id && d.version == 1)
+            .find(|d| d.id == id && d.version == 1)?;
+        Some((id, protocol_display_name(*descriptor, app.language)))
     })
     .collect()
 }
@@ -763,15 +845,13 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
                         cx,
                         move |app, _, _, cx| {
                             let e = &mut app.protocol_panel.live;
-                            e.result = e.decode(cx, lang).unwrap_or_else(|err| vec![err]);
+                            e.result = Some(e.decode(cx, lang));
                             cx.notify();
                         },
                     )),
             ),
     );
-    for line in &e.result {
-        preview = preview.child(plain(line.clone()));
-    }
+    preview = render_preview(preview, e.result.as_ref(), lang);
     root = root.child(preview);
     if let Some(b) = active
         && b.protocol.id == e.id
@@ -821,7 +901,7 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
                                 match e.command(cx).and_then(|cmd| {
                                     app.service
                                         .preview_command(b, cmd)
-                                        .map_err(|err| err.to_string())
+                                        .map_err(|_| Notice::Encode)
                                 }) {
                                     Ok(preview) => e.preview = Some(preview),
                                     Err(err) => e.message = Some(err),
@@ -849,12 +929,10 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
                                         let preview = app
                                             .service
                                             .preview_command(b, cmd)
-                                            .map_err(|err| err.to_string())?;
-                                        app.service
-                                            .send_command(preview)
-                                            .map_err(|err| err.to_string())
+                                            .map_err(|_| Notice::Encode)?;
+                                        app.service.send_command(preview).map_err(|_| Notice::Send)
                                     }) {
-                                        Ok(_) => wf(lang, "已提交发送", "Send submitted").into(),
+                                        Ok(_) => Notice::Submitted,
                                         Err(err) => err,
                                     },
                                 );
@@ -874,12 +952,29 @@ pub(crate) fn live_library(app: &JanusApp, t: Tokens, cx: &mut Context<JanusApp>
                 ));
             }
         }
-        if let Some(msg) = &e.message {
-            cmd = cmd.child(plain(msg.clone()));
+        if let Some(notice) = e.message {
+            cmd = cmd.child(plain(notice.label(lang)));
         }
         root = root.child(cmd);
     }
     root.child(workspace::list(app, t, cx))
+}
+
+fn render_preview(
+    mut container: Div,
+    result: Option<&Result<Vec<String>, Notice>>,
+    language: Language,
+) -> Div {
+    match result {
+        Some(Ok(lines)) => {
+            for line in lines {
+                container = container.child(plain(line.clone()));
+            }
+        }
+        Some(Err(notice)) => container = container.child(plain(notice.label(language))),
+        None => {}
+    }
+    container
 }
 
 fn route_fields(s: &ProtocolSnapshot) -> Vec<(String, String)> {
@@ -947,7 +1042,7 @@ impl JanusApp {
         } else if *step == 3 {
             assert_eq!(b.protocol.id, "line-delimited");
             let e = &mut self.protocol_panel.live;
-            e.result = e.decode(cx, self.language).expect("preview");
+            e.result = Some(Ok(e.decode(cx, self.language).expect("preview")));
             let cmd = self
                 .service
                 .preview_command(b, ProtocolCommand::Line("1,2".into()))

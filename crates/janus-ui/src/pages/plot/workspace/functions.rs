@@ -1,4 +1,5 @@
 //! Typed µProtocol sources. Identity never depends on user-visible labels.
+use super::hardware::{PlotCaption, capture_device_caption};
 use super::*;
 use gpui_kit::base::Disableable;
 use janus_services::{GH_DEFAULT_FPS, GH_FRAME_ID, GhBatch, GhGroup, StreamBinding};
@@ -25,7 +26,7 @@ pub(super) fn title(g: &GhGroup, en: bool) -> String {
 }
 
 pub(super) struct FunctionTab {
-    device_name: String,
+    device: Option<PlotCaption>,
     group: GhGroup,
     pub(super) doc: Document,
     cursor: u64,
@@ -162,7 +163,7 @@ impl FunctionTab {
         defaults.apply(&mut doc);
         doc.latest();
         Some(Self {
-            device_name: String::new(),
+            device: None,
             group: g,
             doc,
             cursor,
@@ -196,10 +197,10 @@ impl FunctionTab {
     }
     pub(super) fn title(&self, en: bool) -> String {
         let name = title(&self.group, en);
-        if self.device_name.is_empty() {
-            name
+        if let Some(device) = &self.device {
+            format!("{name} · {}", device.render(en))
         } else {
-            format!("{name} · {}", self.device_name)
+            name
         }
     }
     pub(super) fn description(&self, en: bool) -> String {
@@ -247,7 +248,7 @@ impl FunctionTab {
         if !format_matches(&self.group, &g) {
             if let Some(mut replacement) = Self::create(g, b, defaults) {
                 replacement.set_fps(&self.fps().to_string());
-                replacement.device_name.clone_from(&self.device_name);
+                replacement.device.clone_from(&self.device);
                 replacement.doc.saving = self.doc.saving;
                 *self = replacement;
             } else {
@@ -300,11 +301,76 @@ impl PlotWorkspace {
         Some(id)
     }
 }
+pub(super) fn smoke_gh_device_caption(plot: &mut PlotWorkspace) {
+    use crate::pages::protocols::TargetCaption;
+    use janus_services::{ProtocolDescriptor, SessionKey, TransportType};
+
+    let group = GhGroup {
+        binding: StreamBinding {
+            device_id: 6,
+            generation: 1,
+            transport: TransportType::Serial,
+            protocol: ProtocolDescriptor {
+                id: "gh-uprotocol",
+                name: "GH µProtocol",
+                version: 1,
+                max_frame_bytes: 238,
+            },
+        },
+        session: SessionKey {
+            session_id: 6,
+            epoch: 1,
+        },
+        route: "serial".into(),
+        function_id: 15,
+        name: None,
+        revision: 1,
+        channel_mask: 1,
+        fields: vec!["f15.raw[0]".into()],
+        agc_fields: vec![],
+        cursor: 0,
+    };
+    let mut doc = Document::build(empty(&group));
+    doc.uart = true;
+    doc.stale = true;
+    let id = plot.csv.next;
+    plot.csv.next += 1;
+    plot.functions.insert(
+        id,
+        FunctionTab {
+            device: Some(PlotCaption::Device(TargetCaption::new(
+                crate::Route::Uart,
+                "串口诊断仪".into(),
+            ))),
+            group,
+            doc,
+            cursor: 0,
+            received: 0,
+            #[cfg(debug_assertions)]
+            first: None,
+        },
+    );
+    plot.select_tab(id);
+    for (en, title, end) in [
+        (false, "功能 15 · 串口 · 串口诊断仪", "已冻结"),
+        (true, "Function 15 · Serial · 串口诊断仪", "Frozen"),
+        (false, "功能 15 · 串口 · 串口诊断仪", "已冻结"),
+    ] {
+        assert_eq!(plot.tab_title(id, en), title);
+        assert!(plot.all_tabs(en).contains(&(id as u64, title.into())));
+        let doc = plot.current().unwrap();
+        assert_eq!(plot.toolbar_identity(doc, en).as_deref(), Some(title));
+        let status = plot.tab_status(en);
+        assert!(status.starts_with(title) && status.ends_with(end));
+        assert_eq!(plot.active_tab(), id);
+    }
+}
+
 impl JanusApp {
     pub(super) fn attach_wave_function(
         &mut self,
         g: GhGroup,
-        device: &str,
+        device: Option<PlotCaption>,
         reuse: Option<usize>,
     ) -> Option<usize> {
         let order = self.service.gh_plot_source_order(&g).ok()?;
@@ -325,7 +391,9 @@ impl JanusApp {
             }
         };
         let tab = w.functions.get_mut(&id)?;
-        tab.device_name = device.into();
+        if device.is_some() {
+            tab.device = device;
+        }
         tab.doc.source_order = order;
         Some(id)
     }
@@ -349,13 +417,10 @@ impl JanusApp {
         if !self.binding_open(b) || groups.iter().any(|g| g.binding != b) {
             return;
         }
-        let device_name = crate::pages::protocols::targets(self)
-            .into_iter()
-            .find_map(|(binding, name)| (binding == b).then_some(name))
-            .unwrap_or_default();
+        let device = capture_device_caption(self, b).map(PlotCaption::Device);
         let mut focus = None;
         for g in groups {
-            let id = self.attach_wave_function(g, &device_name, None);
+            let id = self.attach_wave_function(g, device.clone(), None);
             focus = focus.or(id);
         }
         if let Some(id) = focus {

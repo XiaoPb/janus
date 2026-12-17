@@ -372,7 +372,7 @@ impl JanusApp {
     fn unfiltered_protocol_tab(&self, tab: Option<u64>) -> Option<u64> {
         tab.filter(|id| {
             self.protocol_panel
-                .protocol_tabs()
+                .protocol_tabs(self.language)
                 .items
                 .iter()
                 .any(|(candidate, _)| candidate == id)
@@ -961,7 +961,10 @@ pub(super) async fn smoke_protocol(
                 app.update(cx, |app, cx| {
                     app.with_session_window(window, cx, |app, _, _| {
                         assert_eq!(app.route, Route::Protocols);
-                        assert_eq!(app.protocol_panel.protocol_tabs().selected, Some(tab.1));
+                        assert_eq!(
+                            app.protocol_panel.protocol_tabs(app.language).selected,
+                            Some(tab.1)
+                        );
                         assert!(app.binding_open(binding));
                     });
                 });

@@ -401,6 +401,14 @@ fn chart_x(bounds: Bounds<Pixels>, position: Pixels, range: (i64, i64)) -> Optio
 
 const LIVE_TAB: usize = 2;
 
+fn plot_language(en: bool) -> janus_services::Language {
+    if en {
+        janus_services::Language::English
+    } else {
+        janus_services::Language::SimplifiedChinese
+    }
+}
+
 fn stream_tab(doc: &Document, en: bool) -> (u64, String) {
     let name = match (doc.stale, en) {
         (true, true) => "Frozen · Mock",
@@ -736,11 +744,14 @@ impl PlotWorkspace {
         if let Some(tab) = self.functions.get(&self.pane.active) {
             return Some(tab.title(en));
         }
+        if let Some(wave) = self.device_waves.get(&self.pane.active) {
+            return Some(wave.caption.render(en));
+        }
         if let Some((name, _)) = self.csv.documents.get(&self.pane.active) {
             return csv_display_name(name).map(str::to_owned);
         }
         if let Some(binding) = &self.uart {
-            return Some(format!("{} · {}", binding.name, binding.port));
+            return Some(format!("{} · {}", binding.name, binding.port_label(en)));
         }
         doc.source.as_ref().map(|_| live_source_name(doc, en))
     }
@@ -779,6 +790,8 @@ impl PlotWorkspace {
         };
         let title = if let Some(f) = self.functions.get(&self.pane.active) {
             f.description(en)
+        } else if let Some(wave) = self.device_waves.get(&self.pane.active) {
+            wave.caption.render(en)
         } else if let Some((name, _)) = self.csv.documents.get(&self.pane.active) {
             name.clone()
         } else if let Some(u) = &self.uart {
@@ -788,7 +801,12 @@ impl PlotWorkspace {
                 .first()
                 .and_then(|values| values.last().copied().flatten())
                 .map(concise);
-            let mut title = format!("{} · {} · {}", u.port, u.protocol_label(en), u.name);
+            let mut title = format!(
+                "{} · {} · {}",
+                u.port_label(en),
+                u.protocol_label(en),
+                u.name
+            );
             title.push_str(&u.sample_counts(doc, en));
             if let Some(value) = latest {
                 title.push_str(&format!(
@@ -836,15 +854,11 @@ impl PlotWorkspace {
         let mut items: Vec<_> = self
             .csv
             .documents
-            .iter()
-            .map(|(id, (name, _))| (*id as u64, name.clone()))
+            .keys()
+            .map(|&id| (id as u64, self.tab_title(id, en)))
             .collect();
-        if let Some(doc) = &self.live {
-            if let Some(u) = &self.uart {
-                items.push((LIVE_TAB as u64, format!("{} · {}", u.port, u.name)));
-            } else {
-                items.push(stream_tab(doc, en));
-            }
+        if self.live.is_some() {
+            items.push((LIVE_TAB as u64, self.tab_title(LIVE_TAB, en)));
         }
         items.extend(
             self.functions
@@ -862,6 +876,9 @@ impl PlotWorkspace {
             }
             .into();
         }
+        if let Some(wave) = self.device_waves.get(&tab) {
+            return wave.caption.render(en);
+        }
         if let Some((title, _)) = self.csv.documents.get(&tab) {
             return title.clone();
         }
@@ -870,7 +887,7 @@ impl PlotWorkspace {
         }
         if tab == LIVE_TAB {
             if let Some(uart) = &self.uart {
-                return format!("{} · {}", uart.port, uart.name);
+                return format!("{} · {}", uart.port_label(en), uart.name);
             }
             if let Some(doc) = &self.live {
                 return stream_tab(doc, en).1;
@@ -988,11 +1005,12 @@ impl PlotWorkspace {
                     binding,
                     key: service.session_key(binding.device_id)?,
                 };
-                let (name, doc) = self.csv.documents.get(&tab)?;
+                let (_, doc) = self.csv.documents.get(&tab)?;
                 if mcp_view::current_binding(service, target)
                     && mcp_view::summary(doc, target).is_some()
                 {
-                    Some((target, name.clone()))
+                    let en = service.settings().language() == janus_services::Language::English;
+                    Some((target, wave.caption.render(en)))
                 } else {
                     None
                 }

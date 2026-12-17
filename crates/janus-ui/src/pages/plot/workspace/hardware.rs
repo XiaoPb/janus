@@ -1,9 +1,50 @@
 //! Real PlainText channels enter the same document renderer as offline traces.
 //! A UART sample has its own clock, so never splice unrelated fields into one row.
 use super::*;
-use crate::{DeviceView, pages::plot::ChannelSeries, state::navigation::Tabs};
+use crate::{
+    DeviceView,
+    pages::{
+        plot::ChannelSeries,
+        protocols::{TargetCaption, protocol_display_name, target_captions},
+    },
+    state::navigation::Tabs,
+};
 
-use janus_services::{ProtocolSnapshot, StreamBinding};
+use janus_services::{ProtocolDescriptor, ProtocolSnapshot, StreamBinding};
+
+#[derive(Clone)]
+pub(super) enum PlotCaption {
+    Device(TargetCaption),
+    Protocol(ProtocolDescriptor),
+}
+
+impl PlotCaption {
+    fn endpoint(&self) -> &str {
+        match self {
+            Self::Device(caption) => caption.endpoint(),
+            Self::Protocol(protocol) => protocol.name,
+        }
+    }
+
+    pub(super) fn render(&self, en: bool) -> String {
+        let language = plot_language(en);
+        match self {
+            Self::Device(caption) => caption.render(language),
+            Self::Protocol(protocol) => protocol_display_name(*protocol, language).to_owned(),
+        }
+    }
+}
+
+pub(super) fn capture_device_caption(
+    app: &JanusApp,
+    binding: StreamBinding,
+) -> Option<TargetCaption> {
+    // Capture only the exact authorized binding. A later disconnect/rename can
+    // never retarget an already open or frozen waveform to another device.
+    target_captions(app)
+        .into_iter()
+        .find_map(|(current, caption)| (current == binding).then_some(caption))
+}
 
 struct Feed {
     binding: StreamBinding,
@@ -15,6 +56,7 @@ struct Feed {
 }
 pub(super) struct DeviceWave {
     pub(super) binding: StreamBinding,
+    pub(super) caption: PlotCaption,
     feed: Feed,
 }
 
@@ -145,7 +187,8 @@ pub(super) struct Binding {
     feed: Option<Feed>,
     device: u64,
     generation: u64,
-    pub(super) port: String,
+    port: String,
+    caption: Option<TargetCaption>,
     pub(super) name: String,
     names: Vec<String>,
     pub(super) closed: bool,
@@ -181,9 +224,15 @@ fn snapshot(name: &str, series: &ChannelSeries) -> Dataset {
 }
 
 impl Binding {
+    pub(super) fn port_label(&self, en: bool) -> String {
+        self.caption
+            .as_ref()
+            .map_or_else(|| self.port.clone(), |name| name.render(plot_language(en)))
+    }
+
     pub(super) fn protocol_label(&self, en: bool) -> String {
         let Some(f) = &self.feed else {
-            return "PlainText".into();
+            return if en { "Plain text" } else { "纯文本" }.into();
         };
         let status = if f.stale {
             if en {
@@ -194,7 +243,8 @@ impl Binding {
         } else {
             ""
         };
-        format!("{}{status}", f.binding.protocol.name)
+        let protocol = protocol_display_name(f.binding.protocol, plot_language(en));
+        format!("{protocol}{status}")
     }
     pub(super) fn sample_counts(&self, doc: &Document, en: bool) -> String {
         // Protocol snapshots may contain other fields/routes: count only the
@@ -232,6 +282,142 @@ impl Binding {
     }
 }
 
+// The hidden Windows plot smoke runs this with the real view model and no port.
+pub(super) fn smoke_device_wave_locale(window: &mut Window, cx: &mut Cx<'_>) {
+    use janus_services::TransportType;
+
+    let mut plot = PlotWorkspace::new(window, cx, true);
+    let binding = StreamBinding {
+        device_id: 6,
+        generation: 1,
+        transport: TransportType::Serial,
+        protocol: ProtocolDescriptor {
+            id: "wave-text",
+            version: 1,
+            name: "Wave Text",
+            max_frame_bytes: 4096,
+        },
+    };
+    let endpoint = TargetCaption::new(crate::Route::Uart, "COM6".into());
+    let caption = PlotCaption::Device(endpoint.clone());
+    let name = caption.endpoint().to_owned();
+    let mut feed = Feed {
+        binding,
+        route: String::new(),
+        cursor: 2,
+        series: ChannelSeries::new(0),
+        wave: Default::default(),
+        stale: false,
+    };
+    feed.wave.push(1, vec![("ch0".into(), 10.)]);
+    feed.wave.push(2, vec![("ch0".into(), 40.)]);
+    let id = plot.csv.next;
+    plot.csv.next += 1;
+    let mut doc = wave_document(wave_data(&feed.wave), vec!["ch0".into()]);
+    doc.uart = true;
+    doc.latest();
+    plot.csv.documents.insert(id, (name, doc));
+    plot.device_waves.insert(
+        id,
+        DeviceWave {
+            binding,
+            caption,
+            feed,
+        },
+    );
+    plot.select_tab(id);
+    let original_range = plot.current().unwrap().charts[0].range;
+    let locales = [
+        (false, "串口 · COM6"),
+        (true, "Serial · COM6"),
+        (false, "串口 · COM6"),
+    ];
+    for frozen in [false, true] {
+        plot.current_mut().unwrap().stale = frozen;
+        for (en, expected) in locales {
+            let doc = plot.current().unwrap();
+            assert_eq!(plot.tab_title(id, en), expected, "detached caption");
+            assert_eq!(plot.toolbar_identity(doc, en).as_deref(), Some(expected));
+            assert_eq!(plot.all_tabs(en), vec![(id as u64, expected.into())]);
+            let status = plot.tab_status(en);
+            assert!(status.starts_with(expected));
+            if frozen {
+                assert!(status.ends_with(if en { "Frozen" } else { "已冻结" }));
+            }
+            assert_eq!(plot.active_tab(), id);
+            assert_eq!(plot.device_waves[&id].binding, binding);
+            assert_eq!(doc.data.x, [1, 2]);
+            assert_eq!(doc.data.values[0], [Some(10.), Some(40.)]);
+            assert_eq!(doc.charts.len(), 1);
+            assert_eq!(doc.charts[0].range, original_range);
+        }
+    }
+
+    // The selected-field protocol tab uses the same renderer, but has a
+    // separate legacy Binding and should keep its protocol field as user data.
+    let field = "通道 A";
+    let mut series = ChannelSeries::new(0);
+    series.push(0.1, 33., 2);
+    let doc = Document::build(snapshot(field, &series));
+    plot.uart = Some(Binding {
+        feed: Some(Feed {
+            binding,
+            route: String::new(),
+            cursor: 1,
+            series,
+            wave: Default::default(),
+            stale: false,
+        }),
+        device: binding.device_id,
+        generation: binding.generation,
+        port: endpoint.endpoint().into(),
+        caption: Some(endpoint),
+        name: field.into(),
+        names: vec![],
+        closed: false,
+        seen: 1,
+    });
+    plot.live = Some(doc);
+    plot.select_tab(LIVE_TAB);
+    let identity = plot.search_live_stamp(LIVE_TAB as u64).unwrap();
+    for (en, expected) in locales {
+        let title = format!("{expected} · {field}");
+        assert_eq!(plot.tab_title(LIVE_TAB, en), title);
+        assert!(plot.all_tabs(en).contains(&(LIVE_TAB as u64, title)));
+        assert_eq!(
+            plot.toolbar_identity(plot.current().unwrap(), en).unwrap(),
+            format!("{field} · {expected}")
+        );
+        let status = plot.tab_status(en);
+        assert!(status.starts_with(expected) && status.contains(field));
+        assert_eq!(
+            plot.search_live_stamp(LIVE_TAB as u64),
+            Some(identity.clone())
+        );
+        assert_eq!(plot.active_tab(), LIVE_TAB);
+    }
+
+    let file = "串口 · COM6.csv";
+    let csv = plot
+        .csv
+        .insert(file.into(), Import::sample().parse().unwrap())
+        .unwrap();
+    plot.select_tab(csv);
+    for en in [false, true, false] {
+        assert_eq!(plot.tab_title(csv, en), file);
+        assert_eq!(
+            plot.toolbar_identity(plot.current().unwrap(), en)
+                .as_deref(),
+            Some(file)
+        );
+        assert!(plot.tab_status(en).starts_with(file));
+    }
+    functions::smoke_gh_device_caption(&mut plot);
+    eprintln!(
+        "JANUS_PLOT_LOCALE_OK generic=true frozen=true selected_field=true gh=true raw_names=true"
+    );
+}
+
 impl JanusApp {
     pub(crate) fn open_protocol_plot(
         &mut self,
@@ -259,9 +445,11 @@ impl JanusApp {
         if feed.cached() == 0 {
             return;
         }
+        let caption = capture_device_caption(self, binding);
         let w = &mut self.plot_workspace;
         w.uart = Some(Binding {
             feed: Some(feed),
+            caption,
             device: binding.device_id,
             generation: binding.generation,
             port,
@@ -345,10 +533,9 @@ impl JanusApp {
         let Ok(route) = self.service.protocol_route(binding) else {
             return false;
         };
-        let name = crate::pages::protocols::targets(self)
-            .into_iter()
-            .find_map(|(b, n)| (b == binding).then_some(n))
-            .unwrap_or_else(|| binding.protocol.name.into());
+        let caption = capture_device_caption(self, binding)
+            .map(PlotCaption::Device)
+            .unwrap_or(PlotCaption::Protocol(binding.protocol));
         if binding.protocol.id == "gh-uprotocol" {
             let groups = self.service.gh_groups(binding).unwrap_or_default();
             let mut primary = None;
@@ -356,7 +543,7 @@ impl JanusApp {
                 .into_iter()
                 .filter(|g| group.is_none_or(|want| want.function_id == g.function_id))
             {
-                if let Some(id) = self.attach_wave_function(g, &name, None)
+                if let Some(id) = self.attach_wave_function(g, Some(caption.clone()), None)
                     && (primary.is_none()
                         || self.plot_workspace.dock.reserved(id)
                             && !primary.is_some_and(|selected| {
@@ -408,9 +595,10 @@ impl JanusApp {
             return false;
         };
         w.csv.next = next;
-        w.csv
-            .documents
-            .insert(id, (name, wave_document(data, order)));
+        w.csv.documents.insert(
+            id,
+            (caption.endpoint().to_owned(), wave_document(data, order)),
+        );
         if let Some((_, doc)) = w.csv.documents.get_mut(&id) {
             w.defaults.apply(doc);
             doc.uart = true;
@@ -418,7 +606,14 @@ impl JanusApp {
                 doc.latest();
             }
         }
-        w.device_waves.insert(id, DeviceWave { binding, feed });
+        w.device_waves.insert(
+            id,
+            DeviceWave {
+                binding,
+                caption,
+                feed,
+            },
+        );
         self.detach_plot_beside(id, window, cx);
         true
     }
@@ -439,8 +634,8 @@ impl JanusApp {
                     .ok()
                     .and_then(|groups| groups.into_iter().find(|g| g.cursor > 0));
                 if let Some(g) = found {
-                    let name = self.plot_workspace.csv.documents[&id].0.clone();
-                    if self.attach_wave_function(g, &name, Some(id)) == Some(id) {
+                    let caption = self.plot_workspace.device_waves[&id].caption.clone();
+                    if self.attach_wave_function(g, Some(caption), Some(id)) == Some(id) {
                         self.plot_workspace.device_waves.remove(&id);
                         self.plot_workspace.csv.documents.remove(&id);
                     }
@@ -599,6 +794,7 @@ impl JanusApp {
         {
             w.uart = Some(Binding {
                 feed: None,
+                caption: None,
                 device,
                 generation: view.plot_generation,
                 port: config.port_name.clone(),
@@ -763,6 +959,7 @@ mod tests {
     fn search_live_binding_identity_rejects_a_reused_slot_even_with_equal_title() {
         let binding = |device, generation| Binding {
             feed: None,
+            caption: None,
             device,
             generation,
             port: "COM9".into(),
@@ -930,6 +1127,7 @@ mod tests {
     fn uart_pause_freezes_view_but_resume_reads_latest_in_scope() {
         let mut b = Binding {
             feed: None,
+            caption: None,
             device: 42,
             generation: 0,
             name: "temp".into(),

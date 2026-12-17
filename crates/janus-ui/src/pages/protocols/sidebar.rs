@@ -106,12 +106,7 @@ pub(crate) fn applied_protocol_name(app: &JanusApp, device_id: u64) -> Option<&'
     if b.protocol.id == "raw" || !app.binding_open(b) {
         return None;
     }
-    Some(
-        protocol_choices(app)
-            .into_iter()
-            .find(|(id, _)| *id == b.protocol.id)
-            .map_or(b.protocol.name, |(_, label)| label),
-    )
+    Some(protocol_display_name(b.protocol, app.language))
 }
 
 fn choose(
@@ -422,7 +417,12 @@ impl JanusApp {
         assert_eq!(self.route, route);
         assert_eq!(self.service.session_key(b.device_id), session);
         assert!(self.service.protocol_bindings().contains(&next));
-        assert!(self.protocol_panel.protocol_tabs().selected.is_some());
+        assert!(
+            self.protocol_panel
+                .protocol_tabs(self.language)
+                .selected
+                .is_some()
+        );
         assert_eq!(
             applied_protocol_name(self, b.device_id),
             Some("GH µProtocol")

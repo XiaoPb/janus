@@ -21,7 +21,8 @@ mod parity;
 use parity::View;
 mod live;
 pub(crate) use live::{
-    applied_protocol_name, live_library, protocol_sidebar, targets, waveform_action,
+    TargetCaption, applied_protocol_name, live_library, protocol_display_name, protocol_sidebar,
+    target_captions, waveform_action,
 };
 
 const MAX_PREVIEW_TEXT: usize = 4096;
