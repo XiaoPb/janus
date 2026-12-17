@@ -139,7 +139,7 @@ janus.finish(true, "reply_received")
 cargo build --locked --release -p janus-automation-lua --features worker --bin janus-automation-lua
 ```
 
-保留包自带的签名和配套文件。不要用从不明来源下载的同名程序替换 Worker。
+Windows 本地签名构建可给 `scripts/build-windows-signed.ps1` 加 `-WithLua`；同目录已有 Worker 时脚本会自动重建并签名配套 Worker，避免只升级主程序。保留包自带的签名和配套文件。不要用从不明来源下载的同名程序替换 Worker。
 
 ## 内置脚本
 
