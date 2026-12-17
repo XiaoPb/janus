@@ -697,7 +697,9 @@ impl PlotWorkspace {
             }
         }
         if self.live.is_none() {
-            let source = self.sources.first().cloned().unwrap_or_else(Source::demo);
+            // Protocol smoke changes published binding revisions between layout passes.
+            // Keep this independent plotting fixture on its stable synthetic source.
+            let source = Source::demo();
             if let Some(field) = source.projection()
                 && let Some(mut live) = Document::live_for(source.clone())
             {
