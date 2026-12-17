@@ -40,7 +40,7 @@ Open the UART, BLE, TCP, or MQTT page to connect. To view waveforms without a de
 
 MQTT 3.1.1 and MQTT 5 can explicitly select TCP, TLS, WS, or WSS. MQTT 5 supports Clean Start, session expiry, and advanced subscriptions. It can recover a session within the same process, but not across an app restart.
 
-UART also has a [VT100 screen](../screens/uart/README.md): a fixed 80×24 interactive view. Type directly into the screen to send; switch back to use the traffic log or HEX mode. The desktop uses GPUI Kit 1.0. See [About](../screens/settings/README.md) for the component versions in your build.
+UART also has a [VT100 screen](../screens/uart/README.md): a dark interactive view with a bounded grid sized to the workspace. Type directly into the screen to send; switch back to use the traffic log or HEX mode. The desktop uses GPUI Kit 1.0. See [About](../screens/settings/README.md) for the component versions in your build.
 
 ![Janus waveform workspace](images/waveform.jpg)
 

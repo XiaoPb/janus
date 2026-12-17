@@ -40,7 +40,7 @@ cargo run -p janus-ui --locked
 
 MQTT 3.1.1 和 MQTT 5 均可显式选择 TCP、TLS、WS 或 WSS。MQTT 5 支持 Clean Start、会话过期和高级订阅选项。支持在同一进程内恢复会话，不支持应用重启后接续。
 
-串口另有 [VT100 屏幕](docs/screens/uart/README.md)：在固定 80×24 的屏幕中直接收发；切回后仍可使用原收发记录和 HEX 模式。桌面界面使用 GPUI Kit 1.0，运行中的核心组件版本可在[关于页](docs/screens/settings/README.md)查看。
+串口另有 [VT100 屏幕](docs/screens/uart/README.md)：在按工作区大小调整行列的深色屏幕中直接收发；切回后仍可使用原收发记录和 HEX 模式。桌面界面使用 GPUI Kit 1.0，运行中的核心组件版本可在[关于页](docs/screens/settings/README.md)查看。
 
 ![Janus 绘图工作区](docs/readme/images/waveform.jpg)
 
