@@ -6,7 +6,7 @@ use gpui_kit::{
     component::{checkbox::Checkbox, input::Textarea},
 };
 use janus_automation_lua::{
-    Device, Host, Options, Preview, Report, WORKER_MISMATCH, run, worker_path,
+    Device, Host, Listener, Options, Preview, Report, WORKER_MISMATCH, run, worker_path,
 };
 use janus_services::{SessionKey, automation::ExternalHost, automation_plans::Script};
 use std::sync::{
@@ -547,7 +547,11 @@ struct Live {
     primary: ExternalHost,
     primary_read: bool,
     primary_write: bool,
+    primary_tx: Wire,
+    ble_services: std::collections::BTreeMap<String, serde_json::Value>,
     control: Option<open_ui::HostLink>,
+    listeners: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+
     others: std::collections::BTreeMap<String, (ExtraGrant, ExternalHost)>,
 }
 
@@ -609,6 +613,112 @@ impl Host for Live {
         op: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
+        if op == "serial_configure" {
+            use janus_core::Parity;
+            use janus_services::automation::LuaSerialConfig;
+            if !id.starts_with("provisioned-") {
+                return Err("permission_denied".into());
+            }
+            let fields = params
+                .as_object()
+                .filter(|p| p.len() == 4)
+                .ok_or_else(|| "invalid_argument".to_owned())?;
+            let unsigned = |key| {
+                fields
+                    .get(key)
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| "invalid_argument".to_owned())
+            };
+            let parity = match fields.get("parity").and_then(serde_json::Value::as_str) {
+                Some("none") => Parity::None,
+                Some("odd") => Parity::Odd,
+                Some("even") => Parity::Even,
+                _ => return Err("invalid_argument".into()),
+            };
+            let config = LuaSerialConfig {
+                baud_rate: u32::try_from(unsigned("baud_rate")?).map_err(|_| "invalid_argument")?,
+                data_bits: u8::try_from(unsigned("data_bits")?).map_err(|_| "invalid_argument")?,
+                stop_bits: u8::try_from(unsigned("stop_bits")?).map_err(|_| "invalid_argument")?,
+                parity,
+            };
+            let applied = self
+                .authorized_host(id, false, true)?
+                .configure_serial(config)?;
+            let parity = match applied.parity {
+                Parity::None => "none",
+                Parity::Odd => "odd",
+                Parity::Even => "even",
+            };
+            return Ok(serde_json::json!({
+                "baud_rate":applied.baud_rate,"data_bits":applied.data_bits,"stop_bits":applied.stop_bits,"parity":parity,
+            }));
+        }
+        if op == "ble_services" {
+            self.authorized_host(id, true, false)?;
+            if !params.as_object().is_some_and(|p| p.is_empty()) {
+                return Err("invalid_argument".into());
+            }
+            return self
+                .ble_services
+                .get(id)
+                .cloned()
+                .ok_or_else(|| "unsupported".into());
+        }
+        if op == "ble_write" {
+            let path = params
+                .get("path")
+                .and_then(serde_json::Value::as_object)
+                .filter(|p| p.len() == 2)
+                .ok_or_else(|| "invalid_argument".to_owned())?;
+            let guid = |field| {
+                let value = path
+                    .get(field)
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|value| value.len() == 32 || value.len() == 36)?;
+                let hex = value.replace('-', "");
+                if hex.len() != 32 {
+                    return None;
+                }
+                u128::from_str_radix(&hex, 16).ok()
+            };
+            let requested = Wire::Gatt {
+                service: guid("service_uuid").ok_or_else(|| "invalid_argument".to_owned())?,
+                characteristic: guid("characteristic_uuid")
+                    .ok_or_else(|| "invalid_argument".to_owned())?,
+            };
+            let granted = if id == "current" {
+                &self.primary_tx
+            } else {
+                &self
+                    .others
+                    .get(id)
+                    .ok_or_else(|| "not_found".to_owned())?
+                    .0
+                    .route
+                    .0
+            };
+            if *granted != requested {
+                return Err("permission_denied".into());
+            }
+            let payload = parse_body_hex(params.get("body_hex"))?;
+            let mode = match params.get("mode") {
+                None => None,
+                Some(v) => match v.as_str() {
+                    Some("auto") => None,
+                    Some("with_response") => Some(janus_services::ble::WriteMode::WithResponse),
+                    Some("without_response") => {
+                        Some(janus_services::ble::WriteMode::WithoutResponse)
+                    }
+                    _ => return Err("invalid_argument".into()),
+                },
+            };
+            let host = self.authorized_host(id, false, true)?;
+            let sent = match mode {
+                Some(mode) => host.write_ble(&payload, mode)?,
+                None => host.send(&payload)?,
+            };
+            return Ok(serde_json::Value::from(sent));
+        }
         if op == "mqtt_publish" {
             let opts = params
                 .get("opts")
@@ -640,19 +750,7 @@ impl Host for Live {
                     .as_bool()
                     .ok_or_else(|| "invalid_argument".to_owned())?,
             };
-            let body = params
-                .get("body_hex")
-                .and_then(serde_json::Value::as_str)
-                .filter(|b| {
-                    b.len() <= 131_072
-                        && b.len().is_multiple_of(2)
-                        && b.bytes().all(|b| b.is_ascii_hexdigit())
-                })
-                .ok_or_else(|| "invalid_argument".to_owned())?;
-            let payload: Vec<u8> = (0..body.len())
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&body[i..i + 2], 16).expect("validated hex"))
-                .collect();
+            let payload = parse_body_hex(params.get("body_hex"))?;
             let id = self
                 .authorized_host(id, false, true)?
                 .publish_mqtt(topic, &payload, qos, retain)?;
@@ -689,7 +787,7 @@ impl Host for Live {
         if self.others.len() >= MAX_LUA_DEVICES - 1 {
             return Err("device_limit".into());
         }
-        let (device, grant, host) = self
+        let (device, grant, host, characteristics) = self
             .control
             .as_ref()
             .ok_or_else(|| "permission_denied".to_owned())?
@@ -697,8 +795,59 @@ impl Host for Live {
         if device.id == "current" || self.others.contains_key(&device.id) {
             return Err("device_conflict".into());
         }
+        if let Some(characteristics) = characteristics {
+            self.ble_services.insert(device.id.clone(), characteristics);
+        }
         self.others.insert(device.id.clone(), (grant, host));
         Ok(device)
+    }
+
+    fn listen(&mut self, alias: &str, timeout_ms: u64) -> Result<Listener, String> {
+        let listener = self
+            .control
+            .as_ref()
+            .ok_or_else(|| "permission_denied".to_owned())?
+            .listen(alias, timeout_ms)?;
+        self.listeners
+            .insert(listener.id.clone(), Default::default());
+        Ok(listener)
+    }
+
+    fn accept(&mut self, listener: &str, timeout_ms: u64) -> Result<Device, String> {
+        if self.others.len() >= MAX_LUA_DEVICES - 1 {
+            return Err("device_limit".into());
+        }
+        let ids = self
+            .listeners
+            .get_mut(listener)
+            .ok_or_else(|| "not_found".to_owned())?;
+        let (device, grant, host) = self
+            .control
+            .as_ref()
+            .ok_or_else(|| "permission_denied".to_owned())?
+            .accept(listener, timeout_ms)?;
+        if device.id == "current" || self.others.contains_key(&device.id) {
+            return Err("device_conflict".into());
+        }
+        ids.insert(device.id.clone());
+        self.others.insert(device.id.clone(), (grant, host));
+        Ok(device)
+    }
+
+    fn close_listener(&mut self, id: &str) -> Result<(), String> {
+        if !self.listeners.contains_key(id) {
+            return Err("not_found".into());
+        }
+        self.control
+            .as_ref()
+            .ok_or_else(|| "not_found".to_owned())?
+            .close_listener(id)?;
+        if let Some(peers) = self.listeners.remove(id) {
+            for peer in peers {
+                self.others.remove(&peer);
+            }
+        }
+        Ok(())
     }
 
     fn close_device(&mut self, id: &str) -> Result<(), String> {
@@ -712,6 +861,10 @@ impl Host for Live {
             .close(id);
         if r.is_ok() {
             self.others.remove(id);
+            self.ble_services.remove(id);
+            for peers in self.listeners.values_mut() {
+                peers.remove(id);
+            }
         }
         r
     }
@@ -723,6 +876,41 @@ impl Host for Live {
         self.authorized_host(id, true, false)?.read(max, ms)
     }
 }
+fn ble_catalog(service: &AppService, key: SessionKey) -> serde_json::Value {
+    let mut services = std::collections::BTreeMap::<u128, Vec<serde_json::Value>>::new();
+    for c in service.ble_channels(key) {
+        services.entry(c.path.service).or_default().push(serde_json::json!({
+            "characteristic_uuid": format!("{:032x}",c.path.characteristic),
+            "notify": c.notify,"write": c.write, "write_without_response": c.write_without_response,
+        }));
+    }
+    serde_json::Value::Array(
+        services
+            .into_iter()
+            .map(|(service, characteristics)| {
+                serde_json::json!({
+                    "service_uuid":format!("{service:032x}"),"characteristics":characteristics
+                })
+            })
+            .collect(),
+    )
+}
+
+fn parse_body_hex(value: Option<&serde_json::Value>) -> Result<Vec<u8>, String> {
+    let body = value
+        .and_then(serde_json::Value::as_str)
+        .filter(|b| {
+            b.len() <= 131_072
+                && b.len().is_multiple_of(2)
+                && b.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        .ok_or_else(|| "invalid_argument".to_owned())?;
+    Ok((0..body.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&body[i..i + 2], 16).expect("validated hex"))
+        .collect())
+}
+
 fn packet_timeout(params: &serde_json::Value) -> Result<u64, String> {
     let opts = params
         .get("opts")
@@ -951,6 +1139,13 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
             cx.notify();
             return;
         };
+        let primary_tx = requests[0].1.route.clone();
+        let ble_services = metadata
+            .iter()
+            .zip(requests.iter())
+            .filter(|(dev, _)| dev.transport == "ble")
+            .map(|(dev, (key, _, _))| (dev.id.clone(), ble_catalog(&app.service, *key)))
+            .collect();
         match app
             .service
             .automation_external_batch(requests, Instant::now())
@@ -970,7 +1165,10 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
                     primary,
                     primary_read: options.read,
                     primary_write: options.write,
+                    primary_tx,
+                    ble_services,
                     control: None,
+                    listeners: Default::default(),
                     others,
                 });
             }
@@ -987,8 +1185,14 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
         |h| h.primary.cancellation(),
     );
     if let Some(host) = live.as_mut() {
+        options.listen_aliases = opening
+            .iter()
+            .filter(|grant| matches!(grant.candidate, open_ui::Candidate::Listen(_)))
+            .map(|grant| grant.candidate.alias())
+            .collect();
         options.connect_aliases = opening
             .iter()
+            .filter(|grant| !matches!(grant.candidate, open_ui::Candidate::Listen(_)))
             .map(|grant| grant.candidate.alias())
             .collect();
         let candidates_valid = opening.iter().all(|grant| match &grant.candidate {
@@ -1017,6 +1221,9 @@ fn launch(app: &mut JanusApp, action: Action, cx: &mut Context<JanusApp>) {
                 .into_iter()
                 .map(|(peer, rx, tx)| open_ui::Candidate::Ble(peer, rx, tx))
                 .any(|candidate| candidate.same(&grant.candidate)),
+            open_ui::Candidate::Listen(addr) => {
+                app.devices_ui.lua_tcp_listeners().any(|a| a == *addr)
+            }
             open_ui::Candidate::Mqtt(profile, tx, rx) => {
                 app.devices_ui.lua_mqtt_profiles().contains(profile)
                     && ws.lua.mqtt_tx.read(cx).value().as_str() == tx
@@ -1740,7 +1947,10 @@ mod tests {
             primary,
             primary_read: true,
             primary_write: true,
+            primary_tx: Wire::Default,
+            ble_services: Default::default(),
             control: None,
+            listeners: Default::default(),
             others: [(
                 "1".into(),
                 (
@@ -1842,7 +2052,10 @@ janus.finish(true, "uart_pair")
             primary: first,
             primary_read: true,
             primary_write: true,
+            primary_tx: Wire::Default,
+            ble_services: Default::default(),
             control: None,
+            listeners: Default::default(),
             others: [(
                 "1".into(),
                 (

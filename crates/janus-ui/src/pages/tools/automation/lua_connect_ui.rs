@@ -1,6 +1,7 @@
 //! Foreground handoff for explicitly granted, worker-owned connections.
 use super::*;
-use janus_services::{ConnectParams, LuaConnections, LuaProfile, NetworkTarget};
+use janus_automation_lua::Listener;
+use janus_services::{ConnectParams, LuaConnections, LuaProfile, LuaTcpListeners, NetworkTarget};
 use std::{collections::BTreeMap, sync::mpsc, time::Duration};
 use tokio::sync::mpsc as async_mpsc;
 
@@ -10,6 +11,7 @@ pub(super) enum Candidate {
     Tcp(String, u16),
     Ble(janus_services::ScanDevice, String, String),
     Mqtt(Box<janus_services::MqttProfile>, String, String),
+    Listen(std::net::SocketAddr),
 }
 
 impl Candidate {
@@ -19,6 +21,7 @@ impl Candidate {
             Self::Tcp(host, port) if host.contains(':') => format!("tcp:[{host}]:{port}"),
             Self::Tcp(host, port) => format!("tcp:{host}:{port}"),
             Self::Mqtt(profile, ..) => format!("mqtt:{}", profile.name),
+            Self::Listen(addr) => format!("listen:{addr}"),
             Self::Ble(peer, ..) => format!(
                 "ble:{}",
                 peer.mac
@@ -31,7 +34,7 @@ impl Candidate {
     pub(super) fn label(&self) -> String {
         match self {
             Self::Uart(p) => format!("{} · {} · {:?}", self.alias(), p.baud_rate, p.parity),
-            Self::Tcp(..) => self.alias(),
+            Self::Tcp(..) | Self::Listen(..) => self.alias(),
             Self::Mqtt(profile, tx, rx) => format!(
                 "{} · {}:{} · TX {} · RX {}",
                 self.alias(),
@@ -55,7 +58,7 @@ impl Candidate {
     fn transport(&self) -> &'static str {
         match self {
             Self::Uart(_) => "uart",
-            Self::Tcp(..) => "tcp",
+            Self::Tcp(..) | Self::Listen(..) => "tcp",
             Self::Ble(..) => "ble",
             Self::Mqtt(..) => "mqtt",
         }
@@ -71,6 +74,7 @@ impl Candidate {
     fn profile(&self) -> Result<LuaProfile, &'static str> {
         match self {
             Self::Uart(params) => LuaProfile::serial(params.clone()),
+            Self::Listen(..) => Err("invalid device grant"),
             Self::Tcp(host, port) => LuaProfile::network(NetworkTarget::TcpHost {
                 host: host.clone(),
                 port: *port,
@@ -133,6 +137,7 @@ pub(super) fn candidates(
             )
         });
     let all: Vec<_> = all
+        .chain(ctx.devices_ui.lua_tcp_listeners().map(Candidate::Listen))
         .chain(mqtt)
         .chain(
             ctx.devices_ui
@@ -158,6 +163,7 @@ struct Connection {
     device: Device,
     grant: ExtraGrant,
     host: ExternalHost,
+    characteristics: Option<serde_json::Value>,
 }
 
 use std::sync::atomic::AtomicU8;
@@ -165,7 +171,28 @@ const OFFERED: u8 = 0;
 const ACCEPTED: u8 = 1;
 const ABANDONED: u8 = 2;
 
+enum Owned {
+    Connection(String, Option<Arc<()>>),
+    Accepted(String, SessionKey),
+}
+
 enum Request {
+    Listen {
+        alias: String,
+        deadline: Instant,
+        handoff: Arc<AtomicU8>,
+        reply: mpsc::SyncSender<Result<Listener, String>>,
+    },
+    Accept {
+        listener: String,
+        deadline: Instant,
+        handoff: Arc<AtomicU8>,
+        reply: mpsc::SyncSender<Result<Connection, String>>,
+    },
+    CloseListener {
+        listener: String,
+        reply: mpsc::SyncSender<Result<(), String>>,
+    },
     Open {
         alias: String,
         deadline: Instant,
@@ -212,7 +239,7 @@ impl HostLink {
         &self,
         alias: &str,
         timeout_ms: u64,
-    ) -> Result<(Device, ExtraGrant, ExternalHost), String> {
+    ) -> Result<(Device, ExtraGrant, ExternalHost, Option<serde_json::Value>), String> {
         let host_deadline = self.deadline.ok_or_else(|| "disconnected".to_owned())?;
         let now = Instant::now();
         let deadline = host_deadline.min(now + Duration::from_millis(timeout_ms.min(600_000)));
@@ -239,7 +266,82 @@ impl HostLink {
             .compare_exchange(OFFERED, ACCEPTED, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| "timeout")?;
         opened.host.set_deadline(host_deadline);
-        Ok((opened.device, opened.grant, opened.host))
+        Ok((
+            opened.device,
+            opened.grant,
+            opened.host,
+            opened.characteristics,
+        ))
+    }
+    fn absolute(&self, timeout_ms: u64) -> Result<Instant, String> {
+        let host = self.deadline.ok_or_else(|| "disconnected".to_owned())?;
+        Ok(host.min(Instant::now() + Duration::from_millis(timeout_ms.min(600_000))))
+    }
+    fn await_offer<T>(
+        &self,
+        rx: mpsc::Receiver<Result<T, String>>,
+        deadline: Instant,
+        handoff: &AtomicU8,
+    ) -> Result<T, String> {
+        match self.wait(rx, deadline) {
+            Ok(result) if Instant::now() < deadline && !self.cancel.load(Ordering::Acquire) => {
+                handoff
+                    .compare_exchange(OFFERED, ACCEPTED, Ordering::AcqRel, Ordering::Acquire)
+                    .map_err(|_| "timeout")?;
+                Ok(result)
+            }
+            result => {
+                handoff.store(ABANDONED, Ordering::Release);
+                Err(result.err().unwrap_or_else(|| "timeout".into()))
+            }
+        }
+    }
+    pub(super) fn listen(&self, alias: &str, timeout_ms: u64) -> Result<Listener, String> {
+        let deadline = self.absolute(timeout_ms)?;
+        let handoff = Arc::new(AtomicU8::new(OFFERED));
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .try_send(Request::Listen {
+                alias: alias.to_owned(),
+                deadline,
+                handoff: handoff.clone(),
+                reply,
+            })
+            .map_err(|_| "busy")?;
+        self.await_offer(rx, deadline, &handoff)
+    }
+    pub(super) fn accept(
+        &self,
+        listener: &str,
+        timeout_ms: u64,
+    ) -> Result<(Device, ExtraGrant, ExternalHost), String> {
+        let deadline = self.absolute(timeout_ms)?;
+        let handoff = Arc::new(AtomicU8::new(OFFERED));
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .try_send(Request::Accept {
+                listener: listener.to_owned(),
+                deadline,
+                handoff: handoff.clone(),
+                reply,
+            })
+            .map_err(|_| "busy")?;
+        let connected = self.await_offer(rx, deadline, &handoff)?;
+        connected
+            .host
+            .set_deadline(self.deadline.ok_or_else(|| "disconnected".to_owned())?);
+        Ok((connected.device, connected.grant, connected.host))
+    }
+    pub(super) fn close_listener(&self, listener: &str) -> Result<(), String> {
+        let deadline = self.deadline.ok_or_else(|| "disconnected".to_owned())?;
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .try_send(Request::CloseListener {
+                listener: listener.to_owned(),
+                reply,
+            })
+            .map_err(|_| "busy")?;
+        self.wait(rx, deadline)
     }
     pub(super) fn close(&self, id: &str) -> Result<(), String> {
         let deadline = self.deadline.ok_or_else(|| "disconnected".to_owned())?;
@@ -264,28 +366,229 @@ pub(super) fn start(
         return Ok(None);
     }
     let mut profiles = Vec::with_capacity(grants.len());
+    let mut listen_grants = Vec::new();
     let mut rights = BTreeMap::new();
     for grant in grants {
         let alias = grant.candidate.alias();
         if grant.candidate.requires_read() && !grant.read {
             return Err("permission_denied".into());
         }
-        profiles.push((alias.clone(), grant.candidate.profile()?));
+        if let Candidate::Listen(addr) = grant.candidate {
+            listen_grants.push((alias.clone(), addr));
+        } else {
+            profiles.push((alias.clone(), grant.candidate.profile()?));
+        }
         if rights.insert(alias, grant).is_some() {
             return Err("ambiguous".into());
         }
     }
     let mut connections = LuaConnections::new(profiles, cancel.clone(), deadline)?;
+    let mut listeners = LuaTcpListeners::new(listen_grants, cancel.clone(), deadline)?;
     let (tx, mut rx) = async_mpsc::channel(1);
     let stopped = cancel.clone();
     cx.spawn(async move |this, cx| {
-        let mut opened = BTreeMap::<String, (String, Option<Arc<()>>)>::new();
+        let mut opened = BTreeMap::<String, Owned>::new();
+        let mut open_listeners = BTreeMap::<String, String>::new();
         let mut next = 0_u64;
         while let Some(request) = rx.recv().await {
             match request {
+                Request::Listen {
+                    alias,
+                    deadline,
+                    handoff,
+                    reply,
+                } => {
+                    let ready = rights
+                        .get(&alias)
+                        .is_some_and(|r| matches!(r.candidate, Candidate::Listen(_)));
+                    if !ready || open_listeners.values().any(|old| old == &alias) {
+                        let _ = reply.try_send(Err("permission_denied".into()));
+                        continue;
+                    }
+                    let result = this
+                        .update(cx, |app, _| {
+                            if stopped.load(Ordering::Acquire)
+                                || Instant::now() >= deadline
+                                || handoff.load(Ordering::Acquire) == ABANDONED
+                            {
+                                return Err("timeout");
+                            }
+                            listeners.listen(&mut app.service, &alias)
+                        })
+                        .map_err(|_| "disconnected")
+                        .and_then(|r| r);
+                    match result {
+                        Ok(addr) => {
+                            let id = format!("listener-{next}");
+                            next += 1;
+                            let sent = reply
+                                .try_send(Ok(Listener {
+                                    id: id.clone(),
+                                    local_addr: addr.to_string(),
+                                }))
+                                .is_ok();
+                            if sent {
+                                while handoff.load(Ordering::Acquire) == OFFERED
+                                    && Instant::now() < deadline
+                                    && !stopped.load(Ordering::Acquire)
+                                {
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(3))
+                                        .await;
+                                }
+                            }
+                            if sent
+                                && handoff.compare_exchange(
+                                    OFFERED,
+                                    ABANDONED,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                ) == Err(ACCEPTED)
+                            {
+                                open_listeners.insert(id, alias);
+                            } else {
+                                let _ = this.update(cx, |app, _| {
+                                    listeners.close_listener(&mut app.service, &alias)
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            let _ = reply.try_send(Err(e.into()));
+                        }
+                    }
+                }
+                Request::Accept {
+                    listener,
+                    deadline,
+                    handoff,
+                    reply,
+                } => {
+                    let Some(alias) = open_listeners.get(&listener).cloned() else {
+                        let _ = reply.try_send(Err("not_found".into()));
+                        continue;
+                    };
+                    let (read, write) = rights
+                        .get(&alias)
+                        .map(|g| (g.read, g.write))
+                        .unwrap_or_default();
+                    let result = this
+                        .update(cx, |app, _| {
+                            if stopped.load(Ordering::Acquire)
+                                || Instant::now() >= deadline
+                                || handoff.load(Ordering::Acquire) == ABANDONED
+                            {
+                                return Err("timeout");
+                            }
+                            listeners.begin_accept(&app.service, &alias, deadline)
+                        })
+                        .map_err(|_| "disconnected")
+                        .and_then(|r| r);
+                    if let Err(e) = result {
+                        let _ = reply.try_send(Err(e.into()));
+                        continue;
+                    }
+                    loop {
+                        let peer = this
+                            .update(cx, |app, _| {
+                                if stopped.load(Ordering::Acquire)
+                                    || Instant::now() >= deadline
+                                    || handoff.load(Ordering::Acquire) == ABANDONED
+                                {
+                                    let _ = listeners.cancel_accept(&app.service, &alias);
+                                    return Err("timeout");
+                                }
+                                listeners.poll_accept(&mut app.service, &alias)
+                            })
+                            .map_err(|_| "disconnected")
+                            .and_then(|r| r);
+                        match peer {
+                            Ok(None) => {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(15))
+                                    .await
+                            }
+                            Ok(Some(peer)) => {
+                                let key = peer.key;
+                                let id = format!("provisioned-{next}");
+                                next += 1;
+                                let connected = Connection {
+                                    device: Device {
+                                        id: id.clone(),
+                                        name: peer.endpoint.to_string(),
+                                        transport: "tcp".into(),
+                                        read,
+                                        write,
+                                    },
+                                    grant: ExtraGrant {
+                                        key,
+                                        route: (Wire::Default, Wire::Default),
+                                        read,
+                                        write,
+                                    },
+                                    host: peer.host,
+                                    characteristics: None,
+                                };
+                                let sent = reply.try_send(Ok(connected)).is_ok();
+                                if sent {
+                                    while handoff.load(Ordering::Acquire) == OFFERED
+                                        && Instant::now() < deadline
+                                        && !stopped.load(Ordering::Acquire)
+                                    {
+                                        cx.background_executor()
+                                            .timer(Duration::from_millis(3))
+                                            .await;
+                                    }
+                                }
+                                if sent
+                                    && handoff.compare_exchange(
+                                        OFFERED,
+                                        ABANDONED,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    ) == Err(ACCEPTED)
+                                {
+                                    opened.insert(id, Owned::Accepted(alias.clone(), key));
+                                } else {
+                                    let _ = this.update(cx, |app, _| {
+                                        listeners.close_peer(&mut app.service, &alias, key)
+                                    });
+                                }
+                                break;
+                            }
+                            Err(e) => {
+                                let _ = reply.try_send(Err(e.into()));
+                                break;
+                            }
+                        }
+                    }
+                }
+                Request::CloseListener { listener, reply } => {
+                    let result = match open_listeners.get(&listener) {
+                        Some(alias) => this
+                            .update(cx, |app, _| {
+                                listeners.close_listener(&mut app.service, alias)
+                            })
+                            .map_err(|_| "disconnected")
+                            .and_then(|r| r),
+                        None => Err("not_found"),
+                    };
+                    if result.is_ok()
+                        && let Some(alias) = open_listeners.remove(&listener)
+                    {
+                        opened
+                            .retain(|_, v| !matches!(v,Owned::Accepted(which,_) if which==&alias));
+                    }
+                    let _ = reply.try_send(result.map_err(str::to_owned));
+                }
                 Request::Close { id, reply } => {
                     let r = match opened.get(&id) {
-                        Some((alias, _)) => this
+                        Some(Owned::Accepted(alias, key)) => this
+                            .update(cx, |app, _| {
+                                listeners.close_peer(&mut app.service, alias, *key)
+                            })
+                            .map_err(|_| "disconnected")
+                            .and_then(|r| r),
+                        Some(Owned::Connection(alias, _hold)) => this
                             .update(cx, |app, _| connections.close(&mut app.service, alias))
                             .map_err(|_| "disconnected")
                             .and_then(|r| r),
@@ -306,7 +609,11 @@ pub(super) fn start(
                         let _ = reply.try_send(Err("permission_denied".into()));
                         continue;
                     };
-                    if opened.values().any(|(v, _)| v == &alias) {
+                    if matches!(grant.candidate, Candidate::Listen(_))
+                        || opened
+                            .values()
+                            .any(|v| matches!(v,Owned::Connection(old,_) if old==&alias))
+                    {
                         let _ = reply.try_send(Err("busy".into()));
                         continue;
                     }
@@ -321,7 +628,7 @@ pub(super) fn start(
                             if let Candidate::Ble(peer, ..) = &grant.candidate {
                                 ble_hold = Some(app.devices_ui.reserve_lua_ble(peer)?);
                             }
-                            connections.begin(&app.service, &alias)
+                            connections.begin_guarded(&app.service, &alias, ble_hold.clone())
                         })
                         .map_err(|_| "disconnected")
                         .and_then(|r| r)
@@ -403,8 +710,22 @@ pub(super) fn start(
                                         return Err(e);
                                     }
                                 };
+                                let host = hosts.remove(0);
+                                if grant.write
+                                    && matches!(grant.candidate, Candidate::Uart(_))
+                                    && let Err(error) = connections.authorize_serial_config(
+                                        &mut app.service,
+                                        &alias,
+                                        &host,
+                                    )
+                                {
+                                    let _ = connections.close(&mut app.service, &alias);
+                                    return Err(error.into());
+                                }
                                 Ok(Some(Connection {
-                                    host: hosts.remove(0),
+                                    host,
+                                    characteristics: (grant.candidate.transport() == "ble")
+                                        .then(|| ble_catalog(&app.service, key)),
                                     grant: ExtraGrant {
                                         key,
                                         route: (tx, rx),
@@ -448,7 +769,10 @@ pub(super) fn start(
                                         Ordering::Acquire,
                                     ) == Err(ACCEPTED)
                                 {
-                                    opened.insert(id.clone(), (alias.clone(), ble_hold.take()));
+                                    opened.insert(
+                                        id.clone(),
+                                        Owned::Connection(alias.clone(), ble_hold.take()),
+                                    );
                                 } else {
                                     let _ = this.update(cx, |app, _| {
                                         connections.close(&mut app.service, &alias)
@@ -465,7 +789,10 @@ pub(super) fn start(
                 }
             }
         }
-        let _ = this.update(cx, |app, _| connections.shutdown(&mut app.service));
+        let _ = this.update(cx, |app, _| {
+            listeners.shutdown(&mut app.service);
+            connections.shutdown(&mut app.service);
+        });
     })
     .detach();
     Ok(Some(HostLink {

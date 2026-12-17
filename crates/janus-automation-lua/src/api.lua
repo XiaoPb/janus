@@ -230,8 +230,10 @@ local function wrap(g,index,alias,owned_peer)
         for k in pairs(path) do
             if k~="service_uuid" and k~="characteristic_uuid" then return nil,"invalid_argument" end
         end
-        if opts.mode~=nil and opts.mode~="auto" then return nil,"unsupported" end
-        return call(g.id,"ble_write",{path=path,body_hex=to_hex(bytes)})
+        local mode=opts.mode
+        if mode~=nil and mode~="auto" and mode~="with_response" and mode~="without_response" then
+            return nil,"unsupported" end
+        return call(g.id,"ble_write",{path=path,body_hex=to_hex(bytes),mode=mode})
     end
     function dev:configure_serial(params)
         if d.closed then return nil,"closed" end

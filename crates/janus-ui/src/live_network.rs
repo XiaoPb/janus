@@ -654,6 +654,14 @@ impl DeviceWorkspace {
             .map(|client| (client.host.as_str(), client.port))
     }
 
+    pub(crate) fn lua_tcp_listeners(&self) -> impl Iterator<Item = std::net::SocketAddr> + '_ {
+        self.network
+            .as_ref()
+            .and_then(|net| net.history.as_ref())
+            .into_iter()
+            .flat_map(|history| history.listeners.iter().copied())
+    }
+
     pub(crate) fn lua_mqtt_profiles(&self) -> &[janus_services::MqttProfile] {
         self.network
             .as_ref()

@@ -981,6 +981,10 @@ fn ble_discovery_and_write_use_typed_transport_and_exact_paths() {
                     assert_eq!(params["path"]["service_uuid"], SERVICE);
                     assert_eq!(params["path"]["characteristic_uuid"], CHARACTERISTIC);
                     assert_eq!(params["body_hex"], "0081FF");
+                    assert!(matches!(
+                        params["mode"].as_str(),
+                        Some("auto" | "with_response")
+                    ));
                     Ok(serde_json::json!(71))
                 }
                 _ => panic!("unexpected operation"),
@@ -1011,7 +1015,8 @@ local ble=assert(janus.device.attach("ble"))
 local description=assert(ble:services())[1]
 local selected={service_uuid=description.service_uuid,characteristic_uuid=description.characteristics[1].characteristic_uuid}
 assert(ble:write_char(selected,"\000\129\255",{mode="auto"})==71)
-local _,bad=ble:write_char(selected,"x",{mode="without_response"})
+assert(ble:write_char(selected,"\000\129\255",{mode="with_response"})==71)
+local _,bad=ble:write_char(selected,"x",{mode="unknown"})
 assert(bad=="unsupported")
 local _,bad_path=ble:write_char({service_uuid="garbage",characteristic_uuid=selected.characteristic_uuid},"x")
 assert(bad_path=="invalid_argument")
@@ -1024,5 +1029,5 @@ assert(unsupported=="unsupported")
         &AtomicBool::new(false),
         &mut host,
     ).unwrap();
-    assert_eq!(host.ops, ["ble_services", "ble_write"]);
+    assert_eq!(host.ops, ["ble_services", "ble_write", "ble_write"]);
 }
