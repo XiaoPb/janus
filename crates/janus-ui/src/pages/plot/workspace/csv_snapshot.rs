@@ -3,7 +3,7 @@
 use super::*;
 use gpui_kit::{base::FocusTrapElement as _, component::tooltip::Tooltip, uniform_list};
 
-const DIALOG_WIDTH: f32 = 640.;
+const DIALOG_WIDTH: f32 = 672.;
 const DIALOG_HEIGHT: f32 = 400.;
 
 impl PlotWorkspace {
@@ -71,6 +71,10 @@ pub(super) fn focus_after_menu(tab: usize, window: &mut Window, cx: &mut Cx<'_>)
     });
 }
 
+fn column_weight(index: usize) -> f32 {
+    if index == 0 { 2. } else { 1. }
+}
+
 fn record(cells: &[String], t: Tokens, header: bool) -> gpui_kit::Div {
     let mut line = div()
         .flex()
@@ -83,7 +87,12 @@ fn record(cells: &[String], t: Tokens, header: bool) -> gpui_kit::Div {
         line = line.font_weight(FontWeight::SEMIBOLD);
     }
     for (column, text) in cells.iter().enumerate() {
-        let mut cell = div().flex_1().min_w_0().px(px(space::SM)).truncate();
+        let mut cell = div()
+            .flex_1()
+            .flex_grow(column_weight(column))
+            .min_w_0()
+            .px(px(space::SM))
+            .truncate();
         if column > 0 {
             cell = cell.border_l_1().border_color(rgb(t.line));
         }
@@ -258,4 +267,13 @@ fn chart_snapshot_preserves_explicit_seconds_and_aligns_offsets_by_source_row() 
     assert_eq!(preview.rows[1], ["000001.080000000", "", "3"]);
     assert_eq!(preview.rows[2], ["# Count", "1", "2"]);
     assert_eq!(preview.text, raw);
+}
+
+#[test]
+fn chart_preview_reserves_more_room_for_the_original_x() {
+    let columns = 6; // X plus up to five plots on a live chart.
+    let total_weight: f32 = (0..columns).map(column_weight).sum();
+    let x_width = (DIALOG_WIDTH - 2. * space::LG) * column_weight(0) / total_weight;
+    let sample = "000001.040000000";
+    assert!(x_width - 2. * space::SM > sample.len() as f32 * 8.);
 }
