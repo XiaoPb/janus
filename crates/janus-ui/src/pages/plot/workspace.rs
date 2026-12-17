@@ -3877,6 +3877,47 @@ fn y_tick_label(value: f64) -> String {
     }
 }
 
+fn y_scale_exponent(ticks: &[f64; Y_TICK_COUNT]) -> Option<i32> {
+    let peak = ticks
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .map(f64::abs)
+        .fold(0., f64::max);
+    if peak == 0. {
+        return None;
+    }
+    let rounded = format!("{peak:.4e}");
+    let power: i32 = rounded.split_once('e')?.1.parse().ok()?;
+    (!(-2..=4).contains(&power)).then_some(power)
+}
+
+fn y_scale_coefficient(value: f64, power: Option<i32>) -> String {
+    let Some(power) = power else {
+        return y_tick_label(value);
+    };
+    if !value.is_finite() || value == 0. {
+        return y_tick_label(value);
+    }
+    // Scale only the formatted mantissa, never evaluate 10^324 or divide by 10^-324.
+    let scientific = format!("{value:.4e}");
+    let (mantissa, exponent) = scientific.split_once('e').expect("exponential formatting");
+    let shift = exponent.parse::<i32>().expect("formatted exponent") - power;
+    if shift < -7 {
+        return "0".into();
+    }
+    let coefficient = mantissa.parse::<f64>().expect("formatted mantissa") * 10_f64.powi(shift);
+    let places = (4 - shift).clamp(0, 7) as usize;
+    let mut label = format!("{coefficient:.places$}");
+    if label.contains('.') {
+        label.truncate(label.trim_end_matches('0').trim_end_matches('.').len());
+    }
+    if label == "-0" { "0".into() } else { label }
+}
+
+const Y_MULTIPLIER_TOP: f32 = space::XXL;
+const Y_MULTIPLIER_INSET: f32 = Y_MULTIPLIER_TOP + space::XS;
+
 fn scale_labels(
     axis: Option<YProjection>,
     c: &Chart,
@@ -3897,7 +3938,7 @@ fn scale_labels(
     let spine = div()
         .absolute()
         .top_0()
-        .bottom_0()
+        .h(px(c.height))
         .w(px(space::HAIRLINE))
         .bg(axis_color);
     side = side.child(if left {
@@ -3906,6 +3947,19 @@ fn scale_labels(
         spine.left_0()
     });
     let ticks = axis.map(YProjection::ticks);
+    let power = ticks.as_ref().and_then(y_scale_exponent);
+    if let Some(power) = power {
+        let caption = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(px(-Y_MULTIPLIER_TOP))
+            .h(px(AXIS_LINE_HEIGHT))
+            .px(px(Y_TICK_WIDTH + space::XS))
+            .truncate()
+            .child(format!("×10^{power}"));
+        side = side.child(if left { caption.text_right() } else { caption });
+    }
     for i in 0..Y_TICK_COUNT {
         let f = i as f32 / (Y_TICK_COUNT - 1) as f32;
         let mark = div()
@@ -3918,7 +3972,10 @@ fn scale_labels(
             .min_w_0()
             .px(px(space::XS))
             .truncate()
-            .child(ticks.map_or_else(|| "—".into(), |values| y_tick_label(values[i])));
+            .child(ticks.map_or_else(
+                || "—".into(),
+                |values| y_scale_coefficient(values[i], power),
+            ));
         let slot = div()
             .absolute()
             .left_0()
@@ -3955,6 +4012,24 @@ fn y_ticks_are_compact_signed_and_fit_four_lanes() {
     assert!(std::hint::black_box(SCALE_LABEL_WIDTH) * 4. <= 400.);
 }
 
+#[test]
+fn scientific_y_axes_share_one_exponent_with_non_overlapping_header() {
+    let ticks = [-f64::MAX, -3.1e307, 0., 3.1e307, f64::MAX];
+    let power = y_scale_exponent(&ticks);
+    assert_eq!(power, Some(308));
+    assert_eq!(
+        ticks.map(|v| y_scale_coefficient(v, power)),
+        ["-1.7977", "-0.31", "0", "0.31", "1.7977"]
+    );
+    let sub = f64::from_bits(1);
+    assert_eq!(y_scale_exponent(&[sub; 5]), Some(-324));
+    assert_eq!(y_scale_coefficient(-sub, Some(-324)), "-4.9407");
+    assert_eq!(y_scale_coefficient(-0., power), "0");
+    assert_eq!(y_scale_exponent(&[10.; 5]), None);
+    assert_eq!(y_scale_coefficient(10., None), "10");
+    assert!(std::hint::black_box(Y_MULTIPLIER_TOP) >= AXIS_LINE_HEIGHT * 1.5);
+}
+
 fn plot_frame(
     d: &Document,
     id: usize,
@@ -3977,6 +4052,9 @@ fn plot_frame(
         d.ordered_lines(c).into_iter().map(|line| line.col),
     );
     let n = scales.len();
+    let show_multiplier = scales
+        .iter()
+        .any(|(_, axis, _)| axis.is_some_and(|axis| y_scale_exponent(&axis.ticks()).is_some()));
     let reading_axis = scales
         .iter()
         .find_map(|(_, axis, active)| if *active { *axis } else { None })
@@ -4050,7 +4128,15 @@ fn plot_frame(
         .flex_col()
         .w_full()
         .gap(px(space::XS))
-        .child(div().flex().w_full().child(left).child(center).child(right))
+        .child(
+            div()
+                .flex()
+                .w_full()
+                .when(show_multiplier, |row| row.pt(px(Y_MULTIPLIER_INSET)))
+                .child(left)
+                .child(center)
+                .child(right),
+        )
         .when(c.overview_visible, |root| root.child(overview))
 }
 fn axis_unit<'a>(d: &'a Document, c: &Chart) -> Option<&'a str> {
