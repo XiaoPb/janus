@@ -213,19 +213,29 @@ function j.device.aliases()
     for i,alias in ipairs(aliases) do copy[i]=alias end
     return copy
 end
-function j.device.connect(alias,opts)
+local function connect_device(alias,opts,transport)
     opts=opts or {}
     if type(alias)~="string" or #alias>128 or type(opts)~="table" then return nil,"invalid_argument" end
+    if transport and alias:sub(1,#transport+1)~=transport..":" then
+        return nil,"transport_mismatch"
+    end
     for k in pairs(opts) do if k~="timeout_ms" then return nil,"invalid_argument" end end
     local ms=opts.timeout_ms or 5000
     if type(ms)~="number" or ms<1 or ms>600000 or ms%1~=0 then return nil,"invalid_argument" end
     if opened[alias] then
+        if transport and states[opened[alias]].grant.transport~=transport then
+            return nil,"transport_mismatch"
+        end
         local ok,code=opened[alias]:status()
         if not ok then return nil,code end
         return opened[alias]
     end
     local grant,code=connect(alias,ms)
     if not grant then return nil,code end
+    if transport and grant.transport~=transport then
+        call(grant.id,"close_device",{})
+        return nil,"transport_mismatch"
+    end
     local index=#grants+1
     grants[index]=grant
     local dev=wrap(grant,index,alias)
@@ -233,6 +243,7 @@ function j.device.connect(alias,opts)
     opened[alias]=dev
     return dev
 end
+function j.device.connect(alias,opts) return connect_device(alias,opts) end
 function j.context() return snapshot(states[primary]) end
 function j.device.list(filter)
     local out = {}
@@ -275,6 +286,16 @@ function j.device.attach(ref)
     end
     return nil,"not_found"
 end
+
+-- Typed names reuse the audited alias open path; none can create a new target.
+local function typed_connect(transport)
+    return function(alias,opts) return connect_device(alias,opts,transport) end
+end
+local list_devices = j.device.list
+j.serial={list=function() return list_devices({transport="uart"}) end, open=typed_connect("uart")}
+j.ble={connect=typed_connect("ble")}
+j.tcp={connect=typed_connect("tcp")}
+j.mqtt={connect=typed_connect("mqtt")}
 
 -- All receive windows persist independently. A non-winning case may have pending bytes
 -- in its local window, but only the selected case advances its consumption cursor.

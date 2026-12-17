@@ -659,3 +659,97 @@ assert(e=="device_limit")
     assert_eq!(host.allocated.len(), 64);
     assert_eq!(host.closed, host.allocated);
 }
+
+#[test]
+fn typed_connections_cannot_open_an_alias_for_another_transport() {
+    #[derive(Default)]
+    struct TypedHost {
+        attempts: Vec<String>,
+        closed: Vec<String>,
+    }
+    impl Host for TypedHost {
+        fn set_deadline(&mut self, _: Instant) {}
+        fn send(&mut self, _: &[u8]) -> Result<u64, String> {
+            panic!("unexpected write");
+        }
+        fn read(&mut self, _: usize, _: u64) -> Result<Vec<u8>, String> {
+            panic!("unexpected read");
+        }
+        fn connect(&mut self, alias: &str, _: u64) -> Result<Device, String> {
+            let (transport, name) = alias.split_once(':').unwrap();
+            assert!(["aux", "readback", "wrong"].contains(&name));
+            self.attempts.push(alias.into());
+            Ok(Device {
+                id: format!("dev{}", self.attempts.len()),
+                name: alias.into(),
+                transport: if name == "wrong" {
+                    "ble".into()
+                } else {
+                    transport.into()
+                },
+                read: true,
+                write: false,
+            })
+        }
+        fn close_device(&mut self, id: &str) -> Result<(), String> {
+            self.closed.push(id.into());
+            Ok(())
+        }
+    }
+
+    let options = Options {
+        transport: "uart".into(),
+        connect_aliases: [
+            "uart:aux",
+            "ble:aux",
+            "tcp:aux",
+            "mqtt:aux",
+            "tcp:readback",
+            "mqtt:wrong",
+        ]
+        .map(String::from)
+        .to_vec(),
+        ..Options::default()
+    };
+    let mut host = TypedHost::default();
+    run(
+        Path::new(env!("CARGO_BIN_EXE_janus-automation-lua")),
+        r#"
+assert(#janus.serial.list()==1)
+local _,mismatch=janus.serial.open("tcp:aux")
+assert(mismatch=="transport_mismatch")
+local _,denied=janus.ble.connect("ble:unknown")
+assert(denied=="permission_denied")
+assert(janus.serial.open("uart:aux"):info().transport=="uart")
+assert(#janus.serial.list()==2)
+assert(janus.ble.connect("ble:aux"):info().transport=="ble")
+assert(janus.tcp.connect("tcp:aux",{timeout_ms=500}):info().transport=="tcp")
+local mqtt=assert(janus.mqtt.connect("mqtt:aux"))
+assert(mqtt:info().transport=="mqtt" and mqtt==janus.device.connect("mqtt:aux"))
+local _,wrong=janus.mqtt.connect("mqtt:wrong")
+assert(wrong=="transport_mismatch")
+local fallback=assert(janus.device.connect("tcp:readback"))
+assert(fallback:info().transport=="tcp")
+assert(#janus.device.list()==6)
+"#,
+        &options,
+        &AtomicBool::new(false),
+        &mut host,
+    )
+    .unwrap();
+    assert_eq!(
+        host.attempts,
+        [
+            "uart:aux",
+            "ble:aux",
+            "tcp:aux",
+            "mqtt:aux",
+            "mqtt:wrong",
+            "tcp:readback"
+        ]
+    );
+    assert_eq!(
+        host.closed,
+        ["dev5", "dev6", "dev4", "dev3", "dev2", "dev1"]
+    );
+}
