@@ -142,6 +142,15 @@ impl ListDelegate for Nearby {
     fn items_count(&self, _: usize, _: &gpui_kit::App) -> usize {
         self.0.len()
     }
+
+    fn item_accessibility_label(
+        &self,
+        ix: IndexPath,
+        _: &gpui_kit::App,
+    ) -> Option<gpui_kit::SharedString> {
+        let (name, mac, rssi) = self.0.get(ix.row)?;
+        Some(format!("{name} {mac} {rssi}").into())
+    }
     fn set_selected_index(
         &mut self,
         _: Option<IndexPath>,
@@ -157,23 +166,20 @@ impl ListDelegate for Nearby {
     ) -> Option<ListItem> {
         let (name, mac, rssi) = self.0.get(ix.row)?;
         Some(
-            ListItem::new(ix.row)
-                .h(px(BLE_RESULT_HEIGHT))
-                .accessibility_label(format!("{name} {mac} {rssi}"))
-                .child(
-                    col()
-                        .min_w_0()
-                        .gap_0()
-                        .child(div().text_sm().truncate().child(name.clone()))
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(space::MD))
-                                .text_xs()
-                                .child(mac.clone())
-                                .child(rssi.clone()),
-                        ),
-                ),
+            ListItem::new(ix.row).h(px(BLE_RESULT_HEIGHT)).child(
+                col()
+                    .min_w_0()
+                    .gap_0()
+                    .child(div().text_sm().truncate().child(name.clone()))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(space::MD))
+                            .text_xs()
+                            .child(mac.clone())
+                            .child(rssi.clone()),
+                    ),
+            ),
         )
     }
 }

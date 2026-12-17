@@ -1373,6 +1373,15 @@ impl ListDelegate for ServerList {
         self.rows.len()
     }
 
+    fn item_accessibility_label(
+        &self,
+        ix: IndexPath,
+        _: &gpui_kit::App,
+    ) -> Option<gpui_kit::SharedString> {
+        let row = self.rows.get(ix.row)?;
+        Some(format!("{} {}", row.name, row.display_detail()).into())
+    }
+
     fn set_selected_index(
         &mut self,
         _: Option<IndexPath>,
@@ -1475,7 +1484,6 @@ impl ListDelegate for ServerList {
                 .h(px(SERVER_ROW_HEIGHT))
                 .px_0()
                 .py(px(space::XXS))
-                .accessibility_label(format!("{} {}", row.name, row.display_detail()))
                 .child(
                     div()
                         .flex()

@@ -10,6 +10,7 @@ use gpui_kit::{
 };
 use janus_services::ble::{Channel, Path};
 
+const RX_UUID_LABEL: &str = "RX UUID";
 const UUID_TRIGGER_WIDTH: f32 = 175.;
 const UUID_MENU_WIDTH: f32 = 360.;
 const UUID_MENU_MAX_HEIGHT: f32 = 258.;
@@ -84,7 +85,7 @@ impl GattSession {
 
     pub(super) fn rx_control(&self, key: SessionKey, en: bool, t: &Tokens, cx: &mut Cx<'_>) -> Div {
         control_group()
-            .child(text("RX UUID", t.ink_muted))
+            .child(text(RX_UUID_LABEL, t.ink_muted))
             .child(self.rx_picker(key, en, cx))
     }
 
@@ -197,7 +198,7 @@ impl Link {
                 .child(
                     control_group()
                         .child(Icon::new(IconId::Receive).size(px(control::INLINE_ICON)))
-                        .child(text("RX UUID", t.ink_muted)),
+                        .child(text(RX_UUID_LABEL, t.ink_muted)),
                 )
                 .child(gatt.rx_picker(self.key, en, cx)),
         )
@@ -313,7 +314,12 @@ impl RenderOnce for RxPicker {
         if state.read(cx).selected_values() != values {
             state.update(cx, |s, cx| s.set_selected_values(&values, window, cx));
         }
+        // The styled Combobox has no public name/value setter; keep its native
+        // layout and focus behavior and name the enclosing semantic group.
         div()
+            .id(("ble-rx-uuid-group", key.session_id))
+            .role(gpui_kit::Role::Group)
+            .aria_label(RX_UUID_LABEL)
             .w(px(UUID_TRIGGER_WIDTH))
             .min_w_0()
             .h(px(control::TERMINAL))
