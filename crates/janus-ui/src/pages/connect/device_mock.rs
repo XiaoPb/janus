@@ -2,6 +2,7 @@
 use super::profiles::Profile;
 use super::recording::{Phase, Recording};
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Target {
@@ -88,7 +89,7 @@ pub(super) enum Panel {
     Gatt,
     Subscriptions,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) struct Line {
     pub seq: u64,
     pub tx: bool,
@@ -108,7 +109,7 @@ pub(super) struct Session {
     pub target: usize,
     pub epoch: u64,
     pub online: bool,
-    pub lines: VecDeque<Line>,
+    pub lines: VecDeque<Arc<Line>>,
     pub history: VecDeque<String>,
     pub rx: u64,
     pub rx_messages: u64,
@@ -116,7 +117,7 @@ pub(super) struct Session {
     pub tx: u64,
     pub seq: u64,
     pub dropped: u64,
-    pub paused: Option<Vec<Line>>,
+    pub paused: Option<Vec<Arc<Line>>>,
     pub display_hex: bool,
     pub send_hex: bool,
     pub eol: usize,
@@ -461,14 +462,14 @@ impl Session {
         if !tx {
             self.retained_rx += if self.kind == "mqtt" { 1 } else { data.len() };
         }
-        self.lines.push_back(Line {
+        self.lines.push_back(Arc::new(Line {
             seq: self.seq,
             tx,
             data,
             time,
             route,
             gatt,
-        });
+        }));
     }
     // The unfinished RX line is retained once, not again in paused/filtered copies.
     pub fn cached_rx(&self) -> usize {
@@ -483,6 +484,7 @@ impl Session {
         self.paused = if self.paused.is_some() {
             None
         } else {
+            // Freeze membership and order, not another copy of each row's data.
             Some(self.lines.iter().cloned().collect())
         }
     }
@@ -1074,6 +1076,41 @@ impl Session {
 #[cfg(test)]
 mod framing_tests {
     use super::*;
+    #[test]
+    fn paused_snapshot_shares_rows_while_live_history_rolls() {
+        let mut s = Session::new(1, "uart", 0);
+        s.max_lines = 2;
+        s.max_bytes = 8;
+        s.ingest(1, false, b"abc".to_vec(), 1, "rx".into());
+        s.ingest(1, true, b"def".to_vec(), 2, "tx".into());
+        let row = std::ptr::from_ref(&*s.lines[0].data);
+        let route = s.lines[0].route.as_ptr();
+
+        s.pause();
+        let paused = s.paused.as_ref().unwrap();
+        assert_eq!(std::ptr::from_ref(&*paused[0].data), row);
+        assert_eq!(paused[0].route.as_ptr(), route);
+
+        s.ingest(1, false, b"ghij".to_vec(), 3, "rx".into());
+        s.ingest(1, false, b"klmn".to_vec(), 4, "rx".into());
+        assert_eq!(s.lines.front().unwrap().seq, 3);
+        assert_eq!(s.lines.back().unwrap().seq, 4);
+        assert_eq!(s.cached_rx(), 8);
+        assert_eq!(s.dropped, 2);
+        let paused = s.paused.as_ref().unwrap();
+        assert_eq!(paused[0].data, b"abc");
+        assert_eq!(paused[1].data, b"def");
+        assert_eq!(std::ptr::from_ref(&*paused[0].data), row);
+
+        s.pause();
+        assert!(s.paused.is_none());
+        assert_eq!(s.lines.front().unwrap().seq, 3);
+        s.pause();
+        s.clear();
+        assert!(s.paused.as_ref().unwrap().is_empty());
+        assert!(s.lines.is_empty());
+        assert_eq!(s.cached_rx(), 0);
+    }
     #[test]
     fn rx_cache_survives_pause_but_not_eviction_or_clear() {
         for kind in ["uart", "tcp", "ble", "mqtt"] {

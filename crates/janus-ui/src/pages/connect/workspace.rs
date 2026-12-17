@@ -3142,6 +3142,7 @@ fn current_row(s: &Session, i: usize) -> Option<&super::device_mock::Line> {
         Some(v) => v.get(i),
         None => s.lines.get(i),
     }
+    .map(std::sync::Arc::as_ref)
 }
 fn log_filter(s: &Session, query: &str) -> Option<Vec<usize>> {
     let q = query.trim().to_ascii_lowercase();
