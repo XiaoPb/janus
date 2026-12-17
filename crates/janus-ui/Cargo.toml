@@ -12,6 +12,7 @@ windows-mica-alt = []
 mcp-local-dev = ["janus-services/mcp-local-dev"]
 
 fixture-driver = ["gpui-kit/driver"]
+frame-timing = ["gpui-kit/profiler"]
 
 [dependencies]
 regex = "1"

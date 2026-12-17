@@ -1309,6 +1309,117 @@ fn fixture_driver_allowed(
     )
 }
 
+/// Collect GPUI draw and submission timings without driving the render loop.
+#[cfg(all(windows, feature = "frame-timing"))]
+fn start_frame_timing() {
+    use gpui_kit::profiler::{FrameEvent, FrameTimingCollector, set_trace_enabled};
+    use std::{
+        collections::HashMap,
+        fs::OpenOptions,
+        io::{BufWriter, Write},
+        path::PathBuf,
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    };
+
+    const MAX_DURATION: Duration = Duration::from_secs(120);
+    const POLL: Duration = Duration::from_millis(125);
+    const MAX_EVENTS: usize = 30_000;
+
+    // Explicit absolute destination only; never truncate an existing file.
+    let Some(path) = std::env::var_os("JANUS_FRAME_TIMING_PATH").map(PathBuf::from) else {
+        return;
+    };
+    if !path.is_absolute() {
+        eprintln!("JANUS_FRAME_TIMING_PATH must be absolute");
+        return;
+    }
+    let Ok(file) = OpenOptions::new().write(true).create_new(true).open(path) else {
+        eprintln!("Could not create a new frame timing file");
+        return;
+    };
+
+    struct TraceGuard(bool);
+    impl Drop for TraceGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                set_trace_enabled(false);
+            }
+        }
+    }
+
+    let started = Instant::now();
+    let origin = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros();
+    let mut collector = FrameTimingCollector::new();
+    let trace = TraceGuard(set_trace_enabled(true));
+    let worker = std::thread::Builder::new()
+        .name("janus-frame-timing".into())
+        .spawn(move || -> std::io::Result<()> {
+            let _trace = trace;
+            let mut out = BufWriter::new(file);
+            writeln!(out, "# unix_origin_us={origin}")?;
+            writeln!(
+                out,
+                "window,event,start_us,duration_us,interval_us,invalidations,request_layout_us,prepaint_us,paint_us"
+            )?;
+            out.flush()?;
+            let mut previous = HashMap::<(u64, bool), Instant>::new();
+            let mut count = 0;
+            while started.elapsed() < MAX_DURATION && count < MAX_EVENTS {
+                std::thread::sleep(POLL);
+                for event in collector.collect_unseen() {
+                    let (id, present, start, end, draw) = match event {
+                        FrameEvent::Draw(t) => (
+                            t.window_id.as_u64(),
+                            false,
+                            t.draw_start,
+                            t.draw_end,
+                            Some((t.invalidations, t.phases)),
+                        ),
+                        FrameEvent::Present(t) => (
+                            t.window_id.as_u64(),
+                            true,
+                            t.present_start,
+                            t.present_end,
+                            None,
+                        ),
+                    };
+                    let event = if present { "present" } else { "draw" };
+                    let offset = start.saturating_duration_since(started).as_micros();
+                    let duration = end.saturating_duration_since(start).as_micros();
+                    write!(out, "{id},{event},{offset},{duration},")?;
+                    if let Some(last) = previous.insert((id, present), start) {
+                        write!(out, "{}", start.saturating_duration_since(last).as_micros())?;
+                    }
+                    write!(out, ",")?;
+                    if let Some((invalidations, phases)) = draw {
+                        write!(
+                            out,
+                            "{invalidations},{},{},{}",
+                            phases.request_layout.as_micros(),
+                            phases.prepaint.as_micros(),
+                            phases.paint.as_micros(),
+                        )?;
+                    } else {
+                        write!(out, ",,,")?;
+                    }
+                    writeln!(out)?;
+                    count += 1;
+                    if count == MAX_EVENTS {
+                        break;
+                    }
+                }
+                out.flush()?;
+            }
+            Ok(())
+        });
+    if worker.is_err() {
+        eprintln!("Could not start frame timing worker");
+    }
+}
+
 pub fn run() {
     let fixture_driver = fixture_driver_allowed(
         &std::env::args_os().skip(1).collect::<Vec<_>>(),
@@ -1418,6 +1529,9 @@ pub fn run() {
             previous(info);
         }));
     }
+    #[cfg(all(windows, feature = "frame-timing"))]
+    start_frame_timing();
+
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
