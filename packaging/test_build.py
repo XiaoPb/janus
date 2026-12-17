@@ -24,7 +24,10 @@ class Packaging(unittest.TestCase):
         self.worker.write_bytes(b"worker")
         self.enterContext(patch.object(build, "BINARY", self.exe))
         self.enterContext(patch.object(build, "OUT", self.root))
-        self.enterContext(patch.dict(os.environ, JANUS_WITH_LUA="true"))
+        # Native expanded packages are verified by the following CI build step.
+        # This staging suite mocks native tools, regardless of the caller env.
+        self.enterContext(patch.dict(os.environ, JANUS_WITH_LUA="true",
+                                     JANUS_EXPANDED_PACKAGES="false"))
 
     def test_windows_packages(self):
         for enabled in (False, True):
