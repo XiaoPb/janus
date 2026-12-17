@@ -12,7 +12,7 @@ VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "LegalCopyright" "XiaoPb"
 !define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\XiaoPb.Janus"
 
-; Install and remove only these shipped source examples, never the user workspace.
+; The data root may be the installation root. Treat these as user-owned once present.
 !macro LuaExamples Action
   !insertmacro ${Action} "preview-ping.lua"
   !insertmacro ${Action} "preview-parameters.lua"
@@ -23,10 +23,7 @@ VIAddVersionKey "LegalCopyright" "XiaoPb"
   !insertmacro ${Action} "device-tcp-accept.lua"
 !macroend
 !macro InstallLuaSource Name
-  File "${SOURCE}\examples\lua\${Name}"
-!macroend
-!macro RemoveLuaSource Name
-  Delete "$INSTDIR\examples\lua\${Name}"
+  File "${SOURCE}\scripts\lua\${Name}"
 !macroend
 
 Page instfiles
@@ -46,8 +43,10 @@ Section
 !endif
   File "${SOURCE}\LICENSE"
   File "${SOURCE}\Tabler-LICENSE"
-  SetOutPath "$INSTDIR\examples\lua"
+  SetOutPath "$INSTDIR\scripts\lua"
+  SetOverwrite off
   !insertmacro LuaExamples InstallLuaSource
+  SetOverwrite lastused
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortcut "$SMPROGRAMS\Janus.lnk" "$INSTDIR\janus-ui.exe"
@@ -64,9 +63,7 @@ Section "Uninstall"
   Delete "$INSTDIR\Lua-LICENSE"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\Tabler-LICENSE"
-  !insertmacro LuaExamples RemoveLuaSource
-  RMDir "$INSTDIR\examples\lua"
-  RMDir "$INSTDIR\examples"
+  ; Preserve all Lua sources because this directory may be the user workspace.
   Delete "$INSTDIR\Uninstall.exe"
   DeleteRegKey HKCU "${KEY}"
   RMDir "$INSTDIR"

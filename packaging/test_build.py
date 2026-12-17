@@ -42,12 +42,14 @@ class Packaging(unittest.TestCase):
                     self.assertEqual("Janus/Lua-LICENSE" in files.namelist(), enabled)
                     self.assertEqual("Janus/" + self.worker.name in files.namelist(), enabled)
                     examples = {name for name in files.namelist()
-                                if name.startswith("Janus/examples/lua/") and name.endswith(".lua")}
+                                if name.startswith("Janus/scripts/lua/") and name.endswith(".lua")}
                     self.assertEqual(examples,
-                                     {f"Janus/examples/lua/{name}" for name in build.LUA_EXAMPLES})
+                                     {f"Janus/scripts/lua/{name}" for name in build.LUA_EXAMPLES})
+                    self.assertFalse(any(name.startswith("Janus/examples/lua/")
+                                         for name in files.namelist()))
                     for name in build.LUA_EXAMPLES:
                         source = build.ROOT / "crates/janus-tools/assets/automation" / name
-                        self.assertEqual(files.read(f"Janus/examples/lua/{name}"),
+                        self.assertEqual(files.read(f"Janus/scripts/lua/{name}"),
                                          source.read_bytes())
 
     def test_windows_unsigned_first_release_only(self):
@@ -93,10 +95,13 @@ class Packaging(unittest.TestCase):
         installer = (build.ROOT / "packaging/windows.nsi").read_text(encoding="utf8")
         self.assertEqual(re.findall(r'!insertmacro \$\{Action\} "([^"]+\.lua)"', installer),
                          list(build.LUA_EXAMPLES))
-        self.assertIn("!insertmacro LuaExamples InstallLuaSource", installer)
-        self.assertIn("!insertmacro LuaExamples RemoveLuaSource", installer)
-        self.assertNotIn("RMDir /r", installer)
-        self.assertNotIn("RMDir /R", installer)
+        self.assertRegex(installer, (
+            r'SetOutPath "\$INSTDIR\\scripts\\lua"\s+SetOverwrite off\s+'
+            r'!insertmacro LuaExamples InstallLuaSource\s+SetOverwrite lastused'
+        ))
+        uninstall = installer.split('Section "Uninstall"', 1)[1]
+        self.assertNotRegex(uninstall, r'(?im)^\s*(?:!insertmacro LuaExamples|Delete.*\.lua|RMDir.*\\scripts)')
+        self.assertNotRegex(uninstall, r'(?im)^\s*RMDir\s+/r')
 
     def test_native_payload_staging_and_portable_examples(self):
         binary = self.root / "janus-ui"
@@ -138,17 +143,17 @@ class Packaging(unittest.TestCase):
                 with patch.object(build, "BINARY", binary), patch.object(build, "run", side_effect=native_tool):
                     stage = self.root / f"macos-{enabled}"
                     archive, _ = build.macos(stage)
-                    examples = stage / "Janus.app/Contents/Resources/examples/lua"
+                    examples = stage / "Janus.app/Contents/Resources/scripts/lua"
                     self.assertEqual(names(examples), expected)
                     with zipfile.ZipFile(archive) as payload:
-                        self.assertTrue(all(f"Janus.app/Contents/Resources/examples/lua/{name}"
+                        self.assertTrue(all(f"Janus.app/Contents/Resources/scripts/lua/{name}"
                                             in payload.namelist() for name in expected))
 
                     stage = self.root / f"linux-{enabled}"
                     archive, _ = build.linux(stage)
-                    self.assertEqual(names(stage / "pkg/usr/share/janus/examples/lua"), expected)
+                    self.assertEqual(names(stage / "pkg/usr/share/janus/scripts/lua"), expected)
                     with tarfile.open(archive, "r:gz") as payload:
-                        self.assertTrue(all(f"Janus/examples/lua/{name}" in payload.getnames()
+                        self.assertTrue(all(f"Janus/scripts/lua/{name}" in payload.getnames()
                                             for name in expected))
 
     def test_missing_worker_fails_before_signing(self):

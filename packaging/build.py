@@ -75,7 +75,7 @@ def stage_lua_examples(dst):
         src = source / name
         if src.is_symlink() or not src.is_file() or not src.stat().st_size:
             raise ValueError(f"Missing or invalid Lua source example: {name}")
-        dest = dst / "examples/lua" / name
+        dest = dst / "scripts/lua" / name
         put(src, dest)
         staged.append(dest)
     return staged

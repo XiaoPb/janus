@@ -79,9 +79,10 @@ graphics driver and Bluetooth stack for BLE. On installed builds use a writable
 user storage location, not /usr/bin or the signed macOS app bundle.
 
 NSIS updates only application executables, licenses, the shipped source examples,
-shortcut and uninstall metadata. Close Janus before upgrading. Uninstall uses explicit filenames and
-removes the program directory only when empty; recordings, logs and preferences
-remain. The Linux and macOS packages contain no cleanup scripts.
+shortcut and uninstall metadata. Close Janus before upgrading. Existing Lua sources are not overwritten.
+Uninstall leaves all scripts intact and removes the program directory only when
+empty; recordings, logs and preferences remain. The Linux and macOS packages
+contain no cleanup scripts.
 
 ## Optional Lua worker
 
@@ -105,16 +106,18 @@ or grant a device capability. Test staging with `python packaging/test_build.py`
 
 Both normal and Lua-enabled packages include the same seven readable Lua files.
 Their presence does not install the worker, grant device access, or execute any
-script. To run them in Janus, use a build with the optional worker. The automated
-app bootstrap installs the examples in the configured storage root's
-`scripts/lua/` once without replacing user files; that working copy is separate
-from the package reference copy.
+script. To run them in Janus, use a build with the optional worker. The app seeds
+samples once into the configured storage root's `scripts/lua/` without replacing
+user files. When the Windows storage and install roots are the same, the installer
+and Janus use the same scripts directory and preserve its existing files. Extract
+portable editions to a fresh directory rather than unpacking over an active
+scripts workspace.
 
 | Platform | Portable and installed reference copies |
 | --- | --- |
-| Windows | `Janus/examples/lua/` in ZIP; `examples/lua/` under the install directory |
-| macOS | `Janus.app/Contents/Resources/examples/lua/` in both ZIP and PKG |
-| Linux | `Janus/examples/lua/` in tar.gz; `/usr/share/janus/examples/lua/` in the DEB |
+| Windows | `Janus/scripts/lua/` in ZIP; `scripts/lua/` under the install directory |
+| macOS | `Janus.app/Contents/Resources/scripts/lua/` in both ZIP and PKG |
+| Linux | `Janus/scripts/lua/` in tar.gz; `/usr/share/janus/scripts/lua/` in the DEB |
 
 The four `preview-*.lua` files demonstrate offline byte handling, parameters,
 or sample input. The three `device-*.lua` files require deliberate opt-in with
