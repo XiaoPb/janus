@@ -98,3 +98,10 @@
 - 自动化入口：Lua API 文档 / Lua API reference（无 Worker 时仍可打开说明）。
 - 帮助窗口：Janus 帮助 / Janus Help、搜索帮助 / Search help、返回 / Back、前进 / Forward、复制代码 / Copy code、导航 / Navigation、目录 / On this page（仅帮助窗口的页内目录）。
 - 模块、页面标题、锚点和正文仅载入 `docs/help/index.json` 注册的双语帮助内容；文档正文属于用户明确要求打开的帮助资料，不转入工作区或状态栏。
+
+
+### 绘图工作区
+
+- 「分析 / Analysis」「全开分析 / Analyze all」「全关分析 / Close all」「读数轴 / Reading axis」「Y 轴组 / Y axis group」「独立轴 / Own axis」「Y1」至「Y5」。
+- 「导入设置 / CSV settings」「频率 / Sample rate」「数值 X / Numeric X」「高度 / Height」「区间放大 / Box zoom」「撤销缩放 / Undo zoom」「全范围 / Full range」「缩略轴 / Overview」。
+- X 列及跳行错误属于动作所需的结构化反馈；无效值不清空既有绘图，不把 CSV 内容单独复制到调试文字。
