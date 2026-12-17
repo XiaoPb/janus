@@ -24,7 +24,9 @@ enum Request {
     Release,
 }
 pub(super) struct Port {
-    commands: channel::Sender<Write>,
+    commands: channel::Sender<Work>,
+    #[cfg(windows)]
+    read_reserved: Arc<AtomicBool>,
     requests: channel::UnboundedSender<Request>,
     busy: AtomicBool,
     retired: AtomicBool,
@@ -84,7 +86,163 @@ impl Drop for Shutdown<'_> {
     }
 }
 pub struct GattLease(Arc<Port>);
+
+#[cfg(windows)]
+const QUEUED: u8 = 0;
+#[cfg(windows)]
+const STARTED: u8 = 1;
+#[cfg(windows)]
+const ABANDONED: u8 = 2;
+
+#[cfg(windows)]
+pub(super) fn read_timeout() -> Error {
+    Error::Operation("BLE read timeout".into())
+}
+
+/// Private result from one uncached Windows GATT read, not receive traffic.
+/// Dropping the object prevents an operation which the actor has not started.
+#[cfg(windows)]
+pub struct PendingGattRead {
+    port: std::sync::Weak<Port>,
+    state: Arc<std::sync::atomic::AtomicU8>,
+    reply: flume::Receiver<Result<Vec<u8>>>,
+    deadline: Instant,
+}
+#[cfg(windows)]
+impl PendingGattRead {
+    pub fn try_result(&mut self) -> Result<Option<Vec<u8>>> {
+        if self
+            .port
+            .upgrade()
+            .is_none_or(|p| p.retired.load(Ordering::Acquire))
+        {
+            self.abandon();
+            return Err(Error::NotOpen);
+        }
+        match self.reply.try_recv() {
+            Ok(value) => value.map(Some),
+            Err(flume::TryRecvError::Disconnected) => Err(Error::NotOpen),
+            Err(flume::TryRecvError::Empty) if Instant::now() >= self.deadline => {
+                self.abandon();
+                Err(read_timeout())
+            }
+            Err(flume::TryRecvError::Empty) => Ok(None),
+        }
+    }
+    fn abandon(&self) {
+        let _ = self
+            .state
+            .compare_exchange(QUEUED, ABANDONED, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+#[cfg(windows)]
+impl Drop for PendingGattRead {
+    fn drop(&mut self) {
+        self.abandon();
+    }
+}
+
+#[cfg(windows)]
+pub(super) struct Read {
+    pub(super) path: Path,
+    pub(super) deadline: Instant,
+    state: Arc<std::sync::atomic::AtomicU8>,
+    reserved: Option<Arc<AtomicBool>>,
+    reply: Option<flume::Sender<Result<Vec<u8>>>>,
+}
+#[cfg(windows)]
+impl Read {
+    pub(super) fn claim(&mut self) -> bool {
+        if Instant::now() >= self.deadline {
+            self.settle(Err(read_timeout()));
+            return false;
+        }
+        self.state
+            .compare_exchange(QUEUED, STARTED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+    pub(super) fn settle(&mut self, result: Result<Vec<u8>>) {
+        if let Some(reserved) = self.reserved.take() {
+            reserved.store(false, Ordering::Release);
+        }
+        self.complete(result);
+    }
+    pub(super) fn complete(&mut self, result: Result<Vec<u8>>) {
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.try_send(result);
+        }
+    }
+}
+#[cfg(windows)]
+impl Drop for Read {
+    fn drop(&mut self) {
+        self.settle(Err(Error::NotOpen));
+    }
+}
+
 impl Session {
+    /// Only unambiguous characteristics whose Windows backend advertises read.
+    #[cfg(windows)]
+    pub fn ble_readable_paths(&self) -> Vec<Path> {
+        self.gatt
+            .as_ref()
+            .map(|catalog| catalog.lock().readable.clone())
+            .unwrap_or_default()
+    }
+
+    /// Admit a private read for the exact full UUID path. The L2 caller must
+    /// perform its own session/epoch/run and read authorization first.
+    #[cfg(windows)]
+    pub fn begin_gatt_read(&self, path: Path, deadline: Instant) -> Result<PendingGattRead> {
+        let now = Instant::now();
+        if deadline <= now || deadline.saturating_duration_since(now) > LIMIT {
+            return Err(Error::InvalidConfiguration(
+                "invalid BLE read deadline".into(),
+            ));
+        }
+        if crate::session::Transport::state(self) != crate::session::State::Open {
+            return Err(Error::NotOpen);
+        }
+        let port = {
+            let catalog = self.gatt.as_ref().ok_or(Error::Unsupported)?.lock();
+            if !catalog.readable.contains(&path) {
+                return Err(Error::Unsupported);
+            }
+            catalog.port.clone().ok_or(Error::NotOpen)?
+        };
+        if port.retired.load(Ordering::Acquire) || port.commands.is_closed() {
+            return Err(Error::NotOpen);
+        }
+        // Pair the reservation and conflicting lease checks in the same
+        // sequentially consistent order, including on weakly ordered CPUs.
+        port.read_reserved
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .map_err(|_| Error::Operation("GATT read busy".into()))?;
+        let (tx, rx) = flume::bounded(1);
+        let state = Arc::new(std::sync::atomic::AtomicU8::new(QUEUED));
+        let read = Read {
+            path,
+            deadline,
+            state: state.clone(),
+            reserved: Some(port.read_reserved.clone()),
+            reply: Some(tx),
+        };
+        if port.busy.load(Ordering::SeqCst) {
+            return Err(Error::Operation("GATT busy".into()));
+        }
+        port.commands
+            .try_send(Work::Read(read))
+            .map_err(|e| match e {
+                channel::error::TrySendError::Full(_) => Error::QueueFull,
+                _ => Error::NotOpen,
+            })?;
+        Ok(PendingGattRead {
+            port: Arc::downgrade(&port),
+            state,
+            reply: rx,
+            deadline,
+        })
+    }
     pub fn ble_address(&self) -> Option<String> {
         let port = self.gatt.as_ref()?.lock().port.clone()?;
         let address = port.state.lock().address.clone();
@@ -106,8 +264,13 @@ impl Session {
             return Err(Error::NotOpen);
         }
         port.busy
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .map_err(|_| Error::Operation("GATT busy".into()))?;
+        #[cfg(windows)]
+        if port.read_reserved.load(Ordering::SeqCst) {
+            port.busy.store(false, Ordering::Release);
+            return Err(Error::Operation("GATT read busy".into()));
+        }
         Ok(GattLease(port))
     }
 }
@@ -163,7 +326,7 @@ impl GattLease {
         let permit = Arc::new(());
         self.0
             .commands
-            .try_send(Write {
+            .try_send(Work::Write(Write {
                 explicit: Some(ExplicitWrite {
                     path,
                     without,
@@ -174,7 +337,7 @@ impl GattLease {
                 session_mode: None,
                 bytes: data.to_vec(),
                 ack: Some(ack),
-            })
+            }))
             .map_err(|e| match e {
                 channel::error::TrySendError::Full(_) => Error::QueueFull,
                 _ => Error::NotOpen,
@@ -208,7 +371,7 @@ async fn resolve<B: BleBackend>(backend: &B, id: &B::Id, address: Option<String>
 pub(super) async fn run<B: BleBackend>(
     backend: &B,
     mut cfg: BleConfig<B::Id>,
-    (tx, mut commands): (channel::Sender<Write>, channel::Receiver<Write>),
+    (tx, mut commands): (channel::Sender<Work>, channel::Receiver<Work>),
     mut cancel: oneshot::Receiver<()>,
     ready: &mut Option<mpsc::Sender<Result<()>>>,
     out: &Output,
@@ -216,6 +379,8 @@ pub(super) async fn run<B: BleBackend>(
     let (requests, mut control) = channel::unbounded_channel();
     let port = Arc::new(Port {
         commands: tx,
+        #[cfg(windows)]
+        read_reserved: Arc::new(AtomicBool::new(false)),
         requests,
         busy: AtomicBool::new(false),
         retired: AtomicBool::new(false),
@@ -320,6 +485,8 @@ mod tests {
         let (requests, _) = channel::unbounded_channel();
         let port = Arc::new(Port {
             commands,
+            #[cfg(windows)]
+            read_reserved: Arc::new(AtomicBool::new(false)),
             requests,
             busy: AtomicBool::new(true),
             retired: AtomicBool::new(false),

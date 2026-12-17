@@ -20,6 +20,8 @@ mod lease;
 mod native;
 pub use bluest::DeviceId as NativeDeviceId;
 pub use lease::GattLease;
+#[cfg(windows)]
+pub use lease::PendingGattRead;
 use lease::Port;
 pub use native::NativeBle;
 
@@ -85,6 +87,8 @@ impl WriteMode {
 #[derive(Default, Clone)]
 pub(crate) struct Catalog {
     pub channels: Vec<Channel>,
+    #[cfg(windows)]
+    readable: Vec<Path>,
     port: Option<std::sync::Arc<Port>>,
     pub unavailable: Vec<Path>,
 }
@@ -120,6 +124,14 @@ pub trait BleBackend: Send + Sync + 'static {
 }
 #[allow(async_fn_in_trait)]
 pub trait Gatt {
+    #[cfg(windows)]
+    fn readable(&self, _path: Path) -> bool {
+        false
+    }
+    #[cfg(windows)]
+    async fn read(&self, _path: Path) -> Result<Vec<u8>> {
+        Err(Error::Unsupported)
+    }
     fn indicates(&self, _path: Path) -> bool {
         false
     }
@@ -236,9 +248,23 @@ impl Drop for Write {
         self.complete(Err(Error::NotOpen));
     }
 }
+enum Work {
+    Write(Write),
+    #[cfg(windows)]
+    Read(lease::Read),
+}
+impl Work {
+    fn into_write(self) -> Write {
+        match self {
+            Self::Write(write) => write,
+            #[cfg(windows)]
+            Self::Read(_) => unreachable!("failed enqueue was a write"),
+        }
+    }
+}
 struct Worker {
     cancel: Option<oneshot::Sender<()>>,
-    commands: channel::Sender<Write>,
+    commands: channel::Sender<Work>,
     task: thread::JoinHandle<Result<()>>,
 }
 #[derive(Clone, Default)]
@@ -273,7 +299,7 @@ impl Output {
 async fn serve<C: Gatt, I>(
     conn: &mut C,
     cfg: &BleConfig<I>,
-    commands: &mut channel::Receiver<Write>,
+    commands: &mut channel::Receiver<Work>,
     ready: &mut Option<mpsc::Sender<Result<()>>>,
     out: &Output,
     port: &std::sync::Arc<Port>,
@@ -291,6 +317,10 @@ async fn serve<C: Gatt, I>(
     for group in discovered.chunk_by(|a, b| a.path == b.path) {
         if let [single] = group {
             catalog.channels.push(*single);
+            #[cfg(windows)]
+            if conn.readable(single.path) {
+                catalog.readable.push(single.path);
+            }
         } else if group.iter().any(|c| c.notify) {
             catalog.unavailable.push(group[0].path);
         }
@@ -366,7 +396,56 @@ async fn serve<C: Gatt, I>(
     // Preserve a single write future across all incoming notifications.
     // Dropping this future cancels the pending acknowledgement exactly once.
     let writer = async {
-        while let Some(mut req) = commands.recv().await {
+        while let Some(work) = commands.recv().await {
+            let mut req = match work {
+                Work::Write(write) => write,
+                #[cfg(windows)]
+                Work::Read(mut read) => {
+                    let exact = discovered.iter().filter(|c| c.path == read.path).count() == 1
+                        && conn.readable(read.path);
+                    if reopened || port.leased() || !exact {
+                        read.settle(Err(Error::Unsupported));
+                    } else if read.claim() {
+                        // Do not issue a second native operation merely because
+                        // the caller timed out. Keep polling this exact WinRT
+                        // future with RX notifications until it settles.
+                        let native_limit = tokio::time::Instant::now() + LIMIT;
+                        let started = conn.read(read.path);
+                        tokio::pin!(started);
+                        let outcome = tokio::select! {
+                            biased;
+                            result=&mut started=>Some(result),
+                            _=tokio::time::sleep_until(read.deadline.into())=>None,
+                        };
+                        match outcome {
+                            Some(result) => read.settle(if Instant::now() >= read.deadline {
+                                Err(lease::read_timeout())
+                            } else {
+                                result.and_then(|bytes| {
+                                    if bytes.len() <= 512 {
+                                        Ok(bytes)
+                                    } else {
+                                        Err(Error::Operation("GATT value exceeds 512 bytes".into()))
+                                    }
+                                })
+                            }),
+                            None => {
+                                read.complete(Err(lease::read_timeout()));
+                                if tokio::time::timeout_at(native_limit, &mut started)
+                                    .await
+                                    .is_err()
+                                {
+                                    return Err(Error::Operation(
+                                        "BLE read did not settle; reconnect the device".into(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+            };
             let (path, without_response) = if let Some(explicit) = &req.explicit {
                 if !explicit.active() {
                     req.complete(Err(Error::NotOpen));
@@ -495,13 +574,13 @@ impl<B: BleBackend> BleTransport<B> {
             .ok_or(Error::NotOpen)?;
         let (tx, rx) = mpsc::channel();
         w.commands
-            .try_send(Write {
+            .try_send(Work::Write(Write {
                 explicit: None,
                 session_mode: None,
                 bytes: data.to_vec(),
                 ack: Some(tx),
                 session: None,
-            })
+            }))
             .map_err(|e| match e {
                 channel::error::TrySendError::Full(_) => {
                     Error::Operation("BLE write queue full".into())
@@ -661,11 +740,12 @@ impl<B: BleBackend> From<BleTransport<B>> for Session {
                             ack: None,
                             session: Some((t.out.session.as_ref().unwrap().clone(), id, request)),
                         };
-                        if let Err(e) = worker.commands.try_send(write) {
-                            let (mut write, error) = match e {
+                        if let Err(e) = worker.commands.try_send(Work::Write(write)) {
+                            let (write, error) = match e {
                                 channel::error::TrySendError::Full(w) => (w, Error::QueueFull),
                                 channel::error::TrySendError::Closed(w) => (w, Error::NotOpen),
                             };
+                            let mut write = write.into_write();
                             let (_, id, request) = write.session.take().unwrap();
                             out.sent(id, request, Err(error));
                         }

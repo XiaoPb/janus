@@ -33,6 +33,16 @@ struct Fake {
     calls: Arc<Mutex<Vec<&'static str>>>,
     ends: bool,
     burst: Option<Arc<Burst>>,
+    #[cfg(windows)]
+    read_burst: Option<Arc<ReadBurst>>,
+    #[cfg(windows)]
+    duplicate_read: bool,
+}
+#[cfg(windows)]
+struct ReadBurst {
+    started: mpsc::Sender<Path>,
+    release: tokio::sync::Notify,
+    fail: std::sync::atomic::AtomicBool,
 }
 struct Burst {
     notifications: Mutex<Option<channel::Receiver<u8>>>,
@@ -74,6 +84,21 @@ impl BleBackend for Fake {
     }
 }
 impl Gatt for Fake {
+    #[cfg(windows)]
+    fn readable(&self, path: Path) -> bool {
+        self.read_burst.is_some() && (path == RX || self.duplicate_read && path == EXTRA)
+    }
+    #[cfg(windows)]
+    async fn read(&self, path: Path) -> Result<Vec<u8>> {
+        let read = self.read_burst.as_ref().ok_or(Error::Unsupported)?;
+        read.started.send(path).unwrap();
+        read.release.notified().await;
+        if read.fail.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            Err(Error::Operation("fixture ATT error".into()))
+        } else {
+            Ok(vec![99])
+        }
+    }
     async fn discover(&mut self) -> Result<Vec<Channel>> {
         self.log("discover");
         let mut channels = vec![
@@ -103,6 +128,16 @@ impl Gatt for Fake {
                 write: false,
                 write_without_response: false,
             });
+        }
+        #[cfg(windows)]
+        if self.duplicate_read {
+            let duplicated = Channel {
+                path: EXTRA,
+                notify: false,
+                write: false,
+                write_without_response: false,
+            };
+            channels.extend([duplicated, duplicated]);
         }
         Ok(channels)
     }
@@ -619,4 +654,180 @@ fn lease_reconnect_retains_route_and_isolates_boot_traffic() {
             .count(),
         2
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn read_is_exact_private_and_does_not_consume_notifications() {
+    use crate::session::{Event, Transport as _};
+    let (notify_tx, notify_rx) = channel::channel(8);
+    let (started, started_rx) = mpsc::channel();
+    let reads = Arc::new(ReadBurst {
+        started,
+        release: tokio::sync::Notify::new(),
+        fail: Default::default(),
+    });
+    let (unused, _) = mpsc::channel();
+    let fake = Fake {
+        read_burst: Some(reads.clone()),
+        duplicate_read: true,
+        burst: Some(Arc::new(Burst {
+            notifications: Mutex::new(Some(notify_rx)),
+            started: unused,
+            release: tokio::sync::Notify::new(),
+        })),
+        ..Default::default()
+    };
+    let mut session = Session::from(BleTransport::new(fake, config()));
+    let events = session.take_events().unwrap();
+    let wait = Duration::from_secs(2);
+    let next = || events.recv_timeout(wait).unwrap();
+    session.open().unwrap();
+    assert_eq!(next(), Event::Opening);
+    assert_eq!(next(), Event::Opened);
+    assert_eq!(session.ble_readable_paths(), vec![RX]);
+    assert_eq!(
+        session.begin_gatt_read(EXTRA, Instant::now() + wait).err(),
+        Some(Error::Unsupported)
+    );
+    assert_eq!(
+        session.begin_gatt_read(TX, Instant::now() + wait).err(),
+        Some(Error::Unsupported)
+    );
+    assert_eq!(
+        session
+            .begin_gatt_read(Path { service: 8, ..RX }, Instant::now() + wait)
+            .err(),
+        Some(Error::Unsupported)
+    );
+    let mut read = session.begin_gatt_read(RX, Instant::now() + wait).unwrap();
+    assert_eq!(started_rx.recv_timeout(wait).unwrap(), RX);
+    assert!(session.begin_gatt_read(RX, Instant::now() + wait).is_err());
+    assert!(session.lease_gatt().is_err());
+    notify_tx.try_send(7).unwrap();
+    assert!(
+        matches!(next(),Event::Data{packet,request_id:None} if packet.direction==Direction::Rx && packet.route==RX.into() && *packet.payload==[7])
+    );
+    assert_eq!(read.try_result().unwrap(), None);
+    reads.release.notify_one();
+    let until = Instant::now() + wait;
+    loop {
+        if let Some(bytes) = read.try_result().unwrap() {
+            assert_eq!(bytes, vec![99]);
+            break;
+        }
+        assert!(Instant::now() < until);
+        thread::yield_now();
+    }
+    assert!(events.try_recv().is_err());
+    session.close().unwrap();
+    assert_eq!(next(), Event::Closing);
+    assert!(matches!(next(), Event::Closed { .. }));
+}
+
+#[cfg(windows)]
+#[test]
+fn abandoned_timed_out_and_closed_reads_never_supply_other_results() {
+    use crate::session::{Event, Transport as _};
+    let (notify_tx, notify_rx) = channel::channel(8);
+    let (started, read_started) = mpsc::channel();
+    let reads = Arc::new(ReadBurst {
+        started,
+        release: tokio::sync::Notify::new(),
+        fail: Default::default(),
+    });
+    let (started, write_started) = mpsc::channel();
+    let write = Arc::new(Burst {
+        notifications: Mutex::new(Some(notify_rx)),
+        started,
+        release: tokio::sync::Notify::new(),
+    });
+    let fake = Fake {
+        read_burst: Some(reads.clone()),
+        burst: Some(write.clone()),
+        ..Default::default()
+    };
+    let mut session = Session::from(BleTransport::new(fake, config()));
+    let events = session.take_events().unwrap();
+    let wait = Duration::from_secs(2);
+    let next = || events.recv_timeout(wait).unwrap();
+    let good_deadline = || Instant::now() + wait;
+    let spin_read = |session: &Session, deadline: Instant| {
+        let until = good_deadline();
+        loop {
+            match session.begin_gatt_read(RX, deadline) {
+                Ok(read) => break read,
+                Err(Error::Operation(s)) if s == "GATT read busy" && Instant::now() < until => {
+                    thread::yield_now()
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+    };
+    let finished = |read: &mut PendingGattRead| {
+        let until = good_deadline();
+        loop {
+            match read.try_result() {
+                Ok(None) if Instant::now() < until => thread::yield_now(),
+                result => break result,
+            }
+        }
+    };
+    session.open().unwrap();
+    assert_eq!(next(), Event::Opening);
+    assert_eq!(next(), Event::Opened);
+
+    for explicit_timeout in [false, true] {
+        let id = session.send(SendRequest::bytes([1, 2])).unwrap();
+        write_started.recv_timeout(wait).unwrap();
+        let deadline = if explicit_timeout {
+            Instant::now() + Duration::from_millis(30)
+        } else {
+            good_deadline()
+        };
+        let mut queued = session.begin_gatt_read(RX, deadline).unwrap();
+        if explicit_timeout {
+            assert_eq!(finished(&mut queued), Err(lease::read_timeout()));
+        }
+        drop(queued);
+        assert!(session.begin_gatt_read(RX, good_deadline()).is_err());
+        write.release.notify_one();
+        assert!(matches!(next(),Event::Data{request_id:Some(req),..} if req==id));
+    }
+
+    let mut expired = spin_read(&session, Instant::now() + Duration::from_millis(120));
+    assert_eq!(read_started.recv_timeout(wait).unwrap(), RX);
+    assert_eq!(finished(&mut expired), Err(lease::read_timeout()));
+    assert!(session.begin_gatt_read(RX, good_deadline()).is_err());
+    notify_tx.try_send(88).unwrap();
+    assert!(matches!(next(),Event::Data{packet,request_id:None} if *packet.payload==[88]));
+    reads.release.notify_one();
+    let mut failed = spin_read(&session, good_deadline());
+    assert_eq!(read_started.recv_timeout(wait).unwrap(), RX);
+    reads.fail.store(true, std::sync::atomic::Ordering::Release);
+    reads.release.notify_one();
+    assert_eq!(
+        finished(&mut failed),
+        Err(Error::Operation("fixture ATT error".into()))
+    );
+    assert!(
+        events.try_recv().is_err(),
+        "read application error stays private"
+    );
+    assert!(
+        read_started.try_recv().is_err(),
+        "abandoned requests never reached adapter"
+    );
+
+    let mut active = session.begin_gatt_read(RX, good_deadline()).unwrap();
+    assert_eq!(read_started.recv_timeout(wait).unwrap(), RX);
+    session.close().unwrap();
+    assert_eq!(next(), Event::Closing);
+    assert!(matches!(next(), Event::Closed { .. }));
+    assert_eq!(finished(&mut active), Err(Error::NotOpen));
+    assert_eq!(
+        session.begin_gatt_read(RX, good_deadline()).err(),
+        Some(Error::NotOpen)
+    );
+    assert!(events.try_recv().is_err());
 }
