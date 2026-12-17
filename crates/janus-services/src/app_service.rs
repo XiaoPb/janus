@@ -34,7 +34,9 @@ use crate::{
 use janus_protocols::{DecodeEvent, TextCodec, session::Session};
 mod binding;
 mod lua_connect;
+mod lua_listener;
 pub use lua_connect::{LuaConnections, LuaProfile};
+pub use lua_listener::{LuaTcpListeners, LuaTcpPeer};
 #[cfg(all(windows, feature = "mcp-local-dev"))]
 mod mcp_uart_open;
 #[cfg(all(windows, feature = "mcp-local-dev"))]
@@ -385,6 +387,7 @@ pub struct AppService {
     pub(crate) automation: crate::automation::Manager,
     pub(crate) automation_devices: HashMap<DeviceId, crate::automation_plans::DeviceIdentity>,
     lua_leases: lua_connect::Leases,
+    lua_tcp_leases: lua_listener::Leases,
     mode: ServiceMode,
     event_bus: EventBus,
     settings: SettingsStore,
@@ -425,6 +428,7 @@ impl AppService {
         Self {
             mode,
             lua_leases: Default::default(),
+            lua_tcp_leases: Default::default(),
             automation: Default::default(),
             automation_devices: HashMap::new(),
             event_bus: EventBus::default(),
@@ -923,6 +927,7 @@ impl AppService {
     /// Dispatch one fair, bounded batch after a readiness notification.
     pub fn dispatch_ready(&mut self) {
         self.reap_lua_connections();
+        self.reap_lua_tcp_listeners();
         if self.mode != ServiceMode::Hardware {
             return;
         }
@@ -932,6 +937,7 @@ impl AppService {
                 self.handle_device_event(device_id, event);
             }
         }
+        self.reap_lua_closing_guards();
     }
 
     fn handle_device_event(&mut self, device_id: DeviceId, event: DeviceEvent) {

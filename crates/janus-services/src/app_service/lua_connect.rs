@@ -157,28 +157,91 @@ impl Run {
 #[derive(Default)]
 pub(super) struct Leases {
     service: Arc<()>,
-    owned: HashMap<SessionKey, Weak<Run>>,
+    owned: HashMap<SessionKey, Lease>,
+    closing_guards: HashMap<SessionKey, Arc<()>>,
+}
+
+struct Lease {
+    run: Weak<Run>,
+    serial_port: Option<String>,
+    guard: Option<Arc<()>>,
+}
+
+impl Lease {
+    fn active(&self) -> bool {
+        self.run.upgrade().is_some_and(|r| r.active())
+    }
+
+    fn belongs_to(&self, run: &Arc<Run>) -> bool {
+        self.run.ptr_eq(&Arc::downgrade(run))
+    }
 }
 
 impl AppService {
+    /// Resolve the immutable endpoint only for an exact live Lua-owned UART.
+    pub(crate) fn lua_serial_port(&self, key: SessionKey) -> Option<&str> {
+        let lease = self.lua_leases.owned.get(&key)?;
+        if self.session_key(key.session_id) != Some(key) || !lease.active() {
+            return None;
+        }
+        lease.serial_port.as_deref()
+    }
+
+    pub(super) fn reap_lua_closing_guards(&mut self) {
+        self.lua_leases
+            .closing_guards
+            .retain(|key, _| self.devices.key(key.session_id) == Some(*key));
+    }
+
     /// Handle an abandoned runner as well as explicit shutdown. A later epoch
     /// using the same numeric ID is never closed by an old lease.
     pub(super) fn reap_lua_connections(&mut self) {
+        self.reap_lua_closing_guards();
         self.lua_leases.owned.retain(|key, owner| {
             if self.devices.key(key.session_id) != Some(*key) {
                 return false;
             }
-            if owner.upgrade().is_some_and(|r| r.active()) {
+            if owner.active() {
                 return true;
             }
-            self.devices.disconnect(key.session_id).is_err()
+            if self.devices.disconnect(key.session_id).is_err() {
+                return true;
+            }
+            if let Some(guard) = owner.guard.take() {
+                self.lua_leases.closing_guards.insert(*key, guard);
+            }
+            false
         });
+    }
+}
+
+struct Prepared {
+    result: Option<Outcome<Ready>>,
+    guard: Option<Arc<()>>,
+}
+
+impl Prepared {
+    fn take(mut self) -> Outcome<(Ready, Option<Arc<()>>)> {
+        Ok((self.result.take().ok_or(UNAVAILABLE)??, self.guard.take()))
+    }
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        #[cfg(feature = "ble-native")]
+        if self.guard.is_some()
+            && matches!(self.result, Some(Ok(Ready::Ble(_))))
+            && let (Some(Ok(Ready::Ble(ready))), Some(guard)) =
+                (self.result.take(), self.guard.take())
+        {
+            ready.discard_with_guard(guard);
+        }
     }
 }
 
 enum State {
     Frozen(LuaProfile),
-    Pending(flume::Receiver<Outcome<Ready>>),
+    Pending(flume::Receiver<Prepared>),
     Live(SessionKey),
     Closed,
     Spent,
@@ -198,6 +261,13 @@ fn serial_available(app: &AppService, port: &str) -> Outcome<()> {
 }
 
 impl Ready {
+    fn serial_port(&self) -> Option<&str> {
+        match self {
+            Self::Serial(params, ..) => Some(&params.port_name),
+            _ => None,
+        }
+    }
+
     fn attach(self, app: &mut AppService) -> Outcome<SessionKey> {
         match self {
             Self::Serial(params, handle, started) => {
@@ -288,6 +358,30 @@ impl LuaConnections {
         Ok((caps.tx.clone(), caps.rx.clone()))
     }
 
+    /// Bind explicit permission to this run's UART and its exact worker host.
+    pub fn authorize_serial_config(
+        &self,
+        app: &mut AppService,
+        alias: &str,
+        host: &crate::automation::ExternalHost,
+    ) -> Outcome<()> {
+        self.check_service(app)?;
+        if !self.run.active() {
+            return Err(EXPIRED);
+        }
+        let grant = self.grants.get(alias).ok_or(INVALID)?;
+        let State::Live(key) = grant.state else {
+            return Err(UNAVAILABLE);
+        };
+        Self::check_live(app, &self.run, key)?;
+        if self.transport(alias) != Some(TransportType::Serial)
+            || app.lua_serial_port(key).is_none()
+        {
+            return Err(INVALID);
+        }
+        app.grant_lua_serial_config(key, host)
+    }
+
     fn check_service(&self, app: &AppService) -> Outcome<()> {
         if app.mode != ServiceMode::Hardware
             || self
@@ -305,7 +399,7 @@ impl LuaConnections {
             .lua_leases
             .owned
             .get(&key)
-            .is_some_and(|lease| lease.ptr_eq(&Arc::downgrade(run)))
+            .is_some_and(|lease| lease.belongs_to(run))
             && app
                 .live_session(key)
                 .is_some_and(|v| v.state == TransportState::Open)
@@ -317,11 +411,26 @@ impl LuaConnections {
     }
 
     pub fn begin(&mut self, app: &AppService, alias: &str) -> Outcome<()> {
+        self.begin_guarded(app, alias, None)
+    }
+
+    /// Hold an in-process BLE reservation until native preparation stops or
+    /// the opened device enters the exact-session lease. The native occupancy
+    /// check remains an independent requirement before connecting.
+    pub fn begin_guarded(
+        &mut self,
+        app: &AppService,
+        alias: &str,
+        guard: Option<Arc<()>>,
+    ) -> Outcome<()> {
         self.check_service(app)?;
         if !self.run.active() {
             return Err(EXPIRED);
         }
         let grant = self.grants.get_mut(alias).ok_or(INVALID)?;
+        if guard.is_some() && grant.transport != TransportType::BleNative {
+            return Err(INVALID);
+        }
         match &grant.state {
             State::Pending(_) => return Ok(()),
             State::Live(key) => return Self::check_live(app, &self.run, *key),
@@ -345,9 +454,14 @@ impl LuaConnections {
                 if !run.upgrade().is_some_and(|r| r.active()) || tx.is_disconnected() {
                     return;
                 }
-                let mut prepared = (profile.prepare)(&|| {
+                let result = (profile.prepare)(&|| {
                     !tx.is_disconnected() && run.upgrade().is_some_and(|r| r.active())
                 });
+                let mut prepared = Prepared {
+                    result: Some(result),
+                    guard,
+                };
+
                 // A dropped or expired request never leaves an open transport
                 // queued indefinitely. Discard late successes on the opener.
                 while let Some(r) = run.upgrade().filter(|r| r.active()) {
@@ -377,19 +491,33 @@ impl LuaConnections {
         let result = match &grant.state {
             State::Live(key) => return Self::check_live(app, &self.run, *key).map(|_| Some(*key)),
             State::Pending(rx) => match rx.try_recv() {
-                Ok(r) => r,
+                Ok(r) => Ok(r),
                 Err(flume::TryRecvError::Empty) => return Ok(None),
                 Err(flume::TryRecvError::Disconnected) => Err(UNAVAILABLE),
             },
             _ => return Err(UNAVAILABLE),
         };
         grant.state = State::Spent;
-        let ready = result?;
+        let prepared = result?;
         if !self.run.active() {
             return Err(EXPIRED);
         }
+        // Any attach rejection must run the prepared guard's disposal path.
+        let next = app.next_device_id;
+        if app.connections.contains_key(&next) || app.devices.key(next).is_some() {
+            return Err(UNAVAILABLE);
+        }
+        let (ready, guard) = prepared.take()?;
+        let serial_port = ready.serial_port().map(str::to_owned);
         let key = ready.attach(app)?;
-        app.lua_leases.owned.insert(key, Arc::downgrade(&self.run));
+        app.lua_leases.owned.insert(
+            key,
+            Lease {
+                run: Arc::downgrade(&self.run),
+                serial_port,
+                guard,
+            },
+        );
         grant.state = State::Live(key);
         if !self.run.active() {
             self.shutdown(app);
@@ -414,12 +542,17 @@ impl LuaConnections {
                     .lua_leases
                     .owned
                     .get(&key)
-                    .is_some_and(|lease| lease.ptr_eq(&Arc::downgrade(&self.run)))
+                    .is_some_and(|lease| lease.belongs_to(&self.run))
                 {
                     if app.session_key(key.session_id) == Some(key) {
                         app.request_disconnect(key).map_err(|_| UNAVAILABLE)?;
                     }
-                    app.lua_leases.owned.remove(&key);
+                    if let Some(lease) = app.lua_leases.owned.remove(&key)
+                        && let Some(guard) = lease.guard
+                        && app.session_key(key.session_id) == Some(key)
+                    {
+                        app.lua_leases.closing_guards.insert(key, guard);
+                    }
                 }
             }
             State::Frozen(_) | State::Spent => return Err(UNAVAILABLE),
@@ -571,6 +704,7 @@ mod tests {
                 Instant::now(),
             )
             .unwrap();
+        assert!(run.authorize_serial_config(&mut app, "aux", &io).is_err());
         io.finish(Ok(()));
         let borrowed = app.connect_tcp(listener.local_addr().unwrap()).unwrap();
         let _user_peer = accept(&listener);
@@ -681,7 +815,10 @@ mod tests {
             characteristic: 13,
         };
         #[derive(Clone)]
-        struct Fixture(flume::Sender<Path>);
+        struct Fixture {
+            subscribed: flume::Sender<Path>,
+            close_gate: Option<(flume::Sender<()>, flume::Receiver<()>)>,
+        }
         impl BleBackend for Fixture {
             type Id = u8;
             type Connection = Self;
@@ -706,13 +843,17 @@ mod tests {
                     .collect())
             }
             async fn subscribe(&self, rx: Path) -> Res<impl Stream<Item = Res<Vec<u8>>> + '_> {
-                self.0.send(rx).unwrap();
+                self.subscribed.send(rx).unwrap();
                 Ok(stream::pending())
             }
             async fn write(&self, _: Path, _: &[u8], _: bool) -> Res<()> {
                 panic!("unsolicited write")
             }
             async fn disconnect(self) -> Res<()> {
+                if let Some((closing, wait)) = self.close_gate {
+                    let _ = closing.try_send(());
+                    let _ = wait.recv_async().await;
+                }
                 Ok(())
             }
         }
@@ -722,7 +863,10 @@ mod tests {
             let mut app = AppService::new();
             let mut run = roster(
                 LuaProfile::ble(
-                    Fixture(tx),
+                    Fixture {
+                        subscribed: tx,
+                        close_gate: None,
+                    },
                     BleConfig {
                         id: 3,
                         rx: RX,
@@ -740,6 +884,48 @@ mod tests {
             assert!(app.ble_unavailable_notifications(key).contains(&OTHER));
             run.shutdown(&mut app);
             closed(&mut app, key);
+        }
+
+        #[test]
+        fn closing_pending_guarded_gatt_keeps_reservation_through_driver_shutdown() {
+            let (subscribed, sub) = flume::bounded(1);
+            let (closing, close_seen) = flume::bounded(1);
+            let (allow_close, wait) = flume::bounded(1);
+            let mut app = AppService::new();
+            let mut run = roster(
+                LuaProfile::ble(
+                    Fixture {
+                        subscribed,
+                        close_gate: Some((closing, wait)),
+                    },
+                    BleConfig {
+                        id: 3,
+                        rx: RX,
+                        tx: TX,
+                        without_response: false,
+                    },
+                )
+                .unwrap(),
+            );
+            let reservation = Arc::new(());
+            let observe = Arc::downgrade(&reservation);
+            run.begin_guarded(&app, "aux", Some(reservation)).unwrap();
+            assert_eq!(sub.recv_timeout(Duration::from_secs(2)), Ok(RX));
+            // The app never polls the ready result. Cancelling drops the
+            // receiver and must keep the reservation while shutdown waits.
+            run.close(&mut app, "aux").unwrap();
+            close_seen.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(observe.upgrade().is_some());
+            assert_eq!(app.next_device_id, 1);
+            allow_close.send(()).unwrap();
+            let until = Instant::now() + Duration::from_secs(2);
+            while observe.upgrade().is_some() {
+                assert!(
+                    Instant::now() < until,
+                    "reservation retained after shutdown"
+                );
+                thread::sleep(Duration::from_millis(2));
+            }
         }
     }
 }

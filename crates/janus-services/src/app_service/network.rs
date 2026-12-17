@@ -9,7 +9,7 @@ use janus_transports::{
 };
 use std::{
     io,
-    net::{SocketAddr, TcpListener},
+    net::{SocketAddr, TcpListener, TcpStream},
     path::PathBuf,
 };
 
@@ -402,6 +402,9 @@ impl AppService {
 /// The listener is not a stream. Send and recording target a concrete accepted peer.
 pub const TCP_LISTENER_MAX_PEERS: usize = 8;
 const TCP_LISTENER_MAX: usize = 4;
+// The Lua host issues at most 64 provisioned device IDs in one run. Keep
+// exact close rights for all granted peers even after their sockets retire.
+const LUA_TCP_PEER_GRANT_MAX: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TcpAcceptedPeer {
@@ -419,6 +422,42 @@ pub struct TcpListenerStatus {
 struct Listener {
     socket: TcpListener,
     status: TcpListenerStatus,
+    lua: bool,
+    lua_peer_grants: Vec<SessionKey>,
+}
+
+/// A single arrival from a Lua-owned listener. Preparing the adopted
+/// transport can block on the device worker; never do that on GPUI.
+pub(super) struct LuaAcceptedSocket {
+    listener: u64,
+    stream: TcpStream,
+    endpoint: SocketAddr,
+    watermark: Instant,
+}
+
+pub(super) struct LuaPreparedTcpPeer {
+    listener: u64,
+    ready: PreparedNetwork,
+}
+
+impl LuaAcceptedSocket {
+    pub(super) fn prepare(self) -> io::Result<LuaPreparedTcpPeer> {
+        let handle = TcpTransport::adopt(self.stream)
+            .and_then(|tcp| DeviceHandle::open(TransportSession::from(tcp)))?;
+        Ok(LuaPreparedTcpPeer {
+            listener: self.listener,
+            ready: PreparedNetwork {
+                handle,
+                kind: TransportType::Tcp,
+                started: self.watermark,
+                endpoint: self.endpoint.to_string(),
+                peer_endpoint: Some(self.endpoint),
+                identity: None,
+                mqtt_ready: None,
+                mqtt_version: MqttVersion::V311,
+            },
+        })
+    }
 }
 
 #[derive(Default)]
@@ -488,19 +527,30 @@ fn listener_io(e: io::Error) -> Error {
 
 impl AppService {
     pub fn start_tcp_listener(&mut self, addr: SocketAddr) -> Result<TcpListenerStatus, Error> {
-        self.start_tcp_listener_inner(addr).map_err(|e| e.legacy)
+        self.start_tcp_listener_inner(addr, false)
+            .map_err(|e| e.legacy)
     }
 
     pub fn start_tcp_listener_detailed(
         &mut self,
         addr: SocketAddr,
     ) -> Result<TcpListenerStatus, ListenerStartReason> {
-        self.start_tcp_listener_inner(addr).map_err(|e| e.reason)
+        self.start_tcp_listener_inner(addr, false)
+            .map_err(|e| e.reason)
+    }
+
+    pub(super) fn start_lua_tcp_listener(
+        &mut self,
+        addr: SocketAddr,
+    ) -> Result<TcpListenerStatus, ListenerStartReason> {
+        self.start_tcp_listener_inner(addr, true)
+            .map_err(|e| e.reason)
     }
 
     fn start_tcp_listener_inner(
         &mut self,
         addr: SocketAddr,
+        lua: bool,
     ) -> Result<TcpListenerStatus, StartFailure> {
         use ListenerStartReason as Reason;
         if self.mode != ServiceMode::Hardware {
@@ -543,6 +593,8 @@ impl AppService {
             Listener {
                 socket,
                 status: status.clone(),
+                lua,
+                lua_peer_grants: Vec::new(),
             },
         );
         Ok(status)
@@ -560,6 +612,14 @@ impl AppService {
     /// Nonblocking accept; keep the existing per-session transport limits and a
     /// per-poll budget, including excess clients rejected at the peer cap.
     pub fn poll_tcp_listener(&mut self, id: u64) -> Result<Vec<TcpAcceptedPeer>, Error> {
+        if !self
+            .tcp_listeners
+            .listeners
+            .get(&id)
+            .is_some_and(|listener| !listener.lua)
+        {
+            return Err(listener_missing());
+        }
         let mut listener = self
             .tcp_listeners
             .listeners
@@ -617,8 +677,145 @@ impl AppService {
         Ok(accepted)
     }
 
+    /// Admit only one pending peer per explicit Lua accept. The run state
+    /// serializes requests; this method leaves all transport startup off GPUI.
+    pub(super) fn accept_lua_tcp_socket(
+        &mut self,
+        id: u64,
+    ) -> Result<Option<LuaAcceptedSocket>, &'static str> {
+        let listener = self
+            .tcp_listeners
+            .listeners
+            .get_mut(&id)
+            .filter(|listener| listener.lua)
+            .ok_or("TCP listener unavailable")?;
+        if listener.lua_peer_grants.len() >= LUA_TCP_PEER_GRANT_MAX {
+            return Err("TCP listener grant capacity reached");
+        }
+        listener
+            .status
+            .peers
+            .retain(|peer| self.devices.key(peer.session.session_id) == Some(peer.session));
+        if listener.status.peers.len() >= TCP_LISTENER_MAX_PEERS {
+            return Err("TCP listener peer capacity reached");
+        }
+        match listener.socket.accept() {
+            Ok((stream, endpoint)) => Ok(Some(LuaAcceptedSocket {
+                listener: id,
+                stream,
+                endpoint,
+                watermark: Instant::now(),
+            })),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(_) => Err("TCP accept failed"),
+        }
+    }
+
+    pub(super) fn attach_lua_tcp_peer(
+        &mut self,
+        listener: u64,
+        prepared: LuaPreparedTcpPeer,
+    ) -> Result<(TcpAcceptedPeer, crate::automation::ExternalHost), &'static str> {
+        let current = self
+            .tcp_listeners
+            .listeners
+            .get(&listener)
+            .filter(|row| row.lua && prepared.listener == listener)
+            .ok_or("TCP listener unavailable")?;
+        if current.lua_peer_grants.len() >= LUA_TCP_PEER_GRANT_MAX {
+            return Err("TCP listener grant capacity reached");
+        }
+        if current.status.peers.len() >= TCP_LISTENER_MAX_PEERS || self.next_device_id == u64::MAX {
+            return Err("TCP listener peer capacity reached");
+        }
+        let endpoint = prepared.ready.peer_endpoint.ok_or("TCP peer unavailable")?;
+        let watermark = prepared.ready.started;
+        let session = self
+            .attach_network(prepared.ready)
+            .map_err(|_| "TCP peer unavailable")?;
+        let peer = TcpAcceptedPeer { session, endpoint };
+        self.tcp_listeners
+            .listeners
+            .get_mut(&listener)
+            .expect("listener retained through attachment")
+            .status
+            .peers
+            .push(peer);
+
+        // The ready worker may already hold a remote banner in its event
+        // queue. Reserve before the application next drains it, using the
+        // authorized accept time rather than the later UI handoff time.
+        let batch = vec![(
+            session,
+            crate::SendRequest::bytes(Vec::new()),
+            crate::Route::Default,
+        )];
+        match self.automation_external_batch(batch, watermark) {
+            Ok(mut hosts) => {
+                self.tcp_listeners
+                    .listeners
+                    .get_mut(&listener)
+                    .expect("listener retained through reservation")
+                    .lua_peer_grants
+                    .push(session);
+                Ok((peer, hosts.pop().expect("one reserved TCP peer")))
+            }
+            Err(_) => {
+                let _ = self.request_disconnect(session);
+                Err("TCP peer automation unavailable")
+            }
+        }
+    }
+
+    pub(super) fn close_lua_tcp_peer(
+        &mut self,
+        listener: u64,
+        session: SessionKey,
+    ) -> Result<(), &'static str> {
+        if !self
+            .tcp_listeners
+            .listeners
+            .get(&listener)
+            .is_some_and(|row| row.lua && row.lua_peer_grants.contains(&session))
+        {
+            return Err("TCP peer not owned by listener");
+        }
+        if self.session_key(session.session_id) != Some(session) {
+            // It was this listener's peer. Remote EOF (or an earlier close)
+            // already retired it; do not touch any successor epoch.
+            return Ok(());
+        }
+        self.request_disconnect(session)
+            .map_err(|_| "TCP peer unavailable")
+    }
+
     pub fn stop_tcp_listener(&mut self, id: u64) -> Result<(), Error> {
-        let Listener { socket, status } = self
+        self.stop_tcp_listener_inner(id, false)
+    }
+
+    pub(super) fn stop_lua_tcp_listener(&mut self, id: u64) -> Result<(), Error> {
+        self.stop_tcp_listener_inner(id, true)
+    }
+
+    fn stop_tcp_listener_inner(&mut self, id: u64, lua: bool) -> Result<(), Error> {
+        if !self
+            .tcp_listeners
+            .listeners
+            .get(&id)
+            .is_some_and(|listener| listener.lua == lua)
+        {
+            return Err(listener_missing());
+        }
+        let Listener { socket, status, .. } = self
             .tcp_listeners
             .listeners
             .remove(&id)

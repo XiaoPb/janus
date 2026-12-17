@@ -3,7 +3,7 @@
 //! [`AppService`] owns live state. [`AppFacade`] exposes isolated protocol previews.
 
 mod app_service;
-pub use app_service::{LuaConnections, LuaProfile};
+pub use app_service::{LuaConnections, LuaProfile, LuaTcpListeners, LuaTcpPeer};
 pub mod automation;
 pub mod lua_protocol;
 pub use janus_tools::automation as automation_plans;

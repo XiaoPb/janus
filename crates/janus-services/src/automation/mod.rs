@@ -15,6 +15,8 @@ use std::{
 mod devices;
 pub(crate) use devices::serial_identity;
 mod external;
+mod serial_config;
+pub use serial_config::LuaSerialConfig;
 #[cfg(all(windows, feature = "mcp-local-dev"))]
 pub mod mcp_rehearsal;
 use external::Bridge;
@@ -229,6 +231,11 @@ impl Manager {
                 {
                     if let Err(e) = r.receive(key, packet) {
                         r.fail_after_write(&e)
+                    }
+                }
+                TransportEvent::CommandCompleted { request_id, result } => {
+                    if let Plan::External(b) = &mut r.plan {
+                        b.serial_completed(*request_id, result.is_ok());
                     }
                 }
                 TransportEvent::SendFailed { request_id, .. }
@@ -613,6 +620,15 @@ impl AppService {
         let mut hosts = Vec::with_capacity(batch.len());
         for (key, request, rx) in batch {
             let (bridge, mut host) = Bridge::for_route(key, &request.route, &rx, now);
+            #[cfg(feature = "ble-native")]
+            if let Route::Gatt { .. } = request.route
+                && let Some(channel) = self
+                    .ble_channels(key)
+                    .into_iter()
+                    .find(|channel| Route::from(channel.path) == request.route)
+            {
+                host.set_ble_tx_capabilities(channel.write, channel.write_without_response);
+            }
             host.protocol_state.current_cursor = self.automation_protocol_cursor(key);
             self.automation.next += 1;
             self.install_reserved(
@@ -640,6 +656,23 @@ impl AppService {
         let id = self.install(key, request, Some(rx), Plan::External(Box::new(b)), now)?;
         Ok((id, host))
     }
+    pub(crate) fn grant_lua_serial_config(
+        &mut self,
+        key: SessionKey,
+        host: &ExternalHost,
+    ) -> Result<(), &'static str> {
+        let run = self
+            .automation
+            .runs
+            .get(&key)
+            .filter(|r| r.snap.state == Running)
+            .ok_or("permission denied")?;
+        let Plan::External(bridge) = &run.plan else {
+            return Err("permission denied");
+        };
+        bridge.grant_serial_config(host)
+    }
+
     // Capture before the first pump, so dev:next_frame() cannot miss frames
     // arriving between script admission and its first call.
     fn automation_protocol_cursor(&self, key: SessionKey) -> Option<u64> {
@@ -734,8 +767,9 @@ impl AppService {
     }
 
     pub fn automation_tick_non_timers(&mut self, now: Instant) -> bool {
+        let listeners_changed = self.reap_lua_tcp_listeners();
         let orphan_changed = self.automation.reap_orphaned_timers();
-        self.automation_tick_kind(now, Some(false)) || orphan_changed
+        self.automation_tick_kind(now, Some(false)) || orphan_changed || listeners_changed
     }
 
     pub fn automation_tick(&mut self, now: Instant) -> bool {
@@ -779,8 +813,9 @@ impl AppService {
                 }
                 if r.snap.state == Running
                     && let Plan::External(b) = &mut r.plan
-                    && let Err(e) =
-                        b.poll_protocol(self, r.binding, &r.request.route, r.rx.as_ref())
+                    && let Err(e) = b
+                        .poll_protocol(self, r.binding, &r.request.route, r.rx.as_ref())
+                        .and_then(|()| b.poll_serial(self, *key))
                 {
                     r.fail(&e);
                 }
@@ -788,16 +823,20 @@ impl AppService {
                     Ok(true) => {
                         let options = match &mut r.plan {
                             Plan::External(bridge) => {
-                                bridge.check().map(|()| bridge.take_mqtt_options())
+                                bridge.check().map(|()| bridge.take_write_options())
                             }
                             _ => Ok(None),
                         };
                         let sent = options.and_then(|options| {
                             let mut request = r.request.clone();
                             match options {
-                                Some((qos, retain)) => {
+                                Some(external::ExplicitWrite::Mqtt(qos, retain)) => {
                                     request.retain = retain;
                                     self.execute(*key, crate::Control::MqttPublish(request, qos))
+                                }
+                                #[cfg(feature = "ble-native")]
+                                Some(external::ExplicitWrite::Gatt(mode)) => {
+                                    self.execute(*key, crate::Control::GattWrite(request, mode))
                                 }
                                 None => self.send_request(*key, request),
                             }

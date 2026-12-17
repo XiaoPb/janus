@@ -450,6 +450,43 @@ mod ble {
         pub(crate) started: std::time::Instant,
     }
     impl PreparedBle {
+        /// Hold a native opening reservation through the async driver shutdown.
+        pub(crate) fn discard_with_guard(self, guard: Arc<()>) {
+            use std::time::{Duration, Instant};
+            let DeviceHandle {
+                session, events, ..
+            } = self.handle;
+            let _ = session.close();
+            drop(session);
+            let drain = move || {
+                // A finite fallback for a faulty driver. Physical occupancy
+                // must still be checked by the next native opener.
+                let until = Instant::now() + Duration::from_secs(30);
+                while let Ok(event) = events.recv_deadline(until) {
+                    if matches!(event, Event::Closed { .. }) {
+                        break;
+                    }
+                }
+                drop(guard);
+            };
+            // A failed helper spawn should not silently release the guard while
+            // the driver is still closing. The fallback is bounded as above.
+            let drain = Arc::new(std::sync::Mutex::new(Some(drain)));
+            let worker = drain.clone();
+            if std::thread::Builder::new()
+                .name("janus-lua-ble-close".into())
+                .spawn(move || {
+                    if let Some(drain) = worker.lock().ok().and_then(|mut cb| cb.take()) {
+                        drain();
+                    }
+                })
+                .is_err()
+                && let Some(drain) = drain.lock().ok().and_then(|mut cb| cb.take())
+            {
+                drain();
+            }
+        }
+
         pub(crate) fn open<B: BleBackend>(
             backend: B,
             cfg: BleConfig<B::Id>,

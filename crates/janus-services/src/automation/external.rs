@@ -1,4 +1,5 @@
 //! Worker owns no transport. One outstanding request; writes complete on the matching TX.
+use super::serial_config::{Call as SerialCall, Reply as SerialReply};
 use super::*;
 use crate::lua_protocol::{Invocation, Operation, State};
 use crate::lua_transport::{PacketKind, PacketQueue};
@@ -7,8 +8,11 @@ use janus_transports::mqtt::MqttQos;
 use serde_json::Value;
 enum Request {
     Protocol(Invocation),
+    ConfigureSerial(LuaSerialConfig, SerialReply),
     Send(Vec<u8>, Sender<u64>),
     PublishMqtt(Vec<u8>, MqttQos, bool, Sender<u64>),
+    #[cfg(feature = "ble-native")]
+    WriteBle(Vec<u8>, crate::ble::WriteMode, Sender<u64>),
     Read(usize, Instant, Sender<Vec<u8>>),
     ReadPacket(PacketKind, Instant, PacketReply),
     Finish(Result<(), String>),
@@ -17,13 +21,18 @@ type PacketReply = Sender<Result<Option<Packet>, &'static str>>;
 
 pub struct ExternalHost {
     pub(crate) protocol_state: State,
+    serial_grant: Arc<AtomicBool>,
     deadline: Arc<std::sync::OnceLock<Instant>>,
     requests: Sender<Request>,
     cancel: Arc<AtomicBool>,
     mqtt_tx: Option<String>,
+    #[cfg(feature = "ble-native")]
+    ble_tx_capabilities: Option<(bool, bool)>,
 }
 pub(super) struct Bridge {
     pub(super) protocol: Option<Invocation>,
+    serial_grant: Arc<AtomicBool>,
+    serial: Option<SerialCall>,
     protocol_owner: Option<(crate::StreamBinding, u64)>,
     deadline: Arc<std::sync::OnceLock<Instant>>,
     requests: Receiver<Request>,
@@ -32,7 +41,12 @@ pub(super) struct Bridge {
     write: Option<Sender<u64>>,
     bytes: VecDeque<u8>,
     packets: Option<PacketQueue>,
-    mqtt_options: Option<(MqttQos, bool)>,
+    write_options: Option<ExplicitWrite>,
+}
+pub(super) enum ExplicitWrite {
+    Mqtt(MqttQos, bool),
+    #[cfg(feature = "ble-native")]
+    Gatt(crate::ble::WriteMode),
 }
 enum PendingRead {
     Bytes(usize, Instant, Sender<Vec<u8>>),
@@ -77,6 +91,20 @@ impl ExternalHost {
             .map_err(|_| "host unavailable")?;
         self.wait(rx)?
     }
+    /// Configure only the explicitly granted, run-owned UART. Returns the
+    /// applied values after the driver completion; no settings are saved.
+    pub fn configure_serial(&mut self, cfg: LuaSerialConfig) -> Result<LuaSerialConfig, String> {
+        if !self.serial_grant.load(Ordering::Acquire) {
+            return Err("permission denied".into());
+        }
+        cfg.validate()?;
+        let (tx, rx) = flume::bounded(1);
+        self.requests
+            .try_send(Request::ConfigureSerial(cfg, tx))
+            .map_err(|_| "host unavailable")?;
+        self.wait(rx)?.map_err(str::to_owned)
+    }
+
     pub fn send(&mut self, bytes: &[u8]) -> Result<u64, String> {
         if bytes.is_empty() || bytes.len() > WINDOW {
             return Err("invalid write".into());
@@ -105,6 +133,30 @@ impl ExternalHost {
         let (tx, rx) = flume::bounded(1);
         self.requests
             .try_send(Request::PublishMqtt(bytes.to_vec(), qos, retain, tx))
+            .map_err(|_| "host unavailable")?;
+        self.wait(rx)
+    }
+    #[cfg(feature = "ble-native")]
+    pub(super) fn set_ble_tx_capabilities(&mut self, with_response: bool, without_response: bool) {
+        self.ble_tx_capabilities = Some((with_response, without_response));
+    }
+    /// Explicit write on the single exact TX path of this authorized run.
+    #[cfg(feature = "ble-native")]
+    pub fn write_ble(&mut self, bytes: &[u8], mode: crate::ble::WriteMode) -> Result<u64, String> {
+        use crate::ble::WriteMode;
+        let (with, without) = self.ble_tx_capabilities.ok_or("permission_denied")?;
+        if !match mode {
+            WriteMode::WithResponse => with,
+            WriteMode::WithoutResponse => without,
+        } {
+            return Err("unsupported".into());
+        }
+        if bytes.is_empty() || bytes.len() > WINDOW {
+            return Err("invalid write".into());
+        }
+        let (tx, rx) = flume::bounded(1);
+        self.requests
+            .try_send(Request::WriteBle(bytes.to_vec(), mode, tx))
             .map_err(|_| "host unavailable")?;
         self.wait(rx)
     }
@@ -151,6 +203,7 @@ impl ExternalHost {
 impl Bridge {
     pub(super) fn new() -> (Self, ExternalHost) {
         let (tx, rx) = flume::bounded(1);
+        let serial_grant = Arc::new(AtomicBool::new(false));
         let deadline = Arc::new(std::sync::OnceLock::new());
         let cancel = Arc::new(AtomicBool::new(false));
         (
@@ -159,19 +212,24 @@ impl Bridge {
                 requests: rx,
                 cancel: cancel.clone(),
                 protocol: None,
+                serial_grant: serial_grant.clone(),
+                serial: None,
                 protocol_owner: None,
                 read: None,
                 write: None,
                 bytes: Default::default(),
                 packets: None,
-                mqtt_options: None,
+                write_options: None,
             },
             ExternalHost {
                 deadline,
                 protocol_state: State::default(),
+                serial_grant,
                 requests: tx,
                 cancel,
                 mqtt_tx: None,
+                #[cfg(feature = "ble-native")]
+                ble_tx_capabilities: None,
             },
         )
     }
@@ -188,8 +246,8 @@ impl Bridge {
         }
         (bridge, host)
     }
-    pub(super) fn take_mqtt_options(&mut self) -> Option<(MqttQos, bool)> {
-        self.mqtt_options.take()
+    pub(super) fn take_write_options(&mut self) -> Option<ExplicitWrite> {
+        self.write_options.take()
     }
     pub(super) fn accepts_retained_packets(&self) -> bool {
         self.packets.is_some()
@@ -298,19 +356,97 @@ impl Bridge {
         }
         Ok(())
     }
+    pub(super) fn grant_serial_config(&self, host: &ExternalHost) -> Result<(), &'static str> {
+        if !Arc::ptr_eq(&self.serial_grant, &host.serial_grant) || self.check().is_err() {
+            return Err("permission denied");
+        }
+        self.serial_grant.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub(super) fn poll_serial(
+        &mut self,
+        service: &mut AppService,
+        key: SessionKey,
+    ) -> Result<(), String> {
+        if self.serial.is_none() {
+            return Ok(());
+        }
+        self.check()?;
+        let now = Instant::now();
+        match self.serial.take() {
+            Some(SerialCall::Queued(cfg, reply)) => {
+                if reply.is_disconnected() {
+                    return Err("cancelled".into());
+                }
+                let Some(port) = service.lua_serial_port(key) else {
+                    let _ = reply.try_send(Err("permission denied"));
+                    return Ok(());
+                };
+                if !self.serial_grant.load(Ordering::Acquire) || !service.automation_ready(key) {
+                    let _ = reply.try_send(Err("permission denied"));
+                    return Ok(());
+                }
+                let params = cfg.on_port(port)?;
+                self.check()?;
+                let until = self
+                    .deadline
+                    .get()
+                    .copied()
+                    .unwrap_or(now + TIMEOUT)
+                    .min(now + TIMEOUT);
+                match service.execute(key, crate::Control::ConfigureSerial(params)) {
+                    Ok(id) => {
+                        self.serial = Some(SerialCall::pending(id, cfg, reply, until));
+                    }
+                    Err(_) => {
+                        let _ = reply.try_send(Err("serial configuration unavailable"));
+                    }
+                }
+            }
+            Some(SerialCall::Pending { until, .. }) if now >= until => {
+                return Err("serial configuration timeout".into());
+            }
+            state => self.serial = state,
+        }
+        Ok(())
+    }
+
+    pub(super) fn serial_completed(&mut self, id: crate::RequestId, ok: bool) {
+        let cancelled = self.check().is_err();
+        if self
+            .serial
+            .as_mut()
+            .is_some_and(|call| call.complete(id, ok, Instant::now(), cancelled))
+        {
+            self.serial = None;
+        }
+    }
+
     pub(super) fn poll(&mut self) -> Result<Next, String> {
         self.check()?;
-        if self.protocol.is_some() {
+        if self.protocol.is_some() || self.serial.is_some() {
             return Ok(Next::Idle);
         }
         if self.read.is_none() {
             match self.requests.try_recv() {
+                Ok(Request::ConfigureSerial(cfg, reply)) => {
+                    self.serial = Some(SerialCall::Queued(cfg, reply));
+                    return Ok(Next::Idle);
+                }
+
                 Ok(Request::Send(bytes, tx)) => {
                     self.write = Some(tx);
                     return Ok(Next::Send(bytes));
                 }
                 Ok(Request::PublishMqtt(bytes, qos, retain, tx)) => {
-                    self.mqtt_options = Some((qos, retain));
+                    self.write_options = Some(ExplicitWrite::Mqtt(qos, retain));
+                    self.write = Some(tx);
+                    return Ok(Next::Send(bytes));
+                }
+                #[cfg(feature = "ble-native")]
+                Ok(Request::WriteBle(bytes, mode, tx)) => {
+                    self.write_options = Some(ExplicitWrite::Gatt(mode));
                     self.write = Some(tx);
                     return Ok(Next::Send(bytes));
                 }
@@ -437,5 +573,81 @@ mod tests {
         assert!(host.cancellation().load(Ordering::Acquire));
         assert!(bridge.poll().is_err());
         assert!(bridge.write.is_none());
+    }
+
+    #[test]
+    fn serial_ack_only_wakes_the_granted_host_and_exact_session() {
+        let now = Instant::now();
+        let key = SessionKey {
+            session_id: 21,
+            epoch: 3,
+        };
+        let (mut bridge, mut host) = Bridge::for_route(key, &Route::Default, &Route::Default, now);
+        let (_, foreign) = Bridge::new();
+        assert!(bridge.grant_serial_config(&foreign).is_err());
+        bridge.grant_serial_config(&host).unwrap();
+        let cfg = LuaSerialConfig {
+            baud_rate: 115200,
+            data_bits: 8,
+            parity: crate::Parity::None,
+            stop_bits: 1,
+        };
+        host.set_deadline(now + Duration::from_secs(3));
+        let (answer, wait) = flume::bounded(1);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                answer.send(host.configure_serial(cfg)).unwrap();
+            });
+            let horizon = now + Duration::from_secs(2);
+            while bridge.serial.is_none() {
+                assert!(Instant::now() < horizon, "no request");
+                assert!(matches!(bridge.poll().unwrap(), Next::Idle));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let Some(SerialCall::Queued(p, reply)) = bridge.serial.take() else {
+                panic!("typed request expected")
+            };
+            assert_eq!(p, cfg);
+            bridge.serial = Some(SerialCall::pending(17, p, reply, horizon));
+            assert!(matches!(bridge.poll().unwrap(), Next::Idle));
+            let mut app = AppService::new();
+            app.install_reserved(
+                key,
+                SendRequest::bytes(vec![]),
+                Some(Route::Default),
+                Plan::External(Box::new(bridge)),
+                now,
+                1,
+            );
+            for (n, event_key, request_id) in
+                [(1, key, 18), (1, SessionKey { epoch: 2, ..key }, 17)]
+            {
+                app.automation.observe(
+                    event_key,
+                    n,
+                    &TransportEvent::CommandCompleted {
+                        request_id,
+                        result: Ok(()),
+                    },
+                );
+                assert!(wait.is_empty());
+                assert!(app.automation.exclusive(key));
+            }
+            app.automation.observe(
+                key,
+                2,
+                &TransportEvent::CommandCompleted {
+                    request_id: 17,
+                    result: Ok(()),
+                },
+            );
+            assert_eq!(wait.recv_timeout(Duration::from_secs(1)), Ok(Ok(cfg)));
+            let snap = app.automation_snapshot(key).unwrap();
+            assert_eq!(
+                (snap.submitted, snap.written),
+                (0, 0),
+                "configuration ACK is not TX"
+            );
+        });
     }
 }
