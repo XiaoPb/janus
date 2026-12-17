@@ -4,6 +4,7 @@ use crate::{
     JanusApp, Route,
     components::{
         app_icon::{Icon, IconId},
+        brand_mark::BrandMark,
         sidebar,
     },
     state::navigation::*,
@@ -165,16 +166,7 @@ pub fn render(app: &JanusApp, t: Tokens, window: &Window, cx: &Context<JanusApp>
                 .flex_none()
                 .items_center()
                 .gap(px(BRAND_GAP))
-                .child({
-                    static LOGO: std::sync::LazyLock<std::sync::Arc<Image>> =
-                        std::sync::LazyLock::new(|| {
-                            std::sync::Arc::new(Image::from_bytes(
-                                ImageFormat::Png,
-                                include_bytes!("../../../../assets/icons/app_icon_64.png").to_vec(),
-                            ))
-                        });
-                    img(LOGO.clone()).size(px(BRAND_LOGO)).flex_shrink_0()
-                })
+                .child(BrandMark::Caption.render(px(BRAND_LOGO), t))
                 .child(wordmark(t.brand_wordmark)),
         )
         .when(!compact, |brand| {

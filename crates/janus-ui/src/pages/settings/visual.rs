@@ -1,6 +1,9 @@
 //! Section navigation and visual settings use the shared Tabler adapter.
 use super::*;
-use crate::components::app_icon::{Icon, IconId};
+use crate::components::{
+    app_icon::{Icon, IconId},
+    brand_mark::BrandMark,
+};
 use crate::ui::grid::{Columns, Grid};
 mod rail_metrics {
     pub const MIN_WIDTH: f32 = 184.;
@@ -1202,13 +1205,6 @@ pub(super) fn about(
 ) -> (Div, Div) {
     let w = |z, e| word(locale == "en", z, e);
     let l = |k| labels(locale, k);
-    static LOGO: std::sync::OnceLock<std::sync::Arc<Image>> = std::sync::OnceLock::new();
-    let image = LOGO.get_or_init(|| {
-        std::sync::Arc::new(Image::from_bytes(
-            ImageFormat::Png,
-            include_bytes!("../../../../../assets/icons/app_icon_128.png").to_vec(),
-        ))
-    });
     let focus = p.diagnostic_focus.get_or_init(|| cx.focus_handle()).clone();
     let license = regular_button(Button::new("license"))
         .label(l("prefs_apache_2_0_view_license"))
@@ -1223,11 +1219,7 @@ pub(super) fn about(
         .items_center()
         .gap(px(space::LG))
         .p(px(space::SM))
-        .child(
-            img(image.clone())
-                .size(px(metrics::APP_MARK))
-                .flex_shrink_0(),
-        )
+        .child(BrandMark::About.render(px(metrics::APP_MARK), t))
         .child(
             div()
                 .flex_1()
