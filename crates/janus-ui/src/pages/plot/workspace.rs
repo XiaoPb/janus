@@ -1956,7 +1956,8 @@ fn card(t: Tokens) -> gpui_kit::Div {
 const CSV_PREVIEW_KEY_WIDTH: f32 = 113.;
 const CSV_ROW_NUMBER_WIDTH: f32 = 48.;
 const CSV_ROW_ROLE_WIDTH: f32 = 65.;
-const SCALE_LABEL_WIDTH: f32 = control::FORM * 3.;
+const Y_TICK_WIDTH: f32 = space::SM;
+const SCALE_LABEL_WIDTH: f32 = control::FORM * 3. + space::XS;
 const OVERVIEW_TRACE_STROKE: f32 = space::HAIRLINE;
 const CHART_TRACE_STROKE: f32 = 1.7;
 const OVERVIEW_SAMPLE_RADIUS: f32 = space::XXS;
@@ -3897,8 +3898,8 @@ fn scale_labels(
         .absolute()
         .top_0()
         .bottom_0()
-        .border_l_1()
-        .border_color(axis_color);
+        .w(px(space::HAIRLINE))
+        .bg(axis_color);
     side = side.child(if left {
         spine.right_0()
     } else {
@@ -3909,9 +3910,9 @@ fn scale_labels(
         let f = i as f32 / (Y_TICK_COUNT - 1) as f32;
         let mark = div()
             .flex_none()
-            .w(px(space::XS))
-            .border_t_1()
-            .border_color(axis_color);
+            .w(px(Y_TICK_WIDTH))
+            .h(px(space::HAIRLINE * 2.))
+            .bg(axis_color);
         let text = div()
             .flex_1()
             .min_w_0()
@@ -3949,7 +3950,7 @@ fn y_ticks_are_compact_signed_and_fit_four_lanes() {
         (-f64::from_bits(1), "-4.9407e-324"),
     ] {
         assert_eq!(y_tick_label(value), label);
-        assert!(label.len() as f32 * 7. + space::XS * 3. <= SCALE_LABEL_WIDTH);
+        assert!(label.len() as f32 * 7. + space::XS * 2. + Y_TICK_WIDTH <= SCALE_LABEL_WIDTH);
     }
     assert!(std::hint::black_box(SCALE_LABEL_WIDTH) * 4. <= 400.);
 }
