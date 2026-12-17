@@ -227,6 +227,8 @@ struct Fields {
     tools: LogTools,
     query: Entity<InputState>,
     modal_focus: FocusHandle,
+    screen_focus: FocusHandle,
+    input_mode_revision: u64,
     applied_serial: Option<janus_services::ConnectParams>,
     draft: Entity<TextareaState>,
     composer_limit: std::rc::Rc<std::cell::Cell<usize>>,
@@ -811,6 +813,14 @@ impl DeviceWorkspace {
             let Some((handle, stamp)) = app.terminal_input_window(route, id) else {
                 return;
             };
+            let Some(mode_revision) = app
+                .devices_ui
+                .fields
+                .get(&id)
+                .map(|f| f.input_mode_revision)
+            else {
+                return;
+            };
             let owner = cx.weak_entity();
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |_, window, cx| {
@@ -824,7 +834,9 @@ impl DeviceWorkspace {
                             let ui = &mut app.devices_ui;
                             if app.route != route
                                 || ui.active_terminal_id(k) != Some(id)
-                                || !ui.fields.get(&id).is_some_and(|f| f.draft == input)
+                                || !ui.fields.get(&id).is_some_and(|f| {
+                                    f.draft == input && f.input_mode_revision == mode_revision
+                                })
                             {
                                 return;
                             }
@@ -841,6 +853,7 @@ impl DeviceWorkspace {
                                 && !(k == "mqtt" && ui.network.is_some())
                                 && let Some(s) = ui.mock.sessions.get(&id).filter(|s| {
                                     s.panel.is_none()
+                                        && !s.screen_visible()
                                         && should_send(shift, input.read(cx).is_composing())
                                 })
                             {
@@ -887,6 +900,8 @@ impl DeviceWorkspace {
                 tools: LogTools::default(),
                 log: live_log::LiveLog::new(id, w, cx),
                 modal_focus: cx.focus_handle(),
+                screen_focus: cx.focus_handle(),
+                input_mode_revision: 0,
                 applied_serial: None,
                 draft,
                 composer_limit: std::rc::Rc::new(std::cell::Cell::new(COMPOSER_MAX_ROWS)),
@@ -910,7 +925,7 @@ impl DeviceWorkspace {
         let Some(f) = self.fields.get_mut(&id) else {
             return;
         };
-        if epoch != s.epoch {
+        if epoch != s.epoch || (s.screen_visible() && act.blocks_terminal_screen()) {
             return;
         }
         if s.panel == Some(Panel::Certificate) {
@@ -970,13 +985,18 @@ impl DeviceWorkspace {
         match act {
             Action::Pause if !s.screen_visible() => s.pause(),
             Action::Pause => {}
+            Action::Clear if s.screen_visible() => s.reset_screen(),
             Action::Clear => s.clear(),
             Action::Display(hex) => s.display_hex = hex,
             Action::TerminalScreen => {
-                if s.kind == "uart" && !s.display_hex {
+                if s.kind == "uart" && !s.display_hex && s.panel.is_none() {
+                    f.input_mode_revision = f.input_mode_revision.wrapping_add(1);
                     if s.screen.is_some() {
                         s.screen = None;
                     } else {
+                        f.repeat = None;
+                        f.repeat_open = false;
+                        f.screen_focus.focus(w, cx);
                         s.screen = Some(Box::new(terminal_screen::TerminalScreen::new(
                             s.epoch,
                             s.effective_encoding(),
@@ -3578,7 +3598,9 @@ fn terminal(
                 )
                 .child(
                     text(
-                        if s.paused.is_some() && s.online {
+                        if s.screen_visible() {
+                            terminal_screen::screen_label(en).to_owned()
+                        } else if s.paused.is_some() && s.online {
                             tr(en, "显示暂停 · 仍在接收").to_owned()
                         } else if s.kind == "ble" && !s.native_ble() {
                             let state = match (s.online, en) {
@@ -3874,22 +3896,39 @@ fn terminal(
             cx.notify();
         });
 
-    let receive = if let Some(screen) = s.screen.as_ref().filter(|_| !s.display_hex) {
+    let screen_mode = s.screen_visible();
+    let min_height = if f.composer_limit.get() == 1 {
+        LOG_VIEWPORT_MIN + LOG_EXTRA_INSET
+    } else {
+        LOG_REFLOW_MIN
+    };
+    if let Some(screen) = s.screen.as_ref().filter(|_| !s.display_hex) {
         use gpui_kit::component::theme::ActiveTheme;
-        screen.view(
+        let body = screen.view(
             t,
             typography.family.clone(),
             typography.size,
             cx.theme().is_dark(),
-        )
+        );
+        let id = s.id;
+        let epoch = s.epoch;
+        let click_focus = f.screen_focus.clone();
+        page = page.child(
+            body.min_h(px(min_height))
+                .id(("uart-terminal-input", id))
+                .track_focus(&f.screen_focus)
+                .on_mouse_down(gpui_kit::MouseButton::Left, move |_, w, cx| {
+                    click_focus.focus(w, cx)
+                })
+                .capture_key_down(cx.listener(move |app, event: &KeyDownEvent, w, cx| {
+                    app.with_session_window(w, cx, |app, w, cx| {
+                        app.screen_key(id, epoch, &event.keystroke, w, cx)
+                    });
+                })),
+        );
     } else {
-        f.log.view(s.id, &typography, en, cx)
-    };
-    page = page.child(receive.min_h(px(if f.composer_limit.get() == 1 {
-        LOG_VIEWPORT_MIN + LOG_EXTRA_INSET
-    } else {
-        LOG_REFLOW_MIN
-    })));
+        page = page.child(f.log.view(s.id, &typography, en, cx).min_h(px(min_height)));
+    }
     if let Some(reason) = s.uart_open_failure() {
         page = page.child(
             terminal_row()
@@ -3930,7 +3969,8 @@ fn terminal(
     } else {
         None
     };
-    if !s.error.is_empty()
+    if !screen_mode
+        && !s.error.is_empty()
         && s.uart_open_failure() != Some(s.error)
         && s.mqtt_tls_failure() != Some(s.error)
     {
@@ -3952,7 +3992,7 @@ fn terminal(
         .overflow_y_scroll()
         .child(page);
     let mut send_details = Vec::new();
-    if f.tools.history {
+    if f.tools.history && !screen_mode {
         let mut menu = card()
             .p(px(space::SM))
             .flex_shrink_0()
@@ -4125,56 +4165,58 @@ fn terminal(
         .flex_col()
         .gap(px(space::SM))
         .child(upper)
-        .children(inline_repeat)
-        .child(
-            composer
-                .items_end()
-                .flex_shrink_0()
-                .p(px(space::SM))
-                .bg(rgb(t.surface))
-                .border_1()
-                .border_color(rgb(t.line))
-                .rounded(crate::ui::design::corner::LG)
-                .children(inline_before)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(DRAFT_MIN_WIDTH))
-                        .capture_key_down(keyboard)
-                        .child(
-                            Textarea::new(&f.draft)
-                                .small()
-                                .font_family(typography.family)
-                                .text_size(px(typography.size))
-                                .line_height(px(lh))
-                                .min_h(px(composer_height(lh, 1)))
-                                .max_h(px(composer_height(lh, COMPOSER_MAX_ROWS)))
-                                .aria_label(if en {
-                                    "Message: Enter to send, Shift+Enter for a new line"
-                                } else {
-                                    "发送草稿：Enter 发送，Shift+Enter 换行"
-                                }),
-                        ),
-                )
-                .children(inline_after)
-                .child(
-                    compose_button(
-                        Action::Send,
-                        if s.hardware && s.kind == "mqtt" {
-                            if en { "Publish" } else { "发布" }
-                        } else if s.hardware {
-                            if en { "Send" } else { "发送" }
-                        } else if s.kind == "mqtt" {
-                            "模拟发布"
-                        } else {
-                            "模拟发送"
-                        },
-                        !s.can_send() || hex_error.is_some(),
-                        cx,
+        .children(inline_repeat.filter(|_| !screen_mode))
+        .when(!screen_mode, |el| {
+            el.child(
+                composer
+                    .items_end()
+                    .flex_shrink_0()
+                    .p(px(space::SM))
+                    .bg(rgb(t.surface))
+                    .border_1()
+                    .border_color(rgb(t.line))
+                    .rounded(crate::ui::design::corner::LG)
+                    .children(inline_before)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(DRAFT_MIN_WIDTH))
+                            .capture_key_down(keyboard)
+                            .child(
+                                Textarea::new(&f.draft)
+                                    .small()
+                                    .font_family(typography.family)
+                                    .text_size(px(typography.size))
+                                    .line_height(px(lh))
+                                    .min_h(px(composer_height(lh, 1)))
+                                    .max_h(px(composer_height(lh, COMPOSER_MAX_ROWS)))
+                                    .aria_label(if en {
+                                        "Message: Enter to send, Shift+Enter for a new line"
+                                    } else {
+                                        "发送草稿：Enter 发送，Shift+Enter 换行"
+                                    }),
+                            ),
                     )
-                    .with_variant(ButtonVariant::Primary),
-                ),
-        )
+                    .children(inline_after)
+                    .child(
+                        compose_button(
+                            Action::Send,
+                            if s.hardware && s.kind == "mqtt" {
+                                if en { "Publish" } else { "发布" }
+                            } else if s.hardware {
+                                if en { "Send" } else { "发送" }
+                            } else if s.kind == "mqtt" {
+                                "模拟发布"
+                            } else {
+                                "模拟发送"
+                            },
+                            !s.can_send() || hex_error.is_some(),
+                            cx,
+                        )
+                        .with_variant(ButtonVariant::Primary),
+                    ),
+            )
+        })
         .into_any_element();
     let terminal = if supported {
         let sections = width.map(|width| {
@@ -4190,8 +4232,12 @@ fn terminal(
             session_sidebar::Sections {
                 groups,
                 routes: sidebar_routes,
-                send_tools,
-                send_details,
+                send_tools: if screen_mode { Vec::new() } else { send_tools },
+                send_details: if screen_mode {
+                    Vec::new()
+                } else {
+                    send_details
+                },
                 protocol,
                 tx,
                 grid,
@@ -4412,6 +4458,62 @@ fn render_workspace_inner(
         return network::mqtt::landing(ui, &t, language == Language::English, cx);
     }
     landing(ui, k, &t, language == Language::English, None, cx)
+}
+
+impl Action {
+    fn blocks_terminal_screen(self) -> bool {
+        matches!(self, Self::Send | Self::Repeat | Self::StartRepeat)
+    }
+}
+
+impl JanusApp {
+    fn screen_key(
+        &mut self,
+        id: u64,
+        epoch: u64,
+        key: &gpui_kit::Keystroke,
+        w: &Window,
+        cx: &mut Cx<'_>,
+    ) {
+        if self.route != crate::Route::Uart
+            || self.searching
+            || self.devices_ui.active_tab("uart") != Some(id)
+            || !self
+                .devices_ui
+                .fields
+                .get(&id)
+                .is_some_and(|f| f.screen_focus.is_focused(w))
+        {
+            return;
+        }
+        let Some(s) =
+            self.devices_ui.mock.sessions.get_mut(&id).filter(|s| {
+                s.kind == "uart" && s.epoch == epoch && s.screen_visible() && s.can_send()
+            })
+        else {
+            return;
+        };
+        let Some(bytes) = terminal_screen::key_bytes(key, s.effective_encoding()) else {
+            return;
+        };
+        cx.stop_propagation();
+        match bytes {
+            Ok(bytes) if s.hardware => {
+                if self.service.send(id, &bytes).is_err() {
+                    self.set_last_error(if self.language == Language::English {
+                        "Write failed; draft preserved"
+                    } else {
+                        "串口写入失败，草稿已保留"
+                    });
+                }
+            }
+            Ok(bytes) => {
+                s.ingest(epoch, true, bytes, 0, s.route_label());
+            }
+            Err(err) => self.set_last_error(err),
+        }
+        cx.notify();
+    }
 }
 
 fn history_boundary(key: &str, line: usize, rows: usize) -> bool {

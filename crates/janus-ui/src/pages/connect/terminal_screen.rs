@@ -6,6 +6,45 @@ use unicode_width::UnicodeWidthChar;
 use super::{TerminalEncoding, live_log::terminal_ansi};
 use crate::ui::{Tokens, design::space};
 
+/// Map a user's explicit key gesture, never received terminal data.
+pub(super) fn key_bytes(
+    key: &gpui_kit::Keystroke,
+    encoding: TerminalEncoding,
+) -> Option<Result<Vec<u8>, &'static str>> {
+    let m = key.modifiers;
+    if m.control || m.alt || m.platform || m.function {
+        return None;
+    }
+    let sequence: Option<&[u8]> = match key.key.as_str() {
+        "enter" if !m.shift => Some(b"\r"),
+        "backspace" if !m.shift => Some(b"\x7f"),
+        "tab" if !m.shift => Some(b"\t"),
+        "up" if !m.shift => Some(b"\x1b[A"),
+        "down" if !m.shift => Some(b"\x1b[B"),
+        "right" if !m.shift => Some(b"\x1b[C"),
+        "left" if !m.shift => Some(b"\x1b[D"),
+        _ => None,
+    };
+    if let Some(bytes) = sequence {
+        return Some(Ok(bytes.to_vec()));
+    }
+    let text = key.key_char.as_deref()?;
+    if text.is_empty() || text.chars().any(char::is_control) {
+        return None;
+    }
+    Some(encoding.encode(text).and_then(|bytes| {
+        if bytes.len() > 4096 {
+            Err("单次发送最多 4096 字节")
+        } else {
+            Ok(bytes)
+        }
+    }))
+}
+
+pub(super) fn screen_label(en: bool) -> &'static str {
+    if en { "VT100 screen" } else { "VT100 屏幕" }
+}
+
 const ROWS: usize = 24;
 const COLS: usize = 80;
 const INGRESS: usize = 4096;
@@ -359,6 +398,42 @@ mod tests {
         view.feed(1, TerminalEncoding::Utf8, b"\x1b[1;1H\x1b[2K");
         assert!(view.screen.line(0).iter().all(|c| c.text.is_empty()));
         assert_eq!(view.screen.line(ROWS - 1)[0].text, "2");
+    }
+
+    #[test]
+    fn keyboard_maps_user_keys_and_never_sends_shortcuts_or_controls_from_text() {
+        let encode = |key: &str, text: Option<&str>, modifiers| {
+            key_bytes(
+                &gpui_kit::Keystroke {
+                    key: key.into(),
+                    key_char: text.map(str::to_owned),
+                    modifiers,
+                },
+                TerminalEncoding::Gbk,
+            )
+        };
+        let plain = gpui_kit::Modifiers::default();
+        assert_eq!(encode("enter", None, plain).unwrap().unwrap(), b"\r");
+        assert_eq!(encode("backspace", None, plain).unwrap().unwrap(), b"\x7f");
+        assert_eq!(encode("tab", None, plain).unwrap().unwrap(), b"\t");
+        assert_eq!(encode("up", None, plain).unwrap().unwrap(), b"\x1b[A");
+        assert_eq!(
+            encode("a", Some("中"), plain).unwrap().unwrap(),
+            [0xd6, 0xd0]
+        );
+        assert!(encode("a", Some("😀"), plain).unwrap().is_err());
+        assert!(
+            encode(
+                "c",
+                Some("c"),
+                gpui_kit::Modifiers {
+                    control: true,
+                    ..plain
+                }
+            )
+            .is_none()
+        );
+        assert!(encode("x", Some("\x1b]52"), plain).is_none());
     }
 
     #[test]

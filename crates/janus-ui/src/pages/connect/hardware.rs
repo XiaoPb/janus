@@ -277,6 +277,16 @@ impl JanusApp {
         w: &mut Window,
         cx: &mut Cx<'_>,
     ) {
+        if a.blocks_terminal_screen()
+            && self
+                .devices_ui
+                .mock
+                .sessions
+                .get(&id)
+                .is_some_and(|s| s.screen_visible())
+        {
+            return;
+        }
         if self.is_mock() {
             self.devices_ui.action(id, epoch, a, w, cx);
             return;

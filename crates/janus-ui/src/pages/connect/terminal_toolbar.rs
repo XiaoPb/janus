@@ -106,7 +106,7 @@ fn screen_button(
         return None;
     }
     let action = Action::TerminalScreen;
-    let label = if en { "VT100 screen" } else { "VT100 屏幕" };
+    let label = terminal_screen::screen_label(en);
     let active = s.screen_visible();
     let glyph = Icon::new(IconId::Code).text_color(rgb(toggle_ink(t, active, s.display_hex)));
     let other = if active {
@@ -672,6 +672,15 @@ pub(super) fn render(
         encoding,
     } = controls(s, f, t, en, ui, false, cx);
     let probe = ui.toolbar_probe.as_ref();
+    if s.screen_visible() {
+        let [record, _, clear, _, _, _, connection] = actions;
+        return tracked_row(probe)
+            .children(screen_button(s, t, en, false, cx))
+            .child(encoding)
+            .child(clear)
+            .child(record)
+            .child(connection);
+    }
     let mut encoding = Some(encoding);
     let mut toolbar = div()
         .flex()
@@ -789,6 +798,22 @@ pub(super) fn sidebar_groups(
         actions: [record, pause, clear, find, export, _config, connection],
         encoding,
     } = controls(s, f, t, en, ui, true, cx);
+    if s.screen_visible() {
+        let receive = grid.render(
+            screen_button(s, t, en, true, cx)
+                .map(IntoElement::into_any_element)
+                .into_iter()
+                .chain([
+                    encoding,
+                    clear.into_any_element(),
+                    record.into_any_element(),
+                ]),
+        );
+        return SidebarGroups {
+            connection: col().w_full().child(connection),
+            receive,
+        };
+    }
     let [latest, display, ansi, stamp, scope, wrap, follow] = options;
     let actions = [display, ansi]
         .into_iter()
@@ -978,7 +1003,7 @@ impl DeviceWorkspace {
                         MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
                     };
                     let target = probe.borrow().bounds[3].center();
-                    let click = |window: &mut Window, cx: &mut gpui_kit::App| {
+                    let click = |target, window: &mut Window, cx: &mut gpui_kit::App| {
                         for e in [
                             PlatformInput::MouseMove(MouseMoveEvent {
                                 position: target,
@@ -1004,7 +1029,68 @@ impl DeviceWorkspace {
                         window.refresh();
                         window.draw(cx).clear(cx);
                     };
-                    click(window, cx);
+                    let draft = app.read(cx).devices_ui.fields[&id].draft.clone();
+                    let preserved = draft.read(cx).value().to_string();
+                    draft.update(cx, |d, cx| d.set_value("VT100 draft", window, cx));
+                    let composer: ComposerProbe = Default::default();
+                    app.update(cx, |m, cx| {
+                        m.devices_ui.composer_probe = Some(composer.clone());
+                        cx.notify();
+                    });
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    assert!(composer.get().is_some());
+                    composer.set(None);
+                    click(target, window, cx);
+                    assert!(composer.get().is_none(), "hidden draft must not render");
+                    assert_eq!(
+                        probe.borrow().bounds.len(),
+                        5,
+                        "raw-log controls must not render in VT100"
+                    );
+                    let push = |name: &str,
+                                text: Option<&str>,
+                                window: &mut Window,
+                                cx: &mut gpui_kit::App| {
+                        window.dispatch_event(
+                            PlatformInput::KeyDown(gpui_kit::KeyDownEvent {
+                                keystroke: gpui_kit::Keystroke {
+                                    key: name.into(),
+                                    key_char: text.map(str::to_owned),
+                                    modifiers: Default::default(),
+                                },
+                                is_held: false,
+                                prefer_character_input: false,
+                            }),
+                            cx,
+                        );
+                    };
+                    let before = app.read(cx).devices_ui.mock.sessions[&id].tx;
+                    app.update(cx, |app, cx| {
+                        let epoch = app.devices_ui.mock.sessions[&id].epoch;
+                        app.console_action(id, epoch, Action::Send, window, cx);
+                        app.console_action(id, epoch, Action::StartRepeat, window, cx);
+                        app.screen_key(
+                            id,
+                            epoch.wrapping_add(1),
+                            &gpui_kit::Keystroke {
+                                key: "s".into(),
+                                key_char: Some("s".into()),
+                                modifiers: Default::default(),
+                            },
+                            window,
+                            cx,
+                        );
+                        assert!(app.devices_ui.fields[&id].repeat.is_none());
+                        assert_eq!(app.devices_ui.mock.sessions[&id].tx, before);
+                    });
+                    push("a", Some("A"), window, cx);
+                    push("enter", None, window, cx);
+                    let s = &app.read(cx).devices_ui.mock.sessions[&id];
+                    assert_eq!(s.tx, before + 2);
+                    let mut sent = s.lines.iter().rev().filter(|line| line.tx);
+                    assert_eq!(sent.next().unwrap().data, b"\r");
+                    assert_eq!(sent.next().unwrap().data, b"A");
                     app.update(cx, |model, cx| {
                         let s = model.devices_ui.mock.sessions.get_mut(&id).unwrap();
                         assert!(s.screen_visible());
@@ -1025,9 +1111,22 @@ impl DeviceWorkspace {
                     });
                     window.refresh();
                     window.draw(cx).clear(cx);
-                    click(window, cx);
+                    let leave = probe.borrow().bounds[0].center();
+                    click(leave, window, cx);
+                    assert!(
+                        composer.get().is_some(),
+                        "draft composer should render after leaving VT100"
+                    );
+                    app.update(cx, |m, _| m.devices_ui.composer_probe = None);
                     assert!(!app.read(cx).devices_ui.mock.sessions[&id].screen_visible());
-                    eprintln!("JANUS_VT100_SCREEN_OK {lang:?} no_reply=true");
+                    let before = app.read(cx).devices_ui.mock.sessions[&id].tx;
+                    push("b", Some("B"), window, cx);
+                    assert_eq!(app.read(cx).devices_ui.mock.sessions[&id].tx, before);
+                    assert_eq!(draft.read(cx).value(), "VT100 draft");
+                    draft.update(cx, |d, cx| d.set_value(preserved, window, cx));
+                    eprintln!(
+                        "JANUS_VT100_SCREEN_OK {lang:?} no_reply=true keyboard=true draft=true"
+                    );
                 }
                 eprintln!("JANUS_TOOLBAR_GRID_OK {lang:?} wide={wide} single=true keyboard=ok");
             }
