@@ -32,7 +32,7 @@ impl PlotWorkspace {
             .any(|&(col, delta)| doc.data.window(col, range, delta).stats.n != 0)
         {
             doc.output = None;
-            doc.notice = Some("选区没有有效原始数据".into());
+            doc.notice = Some("选区没有有效原始样本".into());
             return;
         }
         doc.notice = None;
