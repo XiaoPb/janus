@@ -11,6 +11,8 @@ default = ["windows-mica-alt"]
 windows-mica-alt = []
 mcp-local-dev = ["janus-services/mcp-local-dev"]
 
+fixture-driver = ["gpui-kit/driver"]
+
 [dependencies]
 janus-automation-lua = { path = "../janus-automation-lua" }
 janus-core.workspace = true

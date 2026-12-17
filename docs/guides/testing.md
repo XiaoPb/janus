@@ -23,3 +23,20 @@ git diff --check
 | 桌面 | 中英文、缩放、深浅色、窄窗 | 截图记录可见区域与交互结果 |
 
 实机与公网仅在明确指定目标后操作。记录提交号、平台、配置、步骤、预期、实测及跳过原因；证据脱敏后收录至 [验收目录](../upgrade/README.md)。
+
+## GPUI Kit 调试界面夹具
+
+仅调试构建，默认不编译驱动；正式包不提供驱动入口。该夹具只接受单独的
+“--fixture-driver”、JANUS_BACKEND=mock 和 GPUI_KIT_DRIVER=stdin，不开放
+Socket，不读取常用配置或日志，也不连接设备。
+
+Windows PowerShell（在仓库根目录）：
+
+```powershell
+New-Item -Force -ItemType Directory target/stdio-fixture | Out-Null
+$fixture = Join-Path (Resolve-Path target/stdio-fixture).Path janus-ui.exe
+cargo rustc -p janus-ui --bin janus-ui --features fixture-driver --locked -- "--emit=link=$fixture"
+python tests/gpui_driver_smoke.py
+```
+
+脚本由独立进程的 stdin 发送固定命令并验证 stdout JSON，验证 About 核心组件面板展开、折叠时的无障碍状态；不打开外链。GPUI Kit 驱动在 Windows 上不提供截图。

@@ -1267,7 +1267,47 @@ fn workspace_probe_enabled() -> bool {
     cfg!(debug_assertions) && std::env::args().any(|a| a == "--smoke-protocol-workspace-local")
 }
 
+/// Even a transitive feature enabling the Kit driver cannot bypass our opt-in.
+/// Check the inherited environment before the first gpui_kit::open_window.
+fn fixture_driver_allowed(
+    args: &[std::ffi::OsString],
+    transport: Option<&std::ffi::OsStr>,
+    backend: Option<&std::ffi::OsStr>,
+    enabled: bool,
+    material_probe: bool,
+) -> Result<bool, &'static str> {
+    let requested = args.iter().any(|arg| arg == "--fixture-driver");
+    if !requested && transport.is_none() {
+        return Ok(false);
+    }
+    if enabled
+        && !material_probe
+        && matches!(args, [arg] if arg == "--fixture-driver")
+        && transport == Some("stdin".as_ref())
+        && backend == Some("mock".as_ref())
+    {
+        return Ok(true);
+    }
+    Err(
+        "Driver requires a debug fixture-driver build, only --fixture-driver, JANUS_BACKEND=mock and GPUI_KIT_DRIVER=stdin",
+    )
+}
+
 pub fn run() {
+    let fixture_driver = fixture_driver_allowed(
+        &std::env::args_os().skip(1).collect::<Vec<_>>(),
+        cfg!(debug_assertions)
+            .then(|| std::env::var_os("GPUI_KIT_DRIVER"))
+            .flatten()
+            .as_deref(),
+        std::env::var_os("JANUS_BACKEND").as_deref(),
+        cfg!(all(debug_assertions, feature = "fixture-driver")),
+        theme::material::probe_enabled(),
+    )
+    .unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(2);
+    });
     if std::env::args().any(|a| a == "--smoke-protocol-workspace-local")
         && (!workspace_probe_enabled()
             || std::env::args()
@@ -1318,7 +1358,8 @@ pub fn run() {
         eprintln!("Unsupported parity fixture or combination with --smoke-mock");
         std::process::exit(2);
     }
-    let fixture_mode = smoke || parity.is_some() || theme::material::probe_enabled();
+    let fixture_mode =
+        fixture_driver || smoke || parity.is_some() || theme::material::probe_enabled();
     if live_smoke && fixture_mode {
         eprintln!("Hardware smoke cannot run with fixtures");
         std::process::exit(2);
@@ -1378,8 +1419,8 @@ pub fn run() {
             // stay native, while the look is fully ours.
             let (width,height)=state::layout::initial_size(fixture_mode || protocol_probe_enabled() || synthetic_gh_plot() || workspace_probe_enabled(),std::env::var("JANUS_SMOKE_SIZE").ok().as_deref());
             let options = WindowOptions {
-                show: !smoke && !live_smoke && !protocol_tearoff,
-                focus: !smoke && !live_smoke && !protocol_tearoff,
+                show: !fixture_driver && !smoke && !live_smoke && !protocol_tearoff,
+                focus: !fixture_driver && !smoke && !live_smoke && !protocol_tearoff,
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
                     size(px(width),px(height)),
@@ -1395,7 +1436,14 @@ pub fn run() {
                 ..Default::default()
             };
             let opening = gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| JanusApp::new(window, cx, AppService::with_mode(mode), preferences))
+                cx.new(|cx| {
+                    let mut app = JanusApp::new(window, cx, AppService::with_mode(mode), preferences);
+                    if fixture_driver {
+                        app.preferences.stage_scene("settings-about");
+                        app.goto(Route::Settings);
+                    }
+                    app
+                })
             });
             cx.spawn(async move |cx| {
                 let (handle, app) = opening.await.expect("failed to open the Janus window");
@@ -2023,7 +2071,47 @@ pub fn run() {
 
 #[cfg(test)]
 pub mod tests {
-    use super::{ServiceMode, accepts_plot_sample, startup_mode};
+    use super::{ServiceMode, accepts_plot_sample, fixture_driver_allowed, startup_mode};
+
+    #[test]
+    fn fixture_driver_requires_exact_opt_in_and_never_uses_hardware() {
+        use std::ffi::{OsStr, OsString};
+        let decide =
+            |args: &[&str], transport: Option<&str>, backend: Option<&str>, enabled, material| {
+                let args: Vec<_> = args.iter().map(OsString::from).collect();
+                fixture_driver_allowed(
+                    &args,
+                    transport.map(OsStr::new),
+                    backend.map(OsStr::new),
+                    enabled,
+                    material,
+                )
+            };
+        assert_eq!(decide(&[], None, None, false, false), Ok(false));
+        let args = ["--fixture-driver"];
+        assert_eq!(
+            decide(&args, Some("stdin"), Some("mock"), true, false),
+            Ok(true)
+        );
+        for (args, transport, backend, enabled, material) in [
+            (&[][..], Some("stdin"), Some("mock"), true, false),
+            (&args, Some("stdin"), Some("mock"), false, false),
+            (&args, Some("stdin"), Some("mock"), true, true),
+            (&args, None, Some("mock"), true, false),
+            (&args, Some("socket:test"), Some("mock"), true, false),
+            (&args, Some("stdin"), None, true, false),
+            (&args, Some("stdin"), Some("hardware"), true, false),
+            (
+                &["--fixture-driver", "--smoke-hardware"],
+                Some("stdin"),
+                Some("mock"),
+                true,
+                false,
+            ),
+        ] {
+            assert!(decide(args, transport, backend, enabled, material).is_err());
+        }
+    }
     #[test]
     fn system_theme_resolves_without_changing_explicit_choices() {
         use super::{ThemeMode, WindowAppearance, resolve_theme, theme_for_appearance};
