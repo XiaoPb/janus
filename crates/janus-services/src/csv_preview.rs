@@ -33,13 +33,18 @@ pub(super) fn open_csv(path: &Path) -> Result<File, String> {
     open_local(path, "csv")
 }
 pub(super) fn open_local(path: &Path, extension: &str) -> Result<File, String> {
+    open_local_filtered(path, Some(extension))
+}
+
+fn open_local_filtered(path: &Path, extension: Option<&str>) -> Result<File, String> {
     if !local_absolute_path(path) {
         return Err("Select an absolute local CSV file.".into());
     }
-    if path
-        .extension()
-        .and_then(|x| x.to_str())
-        .is_none_or(|x| !x.eq_ignore_ascii_case(extension))
+    if let Some(extension) = extension
+        && path
+            .extension()
+            .and_then(|x| x.to_str())
+            .is_none_or(|x| !x.eq_ignore_ascii_case(extension))
     {
         return Err(format!("Select a file with the .{extension} extension."));
     }
@@ -62,22 +67,31 @@ pub(super) fn open_local(path: &Path, extension: &str) -> Result<File, String> {
 /// A rejected input leaves any currently opened dataset unchanged. Returning a
 /// string here does not attest that its contents are valid CSV.
 pub fn read_csv_preview(path: &Path) -> Result<String, String> {
-    read_bounded_csv(path, MAX_CSV_PREVIEW_BYTES)
+    read_bounded_csv(open_csv(path)?, MAX_CSV_PREVIEW_BYTES)
 }
 
 /// Use the plotting budget only for explicit imports, never for generic previews.
 pub fn read_plot_csv(path: &Path) -> Result<String, String> {
-    read_bounded_csv(path, MAX_PLOT_CSV_BYTES)
+    read_bounded_csv(open_csv(path)?, MAX_PLOT_CSV_BYTES)
 }
 
-fn read_bounded_csv(path: &Path, limit: usize) -> Result<String, String> {
+/// Read an explicitly selected plot file for CSV parsing, regardless of its suffix.
+/// Only local regular UTF-8 files within the plot budget are accepted.
+pub fn read_plot_csv_content(path: &Path) -> Result<String, String> {
+    let text = read_bounded_csv(open_local_filtered(path, None)?, MAX_PLOT_CSV_BYTES)?;
+    if text.contains('\0') {
+        return Err("CSV files cannot contain NUL bytes.".into());
+    }
+    Ok(text)
+}
+
+fn read_bounded_csv(input: File, limit: usize) -> Result<String, String> {
     let too_large = || {
         format!(
             "CSV exceeds the {} MiB preview limit.",
             limit / (1024 * 1024)
         )
     };
-    let input = open_csv(path)?;
     let info = input
         .metadata()
         .map_err(|_| "Could not inspect the selected CSV file.")?;
@@ -149,10 +163,9 @@ mod tests {
     impl Fixture {
         fn write(bytes: &[u8], suffix: &str) -> Self {
             let id = ID.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "janus-csv-preview-{}-{id}.{suffix}",
-                std::process::id()
-            ));
+            let path = std::env::temp_dir()
+                .join(format!("janus-csv-preview-{}-{id}", std::process::id()))
+                .with_extension(suffix);
             let mut f = fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
@@ -207,6 +220,25 @@ mod tests {
         assert!(read_plot_csv(Path::new("notes.csv")).is_err());
         assert!(read_plot_csv(&Fixture::write(b"\xff", "csv").0).is_err());
         assert!(read_plot_csv(&Fixture::write(b"1", "txt").0).is_err());
+    }
+    #[test]
+    fn explicit_plot_import_reads_csv_content_regardless_of_suffix() {
+        let source = b"\xef\xbb\xbftime,CH0\n0,1\n";
+        for suffix in ["csv", "TXT", "log", ""] {
+            let file = Fixture::write(source, suffix);
+            assert_eq!(read_plot_csv_content(&file.0).unwrap(), "time,CH0\n0,1\n");
+        }
+    }
+
+    #[test]
+    fn explicit_plot_import_keeps_local_file_and_text_limits() {
+        for bytes in [b"\xff".as_slice(), b"time,CH0\n1,2\0\n".as_slice()] {
+            assert!(read_plot_csv_content(&Fixture::write(bytes, "txt").0).is_err());
+        }
+        let big = Fixture::write(&vec![b'a'; MAX_PLOT_CSV_BYTES + 1], "");
+        assert!(read_plot_csv_content(&big.0).unwrap_err().contains("8 MiB"));
+        assert!(read_plot_csv_content(Path::new("relative.txt")).is_err());
+        assert!(read_plot_csv_content(&std::env::temp_dir()).is_err());
     }
     #[test]
     fn bounds_reads_without_truncating_or_accepting_relative_paths() {
