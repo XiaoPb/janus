@@ -92,6 +92,115 @@ pub(crate) fn search_header(app: &Entity<JanusApp>, window: &mut Window, cx: &mu
     eprintln!("JANUS_SEARCH_HEADER_OK expanded/compact");
 }
 
+fn main_rail_drag(app: &Entity<JanusApp>, window: &mut Window, cx: &mut App) {
+    use crate::state::navigation::COMPACT_WIDTH;
+    use crate::ui::design::{shell, space};
+    use gpui_kit::{
+        MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point, px,
+    };
+
+    let position = |x| point(px(x), px(120.));
+    let down = |x| {
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position: position(x),
+            modifiers: Default::default(),
+            click_count: 1,
+            first_mouse: false,
+        })
+    };
+    let drag = |x, pressed_button| {
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position: position(x),
+            pressed_button,
+            modifiers: Default::default(),
+        })
+    };
+    let held = |x| drag(x, Some(MouseButton::Left));
+    let up = |x| {
+        PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position: position(x),
+            modifiers: Default::default(),
+            click_count: 1,
+        })
+    };
+    let send = |event, window: &mut Window, cx: &mut App| {
+        window.dispatch_event(event, cx);
+        draw(window, cx);
+    };
+    let check = |width, compact, window: &Window, cx: &App| {
+        let m = app.read(cx);
+        assert_eq!((m.rail.width(), m.rail.compact), (width, compact));
+        m.layout_probe
+            .as_ref()
+            .unwrap()
+            .check_toggle(window, width, compact);
+    };
+
+    let snap = shell::RAIL_SNAP_THRESHOLD;
+    let fitted = app.read(cx).rail.intrinsic_width();
+    let startup = app.read(cx).preferences.applied().main_sidebar_expanded;
+    let fit_edge = fitted - space::XXS;
+    let collapse_at = fit_edge - snap;
+    let compact_grip = COMPACT_WIDTH - space::XXS;
+    let preferred = fitted + space::PAGE;
+    app.update(cx, |m, cx| {
+        m.rail.resize(preferred);
+        cx.notify();
+    });
+    draw(window, cx);
+    send(down(preferred - space::XXS), window, cx);
+    send(held(fit_edge), window, cx);
+    check(fitted, false, window, cx);
+    send(held(collapse_at), window, cx);
+    check(COMPACT_WIDTH, true, window, cx);
+    assert!(app.read(cx).rail.resizing());
+    send(held(fit_edge - space::HAIRLINE), window, cx);
+    check(COMPACT_WIDTH, true, window, cx);
+    send(held(fit_edge), window, cx);
+    check(fitted, false, window, cx);
+    send(held(fit_edge + space::MD), window, cx);
+    check(fitted + space::MD, false, window, cx);
+    send(up(-space::SM), window, cx);
+    assert!(!app.read(cx).rail.resizing(), "release outside the window");
+    send(held(fit_edge + space::XXL), window, cx);
+    check(fitted + space::MD, false, window, cx);
+
+    send(down(fit_edge + space::MD), window, cx);
+    send(held(collapse_at), window, cx);
+    check(COMPACT_WIDTH, true, window, cx);
+    send(up(collapse_at), window, cx);
+    send(down(compact_grip), window, cx);
+    assert!(
+        app.read(cx).rail.resizing(),
+        "compact rail exposes a real hit target"
+    );
+    send(held(compact_grip + snap), window, cx);
+    check(fitted, false, window, cx);
+    press(window, cx, "escape");
+    assert!(!app.read(cx).rail.resizing(), "Escape ends the held drag");
+    send(held(compact_grip + snap + space::PAGE), window, cx);
+    check(fitted, false, window, cx);
+
+    send(down(fit_edge), window, cx);
+    assert!(app.read(cx).rail.resizing());
+    send(drag(fit_edge + space::PAGE, None), window, cx);
+    assert!(
+        !app.read(cx).rail.resizing(),
+        "missing button-up recovers on motion"
+    );
+    check(fitted, false, window, cx);
+    assert_eq!(
+        app.read(cx).preferences.applied().main_sidebar_expanded,
+        startup,
+        "drag does not update the startup preference"
+    );
+    eprintln!(
+        "JANUS_MAIN_RAIL_DRAG_OK collapse=true compact_grip=true rebase=true release=true escape=true"
+    );
+}
+
 pub(crate) fn exercise(app: &Entity<JanusApp>, window: &mut Window, cx: &mut App) {
     assert!(app.read(cx).is_mock());
 
@@ -180,6 +289,7 @@ pub(crate) fn exercise(app: &Entity<JanusApp>, window: &mut Window, cx: &mut App
         }
         assert_eq!(app.read(cx).rail.width(), fitted);
     }
+    main_rail_drag(app, window, cx);
     for compact in [false, true] {
         app.update(cx, |m, cx| {
             m.rail.compact = compact;

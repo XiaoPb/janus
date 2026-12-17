@@ -164,6 +164,16 @@ impl JanusApp {
                 .detach();
             }
         }
+        // Window manager interruptions may not deliver a final mouse event
+        // to the shell (including a native resize during a held drag).
+        cx.observe_window_activation(window, |app, window, _| {
+            if !window.is_window_active() {
+                app.rail.end_resize();
+            }
+        })
+        .detach();
+        cx.observe_window_bounds(window, |app, _, _| app.rail.end_resize())
+            .detach();
         preferences.restore_artwork(cx);
         let startup = preferences.applied();
         let automation_root = startup.storage_root();

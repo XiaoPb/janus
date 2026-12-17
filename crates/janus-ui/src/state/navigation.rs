@@ -48,11 +48,11 @@ pub const COMPACT_WIDTH: f32 = shell::RAIL_COMPACT_WIDTH;
 // Keep the existing public shell geometry names for callers and smoke probes.
 pub use shell::{FRAME_INSET, FRAME_RADIUS, FRAME_STROKE, STATUS_HEIGHT, TAB_HEIGHT, TITLE_ROW};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct RailDrag {
     start_x: f32,
     start_width: f32,
-    moved: bool,
+    preview: Option<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -127,14 +127,16 @@ impl Rail {
         if self.compact {
             COMPACT_WIDTH
         } else {
-            self.manual
-                .unwrap_or_default()
+            self.drag
+                .and_then(|drag| drag.preview)
+                .or(self.manual)
+                .unwrap_or(self.fitted)
                 .clamp(self.fitted, self.fitted * shell::RAIL_MAX_WIDTH_FACTOR)
         }
     }
     pub fn toggle(&mut self) {
-        self.compact = !self.compact;
         self.end_resize();
+        self.compact = !self.compact;
     }
     /// Preview a newly applied default without reapplying an unchanged one
     /// over the operator's manual layout or losing their preferred width.
@@ -147,39 +149,69 @@ impl Rail {
         self.drag.is_some()
     }
     pub fn end_resize(&mut self) {
-        self.drag = None;
+        if let Some(width) = self.drag.take().and_then(|drag| drag.preview) {
+            self.resize(width);
+        }
     }
     pub fn start_resize(&mut self, x: f32, double_click: bool) {
         self.end_resize();
-        if self.compact || !x.is_finite() {
+        if !x.is_finite() {
             return;
         }
         if double_click {
-            // Drop only the override. Keep the measured font and localized label metrics.
-            self.manual = None;
+            if !self.compact {
+                // Drop only the override. Keep the measured font and localized label metrics.
+                self.manual = None;
+            }
         } else {
             self.drag = Some(RailDrag {
                 start_x: x,
                 start_width: self.width(),
-                moved: false,
+                preview: None,
             });
         }
     }
     pub fn drag_to(&mut self, x: f32) {
-        let Some(drag) = &mut self.drag else { return };
+        let Some(mut drag) = self.drag else { return };
         let delta = x - drag.start_x;
+        let width = drag.start_width + delta;
         // A press anywhere inside the handle, including jitter between clicks,
         // must not shift the divider before the second mouse-down arrives.
-        if !delta.is_finite() || (!drag.moved && delta.abs() < shell::RAIL_DRAG_THRESHOLD) {
+        if !width.is_finite()
+            || (drag.preview.is_none() && delta.abs() < shell::RAIL_DRAG_THRESHOLD)
+        {
             return;
         }
-        drag.moved = true;
-        let width = drag.start_width + delta;
-        self.resize(width);
+        let snap = shell::RAIL_SNAP_THRESHOLD;
+        if self.compact {
+            if delta >= snap {
+                self.compact = false;
+                // The edge jumps to the fitted width; the next movement is
+                // relative to this pointer position, not to the old edge.
+                drag = RailDrag {
+                    start_x: x,
+                    start_width: self.fitted,
+                    preview: Some(self.fitted),
+                };
+            }
+        } else if width <= self.fitted - snap {
+            self.compact = true;
+            // Drop only the preview, keeping the last committed expanded
+            // width so the independent title-bar toggle can still restore it.
+            drag = RailDrag {
+                start_x: x,
+                start_width: COMPACT_WIDTH,
+                preview: None,
+            };
+        } else {
+            drag.preview = Some(width);
+        }
+        self.drag = Some(drag);
     }
     pub fn resize(&mut self, width: f32) {
         if !self.compact && width.is_finite() {
-            self.manual = (width > self.fitted).then_some(width.min(self.fitted * 2.));
+            self.manual = (width > self.fitted)
+                .then_some(width.min(self.fitted * shell::RAIL_MAX_WIDTH_FACTOR));
         }
     }
 }
@@ -295,6 +327,85 @@ mod tests {
         rail.end_resize();
         assert!(!rail.resizing());
     }
+    #[test]
+    fn rail_snaps_only_after_overdrag_and_rebases_the_held_pointer() {
+        let mut rail = Rail::initial(true);
+        let fitted = rail.intrinsic_width();
+        let preferred = fitted + space::PAGE;
+        rail.resize(preferred);
+        rail.start_resize(preferred - space::XXS, false);
+
+        let at_min = fitted - space::XXS;
+        rail.drag_to(at_min);
+        assert!(!rail.compact);
+        assert_eq!(rail.width(), fitted);
+        rail.drag_to(at_min - space::SM + space::HAIRLINE);
+        assert!(!rail.compact, "minor undershoot must not collapse the rail");
+        let collapsed_at = at_min - space::SM;
+        rail.drag_to(collapsed_at);
+        assert!(
+            rail.compact,
+            "dragging past the minimum must collapse the rail"
+        );
+        assert_eq!(rail.width(), COMPACT_WIDTH);
+        assert!(
+            rail.resizing(),
+            "the original pointer press still owns the drag"
+        );
+
+        rail.drag_to(collapsed_at + space::SM - space::HAIRLINE);
+        assert!(rail.compact, "a small reversal must not toggle the layout");
+        let expanded_at = collapsed_at + space::SM;
+        rail.drag_to(expanded_at);
+        assert!(!rail.compact);
+        assert_eq!(rail.width(), fitted);
+        rail.drag_to(expanded_at + space::MD);
+        assert_eq!(
+            rail.width(),
+            fitted + space::MD,
+            "same drag must resize immediately"
+        );
+        rail.end_resize();
+        assert!(!rail.resizing());
+        rail.drag_to(expanded_at + space::PAGE);
+        assert_eq!(rail.width(), fitted + space::MD);
+    }
+
+    #[test]
+    fn rail_drag_collapse_preserves_button_width_and_compact_handle() {
+        let mut rail = Rail::initial(true);
+        let fitted = rail.intrinsic_width();
+        let preferred = fitted + space::PAGE;
+        rail.resize(preferred);
+        rail.start_resize(preferred, false);
+        rail.drag_to(fitted - space::SM);
+        assert!(rail.compact);
+        rail.end_resize();
+        rail.toggle();
+        assert_eq!(
+            rail.width(),
+            preferred,
+            "button restore keeps the pre-gesture width"
+        );
+
+        rail.toggle();
+        let grip = COMPACT_WIDTH - space::XXS;
+        rail.start_resize(grip, true);
+        assert!(rail.compact);
+        assert!(
+            !rail.resizing(),
+            "compact double-click is not a second drag"
+        );
+        rail.start_resize(grip, false);
+        rail.drag_to(grip - space::PAGE);
+        assert!(rail.compact, "drag away from expansion does not toggle");
+        rail.drag_to(grip + space::SM);
+        assert!(!rail.compact);
+        assert_eq!(rail.width(), fitted);
+        rail.end_resize();
+        assert_eq!(rail.width(), fitted);
+    }
+
     #[test]
     fn double_click_releases_drag_and_tracks_future_label_widths() {
         let mut rail = Rail::default();

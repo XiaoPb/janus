@@ -3,7 +3,7 @@ use crate::state::layout::{Part, observed};
 use crate::state::shell_input::module_target;
 use crate::ui::design::{shell, space};
 use crate::{JanusApp, Route, components::app_icon::Icon, state::navigation::*, ui::Tokens};
-use gpui_kit::*;
+use gpui_kit::{prelude::FluentBuilder, *};
 
 /// Share one borderless selection paint across rail and tab strip.
 /// Keyboard focus belongs to the focusable target, not to its selection.
@@ -148,6 +148,7 @@ pub fn render(app: &JanusApp, t: Tokens, cx: &Context<JanusApp>) -> AnyElement {
             .bg(rgb(t.line))
     };
     let mut pane = div()
+        .relative()
         .id("module-navigation")
         .role(Role::Navigation)
         .w(px(app.rail.width()))
@@ -190,36 +191,39 @@ pub fn render(app: &JanusApp, t: Tokens, cx: &Context<JanusApp>) -> AnyElement {
                 .child(divider())
                 .child(nav(Route::Settings)),
         );
-    if !compact {
-        let hint = if app.language == janus_services::Language::English {
-            "Drag to resize the sidebar. Double-click to fit labels."
-        } else {
-            "拖动调整侧栏宽度，双击恢复自动宽度"
-        };
-        pane = pane.child(
-            div()
-                .id("rail-resize")
-                .aria_label(hint)
-                .w(px(RAIL_HANDLE))
-                .flex_shrink_0()
-                .h_full()
-                .cursor_col_resize()
-                .hover(move |s| s.bg(rgb(t.accent)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                        if !this.shell_locked() {
-                            this.rail
-                                .start_resize(e.position.x.into(), e.click_count == 2);
-                            cx.notify();
-                        }
-                    }),
-                ),
-        );
-    }
+    let hint = match (compact, app.language) {
+        (true, janus_services::Language::English) => "Drag to expand the sidebar.",
+        (true, _) => "拖动展开导航栏。",
+        (false, janus_services::Language::English) => {
+            "Drag to resize or collapse the sidebar. Double-click to fit labels."
+        }
+        (false, _) => "拖动调整宽度或收起导航栏；双击恢复自动宽度。",
+    };
+    pane = pane.child(
+        div()
+            .id("rail-resize")
+            .aria_label(hint)
+            .w(px(RAIL_HANDLE))
+            .h_full()
+            .flex_shrink_0()
+            // The compact rail already includes a side inset of this size;
+            // share that strip so the centered navigation glyphs do not move.
+            .when(compact, |handle| handle.absolute().top_0().right_0())
+            .cursor_col_resize()
+            .hover(move |s| s.bg(rgb(t.accent)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                    if !this.shell_locked() && !this.searching {
+                        this.rail
+                            .start_resize(e.position.x.into(), e.click_count == 2);
+                        cx.notify();
+                    }
+                }),
+            ),
+    );
     if app.shell_locked() {
         pane = pane
-            .relative()
             .opacity(0.85)
             .child(div().absolute().inset_0().occlude());
     }
