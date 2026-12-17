@@ -1956,7 +1956,7 @@ fn card(t: Tokens) -> gpui_kit::Div {
 const CSV_PREVIEW_KEY_WIDTH: f32 = 113.;
 const CSV_ROW_NUMBER_WIDTH: f32 = 48.;
 const CSV_ROW_ROLE_WIDTH: f32 = 65.;
-const SCALE_LABEL_WIDTH: f32 = 56.;
+const SCALE_LABEL_WIDTH: f32 = control::FORM * 3.;
 const OVERVIEW_TRACE_STROKE: f32 = space::HAIRLINE;
 const CHART_TRACE_STROKE: f32 = 1.7;
 const OVERVIEW_SAMPLE_RADIUS: f32 = space::XXS;
@@ -3534,7 +3534,7 @@ fn chart_canvas(
     if let Some((x, y)) = cursor {
         let time = data.axis.display_at(x, style.zone);
         let readout = reading_axis
-            .map(|axis| format!("{time}   Y {}", concise(axis.value_at(f64::from(y)))))
+            .map(|axis| format!("{time}   Y {}", y_tick_label(axis.value_at(f64::from(y)))))
             .unwrap_or(time);
         let mut tip = div()
             .absolute()
@@ -3831,6 +3831,51 @@ fn title_for_chart(d: &Document, id: usize, en: bool) -> String {
         tag.chars().take(18).collect::<String>()
     )
 }
+fn y_tick_label(value: f64) -> String {
+    if !value.is_finite() {
+        return "—".into();
+    }
+    if value == 0. {
+        return "0".into();
+    }
+    // Rust's scientific formatter rounds the significand without multiplying
+    // the original float (which would overflow at either end of the f64 range).
+    let scientific = format!("{value:.4e}");
+    let (mantissa, exponent) = scientific.split_once('e').expect("exponential formatting");
+    let power = exponent.parse::<i32>().expect("formatted exponent");
+    if (-2..=4).contains(&power) {
+        // Round in scientific notation first; carry can change the exponent.
+        let digits: String = mantissa
+            .trim_start_matches('-')
+            .chars()
+            .filter(|&c| c != '.')
+            .collect();
+        let point = 1 + power;
+        let decimal = if point <= 0 {
+            format!("0.{}{digits}", "0".repeat((-point) as usize))
+        } else if point as usize >= digits.len() {
+            format!("{digits}{}", "0".repeat(point as usize - digits.len()))
+        } else {
+            let point = point as usize;
+            format!("{}.{}", &digits[..point], &digits[point..])
+        };
+        let decimal = if decimal.contains('.') {
+            decimal.trim_end_matches('0').trim_end_matches('.')
+        } else {
+            &decimal
+        };
+        format!(
+            "{}{decimal}",
+            if value.is_sign_negative() { "-" } else { "" }
+        )
+    } else {
+        format!(
+            "{}e{power}",
+            mantissa.trim_end_matches('0').trim_end_matches('.')
+        )
+    }
+}
+
 fn scale_labels(
     axis: Option<YProjection>,
     c: &Chart,
@@ -3838,6 +3883,7 @@ fn scale_labels(
     left: bool,
     active: bool,
 ) -> gpui_kit::Div {
+    let axis_color = rgb(color);
     let mut side = div()
         .relative()
         .w(px(SCALE_LABEL_WIDTH))
@@ -3845,28 +3891,69 @@ fn scale_labels(
         .h(px(c.height))
         .text_size(px(AXIS_TEXT_SIZE))
         .line_height(px(AXIS_LINE_HEIGHT))
-        .text_color(rgb(color))
+        .text_color(axis_color)
         .when(active, |side| side.font_weight(FontWeight::SEMIBOLD));
-    if left {
-        side = side.text_right();
-    }
+    let spine = div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .border_l_1()
+        .border_color(axis_color);
+    side = side.child(if left {
+        spine.right_0()
+    } else {
+        spine.left_0()
+    });
     let ticks = axis.map(YProjection::ticks);
     for i in 0..Y_TICK_COUNT {
         let f = i as f32 / (Y_TICK_COUNT - 1) as f32;
-        side = side.child(
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .top(relative(f))
-                .mt(px(-AXIS_LINE_HEIGHT / 2.))
-                .px(px(space::XS))
-                .whitespace_nowrap()
-                .child(ticks.map_or_else(|| "—".into(), |values| concise(values[i]))),
-        );
+        let mark = div()
+            .flex_none()
+            .w(px(space::XS))
+            .border_t_1()
+            .border_color(axis_color);
+        let text = div()
+            .flex_1()
+            .min_w_0()
+            .px(px(space::XS))
+            .truncate()
+            .child(ticks.map_or_else(|| "—".into(), |values| y_tick_label(values[i])));
+        let slot = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(relative(f))
+            .mt(px(-AXIS_LINE_HEIGHT / 2.))
+            .h(px(AXIS_LINE_HEIGHT))
+            .flex()
+            .items_center();
+        side = side.child(if left {
+            slot.child(text.text_right()).child(mark)
+        } else {
+            slot.child(mark).child(text)
+        });
     }
     side
 }
+
+#[test]
+fn y_ticks_are_compact_signed_and_fit_four_lanes() {
+    for (value, label) in [
+        (-0., "0"),
+        (0.012345678, "0.012346"),
+        (-12.345678, "-12.346"),
+        (99999.6, "1e5"),
+        (-123456789., "-1.2346e8"),
+        (f64::MAX, "1.7977e308"),
+        (-f64::MAX, "-1.7977e308"),
+        (-f64::from_bits(1), "-4.9407e-324"),
+    ] {
+        assert_eq!(y_tick_label(value), label);
+        assert!(label.len() as f32 * 7. + space::XS * 3. <= SCALE_LABEL_WIDTH);
+    }
+    assert!(std::hint::black_box(SCALE_LABEL_WIDTH) * 4. <= 400.);
+}
+
 fn plot_frame(
     d: &Document,
     id: usize,
