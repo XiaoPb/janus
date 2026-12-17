@@ -3811,7 +3811,7 @@ fn scale_labels(
                 .top(relative(f))
                 .mt(px(-AXIS_LINE_HEIGHT / 2.))
                 .px(px(space::XS))
-                .truncate()
+                .whitespace_nowrap()
                 .child(ticks.map_or_else(|| "—".into(), |values| concise(values[i]))),
         );
     }
@@ -4125,71 +4125,27 @@ fn render_chart(
             body = body.child(div().text_color(rgb(t.danger)).child(label(status(e, en))))
         }
     }
-    let mut actions = row().child(button(
-        &format!("{prefix}-box"),
-        if c.box_zoom {
-            if en { "Box zoom" } else { "框选放大" }
-        } else {
-            if en { "Pan" } else { "拖动平移" }
+    let mut actions = plot_toolbar().child(button(
+        &format!("{prefix}-select"),
+        match (c.selection.is_some(), en) {
+            (true, true) => "Clear span",
+            (true, false) => "清除选区",
+            (false, true) => "Measure",
+            (false, false) => "测量",
         },
         cx,
         move |w, _, _| {
-            let c = &mut w.current_mut().unwrap().charts[id];
-            c.box_zoom = !c.box_zoom;
+            if let Some(doc) = w.current_mut()
+                && let Some(chart) = doc.charts.get_mut(id)
+            {
+                chart.selection = if chart.selection.is_some() {
+                    None
+                } else {
+                    Some((a + span / 4, b - span / 4))
+                };
+            }
         },
     ));
-    for (slug, caption) in [
-        ("back", "←"),
-        ("next", "→"),
-        ("undo", if en { "Undo" } else { "撤销" }),
-        ("fit", if en { "Fit" } else { "适配" }),
-        (
-            "select",
-            match (c.selection.is_some(), en) {
-                (true, true) => "Clear selection",
-                (true, false) => "清除选区",
-                (false, true) => "Measure center",
-                (false, false) => "测量中段",
-            },
-        ),
-    ] {
-        actions = actions.child(button(
-            &format!("{prefix}-{slug}"),
-            caption,
-            cx,
-            move |w, _, _| {
-                let doc = w.current_mut().unwrap();
-                doc.running = false;
-                let (left, right) = doc.data.extent();
-                let step = (span / 4).max(1);
-                let range = match slug {
-                    "back" => {
-                        let lo = a.saturating_sub(step).max(left);
-                        (lo, lo.saturating_add(span))
-                    }
-                    "next" => {
-                        let hi = b.saturating_add(step).min(right);
-                        (hi.saturating_sub(span), hi)
-                    }
-                    "fit" => (left, right),
-                    "select" => {
-                        let chart = &mut doc.charts[id];
-                        chart.selection = if chart.selection.is_some() {
-                            None
-                        } else {
-                            Some((a + span / 4, b - span / 4))
-                        };
-                        return;
-                    }
-                    _ => {
-                        doc.undo(id);
-                        return;
-                    }
-                };
-                doc.navigate(id, range.0, range.1);
-            },
-        ));
-    }
     let visibility = match (c.lines.iter().any(|l| !l.visible), en) {
         (true, true) => "Show all",
         (true, false) => "全显",
@@ -4255,12 +4211,13 @@ fn render_chart(
             axes.push((key, line.col));
         }
     }
-    let mut legend = div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .gap(px(space::XS))
-        .text_size(px(METRIC_TEXT_SIZE));
+    let mut legend = if analysis {
+        div().flex().flex_col().gap(px(space::XS))
+    } else {
+        row().gap(px(space::XS))
+    }
+    .w_full()
+    .text_size(px(METRIC_TEXT_SIZE));
     let readable: Vec<_> = axes
         .iter()
         .enumerate()
@@ -4342,7 +4299,12 @@ fn render_chart(
                     cx.notify();
                 }
             }));
-        let mut metric = metric_row().child(trace);
+        let mut metric = if analysis {
+            metric_row()
+        } else {
+            row().flex_none().min_w_0()
+        }
+        .child(trace);
         if analysis {
             let independent = if en { "Own axis" } else { "独立轴" };
             let mut options = vec![(independent.to_string(), c.y_group(col).is_none(), false)];
@@ -4596,7 +4558,7 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
     } else {
         source_actions.child(button(
             "switch-source",
-            if en { "Sources" } else { "切换数据源" },
+            if en { "Sources" } else { "数据源" },
             cx,
             |w, _, _| w.show_sources(),
         ))
@@ -4616,7 +4578,7 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
         });
     let add = button(
         "add-chart",
-        if en { "Add chart" } else { "添加图表" },
+        if en { "Add chart" } else { "加图" },
         cx,
         |w, _, _| {
             w.pane.editor = None;
@@ -4803,7 +4765,7 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
             .child(
                 button(
                     "workspace-zoom",
-                    if en { "Box zoom" } else { "区间放大" },
+                    if en { "Box zoom" } else { "框选" },
                     cx,
                     move |w, _, _| {
                         if let Some(doc) = w.current_mut() {

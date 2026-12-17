@@ -105,3 +105,4 @@
 - 「分析 / Analysis」「全开分析 / Analyze all」「全关分析 / Close all」「读数轴 / Reading axis」「Y 轴组 / Y axis group」「独立轴 / Own axis」「Y1」至「Y5」。
 - 「导入设置 / CSV settings」「频率 / Sample rate」「数值 X / Numeric X」「高度 / Height」「区间放大 / Box zoom」「撤销缩放 / Undo zoom」「全范围 / Full range」「缩略轴 / Overview」。
 - X 列及跳行错误属于动作所需的结构化反馈；无效值不清空既有绘图，不把 CSV 内容单独复制到调试文字。
+- 窄工具栏短标签：「加图」「数据源」「导入 / Import」「框选」「测量 / Measure」；用途与完整名称一致。
