@@ -4418,7 +4418,12 @@ fn render_content(context: &PageContext<'_>, w: &PlotWorkspace, cx: &mut Cx<'_>)
         };
         let mut transport = action_group().child(
             button("pause", action, cx, |w, _, _| {
-                if let Some(doc) = w.current_mut() {
+                let tab = w.pane.active;
+                if let Some(wave) = w.device_waves.get_mut(&tab) {
+                    if let Some((_, doc)) = w.csv.documents.get_mut(&tab) {
+                        wave.toggle_pause(doc);
+                    }
+                } else if let Some(doc) = w.current_mut() {
                     doc.toggle_live_pause();
                 }
             })

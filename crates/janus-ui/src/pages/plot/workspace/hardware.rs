@@ -58,6 +58,85 @@ pub(super) struct DeviceWave {
     pub(super) binding: StreamBinding,
     pub(super) caption: PlotCaption,
     feed: Feed,
+    projection_pending: bool,
+}
+
+impl DeviceWave {
+    fn apply_snapshot(&mut self, doc: &mut Document, defaults: &Defaults, s: ProtocolSnapshot) {
+        if !doc.paused {
+            self.flush_deferred_projection(doc);
+        }
+        if self.feed.cursor == s.cursor {
+            return;
+        }
+        // If overrun would clear the only buffered copy and this batch has no
+        // sample of our route, preserve the last valid paused projection.
+        if self.projection_pending
+            && s.dropped > 0
+            && !s.records.iter().any(|row| {
+                row.route == self.feed.route && row.seq > self.feed.cursor && !row.fields.is_empty()
+            })
+        {
+            self.flush_deferred_projection(doc);
+        }
+        let order = s.fields.clone();
+        self.feed.consume_wave(s);
+        self.refresh_document(doc, defaults, order);
+    }
+
+    fn refresh_document(&mut self, doc: &mut Document, defaults: &Defaults, order: Vec<String>) {
+        if self.feed.wave.rows.is_empty() {
+            return;
+        }
+        if doc.paused && !doc.data.x.is_empty() {
+            self.projection_pending = true;
+            doc.source_order = order;
+            return;
+        }
+        self.projection_pending = false;
+        let data = wave_data(&self.feed.wave);
+        if data.x.is_empty() {
+            return;
+        }
+        if doc.data.x.is_empty() {
+            *doc = wave_document(data, order.clone());
+            defaults.apply(doc);
+            doc.uart = true;
+            doc.latest();
+        } else {
+            doc.data = data;
+            if doc.follow {
+                doc.latest();
+            }
+        }
+        doc.source_order = order;
+    }
+
+    fn flush_deferred_projection(&mut self, doc: &mut Document) {
+        if doc.stale || !std::mem::take(&mut self.projection_pending) {
+            return;
+        }
+        let data = wave_data(&self.feed.wave);
+        if data.x.is_empty() {
+            return;
+        }
+        if doc.paused {
+            doc.queued = Some(data);
+        } else {
+            doc.queued = None;
+            doc.data = data;
+            if doc.follow {
+                doc.latest();
+            }
+        }
+    }
+
+    pub(super) fn toggle_pause(&mut self, doc: &mut Document) {
+        if doc.paused {
+            self.flush_deferred_projection(doc);
+        }
+        doc.toggle_live_pause();
+    }
 }
 
 pub(super) fn wave_data(table: &janus_services::WaveTable) -> Dataset {
@@ -323,6 +402,7 @@ pub(super) fn smoke_device_wave_locale(window: &mut Window, cx: &mut Cx<'_>) {
             binding,
             caption,
             feed,
+            projection_pending: false,
         },
     );
     plot.select_tab(id);
@@ -612,6 +692,7 @@ impl JanusApp {
                 binding,
                 caption,
                 feed,
+                projection_pending: false,
             },
         );
         self.detach_plot_beside(id, window, cx);
@@ -655,35 +736,15 @@ impl JanusApp {
             } else {
                 doc.stale = true;
                 doc.queued = None;
+                wave.projection_pending = false;
                 continue;
             }) else {
                 doc.stale = true;
                 doc.queued = None;
+                wave.projection_pending = false;
                 continue;
             };
-            if wave.feed.cursor == s.cursor {
-                continue;
-            }
-            let order = s.fields.clone();
-            wave.feed.consume_wave(s);
-            let data = wave_data(&wave.feed.wave);
-            if data.x.is_empty() {
-                continue;
-            }
-            if doc.data.x.is_empty() {
-                *doc = wave_document(data, order.clone());
-                w.defaults.apply(doc);
-                doc.uart = true;
-                doc.latest();
-            } else if doc.paused {
-                doc.queued = Some(data);
-            } else {
-                doc.data = data;
-                if doc.follow {
-                    doc.latest();
-                }
-            }
-            doc.source_order = order;
+            wave.apply_snapshot(doc, &w.defaults, s);
         }
     }
     pub(crate) fn sync_uart_plot(&mut self) {
@@ -955,6 +1016,88 @@ pub(super) fn selector(b: &Binding, en: bool, cx: &mut Cx<'_>) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paused_device_wave_does_not_materialize_pending_data() {
+        let binding = StreamBinding {
+            protocol: ProtocolDescriptor {
+                id: "delimited",
+                version: 1,
+                name: "Delimited",
+                max_frame_bytes: 4096,
+            },
+            device_id: 10,
+            transport: janus_core::TransportType::Tcp,
+            generation: 1,
+        };
+        let mut wave = DeviceWave {
+            binding,
+            caption: PlotCaption::Protocol(binding.protocol),
+            feed: Feed {
+                binding,
+                route: "test".into(),
+                cursor: 0,
+                series: ChannelSeries::new(8),
+                wave: Default::default(),
+                stale: false,
+            },
+            projection_pending: false,
+        };
+        let mut doc = wave_document(wave_data(&wave.feed.wave), vec![]);
+        let defaults = Defaults {
+            skip: 0,
+            header: false,
+            stats: true,
+            linked: true,
+            window: 30,
+        };
+        let snapshot = |cursor, dropped, route: &str| ProtocolSnapshot {
+            binding,
+            cursor,
+            dropped,
+            records: vec![janus_services::ProtocolRecord {
+                gh: None,
+                metadata: vec![],
+                seq: cursor,
+                time_ms: cursor,
+                route: route.into(),
+                fields: vec![("ch0".into(), cursor as f64)],
+                text: vec![],
+            }],
+            fields: vec!["ch0".into()],
+            errors: 0,
+            replies: 0,
+            unknown: 0,
+            unmatched: 0,
+        };
+        wave.apply_snapshot(&mut doc, &defaults, snapshot(1, 0, "test"));
+        doc.toggle_live_pause();
+        wave.apply_snapshot(&mut doc, &defaults, snapshot(2, 0, "test"));
+        assert_eq!(doc.data.x, [1]);
+        assert!(
+            doc.queued.is_none(),
+            "only the raw feed should retain incoming data while paused"
+        );
+        assert!(wave.projection_pending);
+        wave.apply_snapshot(&mut doc, &defaults, snapshot(3, 0, "test"));
+        assert_eq!(doc.data.x, [1]);
+        assert!(doc.queued.is_none());
+
+        wave.toggle_pause(&mut doc);
+        assert!(!doc.paused);
+        assert!(!wave.projection_pending);
+        assert_eq!(doc.data.x, [1, 2, 3]);
+        assert_eq!(doc.data.values[0], [Some(1.), Some(2.), Some(3.)]);
+        assert!(doc.queued.is_none());
+
+        wave.toggle_pause(&mut doc);
+        wave.apply_snapshot(&mut doc, &defaults, snapshot(4, 0, "test"));
+        wave.apply_snapshot(&mut doc, &defaults, snapshot(6, 1, "other-route"));
+        assert_eq!(doc.data.x, [1, 2, 3]);
+        assert!(wave.feed.wave.rows.is_empty());
+        wave.toggle_pause(&mut doc);
+        assert_eq!(doc.data.x, [1, 2, 3, 4]);
+    }
+
     #[test]
     fn search_live_binding_identity_rejects_a_reused_slot_even_with_equal_title() {
         let binding = |device, generation| Binding {
