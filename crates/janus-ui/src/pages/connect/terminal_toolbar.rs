@@ -1205,13 +1205,124 @@ impl DeviceWorkspace {
                         assert!(app.devices_ui.fields[&id].repeat.is_none());
                         assert_eq!(app.devices_ui.mock.sessions[&id].tx, before);
                     });
-                    push("a", Some("A"), window, cx);
+                    assert!(window.dispatch_keystroke(
+                        gpui_kit::Keystroke {
+                            key: "a".into(),
+                            key_char: Some("A".into()),
+                            modifiers: Default::default()
+                        },
+                        cx,
+                    ));
                     push("enter", None, window, cx);
                     let s = &app.read(cx).devices_ui.mock.sessions[&id];
                     assert_eq!(s.tx, before + 2);
                     let mut sent = s.lines.iter().rev().filter(|line| line.tx);
                     assert_eq!(sent.next().unwrap().data, b"\r");
                     assert_eq!(sent.next().unwrap().data, b"A");
+
+                    // Replay native editor callbacks against the actual app
+                    // handler. This is not a physical IME keyboard test.
+                    use gpui_kit::InputHandler;
+                    let (ime, hooks, encoding) = app.update(cx, |app, cx| {
+                        assert!(app.is_mock());
+                        #[cfg(windows)]
+                        {
+                            let typography = TerminalType::applied(&app.preferences, cx);
+                            let system = cx.text_system();
+                            let font =
+                                system.resolve_font(&gpui_kit::font(typography.family.clone()));
+                            let measure =
+                                |ch| system.advance(font, px(typography.size), ch).unwrap().width;
+                            let m = measure('M');
+                            assert!(m > px(0.));
+                            assert!((f32::from(m - measure('i'))).abs() < 0.5);
+                            assert!((f32::from(m - measure('W'))).abs() < 0.5);
+                            eprintln!("JANUS_VT100_MONO_OK {} width={m:?}", typography.family);
+                        }
+                        let s = &app.devices_ui.mock.sessions[&id];
+                        let screen = s.screen.as_ref().unwrap();
+                        (
+                            screen.ime.clone(),
+                            super::screen_ime_hooks(s, screen, cx),
+                            s.effective_encoding(),
+                        )
+                    });
+                    let mut handler =
+                        ime.handler(&screen_focus, viewport, &hooks, window.window_handle());
+                    let before_ime = app.read(cx).devices_ui.mock.sessions[&id].tx;
+                    handler.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+                    assert_eq!(handler.marked_text_range(window, cx), Some(0..2));
+                    assert_eq!(handler.bounds_for_range(2..2, window, cx), Some(viewport));
+                    for key in ["enter", "left", "backspace", "tab"] {
+                        push(key, None, window, cx);
+                        assert!(
+                            screen_focus.is_focused(window),
+                            "candidate key {key} moved focus"
+                        );
+                        assert_eq!(
+                            handler.marked_text_range(window, cx),
+                            Some(0..2),
+                            "candidate key {key} detached native handler"
+                        );
+                    }
+                    assert_eq!(app.read(cx).devices_ui.mock.sessions[&id].tx, before_ime);
+                    handler.unmark_text(window, cx);
+                    handler.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+                    handler.replace_text_in_range(None, "", window, cx);
+                    assert_eq!(handler.marked_text_range(window, cx), None);
+                    handler.paste(
+                        gpui_kit::ClipboardItem::new_string("ignored".into()),
+                        window,
+                        cx,
+                    );
+                    assert_eq!(app.read(cx).devices_ui.mock.sessions[&id].tx, before_ime);
+                    let expected = encoding.encode("中").unwrap();
+                    for _ in 0..2 {
+                        handler.replace_and_mark_text_in_range(None, "zhong", None, window, cx);
+                        handler.replace_text_in_range(None, "中", window, cx);
+                    }
+                    let s = &app.read(cx).devices_ui.mock.sessions[&id];
+                    assert_eq!(s.tx, before_ime + (2 * expected.len()) as u64);
+                    assert!(
+                        s.lines
+                            .iter()
+                            .rev()
+                            .filter(|line| line.tx)
+                            .take(2)
+                            .all(|line| line.data == expected)
+                    );
+                    handler.replace_and_mark_text_in_range(None, "stale", None, window, cx);
+                    focus.focus(window, cx);
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    screen_focus.focus(window, cx);
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    handler.replace_text_in_range(None, "stale", window, cx);
+                    assert_eq!(
+                        app.read(cx).devices_ui.mock.sessions[&id].tx,
+                        before_ime + (2 * expected.len()) as u64
+                    );
+                    let mut handler =
+                        ime.handler(&screen_focus, viewport, &hooks, window.window_handle());
+                    handler.replace_and_mark_text_in_range(None, "pending", None, window, cx);
+                    assert_eq!(handler.marked_text_range(window, cx), Some(0..7));
+                    app.update(cx, |app, cx| {
+                        // Leave and return in one event-loop update, without
+                        // giving the old terminal node a farewell repaint.
+                        app.goto(crate::Route::Home);
+                        app.goto(crate::Route::Uart);
+                        cx.notify();
+                    });
+                    assert!(!ime.is_marked(window.window_handle()));
+                    handler.replace_text_in_range(None, "late route", window, cx);
+                    assert_eq!(
+                        app.read(cx).devices_ui.mock.sessions[&id].tx,
+                        before_ime + (2 * expected.len()) as u64
+                    );
+                    eprintln!(
+                        "JANUS_VT100_IME_OK {lang:?} preedit_only=true commit_once=true cancel=true stale_focus=true stale_route=true"
+                    );
                     app.update(cx, |model, cx| {
                         let s = model.devices_ui.mock.sessions.get_mut(&id).unwrap();
                         assert!(s.screen_visible());

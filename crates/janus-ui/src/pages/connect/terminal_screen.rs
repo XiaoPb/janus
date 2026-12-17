@@ -1,19 +1,16 @@
-use gpui_kit::{Div, FocusHandle, ParentElement, Pixels, Styled, canvas, div, fill, px, rgb};
+use gpui_kit::{Div, FocusHandle, ParentElement, Pixels, Styled, div, px, rgb};
 use unicode_width::UnicodeWidthChar;
 
 use super::{TerminalEncoding, live_log::terminal_ansi};
 use crate::ui::design::{corner, terminal_surface as palette};
 
 /// Map a user's explicit key gesture, never received terminal data.
-pub(super) fn key_bytes(
-    key: &gpui_kit::Keystroke,
-    encoding: TerminalEncoding,
-) -> Option<Result<Vec<u8>, &'static str>> {
+pub(super) fn key_bytes(key: &gpui_kit::Keystroke) -> Option<&'static [u8]> {
     let m = key.modifiers;
     if m.control || m.alt || m.platform || m.function {
         return None;
     }
-    let sequence: Option<&[u8]> = match key.key.as_str() {
+    match key.key.as_str() {
         "enter" if !m.shift => Some(b"\r"),
         "backspace" if !m.shift => Some(b"\x7f"),
         "tab" if !m.shift => Some(b"\t"),
@@ -22,21 +19,7 @@ pub(super) fn key_bytes(
         "right" if !m.shift => Some(b"\x1b[C"),
         "left" if !m.shift => Some(b"\x1b[D"),
         _ => None,
-    };
-    if let Some(bytes) = sequence {
-        return Some(Ok(bytes.to_vec()));
     }
-    let text = key.key_char.as_deref()?;
-    if text.is_empty() || text.chars().any(char::is_control) {
-        return None;
-    }
-    Some(encoding.encode(text).and_then(|bytes| {
-        if bytes.len() > 4096 {
-            Err("单次发送最多 4096 字节")
-        } else {
-            Ok(bytes)
-        }
-    }))
 }
 
 pub(super) fn is_copy(key: &gpui_kit::Keystroke) -> bool {
@@ -383,6 +366,7 @@ pub(in crate::pages::connect) struct TerminalScreen {
     epoch: u64,
     screen: Screen,
     selection: Selection,
+    pub(super) ime: super::terminal_ime::ImeState,
     pub(super) observation: ViewportObservation,
 }
 
@@ -404,6 +388,7 @@ impl TerminalScreen {
             epoch,
             screen: Screen::default(),
             selection: Selection::default(),
+            ime: Default::default(),
             observation: Default::default(),
         }
     }
@@ -455,6 +440,7 @@ impl TerminalScreen {
         self.parser = vte::Parser::new();
         self.screen = Screen::new(self.screen.size);
         self.selection = Selection::default();
+        self.ime = Default::default();
     }
 
     fn logical_cell(&self, index: usize) -> &Cell {
@@ -599,29 +585,22 @@ impl TerminalScreen {
         font: f32,
         column: Pixels,
         line_height: Pixels,
-        focus: FocusHandle,
+        input: (FocusHandle, super::terminal_ime::Hooks),
         probe: Option<super::terminal_toolbar::Probe>,
     ) -> Div {
         let screen = &self.screen;
-        let focused_cursor = focus.clone();
-        let cursor = canvas(
-            |_, _, _| (),
-            move |bounds, _, window, _| {
-                let focused = focused_cursor.is_focused(window) && window.is_window_active();
-                if focused {
-                    window.paint_quad(fill(bounds, rgb(palette::CURSOR)));
-                }
-                super::terminal_toolbar::probe_terminal_cursor(
-                    probe.as_ref(),
-                    focused.then_some(bounds),
-                );
-            },
-        )
-        .absolute()
-        .left(column * screen.col.min(screen.size.columns - 1) as f32)
-        .top(line_height * (screen.row + 1) as f32 - px(palette::CURSOR_HEIGHT))
-        .w(column)
-        .h(px(palette::CURSOR_HEIGHT));
+        let col = screen.col.min(screen.size.columns - 1);
+        let cursor = super::terminal_ime::Cursor {
+            state: self.ime.clone(),
+            focus: input.0,
+            hooks: input.1,
+            left: column * col as f32,
+            top: line_height * screen.row as f32,
+            column,
+            row: line_height,
+            room: column * (screen.size.columns - col) as f32,
+            probe,
+        };
 
         let content = div()
             .absolute()
@@ -781,7 +760,7 @@ mod tests {
         })
         .unwrap();
         assert!(is_copy(&key));
-        assert!(key_bytes(&key, TerminalEncoding::Utf8).is_none());
+        assert!(key_bytes(&key).is_none());
         assert!(!is_copy(&gpui_kit::Keystroke::parse("c").unwrap()));
         assert!(!is_copy(&gpui_kit::Keystroke::parse("ctrl-v").unwrap()));
     }
@@ -921,25 +900,19 @@ mod tests {
     #[test]
     fn keyboard_maps_user_keys_and_never_sends_shortcuts_or_controls_from_text() {
         let encode = |key: &str, text: Option<&str>, modifiers| {
-            key_bytes(
-                &gpui_kit::Keystroke {
-                    key: key.into(),
-                    key_char: text.map(str::to_owned),
-                    modifiers,
-                },
-                TerminalEncoding::Gbk,
-            )
+            key_bytes(&gpui_kit::Keystroke {
+                key: key.into(),
+                key_char: text.map(str::to_owned),
+                modifiers,
+            })
         };
         let plain = gpui_kit::Modifiers::default();
-        assert_eq!(encode("enter", None, plain).unwrap().unwrap(), b"\r");
-        assert_eq!(encode("backspace", None, plain).unwrap().unwrap(), b"\x7f");
-        assert_eq!(encode("tab", None, plain).unwrap().unwrap(), b"\t");
-        assert_eq!(encode("up", None, plain).unwrap().unwrap(), b"\x1b[A");
-        assert_eq!(
-            encode("a", Some("中"), plain).unwrap().unwrap(),
-            [0xd6, 0xd0]
-        );
-        assert!(encode("a", Some("😀"), plain).unwrap().is_err());
+        assert_eq!(encode("enter", None, plain).unwrap(), b"\r");
+        assert_eq!(encode("backspace", None, plain).unwrap(), b"\x7f");
+        assert_eq!(encode("tab", None, plain).unwrap(), b"\t");
+        assert_eq!(encode("up", None, plain).unwrap(), b"\x1b[A");
+        assert!(encode("a", Some("中"), plain).is_none());
+        assert!(encode("a", Some("😀"), plain).is_none());
         assert!(
             encode(
                 "c",

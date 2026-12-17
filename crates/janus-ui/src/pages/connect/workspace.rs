@@ -65,6 +65,8 @@ mod session_sidebar;
 #[path = "terminal_encoding.rs"]
 mod terminal_encoding;
 pub(crate) use terminal_encoding::TerminalEncoding;
+#[path = "terminal_ime.rs"]
+mod terminal_ime;
 #[path = "terminal_screen.rs"]
 pub(super) mod terminal_screen;
 #[path = "terminal_toolbar.rs"]
@@ -4037,7 +4039,7 @@ fn terminal(
                 typography.size,
                 column,
                 row_height,
-                f.screen_focus.clone(),
+                (f.screen_focus.clone(), screen_ime_hooks(s, screen, cx)),
                 native_probe.clone(),
             )
             .on_children_prepainted(move |bounds, window, cx| {
@@ -4066,6 +4068,9 @@ fn terminal(
                     });
                 }
             });
+        use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
+        let menu_owner = cx.weak_entity();
+        let screen_incarnation = screen.ime.clone();
         page = page.child(
             body.id(("uart-terminal-input", id))
                 .aria_label(terminal_screen::screen_label(en))
@@ -4108,7 +4113,46 @@ fn terminal(
                     app.with_session_window(w, cx, |app, w, cx| {
                         app.screen_key(id, epoch, &event.keystroke, w, cx)
                     });
-                })),
+                }))
+                .context_menu(move |menu, window, cx| {
+                    let Some(owner) = menu_owner.upgrade() else {
+                        return menu;
+                    };
+                    let Some(text) =
+                        owner
+                            .read(cx)
+                            .screen_copy_text(id, epoch, &screen_incarnation, window)
+                    else {
+                        return menu;
+                    };
+                    let owner = owner.downgrade();
+                    let origin = window.window_handle();
+                    let incarnation = screen_incarnation.clone();
+                    menu.item(
+                        PopupMenuItem::new(if en { "Copy" } else { "复制" }).on_click(
+                            move |_, window, cx| {
+                                if window.window_handle() != origin {
+                                    return;
+                                }
+                                let _ = owner.update(cx, |app, cx| {
+                                    app.with_session_window(window, cx, |app, window, cx| {
+                                        if app.screen_owner(id, epoch, window)
+                                            && app
+                                                .screen_copy_text(id, epoch, &incarnation, window)
+                                                .as_ref()
+                                                == Some(&text)
+                                        {
+                                            cx.write_to_clipboard(
+                                                gpui_kit::ClipboardItem::new_string(text.clone()),
+                                            );
+                                        }
+                                    });
+                                });
+                            },
+                        ),
+                    )
+                })
+                .occlude(true),
         );
     } else {
         page = page.child(f.log.view(s.id, &typography, en, cx).min_h(px(min_height)));
@@ -4637,6 +4681,31 @@ fn render_workspace_inner(
     landing(ui, k, &t, language == Language::English, None, cx)
 }
 
+fn screen_ime_hooks(
+    s: &Session,
+    screen: &terminal_screen::TerminalScreen,
+    cx: &mut Cx<'_>,
+) -> terminal_ime::Hooks {
+    let (id, epoch) = (s.id, s.epoch);
+    let owner = cx.weak_entity();
+    let incarnation = screen.ime.clone();
+    let paint_incarnation = incarnation.clone();
+    let commit = JanusApp::window_listener(cx, move |app, text: &str, w, cx| {
+        app.screen_text(id, epoch, &incarnation, text, w, cx);
+    });
+    terminal_ime::Hooks::new(
+        move |window, cx| {
+            owner.upgrade().is_some_and(|app| {
+                let app = app.read(cx);
+                (window.is_window_active() || app.is_mock())
+                    && app.screen_input_is_current(id, epoch, &paint_incarnation, window)
+                    && app.devices_ui.mock.sessions[&id].can_send()
+            })
+        },
+        commit,
+    )
+}
+
 impl Action {
     fn blocks_terminal_screen(self) -> bool {
         matches!(self, Self::Send | Self::Repeat | Self::StartRepeat)
@@ -4671,6 +4740,99 @@ impl JanusApp {
             })
     }
 
+    pub(crate) fn retire_primary_uart_ime(&self) {
+        if self.route != crate::Route::Uart || self.in_session_window() {
+            return;
+        }
+        let Some(id) = self.devices_ui.active_terminal_id("uart") else {
+            return;
+        };
+        if self.session_windows.away(crate::Route::Uart, id) {
+            return;
+        }
+        if let Some(screen) = self
+            .devices_ui
+            .mock
+            .sessions
+            .get(&id)
+            .and_then(|s| s.screen.as_ref())
+            && let Some((window, None)) = self.terminal_input_window(crate::Route::Uart, id)
+        {
+            screen.ime.retire(window);
+        }
+    }
+
+    /// Content checks that don't depend on the temporarily scoped route of a
+    /// detached window. The commit path also checks that scope after resolving it.
+    fn screen_input_is_current(
+        &self,
+        id: u64,
+        epoch: u64,
+        incarnation: &terminal_ime::ImeState,
+        w: &Window,
+    ) -> bool {
+        let scoped = self.session_windows.away(crate::Route::Uart, id)
+            || (self.route == crate::Route::Uart
+                && !self.searching
+                && self.devices_ui.active_terminal_id("uart") == Some(id));
+        scoped
+            && self.terminal_input_window(crate::Route::Uart, id) == Some((w.window_handle(), None))
+            && self.devices_ui.mock.sessions.get(&id).is_some_and(|s| {
+                s.kind == "uart"
+                    && s.epoch == epoch
+                    && s.screen_visible()
+                    && s.panel.is_none()
+                    && s.screen
+                        .as_ref()
+                        .is_some_and(|screen| screen.ime.same_incarnation(incarnation))
+            })
+    }
+
+    fn screen_copy_text(
+        &self,
+        id: u64,
+        epoch: u64,
+        incarnation: &terminal_ime::ImeState,
+        w: &Window,
+    ) -> Option<String> {
+        self.screen_input_is_current(id, epoch, incarnation, w)
+            .then(|| {
+                self.devices_ui.mock.sessions[&id]
+                    .screen
+                    .as_ref()?
+                    .copy_selection()
+            })
+            .flatten()
+    }
+
+    fn screen_text(
+        &mut self,
+        id: u64,
+        epoch: u64,
+        incarnation: &terminal_ime::ImeState,
+        text: &str,
+        w: &Window,
+        cx: &mut Cx<'_>,
+    ) {
+        if !self.screen_owner(id, epoch, w)
+            || !self.screen_input_is_current(id, epoch, incarnation, w)
+            || (!w.is_window_active() && !self.is_mock())
+            || !self
+                .devices_ui
+                .fields
+                .get(&id)
+                .is_some_and(|f| f.screen_focus.is_focused(w))
+        {
+            return;
+        }
+        let s = &self.devices_ui.mock.sessions[&id];
+        if s.can_send()
+            && let Some(bytes) = terminal_ime::text_bytes(text, s.effective_encoding())
+        {
+            self.send_screen_bytes(id, epoch, bytes, cx);
+        }
+    }
+
     fn screen_key(
         &mut self,
         id: u64,
@@ -4688,7 +4850,19 @@ impl JanusApp {
         {
             return;
         }
-        let s = self.devices_ui.mock.sessions.get_mut(&id).unwrap();
+        let s = &self.devices_ui.mock.sessions[&id];
+        if s.screen
+            .as_ref()
+            .is_some_and(|screen| screen.ime.is_marked(w.window_handle()))
+        {
+            // GPUI may otherwise treat an unconsumed candidate-navigation
+            // Tab as traversal and tear down the marked input surface.
+            // Printable keys still propagate to the native text path.
+            if terminal_screen::key_bytes(key).is_some() {
+                cx.stop_propagation();
+            }
+            return;
+        }
         if terminal_screen::is_copy(key) {
             if let Some(text) = s.screen.as_ref().and_then(|screen| screen.copy_selection()) {
                 cx.stop_propagation();
@@ -4699,10 +4873,22 @@ impl JanusApp {
         if !s.can_send() {
             return;
         }
-        let Some(bytes) = terminal_screen::key_bytes(key, s.effective_encoding()) else {
+        // Printable text must propagate to GPUI's native input handler.
+        let Some(bytes) = terminal_screen::key_bytes(key) else {
             return;
         };
         cx.stop_propagation();
+        self.send_screen_bytes(id, epoch, Ok(bytes.to_vec()), cx);
+    }
+
+    fn send_screen_bytes(
+        &mut self,
+        id: u64,
+        epoch: u64,
+        bytes: Result<Vec<u8>, &'static str>,
+        cx: &mut Cx<'_>,
+    ) {
+        let s = self.devices_ui.mock.sessions.get_mut(&id).unwrap();
         match bytes {
             Ok(bytes) if s.hardware => {
                 if self.service.send(id, &bytes).is_err() {
