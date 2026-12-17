@@ -59,6 +59,7 @@ fn keys(value: &Value, allowed: &[&str]) -> Result<(), String> {
 }
 
 struct Local {
+    options: Value,
     session: Session,
     queue: VecDeque<Value>,
     overflow: bool,
@@ -98,6 +99,7 @@ fn local(id: &str, opts: &Value) -> Result<Local, String> {
     }
     .map_err(|e| e.to_string())?;
     Ok(Local {
+        options: opts.clone(),
         session,
         queue: VecDeque::new(),
         overflow: false,
@@ -455,6 +457,19 @@ enum Handle {
 }
 
 impl State {
+    pub(crate) fn clear_mqtt_rx(&mut self) {
+        // A private decoder can contain a partial frame and completed frames
+        // not yet delivered to Lua. Retain its validated configuration and
+        // handle, but never stitch data across subscription periods.
+        self.current_cursor = None;
+        self.current = None;
+        if let Some(Handle::Private((id, decoder))) = self.active.take()
+            && let Ok(fresh) = local(id, &decoder.options)
+        {
+            self.active = Some(Handle::Private((id, fresh)));
+        }
+    }
+
     fn stream(&mut self, device: bool) -> Result<&mut (&'static str, Local), String> {
         if !device && let Some(Handle::Private(ref mut pair)) = self.active {
             return Ok(pair);

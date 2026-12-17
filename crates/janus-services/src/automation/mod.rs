@@ -15,6 +15,7 @@ use std::{
 mod devices;
 pub(crate) use devices::serial_identity;
 mod external;
+mod mqtt_control;
 mod serial_config;
 pub use serial_config::LuaSerialConfig;
 #[cfg(all(windows, feature = "mcp-local-dev"))]
@@ -233,9 +234,15 @@ impl Manager {
                         r.fail_after_write(&e)
                     }
                 }
+                TransportEvent::MqttSubscriptionGranted { request_id, qos } => {
+                    if let Plan::External(b) = &mut r.plan {
+                        b.mqtt_granted(*request_id, *qos);
+                    }
+                }
                 TransportEvent::CommandCompleted { request_id, result } => {
                     if let Plan::External(b) = &mut r.plan {
                         b.serial_completed(*request_id, result.is_ok());
+                        b.mqtt_completed(*request_id, result);
                     }
                 }
                 TransportEvent::SendFailed { request_id, .. }
@@ -673,6 +680,36 @@ impl AppService {
         bridge.grant_serial_config(host)
     }
 
+    pub(crate) fn grant_lua_mqtt_control(
+        &mut self,
+        key: SessionKey,
+        topic: &str,
+        host: &mut ExternalHost,
+    ) -> Result<(), &'static str> {
+        if topic.is_empty()
+            || topic.contains(['\0', '#', '+'])
+            || topic.starts_with("$share/")
+            || topic.starts_with("$queue/")
+        {
+            return Err("permission_denied");
+        }
+        let retire = self
+            .lua_mqtt_control_retire(key)
+            .ok_or("permission_denied")?;
+        let run = self
+            .automation
+            .runs
+            .get_mut(&key)
+            .filter(|r| {
+                r.snap.state == Running && matches!(&r.rx, Some(Route::Topic(rx)) if rx == topic)
+            })
+            .ok_or("permission_denied")?;
+        let Plan::External(bridge) = &mut run.plan else {
+            return Err("permission_denied");
+        };
+        bridge.grant_mqtt_control(topic, host, retire)
+    }
+
     // Capture before the first pump, so dev:next_frame() cannot miss frames
     // arriving between script admission and its first call.
     fn automation_protocol_cursor(&self, key: SessionKey) -> Option<u64> {
@@ -767,6 +804,7 @@ impl AppService {
     }
 
     pub fn automation_tick_non_timers(&mut self, now: Instant) -> bool {
+        self.reap_lua_connections();
         let listeners_changed = self.reap_lua_tcp_listeners();
         let orphan_changed = self.automation.reap_orphaned_timers();
         self.automation_tick_kind(now, Some(false)) || orphan_changed || listeners_changed
@@ -805,10 +843,18 @@ impl AppService {
                         || r.binding != self.stream_binding(key.session_id).ok()
                     {
                         r.fail_after_write("session changed");
-                    } else if let Err(e) =
-                        self.automation_check_routes(*key, &r.request.route, r.rx.as_ref())
-                    {
-                        r.fail_after_write(&e);
+                    } else {
+                        let rx = if matches!(&r.plan, Plan::External(b)
+                            if b.keeps_unsubscribed_mqtt_route(r.rx.as_ref()))
+                            && self.lua_mqtt_control_owned(*key)
+                        {
+                            None
+                        } else {
+                            r.rx.as_ref()
+                        };
+                        if let Err(e) = self.automation_check_routes(*key, &r.request.route, rx) {
+                            r.fail_after_write(&e);
+                        }
                     }
                 }
                 if r.snap.state == Running
@@ -816,6 +862,7 @@ impl AppService {
                     && let Err(e) = b
                         .poll_protocol(self, r.binding, &r.request.route, r.rx.as_ref())
                         .and_then(|()| b.poll_serial(self, *key))
+                        .and_then(|()| b.poll_mqtt(self, *key, now))
                 {
                     r.fail(&e);
                 }

@@ -613,6 +613,47 @@ impl Host for Live {
         op: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
+        if matches!(op, "mqtt_subscribe" | "mqtt_unsubscribe") {
+            use janus_services::mqtt::MqttQos;
+            if !id.starts_with("provisioned-") {
+                return Err("permission_denied".into());
+            }
+            let opts = params
+                .as_object()
+                .filter(|opts| {
+                    opts.keys().all(|key| {
+                        matches!(key.as_str(), "topic" | "timeout_ms")
+                            || (op == "mqtt_subscribe" && key == "qos")
+                    })
+                })
+                .ok_or("invalid_argument")?;
+            let topic = opts
+                .get("topic")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("invalid_argument")?;
+            let timeout = opts
+                .get("timeout_ms")
+                .and_then(serde_json::Value::as_u64)
+                .filter(|n| (1..=600_000).contains(n))
+                .ok_or("invalid_argument")?;
+            let host = self.authorized_host(id, true, false)?;
+            if op == "mqtt_unsubscribe" {
+                host.mqtt_unsubscribe(topic, timeout)?;
+                return Ok(serde_json::Value::Bool(true));
+            }
+            let qos = match opts.get("qos").and_then(serde_json::Value::as_u64) {
+                Some(0) => MqttQos::AtMostOnce,
+                Some(1) => MqttQos::AtLeastOnce,
+                Some(2) => MqttQos::ExactlyOnce,
+                _ => return Err("invalid_argument".into()),
+            };
+            let granted = match host.mqtt_subscribe(topic, qos, timeout)? {
+                MqttQos::AtMostOnce => 0,
+                MqttQos::AtLeastOnce => 1,
+                MqttQos::ExactlyOnce => 2,
+            };
+            return Ok(serde_json::Value::from(granted));
+        }
         if op == "serial_configure" {
             use janus_core::Parity;
             use janus_services::automation::LuaSerialConfig;

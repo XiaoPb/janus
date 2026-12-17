@@ -1024,7 +1024,8 @@ async fn exchange(
                             };
                             out.completed(
                                 p.request,
-                                Err(TransportError::Operation(
+                                Err(TransportError::Io(
+                                    ErrorKind::PermissionDenied,
                                     "broker denied UNSUBSCRIBE".into(),
                                 )),
                             );

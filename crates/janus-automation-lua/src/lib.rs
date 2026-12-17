@@ -616,6 +616,9 @@ fn run_inner(
                     }
                     ("ble_write", "ble") => Some(d.write),
                     ("mqtt_publish", "mqtt") => Some(d.write),
+                    ("mqtt_subscribe" | "mqtt_unsubscribe", "mqtt") => {
+                        Some(d.read && owned.devices.contains(&id))
+                    }
                     ("serial_configure", "uart") => Some(d.write && owned.devices.contains(&id)),
                     _ => None,
                 };

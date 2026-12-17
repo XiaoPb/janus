@@ -94,6 +94,10 @@ impl Mqtt311Options {
     pub fn client_id(&self) -> &str {
         &self.client_id
     }
+    /// A subscription cannot survive this connection or be restored on retry.
+    pub fn is_transient_session(&self) -> bool {
+        self.clean_session && !self.recover_in_process && self.mqtt5_session == (0, false)
+    }
     pub fn with_clean_session(mut self, clean_session: bool) -> Self {
         self.clean_session = clean_session;
         self

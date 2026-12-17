@@ -1031,3 +1031,114 @@ assert(unsupported=="unsupported")
     ).unwrap();
     assert_eq!(host.ops, ["ble_services", "ble_write", "ble_write"]);
 }
+
+#[test]
+fn mqtt_subscription_control_is_run_owned_exact_and_clears_lua_rx() {
+    #[derive(Default)]
+    struct SubscriptionHost {
+        calls: Vec<String>,
+        state: u8,
+    }
+    impl Host for SubscriptionHost {
+        fn set_deadline(&mut self, _: Instant) {}
+        fn send(&mut self, _: &[u8]) -> Result<u64, String> {
+            panic!("unexpected raw write")
+        }
+        fn read(&mut self, _: usize, _: u64) -> Result<Vec<u8>, String> {
+            panic!("borrowed device may not receive this script")
+        }
+        fn connect(&mut self, alias: &str, _: u64) -> Result<Device, String> {
+            assert_eq!(alias, "mqtt:fixture");
+            Ok(Device {
+                id: "new-mqtt".into(),
+                name: "fixture".into(),
+                transport: "mqtt".into(),
+                read: true,
+                write: false,
+            })
+        }
+        fn close_device(&mut self, id: &str) -> Result<(), String> {
+            assert_eq!(id, "new-mqtt");
+            Ok(())
+        }
+        fn read_from(&mut self, id: &str, _: usize, _: u64) -> Result<Vec<u8>, String> {
+            assert_eq!(id, "new-mqtt");
+            match self.state {
+                0 => {
+                    self.state = 1;
+                    Ok(b"old".to_vec())
+                }
+                1 | 2 => Ok(vec![]),
+                3 => {
+                    self.state = 4;
+                    Ok(b"fresh".to_vec())
+                }
+                _ => Ok(vec![]),
+            }
+        }
+        fn transport(
+            &mut self,
+            id: &str,
+            op: &str,
+            params: serde_json::Value,
+        ) -> Result<serde_json::Value, String> {
+            assert_eq!(id, "new-mqtt");
+            assert_eq!(params["topic"], "fixture/rx");
+            self.calls.push(op.into());
+            match op {
+                "mqtt_unsubscribe" => {
+                    assert_eq!(
+                        params,
+                        serde_json::json!({"topic":"fixture/rx","timeout_ms":250})
+                    );
+                    self.state = 2;
+                    Ok(serde_json::json!(true))
+                }
+                "mqtt_subscribe" => {
+                    assert_eq!(
+                        params,
+                        serde_json::json!({"topic":"fixture/rx","timeout_ms":1000,"qos":1})
+                    );
+                    self.state = 3;
+                    Ok(serde_json::json!(0))
+                }
+                _ => panic!("unexpected transport command"),
+            }
+        }
+    }
+
+    let options = Options {
+        read: true,
+        devices: vec![Device {
+            id: "borrowed-mqtt".into(),
+            name: "borrowed".into(),
+            transport: "mqtt".into(),
+            read: true,
+            write: false,
+        }],
+        connect_aliases: vec!["mqtt:fixture".into()],
+        ..Options::default()
+    };
+    let mut host = SubscriptionHost::default();
+    run(
+        Path::new(env!("CARGO_BIN_EXE_janus-automation-lua")),
+        r#"
+local _,blocked=janus.device.current():unsubscribe("fixture/rx")
+assert(blocked=="permission_denied")
+local peer=assert(janus.device.connect("mqtt:fixture"))
+assert(peer:read(1)=="o") -- leaves "ld" inside the Lua buffer
+local _,bad=peer:unsubscribe("fixture/rx",{qos=1})
+assert(bad=="invalid_argument")
+assert(peer:unsubscribe("fixture/rx",{timeout_ms=250}))
+assert(peer:read_available()=="")
+assert(peer:subscribe("fixture/rx",{qos=1})==0)
+assert(peer:read(5)=="fresh")
+assert(peer:close())
+"#,
+        &options,
+        &AtomicBool::new(false),
+        &mut host,
+    )
+    .unwrap();
+    assert_eq!(host.calls, ["mqtt_unsubscribe", "mqtt_subscribe"]);
+}

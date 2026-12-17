@@ -153,6 +153,10 @@ fn native_mqtt_automation_packet_reads_and_publishes_are_exact() {
         .unwrap()
         .pop()
         .unwrap();
+    assert_eq!(
+        host.mqtt_unsubscribe(TOPIC, 250),
+        Err("permission_denied".into())
+    );
     ready.send(()).unwrap();
 
     let script = thread::spawn(move || {

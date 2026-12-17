@@ -1,4 +1,5 @@
 //! Worker owns no transport. One outstanding request; writes complete on the matching TX.
+use super::mqtt_control::{Action as MqttAction, MqttControl, Queued as MqttQueued};
 use super::serial_config::{Call as SerialCall, Reply as SerialReply};
 use super::*;
 use crate::lua_protocol::{Invocation, Operation, State};
@@ -9,6 +10,7 @@ use serde_json::Value;
 enum Request {
     Protocol(Invocation),
     ConfigureSerial(LuaSerialConfig, SerialReply),
+    MqttControl(MqttQueued),
     Send(Vec<u8>, Sender<u64>),
     PublishMqtt(Vec<u8>, MqttQos, bool, Sender<u64>),
     #[cfg(feature = "ble-native")]
@@ -26,6 +28,7 @@ pub struct ExternalHost {
     requests: Sender<Request>,
     cancel: Arc<AtomicBool>,
     mqtt_tx: Option<String>,
+    mqtt_rx_control: Option<String>,
     #[cfg(feature = "ble-native")]
     ble_tx_capabilities: Option<(bool, bool)>,
 }
@@ -33,6 +36,7 @@ pub(super) struct Bridge {
     pub(super) protocol: Option<Invocation>,
     serial_grant: Arc<AtomicBool>,
     serial: Option<SerialCall>,
+    mqtt: Option<MqttControl>,
     protocol_owner: Option<(crate::StreamBinding, u64)>,
     deadline: Arc<std::sync::OnceLock<Instant>>,
     requests: Receiver<Request>,
@@ -101,6 +105,49 @@ impl ExternalHost {
         let (tx, rx) = flume::bounded(1);
         self.requests
             .try_send(Request::ConfigureSerial(cfg, tx))
+            .map_err(|_| "host unavailable")?;
+        self.wait(rx)?.map_err(str::to_owned)
+    }
+
+    pub fn mqtt_subscribe(
+        &mut self,
+        topic: &str,
+        qos: MqttQos,
+        timeout_ms: u64,
+    ) -> Result<MqttQos, String> {
+        self.change_mqtt_subscription(topic, MqttAction::Subscribe(qos), timeout_ms)?
+            .ok_or_else(|| "missing_suback".into())
+    }
+
+    pub fn mqtt_unsubscribe(&mut self, topic: &str, timeout_ms: u64) -> Result<(), String> {
+        self.change_mqtt_subscription(topic, MqttAction::Unsubscribe, timeout_ms)?;
+        self.protocol_state.clear_mqtt_rx();
+        Ok(())
+    }
+
+    fn change_mqtt_subscription(
+        &mut self,
+        topic: &str,
+        action: MqttAction,
+        timeout_ms: u64,
+    ) -> Result<Option<MqttQos>, String> {
+        if self.mqtt_rx_control.as_deref() != Some(topic) {
+            return Err("permission_denied".into());
+        }
+        if !(1..=600_000).contains(&timeout_ms) {
+            return Err("invalid_argument".into());
+        }
+        let now = Instant::now();
+        let until = self
+            .deadline
+            .get()
+            .copied()
+            .unwrap_or(now + TIMEOUT)
+            .min(now + TIMEOUT)
+            .min(now + Duration::from_millis(timeout_ms));
+        let (tx, rx) = flume::bounded(1);
+        self.requests
+            .try_send(Request::MqttControl(MqttQueued(action, until, tx)))
             .map_err(|_| "host unavailable")?;
         self.wait(rx)?.map_err(str::to_owned)
     }
@@ -214,6 +261,7 @@ impl Bridge {
                 protocol: None,
                 serial_grant: serial_grant.clone(),
                 serial: None,
+                mqtt: None,
                 protocol_owner: None,
                 read: None,
                 write: None,
@@ -228,6 +276,7 @@ impl Bridge {
                 requests: tx,
                 cancel,
                 mqtt_tx: None,
+                mqtt_rx_control: None,
                 #[cfg(feature = "ble-native")]
                 ble_tx_capabilities: None,
             },
@@ -254,7 +303,13 @@ impl Bridge {
     }
     pub(super) fn receive(&mut self, key: SessionKey, packet: &Packet) -> Result<(), String> {
         if let Some(packets) = &mut self.packets {
-            packets.observe(key, packet)?;
+            if self
+                .mqtt
+                .as_ref()
+                .is_none_or(|m| m.subscribed && !m.poisoned)
+            {
+                packets.observe(key, packet)?;
+            }
             return Ok(());
         }
         let bytes = &packet.payload;
@@ -423,13 +478,84 @@ impl Bridge {
         }
     }
 
+    pub(super) fn grant_mqtt_control(
+        &mut self,
+        topic: &str,
+        host: &mut ExternalHost,
+        retire: Arc<AtomicBool>,
+    ) -> Result<(), &'static str> {
+        if !Arc::ptr_eq(&self.cancel, &host.cancel)
+            || self.check().is_err()
+            || host.mqtt_tx.is_none()
+            || self.mqtt.is_some()
+        {
+            return Err("permission_denied");
+        }
+        self.mqtt = Some(MqttControl::new(topic.to_owned(), retire));
+        host.mqtt_rx_control = Some(topic.to_owned());
+        Ok(())
+    }
+
+    pub(super) fn keeps_unsubscribed_mqtt_route(&self, rx: Option<&Route>) -> bool {
+        self.mqtt.as_ref().is_some_and(|m| {
+            (!m.subscribed || m.poisoned)
+                && matches!(rx, Some(Route::Topic(topic)) if topic == &m.topic)
+        })
+    }
+
+    pub(super) fn poll_mqtt(
+        &mut self,
+        app: &mut AppService,
+        key: SessionKey,
+        now: Instant,
+    ) -> Result<(), String> {
+        let active = self.check().is_ok();
+        if let Some(mqtt) = self.mqtt.as_mut() {
+            mqtt.drive(app, key, now, active)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn mqtt_granted(&mut self, id: u64, qos: MqttQos) {
+        if let Some(mqtt) = self.mqtt.as_mut() {
+            mqtt.granted(id, qos);
+        }
+    }
+
+    pub(super) fn mqtt_completed(
+        &mut self,
+        id: u64,
+        result: &Result<(), janus_transports::TransportError>,
+    ) {
+        let active = self.check().is_ok();
+        if self
+            .mqtt
+            .as_mut()
+            .is_some_and(|mqtt| mqtt.completed(id, result, Instant::now(), active))
+            && let Some(packets) = &mut self.packets
+        {
+            packets.clear();
+        }
+    }
+
     pub(super) fn poll(&mut self) -> Result<Next, String> {
         self.check()?;
-        if self.protocol.is_some() || self.serial.is_some() {
+        if self.protocol.is_some()
+            || self.serial.is_some()
+            || self.mqtt.as_ref().is_some_and(MqttControl::busy)
+        {
             return Ok(Next::Idle);
         }
         if self.read.is_none() {
             match self.requests.try_recv() {
+                Ok(Request::MqttControl(call)) => {
+                    if let Some(mqtt) = self.mqtt.as_mut() {
+                        mqtt.queue(call);
+                    } else {
+                        let _ = call.2.try_send(Err("permission_denied"));
+                    }
+                    return Ok(Next::Idle);
+                }
                 Ok(Request::ConfigureSerial(cfg, reply)) => {
                     self.serial = Some(SerialCall::Queued(cfg, reply));
                     return Ok(Next::Idle);

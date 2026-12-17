@@ -26,6 +26,7 @@ type Opener = Box<dyn FnOnce(&dyn Fn() -> bool) -> Outcome<Ready> + Send>;
 
 /// Deliberately neither serializable, cloneable nor printable.
 pub struct LuaProfile {
+    transient_mqtt: bool,
     transport: TransportType,
     prepare: Opener,
     serial_port: Option<String>,
@@ -42,6 +43,7 @@ impl LuaProfile {
     pub fn serial(params: ConnectParams) -> Outcome<Self> {
         validate_params(&params).map_err(|_| INVALID)?;
         Ok(Self {
+            transient_mqtt: false,
             transport: TransportType::Serial,
             serial_port: Some(params.port_name.clone()),
             prepare: Box::new(move |_| {
@@ -79,7 +81,17 @@ impl LuaProfile {
         if port == 0 {
             return Err(INVALID);
         }
+        let transient_mqtt = match &target {
+            MqttTcp { .. } | MqttTls { .. } => true,
+            MqttTcpConfigured { options, .. }
+            | MqttTlsConfigured { options, .. }
+            | Mqtt5TcpConfigured { options, .. }
+            | Mqtt5TlsConfigured { options, .. }
+            | MqttWebSocketConfigured { options, .. } => options.is_transient_session(),
+            _ => false,
+        };
         Ok(Self {
+            transient_mqtt,
             transport,
             serial_port: None,
             prepare: Box::new(move |_| {
@@ -103,6 +115,7 @@ impl LuaProfile {
             return Err(INVALID);
         }
         Ok(Self {
+            transient_mqtt: false,
             transport: TransportType::BleNative,
             serial_port: None,
             // Do not subscribe to characteristics outside the selected RX path.
@@ -124,6 +137,7 @@ impl LuaProfile {
             parse_characteristic(write).map_err(|_| INVALID)?,
         );
         Ok(Self {
+            transient_mqtt: false,
             transport: TransportType::BleNative,
             serial_port: None,
             prepare: Box::new(move |active| {
@@ -163,13 +177,15 @@ pub(super) struct Leases {
 
 struct Lease {
     run: Weak<Run>,
+    transient_mqtt: bool,
+    retire: Arc<AtomicBool>,
     serial_port: Option<String>,
     guard: Option<Arc<()>>,
 }
 
 impl Lease {
     fn active(&self) -> bool {
-        self.run.upgrade().is_some_and(|r| r.active())
+        !self.retire.load(Ordering::Acquire) && self.run.upgrade().is_some_and(|r| r.active())
     }
 
     fn belongs_to(&self, run: &Arc<Run>) -> bool {
@@ -178,6 +194,28 @@ impl Lease {
 }
 
 impl AppService {
+    /// Prove this exact session is script-owned and has no persistent broker state.
+    pub(crate) fn lua_mqtt_control_owned(&self, key: SessionKey) -> bool {
+        self.lua_leases
+            .owned
+            .get(&key)
+            .is_some_and(|lease| lease.active() && lease.transient_mqtt)
+            && self.session_key(key.session_id) == Some(key)
+            && self
+                .mqtt_connack(key)
+                .is_some_and(|ack| !ack.session_present)
+            && match self.mqtt_version(key) {
+                Some(crate::mqtt::MqttVersion::V311) => true,
+                Some(crate::mqtt::MqttVersion::V5) => self.mqtt5_session_expiry(key) == Some(0),
+                None => false,
+            }
+    }
+
+    pub(crate) fn lua_mqtt_control_retire(&self, key: SessionKey) -> Option<Arc<AtomicBool>> {
+        self.lua_mqtt_control_owned(key)
+            .then(|| self.lua_leases.owned[&key].retire.clone())
+    }
+
     /// Resolve the immutable endpoint only for an exact live Lua-owned UART.
     pub(crate) fn lua_serial_port(&self, key: SessionKey) -> Option<&str> {
         let lease = self.lua_leases.owned.get(&key)?;
@@ -195,7 +233,7 @@ impl AppService {
 
     /// Handle an abandoned runner as well as explicit shutdown. A later epoch
     /// using the same numeric ID is never closed by an old lease.
-    pub(super) fn reap_lua_connections(&mut self) {
+    pub(crate) fn reap_lua_connections(&mut self) {
         self.reap_lua_closing_guards();
         self.lua_leases.owned.retain(|key, owner| {
             if self.devices.key(key.session_id) != Some(*key) {
@@ -247,6 +285,7 @@ enum State {
     Spent,
 }
 struct Grant {
+    transient_mqtt: bool,
     transport: TransportType,
     state: State,
 }
@@ -315,6 +354,7 @@ impl LuaConnections {
             grants.insert(
                 alias,
                 Grant {
+                    transient_mqtt: profile.transient_mqtt,
                     transport: profile.transport(),
                     state: State::Frozen(profile),
                 },
@@ -380,6 +420,29 @@ impl LuaConnections {
             return Err(INVALID);
         }
         app.grant_lua_serial_config(key, host)
+    }
+
+    /// Freeze the exact approved RX topic onto this run's own worker bridge.
+    pub fn authorize_mqtt_control(
+        &self,
+        app: &mut AppService,
+        alias: &str,
+        topic: &str,
+        host: &mut crate::automation::ExternalHost,
+    ) -> Outcome<()> {
+        self.check_service(app)?;
+        if !self.run.active() {
+            return Err(EXPIRED);
+        }
+        let grant = self.grants.get(alias).ok_or(INVALID)?;
+        let State::Live(key) = grant.state else {
+            return Err(UNAVAILABLE);
+        };
+        Self::check_live(app, &self.run, key)?;
+        if !app.lua_mqtt_control_owned(key) {
+            return Err("permission_denied");
+        }
+        app.grant_lua_mqtt_control(key, topic, host)
     }
 
     fn check_service(&self, app: &AppService) -> Outcome<()> {
@@ -514,6 +577,8 @@ impl LuaConnections {
             key,
             Lease {
                 run: Arc::downgrade(&self.run),
+                transient_mqtt: grant.transient_mqtt,
+                retire: Arc::new(AtomicBool::new(false)),
                 serial_port,
                 guard,
             },

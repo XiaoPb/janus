@@ -710,7 +710,19 @@ pub(super) fn start(
                                         return Err(e);
                                     }
                                 };
-                                let host = hosts.remove(0);
+                                let mut host = hosts.remove(0);
+                                if grant.read
+                                    && let Candidate::Mqtt(_, _, topic) = &grant.candidate
+                                {
+                                    // A non-transient or non-owned session can still
+                                    // use its existing authorized RX without changing it.
+                                    let _ = connections.authorize_mqtt_control(
+                                        &mut app.service,
+                                        &alias,
+                                        topic,
+                                        &mut host,
+                                    );
+                                }
                                 if grant.write
                                     && matches!(grant.candidate, Candidate::Uart(_))
                                     && let Err(error) = connections.authorize_serial_config(

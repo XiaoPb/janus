@@ -251,6 +251,36 @@ local function wrap(g,index,alias,owned_peer)
         end
         return call(g.id,"serial_configure",params)
     end
+    local function mqtt_subscription(op,topic,opts)
+        if d.closed then return nil,"closed" end
+        if g.transport~="mqtt" then return nil,"unsupported" end
+        if not alias or not g.read then return nil,"permission_denied" end
+        if opts==nil then opts={} end
+        if type(topic)~="string" or #topic==0 or #topic>65535 or type(opts)~="table" then
+            return nil,"invalid_argument"
+        end
+        local adding=op=="mqtt_subscribe"
+        for k in pairs(opts) do
+            if k~="timeout_ms" and (not adding or k~="qos") then return nil,"invalid_argument" end
+        end
+        local timeout=opts.timeout_ms
+        if timeout==nil then timeout=1000 end
+        if math.type(timeout)~="integer" or timeout<1 or timeout>600000 then
+            return nil,"invalid_argument"
+        end
+        local params={topic=topic,timeout_ms=timeout}
+        if adding then
+            local qos=opts.qos
+            if qos==nil then qos=0 end
+            if qos~=0 and qos~=1 and qos~=2 then return nil,"invalid_argument" end
+            params.qos=qos
+        end
+        local result,code=call(g.id,op,params)
+        if result and not adding then consume(d,#d.buffer) end
+        return result,code
+    end
+    function dev:subscribe(topic,opts) return mqtt_subscription("mqtt_subscribe",topic,opts) end
+    function dev:unsubscribe(topic,opts) return mqtt_subscription("mqtt_unsubscribe",topic,opts) end
     function dev:next_message(opts) return packet("next_message",opts) end
     function dev:next_notification(opts) return packet("next_notification",opts) end
     function dev:next_frame(opts)

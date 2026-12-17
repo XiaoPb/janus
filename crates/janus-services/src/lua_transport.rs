@@ -175,6 +175,12 @@ impl PacketQueue {
         }))
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+        self.consumed = 0;
+    }
+
     fn pop_front(&mut self) -> Option<Entry> {
         let entry = self.entries.pop_front()?;
         self.bytes -= entry.payload.len();
