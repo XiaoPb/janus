@@ -65,6 +65,8 @@ pub(super) fn start_failure_reason(reason: ListenerStartReason, en: bool) -> &'s
     if en { labels.1 } else { labels.0 }
 }
 
+const LISTENER_TOAST_OUTER_PADDING: f32 = 0.;
+const TCP_ENTRY_BODY_MIN_HEIGHT: f32 = 224.;
 const LISTENER_TOAST_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 struct ListenerFailureToast;
 
@@ -92,7 +94,7 @@ pub(super) fn notify_start_failure(
             .delivery(NotificationDelivery::InApp)
             .placement(Anchor::BottomRight)
             .autohide(false)
-            .p(px(0.))
+            .p(px(LISTENER_TOAST_OUTER_PADDING))
             .border_color(rgb(t.line))
             .bg(rgb(t.surface))
             .rounded(crate::ui::design::corner::LG)
@@ -1014,7 +1016,7 @@ impl JanusApp {
                                 div()
                                     .id("tcp-mode-body")
                                     .flex_1()
-                                    .min_h(px(224.))
+                                    .min_h(px(TCP_ENTRY_BODY_MIN_HEIGHT))
                                     .overflow_y_scroll()
                                     .child(body),
                             )

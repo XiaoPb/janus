@@ -2,6 +2,8 @@ use super::tcp_server::{listener_bind, notify_start_failure, start_failure_reaso
 use super::*;
 use janus_services::{ConnectParams, ListenerStartReason, Parity};
 
+const RFC2217_CHOICE_MIN_WIDTH: f32 = 140.;
+
 fn framing(p: &Profile) -> Option<ConnectParams> {
     Some(ConnectParams {
         port_name: String::new(),
@@ -80,7 +82,7 @@ pub(super) fn form(app: &JanusApp, t: Tokens, server: bool, cx: &mut Cx<'_>) -> 
         |idx, caption: &'static str, value, options: Vec<(usize, String)>, cx: &mut Cx<'_>| {
             let mut field = col()
                 .flex_1()
-                .min_w(px(140.))
+                .min_w(px(RFC2217_CHOICE_MIN_WIDTH))
                 .max_w_full()
                 .child(text(caption, t.ink));
             field = field.child(crate::pages::choice::select(
