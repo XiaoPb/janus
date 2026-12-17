@@ -1,5 +1,5 @@
 #![cfg(feature = "worker")]
-use janus_automation_lua::{Options, Preview, Report, run};
+use janus_automation_lua::{Device, Host, Options, Preview, Report, run};
 use std::{
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
@@ -185,4 +185,419 @@ fn shipped_samples_execute_without_transmitting() {
         assert_eq!(result.results[key], expected);
         assert!(preview.tx.is_empty());
     }
+}
+
+#[test]
+fn default_handle_is_legacy_session_with_independent_text_encoding() {
+    let mut host = Preview {
+        rx: [0xd6, 0xd0, b'|', b'A', b'\n', 0xff, b'\n'].into(),
+        ..Default::default()
+    };
+    test(
+        r#"
+local dev = janus.device.current()
+assert(janus.api_version()=="1.1" and dev:get_encoding()=="UTF-8")
+assert(dev:set_encoding("gbk") and dev:get_encoding()=="GBK")
+assert(dev:send_text("中","\r\n"))
+assert(dev:send_text("中",nil,"UTF-8"))
+assert(dev:get_encoding()=="GBK")
+assert(dev:read_text({delimiter="|"})=="中")
+assert(janus.read_line()=="A\n")
+local value, code=dev:read_text({encoding="UTF-8"})
+assert(not value and code=="encoding_error")
+local ok, err=dev:set_encoding("invalid")
+assert(not ok and err=="encoding_error" and dev:get_encoding()=="GBK")
+janus.send_text("中")
+"#,
+        &Options {
+            read: true,
+            write: true,
+            ..Default::default()
+        },
+        &mut host,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(
+        host.tx,
+        [
+            vec![0xd6, 0xd0, 13, 10],
+            "中".as_bytes().to_vec(),
+            vec![0xd6, 0xd0]
+        ]
+    );
+}
+
+#[derive(Default)]
+struct Duo {
+    primary: Preview,
+    second: Preview,
+    ops: Vec<(String, String, serde_json::Value)>,
+}
+impl Host for Duo {
+    fn set_deadline(&mut self, _: Instant) {}
+    fn send(&mut self, b: &[u8]) -> Result<u64, String> {
+        self.primary.send(b)
+    }
+    fn read(&mut self, n: usize, ms: u64) -> Result<Vec<u8>, String> {
+        self.primary.read(n, ms)
+    }
+    fn send_to(&mut self, id: &str, b: &[u8]) -> Result<u64, String> {
+        assert_eq!(id, "2");
+        self.second.send(b)
+    }
+    fn read_from(&mut self, id: &str, n: usize, ms: u64) -> Result<Vec<u8>, String> {
+        assert_eq!(id, "2");
+        self.second.read(n, ms)
+    }
+    fn device_status(&mut self, id: &str) -> Result<(), String> {
+        if id == "3" {
+            return Err("disconnected".into());
+        };
+        Ok(())
+    }
+    fn protocol(
+        &mut self,
+        id: &str,
+        op: &str,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        use serde_json::json;
+        self.ops.push((id.into(), op.into(), args.clone()));
+        match op {
+            "bind" | "current" => Ok(json!({"handle":42,"protocol_id":"gh3220"})),
+            "list" => Ok(json!([{"id":"gh3220"}])),
+            "request" => {
+                assert_eq!(args["handle"], 42);
+                assert_eq!(args["command_id"], "gh3220.version");
+                assert_eq!(args["args"]["kind"], 1);
+                Ok(json!({"value_hex":"FF00","ok":true}))
+            }
+            "next_frame" => Ok(json!({"frame_id":42,"fields":[12,13]})),
+            "close" => Ok(json!(true)),
+            _ => Err("unsupported".into()),
+        }
+    }
+    fn transport(
+        &mut self,
+        id: &str,
+        op: &str,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.ops.push((id.into(), op.into(), args));
+        Ok(serde_json::json!({"topic":"lab","value_hex":"00FF","qos":1}))
+    }
+}
+fn access() -> Options {
+    let dev = |id: &str, name: &str, kind: &str, write| Device {
+        id: id.into(),
+        name: name.into(),
+        transport: kind.into(),
+        read: true,
+        write,
+    };
+    Options {
+        read: true,
+        write: true,
+        devices: vec![
+            dev("current", "logger", "uart", true),
+            dev("2", "logger", "tcp", true),
+            dev("3", "stale", "ble", true),
+            dev("4", "events", "mqtt", false),
+        ],
+        commands: [("selected".into(), b"cmd".to_vec())].into(),
+        ..Default::default()
+    }
+}
+fn multi(src: &str, options: &Options, host: &mut Duo) -> Result<Report, String> {
+    run(
+        Path::new(env!("CARGO_BIN_EXE_janus-automation-lua")),
+        src,
+        options,
+        &AtomicBool::new(false),
+        host,
+    )
+}
+#[test]
+fn isolated_handles_and_wait_any_keep_unmatched_data() {
+    let mut host = Duo::default();
+    host.primary.rx = b"old-ACK".to_vec().into();
+    host.second.rx = b"header\0OKtail".to_vec().into();
+    multi(
+        r#"
+local a=janus.device.current()
+assert(a:info().id=="current" and janus.context().transport=="uart")
+local _,e=janus.device.find("logger")
+assert(e=="ambiguous")
+local _,stale=janus.device.attach("stale")
+assert(stale=="disconnected")
+local b=assert(janus.device.attach(janus.device.list({type="tcp"})[1]))
+assert(b:info().id=="2" and b:status()=="attached")
+assert(b:set_encoding("GBK") and a:get_encoding()=="UTF-8")
+local mark=assert(a:rx_cursor())
+local _,cmd=b:send_command("selected")
+assert(cmd=="permission_denied")
+janus.send_command("selected")
+assert(b:send_text("中"))
+local hit=assert(janus.wait_any({
+    {device=a,pattern="ACK",after=mark},
+    {device=b,pattern="00 4F 4B",mode="hex"},
+},500))
+assert(hit.index==2 and hit.device==b and hit.bytes=="header\0OK")
+assert(janus.read_available()=="old-ACK" and b:read(4)=="tail")
+assert(b:close())
+local _,closed=b:send("no")
+assert(closed=="closed")
+assert(janus.send("unchanged"))
+"#,
+        &access(),
+        &mut host,
+    )
+    .unwrap();
+    assert_eq!(host.primary.tx, [b"cmd".to_vec(), b"unchanged".to_vec()]);
+    assert_eq!(host.second.tx, [vec![0xd6, 0xd0]]);
+}
+#[test]
+fn protocol_and_message_bridge_retain_opaque_identity_and_capabilities() {
+    let mut host = Duo::default();
+    multi(
+        r#"
+local d=assert(janus.device.attach("2"))
+local p=assert(janus.protocol.bind(d,"gh3220",{mapping="x,y"}))
+assert(janus.protocol.list()[1].id=="gh3220")
+local r=assert(p:request("gh3220.version",{kind=1},{timeout_ms=100}))
+assert(r.ok and r.value_hex=="FF00")
+assert(p:next_frame().fields[2]==13)
+assert(p:close())
+local _,closed=p:request("never")
+assert(closed=="closed")
+local mqtt=assert(janus.device.attach("events"))
+local ref=mqtt:info()
+ref.write=true
+local _,denied=mqtt:send("no")
+assert(denied=="permission_denied")
+local p2=assert(janus.protocol.current(mqtt))
+local _,err=p2:send("never")
+assert(err=="permission_denied")
+local _,wrong=mqtt:next_notification()
+assert(wrong=="unsupported")
+local msg=assert(mqtt:next_message({timeout_ms=100}))
+assert(msg.topic=="lab" and msg.qos==1 and msg.bytes==string.char(0,255))
+"#,
+        &access(),
+        &mut host,
+    )
+    .unwrap();
+    assert_eq!(host.ops.len(), 7);
+    assert_eq!(host.ops[0].0, "2");
+    assert_eq!(host.ops[0].2["opts"]["mapping"], "x,y");
+    assert_eq!(host.ops[1].0, "current");
+    assert_eq!(host.ops[6].0, "4");
+    assert!(host.primary.tx.is_empty() && host.second.tx.is_empty());
+}
+#[test]
+fn duplicate_grants_and_cyclic_protocol_payloads_fail_before_dispatch() {
+    let mut host = Duo::default();
+    let mut options = access();
+    options.devices[1].id = "current".into();
+    assert!(multi("janus.send('never')", &options, &mut host).is_err());
+    assert!(
+        multi(
+            "local t={};t.self=t;janus.protocol.list(t)",
+            &access(),
+            &mut host
+        )
+        .is_err()
+    );
+    assert!(host.primary.tx.is_empty() && host.ops.is_empty());
+}
+
+#[test]
+fn preview_never_opens_an_ungranted_connection() {
+    let mut host = Preview::default();
+    test(
+        r#"
+local dev,code=janus.device.connect("ungranted",{timeout_ms=500})
+assert(dev==nil and code=="permission_denied")
+assert(janus.device.current():status()=="attached")
+"#,
+        &Options::default(),
+        &mut host,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+}
+
+#[derive(Default)]
+struct Provision {
+    allocated: Vec<String>,
+    closed: Vec<String>,
+    publishers: Vec<serde_json::Value>,
+}
+impl Host for Provision {
+    fn set_deadline(&mut self, _: Instant) {}
+    fn send(&mut self, _: &[u8]) -> Result<u64, String> {
+        panic!("must not send on primary")
+    }
+    fn read(&mut self, _: usize, _: u64) -> Result<Vec<u8>, String> {
+        panic!("must not read from primary")
+    }
+    fn connect(&mut self, alias: &str, ms: u64) -> Result<Device, String> {
+        assert!(ms <= 5000);
+        assert!(["events", "collision", "recycled"].contains(&alias));
+        let id = match alias {
+            "collision" => "current".into(),
+            "recycled" => "temp-1".into(),
+            _ => format!("temp-{}", self.allocated.len() + 1),
+        };
+        self.allocated.push(id.clone());
+        Ok(Device {
+            id,
+            name: "sensor".into(),
+            transport: "mqtt".into(),
+            read: false,
+            write: true,
+        })
+    }
+    fn close_device(&mut self, id: &str) -> Result<(), String> {
+        assert_ne!(id, "current");
+        self.closed.push(id.into());
+        Ok(())
+    }
+    fn transport(
+        &mut self,
+        id: &str,
+        op: &str,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        assert_eq!(id, "temp-1");
+        assert_eq!(op, "mqtt_publish");
+        self.publishers.push(args);
+        Ok(serde_json::json!(57))
+    }
+}
+fn run_provisioned(src: &str, host: &mut Provision) -> Result<Report, String> {
+    let options = Options {
+        connect_aliases: vec!["events".into(), "collision".into(), "recycled".into()],
+        ..Default::default()
+    };
+    run(
+        Path::new(env!("CARGO_BIN_EXE_janus-automation-lua")),
+        src,
+        &options,
+        &AtomicBool::new(false),
+        host,
+    )
+}
+#[test]
+fn aliases_are_bounded_exact_and_closed_without_leaking_borrowed_handles() {
+    let mut host = Provision::default();
+    run_provisioned(
+        r#"
+local names=janus.device.aliases()
+assert(#names==3)
+names[1]="unknown"
+local _,e=janus.device.connect("unknown")
+assert(e=="permission_denied")
+local _,bad=janus.device.connect("events",{host="example"})
+assert(bad=="invalid_argument")
+local d=assert(janus.device.connect("events",{timeout_ms=100}))
+assert(d==janus.device.connect("events") and d==janus.device.attach("events"))
+assert(d:publish_text("lab","中",{encoding="GBK",qos=2,retain=true})==57)
+assert(d:publish("lab","\0\255")==57)
+local _,bad_qos=d:publish("lab","x",{qos=3})
+assert(bad_qos=="invalid_argument")
+local _,bad_opt=d:publish("lab","x",{unknown=true})
+assert(bad_opt=="unsupported")
+assert(d:close())
+local _,stale=d:send("never")
+assert(stale=="closed")
+local _,collision=janus.device.connect("collision")
+assert(collision=="device_id_collision")
+local _,recycled=janus.device.connect("recycled")
+assert(recycled=="device_id_collision")
+local again=assert(janus.device.connect("events"))
+assert(again:info().id~=d:info().id and #janus.device.list()==2)
+assert(janus.device.current():close())
+"#,
+        &mut host,
+    )
+    .unwrap();
+    assert_eq!(host.allocated, ["temp-1", "current", "temp-1", "temp-4"]);
+    assert_eq!(host.closed, ["temp-1", "temp-4", "temp-1"]);
+    assert_eq!(
+        host.publishers,
+        [
+            serde_json::json!({"body_hex":"D6D0","opts":{"qos":2,"retain":true,"topic":"lab"}}),
+            serde_json::json!({"body_hex":"00FF","opts":{"qos":0,"retain":false,"topic":"lab"}})
+        ]
+    );
+}
+#[test]
+fn errors_release_created_connections() {
+    let mut host = Provision::default();
+    let result = run_provisioned(
+        "assert(janus.device.connect('events'));error('aborted')",
+        &mut host,
+    );
+    assert!(result.unwrap_err().contains("aborted"));
+    assert_eq!(host.closed, ["temp-1"]);
+}
+
+#[test]
+fn canonical_encoding_names_are_reusable_by_all_codecs() {
+    let mut host = Preview::default();
+    test(
+        r#"
+local d = janus.device.current()
+for _,name in ipairs({"UTF-8","GBK","GB18030","Big5","Shift-JIS"}) do
+    assert(d:set_encoding(name))
+    assert(d:get_encoding()==name,name)
+    assert(d:send_text("中"),name)
+    local b=janus.encode("中",d:get_encoding())
+    assert(janus.decode(b,d:get_encoding())=="中",name)
+end
+"#,
+        &Options {
+            write: true,
+            ..Default::default()
+        },
+        &mut host,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(host.tx.len(), 5);
+}
+
+#[test]
+fn live_and_total_grant_limits_reject_before_dispatch() {
+    let mut host = Provision::default();
+    let mut opts = access();
+    opts.connect_aliases = vec!["events".into()];
+    for i in 5..=8 {
+        opts.devices.push(Device {
+            id: i.to_string(),
+            ..opts.devices[1].clone()
+        });
+    }
+    run(
+        Path::new(env!("CARGO_BIN_EXE_janus-automation-lua")),
+        "local _,e=janus.device.connect('events');assert(e=='device_limit')",
+        &opts,
+        &AtomicBool::new(false),
+        &mut host,
+    )
+    .unwrap();
+    assert!(host.allocated.is_empty());
+    run_provisioned(
+        r#"
+for i=1,64 do assert(assert(janus.device.connect("events")):close()) end
+local _,e=janus.device.connect("events")
+assert(e=="device_limit")
+"#,
+        &mut host,
+    )
+    .unwrap();
+    assert_eq!(host.allocated.len(), 64);
+    assert_eq!(host.closed, host.allocated);
 }
