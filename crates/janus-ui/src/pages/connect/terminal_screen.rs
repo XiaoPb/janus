@@ -1,10 +1,8 @@
-use gpui_kit::{
-    Div, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, div, px, rgb,
-};
+use gpui_kit::{Div, FocusHandle, ParentElement, Pixels, Styled, canvas, div, fill, px, rgb};
 use unicode_width::UnicodeWidthChar;
 
 use super::{TerminalEncoding, live_log::terminal_ansi};
-use crate::ui::{Tokens, design::space};
+use crate::ui::design::{corner, terminal_surface as palette};
 
 /// Map a user's explicit key gesture, never received terminal data.
 pub(super) fn key_bytes(
@@ -48,6 +46,35 @@ pub(super) fn screen_label(en: bool) -> &'static str {
 const ROWS: usize = 24;
 const COLS: usize = 80;
 const INGRESS: usize = 4096;
+const MAX_COLUMNS: usize = 512;
+const MAX_ROWS: usize = 160;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct GridSize {
+    pub(super) columns: usize,
+    pub(super) rows: usize,
+}
+
+impl GridSize {
+    fn new(columns: usize, rows: usize) -> Self {
+        Self {
+            columns: columns.clamp(2, MAX_COLUMNS),
+            rows: rows.clamp(1, MAX_ROWS),
+        }
+    }
+
+    pub(super) fn fit(
+        size: gpui_kit::Size<gpui_kit::Pixels>,
+        column: gpui_kit::Pixels,
+        row: gpui_kit::Pixels,
+    ) -> Option<Self> {
+        let columns = f32::from(size.width) / f32::from(column);
+        let rows = f32::from(size.height) / f32::from(row);
+        // A minimized/unsized surface is not a request to destroy its grid.
+        (columns.is_finite() && rows.is_finite() && columns >= 2. && rows >= 1.)
+            .then(|| Self::new(columns.floor() as usize, rows.floor() as usize))
+    }
+}
 
 #[derive(Clone, Default)]
 struct Cell {
@@ -58,6 +85,7 @@ struct Cell {
 }
 
 struct Screen {
+    size: GridSize,
     cells: Vec<Cell>,
     first_row: usize,
     row: usize,
@@ -67,41 +95,80 @@ struct Screen {
 
 impl Default for Screen {
     fn default() -> Self {
+        Self::new(GridSize::new(COLS, ROWS))
+    }
+}
+
+impl Screen {
+    fn new(size: GridSize) -> Self {
         Self {
-            cells: vec![Cell::default(); ROWS * COLS],
+            size,
+            cells: vec![Cell::default(); size.rows * size.columns],
             first_row: 0,
             row: 0,
             col: 0,
             ink: None,
         }
     }
-}
 
-impl Screen {
+    fn resize(&mut self, size: GridSize) -> bool {
+        if self.size == size {
+            return false;
+        }
+        let mut next = Self::new(size);
+        // Keep cursor-bearing rows visible on a vertical shrink. Preserve
+        // logical, not physical ring order, and do not reparse old RX.
+        let first = self.row.saturating_sub(size.rows - 1);
+        let height = size.rows.min(self.size.rows - first);
+        let width = size.columns.min(self.size.columns);
+        for row in 0..height {
+            let src = self.index(first + row, 0);
+            let dst = row * size.columns;
+            for (out, input) in next.cells[dst..dst + width]
+                .iter_mut()
+                .zip(&mut self.cells[src..src + width])
+            {
+                *out = std::mem::take(input);
+            }
+            if next.cells[dst + width - 1].width == 2 {
+                next.cells[dst + width - 1] = Cell::default();
+            }
+        }
+        next.row = self.row - first;
+        next.col = if size.columns < self.size.columns {
+            self.col.min(size.columns - 1)
+        } else {
+            self.col
+        };
+        next.ink = self.ink;
+        *self = next;
+        true
+    }
+
     fn index(&self, row: usize, col: usize) -> usize {
-        ((self.first_row + row) % ROWS) * COLS + col
+        ((self.first_row + row) % self.size.rows) * self.size.columns + col
     }
 
     fn line(&self, row: usize) -> &[Cell] {
         let start = self.index(row, 0);
-        &self.cells[start..start + COLS]
+        &self.cells[start..start + self.size.columns]
     }
 
     fn newline(&mut self) {
-        if self.row + 1 < ROWS {
+        if self.row + 1 < self.size.rows {
             self.row += 1;
         } else {
-            let clear = self.first_row * COLS;
-            self.cells[clear..clear + COLS].fill(Cell::default());
-            self.first_row = (self.first_row + 1) % ROWS;
+            let clear = self.first_row * self.size.columns;
+            self.cells[clear..clear + self.size.columns].fill(Cell::default());
+            self.first_row = (self.first_row + 1) % self.size.rows;
         }
     }
 
     fn erase(&mut self, index: usize) {
-        if self.cells[index].continuation && !index.is_multiple_of(COLS) {
+        if self.cells[index].continuation && !index.is_multiple_of(self.size.columns) {
             self.cells[index - 1] = Cell::default();
         }
-        if self.cells[index].width == 2 && index % COLS + 1 < COLS {
+        if self.cells[index].width == 2 && index % self.size.columns + 1 < self.size.columns {
             self.cells[index + 1] = Cell::default();
         }
         self.cells[index] = Cell::default();
@@ -124,7 +191,7 @@ impl vte::Perform for Screen {
             }
             return;
         }
-        if self.col + width > COLS {
+        if self.col + width > self.size.columns {
             self.col = 0;
             self.newline();
         }
@@ -147,11 +214,11 @@ impl vte::Perform for Screen {
         match byte {
             b'\r' => self.col = 0,
             b'\n' | 0x0b | 0x0c => {
-                self.col = self.col.min(COLS - 1);
+                self.col = self.col.min(self.size.columns - 1);
                 self.newline();
             }
-            8 => self.col = self.col.min(COLS - 1).saturating_sub(1),
-            b'\t' => self.col = ((self.col / 8 + 1) * 8).min(COLS - 1),
+            8 => self.col = self.col.min(self.size.columns - 1).saturating_sub(1),
+            b'\t' => self.col = ((self.col / 8 + 1) * 8).min(self.size.columns - 1),
             _ => {}
         }
     }
@@ -173,19 +240,19 @@ impl vte::Perform for Screen {
             .copied()
             .unwrap_or(0);
         let n = usize::from(first.max(1));
-        let current = self.row * COLS + self.col.min(COLS - 1);
+        let current = self.row * self.size.columns + self.col.min(self.size.columns - 1);
         match action {
             'A' => {
-                self.col = self.col.min(COLS - 1);
+                self.col = self.col.min(self.size.columns - 1);
                 self.row = self.row.saturating_sub(n);
             }
             'B' => {
-                self.col = self.col.min(COLS - 1);
-                self.row = (self.row + n).min(ROWS - 1);
+                self.col = self.col.min(self.size.columns - 1);
+                self.row = (self.row + n).min(self.size.rows - 1);
             }
-            'C' => self.col = (self.col + n).min(COLS - 1),
-            'D' => self.col = self.col.min(COLS - 1).saturating_sub(n),
-            'G' => self.col = (n - 1).min(COLS - 1),
+            'C' => self.col = (self.col + n).min(self.size.columns - 1),
+            'D' => self.col = self.col.min(self.size.columns - 1).saturating_sub(n),
+            'G' => self.col = (n - 1).min(self.size.columns - 1),
             'H' | 'f' => {
                 let second = params
                     .iter()
@@ -193,14 +260,17 @@ impl vte::Perform for Screen {
                     .and_then(|p| p.first())
                     .copied()
                     .unwrap_or(1);
-                self.row = (n - 1).min(ROWS - 1);
-                self.col = usize::from(second.max(1) - 1).min(COLS - 1);
+                self.row = (n - 1).min(self.size.rows - 1);
+                self.col = usize::from(second.max(1) - 1).min(self.size.columns - 1);
             }
             'J' | 'K' => {
                 let (start, end) = if action == 'J' {
-                    (0, ROWS * COLS)
+                    (0, self.size.rows * self.size.columns)
                 } else {
-                    (self.row * COLS, (self.row + 1) * COLS)
+                    (
+                        self.row * self.size.columns,
+                        (self.row + 1) * self.size.columns,
+                    )
                 };
                 let range = match first {
                     0 => current..end,
@@ -209,7 +279,7 @@ impl vte::Perform for Screen {
                     _ => return,
                 };
                 for index in range {
-                    self.erase(self.index(index / COLS, index % COLS));
+                    self.erase(self.index(index / self.size.columns, index % self.size.columns));
                 }
             }
             'm' => {
@@ -252,7 +322,11 @@ pub(in crate::pages::connect) struct TerminalScreen {
     encoding: TerminalEncoding,
     epoch: u64,
     screen: Screen,
+    pub(super) observation: ViewportObservation,
 }
+
+pub(super) type ViewportObservation =
+    std::rc::Rc<std::cell::Cell<Option<(gpui_kit::AnyWindowHandle, GridSize)>>>;
 
 impl std::fmt::Debug for TerminalScreen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -268,6 +342,7 @@ impl TerminalScreen {
             encoding,
             epoch,
             screen: Screen::default(),
+            observation: Default::default(),
         }
     }
 
@@ -278,7 +353,7 @@ impl TerminalScreen {
         data: &[u8],
     ) {
         if self.epoch != epoch || self.encoding != encoding {
-            *self = Self::new(epoch, encoding);
+            self.reset(epoch, encoding);
         }
         let mut text = String::new();
         for chunk in data.chunks(INGRESS) {
@@ -287,6 +362,22 @@ impl TerminalScreen {
             let _ = self.decoder.decode_to_string(chunk, &mut text, false);
             self.parser.advance(&mut self.screen, text.as_bytes());
         }
+    }
+
+    pub(super) fn resize_grid(&mut self, columns: usize, rows: usize) -> bool {
+        self.screen.resize(GridSize::new(columns, rows))
+    }
+
+    pub(super) fn grid_size(&self) -> GridSize {
+        self.screen.size
+    }
+
+    pub(in crate::pages::connect) fn reset(&mut self, epoch: u64, encoding: TerminalEncoding) {
+        self.epoch = epoch;
+        self.encoding = encoding;
+        self.decoder = encoding.codec().new_decoder_without_bom_handling();
+        self.parser = vte::Parser::new();
+        self.screen = Screen::new(self.screen.size);
     }
 
     pub(super) fn smoke_starts_with(&self, prefix: &str) -> bool {
@@ -298,59 +389,196 @@ impl TerminalScreen {
             .starts_with(prefix)
     }
 
+    // Only paint occupied runs; blank cells and unused canvas space are one
+    // continuous target. Anchor runs by grid column so Unicode fallback fonts
+    // cannot displace following text.
     pub(super) fn view(
         &self,
-        t: &Tokens,
         family: gpui_kit::SharedString,
         font: f32,
-        dark: bool,
+        column: Pixels,
+        line_height: Pixels,
+        focus: FocusHandle,
     ) -> Div {
-        div().flex_1().min_h_0().min_w_0().px(px(space::SM)).child(
-            div()
-                .id("uart-vt100-screen")
-                .h_full()
-                .overflow_scroll()
-                .font_family(family)
-                .text_size(px(font))
-                .children((0..ROWS).map(|row| self.screen.line(row)).map(|line| {
-                    let mut row = div().flex().flex_shrink_0().h(px(font * 1.4));
-                    let mut text = String::new();
-                    let mut ink = None;
-                    let flush = |row: Div, text: &mut String, ink: Option<u8>| {
-                        if text.is_empty() {
-                            row
-                        } else {
-                            row.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .text_color(rgb(
-                                        ink.map_or(t.ink, |i| terminal_ansi::indexed(i, dark))
-                                    ))
-                                    .child(std::mem::take(text)),
-                            )
-                        }
-                    };
-                    for cell in line.iter().filter(|c| !c.continuation) {
-                        if ink != cell.ink {
-                            row = flush(row, &mut text, ink);
-                            ink = cell.ink;
-                        }
-                        if cell.text.is_empty() {
-                            text.push('\u{a0}');
-                        } else {
-                            text.push_str(&cell.text);
-                        }
-                    }
-                    flush(row, &mut text, ink)
-                })),
+        let screen = &self.screen;
+        let focused_cursor = focus.clone();
+        let cursor = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                if focused_cursor.is_focused(window) {
+                    window.paint_quad(fill(bounds, rgb(palette::CURSOR)));
+                }
+            },
         )
+        .absolute()
+        .left(column * screen.col.min(screen.size.columns - 1) as f32)
+        .top(line_height * (screen.row + 1) as f32 - px(palette::CURSOR_HEIGHT))
+        .w(column)
+        .h(px(palette::CURSOR_HEIGHT));
+
+        let content = div()
+            .absolute()
+            .inset(px(palette::INSET))
+            .overflow_hidden()
+            .font_family(family)
+            .text_size(px(font))
+            .line_height(line_height)
+            .children((0..screen.size.rows).filter_map(|index| {
+                let line = screen.line(index);
+                if line.iter().all(|cell| cell.width == 0) {
+                    return None;
+                }
+                let mut row = div()
+                    .absolute()
+                    .top(line_height * index as f32)
+                    .left_0()
+                    .w_full()
+                    .h(line_height);
+                let mut run = String::new();
+                let mut ink = None;
+                let mut start = 0;
+                let flush = |row: Div, run: &mut String, start: usize, ink: Option<u8>| {
+                    if run.is_empty() {
+                        row
+                    } else {
+                        row.child(
+                            div()
+                                .absolute()
+                                .left(column * start as f32)
+                                .top_0()
+                                .whitespace_nowrap()
+                                .text_color(rgb(ink.map_or(palette::INK, |color| {
+                                    terminal_ansi::indexed(color, true)
+                                })))
+                                .child(std::mem::take(run)),
+                        )
+                    }
+                };
+                for (index, cell) in line.iter().enumerate() {
+                    if cell.continuation {
+                        continue;
+                    }
+                    let ascii = cell.width == 1 && cell.text.is_ascii();
+                    if !ascii || ink != cell.ink {
+                        row = flush(row, &mut run, start, ink);
+                    }
+                    if cell.width == 0 {
+                        continue;
+                    }
+                    if run.is_empty() {
+                        start = index;
+                        ink = cell.ink;
+                    }
+                    run.push_str(&cell.text);
+                    if !ascii {
+                        row = flush(row, &mut run, start, ink);
+                    }
+                }
+                Some(flush(row, &mut run, start, ink))
+            }))
+            .child(cursor);
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .w_full()
+            .relative()
+            .overflow_hidden()
+            .rounded(corner::LG)
+            .bg(rgb(palette::BACKGROUND))
+            .border_1()
+            .border_color(rgb(palette::EDGE))
+            .child(content)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resize_keeps_partial_parser_and_decoding_and_uses_new_columns() {
+        let mut view = TerminalScreen::new(1, TerminalEncoding::Utf8);
+        view.feed(1, TerminalEncoding::Utf8, b"boot\x1b[3");
+        view.resize_grid(100, 30);
+        assert_eq!(view.screen.line(0).len(), 100);
+        view.feed(1, TerminalEncoding::Utf8, b"2m\xe4");
+        view.resize_grid(108, 32);
+        view.feed(1, TerminalEncoding::Utf8, b"\xb8\xad");
+        assert!(view.smoke_starts_with("boot\u{4e2d}"));
+        assert_eq!(view.screen.line(0)[4].ink, Some(2));
+        assert!(view.screen.line(0)[5].continuation);
+        view.feed(1, TerminalEncoding::Utf8, b"\x1b[1;101HX");
+        assert_eq!(view.screen.line(0)[100].text, "X");
+        assert_eq!(view.screen.row, 0);
+    }
+
+    #[test]
+    fn viewport_constraints_and_console_contrast() {
+        use gpui_kit::size;
+        let grid = GridSize::fit(size(px(1820.), px(920.)), px(8.), px(20.)).unwrap();
+        for temporary in [
+            size(px(0.), px(920.)),
+            size(px(1820.), px(10.)),
+            size(px(f32::NAN), px(920.)),
+        ] {
+            assert!(GridSize::fit(temporary, px(8.), px(20.)).is_none());
+        }
+        assert_eq!((grid.columns, grid.rows), (227, 46));
+        assert_eq!((GridSize::new(usize::MAX, usize::MAX)).rows, MAX_ROWS);
+        assert_eq!(GridSize::new(usize::MAX, usize::MAX).columns, MAX_COLUMNS);
+        assert_eq!(GridSize::new(0, 0).columns, 2);
+        assert_eq!(GridSize::new(0, 0).rows, 1);
+        let luminance = |rgb: u32| {
+            let linear = |i| {
+                let channel = ((rgb >> i) & 255u32) as f32 / 255.;
+                if channel <= 0.04045 {
+                    channel / 12.92
+                } else {
+                    ((channel + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
+        };
+        let contrast = |a: u32, b: u32| {
+            let (a, b) = (luminance(a), luminance(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        };
+        assert!(contrast(palette::BACKGROUND, palette::INK) >= 4.5);
+        for index in 0..16 {
+            assert!(contrast(palette::BACKGROUND, terminal_ansi::indexed(index, true)) >= 4.5);
+        }
+        assert!(contrast(palette::BACKGROUND, palette::EDGE) >= 3.);
+        assert!(contrast(palette::BACKGROUND, palette::CURSOR) >= 3.);
+    }
+
+    #[test]
+    fn shrink_retains_scrolled_rows_repairs_right_edge_and_clear_keeps_geometry() {
+        let mut s = super::super::Session::new(1, "uart", 0);
+        let mut view = TerminalScreen::new(s.epoch, s.encoding);
+        view.resize_grid(5, 3);
+        view.feed(s.epoch, s.encoding, b"1\r\n2\r\n3abc\xe4\xb8\xad\r\n4");
+        // The wide glyph has wrapped before "4". The cursor and nearby data
+        // are in the bottom two rows, and the physical ring has rotated.
+        assert_ne!(view.screen.first_row, 0);
+        assert!(view.resize_grid(2, 2));
+        assert_eq!(view.screen.first_row, 0);
+        assert_eq!(view.screen.line(1)[0].text, "4");
+        assert_eq!(view.screen.row, 1);
+        assert!(view.screen.line(0)[1].continuation);
+
+        view.feed(s.epoch, s.encoding, b"\x1b[1;2H\xe4\xb8\xad");
+        assert!(view.resize_grid(3, 2));
+        view.feed(s.epoch, s.encoding, b"\x1b[1;2H\xe4\xb8\xad");
+        assert!(view.resize_grid(2, 2));
+        assert!(view.screen.line(0)[1].text.is_empty());
+
+        s.screen = Some(Box::new(view));
+        s.reset_screen();
+        let view = s.screen.as_ref().unwrap();
+        assert_eq!((view.screen.size.columns, view.screen.size.rows), (2, 2));
+        assert!(view.screen.cells.iter().all(|cell| cell.text.is_empty()));
+    }
+
     #[test]
     fn uart_view_consumes_unframed_rx_without_touching_history_or_transmitting() {
         let mut s = super::super::Session::new(1, "uart", 0);

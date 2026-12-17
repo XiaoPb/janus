@@ -425,13 +425,9 @@ impl Session {
     }
 
     pub(super) fn reset_screen(&mut self) {
-        if self.screen.is_some() {
-            self.screen = Some(Box::new(
-                super::workspace::terminal_screen::TerminalScreen::new(
-                    self.epoch,
-                    self.effective_encoding(),
-                ),
-            ));
+        let encoding = self.effective_encoding();
+        if let Some(screen) = &mut self.screen {
+            screen.reset(self.epoch, encoding);
         }
     }
     // Count and record wire bytes before optional display framing. Keep the LF

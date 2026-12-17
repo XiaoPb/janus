@@ -58,8 +58,15 @@ pub(super) struct ToolbarMeasurement {
     bounds: Vec<NativeBox>,
     timestamp: Option<FocusHandle>,
     title_switch: Option<NativeBox>,
+    terminal_viewport: Option<NativeBox>,
 }
 pub(super) type Probe = std::rc::Rc<std::cell::RefCell<ToolbarMeasurement>>;
+
+pub(super) fn probe_terminal_viewport(probe: Option<&Probe>, viewport: NativeBox) {
+    if let Some(probe) = probe {
+        probe.borrow_mut().terminal_viewport = Some(viewport);
+    }
+}
 
 fn tracked_row(probe: Option<&Probe>) -> Div {
     let row = row();
@@ -916,6 +923,51 @@ impl DeviceWorkspace {
         }
     }
 
+    pub(crate) fn smoke_terminal_resize(
+        app: &Entity<JanusApp>,
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+        verify_tx: Option<u64>,
+    ) -> u64 {
+        if let Some(tx) = verify_tx {
+            return app.update(cx, |model, cx| {
+                let ui = &mut model.devices_ui;
+                let id = ui.active_tab("uart").unwrap();
+                let s = &ui.mock.sessions[&id];
+                let screen = s.screen.as_ref().expect("VT100 remains active");
+                let grid = screen.grid_size();
+                assert!(grid.columns > 80 && grid.rows > 12,
+                    "native viewport measured {}x{}", grid.columns, grid.rows);
+                assert!(screen.observation.get() == Some((window.window_handle(), grid)));
+                assert!(screen.smoke_starts_with("RESIZE-OK"), "sized grid keeps existing output");
+                assert_eq!(s.tx, tx, "resize must not send any bytes");
+                let epoch = s.epoch;
+                ui.action(id, epoch, Action::TerminalScreen, window, cx);
+                cx.notify();
+                eprintln!("JANUS_VT100_VIEWPORT_OK cols={} rows={} deferred=true preserved=true no_tx=true", grid.columns, grid.rows);
+                tx
+            });
+        }
+        let before = app.update(cx, |model, cx| {
+            model.goto(crate::Route::Uart);
+            let ui = &mut model.devices_ui;
+            assert!(ui.smoke_open_session("uart", window, cx));
+            let id = ui.active_tab("uart").unwrap();
+            let epoch = ui.mock.sessions[&id].epoch;
+            assert!(!ui.mock.sessions[&id].screen_visible());
+            ui.action(id, epoch, Action::Display(false), window, cx);
+            ui.action(id, epoch, Action::TerminalScreen, window, cx);
+            let s = ui.mock.sessions.get_mut(&id).unwrap();
+            assert!(s.screen_visible());
+            s.receive_chunk(epoch, b"RESIZE-OK", 0);
+            cx.notify();
+            s.tx
+        });
+        window.refresh();
+        window.draw(cx).clear(cx);
+        before
+    }
+
     pub(crate) fn smoke_toolbar(
         app: &Entity<JanusApp>,
         window: &mut Window,
@@ -1100,7 +1152,26 @@ impl DeviceWorkspace {
                             cx,
                         );
                     };
+                    // Entering the screen focuses it automatically; move
+                    // focus away first to prove the empty canvas is clickable.
+                    let screen_focus = app.read(cx).devices_ui.fields[&id].screen_focus.clone();
+                    focus.focus(window, cx);
+                    assert!(!screen_focus.is_focused(window));
+                    let viewport = probe
+                        .borrow()
+                        .terminal_viewport
+                        .expect("painted VT100 viewport");
                     let before = app.read(cx).devices_ui.mock.sessions[&id].tx;
+                    click(
+                        gpui_kit::point(
+                            viewport.right() - px(space::SM),
+                            viewport.bottom() - px(space::SM),
+                        ),
+                        window,
+                        cx,
+                    );
+                    assert!(screen_focus.is_focused(window));
+                    assert_eq!(app.read(cx).devices_ui.mock.sessions[&id].tx, before);
                     app.update(cx, |app, cx| {
                         let epoch = app.devices_ui.mock.sessions[&id].epoch;
                         app.console_action(id, epoch, Action::Send, window, cx);
@@ -1164,7 +1235,7 @@ impl DeviceWorkspace {
                     assert_eq!(draft.read(cx).value(), "VT100 draft");
                     draft.update(cx, |d, cx| d.set_value(preserved, window, cx));
                     eprintln!(
-                        "JANUS_VT100_SCREEN_OK {lang:?} no_reply=true keyboard=true draft=true"
+                        "JANUS_VT100_SCREEN_OK {lang:?} no_reply=true keyboard=true draft=true blank_focus=true"
                     );
                 }
                 eprintln!("JANUS_TOOLBAR_GRID_OK {lang:?} wide={wide} single=true keyboard=ok");

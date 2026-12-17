@@ -1963,6 +1963,14 @@ pub fn run() {
                             }).expect("hidden hex editor");
                         });
                     }
+                    // Measure a freshly switched VT100 screen, then allow
+                    // its real deferred viewport callback to run before checking the grid.
+                    let vt100_tx = cx.update(|cx| handle.update(cx, |_, window, cx| {
+                        pages::connect::DeviceWorkspace::smoke_terminal_resize(&app, window, cx, None)
+                    }).expect("measure native VT100 viewport"));
+                    cx.update(|cx| handle.update(cx, |_, window, cx| {
+                        pages::connect::DeviceWorkspace::smoke_terminal_resize(&app, window, cx, Some(vt100_tx));
+                    }).expect("verify native VT100 viewport"));
                     cx.update(|cx| handle.update(cx, |_, window, cx| {
                         pages::connect::DeviceWorkspace::smoke_device_sidebar(&app, window, cx);
                     }).expect("real window device sidebar test"));

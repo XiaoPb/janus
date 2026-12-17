@@ -3936,20 +3936,89 @@ fn terminal(
         LOG_REFLOW_MIN
     };
     if let Some(screen) = s.screen.as_ref().filter(|_| !s.display_hex) {
-        use gpui_kit::component::theme::ActiveTheme;
-        let body = screen.view(
-            t,
-            typography.family.clone(),
-            typography.size,
-            cx.theme().is_dark(),
-        );
+        use crate::ui::design::terminal_surface;
+        let text = cx.text_system();
+        let font = text.resolve_font(&gpui_kit::font(typography.family.clone()));
+        let column = text
+            .advance(font, px(typography.size), 'M')
+            .map_or(px(typography.size * 0.6), |advance| advance.width)
+            .max(px(1.));
+        let row_height = px((typography.size * 1.4).ceil());
         let id = s.id;
         let epoch = s.epoch;
+        let rendered = screen.grid_size();
+        let observation = screen.observation.clone();
+        let native_probe = ui.toolbar_probe.clone();
+        let resize = std::rc::Rc::new(JanusApp::window_listener(
+            cx,
+            move |app,
+                  (measured_window, size, observation): &(
+                gpui_kit::AnyWindowHandle,
+                terminal_screen::GridSize,
+                terminal_screen::ViewportObservation,
+            ),
+                  window,
+                  cx| {
+                let handle = window.window_handle();
+                if *measured_window != handle
+                    || app.route != crate::Route::Uart
+                    || app.devices_ui.active_terminal_id("uart") != Some(id)
+                    || app.terminal_input_window(crate::Route::Uart, id) != Some((handle, None))
+                {
+                    return;
+                }
+                let Some(session) = app
+                    .devices_ui
+                    .mock
+                    .sessions
+                    .get_mut(&id)
+                    .filter(|s| s.kind == "uart" && s.epoch == epoch && s.screen_visible())
+                else {
+                    return;
+                };
+                if let Some(screen) = session.screen.as_mut()
+                    && std::rc::Rc::ptr_eq(observation, &screen.observation)
+                    && observation.get() == Some((handle, *size))
+                    && screen.resize_grid(size.columns, size.rows)
+                {
+                    cx.notify();
+                }
+            },
+        ));
+        let body = screen
+            .view(
+                typography.family.clone(),
+                typography.size,
+                column,
+                row_height,
+                f.screen_focus.clone(),
+            )
+            .on_children_prepainted(move |bounds, window, cx| {
+                let Some(content) = bounds.first() else {
+                    return;
+                };
+                let Some(grid) = terminal_screen::GridSize::fit(content.size, column, row_height)
+                else {
+                    observation.set(None);
+                    return;
+                };
+                terminal_toolbar::probe_terminal_viewport(native_probe.as_ref(), *content);
+                let handle = window.window_handle();
+                observation.set(Some((handle, grid)));
+                if grid != rendered {
+                    let resize = resize.clone();
+                    let observation = observation.clone();
+                    window.defer(cx, move |window, cx| {
+                        resize(&(handle, grid, observation), window, cx)
+                    });
+                }
+            });
         let click_focus = f.screen_focus.clone();
         page = page.child(
-            body.min_h(px(min_height))
-                .id(("uart-terminal-input", id))
+            body.id(("uart-terminal-input", id))
+                .aria_label(terminal_screen::screen_label(en))
                 .track_focus(&f.screen_focus)
+                .focus(|style| style.border_color(rgb(terminal_surface::FOCUS_EDGE)))
                 .on_mouse_down(gpui_kit::MouseButton::Left, move |_, w, cx| {
                     click_focus.focus(w, cx)
                 })

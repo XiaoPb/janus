@@ -50,6 +50,19 @@ pub(crate) mod corner {
 }
 
 /// Shell metrics also used by hit targets, accessibility and window sizing.
+/// A device console is deliberately dark, even inside a light application.
+pub(crate) mod terminal_surface {
+    use super::space;
+
+    pub const BACKGROUND: u32 = 0x0c0c0c;
+    pub const INK: u32 = 0xd6dce5;
+    pub const EDGE: u32 = 0x657084;
+    pub const FOCUS_EDGE: u32 = 0x98a9c5;
+    pub const CURSOR: u32 = 0xe0e8f8;
+    pub const INSET: f32 = space::SM + space::HAIRLINE;
+    pub const CURSOR_HEIGHT: f32 = space::XXS;
+}
+
 pub(crate) mod shell {
     use super::{control, space};
     pub const TITLE_ROW: f32 = 48.;
