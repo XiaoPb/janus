@@ -8,18 +8,36 @@ import xml.etree.ElementTree as ET
 
 BASE = Path(__file__).resolve().parents[1]
 ROOT = BASE / "assets/icons/tabler"
-MANIFEST_SHA256 = "ad641bd706afe1114736fd5b91b6bec87ac95a73aab0ab20e60bc0ccf81a4a60"
+MANIFEST_SHA256 = "4cfc9960d9fe0c52f99ca30fce4eb501e823251d4a2aed9ba8733008c8a237ff"
+WORDMARK = "janus-wordmark.svg"
+WORDMARK_SHA256 = "6d30adea66b2b4cf11db5eb02ef96a97724fd6e7addee61dbf3388b563425946"
 SVG = "{http://www.w3.org/2000/svg}"
+FILLED_ASSETS = {
+    "Record": "filled/player-record.svg",
+    "RecordStop": "filled/player-stop.svg",
+}
 
 
-def checked(path, digest):
+def checked(path, digest, *, normalize_eol=False):
+    if path.is_symlink():
+        raise ValueError(f"unexpected symlink: {path}")
     data = path.read_bytes()
-    if path.is_symlink() or hashlib.sha256(data).hexdigest() != digest:
+    if normalize_eol:
+        data = data.replace(b"\r\n", b"\n")
+    if hashlib.sha256(data).hexdigest() != digest:
         raise ValueError(f"unexpected file or digest: {path}")
     return data
 
 
 def main():
+    # The single first-party wordmark is not a functional glyph provider.
+    # Its Git text checkout can use either LF or CRLF; Tabler digests stay exact.
+    wordmark = ROOT.parent / WORDMARK
+    if (ROOT.is_symlink()
+            or {p for p in ROOT.parent.iterdir() if p.is_dir() or p.suffix.lower() == ".svg"}
+            != {ROOT, wordmark}):
+        raise ValueError("unexpected icon provider")
+    checked(wordmark, WORDMARK_SHA256, normalize_eol=True)
     manifest = json.loads(checked(ROOT / "manifest.json", MANIFEST_SHA256))
     if (manifest["source"], manifest["tag"], manifest["commit"]) != (
         "https://github.com/tabler/tabler-icons", "v3.58.0",
@@ -27,8 +45,6 @@ def main():
     ):
         raise ValueError("unexpected upstream")
     checked(ROOT / "LICENSE", manifest["licenseSha256"])
-    if {p for p in ROOT.parent.iterdir() if p.is_dir() or p.suffix == ".svg"} != {ROOT} or ROOT.is_symlink():
-        raise ValueError("unexpected icon provider")
     paths = set()
     keys = set()
     for icon in manifest["icons"]:
@@ -47,13 +63,16 @@ def main():
             raise ValueError(f"unexpected declaration or entity: {src}")
         node = ET.fromstring(data)
         attrs = {"width": "24", "height": "24", "viewBox": "0 0 24 24"}
-        if key == "Record":
+        filled = FILLED_ASSETS.get(key)
+        if filled is not None:
             attrs.update({"fill": "currentColor"})
         else:
             attrs.update({"fill": "none", "stroke": "currentColor", "stroke-width": "2",
                           "stroke-linecap": "round", "stroke-linejoin": "round"})
         if (node.tag != SVG + "svg" or not len(node) or (node.text or "").strip()
-                or node.attrib != attrs or path.startswith("filled/") != (key == "Record")):
+                or node.attrib != attrs
+                or path.startswith("filled/") != (filled is not None)
+                or (filled is not None and path != filled)):
             raise ValueError(f"unexpected svg: {src}")
         for child in node:
             if (child.tag != SVG + "path" or len(child) or child.text
