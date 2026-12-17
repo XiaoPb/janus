@@ -87,6 +87,17 @@ fn about_version() -> String {
     )
 }
 
+fn about_components() -> impl Iterator<Item = (&'static str, &'static str)> {
+    [
+        ("GPUI Kit", option_env!("JANUS_COMPONENT_GPUI_KIT")),
+        ("GPUI", option_env!("JANUS_COMPONENT_GPUI")),
+        ("Tokio", option_env!("JANUS_COMPONENT_TOKIO")),
+        ("Tabler Icons", option_env!("JANUS_COMPONENT_TABLER")),
+    ]
+    .into_iter()
+    .filter_map(|(name, version)| Some((name, version.filter(|value| !value.is_empty())?)))
+}
+
 #[derive(Default)]
 pub struct Preferences {
     pub(crate) interface_fonts: Vec<String>,
@@ -102,6 +113,7 @@ pub struct Preferences {
     edits: appearance::Edits,
     version_copied: bool,
     update_info: bool,
+    component_info: bool,
     updates: updates::State,
     feedback: feedback::State,
     uninstall: bool,
@@ -136,7 +148,7 @@ impl Values {
     }
 }
 // The About scroll container has three direct children: product header,
-// the shared card containing both disclosures, and file locations.
+// the shared card containing the disclosures, and file locations.
 const ABOUT_FEEDBACK: usize = 1;
 
 impl Preferences {
@@ -232,6 +244,7 @@ impl Preferences {
         self.summary = false;
         self.license = false;
         self.update_info = false;
+        self.component_info = false;
         self.version_copied = false;
         self.uninstall = false;
         true
@@ -1545,6 +1558,24 @@ mod localization_tests {
             "v0.1.0"
         );
         assert_eq!(super::format_about_version("0.1.0", None), "v0.1.0");
+    }
+
+    #[test]
+    fn about_components_are_build_versions_and_default_to_collapsed() {
+        let rows: Vec<_> = super::about_components().collect();
+        assert_eq!(
+            rows.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+            ["GPUI Kit", "GPUI", "Tokio", "Tabler Icons"]
+        );
+        assert!(rows.iter().all(|(_, version)| {
+            let version = version.trim_start_matches('v');
+            semver::Version::parse(version).is_ok()
+        }));
+        let mut prefs = super::Preferences::fixture();
+        assert!(!prefs.component_info);
+        prefs.component_info = true;
+        assert!(prefs.stage_scene("settings-about"));
+        assert!(!prefs.component_info && !prefs.update_info && !prefs.summary);
     }
 
     #[test]

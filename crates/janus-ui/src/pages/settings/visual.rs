@@ -1263,6 +1263,34 @@ pub(super) fn about(
     let info = info.when(p.update_info, |card| {
         card.child(disclosure_body(&t).child(updates::panel(p, &t, locale, cx)))
     });
+    let info = info.child(
+        about_expander(
+            t,
+            "component-details",
+            IconId::Code,
+            w("核心组件", "Core components"),
+            p.component_info,
+        )
+        .on_click(cx.listener(|app, _, _, cx| {
+            app.preferences.component_info = !app.preferences.component_info;
+            cx.notify();
+        })),
+    );
+    let info = info.when(p.component_info, |card| {
+        card.child(
+            about_components().fold(disclosure_body(&t), |body, (name, version)| {
+                body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::SM))
+                        .child(div().min_w_0().child(name))
+                        .child(div().flex_none().child(note(&t, version))),
+                )
+            }),
+        )
+    });
     let info = info
         .child(field(
             &t,
